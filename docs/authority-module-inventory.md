@@ -173,6 +173,12 @@ These extractions are complete and remain the model for bounded movement:
     each origin may do remain with the coordinator.
     `tests/proposal_decision_origin_boundary.rs` rejects file, store, Ward and
     other coordinator dependencies and any wider exposure.
+11. **Proposal reservation release.** Private `api::proposal_reservations`
+    gives back the Ward audit capacity a proposal holds under its
+    `proposal:<id>:<decision>` reservations: superseded and terminal decisions
+    release theirs, an expiry inherits theirs, and the reservation a writer is
+    actively using is never released. Taking reservations and deciding when to
+    release them remain with the coordinator.
 
 These seams preserve the public HTTP API, daemon socket protocol, and existing
 caller entry points. They do not complete #806's broader highest-risk module

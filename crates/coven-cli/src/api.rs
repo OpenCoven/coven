@@ -2,6 +2,7 @@ mod proposal_apply_intent;
 mod proposal_decision_origin;
 mod proposal_document;
 mod proposal_preflight;
+mod proposal_reservations;
 mod proposal_revision;
 mod window_recovery;
 #[cfg(test)]
@@ -20,6 +21,10 @@ use proposal_decision_origin::{
 use proposal_document::{ProposalAuthority, ProposalEnvelopeDocument};
 pub(crate) use proposal_preflight::validate_proposal_envelope_preflight;
 use proposal_preflight::{PROPOSAL_ENVELOPE_MAX_BYTES, PROPOSAL_ENVELOPE_SYNTAX_MAX_BYTES};
+use proposal_reservations::{
+    mark_proposal_reservations_superseded_by_expiry, proposal_reservation_decision,
+    release_superseded_proposal_reservations, release_terminal_proposal_reservations,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -13332,30 +13337,6 @@ fn inspect_proposal_decision_document(
     (is_claim, path, document)
 }
 
-#[cfg(test)]
-#[path = "api/proposal_reservations/tests.rs"]
-mod proposal_reservations_tests;
-
-fn release_superseded_proposal_reservations(
-    conn: &rusqlite::Connection,
-    proposal_id: Uuid,
-) -> Result<()> {
-    for decision in ["approve", "reject"] {
-        conn.execute(
-            "DELETE FROM coven_ward_audit_reservations
-             WHERE token = ?1
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM temp.coven_active_ward_audit_reservation
-                   WHERE token = ?1
-               )",
-            [format!("proposal:{proposal_id}:{decision}")],
-        )
-        .context("releasing superseded proposal audit reservation")?;
-    }
-    Ok(())
-}
-
 fn proposal_expiry_request(document: &ProposalEnvelopeDocument) -> Result<ProposalDecisionRequest> {
     Ok(ProposalDecisionRequest {
         decision: "reject".to_string(),
@@ -13445,57 +13426,6 @@ fn bound_proposal_expiry_transition(
         proposal_recovery_is_proven_unapplied_with_origin(coven_home, conn, document, Some(origin))
             .then_some(expiry_request),
     )
-}
-
-fn mark_proposal_reservations_superseded_by_expiry(
-    conn: &rusqlite::Connection,
-    proposal_id: &str,
-    expiry_purpose: &str,
-) -> Result<()> {
-    let marker = format!("|superseded-by:{expiry_purpose}");
-    conn.execute(
-        "UPDATE coven_ward_audit_reservations
-         SET reserved_bytes = 0,
-             purpose = CASE
-                 WHEN purpose LIKE '%' || ?3 THEN purpose
-                 ELSE purpose || ?3
-             END
-         WHERE token IN (?1, ?2)",
-        rusqlite::params![
-            format!("proposal:{proposal_id}:approve"),
-            format!("proposal:{proposal_id}:reject"),
-            marker,
-        ],
-    )
-    .context("marking superseded proposal reservation capacity for expiry")?;
-    Ok(())
-}
-
-fn release_terminal_proposal_reservations(
-    conn: &rusqlite::Connection,
-    proposal_id: Uuid,
-) -> Result<()> {
-    for decision in ["approve", "reject", "expiry"] {
-        conn.execute(
-            "DELETE FROM coven_ward_audit_reservations
-             WHERE token = ?1
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM temp.coven_active_ward_audit_reservation
-                   WHERE token = ?1
-               )",
-            [format!("proposal:{proposal_id}:{decision}")],
-        )
-        .context("releasing terminal proposal audit reservation")?;
-    }
-    Ok(())
-}
-
-fn proposal_reservation_decision(decision: &str, expired: bool) -> String {
-    if expired {
-        return "expiry".to_string();
-    }
-    decision.to_string()
 }
 
 impl PendingDecisionClaim {
