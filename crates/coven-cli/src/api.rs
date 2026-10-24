@@ -13332,6 +13332,10 @@ fn inspect_proposal_decision_document(
     (is_claim, path, document)
 }
 
+#[cfg(test)]
+#[path = "api/proposal_reservations/tests.rs"]
+mod proposal_reservations_tests;
+
 fn release_superseded_proposal_reservations(
     conn: &rusqlite::Connection,
     proposal_id: Uuid,
