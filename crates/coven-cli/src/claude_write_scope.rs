@@ -148,6 +148,8 @@ impl ClaudeWriteScope {
     pub fn native_args(&self) -> Result<Vec<String>> {
         let scope = self.validate_for_cwd(Path::new(&self.primary_root))?;
         scope.audit_denied_objects()?;
+        let owner_grants =
+            crate::claude_owner_grants::for_launch(&scope.writable_roots, &scope.protected_roots)?;
         let mut allow: Vec<String> = ["Bash", "WebFetch", "WebSearch"].map(String::from).to_vec();
         allow.extend(
             scope
@@ -181,7 +183,7 @@ impl ClaudeWriteScope {
         // Allowing Bash is safe only because every command stays sandboxed:
         // the launch fails if the sandbox cannot start, and the model cannot
         // ask to leave it. trustd lets Go tools such as `gh` verify TLS.
-        let settings = json!({
+        let mut settings = json!({
             "permissions": {"allow": allow, "deny": deny},
             "sandbox": {
                 "enabled": true,
@@ -193,6 +195,12 @@ impl ClaudeWriteScope {
                 "network": {"allowedDomains": ["*"], "allowLocalBinding": true},
             },
         });
+        // Owner-only additions (#1834). They only add paths, services and
+        // excluded commands; the four keys above that make Bash safe to allow
+        // are never touched.
+        if let Some(grants) = &owner_grants {
+            grants.apply(&mut settings);
+        }
         let mcp_config = scope
             .mcp_config_file
             .clone()
@@ -240,7 +248,7 @@ fn canonical_root(root: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-fn native_rule_path_is_supported(value: &str, windows_separators: bool) -> bool {
+pub(crate) fn native_rule_path_is_supported(value: &str, windows_separators: bool) -> bool {
     !value
         .chars()
         .any(|c| c.is_control() || "*?[]{}!()".contains(c) || (c == '\\' && !windows_separators))
@@ -781,5 +789,65 @@ mod tests {
         ] {
             assert!(ClaudeWriteScope::from_value(bad, &cwd).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_grants_reach_the_launch_settings_and_a_forged_file_refuses_it() {
+        use crate::claude_owner_grants::{OWNER_GRANTS_FILE, TEST_COVEN_HOME};
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, value) = fixture();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = PathBuf::from(value["primaryRoot"].as_str().unwrap());
+        let scope = ClaudeWriteScope::from_value(value, &cwd).unwrap();
+        let settings_of = |args: &[String]| -> Value {
+            serde_json::from_str(
+                &args[args.iter().position(|arg| arg == "--settings").unwrap() + 1],
+            )
+            .unwrap()
+        };
+        let baseline = settings_of(&scope.native_args().unwrap());
+
+        let home = root.join("owner-home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(root.join("derived")).unwrap();
+        let file = home.join(OWNER_GRANTS_FILE);
+        fs::write(
+            &file,
+            serde_json::to_vec(&json!({"version":1,
+                "allowWrite":[root.join("derived")],
+                "excludedCommands":["git worktree unlock /repo/.worktrees/*"]}))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = Some(home.clone()));
+        let granted = settings_of(&scope.native_args().unwrap());
+        for key in [
+            "enabled",
+            "failIfUnavailable",
+            "autoAllowBashIfSandboxed",
+            "allowUnsandboxedCommands",
+        ] {
+            assert_eq!(granted["sandbox"][key], baseline["sandbox"][key], "{key}");
+        }
+        assert_eq!(granted["permissions"], baseline["permissions"]);
+        assert_eq!(
+            granted["sandbox"]["excludedCommands"],
+            json!(["git worktree unlock /repo/.worktrees/*"])
+        );
+        assert!(granted["sandbox"]["filesystem"]["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path.as_str().unwrap().ends_with("/derived")));
+
+        // The same file inside a writable root is one a familiar could have written.
+        let forged_home = cwd.join("owner-home");
+        fs::create_dir_all(&forged_home).unwrap();
+        fs::copy(&file, forged_home.join(OWNER_GRANTS_FILE)).unwrap();
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = Some(forged_home));
+        assert!(scope.native_args().is_err());
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = None);
     }
 }

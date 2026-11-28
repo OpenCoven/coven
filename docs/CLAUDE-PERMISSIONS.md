@@ -47,7 +47,7 @@ confined.
 |---|---|
 | `coven run claude` with `--stream-json` or a one-shot prompt | Yes, in its arguments. |
 | `coven run coven-code` with `--stream-json` or a one-shot prompt | Yes, with a Coven Code release after 0.9.2. Coven sets `COVEN_CLAUDE_POLICY` and the engine adds the arguments to its Claude Code backend. See [Engine version](#engine-version). |
-| `coven run claude --write-scope <file>` | No change. That launch already loads no settings files and carries its own rules. |
+| `coven run claude --write-scope <file>` | No change. That launch already loads no settings files and carries its own rules. The owner can extend its sandbox; see [Owner grants for scoped writes](#owner-grants-for-scoped-writes). |
 | Interactive terminal launches, including the bare `coven` engine | No change. A person can answer a prompt there, and an interactive engine can change its permission while it runs. |
 
 `COVEN_CLAUDE_POLICY` holds a JSON object:
@@ -118,6 +118,53 @@ MCP servers in the operator's Claude config file and account connectors stay.
 Claude Code's own config directory is not moved. `CLAUDE_CONFIG_DIR` relocates
 sign-in and session history as well as settings, so changing it would sign the
 operator out and break resuming existing chats.
+
+## Owner grants for scoped writes
+
+A `--write-scope` launch loads no settings files, so a familiar's sandbox is
+exactly its scope. To widen it for one need without touching every Claude
+session on the machine, the owner can create
+`$COVEN_HOME/claude-owner-grants.json` (#1834):
+
+```json
+{
+  "version": 1,
+  "allowWrite": ["/path/to/your-home/Library/Developer/Xcode/DerivedData"],
+  "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"],
+  "excludedCommands": ["git worktree remove -- /path/to/repo/.worktrees/*"]
+}
+```
+
+Every key is optional except `version`. Coven merges them into that launch's
+`--settings`: `allowWrite` paths join `sandbox.filesystem.allowWrite`,
+`allowMachLookup` becomes `sandbox.network.allowMachLookup`, and
+`excludedCommands` becomes `sandbox.excludedCommands`. It never changes
+`sandbox.enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed` or
+`allowUnsandboxedCommands`, or the permission rules.
+
+The file is the owner's, so Coven refuses the launch rather than ignore a bad
+one. It refuses when the file:
+
+- is a symlink or not a regular file, is not owned by the user running Coven,
+  or is group- or world-writable;
+- sits inside any folder the launch can write, where a familiar could have
+  written it (keep `COVEN_HOME` outside every granted folder; Cave grants it
+  read-only);
+- has unknown keys, a relative or missing path, a path that covers
+  `COVEN_HOME` or a protected root, a mach service name with a wildcard, or an
+  excluded command whose first word is a wildcard, a shell or an interpreter.
+
+An absent file changes nothing.
+
+Choose excluded commands with care. A matching command runs with no
+filesystem or network limits, and matching is on the command text, so a
+pattern like `git fetch *` also matches `git fetch --upload-pack=<program>`.
+List only exact commands that cannot run repository code. `git worktree
+remove` and `git worktree unlock` run no hooks. `git commit`, `git worktree
+add`, `git checkout` and `xcodebuild` all can (hooks, build-phase scripts).
+Keep build tools sandboxed and give them `allowWrite` and `allowMachLookup`
+instead. A chained command, a `cd`, a redirect or a `$(...)` keeps the whole
+call sandboxed.
 
 ## Managed settings, for administrators
 
