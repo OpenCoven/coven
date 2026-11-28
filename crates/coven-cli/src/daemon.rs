@@ -3067,8 +3067,6 @@ pub(crate) fn daemon_lifecycle_lock_path(coven_home: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, deadline: Instant) {
-    use sysinfo::System;
-
     let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {
         optional_diagnostic_test_delay();
@@ -3076,10 +3074,9 @@ fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, de
             let _ = finished_tx.send(());
             return;
         }
-        let Ok(mut sys) = System::new_all() else {
+        let Ok(sys) = duplicate_diagnostic_process_snapshot() else {
             return;
         };
-        sys.refresh_all();
         for (pid, process) in sys.processes() {
             if Instant::now() >= deadline {
                 return;
@@ -3108,6 +3105,21 @@ fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, de
     if !remaining.is_zero() {
         let _ = finished_rx.recv_timeout(remaining);
     }
+}
+
+#[cfg(unix)]
+fn duplicate_diagnostic_process_snapshot() -> std::result::Result<sysinfo::System, sysinfo::Error> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut sys = System::new()?;
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always),
+    );
+    Ok(sys)
 }
 
 #[cfg(unix)]
@@ -9317,6 +9329,131 @@ mod tests {
             0o640
         );
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn duplicate_snapshot_reads_the_fields_used_by_the_profile_filter() -> Result<()> {
+        const TEST: &str =
+            "daemon::tests::duplicate_snapshot_reads_the_fields_used_by_the_profile_filter";
+        const CHILD: &str = "COVEN_TEST_DUPLICATE_SNAPSHOT_CHILD";
+        if std::env::var_os(CHILD).is_some()
+            && std::env::args_os().last().as_deref() == Some(std::ffi::OsStr::new("serve"))
+        {
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())?;
+            return Ok(());
+        }
+
+        let profile = tempfile::tempdir()?;
+        let home = canonical_lifecycle_home(profile.path())?;
+        // macOS restricts environment reads for platform binaries such as /bin/sh.
+        // Run this exact unit test as the passive child and release it via stdin.
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "daemon", "serve"])
+            .env(CHILD, "1")
+            .env("COVEN_HOME", &home)
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let pid = child.id();
+        let sampled = duplicate_diagnostic_process_snapshot();
+        drop(child.stdin.take());
+        assert!(child.wait()?.success());
+        let sys = sampled?;
+        let process = sys
+            .process(sysinfo::Pid::from_u32(pid))
+            .expect("fixture missing");
+        let matches = |active, home: &Path| {
+            process_is_unreachable_duplicate_daemon_candidate(
+                pid,
+                active,
+                process.thread_kind(),
+                process.cmd(),
+                process.environ(),
+                home,
+            )
+        };
+        assert!(matches(std::process::id(), &home));
+        assert!(!matches(pid, &home));
+        assert!(!matches(std::process::id(), &home.join("other")));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn contended_start_waiter_rechecks_identity_after_holder_releases_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = canonical_lifecycle_home(temp.path())?;
+        let holder = acquire_daemon_lifecycle_lock(&home)?;
+        let stop = FakeStopController {
+            pid_alive: true,
+            exited_after_signal: false,
+            signal_error: None,
+            verified_daemon: true,
+            signaled: std::sync::Arc::default(),
+        };
+        let start = FakeStartController {
+            started: std::sync::Arc::default(),
+            running_after_start: true,
+        };
+        let ensure = |deadline| {
+            ensure_background_server_with_controllers_until(
+                &home,
+                Path::new("/unused/coven"),
+                "fixture".to_owned(),
+                &stop,
+                &start,
+                deadline,
+            )
+        };
+        let first = ensure(LifecycleOperation::Start.deadline()?)?;
+        let second = std::thread::scope(|scope| -> Result<DaemonStatus> {
+            let (attempted, received) = std::sync::mpsc::channel();
+            let home = &home;
+            let waiter = scope.spawn(move || -> Result<DaemonStatus> {
+                // Independent open; prove contention before the holder may release.
+                let deadline = LifecycleOperation::Start.deadline()?;
+                let file = crate::state_lock::open_lock_file(&daemon_lifecycle_lock_path(home))?;
+                let err = file.try_lock_exclusive().expect_err("holder must own lock");
+                assert!(crate::state_lock::is_lock_contended(&err));
+                drop(file);
+                attempted.send(())?;
+                let _lock = acquire_daemon_lifecycle_lock_until(home, deadline)?;
+                ensure(deadline)
+            });
+            received.recv()?;
+            drop(holder);
+            waiter.join().expect("waiter panicked")
+        })?;
+        assert_eq!(first, second);
+        assert_eq!(*start.started.lock().unwrap(), 1);
+        assert_eq!(*stop.signaled.lock().unwrap(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_waiter_on_one_profile_does_not_block_another_profile() -> Result<()> {
+        let busy = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let _holder = acquire_daemon_lifecycle_lock(busy.path())?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    let expired = LifecycleDeadline::from_instant(Instant::now());
+                    let result = acquire_daemon_lifecycle_lock_until(busy.path(), expired);
+                    let err = result.err().expect("busy lock at expired deadline");
+                    assert!(err
+                        .to_string()
+                        .contains("waiting for Coven daemon lifecycle lock"));
+                    let _independent = acquire_daemon_lifecycle_lock_until(
+                        other.path(),
+                        LifecycleOperation::Status.deadline()?,
+                    )?;
+                    Ok(())
+                })
+                .join()
+                .expect("waiter panicked")
+        })
     }
 
     #[cfg(unix)]
