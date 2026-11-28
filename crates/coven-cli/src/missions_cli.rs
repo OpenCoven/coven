@@ -574,28 +574,28 @@ fn print_view(view: &Value, json: bool, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Prints each view whose revision increased, and returns after the first
-/// terminal one. A failed read ends the watch; run it again to resume.
+/// Prints each changed view and returns after the first terminal one. Compare
+/// the whole view so older daemons that reused a revision for cancellation
+/// still show that transition. A failed read ends the watch; rerun to resume.
 fn watch(
     mut read: impl FnMut() -> Result<Value>,
     interval: Duration,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let mut shown = 0;
+    let mut shown = None;
     loop {
         let view = read().map_err(|error| read_failed(error, json, out))?;
-        let revision = view
-            .get("revision")
+        view.get("revision")
             .and_then(Value::as_u64)
             .context("the daemon's view has no revision")?;
-        if revision > shown {
-            shown = revision;
+        if shown.as_ref() != Some(&view) {
             print_view(&view, json, out)?;
         }
         if view.get("terminal") == Some(&json!(true)) {
             return Ok(());
         }
+        shown = Some(view);
         thread::sleep(interval);
     }
 }
@@ -609,7 +609,7 @@ mod tests {
     fn payload() -> Value {
         json!({
             "familiar": { "rootId": format!("familiar:{}", "a".repeat(32)), "revisionId": format!("familiar-revision:{}:3", "a".repeat(32)) },
-            "envelope": { "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "b".repeat(64) } },
+            "envelope": { "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "b".repeat(64) } },
             "project": { "cwd": "/work/project" },
             "task": { "statement": "Diagnose the failing build", "prompt": "Read the last CI log." },
             "limits": { "timeoutMinutes": 10 },
@@ -820,18 +820,18 @@ mod tests {
         };
         let advertised = catalog(json!({
             "id": "coven.automations",
-            "missionEnvelopes": [{ "id": "r0-read.1", "descriptorDigest": digest }],
+            "missionEnvelopes": [{ "id": "r0-read.2", "descriptorDigest": digest }],
         }));
         let envelopes = catalog_envelopes(200, &advertised).unwrap();
         assert_eq!(
             envelopes,
-            json!({ "envelopes": [{ "id": "r0-read.1", "descriptorDigest": digest }] })
+            json!({ "envelopes": [{ "id": "r0-read.2", "descriptorDigest": digest }] })
         );
         let mut out = Vec::new();
         print_envelopes(&envelopes, false, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("r0-read.1 sha256:{}\n", "3".repeat(64))
+            format!("r0-read.2 sha256:{}\n", "3".repeat(64))
         );
 
         // A daemon from before the advertisement, a refusal, and a malformed
@@ -840,9 +840,9 @@ mod tests {
         assert!(catalog_envelopes(200, &older).is_err());
         assert!(catalog_envelopes(503, &advertised).is_err());
         for bad in [
-            json!({ "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "3".repeat(63) } }),
-            json!({ "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "A".repeat(64) } }),
-            json!({ "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha512", "canonicalization": "jcs-rfc8785", "value": "3".repeat(64) } }),
+            json!({ "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "3".repeat(63) } }),
+            json!({ "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "A".repeat(64) } }),
+            json!({ "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha512", "canonicalization": "jcs-rfc8785", "value": "3".repeat(64) } }),
             json!({ "id": "", "descriptorDigest": digest }),
         ] {
             let malformed =
@@ -874,6 +874,39 @@ mod tests {
             format!("{id} queued (revision 1)\n{id} running (revision 2)\n{id} unavailable (revision 3)\n")
         );
         assert!(views.next().is_none());
+    }
+
+    #[test]
+    fn watch_prints_a_changed_cancellation_view_at_the_same_revision() {
+        let running = view(2, "running", false);
+        let mut cancelling = view(2, "cancelling", false);
+        cancelling["cancellation"] = json!({
+            "cancellationId": "mc:pending-cancellation",
+            "requestedAt": "2026-10-18T12:01:00.000Z",
+            "outcome": "pending",
+        });
+        let terminal = view(3, "cancelled", true);
+        let mut views = vec![
+            running.clone(),
+            cancelling.clone(),
+            cancelling.clone(),
+            terminal.clone(),
+        ]
+        .into_iter();
+        let mut out = Vec::new();
+        watch(
+            || views.next().context("read past the end"),
+            Duration::ZERO,
+            true,
+            &mut out,
+        )
+        .unwrap();
+        let printed: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(printed, vec![running, cancelling, terminal]);
     }
 
     #[test]
