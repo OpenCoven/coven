@@ -3067,7 +3067,7 @@ pub(crate) fn daemon_lifecycle_lock_path(coven_home: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, deadline: Instant) {
-    use sysinfo::System;
+    use sysinfo::{ProcessesToUpdate, RefreshKind, System};
 
     let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {
@@ -3076,10 +3076,14 @@ fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, de
             let _ = finished_tx.send(());
             return;
         }
-        let Ok(mut sys) = System::new_all() else {
+        let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else {
             return;
         };
-        sys.refresh_all();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            duplicate_daemon_scan_refresh_kind(),
+        );
         for (pid, process) in sys.processes() {
             if Instant::now() >= deadline {
                 return;
@@ -3110,6 +3114,35 @@ fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, de
     }
 }
 
+/// Exactly what [`process_is_unreachable_duplicate_daemon_candidate`] reads:
+/// each process's command line and environment. A full `refresh_all()` also
+/// gathers CPU, memory, disk and user data for every process and took ~1 s
+/// on a ~1,300-process macOS host, against ~20 ms for this (coven#1847).
+#[cfg(unix)]
+fn duplicate_daemon_scan_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    use sysinfo::{ProcessRefreshKind, UpdateKind};
+
+    ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_environ(UpdateKind::Always)
+}
+
+/// Upper bound on the time an optional diagnostic may run while a lifecycle
+/// command holds the daemon lifecycle lock.
+///
+/// The lock is held until the command returns, so any time spent here is
+/// charged to every concurrent lifecycle command waiting for the lock. Bounded
+/// only by the caller's own deadline, a slow scan could hold the lock right up
+/// to that deadline and leave a concurrent `daemon start` with no budget even
+/// though the daemon it asked for is running (coven#1847).
+#[cfg(unix)]
+const OPTIONAL_DIAGNOSTIC_BUDGET: Duration = Duration::from_millis(250);
+
+#[cfg(unix)]
+fn optional_diagnostic_deadline(deadline: LifecycleDeadline, now: Instant) -> Instant {
+    deadline.instant.min(now + OPTIONAL_DIAGNOSTIC_BUDGET)
+}
+
 #[cfg(unix)]
 fn run_optional_lifecycle_diagnostic(
     deadline: LifecycleDeadline,
@@ -3119,7 +3152,7 @@ fn run_optional_lifecycle_diagnostic(
         .remaining("running optional daemon diagnostics")
         .is_ok()
     {
-        diagnostic(deadline.instant);
+        diagnostic(optional_diagnostic_deadline(deadline, Instant::now()));
     }
 }
 
@@ -8451,6 +8484,138 @@ mod tests {
             !scanned.load(std::sync::atomic::Ordering::SeqCst),
             "an optional process scan started after the lifecycle deadline"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_diagnostic_deadline_caps_a_long_lifecycle_deadline() {
+        let now = Instant::now();
+        let far = LifecycleDeadline::from_instant(now + Duration::from_secs(10));
+        assert_eq!(
+            optional_diagnostic_deadline(far, now),
+            now + OPTIONAL_DIAGNOSTIC_BUDGET,
+            "an optional diagnostic must not inherit the whole lifecycle budget"
+        );
+
+        let near = LifecycleDeadline::from_instant(now + OPTIONAL_DIAGNOSTIC_BUDGET / 2);
+        assert_eq!(
+            optional_diagnostic_deadline(near, now),
+            near.instant,
+            "an optional diagnostic must still end by the lifecycle deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_duplicate_scan_returns_within_its_own_budget_not_the_lifecycle_deadline() -> Result<()>
+    {
+        struct DiagnosticDelayGuard;
+
+        impl Drop for DiagnosticDelayGuard {
+            fn drop(&mut self) {
+                OPTIONAL_DIAGNOSTIC_DELAY_MILLIS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        // Shares the injected delay with the restart test above.
+        let _guard = DAEMON_TERMINATION_TEST_LOCK.lock().unwrap();
+        let temp_dir = tempfile::tempdir()?;
+        OPTIONAL_DIAGNOSTIC_DELAY_MILLIS.store(5_000, std::sync::atomic::Ordering::SeqCst);
+        let _delay_guard = DiagnosticDelayGuard;
+        // A lifecycle deadline well past the injected delay: before coven#1847
+        // the scan, and so the lifecycle lock, lasted the full 5 s delay.
+        let deadline = LifecycleDeadline::after(Duration::from_secs(10))?;
+        let started = Instant::now();
+
+        let home = temp_dir.path().to_path_buf();
+        run_optional_lifecycle_diagnostic(deadline, move |scan_deadline| {
+            report_unreachable_duplicate_daemons(home, std::process::id(), scan_deadline);
+        });
+
+        // Discriminating: ~250 ms when the scan is bounded by its own budget,
+        // not before 5 s when it inherits the lifecycle deadline.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "a slow optional scan held the lifecycle command for {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_daemon_scan_refreshes_only_the_fields_the_candidate_filter_reads() {
+        use sysinfo::UpdateKind;
+
+        let kind = duplicate_daemon_scan_refresh_kind();
+        assert_eq!(kind.cmd(), UpdateKind::Always);
+        assert_eq!(kind.environ(), UpdateKind::Always);
+        assert!(!kind.cpu() && !kind.memory() && !kind.disk_usage());
+        assert_eq!(kind.user(), UpdateKind::Never);
+        assert_eq!(kind.exe(), UpdateKind::Never);
+        assert_eq!(kind.cwd(), UpdateKind::Never);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn targeted_duplicate_scan_still_reports_a_live_matching_process() -> Result<()> {
+        const TEST_NAME: &str =
+            "daemon::tests::targeted_duplicate_scan_still_reports_a_live_matching_process";
+        const CHILD_ENV: &str = "COVEN_TEST_DUPLICATE_SCAN_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // The stand-in duplicate: stay alive until the parent kills it.
+            std::thread::sleep(Duration::from_secs(30));
+            return Ok(());
+        }
+
+        struct KillOnDrop(std::process::Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let temp_dir = tempfile::tempdir()?;
+        let coven_home = temp_dir.path().to_path_buf();
+        // Re-run this test binary as the stand-in, with `daemon serve` in its
+        // argv (extra --exact filters that match no test) and this home in its
+        // environment. It must not be an Apple platform binary such as
+        // /bin/sh: macOS withholds their environment from sysinfo whether the
+        // scan is targeted or full.
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture", "daemon", "serve"])
+            .env(CHILD_ENV, "1")
+            .env("COVEN_HOME", &coven_home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let child = KillOnDrop(child);
+        let duplicate_pid = child.0.id();
+        let needle = format!("preserved unreachable duplicate daemon pid={duplicate_pid} ");
+        let log_path = daemon_recovery_log_path(&coven_home);
+
+        // The scan is a snapshot: retry briefly in case the first one ran
+        // before the child had finished exec'ing.
+        let give_up = Instant::now() + Duration::from_secs(10);
+        loop {
+            report_unreachable_duplicate_daemons(
+                coven_home.clone(),
+                std::process::id(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains(&needle) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < give_up,
+                "the targeted scan never reported live duplicate pid {duplicate_pid}\n{log}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[cfg(unix)]
