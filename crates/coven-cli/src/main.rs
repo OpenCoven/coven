@@ -26,6 +26,7 @@ mod api_routes;
 mod capabilities;
 mod chat_context_admission;
 mod chat_workspace_policy;
+mod claude_owner_grants;
 mod claude_policy;
 mod claude_write_scope;
 mod claude_write_scope_audit;
