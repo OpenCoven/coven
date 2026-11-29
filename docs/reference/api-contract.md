@@ -179,6 +179,10 @@ See [Error envelope](/daemon/error-envelope) for the full code list.
 
 `sessionClaudeWriteScope` is owner-local only and advertises the separate Claude `writeScope` v1 request shape; it is false over TCP and does not prove runtime qualification or grant authority. See the [scoped-write contract](../API-CONTRACT.md#claude-scoped-writes-v1) for schema, native-profile restrictions, refusals, and the local `--write-scope` equivalent.
 
+## Project identities
+
+Use `coven project create --name NAME --root DIR` to enroll a checkout in a new Project. The owner-local daemon advertises `projectsV1` for list, get and source-tagged lookup. Use `coven project relocate` after a move to keep the Project ID and replace its checkout enrollment. The full contract covers the commands, read routes, Cave associations and grant recovery. [Project identities and Cave references](/API-CONTRACT#project-identities-and-cave-references)
+
 ## Host folder sync
 
 The owner-local daemon advertises `hostSync` for folder initialization, connection, reconciliation, status, watch and conflict resolution. `coven host sync` waits for a daemon-owned run to finish. `coven host serve` runs the peer independently. The full API contract documents request bodies, run tickets and watch lifetime. [Host routes](/API-CONTRACT#host-folder-sync)
