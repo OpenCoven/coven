@@ -477,6 +477,7 @@ pub(crate) mod tests {
         assert_eq!(unsafe { (*dacl).AceCount }, 1);
         let mut entry = ptr::null_mut();
         assert_ne!(unsafe { GetAce(dacl, 0, &mut entry) }, 0);
+        assert!(!entry.is_null());
         let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
         assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
         assert_eq!(ace.Header.AceFlags, 0);
