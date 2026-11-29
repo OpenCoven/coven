@@ -146,6 +146,8 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.occurrence.runNow.v1",
                     "coven.automations.mission.submit.v1",
                     "coven.automations.mission.get.v1",
+                    crate::automations::missions::OWNER_ACTION,
+                    crate::automations::missions::REPORT_ACTION,
                     "coven.automations.mission.cancel.v1",
                     "coven.automations.occurrence.cancel.v1",
                     "coven.automations.attempt.cancel.v1",
@@ -929,6 +931,8 @@ pub(crate) fn route_action_at(
             }
         }
         crate::automations::missions::SUBMIT_ACTION
+        | crate::automations::missions::OWNER_ACTION
+        | crate::automations::missions::REPORT_ACTION
         | crate::automations::missions::GET_ACTION
         | crate::automations::missions::CANCEL_ACTION => {
             let (executed, event_kind) = match action {
@@ -951,6 +955,14 @@ pub(crate) fn route_action_at(
                         chrono::Utc::now(),
                     ),
                     Some("automations.mission.cancel"),
+                ),
+                crate::automations::missions::OWNER_ACTION => (
+                    crate::automations::missions::execute_mission_owner(conn, authority),
+                    None,
+                ),
+                crate::automations::missions::REPORT_ACTION => (
+                    crate::automations::missions::execute_mission_report(conn, authority, &payload),
+                    None,
                 ),
                 _ => (
                     crate::automations::missions::execute_mission_get(conn, authority, &payload),
