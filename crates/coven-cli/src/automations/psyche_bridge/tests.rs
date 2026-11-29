@@ -76,6 +76,14 @@ fn create_request(
 }
 
 fn submit_definition(home: &Home, def: Value) {
+    // Activation pins the folder's checkout enrollment (#1833).
+    let project = Path::new(def["cwd"].as_str().unwrap());
+    if crate::projects::resolve_root(&home.conn, project)
+        .unwrap()
+        .is_none()
+    {
+        crate::projects::create(&home.conn, "Digest project", project).unwrap();
+    }
     let (_, r) = route_action_with_authority(
         json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:digest:1"}),
         &home.conn,
@@ -890,6 +898,38 @@ mod recovery_cases {
         );
         definition.cwd = previous;
         definition.familiar_id = Some("another-familiar".to_owned());
+        assert_code(
+            protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap_err(),
+            ErrorCode::AuthorityRequired,
+        );
+    }
+
+    #[test]
+    fn protected_parent_is_refused_once_its_checkout_enrollment_is_retired() {
+        let (home, project) = setup();
+        run(request(KEY), &home.conn, home.path(), host).unwrap();
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        let binding = &packet["executionBinding"];
+        let (definition, _) = definition_at_revision(&home.conn, "digest", 1).unwrap();
+        protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap();
+        // The signed context names the minted identifiers of the enrollment.
+        let root = crate::projects::resolve_root(&home.conn, project.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding["contextProjection"]["projectId"], root.project_id);
+        assert_eq!(
+            binding["contextProjection"]["workspaceId"],
+            root.workspace_id
+        );
+        // A relocation keeps the Project and retires that enrollment, even
+        // when the folder has not moved.
+        crate::projects::relocate(
+            &home.conn,
+            &root.project_id,
+            &root.workspace_id,
+            project.path(),
+        )
+        .unwrap();
         assert_code(
             protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap_err(),
             ErrorCode::AuthorityRequired,

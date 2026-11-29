@@ -15,7 +15,7 @@
 //! launch before the harness starts.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::Context;
@@ -33,7 +33,7 @@ use super::scoped_read::admission::{self, AdmissionError, Prepared};
 use super::scoped_read::service::Gate;
 use super::store_gate::{self, Held, StoreGate};
 use super::threads_decisions;
-use super::trusted_authority::{opaque_id, TrustedAuthority};
+use super::trusted_authority::TrustedAuthority;
 
 /// One launch of a trusted attempt.
 pub(crate) struct ScopedLaunch<'a> {
@@ -64,6 +64,8 @@ pub(crate) enum LaunchRefusal {
     BindingMismatch(String),
     /// The launch folder is not the project the binding names.
     ProjectMismatch,
+    /// A binding signed before checkout enrollment existed.
+    LegacyProjectBinding,
     /// The binding's Threads decision is unknown, no longer verifies, is
     /// outside its validity, or was not consumed by this dispatch.
     DecisionUntrusted(String),
@@ -88,10 +90,10 @@ impl fmt::Display for LaunchRefusal {
             Self::BindingMismatch(why) => {
                 write!(f, "the attempt's execution binding does not match: {why}")
             }
-            Self::ProjectMismatch => write!(
-                f,
-                "the launch folder is not the project the attempt was authorized for"
-            ),
+            Self::ProjectMismatch => f.write_str(super::trusted_authority::PROJECT_RECOVERY),
+            Self::LegacyProjectBinding => {
+                f.write_str(super::trusted_authority::LEGACY_PROJECT_RECOVERY)
+            }
             Self::DecisionUntrusted(why) => {
                 write!(f, "the attempt's Threads decision is not trusted: {why}")
             }
@@ -116,7 +118,7 @@ impl LaunchRefusal {
         match self {
             // The pinned envelope cannot run here as the binding requires.
             Self::NotScoped | Self::Admission(_) => AuthorityProfileErrorCode::RuntimeDowngrade,
-            Self::BindingMismatch(_) | Self::ProjectMismatch => {
+            Self::BindingMismatch(_) | Self::ProjectMismatch | Self::LegacyProjectBinding => {
                 AuthorityProfileErrorCode::BindingMismatch
             }
             Self::DecisionUntrusted(_) => AuthorityProfileErrorCode::AuthenticationUnverifiable,
@@ -134,6 +136,7 @@ pub(crate) struct Authorized {
     pub scopes: Vec<Value>,
     /// What the gate holds for the attempt.
     pub held: Held,
+    checkout: crate::projects::ResolvedRoot,
 }
 
 /// The envelope a trusted launch runs under, and the scopes its signed
@@ -200,14 +203,26 @@ pub(crate) fn launch_scopes(
         .context("an execution binding serializes")
         .map_err(unavailable)?;
 
-    // 3. The project.
-    let project = launch
-        .project
-        .to_str()
-        .ok_or(LaunchRefusal::ProjectMismatch)?;
-    if binding["contextProjection"]["projectId"] != json!(opaque_id("project", project)) {
-        return Err(LaunchRefusal::ProjectMismatch);
+    // 3. Authenticate the enrolled checkout, even when sibling checkouts
+    // explicitly share a Project. Historical path hashes have no enrollment.
+    let context = &extension.execution_binding.context_projection;
+    let project_id = context.project_id.as_str();
+    let workspace_id = context.workspace_id.as_str();
+    let legacy = |id: &str, prefix: &str| {
+        id.strip_prefix(prefix).is_some_and(|hash| {
+            hash.len() == 32
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    };
+    if legacy(project_id, "project:") || legacy(workspace_id, "workspace:") {
+        return Err(LaunchRefusal::LegacyProjectBinding);
     }
+    let checkout = super::owner_grants::enrolled_checkout(conn, launch.project)
+        .map_err(unavailable)?
+        .filter(|root| root.project_id == project_id && root.workspace_id == workspace_id)
+        .ok_or(LaunchRefusal::ProjectMismatch)?;
 
     // 4. The decision.
     let untrusted = |why: String| LaunchRefusal::DecisionUntrusted(why);
@@ -228,6 +243,8 @@ pub(crate) fn launch_scopes(
         && request["execution"]["occurrence_id"] == binding["base"]["occurrenceId"]
         && request["execution"]["run_id"] == binding["base"]["runId"]
         && request["execution"]["attempt"] == binding["base"]["attemptNumber"]
+        && request["context"]["project_id"] == project_id
+        && request["context"]["workspace_id"] == workspace_id
         && request["replay"]["adoption_key"] == binding["base"]["adoptionKey"]
         && request["context"]["runtime"]["descriptor_digest"]
             == json!(format!("sha256:{}", envelope.descriptor_digest()));
@@ -265,17 +282,73 @@ pub(crate) fn launch_scopes(
         envelope,
         scopes,
         held,
+        checkout,
     })
+}
+
+pub(crate) struct PreparedWorkload {
+    pub prepared: Prepared,
+    pub startup: SpawnAuthorization,
+}
+
+/// Keeps the verified checkout and attempt until the daemon creates the child.
+pub(crate) struct SpawnAuthorization {
+    store_path: PathBuf,
+    project: PathBuf,
+    checkout: crate::projects::ResolvedRoot,
+    held: Held,
+}
+
+impl SpawnAuthorization {
+    pub(crate) fn spawn<T>(self, spawn: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+        use crate::api::RuntimeAuthorityLaunchRefused;
+
+        let refused =
+            |code, detail| anyhow::Error::new(RuntimeAuthorityLaunchRefused { code, detail });
+        let unavailable = |error: anyhow::Error| {
+            refused(
+                AuthorityProfileErrorCode::TrustedStateUnavailable,
+                format!("{error:#}"),
+            )
+        };
+        let mut conn = crate::store::open_store(&self.store_path).map_err(unavailable)?;
+        // Check the path before reserving the store writer. The scoped reader
+        // retains the actual directory handle admitted against this identity.
+        if super::owner_grants::enrolled_checkout(&conn, &self.project)
+            .map_err(unavailable)?
+            .as_ref()
+            != Some(&self.checkout)
+        {
+            let mismatch = LaunchRefusal::ProjectMismatch;
+            return Err(refused(mismatch.code(), mismatch.to_string()));
+        }
+        // Relocation, cancellation and revocation use this same SQLite writer.
+        // Recheck after acquiring it, and hold it through synchronous OS spawn.
+        let reservation = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("failed to reserve the store for scoped workload startup")
+            .map_err(unavailable)?;
+        if let Err(withdrawal) =
+            store_gate::authorized(&reservation, &self.held, Utc::now()).map_err(unavailable)?
+        {
+            return Err(refused(withdrawal.code, withdrawal.why.to_owned()));
+        }
+        let result = spawn();
+        // No data changed. Drop rolls back on every exit, including spawn
+        // errors, before the daemon publishes the handle or delivers a prompt.
+        drop(reservation);
+        result
+    }
 }
 
 /// Admits and prepares one trusted launch under its decision's scopes. The
 /// service's operations run under a [`StoreGate`] that holds what the launch
 /// verified: no other gate can be supplied.
-pub(crate) fn prepare(
+pub(crate) fn prepare_for_spawn(
     conn: &Connection,
     launch: &ScopedLaunch<'_>,
     now: DateTime<Utc>,
-) -> Result<Prepared, LaunchRefusal> {
+) -> Result<PreparedWorkload, LaunchRefusal> {
     prepare_gated(conn, launch, now, |authorized| {
         let service = authorized
             .envelope
@@ -291,6 +364,15 @@ pub(crate) fn prepare(
     })
 }
 
+#[cfg(test)]
+pub(crate) fn prepare(
+    conn: &Connection,
+    launch: &ScopedLaunch<'_>,
+    now: DateTime<Utc>,
+) -> Result<Prepared, LaunchRefusal> {
+    prepare_for_spawn(conn, launch, now).map(|workload| workload.prepared)
+}
+
 /// [`prepare`] with the gate `gate` builds, so tests can pause it.
 #[cfg(test)]
 pub(crate) fn prepare_with_gate(
@@ -299,7 +381,7 @@ pub(crate) fn prepare_with_gate(
     now: DateTime<Utc>,
     gate: impl FnOnce(&Authorized) -> anyhow::Result<Box<dyn Gate>>,
 ) -> Result<Prepared, LaunchRefusal> {
-    prepare_gated(conn, launch, now, gate)
+    prepare_gated(conn, launch, now, gate).map(|workload| workload.prepared)
 }
 
 fn prepare_gated(
@@ -307,11 +389,11 @@ fn prepare_gated(
     launch: &ScopedLaunch<'_>,
     now: DateTime<Utc>,
     gate: impl FnOnce(&Authorized) -> anyhow::Result<Box<dyn Gate>>,
-) -> Result<Prepared, LaunchRefusal> {
+) -> Result<PreparedWorkload, LaunchRefusal> {
     let authorized = launch_scopes(conn, launch, now)?;
     let gate =
         gate(&authorized).map_err(|error| LaunchRefusal::Unavailable(format!("{error:#}")))?;
-    admission::prepare(
+    let prepared = admission::prepare(
         admission::Request {
             coven_home: launch.coven_home,
             envelope: authorized.envelope,
@@ -319,12 +401,35 @@ fn prepare_gated(
             relay: launch.relay,
             scopes: &authorized.scopes,
             project: launch.project,
+            checkout: &authorized.checkout,
             owner_home: launch.owner_home,
             deadline: launch.deadline,
         },
         gate,
     )
-    .map_err(LaunchRefusal::Admission)
+    .map_err(|error| match error {
+        AdmissionError::ProjectMismatch
+        | AdmissionError::Grant(
+            super::scoped_read::Refusal::RootMoved | super::scoped_read::Refusal::RootUnbound,
+        ) => LaunchRefusal::ProjectMismatch,
+        error => LaunchRefusal::Admission(error),
+    })?;
+    // Admission probes the harness and opens the channel. A retirement that
+    // committed during this work must also refuse before handing back a launch.
+    if !store_gate::enrollment_active(conn, &authorized.held)
+        .map_err(|error| LaunchRefusal::Unavailable(format!("{error:#}")))?
+    {
+        return Err(LaunchRefusal::ProjectMismatch);
+    }
+    Ok(PreparedWorkload {
+        prepared,
+        startup: SpawnAuthorization {
+            store_path: crate::api::store_path(launch.coven_home),
+            project: launch.project.to_owned(),
+            checkout: authorized.checkout,
+            held: authorized.held,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -399,6 +504,7 @@ pub(crate) mod test_support {
             fs::write(project.join("notes/today.md"), GRANTED).unwrap();
             fs::write(project.join("note.txt"), SIBLING).unwrap();
             fs::write(outside.join("secret.md"), "outside the project").unwrap();
+            crate::projects::create(&home.conn, "Notes project", &project).unwrap();
             credential::store(home.path(), "sk-ant-test-capture-only").unwrap();
             let program = scratch.path().join("bin/claude");
             fs::create_dir_all(program.parent().unwrap()).unwrap();
@@ -931,6 +1037,204 @@ mod tests {
             prepare(&fixture.home.conn, &fixture.launch(&inside), Utc::now()),
             Err(LaunchRefusal::ProjectMismatch)
         ));
+    }
+
+    #[test]
+    fn signed_workspace_rejects_a_sibling_in_the_same_project_and_retirement_closes_the_channel() {
+        let (fixture, _, launch) = dispatched();
+        let conn = &fixture.home.conn;
+        let original = crate::projects::resolve_root(conn, &fixture.project)
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch.projection.project_id.as_str(), original.project_id);
+        assert_eq!(
+            launch.projection.workspace_id.as_str(),
+            original.workspace_id
+        );
+        crate::projects::bind(conn, &original.project_id, &fixture.outside).unwrap();
+        let mut sibling = launch.clone();
+        sibling.cwd = fixture.outside.to_str().unwrap().to_owned();
+        assert!(matches!(
+            prepare(conn, &fixture.launch(&sibling), Utc::now()),
+            Err(LaunchRefusal::ProjectMismatch)
+        ));
+
+        let prepared = prepare(conn, &fixture.launch(&launch), Utc::now()).unwrap();
+        // The directory itself is unchanged. Only the owner's registry
+        // transaction retires the grant held by this already-open channel.
+        crate::projects::relocate(
+            conn,
+            &original.project_id,
+            &original.workspace_id,
+            &fixture.project,
+        )
+        .unwrap();
+        assert!(matches!(
+            prepare(conn, &fixture.launch(&launch), Utc::now()),
+            Err(LaunchRefusal::ProjectMismatch)
+        ));
+        let result = read_through(prepared, &[read("notes/today.md")]);
+        assert_eq!(refused(&result[0]).as_deref(), Some("attempt_closed"));
+    }
+
+    #[test]
+    fn replacement_between_lookup_and_the_actual_reader_open_refuses_admission() {
+        let (fixture, _, launch) = dispatched();
+        let outcome = prepare_with_gate(
+            &fixture.home.conn,
+            &fixture.launch(&launch),
+            Utc::now(),
+            |authorized| {
+                std::fs::rename(
+                    &fixture.project,
+                    fixture.project.with_file_name("previous-checkout"),
+                )?;
+                std::fs::create_dir(&fixture.project)?;
+                Ok(Box::new(StoreGate::open(
+                    fixture.home.path(),
+                    authorized.held.clone(),
+                    std::time::Duration::from_secs(1),
+                    None,
+                )?))
+            },
+        );
+        assert!(matches!(outcome, Err(LaunchRefusal::ProjectMismatch)));
+    }
+
+    #[test]
+    fn workload_spawn_excludes_relocation_until_the_process_exists() {
+        use std::process::{Command, Stdio};
+
+        let (fixture, _, launch) = dispatched();
+        let conn = &fixture.home.conn;
+        let prepare = || prepare_for_spawn(conn, &fixture.launch(&launch), Utc::now()).unwrap();
+        let relocate = || {
+            crate::projects::relocate(
+                conn,
+                launch.projection.project_id.as_str(),
+                launch.projection.workspace_id.as_str(),
+                &fixture.project,
+            )
+        };
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let failed = prepare();
+        let error = failed
+            .startup
+            .spawn(|| {
+                Command::new(fixture.project.join("absent-harness"))
+                    .spawn()
+                    .map_err(Into::into)
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // A failed OS spawn releases its writer immediately.
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+
+        let workload = prepare();
+        let mut child = workload
+            .startup
+            .spawn(|| {
+                let child = Command::new("/bin/cat").stdin(Stdio::piped()).spawn()?;
+                // A competing writer on another connection cannot commit even
+                // after fork/exec, until the spawn result is handed back.
+                let Err(crate::projects::ProjectError::Store(error)) = relocate() else {
+                    panic!("relocation must wait for the workload spawn result");
+                };
+                assert_eq!(
+                    error
+                        .downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                Ok(child)
+            })
+            .unwrap();
+        relocate().expect("relocation can commit while the child is alive");
+        assert!(child.try_wait().unwrap().is_none());
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn stop_committed_after_preparation_refuses_before_workload_spawn() {
+        let (fixture, run, launch) = dispatched();
+        let conn = &fixture.home.conn;
+        let workload = prepare_for_spawn(conn, &fixture.launch(&launch), Utc::now()).unwrap();
+        crate::automations::runner::claim_stop_fence(
+            conn,
+            &run,
+            &launch.id,
+            "timeout",
+            None,
+            None,
+            Utc::now(),
+        )
+        .unwrap();
+        let error = workload
+            .startup
+            .spawn::<()>(|| panic!("a stopped workload cannot start"))
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::api::RuntimeAuthorityLaunchRefused>()
+                .unwrap()
+                .code,
+            AuthorityProfileErrorCode::FenceStale
+        );
+    }
+
+    #[test]
+    fn retirement_while_preparing_the_same_directory_refuses_before_handoff() {
+        let (fixture, _, launch) = dispatched();
+        let conn = &fixture.home.conn;
+        let outcome = prepare_with_gate(conn, &fixture.launch(&launch), Utc::now(), |authorized| {
+            let checkout = &authorized.checkout;
+            crate::projects::relocate(
+                conn,
+                &checkout.project_id,
+                &checkout.workspace_id,
+                &fixture.project,
+            )?;
+            Ok(Box::new(StoreGate::open(
+                fixture.home.path(),
+                authorized.held.clone(),
+                std::time::Duration::from_secs(1),
+                None,
+            )?))
+        });
+        assert!(matches!(outcome, Err(LaunchRefusal::ProjectMismatch)));
+    }
+
+    #[test]
+    fn the_runner_records_recovery_without_signing_for_an_unenrolled_checkout() {
+        let fixture = Fixture::new();
+        fixture.create_in(
+            "notes",
+            r0(vec![scope("notes/today.md", false)]),
+            "ACTIVE",
+            fixture.outside.to_str().unwrap(),
+        );
+        let occurrence = fixture.schedule("notes");
+        let (report, runtime) = fixture.dispatch_pass();
+        assert!(report.dispatched.is_empty() && runtime.launched.lock().unwrap().is_empty());
+        assert_eq!(fixture.threads_rows(), (0, 0, 0));
+        let reason: String = fixture
+            .home
+            .conn
+            .query_row(
+                "SELECT failure_reason FROM automation_occurrences WHERE id = ?1",
+                [&occurrence],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            reason.contains(super::super::trusted_authority::PROJECT_RECOVERY),
+            "{reason}"
+        );
+        assert!(!reason.contains(fixture.outside.to_str().unwrap()));
     }
 
     /// The routine `notes`, dispatched, and the launch its runtime received.

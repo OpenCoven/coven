@@ -324,10 +324,12 @@ pub(super) fn parent_context(
         TimeDelta::minutes(5),
     )?
     .map_err(|_| denied())?;
-    if binding["contextProjection"]["projectId"]
-        != super::super::trusted_authority::opaque_id("project", cwd)
-        || binding["contextProjection"]["workspaceId"]
-            != super::super::trusted_authority::opaque_id("workspace", cwd)
+    // The parent must have been issued for the checkout this activation
+    // still names: the same Project and the same live enrollment.
+    let checkout =
+        owner_grants::granted_checkout(conn, &owner.grant, Path::new(cwd))?.ok_or_else(denied)?;
+    if binding["contextProjection"]["projectId"] != checkout.project_id
+        || binding["contextProjection"]["workspaceId"] != checkout.workspace_id
         || binding["principal"]["principalId"] != owner.principal_id
         || binding["familiar"]["familiarRootId"] != familiar.root.root_id
         || familiar.head.status != "active"

@@ -19,6 +19,16 @@ pub struct DaemonHttpResponse {
     pub body: Vec<u8>,
 }
 
+impl DaemonHttpResponse {
+    /// Decode a successful response or return the daemon's structured error.
+    pub fn into_json<T: DeserializeOwned>(self) -> Result<T, ClientError> {
+        if !(200..300).contains(&self.status) {
+            return Err(daemon_error(self.status, self.body)?);
+        }
+        serde_json::from_slice(&self.body).map_err(ClientError::InvalidJson)
+    }
+}
+
 pub struct DaemonClient {
     endpoint: DaemonEndpoint,
     negotiated: Option<NegotiatedDaemon>,
@@ -180,6 +190,51 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// Read one page in Project ID order. Pass the returned cursor unchanged.
+    pub fn list_projects(
+        &mut self,
+        limit: u16,
+        cursor: Option<&str>,
+    ) -> Result<crate::projects::ProjectPage, ClientError> {
+        if !(1..=100).contains(&limit) {
+            return Err(ClientError::InvalidRouteParameter("limit"));
+        }
+        let mut path = format!("/api/v1/projects?limit={limit}");
+        if let Some(cursor) = cursor {
+            validate_project_segment(cursor)?;
+            path.push_str("&cursor=");
+            path.push_str(cursor);
+        }
+        self.project_request("GET", &path, None)
+    }
+
+    pub fn get_project(&mut self, id: &str) -> Result<crate::projects::ProjectRecord, ClientError> {
+        validate_project_segment(id)?;
+        self.project_request("GET", &format!("/api/v1/projects/{id}"), None)
+    }
+
+    /// Resolve a source-tagged reference. An unmapped Cave reference still belongs to Cave.
+    pub fn resolve_project(
+        &mut self,
+        reference: &crate::projects::ProjectRef,
+    ) -> Result<Option<crate::projects::ProjectRecord>, ClientError> {
+        let body = serde_json::to_vec(reference).map_err(ClientError::InvalidJson)?;
+        self.project_request("POST", "/api/v1/projects/lookup", Some(&body))
+    }
+
+    fn project_request<T: DeserializeOwned>(
+        &mut self,
+        method: &'static str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<T, ClientError> {
+        self.ensure_health()?;
+        let missing = (!self.capabilities()?.projects_v1).then_some("projectsV1");
+        self.reject_missing_capability(missing)?;
+        let response = self.send_bound(method, path, body)?;
+        self.decode(response)
+    }
+
     /// Dispatch one typed host operation after authenticating the local daemon and
     /// negotiating hostSync. A run ticket keeps peer transfer latency off the IPC deadline.
     pub fn host(&mut self, operation: crate::host::HostOperation) -> Result<Value, ClientError> {
@@ -314,10 +369,11 @@ impl DaemonClient {
     }
 
     fn decode<T: DeserializeOwned>(&self, response: HttpResponse) -> Result<T, ClientError> {
-        if !(200..300).contains(&response.status) {
-            return Err(daemon_error(response.status, response.body)?);
+        DaemonHttpResponse {
+            status: response.status,
+            body: response.body,
         }
-        serde_json::from_slice(&response.body).map_err(ClientError::InvalidJson)
+        .into_json()
     }
 }
 
@@ -349,6 +405,18 @@ fn daemon_error(status: u16, body: Vec<u8>) -> Result<ClientError, ClientError> 
             details: error.get("details").cloned().unwrap_or(Value::Null),
         },
     })
+}
+
+fn validate_project_segment(value: &str) -> Result<(), ClientError> {
+    if value.len() > 256
+        || !value.starts_with("project:")
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-'))
+    {
+        return Err(ClientError::InvalidRouteParameter("projectId"));
+    }
+    Ok(())
 }
 
 fn read_path(endpoint: &ReadEndpoint) -> Result<String, ClientError> {

@@ -22,6 +22,7 @@ mod http;
 #[cfg(unix)]
 mod lifecycle;
 mod models;
+pub mod projects;
 #[cfg(windows)]
 mod status;
 #[cfg(any(windows, test))]

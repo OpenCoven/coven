@@ -213,19 +213,87 @@ fn the_args_only_path_refuses_a_scoped_envelope() {
 }
 
 #[test]
+fn relocation_committed_after_preparation_refuses_the_actual_workload_spawn() {
+    let fixture = Fixture::new();
+    fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
+    let (_, dispatched) = fixture.dispatch("notes");
+    let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
+        .with_scoped_harness(fixture.program.clone());
+    let launch = SessionLaunch {
+        id: dispatched.id,
+        project_root: dispatched.cwd.clone(),
+        cwd: dispatched.cwd,
+        harness: dispatched.harness,
+        model: None,
+        launch_mode: crate::harness::HarnessLaunchMode::NonInteractive,
+        launch_policy: None,
+        prompt: "Read the notes.".to_owned(),
+        title: "notes".to_owned(),
+        conversation: None,
+        conversation_id: None,
+        familiar_id: None,
+        caller_familiar_id: None,
+    };
+    let workload = runtime
+        .prepare_scoped_launch(&launch, &dispatched.projection)
+        .unwrap();
+    let launch_dir = workload.prepared.cwd.clone();
+    crate::projects::relocate(
+        &fixture.home.conn,
+        dispatched.projection.project_id.as_str(),
+        dispatched.projection.workspace_id.as_str(),
+        &fixture.project,
+    )
+    .unwrap();
+    let error = runtime
+        .launch_session_with_envelope(
+            &launch,
+            None,
+            None,
+            true,
+            Some(EnvelopeLaunch::Scoped(Box::new(workload))),
+        )
+        .unwrap_err();
+    let refusal = error
+        .downcast_ref::<crate::api::RuntimeAuthorityLaunchRefused>()
+        .unwrap();
+    assert_eq!(
+        refusal.code,
+        crate::automations::contract::authority::AuthorityProfileErrorCode::BindingMismatch
+    );
+    assert_eq!(
+        refusal.detail,
+        crate::automations::trusted_authority::PROJECT_RECOVERY
+    );
+    assert!(runtime.sessions.lock().unwrap().is_empty());
+    assert!(!launch_dir.exists());
+}
+
+#[test]
 fn a_launch_refused_after_consumption_records_its_profile_code() {
     let fixture = Fixture::new();
-    // A project inside COVEN_HOME passes dispatch, but admission refuses it
-    // (`root_protected`) only once the decision is consumed.
-    let inside = fixture.home.path().join("inside");
-    fs::create_dir_all(inside.join("notes")).unwrap();
-    fs::write(inside.join("notes/today.md"), GRANTED).unwrap();
-    fixture.create_in(
-        "notes",
-        r0(vec![scope("notes/today.md", false)]),
-        "ACTIVE",
-        inside.to_str().unwrap(),
-    );
+    // The installed version can change after dispatch checks it. The second
+    // probe during launch admission must reject that change after consumption.
+    fs::write(
+        &fixture.program,
+        r#"#!/bin/sh
+case "$1" in
+    --version)
+        if test -f "$0.probed"; then
+            echo '0.0.1 (Claude Code)'
+        else
+            : > "$0.probed"
+            echo '2.1.305 (Claude Code)'
+        fi
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    // The fixture pinned the stand-in it wrote; this one replaces it.
+    crate::automations::scoped_read::admission::pin_harness_for_test(&fixture.program);
+    fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
     let occurrence = fixture.schedule("notes");
     let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
         .with_scoped_harness(fixture.program.clone());

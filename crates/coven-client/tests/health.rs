@@ -660,6 +660,27 @@ fn host_operations_send_the_selected_castle_and_poll_on_the_same_route() {
 
 #[cfg(unix)]
 #[test]
+fn old_daemon_refuses_project_reads_before_transmission() {
+    let home = TestHome::new();
+    let server = serve_responses(
+        &home.path,
+        vec![
+            ("/api/v1/health".into(), 200, HEALTH.into()),
+            ("<peer-check>".into(), 0, String::new()),
+        ],
+    );
+    let mut client = DaemonClient::new(DaemonEndpoint::discover(&home.path).unwrap());
+    assert!(matches!(
+        client.list_projects(10, None),
+        Err(ClientError::CapabilityUnavailable {
+            capability: "projectsV1"
+        })
+    ));
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn old_daemon_refuses_host_operation_before_transmission() {
     let home = TestHome::new();
     let server = serve_responses(

@@ -534,6 +534,8 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
         ",
     )
     .context("failed to initialize Coven store schema")?;
+    conn.execute_batch(crate::projects::SCHEMA_SQL)
+        .context("failed to initialize Project registry schema")?;
     // The per-familiar surface baseline manifest is idempotent. The Ward audit
     // ledger ran before this transaction because legacy migration SQL owns its
     // own transaction.

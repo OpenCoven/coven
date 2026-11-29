@@ -4520,7 +4520,9 @@ fn windows_file_identity(path: &Path) -> Result<(u64, [u8; 16])> {
 }
 
 #[cfg(windows)]
-fn windows_file_identity_from_open_file(file: &std::fs::File) -> Result<(u64, [u8; 16])> {
+pub(crate) fn windows_file_identity_from_open_file(
+    file: &std::fs::File,
+) -> Result<(u64, [u8; 16])> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,

@@ -361,7 +361,26 @@ struct PersistLaunchContext<'a> {
 pub(crate) const AUTHORITY_REFUSAL_PREFIX: &str = "automation authority refused dispatch: ";
 
 fn authority_refusal(error: &AuthorityProfileError) -> String {
-    format!("{AUTHORITY_REFUSAL_PREFIX}{}", error.code().as_str())
+    recorded_authority_refusal(error.code(), error.message())
+}
+
+fn recorded_authority_refusal(code: AuthorityProfileErrorCode, detail: &str) -> String {
+    use super::trusted_authority::{
+        LEGACY_PROJECT_RECOVERY, MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY,
+    };
+    // Persist only known, path-free recovery instructions. Every other
+    // diagnostic continues to expose just its profile code.
+    let prefix = format!("{AUTHORITY_REFUSAL_PREFIX}{}", code.as_str());
+    if code == AuthorityProfileErrorCode::BindingMismatch
+        && matches!(
+            detail,
+            PROJECT_RECOVERY | MISSION_PROJECT_RECOVERY | LEGACY_PROJECT_RECOVERY
+        )
+    {
+        format!("{prefix}: {detail}")
+    } else {
+        prefix
+    }
 }
 
 fn authority_binding_matches_request(
@@ -1574,7 +1593,7 @@ fn dispatch_occurrence_with_clock(
             // consumed is recorded under its profile code, as a refusal
             // before launch is.
             let reason = match error.downcast_ref::<crate::api::RuntimeAuthorityLaunchRefused>() {
-                Some(refused) => format!("{AUTHORITY_REFUSAL_PREFIX}{}", refused.code.as_str()),
+                Some(refused) => recorded_authority_refusal(refused.code, &refused.detail),
                 None => format!("{error:#}"),
             };
             let failure_class = classify_preownership_failure(&error);
@@ -2727,8 +2746,8 @@ fn dispatch_claimed_occurrences_inner(
                 break;
             }
             Err(reason) => {
-                // A Runtime Authority refusal names only its profile code,
-                // so it is recorded; any other reason stays in the report.
+                // Authority refusals contain a profile code and, for checkout
+                // recovery, fixed instructions. Other reasons stay in the report.
                 let recorded = if reason.starts_with(AUTHORITY_REFUSAL_PREFIX) {
                     format!("dispatch failed before runtime ownership: {reason}")
                 } else {
