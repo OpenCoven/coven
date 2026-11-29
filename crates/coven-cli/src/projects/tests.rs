@@ -370,6 +370,26 @@ fn byte_bounded_pages_resume_at_the_first_record_that_would_not_fit() -> anyhow:
 }
 
 #[test]
+fn a_project_cannot_enclose_an_owner_or_daemon_home() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let filesystem = f.scratch.path().ancestors().last().unwrap();
+    for root in [filesystem, f.scratch.path(), f.db.parent().unwrap()] {
+        assert!(matches!(
+            create(&f.conn, "Too broad", root),
+            Err(ProjectError::Invalid(_))
+        ));
+    }
+    if let Some(owner) = dirs_next::home_dir() {
+        assert!(matches!(
+            create(&f.conn, "Owner home", &owner),
+            Err(ProjectError::Invalid(_))
+        ));
+    }
+    assert!(list(&f.conn, 1, None)?.projects.is_empty());
+    Ok(())
+}
+
+#[test]
 fn simultaneous_relocations_can_consume_an_enrollment_only_once() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     let original = f.directory("checkout")?;

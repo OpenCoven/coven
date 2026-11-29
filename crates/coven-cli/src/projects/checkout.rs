@@ -71,7 +71,7 @@ impl Checkout {
         let identity = fingerprint(&directory)?;
         // Use object identity for protected directories as well. This prevents
         // a case alias or a symlink to a protected directory from enrolling it.
-        check_protected(conn, &canonical)?;
+        check_protected(conn, &canonical, &directory)?;
         Ok(Some(Self {
             path: path.to_owned(),
             identity,
@@ -79,16 +79,24 @@ impl Checkout {
     }
 }
 
-fn check_protected(conn: &Connection, root: &Path) -> Result<()> {
+fn check_protected(conn: &Connection, root: &Path, directory: &File) -> Result<()> {
+    if root.parent().is_none() {
+        return Err(ProjectError::Invalid(
+            "a filesystem root cannot be enrolled as a Project checkout",
+        ));
+    }
+    let root_number = file_number(directory)?;
     let mut protected = Vec::new();
     if let Some(store_home) = conn
         .path()
         .filter(|path| !path.is_empty())
         .and_then(|path| Path::new(path).parent())
     {
+        refuse_enclosing_home(&root_number, store_home)?;
         protected.push(store_home.to_owned());
     }
     if let Some(home) = dirs_next::home_dir() {
+        refuse_enclosing_home(&root_number, &home)?;
         protected.extend(
             crate::project::OWNER_PROTECTED
                 .iter()
@@ -96,6 +104,24 @@ fn check_protected(conn: &Connection, root: &Path) -> Result<()> {
         );
     }
     guard_directory_ancestors(root, protected)
+}
+
+// A checkout may live under the owner's home, but it cannot be the home
+// itself or an ancestor that encloses the home or the daemon's state.
+fn refuse_enclosing_home(root_number: &[u8], home: &Path) -> Result<()> {
+    let unavailable =
+        |_| ProjectError::Invalid("the protected home directory could not be verified");
+    let home = crate::project::canonical_project_root(home).map_err(unavailable)?;
+    for path in home.ancestors() {
+        let metadata = fs::metadata(path)
+            .map_err(|_| ProjectError::Invalid("a protected ancestor could not be verified"))?;
+        if directory_number(path, &metadata)? == root_number {
+            return Err(ProjectError::Invalid(
+                "a Project checkout cannot enclose the owner or daemon home",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn guard_directory_ancestors(root: &Path, protected: Vec<PathBuf>) -> Result<()> {
