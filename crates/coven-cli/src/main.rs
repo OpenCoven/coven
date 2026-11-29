@@ -6152,10 +6152,13 @@ fn run_session(
             .unwrap_or_else(|| source.id.clone())
     });
 
+    // Held until this process exits, so a later start sees this run as live.
+    let mut _fresh_owner = None;
     let engine_claim = if selected_harness.id == engine::ENGINE_HARNESS_ID {
         if let Some(engine_session_id) = resume_group_id.as_deref() {
             run_budget::state::start(
                 &conn,
+                &coven_home,
                 &record,
                 engine_session_id,
                 max_turns.is_some(),
@@ -6163,7 +6166,7 @@ fn run_session(
             )?
         } else {
             if budget_engine.is_some() {
-                run_budget::state::start_fresh(&conn, &record)?;
+                _fresh_owner = Some(run_budget::state::start_fresh(&conn, &coven_home, &record)?);
             } else {
                 store::insert_session(&conn, &record)?;
             }
@@ -6264,18 +6267,23 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
-        let stream_conversation_hint = if is_resume {
-            harness::ConversationHint::Resume {
-                id: resume_group_id
-                    .as_ref()
-                    .expect("resume group exists")
-                    .clone(),
-            }
-        } else {
-            harness::ConversationHint::Init {
-                id: record.id.clone(),
-            }
-        };
+        let stream_conversation_hint =
+            if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
+                harness::ConversationHint::Init {
+                    id: claim.engine_session_id.clone(),
+                }
+            } else if is_resume {
+                harness::ConversationHint::Resume {
+                    id: resume_group_id
+                        .as_ref()
+                        .expect("resume group exists")
+                        .clone(),
+                }
+            } else {
+                harness::ConversationHint::Init {
+                    id: record.id.clone(),
+                }
+            };
         let familiar_for_args = spec
             .as_ref()
             .filter(|s| s.system_prompt_flag.is_some())
