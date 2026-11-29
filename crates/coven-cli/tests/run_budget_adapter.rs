@@ -109,7 +109,11 @@ if sys.argv[1:] == ['--run-budget-capabilities']:
  print(os.environ.get('TEST_BUDGET_CAPS','{}')); sys.exit(0)
 pathlib.Path('argv.json').write_text(json.dumps(sys.argv[1:]))
 limit = int(sys.argv[sys.argv.index('--max-turns')+1]) if '--max-turns' in sys.argv else 10
-print(json.dumps({'type':'system','subtype':'init','session_id':'engine-session','run_budget_version':1,'turn_budget':{'max_turns':limit,'source':'explicit'}}),flush=True)
+sid = 'engine-session'
+if os.environ.get('TEST_ECHO_SESSION'):
+ for flag in ('--session-id','--resume'):
+  if flag in sys.argv: sid = sys.argv[sys.argv.index(flag)+1]
+print(json.dumps({'type':'system','subtype':'init','session_id':sid,'run_budget_version':1,'turn_budget':{'max_turns':limit,'source':'explicit'}}),flush=True)
 print(json.dumps({'type':'text_delta','text':'fixture output'}),flush=True)
 if os.environ.get('TEST_RESULT_GATE'):
  pathlib.Path('ready').touch()
@@ -117,7 +121,7 @@ if os.environ.get('TEST_RESULT_GATE'):
  while not pathlib.Path('release').exists():
   if time.monotonic()>deadline:sys.exit(64)
   time.sleep(.01)
-normal = {'type':'result','subtype':'success','is_error':False,'session_id':'engine-session','run_budget_version':1,'num_turns':1,'turn_budget':{'max_turns':limit,'source':'explicit','consumed':1},'continuation':{'session_id':'engine-session','resumable':True}}
+normal = {'type':'result','subtype':'success','is_error':False,'session_id':sid,'run_budget_version':1,'num_turns':1,'turn_budget':{'max_turns':limit,'source':'explicit','consumed':1},'continuation':{'session_id':sid,'resumable':True}}
 print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))
 sys.exit(int(os.environ.get('TEST_ENGINE_EXIT','0')))
 "#).unwrap();
@@ -315,9 +319,129 @@ fn a_fresh_budgeted_history_is_pending_before_other_aliases_can_resume_it() {
     let _settled = child.wait_with_output().unwrap();
     assert!(!resumed.status.success(), "{resumed:?}");
     assert!(
-        String::from_utf8_lossy(&resumed.stderr).contains("not confirmed saved"),
+        String::from_utf8_lossy(&resumed.stderr)
+            .contains("Another run of this engine history is still running"),
         "{resumed:?}"
     );
+}
+
+/// Runs `coven run coven-code <args>` with a result that waits, then ends
+/// `coven` with `signal` before any receipt: SIGTERM is Stop on Unix, SIGKILL
+/// stands in for the job kill that stops a run on Windows. Returns the
+/// ledger id from the first frame.
+fn end_a_run_without_a_receipt(f: &Fixture, args: &[&str], signal: i32) -> String {
+    use std::io::{BufRead, BufReader};
+    let mut child = f
+        .command()
+        .env("TEST_RESULT_GATE", "1")
+        .env("TEST_ECHO_SESSION", "1")
+        .args(["run", "coven-code", "--max-turns", "12", "--stream-json"])
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_serialized()
+        .unwrap();
+    let mut first = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let ready = f.0.path().join("ready");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // SAFETY: signals a child this test spawned and has not yet reaped.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+    let ended = child.wait_with_output().unwrap();
+    assert!(!ended.status.success(), "{ended:?}");
+    // Lets an engine orphaned by SIGKILL exit; its result has no reader.
+    fs::write(f.0.path().join("release"), "").unwrap();
+    let _ = fs::remove_file(f.0.path().join("ready"));
+    let init: Value = serde_json::from_str(&first).unwrap();
+    init["session_id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_run_that_ended_without_a_receipt_leaves_its_history_continuable() {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let f = Fixture::new();
+        let first = f
+            .command()
+            .args([
+                "run",
+                "coven-code",
+                "--max-turns",
+                "12",
+                "--stream-json",
+                "--",
+                "first",
+            ])
+            .output_serialized()
+            .unwrap();
+        assert!(first.status.success(), "{first:?}");
+        let values = frames(&first);
+        let older = values.last().unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        end_a_run_without_a_receipt(&f, &["--continue", &older, "--", "stopped"], signal);
+        let _ = fs::remove_file(f.0.path().join("release"));
+        let store = f.0.path().join("state").join("coven.sqlite3");
+        let count = |sql: &str| -> i64 {
+            rusqlite::Connection::open(&store)
+                .unwrap()
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap()
+        };
+        let pending = "SELECT COUNT(*) FROM engine_continuations
+            WHERE engine_session_id = 'engine-session' AND resumable = 0";
+        assert_eq!(
+            count(pending),
+            1,
+            "signal {signal}: the stopped run left its reservation"
+        );
+        for (attempt, budget) in [(1, true), (2, false)] {
+            let _ = fs::remove_file(f.0.path().join("argv.json"));
+            let mut next = f.command();
+            next.args(["run", "coven-code", "--continue", &older]);
+            if budget {
+                next.args(["--max-turns", "12", "--stream-json"]);
+            }
+            let next = next
+                .args(["--", "after the stop"])
+                .output_serialized()
+                .unwrap();
+            assert!(
+                next.status.success(),
+                "signal {signal}, attempt {attempt}: {next:?}"
+            );
+            assert!(
+                f.0.path().join("argv.json").exists(),
+                "signal {signal}, attempt {attempt}: the engine never ran"
+            );
+        }
+        let recovered = "SELECT COUNT(*) FROM events WHERE kind = 'engine_continuation_recovered'";
+        assert_eq!(
+            count(recovered),
+            1,
+            "signal {signal}: only the first start recovers"
+        );
+        let running = "SELECT COUNT(*) FROM sessions WHERE status = 'running'";
+        assert_eq!(
+            count(running),
+            0,
+            "signal {signal}: a killed owner is left running"
+        );
+        assert_eq!(
+            count(pending),
+            0,
+            "signal {signal}: the later runs confirmed their saves"
+        );
+    }
 }
 
 #[test]
@@ -809,5 +933,44 @@ fn budget_probe_is_bound_to_the_executable_that_launches_work() {
             selected.is_none(),
             "An unsupported replacement must fail before work: {out:?}"
         );
+    }
+}
+
+#[test]
+fn a_history_stopped_before_any_receipt_starts_again_under_its_own_id() {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let f = Fixture::new();
+        // The first message is stopped, then so is the first retry.
+        let ledger = end_a_run_without_a_receipt(&f, &["--", "first"], signal);
+        fs::remove_file(f.0.path().join("release")).unwrap();
+        end_a_run_without_a_receipt(&f, &["--continue", &ledger, "--", "retry"], signal);
+        fs::remove_file(f.0.path().join("release")).unwrap();
+        for (attempt, flag) in [(1, "--session-id"), (2, "--resume")] {
+            let next = f
+                .command()
+                .env("TEST_ECHO_SESSION", "1")
+                .args(["run", "coven-code", "--continue", &ledger])
+                .args([
+                    "--max-turns",
+                    "12",
+                    "--stream-json",
+                    "--",
+                    "after the stops",
+                ])
+                .output_serialized()
+                .unwrap();
+            assert!(
+                next.status.success(),
+                "signal {signal}, attempt {attempt}: {next:?}"
+            );
+            let args = f.args();
+            let at = args
+                .iter()
+                .position(|arg| arg == flag)
+                .unwrap_or_else(|| panic!("signal {signal}, attempt {attempt}: {args:?}"));
+            assert_eq!(args[at + 1], ledger, "signal {signal}, attempt {attempt}");
+            let receipt = frames(&next).pop().unwrap();
+            assert_eq!(receipt["continuation"]["resumable"], true, "{receipt}");
+        }
     }
 }
