@@ -8,6 +8,8 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
+use rand::rngs::OsRng;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
@@ -1606,8 +1608,11 @@ mod tests {
         ));
         assert_eq!(manager.pending.lock().unwrap().len(), 1);
 
+        let mut next_pairing_nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut next_pairing_nonce);
+
         let next = manager
-            .begin_pairing([9; 32], Utc::now() + Duration::minutes(5))
+            .begin_pairing(next_pairing_nonce, Utc::now() + Duration::minutes(5))
             .unwrap();
 
         assert_eq!(manager.pending.lock().unwrap().len(), 1);
