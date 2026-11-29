@@ -35,6 +35,17 @@ pub(crate) const EXIT_OUTCOME_UNKNOWN: i32 = 3;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum MissionsCommand {
+    /// Read the store principal through authenticated owner IPC.
+    Owner {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open one mission's retained and verified Markdown report.
+    Report {
+        mission_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Submit one mission from a JSON payload; `--json -` reads standard input")]
     Submit {
         /// The submit payload: a file path, or `-` for standard input.
@@ -97,11 +108,51 @@ impl fmt::Display for MissionsExit {
 
 impl std::error::Error for MissionsExit {}
 
-pub(crate) fn run(command: MissionsCommand) -> Result<()> {
+pub(crate) fn run(command: MissionsCommand, expected_principal: Option<String>) -> Result<()> {
     let home = crate::paths::coven_home_dir()?;
-    let mut daemon = Daemon::connect(&home)?;
+    let mut daemon = Daemon::connect(&home, expected_principal)?;
     let stdout = &mut io::stdout().lock();
     match command {
+        MissionsCommand::Owner { json } => {
+            let body = json!({"action": crate::automations::missions::OWNER_ACTION});
+            let owner = daemon.read_action(body, "")?;
+            if json {
+                writeln!(stdout, "{owner}")?;
+            } else {
+                writeln!(
+                    stdout,
+                    "{}",
+                    owner["principalId"].as_str().context("missing owner")?
+                )?;
+            }
+            Ok(())
+        }
+        MissionsCommand::Report { mission_id, json } => {
+            if daemon.expected.is_none() {
+                bail!("a report needs --expected-principal");
+            }
+            let body = json!({"action": crate::automations::missions::REPORT_ACTION,"missionId":mission_id});
+            let result = daemon
+                .read_action(body, &mission_id)
+                .map_err(|e| read_failed(e, json, stdout))?;
+            if result["missionId"] != mission_id
+                || result["principalId"].as_str() != daemon.expected.as_deref()
+            {
+                bail!("report identity mismatch");
+            }
+            if json {
+                writeln!(stdout, "{result}")?;
+            } else {
+                writeln!(
+                    stdout,
+                    "{}",
+                    result["content"]
+                        .as_str()
+                        .context("missing report content")?
+                )?;
+            }
+            Ok(())
+        }
         MissionsCommand::Submit {
             json,
             adoption_key,
@@ -157,20 +208,33 @@ pub(crate) fn run(command: MissionsCommand) -> Result<()> {
 }
 
 /// The running daemon, reached over its owner-only transport.
-struct Daemon(DaemonClient);
+struct Daemon {
+    client: DaemonClient,
+    expected: Option<String>,
+}
 
 impl Daemon {
-    fn connect(home: &Path) -> Result<Self> {
+    fn connect(home: &Path, expected: Option<String>) -> Result<Self> {
         let endpoint = DaemonEndpoint::discover(home).map_err(|error| {
             anyhow!(
                 "no running Coven daemon was found ({error}); start it with `coven daemon start`"
             )
         })?;
-        Ok(Self(DaemonClient::new(endpoint)))
+        Ok(Self {
+            client: DaemonClient::new(endpoint),
+            expected,
+        })
     }
 
     fn send(&mut self, body: &Value) -> Delivery {
-        match self.0.request_json("POST", ACTIONS_PATH, Some(body)) {
+        let mut request = body.clone();
+        if let Some(owner) = &self.expected {
+            request["expectedPrincipalId"] = json!(owner);
+        }
+        match self
+            .client
+            .request_json("POST", ACTIONS_PATH, Some(&request))
+        {
             Ok(response) => Delivery::Answered {
                 status: response.status,
                 body: response.body,
@@ -180,10 +244,39 @@ impl Daemon {
         }
     }
 
+    fn read_action(&mut self, body: Value, id: &str) -> Result<Value> {
+        match self.send(&body) {
+            Delivery::Answered {
+                status,
+                body: bytes,
+            } => {
+                let wrapper: Value = serde_json::from_slice(&bytes)?;
+                if wrapper["action"] != body["action"] {
+                    bail!("unexpected daemon action");
+                }
+                if status != 200 || wrapper["ok"] != true {
+                    let error = wrapper
+                        .get("error")
+                        .filter(|e| e["code"].is_string())
+                        .context("untyped read refusal")?;
+                    bail!(MissionRefused {
+                        mission_id: id.to_owned(),
+                        error: error.clone()
+                    });
+                }
+                wrapper
+                    .get("result")
+                    .cloned()
+                    .context("missing action result")
+            }
+            Delivery::NotSent(e) | Delivery::Unknown(e) => Err(anyhow!(e)),
+        }
+    }
+
     /// The envelopes the daemon's capability catalog advertises for missions.
     fn envelopes(&mut self) -> Result<Value> {
         let response = self
-            .0
+            .client
             .request_json("GET", CAPABILITIES_PATH, None)
             .map_err(|error| anyhow!(error).context("failed to read the daemon's capabilities"))?;
         catalog_envelopes(response.status, &response.body)

@@ -61,6 +61,8 @@ use super::scoped_read::R0_READ_POLICY;
 use crate::api::SessionRuntime;
 
 pub const SUBMIT_ACTION: &str = "coven.automations.mission.submit.v1";
+pub const OWNER_ACTION: &str = "coven.automations.mission.owner.v1";
+pub const REPORT_ACTION: &str = "coven.automations.mission.report.v1";
 pub const GET_ACTION: &str = "coven.automations.mission.get.v1";
 pub const CANCEL_ACTION: &str = "coven.automations.mission.cancel.v1";
 const SUBMIT_COMMAND: &str = "mission.submit.v1";
@@ -662,12 +664,126 @@ fn nothing_to_cancel(view: Value) -> ErrorEnvelope {
     .with_details(BTreeMap::from([("mission".to_owned(), view)]))
 }
 
+/// The principal comes from the current store behind the authenticated owner socket.
+pub(crate) fn checked_owner(
+    conn: &Connection,
+    authority: CommandAuthority,
+    expected: Option<&Value>,
+) -> Result<String, ErrorEnvelope> {
+    if authority != CommandAuthority::OwnerLocal {
+        return Err(typed_error(
+            ErrorCode::AuthorityRequired,
+            "Owner-local IPC is required.",
+        ));
+    }
+    let inaccessible = || typed_error(ErrorCode::Internal, "Cannot read the owner identity.");
+    if let Some(expected) = expected {
+        let principal =
+            super::owner_grants::read_owner_principal_id(conn).map_err(|_| inaccessible())?;
+        return principal
+            .filter(|p| expected.as_str() == Some(p.as_str()))
+            .ok_or_else(|| {
+                typed_error(
+                    ErrorCode::AuthorityRequired,
+                    "The reviewed owner store has changed.",
+                )
+            });
+    }
+    super::owner_grants::owner_principal_id(conn, &iso(Utc::now())).map_err(|_| inaccessible())
+}
+
+pub(crate) fn execute_mission_owner(
+    conn: &Connection,
+    authority: CommandAuthority,
+) -> Result<MissionExecution, String> {
+    Ok(match checked_owner(conn, authority, None) {
+        Ok(principal_id) => MissionExecution::Success {
+            payload: json!({"principalId":principal_id,"ownerFenceVersion":1}),
+            replayed: false,
+        },
+        Err(error) => MissionExecution::Rejected(error),
+    })
+}
+
+/// Read the mission and its source event under the same owner and SQLite snapshot.
+pub(crate) fn execute_mission_report(
+    conn: &Connection,
+    authority: CommandAuthority,
+    body: &Value,
+) -> Result<MissionExecution, String> {
+    if body.as_object().is_none_or(|object| {
+        object.keys().any(|key| {
+            !matches!(key.as_str(), "missionId" | "expectedPrincipalId")
+                && !ROUTING_KEYS.contains(&key.as_str())
+        })
+    }) {
+        return Ok(MissionExecution::Rejected(typed_error(
+            ErrorCode::ValidationFailed,
+            "A report read accepts only the mission id and reviewed owner.",
+        )));
+    }
+    let Some(expected) = body.get("expectedPrincipalId").filter(|v| v.is_string()) else {
+        return Ok(MissionExecution::Rejected(typed_error(
+            ErrorCode::ValidationFailed,
+            "A reviewed owner is required.",
+        )));
+    };
+    let principal = match checked_owner(conn, authority, Some(expected)) {
+        Ok(value) => value,
+        Err(error) => return Ok(MissionExecution::Rejected(error)),
+    };
+    let Some(id) = body["missionId"]
+        .as_str()
+        .filter(|id| MissionId::new((*id).to_string()).is_ok())
+    else {
+        return Ok(MissionExecution::Rejected(typed_error(
+            ErrorCode::ValidationFailed,
+            "Invalid mission id.",
+        )));
+    };
+    let missing = || {
+        MissionExecution::Rejected(typed_error(
+            ErrorCode::NotFound,
+            "No retained report is available for this mission.",
+        ))
+    };
+    let txn = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .map_err(|e| e.to_string())?;
+    let mut report_content = None;
+    let Some(view) = mission_view_in(&txn, id, Some(&mut report_content))? else {
+        return Ok(missing());
+    };
+    if view
+        .pointer("/principal/principalId")
+        .and_then(Value::as_str)
+        != Some(&principal)
+        || view["state"] != "completed"
+    {
+        return Ok(missing());
+    }
+    let Some(artifact) = view.pointer("/result/artifacts/0") else {
+        return Ok(missing());
+    };
+    let Some(text) = report_content else {
+        return Ok(missing());
+    };
+    Ok(MissionExecution::Success {
+        payload: json!({"missionId":id,"principalId":principal,"artifact":artifact,"content":text}),
+        replayed: false,
+    })
+}
+
 /// Executes one `mission.get.v1` read: the mission's current view.
 pub fn execute_mission_get(
     conn: &Connection,
     authority: CommandAuthority,
     body: &Value,
 ) -> Result<MissionExecution, String> {
+    if let Some(expected) = body.get("expectedPrincipalId") {
+        if let Err(error) = checked_owner(conn, authority, Some(expected)) {
+            return Ok(MissionExecution::Rejected(error));
+        }
+    }
     let not_found = |mission_id: &str| {
         Ok(MissionExecution::Rejected(typed_error(
             ErrorCode::NotFound,
@@ -675,9 +791,11 @@ pub fn execute_mission_get(
         )))
     };
     if let Some(extra) = body.as_object().and_then(|object| {
-        object
-            .keys()
-            .find(|key| key.as_str() != "missionId" && !ROUTING_KEYS.contains(&key.as_str()))
+        object.keys().find(|key| {
+            key.as_str() != "missionId"
+                && key.as_str() != "expectedPrincipalId"
+                && !ROUTING_KEYS.contains(&key.as_str())
+        })
     }) {
         return Ok(MissionExecution::Rejected(typed_error(
             ErrorCode::ValidationFailed,
@@ -1113,18 +1231,22 @@ fn active_mission_in_scope(conn: &Connection, root_id: &str, cwd: &str) -> Resul
 /// no such mission. Reuse a caller's transaction when it is already active.
 pub(crate) fn mission_view(conn: &Connection, mission_id: &str) -> Result<Option<Value>, String> {
     if !conn.is_autocommit() {
-        return mission_view_in(conn, mission_id);
+        return mission_view_in(conn, mission_id, None);
     }
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
         .map_err(|error| format!("failed to begin the mission view: {error}"))?;
-    let view = mission_view_in(&transaction, mission_id)?;
+    let view = mission_view_in(&transaction, mission_id, None)?;
     transaction
         .commit()
         .map_err(|error| format!("failed to finish the mission view: {error}"))?;
     Ok(view)
 }
 
-fn mission_view_in(conn: &Connection, mission_id: &str) -> Result<Option<Value>, String> {
+fn mission_view_in(
+    conn: &Connection,
+    mission_id: &str,
+    report_content: Option<&mut Option<String>>,
+) -> Result<Option<Value>, String> {
     let row = conn
         .query_row(
             "SELECT mission.occurrence_id, mission.principal_id, mission.familiar_root_id,
@@ -1305,6 +1427,19 @@ fn mission_view_in(conn: &Connection, mission_id: &str) -> Result<Option<Value>,
     }
     if terminal {
         view["result"] = terminal_result(observed.as_ref(), state, &settled_at)?;
+        // terminal_result validates the signed digest and UTF-8 byte bound before
+        // projecting an artifact. Hand back only that same snapshot's verified bytes.
+        if let Some(destination) = report_content {
+            if view.pointer("/result/artifacts/0").is_some()
+                && view.pointer("/result/observation").and_then(Value::as_str) == Some("complete")
+            {
+                *destination = observed
+                    .as_ref()
+                    .and_then(|o| o.result_event.as_ref())
+                    .and_then(|event| event["result"].as_str())
+                    .map(str::to_owned);
+            }
+        }
     }
     Ok(Some(view))
 }

@@ -273,6 +273,12 @@ mission reports the usage its result event carries and no artifact. M0
 produces no patch: `outputTarget` stays refused until a writable envelope
 exists.
 
+### Owner-bound CLI reads
+
+The owner-only `coven missions owner --json` action returns the daemon store's `principalId` and `ownerFenceVersion: 1`. Pass that reviewed identity as `--expected-principal ID` on submit, get, watch and cancel. The daemon verifies the identity on the same request before looking up a mission, adopting a command or performing an action. A changed store returns `AUTHORITY_REQUIRED`, including when the requested mission is absent there. Existing clients may omit the flag on these commands.
+
+`coven missions report MISSION_ID --expected-principal ID --json` reads the owner-only terminal report. A successful reply contains `missionId`, `principalId`, the verified `artifact` metadata, and its Markdown `content`. The daemon obtains the session from the stored mission. It uses one database snapshot to identify the authorized owner, retained terminal event and corresponding metadata. Complete observation, the recorded JCS SHA-256 digest and the UTF-8 byte bound apply before disclosure. A report whose retained event is absent, changed or unavailable returns `NOT_FOUND`. Ordinary mission reads still report mission state separately.
+
 ## Fail-closed rules
 
 1. A principal comes only from the transport. A body field never grants
