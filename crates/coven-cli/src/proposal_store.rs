@@ -262,6 +262,21 @@ fn pending_proposal_usage(
     Ok(usage)
 }
 
+pub(crate) fn validate_replay_capacity(conn: &rusqlite::Connection, incoming: usize) -> Result<()> {
+    let (count, bytes): (i64, i64) = conn.query_row(
+        "SELECT count(*), coalesce(sum(length(envelope)),0) FROM coven_window_replay",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    validate_quota(
+        PendingProposalUsage {
+            count: count.try_into()?,
+            bytes: bytes.try_into()?,
+        },
+        incoming.try_into()?,
+    )
+}
+
 fn validate_quota(usage: PendingProposalUsage, incoming_bytes: u64) -> Result<()> {
     let attempted_count = usage.count.saturating_add(1);
     if attempted_count > MAX_PENDING_PROPOSALS {
@@ -338,6 +353,21 @@ pub(crate) fn publish_new(coven_home: &Path, path: &Path, body: &[u8]) -> Result
     let usage = pending_proposal_usage(&pending_dir, None)?;
     validate_quota(usage, u64::try_from(body.len()).unwrap_or(u64::MAX))?;
     write_atomic(path, body)
+}
+
+/// Publish a recovery copy without replacing an entry which appeared while
+/// the snapshot was being checked. A partial write never becomes pending.
+pub(crate) fn restore_missing(coven_home: &Path, path: &Path, body: &[u8]) -> Result<()> {
+    let dir = coven_home.join("pending");
+    anyhow::ensure!(path.parent() == Some(dir.as_path()));
+    let _guard = ProposalStoreLock::acquire(&dir)?;
+    let usage = pending_proposal_usage(&dir, None)?;
+    validate_quota(usage, body.len() as u64)?;
+    let mut stage = tempfile::NamedTempFile::new_in(&dir)?;
+    stage.write_all(body)?;
+    stage.as_file().sync_all()?;
+    stage.persist_noclobber(path)?;
+    crate::durable_fs::sync_parent(path)
 }
 
 pub(crate) fn replace_existing(path: &Path, body: &[u8]) -> Result<()> {

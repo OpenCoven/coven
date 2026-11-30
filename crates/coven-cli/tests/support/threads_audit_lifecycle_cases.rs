@@ -100,9 +100,23 @@ fn metadata_inventory(root: &Path) -> Result<Vec<Value>> {
 
 fn state(fixture: &ThreadsFixture) -> Result<Value> {
     let database = fixture.coven_home.join("coven.sqlite3");
+    let conn = fixture.store()?;
+    let mut stmt = conn.prepare("SELECT proposal_id, submission_id, envelope, visibility_interrupted FROM coven_window_replay ORDER BY proposal_id")?;
+    let copies = stmt
+        .query_map([], |row| {
+            let body: Vec<u8> = row.get(2)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                hex_bytes(&Sha256::digest(body)),
+                row.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({
         "audit_rows": ward_audit_jsonl(&database)?,
         "audit_all_columns": all_audit_columns(fixture)?,
+        "window_replay_copies": copies,
         "schema": sqlite_schema(&database)?,
         "pending": inventory(&fixture.coven_home.join("pending"))?,
         "workspace": inventory(&fixture.workspace)?,
@@ -267,7 +281,12 @@ fn corrupt_case(name: &str, corruption: Corruption) -> Result<()> {
                 fs::write(&claim, "not a valid proposal")?;
             }
             Corruption::ExpiredClaimName => fs::rename(&pending, &claim)?,
-            Corruption::Orphan => fs::remove_file(&pending)?,
+            Corruption::Orphan => {
+                // A pre-recovery producer left only audit metadata. Model the
+                // absence of a retained envelope before checking legacy holds.
+                fixture.store()?.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id])?;
+                fs::remove_file(&pending)?;
+            }
             Corruption::ApplyIntent => {
                 fs::rename(&pending, &claim)?;
                 // Explicit corrupt-history injection, not a daemon-created
@@ -320,6 +339,11 @@ fn corrupt_case(name: &str, corruption: Corruption) -> Result<()> {
         fixture.restart_daemon()?;
         tick_scheduler(fixture, capability)?;
         census(fixture, &id, "second-restart", after)?;
+        if !matches!(corruption, Corruption::Orphan) {
+            let detail =
+                fixture.request("GET", &format!("/api/v1/threads/proposals/{id}"), None)?;
+            anyhow::ensure!(detail.status == 404, "{detail:?}");
+        }
         anyhow::ensure!(
             state(fixture)? == recovered_state,
             "second restart changed unresolved authority/effects"
@@ -460,6 +484,9 @@ fn audit_lifecycle_real_crash_left_claim_replays_or_stays_unresolved() -> Result
                 fixture.restart_daemon()?;
                 tick_scheduler(fixture, capability)?;
                 census(fixture, &id, "real-claim-second-restart", expected)?;
+                let detail =
+                    fixture.request("GET", &format!("/api/v1/threads/proposals/{id}"), None)?;
+                anyhow::ensure!(detail.status == 404, "{detail:?}");
                 anyhow::ensure!(
                     state(fixture)? == recovered,
                     "second replay changed authority/effects"
@@ -469,4 +496,152 @@ fn audit_lifecycle_real_crash_left_claim_replays_or_stays_unresolved() -> Result
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn lost_window_envelope_remains_vetoable_before_deadline() -> Result<()> {
+    run_lifecycle_journey("lost-window-owner-veto", |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(&pending)?;
+        census(fixture, &id, "missing", "orphaned_opening")?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        let listing = fixture.request("GET", "/api/v1/threads/proposals", None)?;
+        anyhow::ensure!(
+            listing.body["proposals"]
+                .as_array()
+                .context("proposal list")?
+                .iter()
+                .any(|p| p["proposalId"] == id),
+            "owner cannot see the opened proposal after its pending file disappeared"
+        );
+        let payload = proposal_decision_payload(fixture, &id, "Owner veto after restart")?;
+        let reply = fixture.request(
+            "POST",
+            &format!("/api/v1/threads/proposals/{id}/reject"),
+            Some(&payload),
+        )?;
+        anyhow::ensure!(reply.status == 200, "{reply:?}");
+        for label in ["restart-one", "restart-two"] {
+            fixture.restart_daemon()?;
+            advance_clock_to_offset(fixture, capability, 7200)?;
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(fixture, &id, "proposal_vetoed", "vetoed", Value::Null)?;
+            census(fixture, &id, label, "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
+            );
+            let applies: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='apply_audit'",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(applies == 0);
+            let retained: bool = fixture.store()?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM coven_window_replay WHERE proposal_id=?1)",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(!retained, "terminal retained staged contents");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn lost_window_never_uses_elapsed_time_as_write_authority() -> Result<()> {
+    for (case, past_deadline, corrupt) in [
+        ("restored-without-veto", false, false),
+        ("lost-after-deadline", true, false),
+        ("wrong-replay-bytes", false, true),
+    ] {
+        run_lifecycle_journey(case, |fixture, capability| {
+            let (id, pending) = open(fixture, capability)?;
+            if past_deadline {
+                advance_clock_to_offset(fixture, capability, 3601)?;
+            }
+            fixture.stop_daemon()?;
+            let original = fs::read(&pending)?;
+            fs::remove_file(&pending)?;
+            let saved: Vec<u8> = fixture.store()?.query_row(
+                "SELECT r.envelope FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
+                 WHERE r.proposal_id=?1 AND a.proposal_id=?1 AND a.event_type='proposal_submitted'
+                   AND json_extract(a.detail,'$.windowReplayV1')=?2",
+                rusqlite::params![id,hex_bytes(&Sha256::digest(&original))], |r| r.get(0))?;
+            anyhow::ensure!(saved == original);
+            if corrupt {
+                // Valid JSON with the wrong bytes must fail the receipt digest.
+                let mut altered = original;
+                altered.push(b' ');
+                fixture.store()?.execute(
+                    "UPDATE coven_window_replay SET envelope=?1 WHERE proposal_id=?2",
+                    rusqlite::params![altered, id],
+                )?;
+            }
+            fixture.start_daemon()?;
+            let review =
+                fixture.request("GET", &format!("/api/v1/threads/proposals/{id}"), None)?;
+            let restored = !corrupt;
+            anyhow::ensure!(
+                review.status == if restored { 200 } else { 404 },
+                "{review:?}"
+            );
+            if restored {
+                anyhow::ensure!(fs::read(&pending)? == saved);
+                anyhow::ensure!(
+                    review.body["proposal"]["automaticSettlementBlockedReason"]
+                        == "proposal-window-visibility-interrupted"
+                );
+            }
+            advance_clock_to_offset(fixture, capability, 7200)?;
+            for label in ["first-restart", "second-restart"] {
+                fixture.restart_daemon()?;
+                tick_scheduler(fixture, capability)?;
+                tick_scheduler(fixture, capability)?;
+                let w = census(
+                    fixture,
+                    &id,
+                    label,
+                    if restored {
+                        "open_unverified"
+                    } else {
+                        "orphaned_opening"
+                    },
+                )?;
+                anyhow::ensure!(
+                    w["terminalRows"] == json!([]) && w["applyIntentRows"] == json!([])
+                );
+                anyhow::ensure!(
+                    fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
+                );
+                let applies: i64 = fixture.store()?.query_row("SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='apply_audit'", [&id], |r| r.get(0))?;
+                anyhow::ensure!(applies == 0);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn recovered_window_records_deadline_replay_divergence_once() -> Result<()> {
+    run_lifecycle_journey("recovered-deadline-divergence", |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(pending)?;
+        let changed = format!("{FORMAT_BEFORE} ");
+        fs::write(fixture.workspace.join(FORMAT_PATH), &changed)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for label in ["deadline", "repeat"] {
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+            census(fixture, &id, label, "typed_terminal_recorded")?;
+            anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == changed);
+            fixture.restart_daemon()?;
+        }
+        Ok(())
+    })
 }

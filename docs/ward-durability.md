@@ -34,6 +34,12 @@ COMMIT may have succeeded even when its following directory barrier failed.
 A reported barrier failure never means that a preceding rename or commit did
 not happen. Retained intent/claims and terminal evidence drive reconciliation.
 
+For new scheduled veto windows, the daemon commits a private copy of the exact staged envelope in `coven_window_replay` in the same FULL transaction as the submission receipt. The receipt's `windowReplayV1` field binds the copy by SHA-256. The private copies share the pending store's count and byte limits as a separate storage budget. Committing a terminal row releases the corresponding copy. A pre-upgrade submission without the versioned binding stays on its original recovery path.
+
+The scheduler and the owner listing, detail, and veto routes can restore the bound bytes for an opened proposal whose pending file disappeared. It verifies the original submission and opening, checks for competing claims, quarantined artifacts, reservations, apply evidence and prior terminals, and durably records the interruption before publishing the file. The owner can veto through the usual revision-checked route before the original deadline. The restored proposal view carries `automaticSettlementBlockedReason` with value `proposal-window-visibility-interrupted`. The original timestamps alone cannot establish how long the proposal was reachable. After the original deadline and minimum visibility interval, the scheduler checks for replay failures. The decision path repeats its authoritative checks and can record a typed rejection when replay fails. A matching replay leaves the proposal on hold across restarts because the interruption precludes automatic approval. The audit census continues to inspect state read-only.
+
+Older daemons do not understand the new receipt detail and can quarantine outstanding versioned windows after downgrade. Finish or retain those histories with the producing version before rollback.
+
 Direct (non-proposal) Ward writes sync installed targets, then commit their
 Gate-4 audit rows and any applied protected baseline advances in one FULL
 transaction, followed by the checked database-directory barrier, before

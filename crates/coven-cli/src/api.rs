@@ -3,6 +3,7 @@ mod proposal_decision_origin;
 mod proposal_document;
 mod proposal_preflight;
 mod proposal_revision;
+mod window_recovery;
 #[cfg(test)]
 use crate::proposal_store::read_scheduler_cursor;
 use crate::proposal_store::{scheduler_candidate_batch, write_scheduler_cursor};
@@ -7734,6 +7735,21 @@ fn threads_proposals_response(
     };
 
     let pending_dir = coven_home.join("pending");
+    let recovery_store = store_path(coven_home);
+    let conn = recovery_store
+        .try_exists()?
+        .then(|| store::open_store(&recovery_store))
+        .transpose()?;
+    if let Some(conn) = &conn {
+        // Ordinary inspection of a live proposal must not wait behind a
+        // decision. Recheck all evidence under the write lock only on loss.
+        if !window_recovery::missing_windows(coven_home, conn, id)?.is_empty() {
+            let _guard = ward_write_audit_lock()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
+            window_recovery::restore_for_review(coven_home, conn, id)?;
+        }
+    }
     crate::proposal_store::reconcile_invalid_active_names(coven_home)?;
     let entries = match fs::read_dir(&pending_dir) {
         Ok(entries) => entries,
@@ -7903,6 +7919,12 @@ fn threads_proposals_response(
             "proposalRevision": document.revision()?,
             "probeSummary": probe_summary,
         });
+        if let Some(conn) = &conn {
+            if window_recovery::visibility_interrupted(conn, &proposal.id.to_string())? {
+                view["automaticSettlementBlockedReason"] =
+                    json!("proposal-window-visibility-interrupted");
+            }
+        }
         if let Some(reason) = probe_evidence_degraded {
             view.as_object_mut()
                 .expect("proposal view is always a JSON object")
@@ -8901,6 +8923,16 @@ fn decide_threads_proposal_inner(
                 "filesTouched": terminal.files_touched,
                 "idempotent": true,
             }),
+        );
+    }
+    if decision_actor == Some(OWNER_LOCAL_DECISION_ACTOR) && decision == "reject" {
+        window_recovery::restore_for_review(coven_home, &conn, Some(proposal_id))?;
+    }
+    let visibility_interrupted = window_recovery::visibility_interrupted(&conn, proposal_id)?;
+    if decision == "approve" && visibility_interrupted && decision_actor.is_some() {
+        return json_response(
+            409,
+            &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
         );
     }
     let mut effective_decision = decision;
@@ -10737,6 +10769,16 @@ fn decide_threads_proposal_inner(
         }
     }
 
+    // Replay can establish a rejection. A matching replay cannot establish
+    // continuous visibility during file loss or authorize a recovered write.
+    if visibility_interrupted {
+        claim.restore_pending(&document)?;
+        audit_reservation.finish()?;
+        return json_response(
+            409,
+            &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+        );
+    }
     if !ward::supports_atomic_approved_writes() {
         return json_response(
             409,
@@ -11567,7 +11609,10 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
             .lock()
             .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
         checkpoint(Phase::SchedulerAuditLockAcquired);
-        reconcile_scheduled_submission_reservations(coven_home)?
+        let deferred = reconcile_scheduled_submission_reservations(coven_home)?;
+        let conn = store::open_store(&store_path(coven_home))?;
+        window_recovery::restore_for_review(coven_home, &conn, None)?;
+        deferred
     };
     checkpoint(Phase::SchedulerReconcileReady);
     let candidates = scheduler_candidate_batch(coven_home)?;
@@ -11624,6 +11669,11 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         checkpoint(Phase::SchedulerDocumentReady);
         let conn = store::open_store(&store_path(coven_home))?;
         checkpoint(Phase::SchedulerStoreReady);
+        if window_recovery::visibility_interrupted(&conn, &document.pending().id.to_string())?
+            && !window_recovery::deadline_replay_can_reject(coven_home, &conn, &document, now)?
+        {
+            continue;
+        }
         let mut rejection_only = false;
         if document.scheduled().is_some()
             || PendingReviewKind::from_stored_value(document.review_kind.as_deref()).is_some()
@@ -12141,6 +12191,7 @@ fn reconcile_scheduled_submission_reservations_with_conn(
                 document.auto_regression_evidence,
                 recovery.familiar_id(),
                 recovery.weave_hash(),
+                recovery.window_replay_body(&raw),
             ) {
                 reservation.release_if_unneeded()?;
                 if !recoverable_submission_append_failure(&error) {
@@ -13063,6 +13114,31 @@ fn scheduled_submission_authority_inner(
             "scheduled proposal submission detail is invalid: {error}"
         ))
     })?;
+    if let Some(binding) = recorded_detail
+        .as_object_mut()
+        .and_then(|d| d.remove("windowReplayV1"))
+    {
+        if !binding
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || proposal.veto_deadline().is_none()
+        {
+            return Err(invalid_submission_authority(
+                "invalid window replay binding",
+            ));
+        }
+        let retained: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
+              WHERE r.proposal_id=?1 AND a.proposal_id=r.proposal_id AND a.event_type='proposal_submitted')",
+            [pending.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !retained {
+            return Err(invalid_submission_authority(
+                "missing bound window replay record",
+            ));
+        }
+    }
     if auto_regression_evidence.is_none()
         && !matches!(
             proposal.classification().approval_path,
@@ -15057,6 +15133,12 @@ fn append_proposal_decision_audit_with_probe_summary(
             ],
         )
         .context("appending proposal decision to ward_audit")?;
+        if terminal {
+            conn.execute(
+                "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+                [audit.proposal_id],
+            )?;
+        }
         Ok(())
     };
     if terminal {
@@ -44613,6 +44695,7 @@ tier = 0
                         document.auto_regression_evidence,
                         binding.familiar_id(),
                         binding.weave_hash(),
+                        None,
                     )?;
                 }
                 let receipt_count = staged.receipts(home)?;

@@ -837,6 +837,25 @@ fn stage_dual_evidence_with_window(
     Ok((path, document))
 }
 
+#[test]
+fn interrupted_window_submission_recovers_the_exact_bound_body() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let (pending, doc) = stage_dual_evidence_with_window(home, true, true)?;
+    assert!(doc.scheduled().unwrap().veto_deadline().is_some());
+    reconcile_scheduled_submission_reservations(home)?;
+    assert_dual_receipt(home, &doc)?;
+    let (body, digest): (Vec<u8>, String) = store::open_store(&store_path(home))?.query_row(
+        "SELECT r.envelope,json_extract(a.detail,'$.windowReplayV1') FROM coven_window_replay r
+         JOIN ward_audit a ON a.id=r.submission_id WHERE r.proposal_id=?1 AND a.proposal_id=?1",
+        [doc.pending().id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(body, std::fs::read(pending)?);
+    assert_eq!(crate::threads_gate::sha256_hex(&body), digest);
+    Ok(())
+}
+
 fn assert_dual_receipt(home: &Path, document: &ProposalEnvelopeDocument) -> Result<()> {
     let conn = store::open_store(&store_path(home))?;
     let id = document.pending().id.to_string();
