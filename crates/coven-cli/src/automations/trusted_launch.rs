@@ -404,6 +404,7 @@ pub(crate) mod test_support {
             fs::create_dir_all(program.parent().unwrap()).unwrap();
             fs::write(&program, "#!/bin/sh\necho '2.1.305 (Claude Code)'\n").unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+            super::admission::pin_harness_for_test(&program);
             home.register("adopt:ledger:register");
             Self {
                 home,
@@ -1125,6 +1126,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unadmitted_harness_binary_burns_no_decision() {
+        let fixture = Fixture::new();
+        std::fs::write(
+            &fixture.program,
+            "#!/bin/sh\n# Different bytes, same reported version.\necho '2.1.305 (Claude Code)'\n",
+        )
+        .unwrap();
+        refused_before_deciding(&fixture, fixture.runtime(), "binary identity");
+    }
+
+    #[test]
     fn an_unadmitted_harness_version_burns_no_decision() {
         let fixture = Fixture::new();
         std::fs::write(
@@ -1132,6 +1144,9 @@ mod tests {
             "#!/bin/sh\necho '2.1.306 (Claude Code)'\n",
         )
         .unwrap();
+        // This fixture deliberately admits the bytes of a different version
+        // so the version gate, rather than the binary gate, is exercised.
+        admission::pin_harness_for_test(&fixture.program);
         refused_before_deciding(&fixture, fixture.runtime(), "version");
     }
 
