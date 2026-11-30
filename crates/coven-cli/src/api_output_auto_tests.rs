@@ -856,6 +856,26 @@ fn interrupted_window_submission_recovers_the_exact_bound_body() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn missing_window_keeps_its_file_store_slot_for_owner_review() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let (pending, _) = stage_dual_evidence_with_window(home, false, true)?;
+    let original = std::fs::read(&pending)?;
+    std::fs::remove_file(&pending)?;
+    let dir = home.join("pending");
+    for i in 1..crate::proposal_store::MAX_PENDING_PROPOSALS {
+        std::fs::write(dir.join(format!("occupied-{i}.json")), b"{}")?;
+    }
+    let extra = dir.join("unrelated.json");
+    let error = crate::proposal_store::publish_new(home, &extra, b"{}").unwrap_err();
+    assert!(crate::proposal_store::quota_failure(&error).is_some());
+    assert!(!extra.exists());
+    crate::proposal_store::restore_missing(home, &pending, &original)?;
+    assert_eq!(std::fs::read(pending)?, original);
+    Ok(())
+}
+
 fn assert_dual_receipt(home: &Path, document: &ProposalEnvelopeDocument) -> Result<()> {
     let conn = store::open_store(&store_path(home))?;
     let id = document.pending().id.to_string();
@@ -1183,6 +1203,8 @@ fn output_auto_rejection_proof_refuses_corrupt_or_unbound_original_evidence() ->
         let copy = tempfile::tempdir()?;
         let conn = store::open_store(&store_path(copy.path()))?;
         let mut receipt = original_receipt.clone();
+        // This fixture copies the legacy audit-only proof into a fresh history.
+        receipt["detail"].as_object_mut().context("receipt detail")?.remove("windowReplayV1");
         let mut opening = original_opening.clone();
         match change {
             "auto-missing" => {

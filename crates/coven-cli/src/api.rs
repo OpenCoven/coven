@@ -39568,6 +39568,11 @@ tier = 0
             value["pending"]["id"] = json!(new_id);
             value["classification"]["proposal_id"] = json!(new_id);
             receipt["detail"]["classification"]["proposal_id"] = json!(new_id);
+            // This fixture copies the legacy audit-only proof into a fresh history.
+            receipt["detail"]
+                .as_object_mut()
+                .context("receipt detail")?
+                .remove("windowReplayV1");
             match change {
                 "valid" => {}
                 "receipt-missing" | "receipt-duplicate" | "opening-missing"
