@@ -382,9 +382,13 @@ fn audit_lifecycle_injected_unprovable_intent_is_not_an_apply() -> Result<()> {
 
 #[test]
 fn audit_lifecycle_real_crash_left_claim_replays_or_stays_unresolved() -> Result<()> {
-    for missing_ward in [false, true] {
+    for (case, missing_ward, partial) in [
+        ("audit-lifecycle-real-claim-missing-ward-false", false, false),
+        ("audit-lifecycle-real-claim-missing-ward-true", true, false),
+        ("audit-lifecycle-lost-claim-partial-target", false, true),
+    ] {
         run_lifecycle_journey(
-            &format!("audit-lifecycle-real-claim-missing-ward-{missing_ward}"),
+            case,
             |fixture, capability| {
                 let (id, pending) = open(fixture, capability)?;
                 arm_final_commit_pause(fixture, capability)?;
@@ -442,6 +446,12 @@ fn audit_lifecycle_real_crash_left_claim_replays_or_stays_unresolved() -> Result
                     .join("test-fixtures/threads-deterministic-clock");
                 fs::remove_file(clock.join("pause-final-commit"))?;
                 fs::remove_file(clock.join("pause-final-commit.reached"))?;
+                if partial {
+                    // Keep the genuine durable intent, lose the envelope, and
+                    // leave target bytes matching neither before nor after.
+                    fs::remove_file(&claim)?;
+                    fs::write(fixture.workspace.join(FORMAT_PATH), b"partial")?;
+                }
                 if missing_ward {
                     fs::remove_file(fixture.workspace.join("ward.toml"))?;
                 }
@@ -452,7 +462,13 @@ fn audit_lifecycle_real_crash_left_claim_replays_or_stays_unresolved() -> Result
                     !claim.exists(),
                     "restart left the stale active claim in place"
                 );
-                let expected = if missing_ward {
+                let expected = if partial {
+                    anyhow::ensure!(fs::read(fixture.workspace.join(FORMAT_PATH))? == b"partial");
+                    let observed = census(fixture, &id, "partial-target", "unprovable_apply")?;
+                    anyhow::ensure!(observed["terminalRows"] == json!([]));
+                    anyhow::ensure!(observed["applyIntentRows"].as_array().is_some_and(|r| r.len() == 1));
+                    "unprovable_apply"
+                } else if missing_ward {
                     anyhow::ensure!(
                         fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
                     );
