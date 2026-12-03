@@ -15,6 +15,7 @@ def main():
     parser.add_argument("--coven", type=Path, required=True)
     parser.add_argument("--psyche", type=Path, required=True)
     parser.add_argument("--previous-coven", type=Path, help="Earlier digest bridge to verify rollback reads")
+    parser.add_argument("--previous-psyche", type=Path, help="Earlier digest-only binary to verify negotiation")
     args = parser.parse_args()
     profile = runpy.run_path(str(args.profile.resolve(strict=True)))
     coven = args.coven.resolve(strict=True)
@@ -63,11 +64,19 @@ def main():
             with home.running():
                 assert home.action(home.lookup)["receipt"] == receipt
                 assert home.count() == 1
+        if args.previous_psyche:
+            home.coven = coven
+            legacy = args.previous_psyche.resolve(strict=True)
+            profile["write_private"](home.bridge / "integration.json", json.dumps(
+                {"executable": str(legacy), "executableSha256": profile["digest"](legacy)}))
+            with home.running():
+                assert home.action(query, 422) == "CAPABILITY_UNSUPPORTED"
+                assert home.action(home.dispatch)["result"] == result and home.count() == 1
         report = dict(execution=execution, stream=third["checkpoint"]["streamId"],
                       sequences=[page["checkpoint"]["sequence"] for page in (first, second, third)],
                       receipt=verified["receiptId"], hostCounts=counts,
                       expired="CURSOR_EXPIRED", foreign="ADOPTION_REPLAY_MISMATCH",
-                      reset="same_prefix", previousReader=bool(args.previous_coven),
+                      reset="same_prefix", previousReader=bool(args.previous_coven), legacyHost=bool(args.previous_psyche),
                       covenSha256=profile["digest"](coven), psycheSha256=profile["digest"](psyche))
         print(json.dumps(report, sort_keys=True))
 

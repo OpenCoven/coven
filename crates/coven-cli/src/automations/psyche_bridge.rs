@@ -216,7 +216,16 @@ fn run(
                 &execution_id,
                 limit,
                 reset,
-                |packet, query| exchange(home, packet, HostOperation::Events(query)),
+                |packet, query| {
+                    let capabilities = exchange(home, &Value::Null, HostOperation::Negotiate)?;
+                    if capabilities["eventProfile"] != events::PAGE_PROFILE {
+                        return Err(refused(
+                            ErrorCode::CapabilityUnsupported,
+                            "The installed Psyche does not advertise event pages v1.",
+                        ));
+                    }
+                    exchange(home, packet, HostOperation::Events(query))
+                },
             )
         }
         Command::Pin { profile, key_id } => {

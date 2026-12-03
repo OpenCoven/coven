@@ -2,6 +2,7 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+pub(super) const PAGE_PROFILE: &str = "psyche.automation.events.page.v1";
 const KINDS: [&str; 3] = ["reserved", "result_available", "receipt_verified"];
 const TABLE: &str = "coven_psyche_event_cursors_v1";
 const DDL: &str = "CREATE TABLE coven_psyche_event_cursors_v1 (
@@ -182,7 +183,7 @@ pub(super) fn poll(
     let query = json!({"profile":"psyche.automation.events.request.v1","executionId":execution,"cursor":resume,"limit":size});
     let page: Page = serde_json::from_value(exchange(&packet, &query)?)?;
     let end = usize::from(after) + page.events.len();
-    if page.profile != "psyche.automation.events.page.v1" {
+    if page.profile != PAGE_PROFILE {
         return Err(refused(
             ErrorCode::CapabilityUnsupported,
             "Unsupported event page version.",
