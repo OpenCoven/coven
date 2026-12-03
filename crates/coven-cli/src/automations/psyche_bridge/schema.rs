@@ -20,7 +20,7 @@ fn expected() -> Result<&'static [Form]> {
     let _ = FORMS.set(forms(&reference)?);
     Ok(FORMS.get().expect("canonical forms initialized"))
 }
-fn classify(conn: &Connection) -> Result<bool> {
+pub(super) fn installed(conn: &Connection) -> Result<bool> {
     let actual = forms(conn)?;
     if actual.is_empty() {
         return Ok(false);
@@ -32,16 +32,16 @@ fn classify(conn: &Connection) -> Result<bool> {
     Ok(true)
 }
 pub(crate) fn check_existing_schema(conn: &Connection) -> Result<()> {
-    classify(conn).map(|_| ())
+    installed(conn).map(|_| ())
 }
-pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
+pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     ensure!(
         !conn.is_autocommit(),
-        "Psyche schema creation requires the initialization transaction"
+        "Psyche schema creation requires the reservation transaction"
     );
-    if !classify(conn)? {
+    if !installed(conn)? {
         conn.execute_batch(super::SCHEMA)?;
-        ensure!(classify(conn)?, "missing Psyche schema");
+        ensure!(installed(conn)?, "missing Psyche schema");
     }
     Ok(())
 }

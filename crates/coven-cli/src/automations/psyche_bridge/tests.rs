@@ -56,7 +56,9 @@ fn authorized_host_result_and_receipt_survive_redelivery() {
     create(&home, project.path(), "ACTIVE");
     let key = "dispatch:digest:1";
     let run_command = |cmd| run(cmd, &home.conn, home.path(), host);
+    assert!(!schema::installed(&home.conn).unwrap());
     let initial = run_command(request(key)).unwrap();
+    assert!(schema::installed(&home.conn).unwrap());
     assert_eq!(run_command(request(key)).unwrap(), initial);
     let mut wrong = initial["result"].clone();
     wrong["executionId"] = json!("psyche-execution:01K6METTTA1HY0JWWPMAT8BPF0");
@@ -85,6 +87,7 @@ fn unavailable_authority_and_changed_file_do_not_publish_a_packet() {
         let key = "dispatch:digest:1";
         assert!(run(request(key), &home.conn, home.path(), host).is_err());
         assert!(packet(&home.conn, key).unwrap().is_none());
+        assert!(!schema::installed(&home.conn).unwrap());
         assert!(!home.path().join("observed").exists());
     }
 }
@@ -292,6 +295,40 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
 
 #[cfg(unix)]
 #[test]
+fn first_reservation_rolls_back_its_schema_with_the_attempt() {
+    let home = Home::new();
+    let key = "dispatch:first:rollback";
+    let lookup = command(
+        json!({"action":"coven.automations.psyche.lookup.v1","profile":PROFILE,"adoptionKey":key}),
+    );
+    let changes = home.conn.total_changes();
+    assert!(run(lookup, &home.conn, home.path(), host).is_err());
+    assert_eq!(home.conn.total_changes(), changes);
+    assert!(!schema::installed(&home.conn).unwrap());
+
+    home.register("register:digest:1");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(INPUT), "public").unwrap();
+    create(&home, project.path(), "ACTIVE");
+    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
+        reserve(&home.conn, home.path(), key, "digest", 1)?;
+        assert!(schema::installed(&home.conn)?);
+        assert!(packet(&home.conn, key)?.is_some());
+        bail!("injected failure before first commit")
+    });
+    assert_eq!(
+        failed.unwrap_err().to_string(),
+        "injected failure before first commit"
+    );
+    let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+    assert!(!schema::installed(&reopened).unwrap());
+    check_unclaimed_key(&reopened, key).unwrap();
+    assert!(!home.path().join("observed").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn postcommit_barrier_failure_withholds_dispatch_and_receipt_response() {
     fn fail_barrier(conn: &Connection) {
         conn.execute_batch("CREATE TEMP TRIGGER fail_bridge_barrier BEFORE INSERT ON store_meta WHEN NEW.key='ward_durability_barrier' BEGIN SELECT RAISE(ABORT,'injected postcommit barrier failure'); END;").unwrap();
@@ -364,6 +401,7 @@ fn partial_or_incompatible_adjunct_is_never_repaired_in_place() {
     }
     let conn = Connection::open_in_memory().unwrap();
     check_existing_schema(&conn).unwrap();
+    assert!(!schema::installed(&conn).unwrap());
     let tx = conn.unchecked_transaction().unwrap();
     ensure_schema(&tx).unwrap();
     ensure_schema(&tx).unwrap();

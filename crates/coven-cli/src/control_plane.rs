@@ -883,7 +883,7 @@ pub(crate) fn route_action_at(
                 ),
             }
         }
-        name if name.starts_with(crate::automations::psyche_bridge::PREFIX) => {
+        name if crate::automations::psyche_bridge::ACTIONS.contains(&name) => {
             match crate::automations::psyche_bridge::execute(&payload, conn, authority) {
                 Ok(result) => (
                     200,
@@ -3450,18 +3450,22 @@ mod tests {
         }
 
         // A versioned action is advertised only as an implemented command or
-        // a named read extension; nothing slips in outside the matrix.
+        // an explicit producer extension in its own negotiated profile.
         for action in advertised.iter().filter(|action| action.ends_with(".v1")) {
             let command = action.strip_prefix("coven.automations.").unwrap();
             assert!(
                 COMMAND_MATRIX.iter().any(|entry| entry.command == command
                     && entry.support == CommandSupport::Implemented)
                     || PRODUCER_READ_EXTENSIONS.contains(action)
+                    || crate::automations::psyche_bridge::ACTIONS.contains(action)
                     || *action == crate::automations::command_envelope::ACTION,
                 "{action} is advertised but absent from the command matrix"
             );
         }
-        for extension in PRODUCER_READ_EXTENSIONS {
+        for extension in PRODUCER_READ_EXTENSIONS
+            .iter()
+            .chain(crate::automations::psyche_bridge::ACTIONS)
+        {
             assert!(advertised.contains(extension), "{extension}");
         }
     }

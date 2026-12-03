@@ -30,9 +30,15 @@ use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
 mod host;
 mod schema;
-pub(crate) use schema::{check_existing_schema, ensure_schema};
+pub(crate) use schema::check_existing_schema;
+use schema::ensure_schema;
 
-pub(crate) const PREFIX: &str = "coven.automations.psyche.";
+pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.pin.v1",
+    "coven.automations.psyche.dispatch.v1",
+    "coven.automations.psyche.lookup.v1",
+    "coven.automations.psyche.settle.v1",
+];
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS automation_psyche_invocations_v1 (
     adoption_key TEXT PRIMARY KEY NOT NULL REFERENCES automation_attempts(adoption_key),
@@ -385,6 +391,9 @@ fn ensure_same(a: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 fn packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    if !schema::installed(conn)? {
+        return Ok(None);
+    }
     let text: Option<String> = conn
         .query_row(
             "SELECT packet FROM automation_psyche_invocations_v1 WHERE adoption_key=?1",
@@ -590,6 +599,7 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
         occurrences::mark_occurrence_running(conn, &occurrence, now).map_err(|e| anyhow!(e))?,
         "occurrence not claimed"
     );
+    ensure_schema(conn)?;
     conn.execute(
         "INSERT INTO automation_psyche_invocations_v1(adoption_key,attempt_id,packet) VALUES(?1,?2,?3)",
         params![key,attempt,serde_json::to_string(&packet)?],
