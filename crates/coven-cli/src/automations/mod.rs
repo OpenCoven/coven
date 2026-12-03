@@ -48,6 +48,7 @@ pub mod postcondition;
 // is their only reader, so the resolver has no production caller yet.
 #[allow(dead_code)]
 pub mod owner_grants;
+pub(crate) mod psyche_bridge;
 pub mod receipts;
 pub mod recovery;
 #[cfg(test)]
