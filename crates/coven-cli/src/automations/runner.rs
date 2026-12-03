@@ -1340,7 +1340,7 @@ fn dispatch_occurrence_with_clock(
     now: DateTime<Utc>,
     control: &mut DispatchControl<'_>,
 ) -> Result<DispatchAttempt, String> {
-    if definition.runtime == super::contract::psyche::RUNTIME {
+    if definition.declares_psyche_action() {
         return Err(
             "Psyche dispatch requires an owner-local negotiated bridge invocation".to_owned(),
         );

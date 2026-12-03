@@ -12,6 +12,7 @@ fn request(key: &str) -> Command {
         json!({"action":"coven.automations.psyche.dispatch.v1","profile":PROFILE,"automationId":"digest","expectedRevision":1,"adoptionKey":key}),
     )
 }
+#[cfg(unix)]
 fn settle_command(key: &str, result: &Value) -> Command {
     command(
         json!({"action":"coven.automations.psyche.settle.v1","profile":PROFILE,"adoptionKey":key,"result":result}),
@@ -19,10 +20,10 @@ fn settle_command(key: &str, result: &Value) -> Command {
 }
 fn host(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
     let file = home.join("observed");
-    if mode == HostOperation::Negotiate {
+    if matches!(mode, HostOperation::Negotiate) {
         return Ok(Value::Null);
     }
-    if mode == HostOperation::Adopt {
+    if matches!(mode, HostOperation::Adopt(_)) {
         let _entry = std::fs::File::create_new(&file)?;
         std::fs::write(
             &file,
@@ -45,6 +46,7 @@ fn create(home: &Home, project: &Path, status: &str) {
     );
     assert!(r.accepted, "{:?}", r.reason);
 }
+#[cfg(unix)]
 #[test]
 fn authorized_host_result_and_receipt_survive_redelivery() {
     let home = Home::new();
@@ -147,13 +149,14 @@ fn consumer_and_producer_agree_on_first_signed_vector() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
     fn lose_response(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
-        if mode == HostOperation::Negotiate {
+        if matches!(mode, HostOperation::Negotiate) {
             return Ok(Value::Null);
         }
-        ensure!(mode == HostOperation::Adopt, "unexpected lookup");
+        ensure!(matches!(mode, HostOperation::Adopt(_)), "unexpected lookup");
         host(home, p, mode)?;
         bail!("simulated lost acknowledgement");
     }
@@ -166,8 +169,25 @@ fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
     assert!(run(request(key), &home.conn, home.path(), lose_response).is_err());
     let original = required_packet(&home.conn, key).unwrap();
     let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+    let keys = authority_keys::key_records(&reopened).unwrap();
+    let owner = keys
+        .iter()
+        .find(|r| r.role == AuthorityKeyRole::OwnerPrincipal)
+        .unwrap();
+    authority_keys::revoke_key(
+        &reopened,
+        home.path(),
+        &owner.key_id,
+        "retired for restart test",
+        Utc::now(),
+    )
+    .unwrap();
     let replay = run(request(key), &reopened, home.path(), host).unwrap();
     assert_eq!(replay["packet"], original);
+    assert_eq!(
+        authority_keys::key_records(&reopened).unwrap().len(),
+        keys.len()
+    );
     std::fs::remove_file(home.path().join("observed")).unwrap();
     assert!(run(request(key), &reopened, home.path(), host).is_err());
     assert!(run(
@@ -207,12 +227,13 @@ fn unsupported_peer_cannot_reserve_even_an_authorized_definition() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
+    let keys_before = authority_keys::key_records(&home.conn).unwrap();
     let refused = run(
         request("dispatch:digest:1"),
         &home.conn,
         home.path(),
         |_, _, mode| {
-            assert_eq!(mode, HostOperation::Negotiate);
+            assert!(matches!(mode, HostOperation::Negotiate));
             bail!("old peer")
         },
     )
@@ -221,5 +242,173 @@ fn unsupported_peer_cannot_reserve_even_an_authorized_definition() {
         refused.downcast_ref::<Refused>().unwrap().0,
         ErrorCode::CapabilityUnsupported
     );
+    assert_eq!(
+        authority_keys::key_records(&home.conn).unwrap(),
+        keys_before
+    );
     assert!(required_packet(&home.conn, "dispatch:digest:1").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
+    let home = Home::new();
+    home.register("register:digest:1");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(INPUT), "public").unwrap();
+    create(&home, project.path(), "ACTIVE");
+    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    let packet = crate::store::durable_transaction(&home.conn, || {
+        reserve(&home.conn, home.path(), "dispatch:withheld:1", "digest", 1)
+    })
+    .unwrap();
+    let nonce = "ab".repeat(32);
+    {
+        let tx = Transaction::new_unchecked(&home.conn, TransactionBehavior::Immediate).unwrap();
+        let permit = host_admission(&tx, home.path(), &packet, &nonce).unwrap();
+        assert_eq!(permit["nonce"], nonce);
+        assert_eq!(permit["profile"], HOST_ADMISSION);
+        assert_eq!(
+            permit["invocationDigest"],
+            format!(
+                "sha256:{}",
+                packet["invocation"]["integrity"]["value"].as_str().unwrap()
+            )
+        );
+        assert!(host_admission(&tx, home.path(), &packet, "wrong").is_err());
+    }
+    let (_, response) = route_action_with_authority(
+        json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:before-host"}),
+        &home.conn,
+        &NoopSessionRuntime,
+        CommandAuthority::OwnerLocal,
+    );
+    assert!(response.accepted);
+    let tx = Transaction::new_unchecked(&home.conn, TransactionBehavior::Immediate).unwrap();
+    assert!(host_admission(&tx, home.path(), &packet, &nonce).is_err());
+    assert_eq!(required_packet(&tx, "dispatch:withheld:1").unwrap(), packet);
+    assert!(!home.path().join("observed").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn postcommit_barrier_failure_withholds_dispatch_and_receipt_response() {
+    fn fail_barrier(conn: &Connection) {
+        conn.execute_batch("CREATE TEMP TRIGGER fail_bridge_barrier BEFORE INSERT ON store_meta WHEN NEW.key='ward_durability_barrier' BEGIN SELECT RAISE(ABORT,'injected postcommit barrier failure'); END;").unwrap();
+    }
+    let setup = || {
+        let home = Home::new();
+        home.register("register:digest:1");
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(INPUT), "public").unwrap();
+        create(&home, project.path(), "ACTIVE");
+        (home, project)
+    };
+    let (home, _project) = setup();
+    let key = "dispatch:barrier:1";
+    fail_barrier(&home.conn);
+    assert!(run(request(key), &home.conn, home.path(), host).is_err());
+    assert!(required_packet(&home.conn, key).is_ok());
+    assert!(!home.path().join("observed").exists());
+    let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+    assert!(run(request(key), &reopened, home.path(), host).is_err());
+    assert!(!home.path().join("observed").exists());
+    let (home, _project) = setup();
+    let initial = run(request(key), &home.conn, home.path(), host).unwrap();
+    fail_barrier(&home.conn);
+    assert!(run(
+        settle_command(key, &initial["result"]),
+        &home.conn,
+        home.path(),
+        host
+    )
+    .is_err());
+    let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+    let retained = run(
+        settle_command(key, &initial["result"]),
+        &reopened,
+        home.path(),
+        host,
+    )
+    .unwrap();
+    assert_eq!(retained["result"], initial["result"]);
+}
+
+#[test]
+fn partial_or_incompatible_adjunct_is_never_repaired_in_place() {
+    for sql in [
+        "CREATE TABLE automation_psyche_invocations_v1(adoption_key TEXT)",
+        &SCHEMA.replace(
+            "REFERENCES automation_receipts(id)",
+            "REFERENCES automation_receipts(attempt_id)",
+        ),
+        &format!("{SCHEMA} DROP TRIGGER automation_psyche_result_immutable"),
+        &format!("{SCHEMA} CREATE INDEX stray ON automation_psyche_results_v1(result)"),
+    ] {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(sql).unwrap();
+        let originals = |conn: &Connection| {
+            conn.query_row(
+                "SELECT group_concat(name || coalesce(sql,'')) FROM sqlite_schema",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let before = originals(&conn);
+        assert!(check_existing_schema(&conn).is_err());
+        let tx = conn.unchecked_transaction().unwrap();
+        assert!(ensure_schema(&tx).is_err());
+        tx.commit().unwrap();
+        assert_eq!(originals(&conn), before);
+    }
+    let conn = Connection::open_in_memory().unwrap();
+    check_existing_schema(&conn).unwrap();
+    let tx = conn.unchecked_transaction().unwrap();
+    ensure_schema(&tx).unwrap();
+    ensure_schema(&tx).unwrap();
+    tx.commit().unwrap();
+    check_existing_schema(&conn).unwrap();
+}
+
+#[test]
+fn legacy_psyche_harness_still_plans_and_launches_manually() {
+    let home = Home::new();
+    let project = tempfile::tempdir().unwrap();
+    let body = json!({"schemaVersion":1,"id":"legacy-psyche","name":"External Psyche","status":"ACTIVE","rrule":"FREQ=DAILY;BYHOUR=9","timezone":"utc","misfire":"latest","overlap":"forbid","timeoutMinutes":5,"runtime":"psyche","familiarId":"sage","cwd":project.path(),"prompt":"Legacy external harness."});
+    let definition = RoutineDefinition::from_json(&body).unwrap();
+    let (_, response) = route_action_with_authority(
+        json!({"action":"coven.automations.definition.create.v1","adoptionKey":"create:legacy-psyche","definition":body}),
+        &home.conn,
+        &NoopSessionRuntime,
+        CommandAuthority::OwnerLocal,
+    );
+    assert!(response.accepted);
+    let now = Utc::now();
+    let planned = occurrences::plan_latest_due_occurrence(
+        &home.conn,
+        &definition,
+        now,
+        now + TimeDelta::hours(25),
+    )
+    .unwrap();
+    assert!(matches!(planned, occurrences::PlanOutcome::Planned(_)));
+    assert!(occurrences::insert_claimed_occurrence(
+        &home.conn,
+        "occurrence-legacy",
+        "legacy-psyche",
+        "manual",
+        5,
+        now
+    )
+    .unwrap());
+    let run = super::super::runner::dispatch_manual_occurrence(
+        &home.conn,
+        &NoopSessionRuntime,
+        &definition,
+        "occurrence-legacy",
+        now,
+    )
+    .unwrap();
+    assert!(run.session_id.is_some());
 }

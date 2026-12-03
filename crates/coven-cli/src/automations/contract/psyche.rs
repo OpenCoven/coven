@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 pub(crate) const RUNTIME: &str = "psyche";
 pub(crate) const PROFILE: &str = "coven.psyche.invocation.v1";
+pub(crate) const HOST_ADMISSION: &str = "coven.psyche.host-admission.v1";
 pub(crate) const DESCRIPTOR_VERSION: &str = "sha256-text.1";
 pub(crate) const INPUT: &str = "psyche-input.txt";
 
@@ -33,7 +34,7 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
         .authority
         .as_ref()
         .and_then(|a| a.psyche_request.as_ref());
-    if def.runtime != RUNTIME && action.is_none() {
+    if action.is_none() {
         return Ok(());
     }
     let scope = json!({"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false});

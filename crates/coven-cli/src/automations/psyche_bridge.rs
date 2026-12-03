@@ -29,6 +29,8 @@ use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
 mod host;
+mod schema;
+pub(crate) use schema::{check_existing_schema, ensure_schema};
 
 pub(crate) const PREFIX: &str = "coven.automations.psyche.";
 pub(crate) const SCHEMA: &str = "
@@ -118,7 +120,19 @@ pub(crate) fn execute(
     })?;
     let home = authority_keys::store_home(conn)
         .ok_or_else(|| rejection(ErrorCode::Internal, "No persistent controller home."))?;
-    run(command, conn, &home, host::exchange).map_err(|e| {
+    {
+        let mut installed = None;
+        run(command, conn, &home, |home, packet, mode| {
+            if installed.is_none() {
+                installed = Some(host::Installed::prepare(home)?);
+            }
+            installed
+                .as_ref()
+                .context("missing verified installation")?
+                .exchange(home, packet, mode)
+        })
+    }
+    .map_err(|e| {
         let (code, msg) = e
             .downcast_ref::<Refused>()
             .map(|v| (v.0, v.1))
@@ -138,15 +152,19 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HostOperation {
+#[derive(Clone, Copy)]
+enum HostOperation<'a> {
     Negotiate,
-    Adopt,
+    Adopt(&'a Transaction<'a>),
     Lookup,
 }
-type Exchange = fn(&Path, &Value, HostOperation) -> Result<Value>;
 
-fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> Result<Value> {
+fn run(
+    command: Command,
+    conn: &Connection,
+    home: &Path,
+    mut exchange: impl FnMut(&Path, &Value, HostOperation<'_>) -> Result<Value>,
+) -> Result<Value> {
     let check = |p: String| {
         ensure!(p == PROFILE, "profile mismatch");
         Ok::<_, anyhow::Error>(())
@@ -172,35 +190,39 @@ fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> 
             expected_revision,
         } => {
             check(profile)?;
-            authority_keys::ensure_role_keys(conn, home, Utc::now())?;
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let key = adoption_key.as_str();
-            let (packet, fresh) = match packet(&tx, key)? {
-                Some(packet) => {
-                    if packet["invocation"]["automationId"] != automation_id
-                        || packet["invocation"]["automationRevision"] != expected_revision
-                    {
-                        return Err(refused(
-                            ErrorCode::AdoptionReplayMismatch,
-                            "Psyche adoption key already identifies another revision.",
-                        ));
-                    }
-                    (packet, false)
-                }
-                None => {
-                    exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
-                        refused(
-                            ErrorCode::CapabilityUnsupported,
-                            "Installed Psyche does not support the negotiated profile.",
-                        )
-                    })?;
-                    (
-                        reserve(&tx, home, key, &automation_id, expected_revision)?,
-                        true,
+            // Key creation takes its own transaction. Historical reads never provision
+            // a replacement key, even if a signing role has since been revoked.
+            if packet(conn, key)?.is_none() {
+                exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
+                    refused(
+                        ErrorCode::CapabilityUnsupported,
+                        "Installed Psyche does not support the negotiated profile.",
                     )
-                }
-            };
-            tx.commit()?;
+                })?;
+                authority_keys::ensure_role_keys(conn, home, Utc::now())?;
+            }
+            let (packet, fresh) = crate::store::durable_transaction(conn, || {
+                let found = match packet(conn, key)? {
+                    Some(packet) => {
+                        if packet["invocation"]["automationId"] != automation_id
+                            || packet["invocation"]["automationRevision"] != expected_revision
+                        {
+                            return Err(refused(
+                                ErrorCode::AdoptionReplayMismatch,
+                                "Psyche adoption key already identifies another revision.",
+                            ));
+                        }
+                        (packet, false)
+                    }
+                    None => (
+                        reserve(conn, home, key, &automation_id, expected_revision)?,
+                        true,
+                    ),
+                };
+                Ok(found)
+            })?;
+            crate::store::durable_barrier(conn)?;
             // The packet reservation survives an interrupted call. Only the first
             // caller can take this branch. Serialize the bounded adopt with withdrawals.
             let gate = fresh
@@ -212,11 +234,8 @@ fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> 
             let result = exchange(
                 home,
                 &packet,
-                if fresh {
-                    HostOperation::Adopt
-                } else {
-                    HostOperation::Lookup
-                },
+                gate.as_ref()
+                    .map_or(HostOperation::Lookup, HostOperation::Adopt),
             )
             .map_err(|_| {
                 refused(
@@ -239,6 +258,7 @@ fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> 
             let packet = required_packet(&tx, adoption_key.as_str())?;
             let receipt = read_receipt(&tx, home, &packet, adoption_key.as_str())?;
             tx.commit()?;
+            crate::store::durable_barrier(conn)?;
             Ok(json!({"packet":packet,"receipt":receipt}))
         }
         Command::Settle {
@@ -253,6 +273,7 @@ fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> 
             validate_result(&packet, &result)?;
             if let Some(existing) = read_receipt(conn, home, &packet, key)? {
                 ensure_same(&existing["result"], &result)?;
+                crate::store::durable_barrier(conn)?;
                 return Ok(existing);
             }
             let observed = exchange(home, &packet, HostOperation::Lookup).map_err(|_| {
@@ -262,15 +283,15 @@ fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> 
                 )
             })?;
             ensure_same(&result, &observed)?;
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            if let Some(existing) = read_receipt(&tx, home, &packet, key)? {
-                ensure_same(&existing["result"], &result)?;
-                return Ok(existing);
-            }
-            settle(&tx, home, &packet, &result, key)?;
-            let evidence =
-                read_receipt(&tx, home, &packet, key)?.context("receipt not committed")?;
-            tx.commit()?;
+            let evidence = crate::store::durable_transaction(conn, || {
+                if let Some(existing) = read_receipt(conn, home, &packet, key)? {
+                    ensure_same(&existing["result"], &result)?;
+                    return Ok(existing);
+                }
+                settle(conn, home, &packet, &result, key)?;
+                read_receipt(conn, home, &packet, key)?.context("receipt not committed")
+            })?;
+            crate::store::durable_barrier(conn)?;
             Ok(evidence)
         }
     }
@@ -308,6 +329,42 @@ fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
     super::store_gate::authorized_live_attempt(conn, &held, deadline, now)?
         .map_err(|_| refused_grant())?;
     Ok(())
+}
+
+/// A nonce reaches this function only from the verified child process. The gate
+/// keeps revocation and cancellation serialized with both signing and host entry.
+fn host_admission(tx: &Transaction<'_>, home: &Path, packet: &Value, nonce: &str) -> Result<Value> {
+    ensure!(
+        nonce.len() == 64
+            && nonce
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "invalid host challenge"
+    );
+    let inv = &packet["invocation"];
+    let key = inv["invocationKey"]
+        .as_str()
+        .context("missing invocation key")?;
+    ensure!(
+        required_packet(tx, key)? == *packet,
+        "unreserved invocation"
+    );
+    authorize_host_entry(tx, packet)?;
+    let now = Utc::now();
+    let binding = &packet["executionBinding"];
+    let until = binding["authorization"]["validUntil"]
+        .as_str()
+        .context("missing authority deadline")?
+        .parse::<chrono::DateTime<Utc>>()?;
+    ensure!(now < until, "authorization window closed");
+    let current =
+        authority_keys::existing_signing_key(tx, home, AuthorityKeyRole::DispatchAuthority)?
+            .context("missing dispatch key")?;
+    ensure!(
+        inv["authentication"]["keyId"] == current.record().key_id,
+        "producer key changed"
+    );
+    TrustedAuthority::new(tx, home, now).psyche_host_admission(inv, nonce)
 }
 
 fn ensure_same(a: &Value, b: &Value) -> Result<()> {
@@ -390,7 +447,7 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     let authority = definition
         .authority
         .as_ref()
-        .filter(|_| definition.runtime == RUNTIME)
+        .filter(|_| definition.declares_psyche_action())
         .ok_or_else(|| {
             refused(
                 ErrorCode::CapabilityUnsupported,

@@ -392,6 +392,23 @@ impl<'a> TrustedAuthority<'a> {
         Ok(invocation)
     }
 
+    /// Response to a live challenge from the verified local Psyche process.
+    pub(super) fn psyche_host_admission(&self, invocation: &Value, nonce: &str) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::HOST_ADMISSION,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-host-admission:v1")?;
+        Ok(permit)
+    }
+
     /// Signs `value` in place with the `dispatch-authority` key under
     /// `domain`, as the contract's integrity rule reads it.
     fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
@@ -576,7 +593,7 @@ impl AuthorityEnvelope {
         definition: &RoutineDefinition,
         authority: &RoutineAuthority,
     ) -> std::result::Result<Self, String> {
-        if definition.runtime == super::contract::psyche::RUNTIME {
+        if definition.declares_psyche_action() {
             super::contract::psyche::validate_definition(definition)?;
             return Ok(Self {
                 descriptor_version: super::contract::psyche::DESCRIPTOR_VERSION,

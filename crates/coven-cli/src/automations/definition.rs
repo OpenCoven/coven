@@ -474,6 +474,12 @@ pub struct RoutineDefinition {
 }
 
 impl RoutineDefinition {
+    pub(crate) fn declares_psyche_action(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(|a| a.psyche_request.is_some())
+    }
+
     /// Validates a parsed definition and returns a structured error message
     /// for the control plane. Parsing and validation are one reviewable
     /// surface so every path (create, update, import) applies the same rules.

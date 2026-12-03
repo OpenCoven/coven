@@ -5,9 +5,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -21,124 +21,239 @@ struct Installation {
 }
 
 use super::HostOperation;
-pub(super) fn exchange(home: &Path, packet: &Value, operation: HostOperation) -> Result<Value> {
-    let root = home.join("psyche-bridge");
-    let config = root.join("config.toml");
-    let manifest = root.join("integration.json");
+pub(super) struct Installed {
+    launch: tempfile::TempDir,
+}
+impl Installed {
+    pub(super) fn prepare(home: &Path) -> Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let root = home.join("psyche-bridge");
+        let uid = check_dir(home, &root)?;
+        let mut manifest = open_regular(&root.join("integration.json"), Some(uid))?;
+        let mut bytes = Vec::new();
+        copy_bounded(&mut manifest, &mut bytes, 4096, deadline)?;
+        let installation: Installation = serde_json::from_slice(&bytes)?;
+        ensure!(
+            installation.executable.is_absolute(),
+            "absolute installed Psyche path required"
+        );
+        let launch = tempfile::tempdir_in(&root)?;
+        let mut config = open_regular(&root.join("config.toml"), Some(uid))?;
+        copy_bounded(
+            &mut config,
+            &mut File::create_new(launch.path().join("config.toml"))?,
+            65536,
+            deadline,
+        )?;
+        let mut executable = open_regular(&installation.executable, None)?;
+        let mut snapshot = File::create_new(launch.path().join("psyche"))?;
+        let digest = copy_bounded(&mut executable, &mut snapshot, 512 * 1024 * 1024, deadline)?;
+        ensure!(
+            digest == installation.executable_sha256,
+            "installed Psyche digest differs from pin"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            snapshot.set_permissions(fs::Permissions::from_mode(0o500))?;
+        }
+        drop(snapshot);
+        Ok(Self { launch })
+    }
+    pub(super) fn exchange(
+        &self,
+        home: &Path,
+        packet: &Value,
+        operation: HostOperation<'_>,
+    ) -> Result<Value> {
+        let launch = &self.launch;
+        let root = launch.path();
+        let executable = root.join("psyche");
+        let config = root.join("config.toml");
+        let mut input = tempfile::NamedTempFile::new_in(launch.path())?;
+        serde_json::to_writer(&mut input, packet)?;
+        input.flush()?;
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .arg("--config")
+            .arg(config)
+            .arg("automation");
+        match operation {
+            HostOperation::Negotiate => {
+                command.arg("host-count");
+            }
+            HostOperation::Adopt(_) => {
+                command
+                    .arg("adopt")
+                    .arg("--packet")
+                    .arg(input.path())
+                    .arg("--live");
+            }
+            HostOperation::Lookup => {
+                command.arg("lookup").arg("--packet").arg(input.path());
+            }
+        }
+        let mut child = command
+            .current_dir(home.join("psyche-bridge"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let result = frames(&mut child, home, packet, operation);
+        // Reap on every exit, including malformed frames, timeouts and a revoked
+        // grant. Stderr is discarded and structured refusal never returns stdout.
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        result
+    }
+}
+
+#[cfg(unix)]
+fn check_dir(home: &Path, root: &Path) -> Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = fs::metadata(home)?.uid();
+    let metadata = fs::symlink_metadata(root)?;
+    ensure!(
+        metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
+        "owner-private bridge directory required"
+    );
+    Ok(uid)
+}
+#[cfg(not(unix))]
+fn check_dir(_home: &Path, _root: &Path) -> Result<u32> {
+    anyhow::bail!("unsupported local bridge platform")
+}
+
+fn open_regular(path: &Path, owner: Option<u32>) -> Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let uid = fs::metadata(home)?.uid();
-        for path in [&root, &manifest, &config] {
-            let metadata = fs::symlink_metadata(path)?;
-            ensure!(
-                metadata.uid() == uid && metadata.mode() & 0o077 == 0 && !metadata.is_symlink(),
-                "owner-private bridge configuration required"
-            );
-        }
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    let mut contents = Vec::new();
-    File::open(manifest)?
-        .take(4097)
-        .read_to_end(&mut contents)?;
-    ensure!(contents.len() <= 4096, "bridge configuration too large");
-    let installation: Installation = serde_json::from_slice(&contents)?;
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "regular file required");
+    #[cfg(unix)]
+    if let Some(uid) = owner {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.uid() == uid && metadata.mode() & 0o077 == 0,
+            "owner-private bridge configuration required"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = owner;
+    Ok(file)
+}
+fn copy_bounded(
+    file: &mut File,
+    dest: &mut impl Write,
+    limit: u64,
+    deadline: Instant,
+) -> Result<String> {
     ensure!(
-        installation.executable.is_absolute(),
-        "absolute installed Psyche path required"
+        file.metadata()?.len() <= limit,
+        "installation exceeds limit"
     );
-    let launch = tempfile::tempdir_in(&root)?;
-    let executable = launch.path().join("psyche");
-    let mut snapshot = File::create_new(&executable)?;
+    let mut remaining = limit;
     let mut hash = Sha256::new();
-    let mut file = File::open(&installation.executable)?;
-    ensure!(
-        file.metadata()?.is_file(),
-        "Psyche executable is not a regular file"
-    );
-    let mut buf = [0u8; 65536];
+    let mut buf = [0_u8; 65536];
     loop {
+        ensure!(Instant::now() < deadline, "installation deadline");
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .context("installation exceeds limit")?;
         hash.update(&buf[..n]);
-        snapshot.write_all(&buf[..n])?;
+        dest.write_all(&buf[..n])?;
     }
-    let hex = hash
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    ensure!(
-        hex == installation.executable_sha256,
-        "installed Psyche digest differs from pin"
-    );
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        snapshot.set_permissions(fs::Permissions::from_mode(0o500))?;
-    }
-    drop(snapshot);
-    let mut input = tempfile::NamedTempFile::new_in(launch.path())?;
-    serde_json::to_writer(&mut input, packet)?;
-    input.flush()?;
-    let mut command = Command::new(executable);
-    command
-        .env_clear()
-        .arg("--config")
-        .arg(config)
-        .arg("automation");
-    match operation {
-        HostOperation::Negotiate => {
-            command.arg("host-count");
-        }
-        mode => {
-            command
-                .arg(if mode == HostOperation::Adopt {
-                    "adopt"
-                } else {
-                    "lookup"
-                })
-                .arg("--packet")
-                .arg(input.path());
-        }
-    }
-    let mut child = command
-        .current_dir(&root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let output = child.stdout.take().context("missing consumer output")?;
-    let (send, receive) = mpsc::sync_channel(1);
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = output.take(16385).read_to_end(&mut bytes).map(|_| bytes);
-        let _ = send.send(result);
-    });
+fn frames(
+    child: &mut Child,
+    home: &Path,
+    packet: &Value,
+    operation: HostOperation<'_>,
+) -> Result<Value> {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let stdout = child.stdout.take().context("missing consumer stdout")?;
+    let (send, recv) = mpsc::sync_channel(2);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout.take(32769));
+        for _ in 0..3 {
+            let mut bytes = Vec::new();
+            let frame = reader.read_until(b'\n', &mut bytes);
+            if frame.is_err() || bytes.is_empty() {
+                break;
+            }
+            if bytes.len() > 16384 || bytes.last() != Some(&b'\n') {
+                let _ = send.send(Err("unbounded frame"));
+                break;
+            }
+            let frame = serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid frame");
+            if send.send(frame).is_err() {
+                break;
+            }
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("consumer deadline");
-        }
-        thread::sleep(Duration::from_millis(10));
+    });
+    let next = || -> Result<Value> {
+        recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+            .map_err(anyhow::Error::msg)
     };
-    ensure!(status.success(), "consumer has no confirmed result");
-    let bytes = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
-    ensure!(bytes.len() <= 16384, "consumer output is too large");
-    let response: Value = serde_json::from_slice(&bytes)?;
-    if operation == HostOperation::Negotiate {
+    let mut response = next()?;
+    if response["status"] == "admission_challenge" {
+        let HostOperation::Adopt(tx) = operation else {
+            anyhow::bail!("unexpected challenge")
+        };
+        let nonce = response["nonce"].as_str().context("missing nonce")?;
+        ensure!(
+            response.as_object().is_some_and(|o| o.len() == 2),
+            "unknown challenge fields"
+        );
+        let permit = super::host_admission(tx, home, packet, nonce)?;
+        let mut input = child.stdin.take().context("missing consumer stdin")?;
+        let mut frame = serde_json::to_vec(&permit)?;
+        frame.push(b'\n');
+        // One small frame fits in a fresh pipe even if the child exits early.
+        ensure!(frame.len() <= 4096, "admission frame too large");
+        let (written, completed) = mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = written.send(input.write_all(&frame));
+        });
+        completed.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
+        response = next()?;
+    }
+    drop(child.stdin.take());
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "consumer refused");
+            break;
+        }
+        ensure!(Instant::now() < deadline, "consumer deadline");
+        thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(
+        matches!(
+            recv.recv_timeout(deadline.saturating_duration_since(Instant::now())),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ),
+        "extra consumer output"
+    );
+    if let HostOperation::Negotiate = operation {
         ensure!(
             response["status"] == "observed"
                 && response["profile"] == super::PROFILE
                 && response["audience"] == "psyche.automation.v1"
+                && response["freshAdmission"] == super::HOST_ADMISSION
                 && response["count"].as_u64().is_some(),
             "unsupported consumer profile"
         );
