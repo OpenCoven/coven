@@ -125,6 +125,16 @@ fn state(fixture: &ThreadsFixture) -> Result<Value> {
 }
 
 fn census(fixture: &ThreadsFixture, id: &str, label: &str, expected: &str) -> Result<Value> {
+    census_with_count(fixture, id, label, expected, 1)
+}
+
+fn census_with_count(
+    fixture: &ThreadsFixture,
+    id: &str,
+    label: &str,
+    expected: &str,
+    count: usize,
+) -> Result<Value> {
     let observe = || -> Result<Value> {
         Ok(json!({
             "logical_state": state(fixture)?,
@@ -160,7 +170,7 @@ fn census(fixture: &ThreadsFixture, id: &str, label: &str, expected: &str) -> Re
         .iter()
         .find(|window| window["proposalId"] == id)
         .context("census omitted the real opening")?;
-    anyhow::ensure!(report["complete"] == true && windows.len() == 1);
+    anyhow::ensure!(report["complete"] == true && windows.len() == count);
     anyhow::ensure!(
         window["classification"] == expected,
         "unexpected classification at {label}: {report}"
@@ -660,4 +670,133 @@ fn recovered_window_records_deadline_replay_divergence_once() -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[test]
+fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Result<()> {
+    for outcome in ["veto", "apply", "diverge"] {
+        run_lifecycle_journey(
+            &format!("restored-supersession-{outcome}"),
+            |fixture, capability| {
+                let (original, pending) = open(fixture, capability)?;
+                fixture.stop_daemon()?;
+                fs::remove_file(pending)?;
+                fixture.start_daemon()?;
+                advance_clock_to_offset(fixture, capability, 7200)?;
+                tick_scheduler(fixture, capability)?;
+                let held = census(fixture, &original, "held", "open_unverified")?;
+                anyhow::ensure!(
+                    held["terminalRows"] == json!([]) && held["applyIntentRows"] == json!([])
+                );
+                let route = format!("/api/v1/threads/proposals/{original}/reject");
+                let veto = proposal_decision_payload(fixture, &original, "Late ordinary veto")?;
+                let late_veto = fixture.request("POST", &route, Some(&veto))?;
+                anyhow::ensure!(late_veto.status == 409 && late_veto.body["why"] == "proposal-veto-window-closed");
+                let fresh = submit_output_auto(fixture)?;
+                let replacement = fresh["proposalId"].as_str().context("fresh proposal ID")?;
+                anyhow::ensure!(replacement != original);
+                tick_scheduler(fixture, capability)?;
+                fixture.restart_daemon()?;
+                let mut request =
+                    proposal_decision_payload(fixture, &original, "Owner selects fresh intake")?;
+                request["replacementProposalId"] = json!(replacement);
+                request["replacementProposalRevision"] =
+                    proposal_decision_payload(fixture, replacement, "")?["expectedRevision"]
+                        .clone();
+                if outcome == "veto" {
+                    use std::io::{BufRead, BufReader, Write};
+                    use std::net::{TcpListener, TcpStream};
+                    fixture.stop_daemon()?;
+                    let port = TcpListener::bind("127.0.0.1:0")?;
+                    let address = port.local_addr()?;
+                    drop(port);
+                    fixture.start_owned_daemon_with_transport(Some(address), |daemon, home| daemon.wait_for_health(home))?;
+                    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+                    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                    let body = serde_json::to_string(&request)?;
+                    write!(stream, "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+                    let mut status = String::new();
+                    BufReader::new(stream).read_line(&mut status)?;
+                    anyhow::ensure!(matches!(status.split_whitespace().nth(1), Some("401" | "403")), "unexpected unauthenticated response: {status}");
+                    let untouched = census_with_count(fixture, &original, "unauthenticated", "open_unverified", 2)?;
+                    anyhow::ensure!(untouched["terminalRows"] == json!([]) && untouched["applyIntentRows"] == json!([]));
+                }
+                let close = fixture.request("POST", &route, Some(&request))?;
+                anyhow::ensure!(
+                    close.status == 200 && close.body["decision"] == "superseded",
+                    "owner supersession after interrupted visibility: {close:?}"
+                );
+                fixture.restart_daemon()?;
+                let retry = fixture.request("POST", &route, Some(&request))?;
+                anyhow::ensure!(retry.status == 200 && retry.body["idempotent"] == true);
+                let (actor, linked_id, linked_revision): (String, Option<String>, Option<String>) =
+                    fixture.store()?.query_row("SELECT approver, json_extract(detail,'$.replacementProposalId'), json_extract(detail,'$.replacementProposalRevision') FROM ward_audit WHERE proposal_id=?1 AND decision='superseded'", [&original], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                anyhow::ensure!(actor == "owner:local-ipc", "unexpected supersession approver {actor}");
+                anyhow::ensure!(linked_id.as_deref() == Some(replacement) && linked_revision.as_deref() == request["replacementProposalRevision"].as_str(), "supersession receipt must identify its replacement");
+                advance_clock_to_offset(fixture, capability, 10799)?;
+                tick_scheduler(fixture, capability)?;
+                anyhow::ensure!(
+                    fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
+                );
+                let (event, reason, replay, bytes) = match outcome {
+                    "veto" => {
+                        let veto = proposal_decision_payload(fixture, replacement, "Owner veto")?;
+                        let response = fixture.request(
+                            "POST",
+                            &format!("/api/v1/threads/proposals/{replacement}/reject"),
+                            Some(&veto),
+                        )?;
+                        anyhow::ensure!(response.status == 200, "{response:?}");
+                        ("proposal_vetoed", "vetoed", Value::Null, FORMAT_BEFORE)
+                    }
+                    "diverge" => {
+                        fs::write(
+                            fixture.workspace.join(FORMAT_PATH),
+                            "Synthetic intervening change",
+                        )?;
+                        (
+                            "proposal_rejected",
+                            "evidence_diverged",
+                            json!(false),
+                            "Synthetic intervening change",
+                        )
+                    }
+                    _ => ("proposal_approved", "applied", json!(true), FORMAT_AFTER),
+                };
+                advance_clock_to_offset(fixture, capability, 10801)?;
+                tick_scheduler(fixture, capability)?;
+                fixture.restart_daemon()?;
+                tick_scheduler(fixture, capability)?;
+                assert_window_terminal(
+                    fixture,
+                    &original,
+                    "proposal_rejected",
+                    "superseded",
+                    Value::Null,
+                )?;
+                assert_window_terminal(fixture, replacement, event, reason, replay)?;
+                census_with_count(
+                    fixture,
+                    &original,
+                    "original-terminal",
+                    "typed_terminal_recorded",
+                    2,
+                )?;
+                census_with_count(
+                    fixture,
+                    replacement,
+                    "replacement-terminal",
+                    "typed_terminal_recorded",
+                    2,
+                )?;
+                anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == bytes);
+                let (submissions, old_writes, new_writes): (i64, i64, i64) = fixture.store()?.query_row(
+                    "SELECT SUM(event_type='proposal_submitted'), SUM(event_type='apply_audit' AND proposal_id=?1), SUM(event_type='apply_audit' AND proposal_id=?2) FROM ward_audit",
+                    rusqlite::params![original, replacement], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                anyhow::ensure!((submissions, old_writes, new_writes) == (2, 0, i64::from(outcome == "apply")));
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
 }

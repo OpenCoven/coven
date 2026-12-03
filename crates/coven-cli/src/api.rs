@@ -8085,6 +8085,7 @@ fn proposal_decision_semantics(
     now: time::OffsetDateTime,
     expired: bool,
     superseded: bool,
+    owner_replacing_restored_window: bool,
 ) -> std::result::Result<ProposalDecisionSemantics, &'static str> {
     if expired {
         if decision != "reject" {
@@ -8154,9 +8155,10 @@ fn proposal_decision_semantics(
             coven_threads_core::ApprovalPath::AutoRegression { veto: Some(_) }
             | coven_threads_core::ApprovalPath::FamiliarCoherence { .. },
         ) => {
-            if scheduled
-                .veto_deadline()
-                .is_some_and(|deadline| now >= deadline)
+            if !(superseded && owner_replacing_restored_window)
+                && scheduled
+                    .veto_deadline()
+                    .is_some_and(|deadline| now >= deadline)
             {
                 return Err("proposal-veto-window-closed");
             }
@@ -10074,6 +10076,7 @@ fn decide_threads_proposal_inner(
             .unwrap_or(decision_now),
         expired,
         replacement_intent.is_some(),
+        visibility_interrupted && decision_origin.approver().is_some(),
     ) {
         Ok(semantics) => semantics,
         Err(reason) => {
@@ -10569,7 +10572,7 @@ fn decide_threads_proposal_inner(
         // closure. Keep the terminal row canonical; coherence probe evidence
         // remains available in the decision response (approval details permit
         // additive fields and carry it durably there).
-        append_proposal_decision_audit(
+        append_proposal_decision_audit_with_evidence(
             &conn,
             ProposalDecisionAudit {
                 event_type: decision_semantics.rejection_event,
@@ -10584,6 +10587,8 @@ fn decide_threads_proposal_inner(
                 window_close: decision_semantics.window_close.as_ref(),
                 channel: pending.channel,
             },
+            None,
+            replacement_intent.as_ref(),
             decision_now,
         )?;
         audit_reservation.finish()?;
@@ -15019,7 +15024,7 @@ fn finalize_approved_proposal(
                 expected_bytes,
             )?;
         }
-        append_proposal_decision_audit_with_probe_summary(
+        append_proposal_decision_audit_with_evidence(
             conn,
             ProposalDecisionAudit {
                 event_type: coven_threads_core::AuditEventType::ProposalApproved,
@@ -15035,6 +15040,7 @@ fn finalize_approved_proposal(
                 channel: finalization.channel,
             },
             finalization.probe_summary,
+            None,
             finalization.decided_at,
         )?;
         Ok(())
@@ -15046,13 +15052,14 @@ fn append_proposal_decision_audit(
     audit: ProposalDecisionAudit<'_>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
-    append_proposal_decision_audit_with_probe_summary(conn, audit, None, now)
+    append_proposal_decision_audit_with_evidence(conn, audit, None, None, now)
 }
 
-fn append_proposal_decision_audit_with_probe_summary(
+fn append_proposal_decision_audit_with_evidence(
     conn: &rusqlite::Connection,
     audit: ProposalDecisionAudit<'_>,
     probe_summary: Option<&crate::ward_probes::ProbeSummary>,
+    replacement: Option<&ProposalReplacementIntent>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
     let terminal = matches!(
@@ -15107,7 +15114,12 @@ fn append_proposal_decision_audit_with_probe_summary(
         }
         coven_threads_core::AuditEventType::ProposalRejected
         | coven_threads_core::AuditEventType::ProposalVetoed => {
-            audit.window_close.map(serde_json::to_string).transpose()?
+            let mut detail = audit.window_close.map(serde_json::to_value).transpose()?;
+            if let (Some(detail), Some(replacement)) = (&mut detail, replacement) {
+                detail["replacementProposalId"] = json!(replacement.proposal_id);
+                detail["replacementProposalRevision"] = json!(replacement.proposal_revision);
+            }
+            detail.map(|value| value.to_string())
         }
         _ => None,
     };
