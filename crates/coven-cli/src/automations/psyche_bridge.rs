@@ -194,6 +194,7 @@ fn run(
             // Key creation takes its own transaction. Historical reads never provision
             // a replacement key, even if a signing role has since been revoked.
             if packet(conn, key)?.is_none() {
+                check_unclaimed_key(conn, key)?;
                 exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
                     refused(
                         ErrorCode::CapabilityUnsupported,
@@ -424,7 +425,27 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Mirror the store-wide uniqueness guard, including a command still awaiting adoption.
+fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
+    let taken: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_attempts WHERE adoption_key=?1)
+             OR EXISTS(SELECT 1 FROM automation_command_reservations WHERE adoption_key=?1)
+             OR EXISTS(SELECT 1 FROM automation_command_adoptions WHERE adoption_key=?1)",
+        [key],
+        |row| row.get(0),
+    )?;
+    if taken {
+        return Err(refused(
+            ErrorCode::AdoptionReplayMismatch,
+            "Adoption key already belongs to another automation command or attempt.",
+        ));
+    }
+    Ok(())
+}
+
 fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
+    // Repeat under the durable writer lock in case another command won after negotiation.
+    check_unclaimed_key(conn, key)?;
     let (raw, current, definition_digest): (String, i64, String) = conn
         .query_row(
             "SELECT definition_json,revision,definition_digest FROM automation_definitions

@@ -411,4 +411,28 @@ fn legacy_psyche_harness_still_plans_and_launches_manually() {
     )
     .unwrap();
     assert!(run.session_id.is_some());
+    let generic_key: String = home
+        .conn
+        .query_row(
+            "SELECT adoption_key FROM automation_attempts WHERE run_id=?1",
+            [run.run_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for key in ["create:legacy-psyche", generic_key.as_str()] {
+        let err = super::run(request(key), &home.conn, home.path(), |_, _, _| {
+            panic!("foreign key reached the host")
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Refused>().unwrap().0,
+            ErrorCode::AdoptionReplayMismatch
+        );
+        assert!(packet(&home.conn, key).unwrap().is_none());
+        let attempts: i64 = home
+            .conn
+            .query_row("SELECT count(*) FROM automation_attempts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(attempts, 1);
+    }
 }
