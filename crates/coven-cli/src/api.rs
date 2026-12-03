@@ -8904,7 +8904,9 @@ fn decide_threads_proposal_inner(
             ("approve", "proposal_approved")
                 | ("reject", "proposal_rejected")
                 | ("reject", "proposal_vetoed")
-        );
+        ) && requested_replacement
+            .as_ref()
+            .is_none_or(|requested| terminal.replacement.as_ref() == Some(requested));
         cleanup_terminal_proposal_artifacts(coven_home, proposal_uuid)?;
         if !matches_request {
             return json_response(
@@ -9534,6 +9536,13 @@ fn decide_threads_proposal_inner(
     };
     let scheduled = document.scheduled();
     let pending = document.pending();
+    let claimed_at = durable_request
+        .as_ref()
+        .map(|request| request.claimed_at)
+        .unwrap_or(decision_now);
+    let restored_deadline = scheduled
+        .and_then(|s| s.veto_deadline())
+        .filter(|deadline| visibility_interrupted && claimed_at >= *deadline);
     if let Some(replacement) = replacement_intent.as_ref() {
         match validate_superseding_replacement(
             coven_home,
@@ -9541,6 +9550,7 @@ fn decide_threads_proposal_inner(
             &document,
             review_kind,
             replacement,
+            restored_deadline.map(|deadline| (deadline, claimed_at)),
         ) {
             Ok(()) => {}
             Err(why) => {
@@ -10070,10 +10080,7 @@ fn decide_threads_proposal_inner(
         scheduled,
         decision,
         note.as_deref(),
-        durable_request
-            .as_ref()
-            .map(|request| request.claimed_at)
-            .unwrap_or(decision_now),
+        claimed_at,
         expired,
         replacement_intent.is_some(),
         visibility_interrupted && decision_origin.approver().is_some(),
@@ -10149,7 +10156,9 @@ fn decide_threads_proposal_inner(
             ("approve", "proposal_approved")
                 | ("reject", "proposal_rejected")
                 | ("reject", "proposal_vetoed")
-        );
+        ) && replacement_intent
+            .as_ref()
+            .is_none_or(|requested| terminal.replacement.as_ref() == Some(requested));
         audit_reservation.finish()?;
         release_terminal_proposal_reservations(&conn, proposal_uuid)?;
         claim.consume()?;
@@ -11675,7 +11684,8 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         let conn = store::open_store(&store_path(coven_home))?;
         checkpoint(Phase::SchedulerStoreReady);
         if window_recovery::visibility_interrupted(&conn, &document.pending().id.to_string())?
-            && !window_recovery::deadline_replay_can_reject(coven_home, &conn, &document, now)?
+            && window_recovery::deadline_replay_matches(coven_home, &conn, &document, now)?
+                != Some(false)
         {
             continue;
         }
@@ -14435,6 +14445,7 @@ fn verify_recoverable_apply_state(
 }
 
 struct ProposalTerminalAudit {
+    replacement: Option<ProposalReplacementIntent>,
     event_type: String,
     files_touched: Vec<String>,
     window_close: Option<coven_threads_core::ProposalWindowCloseAuditDetail>,
@@ -14481,6 +14492,25 @@ fn proposal_terminal_event(
         .context("loading proposal terminal audit event")?;
     row.map(|(event_type, files_touched, detail)| {
         Ok(ProposalTerminalAudit {
+            replacement: if event_type == "proposal_rejected" {
+                let detail: Option<Value> =
+                    detail.as_deref().map(serde_json::from_str).transpose()?;
+                match detail.as_ref().map(|d| {
+                    (
+                        d.get("replacementProposalId"),
+                        d.get("replacementProposalRevision"),
+                    )
+                }) {
+                    Some((Some(id), Some(revision))) => Some(ProposalReplacementIntent {
+                        proposal_id: serde_json::from_value(id.clone())?,
+                        proposal_revision: serde_json::from_value(revision.clone())?,
+                    }),
+                    None | Some((None, None)) => None,
+                    _ => anyhow::bail!("incomplete terminal replacement identity"),
+                }
+            } else {
+                None
+            },
             window_close: if event_type
                 == coven_threads_core::AuditEventType::ProposalRejected.tag()
             {
@@ -14603,6 +14633,7 @@ fn validate_superseding_replacement(
     current: &ProposalEnvelopeDocument,
     current_review_kind: PendingReviewKind,
     replacement: &ProposalReplacementIntent,
+    restored_window: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
 ) -> std::result::Result<(), &'static str> {
     if replacement.proposal_id == current.pending().id.0 {
         return Err("proposal-replacement-self-reference");
@@ -14649,6 +14680,30 @@ fn validate_superseding_replacement(
         return Err("proposal-replacement-revision-mismatch");
     }
     let replacement_staged_at = replacement_document.pending().staged_at;
+    if let Some((original_deadline, claimed_at)) = restored_window {
+        let id = replacement.proposal_id.to_string();
+        if replacement_staged_at < original_deadline
+            || replacement_document
+                .scheduled()
+                .and_then(|s| s.veto_deadline())
+                .is_none_or(|end| end <= claimed_at)
+            || !proposal_window_opened(conn, &id).map_err(|_| "proposal-replacement-ambiguous")?
+            || window_recovery::visibility_interrupted(conn, &id)
+                .map_err(|_| "proposal-replacement-ambiguous")?
+            || !matches!(
+                validate_proposal_submission_document(coven_home, conn, &replacement_document),
+                Ok(ScheduledSubmissionValidation::Verified)
+            )
+        {
+            return Err("proposal-replacement-fresh-window-required");
+        }
+        if window_recovery::deadline_replay_matches(coven_home, conn, current, claimed_at)
+            .map_err(|_| "proposal-replacement-replay-unavailable")?
+            != Some(true)
+        {
+            return Err("proposal-replacement-replay-unavailable");
+        }
+    }
     let current_staged_at = current.pending().staged_at;
     if replacement_staged_at == current_staged_at {
         return Err("proposal-replacement-ambiguous");

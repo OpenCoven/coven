@@ -729,6 +729,10 @@ fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Resul
                 fixture.restart_daemon()?;
                 let retry = fixture.request("POST", &route, Some(&request))?;
                 anyhow::ensure!(retry.status == 200 && retry.body["idempotent"] == true);
+                let mut conflicting = request.clone();
+                conflicting["replacementProposalId"] = json!(Uuid::new_v4());
+                let refused = fixture.request("POST", &route, Some(&conflicting))?;
+                anyhow::ensure!(refused.status == 409, "conflicting replacement retry: {refused:?}");
                 let (actor, linked_id, linked_revision): (String, Option<String>, Option<String>) =
                     fixture.store()?.query_row("SELECT approver, json_extract(detail,'$.replacementProposalId'), json_extract(detail,'$.replacementProposalRevision') FROM ward_audit WHERE proposal_id=?1 AND decision='superseded'", [&original], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 anyhow::ensure!(actor == "owner:local-ipc", "unexpected supersession approver {actor}");
@@ -799,4 +803,29 @@ fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Resul
         )?;
     }
     Ok(())
+}
+
+#[test]
+fn restored_opening_requires_fresh_intake_after_original_deadline() -> Result<()> {
+    run_lifecycle_journey("restored-replacement-predates-deadline", |fixture, capability| {
+        let (original, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(pending)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 3500)?;
+        let fresh = submit_output_auto(fixture)?;
+        let replacement = fresh["proposalId"].as_str().context("replacement ID")?;
+        tick_scheduler(fixture, capability)?;
+        advance_clock_to_offset(fixture, capability, 3601)?;
+        tick_scheduler(fixture, capability)?;
+        let mut request = proposal_decision_payload(fixture, &original, "Previously staged candidate")?;
+        request["replacementProposalId"] = json!(replacement);
+        request["replacementProposalRevision"] =
+            proposal_decision_payload(fixture, replacement, "")?["expectedRevision"].clone();
+        let response = fixture.request("POST", &format!("/api/v1/threads/proposals/{original}/reject"), Some(&request))?;
+        anyhow::ensure!(response.status == 409, "already-running window accepted as fresh: {response:?}");
+        let held = census_with_count(fixture, &original, "stale-replacement", "open_unverified", 2)?;
+        anyhow::ensure!(held["terminalRows"] == json!([]) && held["applyIntentRows"] == json!([]));
+        Ok(())
+    })
 }

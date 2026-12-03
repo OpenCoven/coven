@@ -148,14 +148,14 @@ fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()>
 
 // Avoid creating a decision claim on every tick while the recovered
 // proposal remains on hold. The decision boundary repeats these checks.
-pub(super) fn deadline_replay_can_reject(
+pub(super) fn deadline_replay_matches(
     home: &Path,
     conn: &rusqlite::Connection,
     document: &ProposalEnvelopeDocument,
     now: time::OffsetDateTime,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     let Some(scheduled) = document.scheduled() else {
-        return Ok(false);
+        return Ok(None);
     };
     if scheduled
         .veto_deadline()
@@ -164,18 +164,18 @@ pub(super) fn deadline_replay_can_reject(
             .earliest_close()
             .is_none_or(|earliest| now < earliest)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(familiar) = human_familiar_id_for_weave(home, document.pending().familiar_id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let workspace = crate::cockpit_sources::familiar_workspace(home, &familiar);
     let Some(config) = ward::WardConfig::load(&workspace)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(
-        revalidate_scheduled_materialized_before(&workspace, scheduled).is_err()
-            || revalidate_scheduled_approval_policy(&config, scheduled).is_err()
-            || revalidate_auto_regression(conn, &config, document).is_err(),
-    )
+    Ok(Some(
+        revalidate_scheduled_materialized_before(&workspace, scheduled).is_ok()
+            && revalidate_scheduled_approval_policy(&config, scheduled).is_ok()
+            && revalidate_auto_regression(conn, &config, document).is_ok(),
+    ))
 }
