@@ -1229,10 +1229,7 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            [
-                runtime_envelope::CLAUDE_R0_SCOPED_READ.descriptor_version,
-                "retention-report.1"
-            ]
+            [runtime_envelope::CLAUDE_R0_SCOPED_READ.descriptor_version]
         );
     }
 

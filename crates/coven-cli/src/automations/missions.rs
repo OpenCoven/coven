@@ -1047,7 +1047,8 @@ fn claim_in(
     }
 
     let operation = super::contract::psyche::Operation::RetentionReport;
-    let retention = request.envelope.id.as_str() == operation.version();
+    let retention =
+        retention_missions_enabled() && request.envelope.id.as_str() == operation.version();
     let supported_digest = if retention {
         operation.descriptor_digest()
     } else {
@@ -1868,10 +1869,21 @@ pub(crate) fn stop_withdrawn_missions(
 /// advertises this list as `missionEnvelopes`, and an unsupported-envelope
 /// refusal repeats it, so a client learns the digest before it submits.
 pub(crate) fn advertised_envelopes() -> Value {
-    json!([{
-        "id": MISSION_ENVELOPE.descriptor_version,
-        "descriptorDigest": digest_value(&MISSION_ENVELOPE.descriptor_digest()),
-    },{"id":super::contract::psyche::Operation::RetentionReport.version(),"descriptorDigest":digest_value(&super::contract::psyche::Operation::RetentionReport.descriptor_digest())}])
+    let mut envelopes = vec![
+        json!({"id":MISSION_ENVELOPE.descriptor_version,"descriptorDigest":digest_value(&MISSION_ENVELOPE.descriptor_digest())}),
+    ];
+    if retention_missions_enabled() {
+        let op = super::contract::psyche::Operation::RetentionReport;
+        envelopes.push(
+            json!({"id":op.version(),"descriptorDigest":digest_value(&op.descriptor_digest())}),
+        );
+    }
+    Value::Array(envelopes)
+}
+
+fn retention_missions_enabled() -> bool {
+    std::env::var_os("COVEN_EXPERIMENTAL_RETENTION_MISSIONS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
 }
 
 fn unsupported_envelope(requested: &str) -> ErrorEnvelope {
