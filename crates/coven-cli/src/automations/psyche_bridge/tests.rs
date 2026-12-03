@@ -23,9 +23,9 @@ fn host(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
     if matches!(mode, HostOperation::Negotiate) {
         return Ok(Value::Null);
     }
-    if let HostOperation::Adopt(conn) = mode {
+    if let HostOperation::Adopt(conn, delivery_started) = mode {
         let permit = recovery::commit_issuance(conn, home, p, &"ab".repeat(32))?;
-        recovery::deliver_issued(conn, home, p, &permit, || {
+        recovery::deliver_issued(conn, home, p, &permit, delivery_started, || {
             let _entry = std::fs::File::create_new(&file)?;
             std::fs::write(
                 &file,
@@ -168,7 +168,10 @@ fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
         if matches!(mode, HostOperation::Negotiate) {
             return Ok(Value::Null);
         }
-        ensure!(matches!(mode, HostOperation::Adopt(_)), "unexpected lookup");
+        ensure!(
+            matches!(mode, HostOperation::Adopt(..)),
+            "unexpected lookup"
+        );
         host(home, p, mode)?;
         bail!("simulated lost acknowledgement");
     }
@@ -229,6 +232,14 @@ fn unauthenticated_and_unnegotiated_commands_never_create_a_signing_key() {
     let extra =
         json!({"action":"coven.automations.psyche.pin.v1","profile":PROFILE,"payload":"to sign"});
     assert!(execute(&extra, &home.conn, CommandAuthority::OwnerLocal).is_err());
+    let empty_selector =
+        json!({"action":"coven.automations.psyche.pin.v1","profile":PROFILE,"keyId":null});
+    assert_eq!(
+        execute(&empty_selector, &home.conn, CommandAuthority::OwnerLocal)
+            .unwrap_err()
+            .code(),
+        ErrorCode::ValidationFailed
+    );
     assert!(authority_keys::key_records(&home.conn).unwrap().is_empty());
 }
 
@@ -615,7 +626,7 @@ mod recovery_cases {
         let archive = tempfile::tempdir().unwrap();
         let path = archive.path().join("coven.sqlite3");
         let first = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
-            if let HostOperation::Adopt(conn) = mode {
+            if let HostOperation::Adopt(conn, _) = mode {
                 conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
             }
             host(home, p, mode)
@@ -646,6 +657,28 @@ mod recovery_cases {
             "indeterminate"
         );
         assert_eq!(reconcile(&home.conn, home.path())["receipt"], original);
+    }
+
+    #[test]
+    fn already_attempted_delivery_never_marks_a_rewound_issuer_as_definitely_withheld() {
+        let (home, _project) = setup();
+        let result = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
+            if let HostOperation::Adopt(conn, _) = mode {
+                host(home, p, mode)?;
+                // Mimic a rolled-back journal becoming visible before a lost-reply handler.
+                let guard:String=conn.query_row("SELECT sql FROM sqlite_schema WHERE name='automation_psyche_admission_transition'",[],|r|r.get(0))?;
+                conn.execute_batch("DROP TRIGGER automation_psyche_admission_transition")?;
+                conn.execute("UPDATE automation_psyche_admission_v2 SET stage='prepared',permit=NULL WHERE adoption_key=?1",[KEY])?;
+                conn.execute_batch(&guard)?;
+                bail!("lost host reply");
+            }
+            Ok(Value::Null)
+        });
+        assert_code(result.unwrap_err(), ErrorCode::IllegalTransition);
+        let report = reconcile(&home.conn, home.path());
+        assert_eq!(report["admission"], "prepared");
+        assert_eq!(report["disposition"], "evidence_conflict");
+        assert!(home.path().join("observed").exists());
     }
 
     #[test]
@@ -759,7 +792,7 @@ mod recovery_cases {
     fn definite_withholding_is_positive_and_reopening_never_promotes_missing_evidence() {
         let (home, _project) = setup();
         let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
-            if let HostOperation::Adopt(conn) = mode {
+            if let HostOperation::Adopt(conn, _) = mode {
                 let (_, response) = route_action_with_authority(
                     json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:before-challenge"}),
                     conn,
@@ -798,7 +831,7 @@ mod recovery_cases {
     fn postcommit_issuance_barrier_failure_withholds_permit_and_remains_ambiguous() {
         let (home, _project) = setup();
         let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
-            if let HostOperation::Adopt(conn) = mode {
+            if let HostOperation::Adopt(conn, _) = mode {
                 crate::durable_fs::fail_next_directory_sync();
                 recovery::commit_issuance(conn, home, p, &"bc".repeat(32))?;
                 unreachable!("failed durability barrier permitted delivery")
@@ -821,7 +854,7 @@ mod recovery_cases {
         for revoke in [true, false] {
             let (home, _project) = setup();
             let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
-                if let HostOperation::Adopt(conn) = mode {
+                if let HostOperation::Adopt(conn, delivery_started) = mode {
                     let permit = recovery::commit_issuance(conn, home, p, &"cd".repeat(32))?;
                     let id = permit["authentication"]["keyId"].as_str().unwrap();
                     let at = Utc::now() + TimeDelta::milliseconds(1);
@@ -835,9 +868,14 @@ mod recovery_cases {
                             at,
                         )?;
                     }
-                    recovery::deliver_issued(conn, home, p, &permit, || -> Result<()> {
-                        panic!("changed authority released a permit")
-                    })?;
+                    recovery::deliver_issued(
+                        conn,
+                        home,
+                        p,
+                        &permit,
+                        delivery_started,
+                        || -> Result<()> { panic!("changed authority released a permit") },
+                    )?;
                     unreachable!()
                 }
                 Ok(Value::Null)

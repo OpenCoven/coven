@@ -83,7 +83,7 @@ impl Installed {
             HostOperation::Negotiate => {
                 command.arg("host-count");
             }
-            HostOperation::Adopt(_) => {
+            HostOperation::Adopt(..) => {
                 command
                     .arg("adopt")
                     .arg("--packet")
@@ -211,7 +211,7 @@ fn frames(
     };
     let response = next()?;
     if response["status"] == "admission_challenge" {
-        let HostOperation::Adopt(conn) = operation else {
+        let HostOperation::Adopt(conn, delivery_started) = operation else {
             anyhow::bail!("unexpected challenge")
         };
         let nonce = response["nonce"].as_str().context("missing nonce")?;
@@ -220,18 +220,25 @@ fn frames(
             "unknown challenge fields"
         );
         let permit = super::recovery::commit_issuance(conn, home, packet, nonce)?;
-        return super::recovery::deliver_issued(conn, home, packet, &permit, || {
-            let completed = (|| {
-                write_live_permit(child, &permit)?;
-                finish(child, next()?, &recv, deadline, operation)
-            })();
-            // Reap an uncertain child while the writer still serializes withdrawal.
-            if completed.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            completed
-        });
+        return super::recovery::deliver_issued(
+            conn,
+            home,
+            packet,
+            &permit,
+            delivery_started,
+            || {
+                let completed = (|| {
+                    write_live_permit(child, &permit)?;
+                    finish(child, next()?, &recv, deadline, operation)
+                })();
+                // Reap an uncertain child while the writer still serializes withdrawal.
+                if completed.is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                completed
+            },
+        );
     }
     finish(child, response, &recv, deadline, operation)
 }

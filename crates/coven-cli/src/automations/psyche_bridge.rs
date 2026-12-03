@@ -68,6 +68,10 @@ enum Command {
     #[serde(rename = "coven.automations.psyche.pin.v1")]
     Pin {
         profile: String,
+        #[serde(
+            default,
+            deserialize_with = "super::contract::types::deserialize_non_null_option"
+        )]
         key_id: Option<String>,
     },
     #[serde(rename = "coven.automations.psyche.dispatch.v1")]
@@ -171,7 +175,7 @@ fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
 #[derive(Clone, Copy)]
 enum HostOperation<'a> {
     Negotiate,
-    Adopt(&'a Connection),
+    Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
     Inspect,
 }
@@ -261,15 +265,16 @@ fn run(
             })?;
             crate::store::durable_barrier(conn)?;
             // Only the process that just created this exact new packet can request a challenge.
+            let delivery_started = std::cell::Cell::new(false);
             let operation = if fresh {
-                HostOperation::Adopt(conn)
+                HostOperation::Adopt(conn, &delivery_started)
             } else {
                 HostOperation::Lookup
             };
             let result = match exchange(home, &packet, operation) {
                 Ok(result) => result,
                 Err(error) => {
-                    if fresh {
+                    if fresh && !delivery_started.get() {
                         recovery::record_withholding(conn, &packet)?;
                     }
                     if error.downcast_ref::<Refused>().is_some() {
@@ -319,8 +324,9 @@ fn run(
                 )
             })?;
             ensure_same(&result, &observed["result"])?;
-            recovery::check_observation(conn, &packet)?;
             let evidence = crate::store::durable_transaction(conn, || {
+                ensure_same(&required_packet(conn, key)?, &packet)?;
+                recovery::check_observation(conn, &packet)?;
                 if let Some(existing) = read_receipt(conn, home, &packet, key)? {
                     ensure_same(&existing["result"], &result)?;
                     if !observed["receiptId"].is_null() {

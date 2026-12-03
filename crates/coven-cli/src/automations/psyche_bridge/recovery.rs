@@ -97,6 +97,7 @@ pub(super) fn record_withholding(conn: &Connection, packet: &Value) -> Result<()
     // Only the fresh issuer calls this after its child exits or is reaped. If
     // issuance committed, even a failed pipe write can no longer prove non-entry.
     crate::store::durable_transaction(conn, || {
+        ensure_same(&required_packet(conn, key(packet)?)?, packet)?;
         conn.execute("UPDATE automation_psyche_admission_v2 SET stage='withheld' WHERE adoption_key=?1 AND stage='prepared'", [key(packet)?])?;
         Ok(())
     })
@@ -127,6 +128,7 @@ pub(super) fn deliver_issued<T>(
     home: &Path,
     packet: &Value,
     permit: &Value,
+    delivery_started: &std::cell::Cell<bool>,
     deliver: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let gate = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -149,6 +151,8 @@ pub(super) fn deliver_issued<T>(
         issued <= now && now < issued + TimeDelta::seconds(10) && now < until,
         "admission expired"
     );
+    // Keep process-local knowledge across a lost response or externally restored image.
+    delivery_started.set(true);
     let response = deliver()?;
     gate.commit()?;
     Ok(response)

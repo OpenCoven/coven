@@ -3604,7 +3604,7 @@ To disable fresh work, pause the definition using its current revision. Preserve
 
 ### Reconcile a fenced producer attempt
 
-Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt.
+Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. The generic attempt-cancel route can return `CANCEL_PENDING` for this sessionless runtime, recording a rejected command response. Use the definition pause to withdraw fresh authority and inspect the actual outcome through reconciliation.
 
 ```sh
 jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.reconcile.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -e '.result'
