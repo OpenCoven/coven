@@ -692,11 +692,19 @@ fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Resul
                 let veto = proposal_decision_payload(fixture, &original, "Late ordinary veto")?;
                 let late_veto = fixture.request("POST", &route, Some(&veto))?;
                 anyhow::ensure!(late_veto.status == 409 && late_veto.body["why"] == "proposal-veto-window-closed");
-                let fresh = submit_output_auto(fixture)?;
-                let replacement = fresh["proposalId"].as_str().context("fresh proposal ID")?;
+                let intake = json!({
+                    "edits": [{"target": FORMAT_PATH, "contents": FORMAT_AFTER}],
+                    "freshIntakeFor": {"proposalId": original, "expectedRevision": veto["expectedRevision"]}
+                });
+                let intake_route = "/api/v1/familiars/sage/edits";
+                let fresh = fixture.request("POST", intake_route, Some(&intake))?;
+                anyhow::ensure!(fresh.status == 202, "{fresh:?}");
+                let replacement = fresh.body["proposalId"].as_str().context("fresh proposal ID")?;
                 anyhow::ensure!(replacement != original);
                 tick_scheduler(fixture, capability)?;
                 fixture.restart_daemon()?;
+                let resume = fixture.request("POST", intake_route, Some(&intake))?;
+                anyhow::ensure!(resume.status == 202 && resume.body["idempotent"] == true && resume.body["proposalId"] == replacement);
                 let mut request =
                     proposal_decision_payload(fixture, &original, "Owner selects fresh intake")?;
                 request["replacementProposalId"] = json!(replacement);
@@ -794,6 +802,8 @@ fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Resul
                     2,
                 )?;
                 anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == bytes);
+                let resumed = fixture.request("POST", intake_route, Some(&intake))?;
+                anyhow::ensure!(resumed.status == 202 && resumed.body["proposalId"] == replacement && resumed.body["idempotent"] == true);
                 let (submissions, old_writes, new_writes): (i64, i64, i64) = fixture.store()?.query_row(
                     "SELECT SUM(event_type='proposal_submitted'), SUM(event_type='apply_audit' AND proposal_id=?1), SUM(event_type='apply_audit' AND proposal_id=?2) FROM ward_audit",
                     rusqlite::params![original, replacement], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
@@ -826,6 +836,32 @@ fn restored_opening_requires_fresh_intake_after_original_deadline() -> Result<()
         anyhow::ensure!(response.status == 409, "already-running window accepted as fresh: {response:?}");
         let held = census_with_count(fixture, &original, "stale-replacement", "open_unverified", 2)?;
         anyhow::ensure!(held["terminalRows"] == json!([]) && held["applyIntentRows"] == json!([]));
+        Ok(())
+    })
+}
+
+#[test]
+fn fresh_intake_retry_after_missing_reply_returns_the_same_replacement() -> Result<()> {
+    run_lifecycle_journey("restored-fresh-intake-lost-reply", |fixture, capability| {
+        let (original, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(pending)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        tick_scheduler(fixture, capability)?;
+        let revision = proposal_decision_payload(fixture, &original, "")?["expectedRevision"].clone();
+        let payload = json!({"edits":[{"target":FORMAT_PATH,"contents":FORMAT_AFTER}],
+            "freshIntakeFor":{"proposalId":original,"expectedRevision":revision}});
+        let route = "/api/v1/familiars/sage/edits";
+        let mut different = payload.clone();
+        different["edits"][0]["contents"] = json!("Different requested bytes");
+        let mismatch = fixture.request("POST", route, Some(&different))?;
+        anyhow::ensure!(mismatch.status == 409 && mismatch.body["why"] == "fresh-intake-original-mismatch", "{mismatch:?}");
+        let first = fixture.request("POST", route, Some(&payload))?;
+        anyhow::ensure!(first.status == 202, "{first:?}");
+        fixture.restart_daemon()?;
+        let retried = fixture.request("POST", route, Some(&payload))?;
+        anyhow::ensure!(retried.status == 202 && retried.body["proposalId"] == first.body["proposalId"] && retried.body["idempotent"] == true, "intake retry created a second replacement: first={first:?}, retry={retried:?}");
         Ok(())
     })
 }

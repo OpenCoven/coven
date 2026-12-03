@@ -1193,12 +1193,16 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>> {
 pub(crate) fn stage_coherence_proposal(
     audit_reservation: &mut crate::store::WardAuditReservation<'_>,
     coven_home: &Path,
-    familiar_id: &str,
-    workspace: &Path,
-    config: &ward::WardConfig,
     edits: &[ward::FileEdit],
-    authorization: &ward::Authorization,
+    context: StagingProbeContext<'_>,
+    fresh_id: Option<uuid::Uuid>,
 ) -> Result<StagedCoherenceProposal> {
+    let StagingProbeContext {
+        familiar_id,
+        workspace,
+        config,
+        authorization,
+    } = context;
     ward::validate_file_edit_budget(edits)?;
     let request_writer = match &authorization.principal_signature_fingerprint {
         Some(fp) => threads::WriterId::new(format!("principal:{fp}")),
@@ -1224,11 +1228,15 @@ pub(crate) fn stage_coherence_proposal(
         },
         review_kind: Some("coherence"),
     };
-    let pending = pending_proposal(&state.familiar_uuid, &request_writer, &lane, edits, now);
+    let mut pending = pending_proposal(&state.familiar_uuid, &request_writer, &lane, edits, now);
+    if let Some(id) = fresh_id {
+        pending.id.0 = id;
+    }
     let staging = match config.compiled_approval_tiers()? {
         Some(bindings) => stage_scheduled_coherence_proposal(
             ScheduledSubmissionContext {
                 audit_reservation,
+                require_veto_window: fresh_id.is_some(),
                 familiar_id,
                 weave_hash: &weave_hash,
             },
@@ -1237,26 +1245,20 @@ pub(crate) fn stage_coherence_proposal(
             edits,
             &bindings,
             now,
-            StagingProbeContext {
-                familiar_id,
-                workspace,
-                config,
-                authorization,
-            },
+            context,
         )?,
         None => {
+            anyhow::ensure!(
+                fresh_id.is_none(),
+                "fresh intake requires scheduled approval tiers"
+            );
             let (pending_path, proposal_id) = stage_legacy_pending_proposal(
                 audit_reservation.connection(),
                 coven_home,
                 pending,
                 lane.review_kind,
                 edits,
-                StagingProbeContext {
-                    familiar_id,
-                    workspace,
-                    config,
-                    authorization,
-                },
+                context,
                 &weave_hash,
             )?;
             StagedCoherenceProposal {
@@ -1280,14 +1282,15 @@ struct StagingLane {
     review_kind: Option<&'static str>,
 }
 
-struct StagingProbeContext<'a> {
-    familiar_id: &'a str,
-    workspace: &'a Path,
-    config: &'a ward::WardConfig,
-    authorization: &'a ward::Authorization,
+pub(crate) struct StagingProbeContext<'a> {
+    pub(crate) familiar_id: &'a str,
+    pub(crate) workspace: &'a Path,
+    pub(crate) config: &'a ward::WardConfig,
+    pub(crate) authorization: &'a ward::Authorization,
 }
 
 struct ScheduledSubmissionContext<'a, 'conn> {
+    require_veto_window: bool,
     audit_reservation: &'a mut crate::store::WardAuditReservation<'conn>,
     familiar_id: &'a str,
     weave_hash: &'a [u8],
@@ -1541,6 +1544,10 @@ fn stage_scheduled_coherence_proposal(
                     reason: error.to_string(),
                 })
             })?;
+    anyhow::ensure!(
+        !submission.require_veto_window || scheduled.veto_deadline().is_some(),
+        "fresh intake requires a veto window"
+    );
     checkpoint(Phase::ProbesBegin);
     let (auto_regression_evidence, probes) = if matches!(
         scheduled.classification().approval_path,

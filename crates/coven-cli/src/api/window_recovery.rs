@@ -179,3 +179,113 @@ pub(super) fn deadline_replay_matches(
             && revalidate_auto_regression(conn, &config, document).is_ok(),
     ))
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct FreshIntakeFor {
+    proposal_id: Uuid,
+    expected_revision: String,
+}
+
+pub(super) enum FreshIntake {
+    Stage(Uuid),
+    Respond(ApiResponse),
+}
+
+// The caller holds the Ward write lock through normal intake and publication.
+// Bind one retry identity to the reviewed original and the exact edit request.
+pub(super) fn fresh_intake(
+    home: &Path,
+    familiar: &str,
+    reference: &Value,
+    edits: &[ward::FileEdit],
+    authorization: &ward::Authorization,
+) -> Result<FreshIntake> {
+    let blocked = |code, why| {
+        json_response(code, &json!({"blocked":true,"why":why})).map(FreshIntake::Respond)
+    };
+    let Ok(reference) = serde_json::from_value::<FreshIntakeFor>(reference.clone()) else {
+        return blocked(400, "invalid-fresh-intake-reference");
+    };
+    if reference.expected_revision.len() != 64
+        || !reference
+            .expected_revision
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return blocked(400, "invalid-fresh-intake-revision");
+    }
+    let revision = reference.expected_revision.to_ascii_lowercase();
+    let original = reference.proposal_id;
+    let targets: Vec<_> = edits
+        .iter()
+        .map(|e| (&e.target, crate::threads_gate::sha256_hex(&e.new_contents)))
+        .collect();
+    let digest = Sha256::digest(serde_json::to_vec(&(
+        "coven:restored-window-fresh-intake:v1",
+        original,
+        &revision,
+        familiar,
+        &authorization.principal_signature_fingerprint,
+        targets,
+    ))?);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let replacement = uuid::Builder::from_custom_bytes(bytes).into_uuid();
+    let store = store_path(home);
+    let conn = store::open_store(&store)?;
+    let deferred = reconcile_scheduled_submission_reservations_with_conn(
+        home,
+        &store,
+        &conn,
+        Some(replacement),
+    )?;
+    if deferred.proposal_ids.contains(&replacement) {
+        return blocked(409, "fresh-intake-reconciliation-pending");
+    }
+    let receipts: i64 = conn.query_row("SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND familiar_id=?2 AND event_type='proposal_submitted' AND decision='staged:scheduled'", rusqlite::params![replacement.to_string(), familiar], |row| row.get(0))?;
+    if receipts == 1 {
+        store::durable_barrier(&conn)?;
+        return Ok(FreshIntake::Respond(json_response(
+            202,
+            &json!({"ok":true,"idempotent":true,"disposition":"submitted","proposalId":replacement}),
+        )?));
+    }
+    if receipts != 0
+        || !matches!(
+            replacement_proposal_candidate(home, replacement)?,
+            ReplacementProposalCandidate::Missing
+        )
+    {
+        return blocked(409, "fresh-intake-ambiguous");
+    }
+    let id = original.to_string();
+    restore_for_review(home, &conn, Some(&id))?;
+    if !visibility_interrupted(&conn, &id)? || proposal_terminal_event(&conn, &id)?.is_some() {
+        return blocked(409, "fresh-intake-original-not-held");
+    }
+    let ReplacementProposalCandidate::Pending(path) =
+        replacement_proposal_candidate(home, original)?
+    else {
+        return blocked(409, "fresh-intake-original-not-pending");
+    };
+    let doc = read_pending_proposal_document(&path)?;
+    if doc.pending().id.0 != original
+        || doc.revision()? != revision
+        || doc.decision_request.is_some()
+        || doc.decision_state.is_some()
+        || doc.pending().familiar_id != crate::threads_gate::familiar_weave_id(familiar)
+        || staged_edits_to_ward_edits(doc.pending())? != edits
+        || authorization_from_writer(&doc.pending().writer).principal_signature_fingerprint
+            != authorization.principal_signature_fingerprint
+        || !matches!(
+            validate_proposal_submission_document(home, &conn, &doc)?,
+            ScheduledSubmissionValidation::Verified
+        )
+        || deadline_replay_matches(home, &conn, &doc, crate::threads_clock::now(home)?)?
+            != Some(true)
+    {
+        return blocked(409, "fresh-intake-original-mismatch");
+    }
+    Ok(FreshIntake::Stage(replacement))
+}

@@ -1170,7 +1170,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let id = path
                 .trim_start_matches("/familiars/")
                 .trim_end_matches("/edits");
-            apply_familiar_edits(coven_home, id, body)
+            apply_familiar_edits(coven_home, id, body, authority)
         }
         // The append-only ward_audit ledger for one familiar — where the
         // /edits write path persists its Gate 4 apply records (#414).
@@ -6159,6 +6159,7 @@ fn apply_familiar_edits(
     coven_home: &Path,
     familiar_id: &str,
     body: Option<&str>,
+    authority: RequestAuthority,
 ) -> Result<ApiResponse> {
     use crate::threads_clock::request_diagnostics::{checkpoint, Phase};
     use crate::ward;
@@ -6266,6 +6267,28 @@ fn apply_familiar_edits(
         .lock()
         .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
     checkpoint(Phase::LockAcquired);
+    let fresh_id = if let Some(reference) = payload.get("freshIntakeFor") {
+        if !authority.allows_ward_proposal_access() {
+            return api_error(
+                403,
+                "transport_forbidden",
+                "Fresh proposal intake requires owner-local IPC.",
+                None,
+            );
+        }
+        match window_recovery::fresh_intake(
+            coven_home,
+            familiar_id,
+            reference,
+            &edits,
+            &authorization,
+        )? {
+            window_recovery::FreshIntake::Stage(id) => Some(id),
+            window_recovery::FreshIntake::Respond(response) => return Ok(response),
+        }
+    } else {
+        None
+    };
     let workspace = crate::cockpit_sources::familiar_workspace(coven_home, familiar_id);
     let config = match ward::WardConfig::load(&workspace) {
         Ok(Some(config)) => config,
@@ -6534,11 +6557,14 @@ fn apply_familiar_edits(
         let staged = match crate::threads_gate::stage_coherence_proposal(
             &mut audit_reservation,
             coven_home,
-            familiar_id,
-            &workspace,
-            &config,
             &staged_edits,
-            &authorization,
+            crate::threads_gate::StagingProbeContext {
+                familiar_id,
+                workspace: &workspace,
+                config: &config,
+                authorization: &authorization,
+            },
+            fresh_id,
         ) {
             Ok(staged) => staged,
             Err(error) if crate::proposal_store::quota_failure(&error).is_some() => {
@@ -6581,6 +6607,10 @@ fn apply_familiar_edits(
     let apply_now = crate::threads_clock::now(coven_home)?;
     let admitted_config = serde_json::to_vec(&config)?;
     let mut final_routing_check = || {
+        anyhow::ensure!(
+            fresh_id.is_none(),
+            "fresh intake requires a scheduled veto window"
+        );
         pause_threads_final_commit_fixture(coven_home)?;
         let current_config = ward::WardConfig::load(&workspace)?
             .context("ordinary apply Ward configuration is unavailable")?;
@@ -6714,11 +6744,14 @@ fn apply_familiar_edits(
             let staged = crate::threads_gate::stage_coherence_proposal(
                 &mut audit_reservation,
                 coven_home,
-                familiar_id,
-                &workspace,
-                &config,
                 &staged_edits,
-                &authorization,
+                crate::threads_gate::StagingProbeContext {
+                    familiar_id,
+                    workspace: &workspace,
+                    config: &config,
+                    authorization: &authorization,
+                },
+                fresh_id,
             );
             let staged = match staged {
                 Ok(staged) => staged,
