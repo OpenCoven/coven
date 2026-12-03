@@ -88,6 +88,9 @@ pub fn execute_occurrence_recovery(
     body: Value,
     now: DateTime<Utc>,
 ) -> Result<RecoveryExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(RecoveryExecution::Rejected(error));
+    }
     let digest = sha256_hex(
         &canonicalize(&body)
             .map_err(|error| format!("failed to canonicalize recovery request: {error:#}"))?,
