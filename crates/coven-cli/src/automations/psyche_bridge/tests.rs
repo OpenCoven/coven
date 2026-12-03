@@ -223,6 +223,27 @@ fn unauthenticated_and_unnegotiated_commands_never_create_a_signing_key() {
     assert!(authority_keys::key_records(&home.conn).unwrap().is_empty());
 }
 
+#[cfg(not(unix))]
+#[test]
+fn unavailable_platform_refuses_fresh_host_before_keys_or_reservation() {
+    let home = Home::new();
+    let changes = home.conn.total_changes();
+    let refused = run(
+        request("dispatch:unsupported:1"),
+        &home.conn,
+        home.path(),
+        |_, _, _| panic!("unsupported platform attempted child negotiation"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.downcast_ref::<Refused>().unwrap().0,
+        ErrorCode::CapabilityUnsupported
+    );
+    assert_eq!(home.conn.total_changes(), changes);
+    assert!(!schema::installed(&home.conn).unwrap());
+    assert!(authority_keys::key_records(&home.conn).unwrap().is_empty());
+}
+
 #[test]
 fn unsupported_peer_cannot_reserve_even_an_authorized_definition() {
     let home = Home::new();

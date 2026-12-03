@@ -208,6 +208,9 @@ fn run(
             }
             preflight.commit()?;
             if missing {
+                if !cfg!(unix) {
+                    return Err(unsupported_host_platform());
+                }
                 exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
                     refused(
                         ErrorCode::CapabilityUnsupported,
@@ -311,6 +314,19 @@ fn run(
     }
 }
 
+fn unsupported_host_platform() -> anyhow::Error {
+    refused(
+        ErrorCode::CapabilityUnsupported,
+        "This platform does not support owner-local Psyche host admission.",
+    )
+}
+
+#[cfg(not(unix))]
+fn authorize_host_entry(_conn: &Connection, _packet: &Value) -> Result<()> {
+    Err(unsupported_host_platform())
+}
+
+#[cfg(unix)]
 fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
     let binding = &packet["executionBinding"];
     let decision = binding["threads"]["decisionId"]
