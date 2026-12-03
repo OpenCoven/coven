@@ -193,8 +193,15 @@ fn run(
             let key = adoption_key.as_str();
             // Key creation takes its own transaction. Historical reads never provision
             // a replacement key, even if a signing role has since been revoked.
-            if packet(conn, key)?.is_none() {
-                check_unclaimed_key(conn, key)?;
+            // An exact concurrent delivery can publish the attempt and packet
+            // between two separate autocommit reads. Classify both in one snapshot.
+            let preflight = conn.unchecked_transaction()?;
+            let missing = packet(&preflight, key)?.is_none();
+            if missing {
+                check_unclaimed_key(&preflight, key)?;
+            }
+            preflight.commit()?;
+            if missing {
                 exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
                     refused(
                         ErrorCode::CapabilityUnsupported,

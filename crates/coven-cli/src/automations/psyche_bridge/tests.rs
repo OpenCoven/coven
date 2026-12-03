@@ -436,3 +436,37 @@ fn legacy_psyche_harness_still_plans_and_launches_manually() {
         assert_eq!(attempts, 1);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn concurrent_exact_delivery_observes_the_reservation_committed_during_negotiation() {
+    use std::sync::mpsc;
+    let home = Home::new();
+    home.register("register:digest:1");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(INPUT), "public").unwrap();
+    create(&home, project.path(), "ACTIVE");
+    let key = "dispatch:simultaneous:1";
+    let path = home.path().to_owned();
+    let (started, ready) = mpsc::sync_channel(0);
+    let (resume, proceed) = mpsc::sync_channel(0);
+    let peer = std::thread::spawn(move || {
+        let conn = crate::store::open_store(&crate::api::store_path(&path)).unwrap();
+        run(request(key), &conn, &path, |home, packet, mode| {
+            if matches!(mode, HostOperation::Negotiate) {
+                started.send(())?;
+                proceed.recv()?;
+            }
+            host(home, packet, mode)
+        })
+    });
+    ready.recv().unwrap();
+    let first = run(request(key), &home.conn, home.path(), host);
+    resume.send(()).unwrap();
+    assert_eq!(peer.join().unwrap().unwrap(), first.unwrap());
+    let attempts: i64 = home
+        .conn
+        .query_row("SELECT count(*) FROM automation_attempts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(attempts, 1);
+}
