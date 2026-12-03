@@ -719,13 +719,28 @@ fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Resul
                     let address = port.local_addr()?;
                     drop(port);
                     fixture.start_owned_daemon_with_transport(Some(address), |daemon, home| daemon.wait_for_health(home))?;
-                    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
-                    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-                    let body = serde_json::to_string(&request)?;
-                    write!(stream, "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
-                    let mut status = String::new();
-                    BufReader::new(stream).read_line(&mut status)?;
-                    anyhow::ensure!(matches!(status.split_whitespace().nth(1), Some("401" | "403")), "unexpected unauthenticated response: {status}");
+                    let observation = match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+                        Ok(mut stream) => {
+                            stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                            stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                            let body = serde_json::to_string(&request)?;
+                            write!(stream, "POST {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+                            let mut status = String::new();
+                            BufReader::new(stream).read_line(&mut status)?;
+                            let code = status.split_whitespace().nth(1);
+                            anyhow::ensure!(matches!(code, Some("401" | "403")), "unexpected unauthenticated response: {status}");
+                            json!({"transport":"tcp", "http_status":code})
+                        }
+                        // The Windows daemon serves the owner-only named pipe and has no TCP listener.
+                        #[cfg(windows)]
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            let listed = proposal_decision_payload(fixture, &original, "")?;
+                            anyhow::ensure!(listed["expectedRevision"] == request["expectedRevision"]);
+                            json!({"transport":"tcp", "connection":"refused", "owner_pipe_revision_matches":true})
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    write_evidence(fixture, "unauthenticated-transport", &observation)?;
                     let untouched = census_with_count(fixture, &original, "unauthenticated", "open_unverified", 2)?;
                     anyhow::ensure!(untouched["terminalRows"] == json!([]) && untouched["applyIntentRows"] == json!([]));
                 }
