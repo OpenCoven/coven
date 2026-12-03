@@ -75,6 +75,9 @@ pub fn execute_attempt_retry(
     body: Value,
     now: DateTime<Utc>,
 ) -> Result<RetryExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(RetryExecution::Rejected(error));
+    }
     let digest = sha256_hex(
         &canonicalize(&body)
             .map_err(|error| format!("failed to canonicalize retry request: {error:#}"))?,

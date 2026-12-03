@@ -3,6 +3,8 @@
 //!
 //! - The installed harness must report one of the versions the envelope was
 //!   proven against.
+//! - Its resolved executable must match the selected native binary's SHA-256
+//!   before even its version probe runs, at preflight and again at admission.
 //! - The owner's API key must be saved ([`super::credential`]).
 //! - The harness starts in an empty folder with a home of its own. Both sit
 //!   in a new private folder under the system's temporary folder, never under
@@ -14,6 +16,10 @@
 //!   harness configuration and credential folders.
 //! - The attempt's channel is opened, and the harness is pointed at its MCP
 //!   configuration.
+//! - No machine policy for the harness exists (#1608). Claude Code loads its
+//!   managed settings, managed MCP configuration and managed preferences
+//!   whatever `--setting-sources` says, and they can add hooks, permissions
+//!   and environment the envelope never granted.
 
 use super::protected_paths;
 use std::fmt;
@@ -26,6 +32,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::channel::Channel;
 use super::credential;
@@ -39,18 +46,133 @@ use crate::automations::runtime_envelope::{RuntimeEnvelope, ServiceBinding};
 const VERSION_TIME: Duration = Duration::from_secs(10);
 /// The most version output read.
 const VERSION_BYTES: u64 = 4096;
+/// The native Claude Code 2.1.305 darwin-arm64 executable selected in #1608.
+/// Other builds need their own tuple and evidence, even at the same version.
+const HARNESS_BINARY_SHA256: &str =
+    "ea3ea3c08d2a9634a4651e687fcf900d410c489bce2b00f22bd7352b91ba704f";
+
+/// Where Claude Code 2.1.305 reads machine policy on this platform. Each is
+/// loaded as `policySettings`, which the harness always adds to its setting
+/// sources, so the envelope's arguments cannot exclude it. Per-user managed
+/// preferences live in a folder per user under `/Library/Managed
+/// Preferences`, so that folder is a root too.
+#[cfg(target_os = "macos")]
+const MACHINE_POLICY: &[&str] = &[
+    "/Library/Application Support/ClaudeCode",
+    "/Library/Managed Preferences/com.anthropic.claudecode.plist",
+];
+#[cfg(not(target_os = "macos"))]
+const MACHINE_POLICY: &[&str] = &["/etc/claude-code"];
+/// The managed preferences domain, looked for in each per-user folder.
+#[cfg(target_os = "macos")]
+const MANAGED_PREFERENCES: (&str, &str) = (
+    "/Library/Managed Preferences",
+    "com.anthropic.claudecode.plist",
+);
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the machine's policy paths and managed preferences
+    /// folder in tests.
+    static MACHINE_POLICY_OVERRIDE: std::cell::RefCell<Option<(Vec<PathBuf>, Option<PathBuf>)>> =
+        const { std::cell::RefCell::new(None) };
+    /// Expected bytes of explicitly constructed stand-ins, captured by the
+    /// fixture writer. Validation never refreshes these expectations.
+    static HARNESS_BINARY_OVERRIDES: std::cell::RefCell<std::collections::BTreeMap<PathBuf, String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Makes this thread's admissions look for machine policy at `paths`, and
+/// for per-user managed preferences under `preferences`.
+#[cfg(test)]
+pub(crate) fn set_machine_policy_for_test(paths: Vec<PathBuf>, preferences: Option<PathBuf>) {
+    MACHINE_POLICY_OVERRIDE.with(|cell| *cell.borrow_mut() = Some((paths, preferences)));
+}
+
+/// Pins a stand-in when its fixture creates it, without bypassing the real
+/// digest comparison. Replacing its bytes afterwards must still refuse.
+#[cfg(test)]
+pub(crate) fn pin_harness_for_test(program: &Path) {
+    let program = fs::canonicalize(program).expect("the fixture's harness resolves");
+    let digest = binary_digest(&program).expect("the fixture's harness is readable");
+    HARNESS_BINARY_OVERRIDES.with(|cell| {
+        cell.borrow_mut().insert(program, digest);
+    });
+}
+
+/// The machine policy paths, and the managed preferences folder whose
+/// per-user subfolders may hold the harness's domain.
+fn machine_policy_paths() -> (Vec<PathBuf>, Option<PathBuf>) {
+    #[cfg(test)]
+    if let Some(paths) = MACHINE_POLICY_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return paths;
+    }
+    let paths = MACHINE_POLICY.iter().map(PathBuf::from).collect();
+    #[cfg(target_os = "macos")]
+    let preferences = Some(PathBuf::from(MANAGED_PREFERENCES.0));
+    #[cfg(not(target_os = "macos"))]
+    let preferences = None;
+    (paths, preferences)
+}
+
+/// The first machine policy source that exists, or that cannot be shown
+/// absent. A path that cannot be inspected counts as present.
+fn machine_policy() -> Option<PathBuf> {
+    let present = |path: &Path| match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    let (paths, preferences) = machine_policy_paths();
+    if let Some(path) = paths.into_iter().find(|path| present(path)) {
+        return Some(path);
+    }
+    let preferences = preferences?;
+    let users = match fs::read_dir(&preferences) {
+        Ok(users) => users,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(preferences),
+    };
+    for user in users {
+        let Ok(user) = user else {
+            return Some(preferences);
+        };
+        // Global preferences for unrelated domains are files, not per-user
+        // folders. Probing beneath one returns ENOTDIR, which must not invent
+        // Claude policy. Follow directory links so their policy still counts.
+        match fs::metadata(user.path()) {
+            Ok(metadata) if !metadata.is_dir() => continue,
+            Ok(_) => {}
+            Err(_) => return Some(user.path()),
+        }
+        let domain = user.path().join("com.anthropic.claudecode.plist");
+        if present(&domain) {
+            return Some(domain);
+        }
+    }
+    None
+}
 
 /// Why a scoped read launch was not admitted. Each message says what to do.
 #[derive(Debug)]
 pub(crate) enum AdmissionError {
     /// The envelope has no scoped read service.
     NotScoped,
+    BinaryUnreadable(String),
+    BinaryNotAdmitted {
+        found: String,
+        admitted: String,
+    },
     VersionUnreadable(String),
     VersionNotAdmitted {
         found: String,
         admitted: &'static [&'static str],
     },
     KeyMissing,
+    /// Machine policy for the harness exists at this path (#1608).
+    MachinePolicy(PathBuf),
+    /// The project folder is the filesystem root, the owner's home, or holds
+    /// the owner's home (#1608).
+    ProjectUnsupported(PathBuf),
     /// `COVEN_HOME` is too long for the channel's socket path.
     HomeTooLong {
         bytes: usize,
@@ -65,6 +187,14 @@ impl fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotScoped => write!(f, "this envelope does not run under the scoped read service"),
+            Self::BinaryUnreadable(why) => write!(
+                f,
+                "could not verify the installed Claude Code binary ({why}); use the dedicated native build selected for this Runtime Authority tuple"
+            ),
+            Self::BinaryNotAdmitted { found, admitted } => write!(
+                f,
+                "Claude Code binary sha256 {found} has not been checked for Runtime Authority runs; this tuple requires sha256 {admitted}"
+            ),
             Self::VersionUnreadable(why) => write!(
                 f,
                 "could not read the installed Claude Code version ({why}); check that `claude --version` works"
@@ -77,6 +207,16 @@ impl fmt::Display for AdmissionError {
             Self::KeyMissing => write!(
                 f,
                 "Runtime Authority runs need the owner's Anthropic API key; save it with `coven automations api-key set`"
+            ),
+            Self::MachinePolicy(path) => write!(
+                f,
+                "Claude Code loads machine policy from {} whatever a launch says, so Runtime Authority runs are not admitted while it exists",
+                path.display()
+            ),
+            Self::ProjectUnsupported(path) => write!(
+                f,
+                "{} is not a project folder: a Runtime Authority run may not read the filesystem root, the owner's home or a folder that holds it; launch from the project itself",
+                path.display()
             ),
             Self::HomeTooLong { bytes, limit } => write!(
                 f,
@@ -155,8 +295,13 @@ pub(in crate::automations) fn prepare(
 ) -> Result<Prepared, AdmissionError> {
     let envelope = request.envelope;
     let service = envelope.service.as_ref().ok_or(AdmissionError::NotScoped)?;
+    if let Some(path) = machine_policy() {
+        return Err(AdmissionError::MachinePolicy(path));
+    }
+    supported_project(request.project, request.owner_home)?;
+    let program = admitted_binary(request.program)?;
     let launch = IsolatedLaunch::create(request.coven_home)?;
-    let version = installed_version(request.program, &launch.home(), VERSION_TIME)?;
+    let version = installed_version(&program, &launch.home(), VERSION_TIME)?;
     if !envelope.harness_versions.contains(&version.as_str()) {
         return Err(AdmissionError::VersionNotAdmitted {
             found: version,
@@ -164,7 +309,7 @@ pub(in crate::automations) fn prepare(
         });
     }
     let key = credential::load(request.coven_home)?.ok_or(AdmissionError::KeyMissing)?;
-    let environment = environment(service, request.program, &launch.home(), &key)?;
+    let environment = environment(service, &program, &launch.home(), &key)?;
     let protected = protected_paths(request.coven_home, request.owner_home, launch.root());
     let protected: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
     let reader = ScopedReader::new(
@@ -188,7 +333,7 @@ pub(in crate::automations) fn prepare(
     args.push("--mcp-config".to_owned());
     args.push(text(channel.config_path())?);
     Ok(Prepared {
-        program: request.program.to_path_buf(),
+        program,
         args,
         environment,
         cwd: launch.cwd(),
@@ -200,8 +345,10 @@ pub(in crate::automations) fn prepare(
 
 /// What admission checks that needs no grant: the envelope runs the scoped
 /// read service, `COVEN_HOME` leaves room for the channel's socket path,
-/// the installed harness reports an admitted version, and the owner's API
-/// key is saved. The trusted adapter runs this before it decides
+/// the installed harness matches the selected binary and reports an admitted
+/// version, the owner's API key is saved, and no machine policy for the harness
+/// exists. The trusted
+/// adapter runs this before it decides
 /// and consumes a Threads decision, so a refusal here burns none. Returns
 /// the version the harness reported.
 pub(crate) fn preflight(
@@ -214,8 +361,12 @@ pub(crate) fn preflight(
     if bytes > limit {
         return Err(AdmissionError::HomeTooLong { bytes, limit });
     }
+    if let Some(path) = machine_policy() {
+        return Err(AdmissionError::MachinePolicy(path));
+    }
+    let program = admitted_binary(program)?;
     let launch = IsolatedLaunch::create(coven_home)?;
-    let version = installed_version(program, &launch.home(), VERSION_TIME)?;
+    let version = installed_version(&program, &launch.home(), VERSION_TIME)?;
     if !envelope.harness_versions.contains(&version.as_str()) {
         return Err(AdmissionError::VersionNotAdmitted {
             found: version,
@@ -224,6 +375,57 @@ pub(crate) fn preflight(
     }
     credential::load(coven_home)?.ok_or(AdmissionError::KeyMissing)?;
     Ok(version)
+}
+
+/// Resolves and verifies the executable before any invocation, including
+/// `--version`. The same absolute target is then used for execution: a
+/// relative PATH entry or an installation symlink cannot resolve differently
+/// in the isolated working folder. Prepare repeats this check after preflight.
+pub(super) fn admitted_binary(program: &Path) -> Result<PathBuf, AdmissionError> {
+    let program = fs::canonicalize(program)
+        .map_err(|error| AdmissionError::BinaryUnreadable(error.to_string()))?;
+    let found = binary_digest(&program)?;
+    let admitted = HARNESS_BINARY_SHA256.to_owned();
+    #[cfg(test)]
+    let admitted = HARNESS_BINARY_OVERRIDES
+        .with(|cell| cell.borrow().get(&program).cloned())
+        .unwrap_or(admitted);
+    if found != admitted {
+        return Err(AdmissionError::BinaryNotAdmitted { found, admitted });
+    }
+    Ok(program)
+}
+
+/// Hashes the entire executable with bounded memory. Refuse non-files before
+/// opening them, so a path naming a FIFO cannot hang admission.
+fn binary_digest(program: &Path) -> Result<String, AdmissionError> {
+    let unreadable = |error: std::io::Error| AdmissionError::BinaryUnreadable(error.to_string());
+    if !fs::metadata(program).map_err(unreadable)?.is_file() {
+        return Err(AdmissionError::BinaryUnreadable(
+            "the executable is not a regular file".to_owned(),
+        ));
+    }
+    let mut file = fs::File::open(program).map_err(unreadable)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let bytes = match file.read(&mut buffer) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(unreadable(error)),
+        };
+        if bytes == 0 {
+            break;
+        }
+        digest.update(&buffer[..bytes]);
+    }
+    let mut output = String::with_capacity(64);
+    for byte in digest.finalize() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Ok(output)
 }
 
 /// The version `program --version` reports, run with nothing in its
@@ -323,6 +525,23 @@ fn search_path(program: &Path) -> Result<String, AdmissionError> {
         Some(folder) => Ok(format!("{}:/usr/bin:/bin", text(folder)?)),
         None => Ok("/usr/bin:/bin".to_owned()),
     }
+}
+
+/// Refuses a project folder that is the filesystem root, the owner's home
+/// or a folder holding it, after links and `..` are resolved. A folder that
+/// cannot be resolved is left to the reader, which refuses it.
+fn supported_project(project: &Path, owner_home: Option<&Path>) -> Result<(), AdmissionError> {
+    let Ok(project) = fs::canonicalize(project) else {
+        return Ok(());
+    };
+    let unsupported = project.parent().is_none()
+        || owner_home
+            .and_then(|home| fs::canonicalize(home).ok())
+            .is_some_and(|home| home.starts_with(&project));
+    if unsupported {
+        return Err(AdmissionError::ProjectUnsupported(project));
+    }
+    Ok(())
 }
 
 fn text(path: &Path) -> Result<String, AdmissionError> {
@@ -434,6 +653,7 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        pin_harness_for_test(&program);
         program
     }
 
@@ -605,6 +825,92 @@ mod tests {
         ]
     }
 
+    /// A replacement can report the admitted version and still be a
+    /// different binary. It must not run even to answer `--version`.
+    fn replace_harness(setup: &Setup) -> PathBuf {
+        let marker = setup.scratch.path().join("replacement-ran");
+        fs::write(
+            &setup.program,
+            format!(
+                "#!/bin/sh\nprintf started > '{}'\necho '2.1.305 (Claude Code)'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        marker
+    }
+
+    #[test]
+    fn preflight_refuses_changed_binary_bytes_before_executing_them() {
+        let setup = Setup::new("2.1.305 (Claude Code)");
+        preflight(&setup.coven_home, &CLAUDE_R0_SCOPED_READ, &setup.program)
+            .expect("the original harness is admitted");
+        let marker = replace_harness(&setup);
+        let error = preflight(&setup.coven_home, &CLAUDE_R0_SCOPED_READ, &setup.program)
+            .expect_err("the same reported version cannot admit different bytes");
+        assert!(
+            matches!(error, AdmissionError::BinaryNotAdmitted { .. }),
+            "{error}"
+        );
+        assert!(!marker.exists(), "a mismatched binary never executes");
+    }
+
+    #[test]
+    fn prepare_rechecks_binary_bytes_after_preflight() {
+        let setup = Setup::new("2.1.305 (Claude Code)");
+        preflight(&setup.coven_home, &CLAUDE_R0_SCOPED_READ, &setup.program)
+            .expect("the original harness is admitted");
+        let marker = replace_harness(&setup);
+        let result = prepare(
+            setup.request(&CLAUDE_R0_SCOPED_READ, &note_scope()),
+            Box::new(Open),
+        );
+        assert!(!marker.exists(), "a mismatched binary never executes");
+        let error = result
+            .err()
+            .expect("a replacement after preflight is refused");
+        assert!(
+            matches!(error, AdmissionError::BinaryNotAdmitted { .. }),
+            "{error}"
+        );
+        assert!(
+            !setup.coven_home.join("runtime/scoped-read").exists(),
+            "a mismatched binary opens no channel"
+        );
+    }
+
+    #[test]
+    fn binary_admission_resolves_links_and_refuses_unreadable_targets() {
+        let setup = Setup::new("2.1.305 (Claude Code)");
+        let link = setup.scratch.path().join("claude-link");
+        std::os::unix::fs::symlink(&setup.program, &link).unwrap();
+        assert_eq!(
+            admitted_binary(&link).unwrap(),
+            fs::canonicalize(&setup.program).unwrap()
+        );
+        let replacement = setup.scratch.path().join("unadmitted-claude");
+        fs::write(&replacement, "#!/bin/sh\necho '2.1.305 (Claude Code)'\n").unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&replacement, &link).unwrap();
+        assert!(matches!(
+            admitted_binary(&link),
+            Err(AdmissionError::BinaryNotAdmitted { .. })
+        ));
+        for path in [
+            setup.scratch.path().join("missing"),
+            setup.scratch.path().to_path_buf(),
+        ] {
+            assert!(
+                matches!(
+                    admitted_binary(&path),
+                    Err(AdmissionError::BinaryUnreadable(_))
+                ),
+                "{} cannot be an admitted executable",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn an_admitted_launch_is_pointed_at_its_channel() {
         let setup = Setup::new("2.1.305 (Claude Code)");
@@ -673,6 +979,197 @@ mod tests {
         assert!(
             !runtime.exists() || fs::read_dir(&runtime).unwrap().count() == 0,
             "a refused launch leaves no channel"
+        );
+    }
+
+    /// Machine policy for the harness refuses admission, at preflight and at
+    /// prepare, before anything is created; its absence admits (#1608).
+    #[test]
+    fn machine_policy_for_the_harness_refuses_the_launch() {
+        let scopes = note_scope();
+        let setup = Setup::new("2.1.305 (Claude Code)");
+        let base = setup.scratch.path().to_path_buf();
+        let folder = base.join("ClaudeCode");
+        let plist = base.join("com.anthropic.claudecode.plist");
+        let preferences = base.join("Managed Preferences");
+        let policy = || {
+            (
+                vec![folder.clone(), plist.clone()],
+                Some(preferences.clone()),
+            )
+        };
+        let refused_with = |expected: &Path| {
+            let (paths, users) = policy();
+            set_machine_policy_for_test(paths, users);
+            let error = prepare(
+                setup.request(&CLAUDE_R0_SCOPED_READ, &scopes),
+                Box::new(Open),
+            )
+            .err()
+            .expect("refused");
+            assert!(
+                matches!(&error, AdmissionError::MachinePolicy(path) if path == expected),
+                "{error}"
+            );
+            assert!(error.to_string().contains("machine policy"), "{error}");
+            assert!(matches!(
+                preflight(&setup.coven_home, &CLAUDE_R0_SCOPED_READ, &setup.program),
+                Err(AdmissionError::MachinePolicy(_))
+            ));
+            let runtime = setup.coven_home.join("runtime/scoped-read");
+            assert!(
+                !runtime.exists() || fs::read_dir(&runtime).unwrap().count() == 0,
+                "a refused launch leaves no channel"
+            );
+        };
+
+        // None of it exists: admitted.
+        let (paths, users) = policy();
+        set_machine_policy_for_test(paths, users);
+        prepare(
+            setup.request(&CLAUDE_R0_SCOPED_READ, &scopes),
+            Box::new(Open),
+        )
+        .expect("no machine policy admits")
+        .finish();
+        preflight(&setup.coven_home, &CLAUDE_R0_SCOPED_READ, &setup.program)
+            .expect("no machine policy passes preflight");
+
+        // An empty managed preferences folder holds no policy.
+        fs::create_dir_all(preferences.join("someone")).unwrap();
+        let (paths, users) = policy();
+        set_machine_policy_for_test(paths, users);
+        prepare(
+            setup.request(&CLAUDE_R0_SCOPED_READ, &scopes),
+            Box::new(Open),
+        )
+        .expect("other users' preferences hold no policy")
+        .finish();
+
+        // A per-user managed preferences domain.
+        let domain = preferences.join("someone/com.anthropic.claudecode.plist");
+        fs::write(&domain, "").unwrap();
+        refused_with(&domain);
+        fs::remove_file(&domain).unwrap();
+
+        // The device-level domain, even as a dangling link.
+        std::os::unix::fs::symlink(base.join("missing"), &plist).unwrap();
+        refused_with(&plist);
+        fs::remove_file(&plist).unwrap();
+
+        // The policy folder, empty or not.
+        fs::create_dir(&folder).unwrap();
+        refused_with(&folder);
+
+        // A path that cannot be inspected counts as present.
+        fs::remove_dir(&folder).unwrap();
+        let locked = base.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        set_machine_policy_for_test(vec![locked.join("ClaudeCode")], None);
+        let unreadable = prepare(
+            setup.request(&CLAUDE_R0_SCOPED_READ, &scopes),
+            Box::new(Open),
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            matches!(unreadable, Err(AdmissionError::MachinePolicy(_))),
+            "an uninspectable policy path refuses"
+        );
+    }
+
+    #[test]
+    fn unrelated_global_managed_preferences_are_not_harness_policy() {
+        let scratch = scratch();
+        let preferences = scratch.path().join("Managed Preferences");
+        fs::create_dir(&preferences).unwrap();
+        let unrelated = preferences.join("com.apple.unrelated.plist");
+        fs::write(&unrelated, "unrelated policy").unwrap();
+        std::os::unix::fs::symlink(&unrelated, preferences.join("another.plist")).unwrap();
+        set_machine_policy_for_test(Vec::new(), Some(preferences.clone()));
+        assert_eq!(machine_policy(), None, "only per-user folders are scanned");
+
+        // Following a per-user folder link must still find actual policy.
+        let user = scratch.path().join("user");
+        fs::create_dir(&user).unwrap();
+        fs::write(user.join("com.anthropic.claudecode.plist"), "policy").unwrap();
+        std::os::unix::fs::symlink(&user, preferences.join("owner")).unwrap();
+        assert_eq!(
+            machine_policy(),
+            Some(preferences.join("owner/com.anthropic.claudecode.plist"))
+        );
+    }
+
+    /// This machine's own policy paths are the ones Claude Code 2.1.305
+    /// reads.
+    #[test]
+    fn the_machine_policy_paths_are_the_harnesses() {
+        let (paths, preferences) = machine_policy_paths();
+        let paths: Vec<String> = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                paths,
+                [
+                    "/Library/Application Support/ClaudeCode",
+                    "/Library/Managed Preferences/com.anthropic.claudecode.plist"
+                ]
+            );
+            assert_eq!(
+                preferences,
+                Some(PathBuf::from("/Library/Managed Preferences"))
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(paths, ["/etc/claude-code"]);
+            assert_eq!(preferences, None);
+        }
+    }
+
+    /// A project folder that is the filesystem root, the owner's home, or a
+    /// folder holding the owner's home is not a project: a grant over it
+    /// reaches other users' homes and the system (#1608).
+    #[test]
+    fn a_project_folder_that_holds_the_owners_home_is_refused() {
+        let scopes = note_scope();
+        let setup = Setup::new("2.1.305 (Claude Code)");
+        let base = setup.scratch.path().to_path_buf();
+        let owner = base.join("users/owner");
+        fs::create_dir_all(owner.join("work/notes")).unwrap();
+        fs::write(owner.join("work/notes/today.md"), "granted notes").unwrap();
+        let attempt = |project: &Path| {
+            let mut request = setup.request(&CLAUDE_R0_SCOPED_READ, &scopes);
+            request.project = project;
+            request.owner_home = Some(&owner);
+            prepare(request, Box::new(Open))
+        };
+        for project in [
+            Path::new("/"),
+            owner.as_path(),
+            &base.join("users"),
+            &owner.join("work/.."),
+        ] {
+            match attempt(project) {
+                Err(AdmissionError::ProjectUnsupported(_)) => {}
+                other => panic!("{} was {:?}", project.display(), other.map(|_| ())),
+            }
+        }
+        // A folder beneath the home is a project.
+        attempt(&owner.join("work"))
+            .expect("a folder in the home")
+            .finish();
+        // So is a folder outside it.
+        attempt(&setup.project)
+            .expect("a folder elsewhere")
+            .finish();
+        let error = attempt(&owner).err().unwrap();
+        assert!(
+            error.to_string().contains("not a project folder"),
+            "{error}"
         );
     }
 }
