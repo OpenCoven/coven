@@ -90,7 +90,7 @@ impl Installed {
                     .arg(input.path())
                     .arg("--live");
             }
-            HostOperation::Lookup => {
+            HostOperation::Lookup | HostOperation::Inspect => {
                 command.arg("lookup").arg("--packet").arg(input.path());
             }
         }
@@ -209,9 +209,9 @@ fn frames(
         recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))?
             .map_err(anyhow::Error::msg)
     };
-    let mut response = next()?;
+    let response = next()?;
     if response["status"] == "admission_challenge" {
-        let HostOperation::Adopt(tx) = operation else {
+        let HostOperation::Adopt(conn) = operation else {
             anyhow::bail!("unexpected challenge")
         };
         let nonce = response["nonce"].as_str().context("missing nonce")?;
@@ -219,28 +219,71 @@ fn frames(
             response.as_object().is_some_and(|o| o.len() == 2),
             "unknown challenge fields"
         );
-        let permit = super::host_admission(tx, home, packet, nonce)?;
-        let mut input = child.stdin.take().context("missing consumer stdin")?;
-        let mut frame = serde_json::to_vec(&permit)?;
-        frame.push(b'\n');
-        // One small frame fits in a fresh pipe even if the child exits early.
-        ensure!(frame.len() <= 4096, "admission frame too large");
-        let (written, completed) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let _ = written.send(input.write_all(&frame));
+        let permit = super::recovery::commit_issuance(conn, home, packet, nonce)?;
+        return super::recovery::deliver_issued(conn, home, packet, &permit, || {
+            let completed = (|| {
+                write_live_permit(child, &permit)?;
+                finish(child, next()?, &recv, deadline, operation)
+            })();
+            // Reap an uncertain child while the writer still serializes withdrawal.
+            if completed.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            completed
         });
-        completed.recv_timeout(deadline.saturating_duration_since(Instant::now()))??;
-        response = next()?;
     }
+    finish(child, response, &recv, deadline, operation)
+}
+
+#[cfg(unix)]
+fn write_live_permit(child: &mut Child, permit: &Value) -> Result<()> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    let mut input = child.stdin.take().context("missing consumer stdin")?;
+    fcntl_setfl(&input, fcntl_getfl(&input)? | OFlags::NONBLOCK)?;
+    let mut frame = serde_json::to_vec(permit)?;
+    frame.push(b'\n');
+    ensure!(frame.len() <= 4096, "admission frame too large");
+    // No asynchronously scheduled writer can survive the authority transaction.
+    input.write_all(&frame)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_live_permit(_child: &mut Child, _permit: &Value) -> Result<()> {
+    Err(super::unsupported_host_platform())
+}
+
+#[derive(Debug)]
+pub(super) enum LookupFailure {
+    NotFound,
+    Indeterminate,
+}
+impl std::fmt::Display for LookupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "not_found",
+            Self::Indeterminate => "indeterminate",
+        })
+    }
+}
+impl std::error::Error for LookupFailure {}
+
+fn finish(
+    child: &mut Child,
+    response: Value,
+    recv: &mpsc::Receiver<std::result::Result<Value, &'static str>>,
+    deadline: Instant,
+    operation: HostOperation<'_>,
+) -> Result<Value> {
     drop(child.stdin.take());
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "consumer refused");
-            break;
+            break status;
         }
         ensure!(Instant::now() < deadline, "consumer deadline");
         thread::sleep(Duration::from_millis(10));
-    }
+    };
     ensure!(
         matches!(
             recv.recv_timeout(deadline.saturating_duration_since(Instant::now())),
@@ -248,6 +291,21 @@ fn frames(
         ),
         "extra consumer output"
     );
+    if !status.success() {
+        if matches!(operation, HostOperation::Lookup | HostOperation::Inspect) {
+            if status.code() == Some(5) && response == serde_json::json!({"status":"not_found"}) {
+                return Err(LookupFailure::NotFound.into());
+            }
+            if status.code() == Some(4)
+                && response["status"] == "indeterminate"
+                && response["executionId"].is_string()
+                && response.as_object().is_some_and(|o| o.len() == 2)
+            {
+                return Err(LookupFailure::Indeterminate.into());
+            }
+        }
+        anyhow::bail!("consumer refused");
+    }
     if let HostOperation::Negotiate = operation {
         ensure!(
             response["status"] == "observed"
@@ -267,5 +325,27 @@ fn frames(
             && response["executionId"] == response["result"]["executionId"],
         "unknown consumer response"
     );
+    if matches!(operation, HostOperation::Inspect) {
+        let receipt = match response["status"].as_str() {
+            Some("verified") => {
+                let id = response["receiptId"]
+                    .as_str()
+                    .context("consumer receipt id missing")?;
+                ensure!(
+                    !id.is_empty() && id.len() <= 256,
+                    "invalid stored receipt id"
+                );
+                Some(id)
+            }
+            _ => {
+                ensure!(
+                    response["receiptId"].is_null(),
+                    "unexpected stored receipt id"
+                );
+                None
+            }
+        };
+        return Ok(serde_json::json!({"result":response["result"],"receiptId":receipt}));
+    }
     Ok(response["result"].clone())
 }

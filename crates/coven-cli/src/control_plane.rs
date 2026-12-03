@@ -138,6 +138,7 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.psyche.pin.v1",
                     "coven.automations.psyche.dispatch.v1",
                     "coven.automations.psyche.lookup.v1",
+                    "coven.automations.psyche.reconcile.v1",
                     "coven.automations.psyche.settle.v1",
                     "coven.automations.definition.create.v1",
                     "coven.automations.definition.revise.v1",

@@ -23,18 +23,27 @@ fn host(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
     if matches!(mode, HostOperation::Negotiate) {
         return Ok(Value::Null);
     }
-    if matches!(mode, HostOperation::Adopt(_)) {
-        let _entry = std::fs::File::create_new(&file)?;
-        std::fs::write(
-            &file,
-            serde_json::to_vec(&json!({
-                "profile":"psyche.automation.result.v1","attemptId":p["invocation"]["attemptId"],"invocationKey":p["invocation"]["invocationKey"],
-                "producerInstance":p["invocation"]["producerInstance"],"requestDigest":p["invocation"]["requestDigest"],"executionId":"psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8",
-                "outputDigest":format!("sha256:{}",super::super::contract::canonical_json::sha256_hex(p["request"]["text"].as_str().unwrap().as_bytes()))
-            }))?,
-        )?;
+    if let HostOperation::Adopt(conn) = mode {
+        let permit = recovery::commit_issuance(conn, home, p, &"ab".repeat(32))?;
+        recovery::deliver_issued(conn, home, p, &permit, || {
+            let _entry = std::fs::File::create_new(&file)?;
+            std::fs::write(
+                &file,
+                serde_json::to_vec(&json!({
+                    "profile":"psyche.automation.result.v1","attemptId":p["invocation"]["attemptId"],"invocationKey":p["invocation"]["invocationKey"],
+                    "producerInstance":p["invocation"]["producerInstance"],"requestDigest":p["invocation"]["requestDigest"],"executionId":"psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8",
+                    "outputDigest":format!("sha256:{}",super::super::contract::canonical_json::sha256_hex(p["request"]["text"].as_str().unwrap().as_bytes()))
+                }))?,
+            )?;
+            Ok(())
+        })?;
     }
-    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+    let result: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+    if matches!(mode, HostOperation::Inspect) {
+        let receipt = std::fs::read_to_string(home.join("verified-receipt")).ok();
+        return Ok(json!({"result":result, "receiptId":receipt}));
+    }
+    Ok(result)
 }
 fn create(home: &Home, project: &Path, status: &str) {
     let def = json!({"schemaVersion":1,"id":"digest","name":"digest","status":status,"rrule":"FREQ=DAILY;BYHOUR=9","timezone":"utc","misfire":"latest","overlap":"forbid","timeoutMinutes":5,"runtime":"psyche","familiarId":"sage","cwd":project,"prompt":"Hash the bounded public input.","authority":{"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[{"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false}],"proposalSafe":false,"psycheRequest":{"operation":"sha256","text":"public"}}});
@@ -533,4 +542,383 @@ fn concurrent_exact_delivery_observes_the_reservation_committed_during_negotiati
         .query_row("SELECT count(*) FROM automation_attempts", [], |r| r.get(0))
         .unwrap();
     assert_eq!(attempts, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovision() {
+    let home = Home::new();
+    let role = AuthorityKeyRole::DispatchAuthority;
+    let initial =
+        authority_keys::current_signing_key(&home.conn, home.path(), role, Utc::now()).unwrap();
+    let id = initial.record().key_id.clone();
+    let at = initial.record().valid_from + TimeDelta::seconds(1);
+    authority_keys::rotate_signing_key(&home.conn, home.path(), role, at).unwrap();
+    let inspect = || {
+        run(
+            command(
+                json!({"action":"coven.automations.psyche.pin.v1","profile":PROFILE,"keyId":id}),
+            ),
+            &home.conn,
+            home.path(),
+            host,
+        )
+        .unwrap()
+    };
+    let changes = home.conn.total_changes();
+    let retired = inspect();
+    assert_eq!(retired["keyId"], id);
+    assert_eq!(retired["validUntil"], at.millis_z());
+    assert!(retired["revokedAt"].is_null());
+    assert_eq!(changes, home.conn.total_changes());
+    let revoked = at + TimeDelta::seconds(1);
+    authority_keys::revoke_key(
+        &home.conn,
+        home.path(),
+        &id,
+        "retired key compromised",
+        revoked,
+    )
+    .unwrap();
+    assert_eq!(inspect()["revokedAt"], revoked.millis_z());
+}
+
+#[cfg(unix)]
+mod recovery_cases {
+    use super::*;
+    const KEY: &str = "dispatch:recovery:1";
+    fn setup() -> (Home, tempfile::TempDir) {
+        let home = Home::new();
+        home.register("register:digest:1");
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(INPUT), "public").unwrap();
+        create(&home, project.path(), "ACTIVE");
+        (home, project)
+    }
+    fn reconcile(conn: &Connection, home: &Path) -> Value {
+        run(command(json!({"action":"coven.automations.psyche.reconcile.v1","profile":PROFILE,"adoptionKey":KEY})),conn,home,|home,p,mode| {
+            assert!(matches!(mode,HostOperation::Inspect));
+            host(home,p,mode)
+        }).unwrap()
+    }
+    fn assert_code(error: anyhow::Error, code: ErrorCode) {
+        assert_eq!(
+            error.downcast_ref::<Refused>().map(|f| f.0),
+            Some(code),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn restored_preissuance_snapshot_conflicts_with_actual_later_host_and_cannot_settle() {
+        let (home, _project) = setup();
+        let archive = tempfile::tempdir().unwrap();
+        let path = archive.path().join("coven.sqlite3");
+        let first = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
+            if let HostOperation::Adopt(conn) = mode {
+                conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+            }
+            host(home, p, mode)
+        })
+        .unwrap();
+        let original = run(
+            settle_command(KEY, &first["result"]),
+            &home.conn,
+            home.path(),
+            host,
+        )
+        .unwrap();
+        let restored = crate::store::open_store(&path).unwrap();
+        let conflict = reconcile(&restored, home.path());
+        assert_eq!(conflict["disposition"], "evidence_conflict");
+        assert_eq!(conflict["admission"], "prepared");
+        assert_eq!(conflict["result"], first["result"]);
+        assert_eq!(conflict["receiptId"], Value::Null);
+        for cmd in [request(KEY), settle_command(KEY, &first["result"])] {
+            assert_code(
+                run(cmd, &restored, home.path(), host).unwrap_err(),
+                ErrorCode::IllegalTransition,
+            );
+        }
+        std::fs::remove_file(home.path().join("observed")).unwrap();
+        assert_eq!(
+            reconcile(&restored, home.path())["disposition"],
+            "indeterminate"
+        );
+        assert_eq!(reconcile(&home.conn, home.path())["receipt"], original);
+    }
+
+    #[test]
+    fn restored_issued_snapshot_cannot_replace_a_receipt_already_retained_by_the_host() {
+        let (home, _project) = setup();
+        let out = run(request(KEY), &home.conn, home.path(), host).unwrap();
+        let archive = tempfile::tempdir().unwrap();
+        let path = archive.path().join("coven.sqlite3");
+        home.conn
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let original = run(
+            settle_command(KEY, &out["result"]),
+            &home.conn,
+            home.path(),
+            host,
+        )
+        .unwrap();
+        let id = original["baseReceipt"]["receiptId"].as_str().unwrap();
+        std::fs::write(home.path().join("verified-receipt"), id).unwrap();
+        let conn = crate::store::open_store(&path).unwrap();
+        let report = reconcile(&conn, home.path());
+        assert_eq!(report["disposition"], "evidence_conflict");
+        assert_eq!(report["hostReceiptId"], id);
+        assert!(report["receiptId"].is_null());
+        assert_code(
+            run(
+                settle_command(KEY, &out["result"]),
+                &conn,
+                home.path(),
+                host,
+            )
+            .unwrap_err(),
+            ErrorCode::IllegalTransition,
+        );
+        assert_eq!(reconcile(&home.conn, home.path())["receipt"], original);
+    }
+
+    #[test]
+    fn exact_base_schema_upgrades_once_and_never_backfills_a_legacy_admission() {
+        let (home, _project) = setup();
+        let out = run(request(KEY), &home.conn, home.path(), host).unwrap();
+        let original = run(
+            settle_command(KEY, &out["result"]),
+            &home.conn,
+            home.path(),
+            host,
+        )
+        .unwrap();
+        home.conn
+            .execute_batch("DROP TABLE automation_psyche_admission_v2")
+            .unwrap();
+        assert!(matches!(
+            schema::generation(&home.conn).unwrap(),
+            schema::Generation::Base
+        ));
+        assert_eq!(reconcile(&home.conn, home.path())["receipt"], original);
+        crate::store::durable_transaction(&home.conn, || ensure_schema(&home.conn)).unwrap();
+        let after = reconcile(&home.conn, home.path());
+        assert_eq!(after["admission"], "unknown");
+        assert_eq!(after["receipt"], original);
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_admission_transition")
+            .unwrap();
+        assert!(check_existing_schema(&home.conn).is_err());
+        assert!(
+            crate::store::durable_transaction(&home.conn, || ensure_schema(&home.conn)).is_err()
+        );
+    }
+
+    #[test]
+    fn malformed_permit_cannot_enable_settlement_or_positive_nonentry() {
+        let (home, _project) = setup();
+        let out = run(request(KEY), &home.conn, home.path(), host).unwrap();
+        // Represent tampered data with the original declared schema restored.
+        let guard: String = home
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='automation_psyche_admission_transition'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_admission_transition")
+            .unwrap();
+        home.conn
+            .execute(
+                "UPDATE automation_psyche_admission_v2 SET permit='{}' WHERE adoption_key=?1",
+                [KEY],
+            )
+            .unwrap();
+        home.conn.execute_batch(&guard).unwrap();
+        let report = reconcile(&home.conn, home.path());
+        assert_eq!(report["disposition"], "issuance_unverified");
+        assert_eq!(report["permitVerification"], "unverified");
+        assert_code(
+            run(
+                settle_command(KEY, &out["result"]),
+                &home.conn,
+                home.path(),
+                host,
+            )
+            .unwrap_err(),
+            ErrorCode::AuthorityRequired,
+        );
+        assert!(report["receiptId"].is_null());
+    }
+
+    #[test]
+    fn definite_withholding_is_positive_and_reopening_never_promotes_missing_evidence() {
+        let (home, _project) = setup();
+        let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
+            if let HostOperation::Adopt(conn) = mode {
+                let (_, response) = route_action_with_authority(
+                    json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:before-challenge"}),
+                    conn,
+                    &NoopSessionRuntime,
+                    CommandAuthority::OwnerLocal,
+                );
+                assert!(response.accepted);
+                recovery::commit_issuance(conn, home, p, &"ab".repeat(32))?;
+                unreachable!("withdrawn grant signed a permit")
+            }
+            Ok(Value::Null)
+        });
+        assert_code(initial.unwrap_err(), ErrorCode::AuthorityRequired);
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        let result = reconcile(&reopened, home.path());
+        assert_eq!(result["disposition"], "permit_withheld");
+        assert_eq!(result["admission"], "withheld");
+        assert!(result["permitDigest"].is_null() && result["receiptId"].is_null());
+        assert_code(
+            run(request(KEY), &reopened, home.path(), host).unwrap_err(),
+            ErrorCode::IllegalTransition,
+        );
+        assert!(!home.path().join("observed").exists());
+        // A complete base-v1 backup contains the original packet but no admission journal.
+        reopened
+            .execute_batch("DROP TABLE automation_psyche_admission_v2")
+            .unwrap();
+        check_existing_schema(&reopened).unwrap();
+        let legacy = reconcile(&reopened, home.path());
+        assert_eq!(legacy["admission"], "unknown");
+        assert_eq!(legacy["disposition"], "indeterminate");
+        assert!(!home.path().join("observed").exists());
+    }
+
+    #[test]
+    fn postcommit_issuance_barrier_failure_withholds_permit_and_remains_ambiguous() {
+        let (home, _project) = setup();
+        let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
+            if let HostOperation::Adopt(conn) = mode {
+                crate::durable_fs::fail_next_directory_sync();
+                recovery::commit_issuance(conn, home, p, &"bc".repeat(32))?;
+                unreachable!("failed durability barrier permitted delivery")
+            }
+            Ok(Value::Null)
+        });
+        assert_code(initial.unwrap_err(), ErrorCode::IllegalTransition);
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        let result = reconcile(&reopened, home.path());
+        assert_eq!(result["disposition"], "indeterminate");
+        assert_eq!(result["admission"], "issuance_committed");
+        assert_eq!(result["permitVerification"], "authenticated");
+        assert!(result["permitDigest"].is_string() && result["receiptId"].is_null());
+        assert!(!result.to_string().contains(&"bc".repeat(32)));
+        assert!(!home.path().join("observed").exists());
+    }
+
+    #[test]
+    fn rotation_or_revocation_after_durable_issuance_fences_the_live_pipe() {
+        for revoke in [true, false] {
+            let (home, _project) = setup();
+            let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
+                if let HostOperation::Adopt(conn) = mode {
+                    let permit = recovery::commit_issuance(conn, home, p, &"cd".repeat(32))?;
+                    let id = permit["authentication"]["keyId"].as_str().unwrap();
+                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    if revoke {
+                        authority_keys::revoke_key(conn, home, id, "incident", at)?;
+                    } else {
+                        authority_keys::rotate_signing_key(
+                            conn,
+                            home,
+                            AuthorityKeyRole::DispatchAuthority,
+                            at,
+                        )?;
+                    }
+                    recovery::deliver_issued(conn, home, p, &permit, || -> Result<()> {
+                        panic!("changed authority released a permit")
+                    })?;
+                    unreachable!()
+                }
+                Ok(Value::Null)
+            });
+            assert_code(initial.unwrap_err(), ErrorCode::AuthorityRequired);
+            let report = reconcile(&home.conn, home.path());
+            assert_eq!(report["disposition"], "indeterminate");
+            assert_eq!(report["admission"], "issuance_committed");
+            assert_eq!(
+                report["signerStatus"],
+                if revoke { "revoked" } else { "retired" }
+            );
+            assert_eq!(
+                report["permitVerification"],
+                if revoke {
+                    "unverified"
+                } else {
+                    "authenticated"
+                }
+            );
+            assert!(report["receiptId"].is_null());
+            assert!(!home.path().join("observed").exists());
+        }
+    }
+
+    #[test]
+    fn retired_signer_refuses_new_settlement_and_revoked_history_retains_original_receipt() {
+        for settled in [false, true] {
+            let (home, _project) = setup();
+            let out = run(request(KEY), &home.conn, home.path(), host).unwrap();
+            let signed = settled.then(|| {
+                run(
+                    settle_command(KEY, &out["result"]),
+                    &home.conn,
+                    home.path(),
+                    host,
+                )
+                .unwrap()
+            });
+            let id = out["packet"]["invocation"]["authentication"]["keyId"]
+                .as_str()
+                .unwrap();
+            let at = Utc::now() + TimeDelta::milliseconds(1);
+            authority_keys::rotate_signing_key(
+                &home.conn,
+                home.path(),
+                AuthorityKeyRole::DispatchAuthority,
+                at,
+            )
+            .unwrap();
+            let report = reconcile(&home.conn, home.path());
+            assert_eq!(report["signerStatus"], "retired");
+            if let Some(signed) = signed {
+                assert_eq!(report["disposition"], "verified_receipt");
+                assert_eq!(report["receipt"], signed);
+                authority_keys::revoke_key(
+                    &home.conn,
+                    home.path(),
+                    id,
+                    "historical compromise",
+                    at + TimeDelta::milliseconds(1),
+                )
+                .unwrap();
+                let report = reconcile(&home.conn, home.path());
+                assert_eq!(report["disposition"], "retained_receipt_unverified");
+                assert_eq!(report["receiptId"], signed["baseReceipt"]["receiptId"]);
+                assert!(report["receipt"].is_null());
+            } else {
+                assert_eq!(report["disposition"], "original_signer_unavailable");
+                assert_code(
+                    run(
+                        settle_command(KEY, &out["result"]),
+                        &home.conn,
+                        home.path(),
+                        host,
+                    )
+                    .unwrap_err(),
+                    ErrorCode::AuthorityRequired,
+                );
+                assert!(reconcile(&home.conn, home.path())["receiptId"].is_null());
+            }
+        }
+    }
 }

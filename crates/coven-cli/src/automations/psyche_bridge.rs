@@ -29,6 +29,7 @@ use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
 mod host;
+mod recovery;
 mod schema;
 pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
@@ -37,6 +38,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
     "coven.automations.psyche.lookup.v1",
+    "coven.automations.psyche.reconcile.v1",
     "coven.automations.psyche.settle.v1",
 ];
 pub(crate) const SCHEMA: &str = "
@@ -64,7 +66,10 @@ BEGIN SELECT RAISE(ABORT,'retained Psyche result'); END;
 #[serde(tag = "action", deny_unknown_fields, rename_all_fields = "camelCase")]
 enum Command {
     #[serde(rename = "coven.automations.psyche.pin.v1")]
-    Pin { profile: String },
+    Pin {
+        profile: String,
+        key_id: Option<String>,
+    },
     #[serde(rename = "coven.automations.psyche.dispatch.v1")]
     Dispatch {
         profile: String,
@@ -74,6 +79,11 @@ enum Command {
     },
     #[serde(rename = "coven.automations.psyche.lookup.v1")]
     Lookup {
+        profile: String,
+        adoption_key: AdoptionKey,
+    },
+    #[serde(rename = "coven.automations.psyche.reconcile.v1")]
+    Reconcile {
         profile: String,
         adoption_key: AdoptionKey,
     },
@@ -161,8 +171,9 @@ fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
 #[derive(Clone, Copy)]
 enum HostOperation<'a> {
     Negotiate,
-    Adopt(&'a Transaction<'a>),
+    Adopt(&'a Connection),
     Lookup,
+    Inspect,
 }
 
 fn run(
@@ -176,18 +187,27 @@ fn run(
         Ok::<_, anyhow::Error>(())
     };
     match command {
-        Command::Pin { profile } => {
+        Command::Pin { profile, key_id } => {
             check(profile)?;
-            let key = authority_keys::current_signing_key(
-                conn,
-                home,
-                AuthorityKeyRole::DispatchAuthority,
-                Utc::now(),
-            )?;
-            let k = key.record();
-            Ok(
-                json!({"producerInstance":k.producer_instance_id,"role":k.role.as_str(),"keyId":k.key_id,"proofRef":k.proof_ref,"publicKeyDerHex":k.public_key_der_hex,"validFrom":k.valid_from.millis_z(),"validUntil":k.valid_until.map(|t|t.millis_z()),"revokedAt":k.revoked_at.map(|t|t.millis_z())}),
-            )
+            let record = match key_id {
+                Some(id) => recovery::named_record(conn, &id)?,
+                None => authority_keys::current_signing_key(
+                    conn,
+                    home,
+                    AuthorityKeyRole::DispatchAuthority,
+                    Utc::now(),
+                )?
+                .record()
+                .clone(),
+            };
+            Ok(recovery::public_pin(&record))
+        }
+        Command::Reconcile {
+            profile,
+            adoption_key,
+        } => {
+            check(profile)?;
+            recovery::reconcile(conn, home, adoption_key.as_str(), exchange)
         }
         Command::Dispatch {
             profile,
@@ -240,30 +260,29 @@ fn run(
                 Ok(found)
             })?;
             crate::store::durable_barrier(conn)?;
-            // The packet reservation survives an interrupted call. Only the first
-            // caller can take this branch. Serialize the bounded adopt with withdrawals.
-            let gate = fresh
-                .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Immediate))
-                .transpose()?;
-            if let Some(tx) = &gate {
-                authorize_host_entry(tx, &packet)?;
-            }
-            let result = exchange(
-                home,
-                &packet,
-                gate.as_ref()
-                    .map_or(HostOperation::Lookup, HostOperation::Adopt),
-            )
-            .map_err(|_| {
-                refused(
-                    ErrorCode::IllegalTransition,
-                    "Psyche execution indeterminate. Lookup is required.",
-                )
-            })?;
-            if let Some(tx) = gate {
-                tx.commit()?;
-            }
+            // Only the process that just created this exact new packet can request a challenge.
+            let operation = if fresh {
+                HostOperation::Adopt(conn)
+            } else {
+                HostOperation::Lookup
+            };
+            let result = match exchange(home, &packet, operation) {
+                Ok(result) => result,
+                Err(error) => {
+                    if fresh {
+                        recovery::record_withholding(conn, &packet)?;
+                    }
+                    if error.downcast_ref::<Refused>().is_some() {
+                        return Err(error);
+                    }
+                    return Err(refused(
+                        ErrorCode::IllegalTransition,
+                        "Psyche execution indeterminate. Reconcile the retained attempt.",
+                    ));
+                }
+            };
             validate_result(&packet, &result)?;
+            recovery::check_observation(conn, &packet)?;
             Ok(json!({"packet":packet,"result":result}))
         }
         Command::Lookup {
@@ -293,17 +312,30 @@ fn run(
                 crate::store::durable_barrier(conn)?;
                 return Ok(existing);
             }
-            let observed = exchange(home, &packet, HostOperation::Lookup).map_err(|_| {
+            let observed = exchange(home, &packet, HostOperation::Inspect).map_err(|_| {
                 refused(
                     ErrorCode::IllegalTransition,
                     "Psyche result is unavailable.",
                 )
             })?;
-            ensure_same(&result, &observed)?;
+            ensure_same(&result, &observed["result"])?;
+            recovery::check_observation(conn, &packet)?;
             let evidence = crate::store::durable_transaction(conn, || {
                 if let Some(existing) = read_receipt(conn, home, &packet, key)? {
                     ensure_same(&existing["result"], &result)?;
+                    if !observed["receiptId"].is_null() {
+                        ensure_same(
+                            &existing["baseReceipt"]["receiptId"],
+                            &observed["receiptId"],
+                        )?;
+                    }
                     return Ok(existing);
+                }
+                if !observed["receiptId"].is_null() {
+                    return Err(refused(
+                        ErrorCode::IllegalTransition,
+                        "Host retains a receipt absent from this producer. Preserve the original.",
+                    ));
                 }
                 settle(conn, home, &packet, &result, key)?;
                 read_receipt(conn, home, &packet, key)?.context("receipt not committed")
@@ -363,7 +395,7 @@ fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
 
 /// A nonce reaches this function only from the verified child process. The gate
 /// keeps revocation and cancellation serialized with both signing and host entry.
-fn host_admission(tx: &Transaction<'_>, home: &Path, packet: &Value, nonce: &str) -> Result<Value> {
+fn host_admission(tx: &Connection, home: &Path, packet: &Value, nonce: &str) -> Result<Value> {
     ensure!(
         nonce.len() == 64
             && nonce
@@ -387,13 +419,7 @@ fn host_admission(tx: &Transaction<'_>, home: &Path, packet: &Value, nonce: &str
         .context("missing authority deadline")?
         .parse::<chrono::DateTime<Utc>>()?;
     ensure!(now < until, "authorization window closed");
-    let current =
-        authority_keys::existing_signing_key(tx, home, AuthorityKeyRole::DispatchAuthority)?
-            .context("missing dispatch key")?;
-    ensure!(
-        inv["authentication"]["keyId"] == current.record().key_id,
-        "producer key changed"
-    );
+    recovery::require_original_signer(tx, home, packet)?;
     TrustedAuthority::new(tx, home, now).psyche_host_admission(inv, nonce)
 }
 
@@ -620,10 +646,15 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
         "INSERT INTO automation_psyche_invocations_v1(adoption_key,attempt_id,packet) VALUES(?1,?2,?3)",
         params![key,attempt,serde_json::to_string(&packet)?],
     )?;
+    conn.execute(
+        "INSERT INTO automation_psyche_admission_v2(adoption_key,stage) VALUES(?1,'prepared')",
+        [key],
+    )?;
     Ok(packet)
 }
 
 fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &str) -> Result<()> {
+    recovery::require_original_signer(conn, home, packet)?;
     let binding: AutomationExecutionBinding =
         serde_json::from_value(packet["executionBinding"].clone())?;
     let run = binding.base.run_id.as_str();
@@ -655,13 +686,6 @@ fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &
     let id = format!("receipt-{}", Uuid::new_v4().simple());
     let receipt = receipts::build_psyche_receipt(&id, &binding, &familiar, now, result)?;
     let adapter = TrustedAuthority::new(conn, home, now);
-    let key_record =
-        authority_keys::existing_signing_key(conn, home, AuthorityKeyRole::DispatchAuthority)?
-            .context("terminal signing unavailable")?;
-    ensure!(
-        packet["invocation"]["authentication"]["keyId"] == key_record.record().key_id,
-        "terminal signer changed"
-    );
     let sidecar = adapter.produce_terminal_evidence(&AutomationTerminalAuthorityRequest {
         execution_binding: &binding,
         receipt: &receipt,
@@ -700,12 +724,33 @@ fn read_receipt(
     let Some((id, result)) = record else {
         return Ok(None);
     };
+    let unavailable = || {
+        refused(ErrorCode::AuthorityRequired, "Original receipt signer is untrusted. Preserve the retained receipt and inspect its historical pin.")
+    };
+    let record = recovery::named_record(
+        conn,
+        packet["invocation"]["authentication"]["keyId"]
+            .as_str()
+            .context("missing receipt signer")?,
+    )
+    .map_err(|_| unavailable())?;
+    if record.revoked_at.is_some() {
+        return Err(unavailable());
+    }
     let retained = receipts::read_authorized_receipt(
         conn,
         &id,
         &TrustedAuthority::new(conn, home, Utc::now()),
     )?
     .context("authorized receipt missing")?;
+    let produced = retained
+        .receipt
+        .produced_at
+        .as_str()
+        .parse::<chrono::DateTime<Utc>>()?;
+    if produced < record.valid_from || record.valid_until.is_some_and(|end| produced >= end) {
+        return Err(unavailable());
+    }
     let result: Value = serde_json::from_str(&result)?;
     validate_result(packet, &result)?;
     let result_digest = super::contract::canonical_json::sha256_digest(&result)?;
