@@ -817,7 +817,12 @@ pub fn execute_mission_get(
     if authority != CommandAuthority::OwnerLocal {
         return not_found(mission_id);
     }
-    match mission_view(conn, mission_id)? {
+    let view = mission_view(conn, mission_id)?;
+    let view = view.filter(|mission| {
+        body.get("expectedPrincipalId")
+            .is_none_or(|expected| mission.pointer("/principal/principalId") == Some(expected))
+    });
+    match view {
         Some(view) => Ok(MissionExecution::Success {
             payload: view,
             replayed: false,
@@ -2278,6 +2283,33 @@ mod tests {
                 json!({ "action": GET_ACTION, "missionId": mission_id, "prompt": true })
             )["code"],
             "VALIDATION_FAILED"
+        );
+    }
+
+    #[test]
+    fn fenced_mission_read_requires_the_retained_mission_owner() {
+        let fixture = fixture();
+        let conn = &fixture.home.conn;
+        let key = "adopt:mission:fenced-read";
+        committed(submit(&fixture, flat(key, payload(&fixture, now()))));
+        let owner = crate::automations::owner_grants::read_owner_principal_id(conn)
+            .unwrap()
+            .unwrap();
+        let get = |principal: &str| {
+            execute_mission_get(conn, CommandAuthority::OwnerLocal,
+            &json!({"action": GET_ACTION, "missionId": mission_id_for(key), "expectedPrincipalId":principal})).unwrap()
+        };
+        assert!(matches!(get(&owner), MissionExecution::Success { .. }));
+        // Model a retained mission from a different owner in a disposable store.
+        conn.execute(
+            "UPDATE automation_owner_principal SET principal_id = ?1 WHERE singleton = 1",
+            ["principal:test:second-owner"],
+        )
+        .unwrap();
+        assert_eq!(refused(get(&owner))["code"], "AUTHORITY_REQUIRED");
+        assert_eq!(
+            refused(get("principal:test:second-owner"))["code"],
+            "NOT_FOUND"
         );
     }
 
