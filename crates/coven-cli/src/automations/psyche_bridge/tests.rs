@@ -375,6 +375,11 @@ fn postcommit_barrier_failure_withholds_dispatch_and_receipt_response() {
 fn partial_or_incompatible_adjunct_is_never_repaired_in_place() {
     for sql in [
         "CREATE TABLE automation_psyche_invocations_v1(adoption_key TEXT)",
+        "CREATE TABLE AUTOMATION_PSYCHE_INVOCATIONS_V1(adoption_key TEXT)",
+        &SCHEMA.replace(
+            "automation_psyche_results_v1",
+            "Automation_Psyche_Results_v1",
+        ),
         &SCHEMA.replace(
             "REFERENCES automation_receipts(id)",
             "REFERENCES automation_receipts(attempt_id)",

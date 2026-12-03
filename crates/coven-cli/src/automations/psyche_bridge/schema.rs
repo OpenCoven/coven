@@ -6,7 +6,11 @@ use std::sync::OnceLock;
 
 type Form = (String, String, String, Option<String>);
 fn forms(conn: &Connection) -> Result<Vec<Form>> {
-    let mut stmt=conn.prepare("SELECT type,name,tbl_name,sql FROM main.sqlite_schema WHERE name GLOB 'automation_psyche_*' OR tbl_name GLOB 'automation_psyche_*' ORDER BY name")?;
+    let mut stmt = conn.prepare(
+        "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
+         WHERE lower(name) GLOB 'automation_psyche_*' OR lower(tbl_name) GLOB 'automation_psyche_*'
+         ORDER BY name",
+    )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
