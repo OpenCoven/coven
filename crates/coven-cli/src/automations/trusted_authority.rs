@@ -595,9 +595,14 @@ impl AuthorityEnvelope {
     ) -> std::result::Result<Self, String> {
         if definition.declares_psyche_action() {
             super::contract::psyche::validate_definition(definition)?;
+            let operation = &authority
+                .psyche_request
+                .as_ref()
+                .ok_or("missing Psyche operation")?
+                .operation;
             return Ok(Self {
-                descriptor_version: super::contract::psyche::DESCRIPTOR_VERSION,
-                digest: super::contract::psyche::descriptor_digest(),
+                descriptor_version: operation.version(),
+                digest: operation.descriptor_digest(),
                 capabilities: &["analysis.read"],
                 side_effect: json!("local_read"),
             });

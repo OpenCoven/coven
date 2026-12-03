@@ -109,6 +109,12 @@ struct HostResult {
     execution_id: String,
     request_digest: String,
     output_digest: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    report: Option<String>,
 }
 
 fn rejection(code: ErrorCode, reason: &str) -> ErrorEnvelope {
@@ -227,6 +233,7 @@ fn run(
             // between two separate autocommit reads. Classify both in one snapshot.
             let preflight = conn.unchecked_transaction()?;
             let missing = packet(&preflight, key)?.is_none();
+            let mut retention_supported = false;
             if missing {
                 check_unclaimed_key(&preflight, key)?;
             }
@@ -235,12 +242,16 @@ fn run(
                 if !cfg!(unix) {
                     return Err(unsupported_host_platform());
                 }
-                exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
-                    refused(
-                        ErrorCode::CapabilityUnsupported,
-                        "Installed Psyche does not support the negotiated profile.",
-                    )
-                })?;
+                let catalog =
+                    exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
+                        refused(
+                            ErrorCode::CapabilityUnsupported,
+                            "Installed Psyche does not support the negotiated profile.",
+                        )
+                    })?;
+                retention_supported = catalog["operationDescriptors"]
+                    .as_array()
+                    .is_some_and(|ops| ops.iter().any(|op| op == "retention-report.1"));
                 authority_keys::ensure_role_keys(conn, home, Utc::now())?;
             }
             let (packet, fresh) = crate::store::durable_transaction(conn, || {
@@ -257,7 +268,14 @@ fn run(
                         (packet, false)
                     }
                     None => (
-                        reserve(conn, home, key, &automation_id, expected_revision)?,
+                        reserve(
+                            conn,
+                            home,
+                            key,
+                            &automation_id,
+                            expected_revision,
+                            retention_supported,
+                        )?,
                         true,
                     ),
                 };
@@ -457,14 +475,15 @@ fn required_packet(conn: &Connection, key: &str) -> Result<Value> {
 fn validate_result(packet: &Value, result: &Value) -> Result<()> {
     let r: HostResult = serde_json::from_value(result.clone())?;
     let invocation = &packet["invocation"];
+    let request: DigestRequest = serde_json::from_value(packet["request"].clone())?;
+    let expected_report = match request.operation {
+        Operation::Sha256 => None,
+        Operation::RetentionReport => Some(retention_report(&request.text)?),
+    };
+    let output = expected_report.as_deref().unwrap_or(&request.text);
     let expected = format!(
         "sha256:{}",
-        super::contract::canonical_json::sha256_hex(
-            packet["request"]["text"]
-                .as_str()
-                .context("missing text")?
-                .as_bytes()
-        )
+        super::contract::canonical_json::sha256_hex(output.as_bytes())
     );
     let id = r
         .execution_id
@@ -475,6 +494,7 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
         || invocation["invocationKey"] != r.invocation_key
         || invocation["attemptId"] != r.attempt_id
         || invocation["requestDigest"] != r.request_digest
+        || expected_report != r.report
         || expected != r.output_digest
         || id.len() != 26
         || !id
@@ -507,7 +527,14 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
+fn reserve(
+    conn: &Connection,
+    home: &Path,
+    key: &str,
+    id: &str,
+    revision: u64,
+    retention_supported: bool,
+) -> Result<Value> {
     // Repeat under the durable writer lock in case another command won after negotiation.
     check_unclaimed_key(conn, key)?;
     let (raw, current, definition_digest): (String, i64, String) = conn
@@ -543,6 +570,12 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
         .psyche_request
         .as_ref()
         .context("no digest action")?;
+    if matches!(request.operation, Operation::RetentionReport) && !retention_supported {
+        return Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Host did not advertise retention-report.1.",
+        ));
+    }
     let now = Utc::now();
     let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
     let run = format!("run-{}", Uuid::new_v4().simple());
@@ -628,7 +661,7 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     )
     .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
     let input = reader
-        .serve(&json!({"operation":"read_file","root":"project","path":INPUT}))
+        .serve(&json!({"operation":"read_file","root":"project","path":request.operation.input_path()}))
         .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
     if !matches!(input.body,Body::File {content} if content==request.text) {
         return Err(refused(

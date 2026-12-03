@@ -54,7 +54,17 @@ fn host(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
     Ok(result)
 }
 fn create(home: &Home, project: &Path, status: &str) {
-    let def = json!({"schemaVersion":1,"id":"digest","name":"digest","status":status,"rrule":"FREQ=DAILY;BYHOUR=9","timezone":"utc","misfire":"latest","overlap":"forbid","timeoutMinutes":5,"runtime":"psyche","familiarId":"sage","cwd":project,"prompt":"Hash the bounded public input.","authority":{"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[{"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false}],"proposalSafe":false,"psycheRequest":{"operation":"sha256","text":"public"}}});
+    create_request(home, project, status, INPUT, "sha256", "public");
+}
+fn create_request(
+    home: &Home,
+    project: &Path,
+    status: &str,
+    path: &str,
+    operation: &str,
+    text: &str,
+) {
+    let def = json!({"schemaVersion":1,"id":"digest","name":"digest","status":status,"rrule":"FREQ=DAILY;BYHOUR=9","timezone":"utc","misfire":"latest","overlap":"forbid","timeoutMinutes":5,"runtime":"psyche","familiarId":"sage","cwd":project,"prompt":"Hash the bounded public input.","authority":{"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[{"kind":"filesystem","root":"project","path":path,"access":"read","recursive":false}],"proposalSafe":false,"psycheRequest":{"operation":operation,"text":text}}});
     let (_, r) = route_action_with_authority(
         json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:digest:1"}),
         &home.conn,
@@ -121,7 +131,7 @@ fn consumer_and_producer_agree_on_first_signed_vector() {
     assert_eq!(inv["requestDigest"], digest(&packet["request"]).unwrap());
     assert_eq!(
         packet["executionBinding"]["runtime"]["descriptorDigest"]["value"],
-        descriptor_digest()
+        Operation::Sha256.descriptor_digest()
     );
     // The same owner-provisioned public key must verify all three independent domains.
     use crate::automations::contract::canonical_json::{canonicalize, sha256_hex};
@@ -311,7 +321,14 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
     create(&home, project.path(), "ACTIVE");
     authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
     let packet = crate::store::durable_transaction(&home.conn, || {
-        reserve(&home.conn, home.path(), "dispatch:withheld:1", "digest", 1)
+        reserve(
+            &home.conn,
+            home.path(),
+            "dispatch:withheld:1",
+            "digest",
+            1,
+            false,
+        )
     })
     .unwrap();
     let nonce = fresh_host_nonce();
@@ -365,7 +382,7 @@ fn first_reservation_rolls_back_its_schema_with_the_attempt() {
     create(&home, project.path(), "ACTIVE");
     authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
     let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
-        reserve(&home.conn, home.path(), key, "digest", 1)?;
+        reserve(&home.conn, home.path(), key, "digest", 1, false)?;
         assert!(schema::installed(&home.conn)?);
         assert!(packet(&home.conn, key)?.is_some());
         bail!("injected failure before first commit")
@@ -972,4 +989,41 @@ mod recovery_cases {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn retention_operation_requires_negotiation_and_checks_report_bytes() {
+    const TEXT: &str =
+        "Project: Control\nRequired retention: 17 days\nConfigured retention: 12 days\n";
+    const REPORT: &str =
+        "Required retention: 17 days\nConfigured retention: 12 days\nRetention shortfall: 5 days\n";
+    let home = Home::new();
+    home.register("register:retention:control");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("retention.txt"), TEXT).unwrap();
+    create_request(
+        &home,
+        project.path(),
+        "ACTIVE",
+        "retention.txt",
+        "retention-report",
+        TEXT,
+    );
+    let key = "dispatch:retention:control";
+    assert!(run(request(key), &home.conn, home.path(), host).is_err());
+    assert!(packet(&home.conn, key).unwrap().is_none());
+    let packet = crate::store::durable_transaction(&home.conn, || {
+        reserve(&home.conn, home.path(), key, "digest", 1, true)
+    })
+    .unwrap();
+    assert_eq!(
+        packet["executionBinding"]["runtime"]["descriptorVersion"],
+        "retention-report.1"
+    );
+    let i = &packet["invocation"];
+    let mut result = json!({"profile":"psyche.automation.result.v1","producerInstance":i["producerInstance"],"invocationKey":i["invocationKey"],"attemptId":i["attemptId"],"executionId":"psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8","requestDigest":i["requestDigest"],"outputDigest":format!("sha256:{}",super::super::contract::canonical_json::sha256_hex(REPORT.as_bytes())),"report":REPORT});
+    validate_result(&packet, &result).unwrap();
+    result["report"] = json!("different report");
+    assert!(validate_result(&packet, &result).is_err());
 }
