@@ -327,7 +327,8 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
                 packet["invocation"]["integrity"]["value"].as_str().unwrap()
             )
         );
-        assert!(host_admission(&tx, home.path(), &packet, "wrong").is_err());
+        let truncated_challenge = &nonce[1..];
+        assert!(host_admission(&tx, home.path(), &packet, truncated_challenge).is_err());
     }
     let (_, response) = route_action_with_authority(
         json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:before-host"}),
