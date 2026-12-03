@@ -711,6 +711,8 @@ fn restored_opening_allows_explicit_owner_supersession_after_deadline() -> Resul
                 request["replacementProposalRevision"] =
                     proposal_decision_payload(fixture, replacement, "")?["expectedRevision"]
                         .clone();
+                // The daemon exposes TCP only on Unix; Windows uses owner-only named pipes.
+                #[cfg(unix)]
                 if outcome == "veto" {
                     use std::io::{BufRead, BufReader, Write};
                     use std::net::{TcpListener, TcpStream};
