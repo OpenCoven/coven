@@ -329,6 +329,9 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
         );
         let truncated_challenge = &nonce[1..];
         assert!(host_admission(&tx, home.path(), &packet, truncated_challenge).is_err());
+        let mut non_hex_challenge = nonce.clone();
+        non_hex_challenge.replace_range(..1, "g");
+        assert!(host_admission(&tx, home.path(), &packet, &non_hex_challenge).is_err());
     }
     let (_, response) = route_action_with_authority(
         json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:before-host"}),
