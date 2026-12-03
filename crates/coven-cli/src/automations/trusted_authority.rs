@@ -651,7 +651,10 @@ impl AuthorityEnvelope {
     ) -> std::result::Result<Self, String> {
         if definition.declares_psyche_action() {
             super::contract::psyche::validate_definition(definition)?;
-            let operation = &authority
+            let operation = &definition
+                .authority
+                .as_ref()
+                .ok_or("missing Psyche definition authority")?
                 .psyche_request
                 .as_ref()
                 .ok_or("missing Psyche operation")?
@@ -1226,7 +1229,10 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            [runtime_envelope::CLAUDE_R0_SCOPED_READ.descriptor_version]
+            [
+                runtime_envelope::CLAUDE_R0_SCOPED_READ.descriptor_version,
+                "retention-report.1"
+            ]
         );
     }
 

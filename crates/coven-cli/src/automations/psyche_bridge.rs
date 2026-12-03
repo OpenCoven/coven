@@ -35,6 +35,7 @@ pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.inspectMissionAttempt.v1",
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
     "coven.automations.psyche.lookup.v1",
@@ -65,6 +66,13 @@ BEGIN SELECT RAISE(ABORT,'retained Psyche result'); END;
 #[derive(Deserialize)]
 #[serde(tag = "action", deny_unknown_fields, rename_all_fields = "camelCase")]
 enum Command {
+    #[serde(rename = "coven.automations.psyche.inspectMissionAttempt.v1")]
+    InspectMissionAttempt {
+        profile: String,
+        expected_principal_id: String,
+        mission_id: String,
+        attempt_id: String,
+    },
     #[serde(rename = "coven.automations.psyche.pin.v1")]
     Pin {
         profile: String,
@@ -197,6 +205,51 @@ fn run(
         Ok::<_, anyhow::Error>(())
     };
     match command {
+        Command::InspectMissionAttempt {
+            profile,
+            expected_principal_id,
+            mission_id,
+            attempt_id,
+        } => {
+            check(profile)?;
+            let inaccessible = || refused(ErrorCode::NotFound, "Mission attempt unavailable.");
+            let tx = conn.unchecked_transaction()?;
+            let principal = super::missions::checked_owner(
+                &tx,
+                CommandAuthority::OwnerLocal,
+                Some(&json!(expected_principal_id)),
+            )
+            .map_err(|_| inaccessible())?;
+            let key:String=tx.query_row("SELECT a.adoption_key FROM automation_missions m JOIN automation_attempts a ON a.occurrence_id=m.occurrence_id JOIN automation_runs r ON r.id=a.run_id AND r.occurrence_id=m.occurrence_id AND r.automation_id=m.automation_id WHERE m.mission_id=?1 AND m.principal_id=?2 AND a.id=?3 AND m.envelope_id='retention-report.1'",params![mission_id,principal,attempt_id],|r|r.get(0)).optional()?.ok_or_else(inaccessible)?;
+            let packet = required_packet(&tx, &key)?;
+            let binding = &packet["executionBinding"];
+            ensure!(
+                binding["base"]["automationId"] == mission_id
+                    && binding["base"]["attemptId"] == attempt_id
+                    && binding["principal"]["principalId"] == principal,
+                "mission binding differs"
+            );
+            let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
+            if let Some(receipt) = read_receipt(&tx, home, &packet, &key)? {
+                let checked = exchange(home, &packet, HostOperation::Inspect)?;
+                ensure!(
+                    checked["receiptId"].is_string()
+                        && checked["receiptId"] == receipt["baseReceipt"]["receiptId"]
+                        && checked["result"] == receipt["result"],
+                    "receipt not verified by pinned host"
+                );
+                result["verdict"] = json!("verified");
+                result["report"] = receipt["result"]["report"].clone();
+                result["receiptDigest"] = json!(format!(
+                    "sha256:{}",
+                    receipt["baseReceipt"]["integrity"]["value"]
+                        .as_str()
+                        .context("missing receipt digest")?
+                ));
+            }
+            tx.commit()?;
+            Ok(result)
+        }
         Command::Pin { profile, key_id } => {
             check(profile)?;
             let record = match key_id {
@@ -527,6 +580,33 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn read_operation_input(
+    home: &Path,
+    project: &Path,
+    scopes: &[Value],
+    operation: &Operation,
+) -> Result<String> {
+    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
+    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
+    let mut reader = ScopedReader::new(
+        scopes,
+        &[(RootKind::Project, project)],
+        &protected,
+        scoped_read::ReadPolicy {
+            file_bytes: 4096,
+            ..R0_READ_POLICY
+        },
+    )
+    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
+    let input = reader
+        .serve(&json!({"operation":"read_file","root":"project","path":operation.input_path()}))
+        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
+    match input.body {
+        Body::File { content } => Ok(content),
+        _ => bail!("Psyche requires a complete authorized file"),
+    }
+}
+
 fn reserve(
     conn: &Connection,
     home: &Path,
@@ -577,11 +657,32 @@ fn reserve(
         ));
     }
     let now = Utc::now();
-    let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
+    let mission: Option<(String, String)> = conn
+        .query_row(
+            "SELECT occurrence_id,envelope_id FROM automation_missions WHERE automation_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let occurrence = match &mission {
+        Some((occurrence, envelope)) => {
+            ensure!(
+                matches!(request.operation, Operation::RetentionReport)
+                    && envelope == request.operation.version()
+                    && key == format!("psyche:{id}"),
+                "mission binding differs"
+            );
+            let available: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM automation_occurrences o WHERE o.id=?1 AND o.automation_id=?2 AND o.state='claimed' AND NOT EXISTS(SELECT 1 FROM automation_runs r WHERE r.occurrence_id=o.id))",params![occurrence,id],|r|r.get(0))?;
+            ensure!(available, "mission occurrence unavailable");
+            occurrence.clone()
+        }
+        None => format!("occurrence-{}", Uuid::new_v4().simple()),
+    };
     let run = format!("run-{}", Uuid::new_v4().simple());
     let attempt = format!("attempt-{run}-1");
-    if !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
-        .map_err(|e| anyhow!(e))?
+    if mission.is_none()
+        && !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
+            .map_err(|e| anyhow!(e))?
     {
         return Err(refused(
             ErrorCode::OverlapForbidden,
@@ -648,22 +749,7 @@ fn reserve(
     };
     let binding = serde_json::to_value(&extension.execution_binding)?;
     let project = Path::new(definition.cwd.as_deref().context("no project")?);
-    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
-    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
-    let mut reader = ScopedReader::new(
-        &authority.scopes,
-        &[(RootKind::Project, project)],
-        &protected,
-        scoped_read::ReadPolicy {
-            file_bytes: 4096,
-            ..R0_READ_POLICY
-        },
-    )
-    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
-    let input = reader
-        .serve(&json!({"operation":"read_file","root":"project","path":request.operation.input_path()}))
-        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
-    if !matches!(input.body,Body::File {content} if content==request.text) {
+    if read_operation_input(home, project, &authority.scopes, &request.operation)? != request.text {
         return Err(refused(
             ErrorCode::ValidationFailed,
             "Psyche input differs from the authorized definition.",

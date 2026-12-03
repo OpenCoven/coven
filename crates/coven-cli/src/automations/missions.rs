@@ -237,6 +237,39 @@ pub(crate) fn launch_mission(
         Standing::Withdrawn => return refuse(REVISION_REVOKED_REASON, now),
         Standing::Superseded => return refuse(REVISION_STALE_REASON, now),
     }
+    let definition = mission_definition(conn, mission_id)?;
+    if definition.declares_psyche_action() {
+        let key = format!("psyche:{mission_id}");
+        let call = |verb: &str, mut payload: Value| {
+            payload["action"] = json!(format!("coven.automations.psyche.{verb}.v1"));
+            payload["profile"] = json!(super::contract::psyche::PROFILE);
+            payload["adoptionKey"] = json!(key);
+            super::psyche_bridge::execute(&payload, conn, CommandAuthority::OwnerLocal)
+        };
+        match call(
+            "dispatch",
+            json!({"automationId":mission_id,"expectedRevision":1}),
+        ) {
+            Ok(reply) => {
+                call("settle", json!({"result":reply["result"]}))
+                    .map_err(|e| format!("mission receipt unresolved: {e:?}"))?;
+            }
+            Err(e) => {
+                // A reserved attempt must keep its original evidence after a lost response.
+                let reserved: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM automation_attempts WHERE occurrence_id=?1)",
+                        [&waiting.occurrence_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !reserved {
+                    return refuse(&format!("{AUTHORITY_UNAVAILABLE_REASON}: {e:?}"), clock());
+                }
+            }
+        }
+        return Ok(());
+    }
     let preflight = if runtime.accepts_automation_authority_projection() {
         runtime.preflight_authority_launch(MISSION_ENVELOPE.harness, MISSION_ENVELOPE)
     } else {
@@ -257,7 +290,6 @@ pub(crate) fn launch_mission(
             preflighted,
         );
     }
-    let definition = mission_definition(conn, mission_id)?;
     // A refusal is already recorded on the occurrence, with its reason.
     let _ = super::runner::dispatch_mission_occurrence(
         conn,
@@ -381,6 +413,7 @@ impl DispatchGrant {
     /// submit named, and nothing else.
     pub(crate) fn authority(&self) -> RoutineAuthority {
         RoutineAuthority {
+            psyche_request: None,
             action_type: "analysis.read".to_owned(),
             risk_class: RoutineRiskClass::R0,
             capabilities: vec!["analysis.read".to_owned()],
@@ -1013,8 +1046,14 @@ fn claim_in(
         );
     }
 
-    let supported_digest = MISSION_ENVELOPE.descriptor_digest();
-    if request.envelope.id.as_str() != MISSION_ENVELOPE.descriptor_version
+    let operation = super::contract::psyche::Operation::RetentionReport;
+    let retention = request.envelope.id.as_str() == operation.version();
+    let supported_digest = if retention {
+        operation.descriptor_digest()
+    } else {
+        MISSION_ENVELOPE.descriptor_digest()
+    };
+    if (!retention && request.envelope.id.as_str() != MISSION_ENVELOPE.descriptor_version)
         || request.envelope.descriptor_digest.value.as_str() != supported_digest
     {
         return Ok(Err(unsupported_envelope(request.envelope.id.as_str())));
@@ -1077,7 +1116,7 @@ fn claim_in(
     let timeout_minutes = request.limits.timeout_minutes.get();
     let timeout_column = i64::try_from(timeout_minutes)
         .map_err(|_| "mission timeout does not fit the store".to_owned())?;
-    let definition = super::definition::RoutineDefinition::from_json(&json!({
+    let mut payload = json!({
         "schemaVersion": 1,
         "id": mission_id,
         "name": mission_id,
@@ -1092,8 +1131,35 @@ fn claim_in(
         "familiarId": roster_id,
         "cwd": cwd_text,
         "prompt": request.task.prompt.as_str(),
-    }))
-    .map_err(|error| format!("mission definition is invalid: {error}"))?;
+    });
+    if retention {
+        let scope = json!({"kind":"filesystem","root":"project","path":operation.input_path(),"access":"read","recursive":false});
+        if request.scopes.as_deref() != Some(std::slice::from_ref(&scope)) {
+            return refuse(
+                ErrorCode::ValidationFailed,
+                "retention mission requires the exact retention file scope".into(),
+            );
+        }
+        let home = store_home(conn).ok_or("missing mission home")?;
+        let input = match super::psyche_bridge::read_operation_input(
+            &home,
+            &cwd,
+            std::slice::from_ref(&scope),
+            &operation,
+        ) {
+            Ok(input) if super::contract::psyche::retention_report(&input).is_ok() => input,
+            _ => {
+                return refuse(
+                    ErrorCode::ValidationFailed,
+                    "retention input unavailable or invalid".into(),
+                )
+            }
+        };
+        payload["runtime"] = json!("psyche");
+        payload["authority"] = json!({"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[scope],"proposalSafe":false,"psycheRequest":{"operation":operation,"text":input}});
+    }
+    let definition = super::definition::RoutineDefinition::from_json(&payload)
+        .map_err(|error| format!("mission definition is invalid: {error}"))?;
     super::store::insert_definition_at(conn, &definition, &submitted_at)
         .map_err(|error| format!("failed to record the mission's definition: {error:#}"))?;
     let lease_minutes = ((valid_until - now).num_seconds() + 59) / 60;
@@ -1318,12 +1384,13 @@ fn mission_view_in(
     };
     // A run whose process ended cleanly completed the mission only if its
     // harness produced a result that is not an error (decided 2026-11-06).
-    let (state, reason) =
-        if state == "completed" && observed.as_ref().is_some_and(Observed::result_failed) {
-            ("failed", Some("harness_failed"))
-        } else {
-            (state, reason)
-        };
+    let (state, reason) = if state == "completed" && envelope_id == "retention-report.1" {
+        ("reconciling", Some("ambiguous_execution"))
+    } else if state == "completed" && observed.as_ref().is_some_and(Observed::result_failed) {
+        ("failed", Some("harness_failed"))
+    } else {
+        (state, reason)
+    };
     let cancellation = cancellation(conn, mission_id, &occurrence_state)?;
     // The daemon's stop after a revocation counts only while the revision is
     // withdrawn, so a stop record alone never makes one.
@@ -1804,7 +1871,7 @@ pub(crate) fn advertised_envelopes() -> Value {
     json!([{
         "id": MISSION_ENVELOPE.descriptor_version,
         "descriptorDigest": digest_value(&MISSION_ENVELOPE.descriptor_digest()),
-    }])
+    },{"id":super::contract::psyche::Operation::RetentionReport.version(),"descriptorDigest":digest_value(&super::contract::psyche::Operation::RetentionReport.descriptor_digest())}])
 }
 
 fn unsupported_envelope(requested: &str) -> ErrorEnvelope {
