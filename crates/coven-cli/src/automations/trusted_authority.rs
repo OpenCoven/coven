@@ -156,26 +156,10 @@ impl<'a> TrustedAuthority<'a> {
         // 2. The envelope that enforces the declared grant: the scoped read
         // envelope, whose only file tools are the daemon's scoped read
         // service, and only for scopes that service can enforce as written.
-        let capabilities: Vec<&str> = authority.capabilities.iter().map(String::as_str).collect();
-        let Some(envelope) = runtime_envelope::for_scoped_grant(&definition.runtime, &capabilities)
-        else {
-            return refuse(
-                AuthorityProfileErrorCode::RuntimeDowngrade,
-                format!(
-                    "no runtime envelope enforces {capabilities:?} on `{}`",
-                    definition.runtime
-                ),
-            );
+        let envelope = match AuthorityEnvelope::for_definition(&definition, authority) {
+            Ok(envelope) => envelope,
+            Err(reason) => return refuse(AuthorityProfileErrorCode::RuntimeDowngrade, reason),
         };
-        if let Err(reason) = enforceable_scopes(envelope, &authority.scopes) {
-            return refuse(
-                AuthorityProfileErrorCode::RuntimeDowngrade,
-                format!(
-                    "the `{}` envelope cannot enforce the declared scopes: {reason}",
-                    envelope.descriptor_version
-                ),
-            );
-        }
 
         // 3. The familiar embodiment binding. The contract's opaque ids carry a
         // namespace, which Coven's attempt ids do not.
@@ -218,7 +202,7 @@ impl<'a> TrustedAuthority<'a> {
             request,
             authority,
             owner: &owner,
-            envelope,
+            envelope: &envelope,
             familiar_root_id: issued.authority.familiar_root_id.as_str(),
             embodiment_digest: &format!("sha256:{}", issued.binding_digest),
             definition_digest: &format!("sha256:{}", request.definition_digest),
@@ -349,12 +333,12 @@ impl<'a> TrustedAuthority<'a> {
             },
             "risk": {
                 "riskClass": decision.risk_class,
-                "sideEffectClass": envelope_side_effect(envelope),
+                "sideEffectClass": envelope.side_effect,
             },
             "runtime": {
                 "runtimeId": definition.runtime,
                 "descriptorVersion": envelope.descriptor_version,
-                "descriptorDigest": digest_value(&envelope.descriptor_digest()),
+                "descriptorDigest": digest_value(&envelope.digest),
                 "capabilities": envelope.capabilities,
                 "selectionRationale": "exact_requirement_match",
             },
@@ -377,6 +361,35 @@ impl<'a> TrustedAuthority<'a> {
         });
         self.seal(&mut binding, BINDING_DOMAIN)?;
         Ok(Ok(binding))
+    }
+
+    /// Only caller is the bridge after its transaction pins this binding and definition request.
+    pub(super) fn psyche_invocation(
+        &self,
+        binding: &Value,
+        request: &super::contract::psyche::DigestRequest,
+    ) -> Result<Value> {
+        let base = &binding["base"];
+        let mut invocation = json!({
+            "profile": super::contract::psyche::PROFILE, "audience":"psyche.automation.v1",
+            "producerInstance":binding["producer"]["instanceId"], "invocationKey":base["adoptionKey"],
+            "bindingDigest":format!("sha256:{}", binding["integrity"]["value"].as_str().context("binding digest")?),
+            "requestDigest":super::contract::psyche::digest(&serde_json::to_value(request)?)?,
+        });
+        for field in [
+            "automationId",
+            "automationRevision",
+            "definitionDigest",
+            "occurrenceId",
+            "occurrenceFenceGeneration",
+            "runId",
+            "attemptId",
+            "attemptNumber",
+        ] {
+            invocation[field] = base[field].clone();
+        }
+        self.seal(&mut invocation, b"opencoven:coven-psyche-invocation:v1")?;
+        Ok(invocation)
     }
 
     /// Signs `value` in place with the `dispatch-authority` key under
@@ -551,12 +564,51 @@ fn unavailable(error: anyhow::Error) -> AuthorityProfileError {
     )
 }
 
+struct AuthorityEnvelope {
+    descriptor_version: &'static str,
+    digest: String,
+    capabilities: &'static [&'static str],
+    side_effect: Value,
+}
+
+impl AuthorityEnvelope {
+    fn for_definition(
+        definition: &RoutineDefinition,
+        authority: &RoutineAuthority,
+    ) -> std::result::Result<Self, String> {
+        if definition.runtime == super::contract::psyche::RUNTIME {
+            super::contract::psyche::validate_definition(definition)?;
+            return Ok(Self {
+                descriptor_version: super::contract::psyche::DESCRIPTOR_VERSION,
+                digest: super::contract::psyche::descriptor_digest(),
+                capabilities: &["analysis.read"],
+                side_effect: json!("local_read"),
+            });
+        }
+        let capabilities: Vec<&str> = authority.capabilities.iter().map(String::as_str).collect();
+        let envelope = runtime_envelope::for_scoped_grant(&definition.runtime, &capabilities)
+            .ok_or_else(|| {
+                format!(
+                    "no runtime envelope enforces {capabilities:?} on {}",
+                    definition.runtime
+                )
+            })?;
+        enforceable_scopes(envelope, &authority.scopes)?;
+        Ok(Self {
+            descriptor_version: envelope.descriptor_version,
+            digest: envelope.descriptor_digest(),
+            capabilities: envelope.capabilities,
+            side_effect: envelope_side_effect(envelope),
+        })
+    }
+}
+
 /// Everything one attempt's Threads request is built from.
 struct RequestInputs<'a> {
     request: &'a AutomationAuthorityRequest,
     authority: &'a RoutineAuthority,
     owner: &'a OwnerAuthorization,
-    envelope: &'static RuntimeEnvelope,
+    envelope: &'a AuthorityEnvelope,
     familiar_root_id: &'a str,
     embodiment_digest: &'a str,
     definition_digest: &'a str,
@@ -571,7 +623,7 @@ impl RequestInputs<'_> {
     }
 
     fn envelope_digest(&self) -> String {
-        format!("sha256:{}", self.envelope.descriptor_digest())
+        format!("sha256:{}", self.envelope.digest)
     }
 
     /// The unsigned request: the daemon stamps the owner principal and signs

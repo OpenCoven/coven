@@ -199,6 +199,9 @@ pub struct RoutineAuthority {
     pub scopes: Vec<Value>,
     /// Whether the action may run as a proposal when it cannot run outright.
     pub proposal_safe: bool,
+    /// An owner-pinned, read-only request for the negotiated Psyche exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psyche_request: Option<super::contract::psyche::DigestRequest>,
 }
 
 /// The #857 risk classes.
@@ -615,6 +618,7 @@ impl RoutineDefinition {
         if let Some(authority) = &self.authority {
             authority.validate()?;
         }
+        super::contract::psyche::validate_definition(self)?;
         if let Some(postcondition) = &self.postcondition {
             // Runtime Authority runs settle from verified terminal evidence,
             // which does not judge a postcondition yet. Refuse rather than

@@ -3538,3 +3538,63 @@ profile/delta reconciliation, scheduler decision/recovery routes, and the
 Psyche execution-binding and request-adoption contracts described above. Do
 not treat route names outside this document as reserved API until they are
 implemented and documented here.
+
+## Owner-local Psyche digest exchange
+
+The Unix owner-local daemon supports the opt-in `coven.psyche.invocation.v1` profile for an R0 digest of up to 4,096 public UTF-8 bytes. Each action goes to `POST /api/v1/actions` over the controller socket. Discover the four action names under `coven.automations` in `GET /api/v1/capabilities`. The producer validates the installed consumer's profile and audience on its read-only `automation host-count` before reserving a fresh attempt. The consumer independently authenticates the signed invocation and execution binding. [Consumer implementation](https://github.com/OpenCoven/psyche/issues/93)
+
+Provision two installed candidate binaries, a disposable controller home, a separate Psyche data directory, and a project directory outside both. Run the matching daemon and create and register a familiar in that home. The following shell snippets use `COVEN_HOME`, `PSYCHE_BINARY`, `PSYCHE_DATA` and `PROJECT` as absolute paths. [Familiar creation](reference/cli-familiar-create.md) · [Ledger registration](reference/cli-familiar-ledger.md)
+
+```sh
+umask 077
+mkdir -p "$COVEN_HOME/psyche-bridge" "$PSYCHE_DATA" "$PROJECT"
+chmod 700 "$COVEN_HOME/psyche-bridge"
+coven daemon start
+coven familiar create Sage --id sage
+coven familiar-ledger register sage
+action() {
+  curl --silent --show-error --fail-with-body --unix-socket "$COVEN_HOME/coven.sock" -H 'Content-Type: application/json' --data-binary @- http://localhost/api/v1/actions
+}
+bridge="$COVEN_HOME/psyche-bridge"
+jq -n --arg exe "$PSYCHE_BINARY" --arg sha "$(shasum -a 256 "$PSYCHE_BINARY" | cut -d' ' -f1)" '{executable:$exe,executableSha256:$sha}' > "$bridge/integration.json"
+printf '%s' '{"action":"coven.automations.psyche.pin.v1","profile":"coven.psyche.invocation.v1"}' | action | jq -e '.result' > "$bridge/public-pin.json"
+```
+
+The pin is the producer's public dispatch-authority record. Install it in the consumer configuration as a separate owner action. Keep historical pins and their validity and revocation metadata with retained executions. The consumer ignores trust material supplied in execution packets. The producer verifies and executes a private snapshot of the pinned Psyche binary using only the fixed adoption and lookup commands for execution. Receipt lookup and historical verification can use retained proof after the producer goes offline.
+
+```sh
+python3 - "$bridge" "$PSYCHE_DATA" "$COVEN_HOME/coven.sock" <<'PY'
+import json, pathlib, sys
+bridge, data, socket = sys.argv[1:]
+pin = json.loads(pathlib.Path(bridge, "public-pin.json").read_text())
+lines = ['schema_version = "psyche.config.v1"', 'data_dir = ' + json.dumps(data),
+         '[coven]', 'socket = ' + json.dumps(socket), 'required_api_version = "coven.daemon.v1"',
+         '[[extensions."psyche.automation.v1".pins]]']
+lines += [key + ' = ' + json.dumps(value) for key, value in pin.items() if value is not None]
+pathlib.Path(bridge, 'config.toml').write_text('\n'.join(lines) + '\n')
+PY
+chmod 600 "$bridge/integration.json" "$bridge/config.toml"
+printf %s 'public digest input' > "$PROJECT/psyche-input.txt"
+jq -n --arg cwd "$PROJECT" --rawfile text "$PROJECT/psyche-input.txt" '{
+  action:"coven.automations.definition.create.v1",adoptionKey:"digest-example:create:1",
+  definition:{schemaVersion:1,id:"digest-example",name:"Digest example",status:"ACTIVE",
+    rrule:"FREQ=DAILY;BYHOUR=9",timezone:"utc",misfire:"latest",overlap:"forbid",
+    runtime:"psyche",timeoutMinutes:5,familiarId:"sage",cwd:$cwd,prompt:"Digest the public input.",
+    authority:{actionType:"analysis.read",riskClass:"R0",capabilities:["analysis.read"],proposalSafe:false,
+      scopes:[{kind:"filesystem",root:"project",path:"psyche-input.txt",access:"read",recursive:false}],
+      psycheRequest:{operation:"sha256",text:$text}}}}' | action
+```
+
+Psyche definitions dispatch through the versioned owner-local exchange. The daemon checks the current owner activation, familiar revision and Threads decision, confirms the file under the declared project grant contains the exact pinned bytes, and commits a run, attempt, execution binding and invocation in one SQLite transaction. Before entering the host it rechecks live authority under the store's writer lock. An ordinary harness launch or scheduler tick cannot start this action.
+
+```sh
+printf '%s' '{"action":"coven.automations.psyche.dispatch.v1","profile":"coven.psyche.invocation.v1","automationId":"digest-example","expectedRevision":1,"adoptionKey":"digest-example:attempt:1"}' > "$bridge/dispatch.json"
+action < "$bridge/dispatch.json" | jq -e '.result' > "$bridge/execution.json"
+jq '{action:"coven.automations.psyche.settle.v1",profile:"coven.psyche.invocation.v1",adoptionKey:"digest-example:attempt:1",result:.result}' "$bridge/execution.json" | action | jq -e '.result' > "$bridge/receipt.json"
+"$PSYCHE_BINARY" --config "$bridge/config.toml" automation verify --receipt "$bridge/receipt.json"
+"$PSYCHE_BINARY" --config "$bridge/config.toml" automation host-count
+```
+
+A lost dispatch reply is recoverable with the identical `dispatch.json`. The daemon calls the installed consumer's read-only lookup after an existing reservation, even after either process restarts. If the host returns no correlated result, the exchange reports `ILLEGAL_TRANSITION` and retains the reservation. Settlement checks the full result against the actual host record and its deterministic expected output. The run, attempt, base receipt, signed terminal evidence, receipt event and result association commit together. Subsequent settlement can replay the stored receipt while the consumer is offline. The entitled `lookup` action takes only `profile` and `adoptionKey` and returns `{packet,receipt}`; the receipt remains null until settlement. A divergent key reuse or substituted execution reports `ADOPTION_REPLAY_MISMATCH`. The existing receipt projection continues to apply its redaction policy.
+
+To disable fresh work, pause the definition using its current revision. Preserve the controller database, public trust records and Psyche data directory together while resolving outstanding attempts. The additions use versioned adjunct tables and optional definition fields. Older binaries lack the exchange and cannot interpret its definitions. Use a tested pre-upgrade backup in a separate directory for rollback, and keep the upgraded stores for recovery and audit. A missing host record after the dispatch reservation remains indeterminate.

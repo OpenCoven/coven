@@ -21,6 +21,7 @@ pub mod migration;
 #[allow(dead_code)]
 pub mod runtime_terminal_evidence;
 // These projections are intentionally available to the following protocol slices.
+pub mod psyche;
 #[allow(dead_code)]
 pub mod types;
 

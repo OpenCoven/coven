@@ -135,6 +135,10 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.definition.list.v1",
                     "coven.automations.definition.get.v1",
                     "coven.automations.command.v1",
+                    "coven.automations.psyche.pin.v1",
+                    "coven.automations.psyche.dispatch.v1",
+                    "coven.automations.psyche.lookup.v1",
+                    "coven.automations.psyche.settle.v1",
                     "coven.automations.definition.create.v1",
                     "coven.automations.definition.revise.v1",
                     "coven.automations.definition.disable.v1",
@@ -877,6 +881,24 @@ pub(crate) fn route_action_at(
                         error,
                     ),
                 ),
+            }
+        }
+        name if name.starts_with(crate::automations::psyche_bridge::PREFIX) => {
+            match crate::automations::psyche_bridge::execute(&payload, conn, authority) {
+                Ok(result) => (
+                    200,
+                    ControlActionResponse {
+                        ok: true,
+                        accepted: true,
+                        action: name.to_string(),
+                        status: ActionStatus::Completed,
+                        reason: None,
+                        error: None,
+                        result: Some(result),
+                        event: None,
+                    },
+                ),
+                Err(error) => typed_rejection(name, error),
             }
         }
         crate::automations::run_now::RUN_NOW_ACTION => {

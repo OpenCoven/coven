@@ -1,0 +1,616 @@
+//! Owner-local producer for the negotiated Psyche digest operation.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use chrono::{TimeDelta, Utc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::Path;
+use uuid::Uuid;
+
+use super::authority_keys::{self, AuthorityKeyRole};
+use super::contract::{
+    authority::*,
+    error::{ErrorCode, ErrorEnvelope},
+    psyche::*,
+    types::AdoptionKey,
+};
+use super::definition::RoutineDefinition;
+use super::owner_grants::CommandAuthority;
+use super::runner::{
+    AutomationAuthorityRequest, AutomationDispatchAuthority, AutomationTerminalAuthorityRequest,
+};
+use super::scoped_read::{
+    self,
+    open::{Body, ScopedReader},
+    scope::RootKind,
+    R0_READ_POLICY,
+};
+use super::trusted_authority::TrustedAuthority;
+use super::{occurrences, receipts, runs};
+use crate::timestamp::Rfc3339;
+mod host;
+
+pub(crate) const PREFIX: &str = "coven.automations.psyche.";
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS automation_psyche_invocations_v1 (
+    adoption_key TEXT PRIMARY KEY NOT NULL REFERENCES automation_attempts(adoption_key),
+    attempt_id TEXT NOT NULL UNIQUE REFERENCES automation_attempts(id),
+    packet TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS automation_psyche_invocation_immutable BEFORE UPDATE ON automation_psyche_invocations_v1
+BEGIN SELECT RAISE(ABORT,'immutable Psyche invocation'); END;
+CREATE TRIGGER IF NOT EXISTS automation_psyche_invocation_retained BEFORE DELETE ON automation_psyche_invocations_v1
+BEGIN SELECT RAISE(ABORT,'retained Psyche invocation'); END;
+CREATE TABLE IF NOT EXISTS automation_psyche_results_v1 (
+    adoption_key TEXT PRIMARY KEY NOT NULL REFERENCES automation_psyche_invocations_v1(adoption_key),
+    receipt_id TEXT NOT NULL UNIQUE REFERENCES automation_receipts(id),
+    result TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS automation_psyche_result_immutable BEFORE UPDATE ON automation_psyche_results_v1
+BEGIN SELECT RAISE(ABORT,'immutable Psyche result'); END;
+CREATE TRIGGER IF NOT EXISTS automation_psyche_result_retained BEFORE DELETE ON automation_psyche_results_v1
+BEGIN SELECT RAISE(ABORT,'retained Psyche result'); END;
+";
+
+#[derive(Deserialize)]
+#[serde(tag = "action", deny_unknown_fields, rename_all_fields = "camelCase")]
+enum Command {
+    #[serde(rename = "coven.automations.psyche.pin.v1")]
+    Pin { profile: String },
+    #[serde(rename = "coven.automations.psyche.dispatch.v1")]
+    Dispatch {
+        profile: String,
+        adoption_key: AdoptionKey,
+        automation_id: String,
+        expected_revision: u64,
+    },
+    #[serde(rename = "coven.automations.psyche.lookup.v1")]
+    Lookup {
+        profile: String,
+        adoption_key: AdoptionKey,
+    },
+    #[serde(rename = "coven.automations.psyche.settle.v1")]
+    Settle {
+        profile: String,
+        adoption_key: AdoptionKey,
+        result: HostResult,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostResult {
+    profile: String,
+    producer_instance: String,
+    invocation_key: String,
+    attempt_id: String,
+    execution_id: String,
+    request_digest: String,
+    output_digest: String,
+}
+
+fn rejection(code: ErrorCode, reason: &str) -> ErrorEnvelope {
+    crate::control_plane::automation_error(code, reason)
+}
+
+pub(crate) fn execute(
+    payload: &Value,
+    conn: &Connection,
+    authority: CommandAuthority,
+) -> Result<Value, ErrorEnvelope> {
+    if authority != CommandAuthority::OwnerLocal {
+        return Err(rejection(
+            ErrorCode::AuthorityRequired,
+            "Psyche bridge requires owner-local IPC.",
+        ));
+    }
+    if payload["profile"] != PROFILE {
+        return Err(rejection(
+            ErrorCode::CapabilityUnsupported,
+            "Psyche bridge profile is unsupported.",
+        ));
+    }
+    let command = serde_json::from_value(payload.clone()).map_err(|_| {
+        rejection(
+            ErrorCode::ValidationFailed,
+            "Invalid Psyche bridge command.",
+        )
+    })?;
+    let home = authority_keys::store_home(conn)
+        .ok_or_else(|| rejection(ErrorCode::Internal, "No persistent controller home."))?;
+    run(command, conn, &home, host::exchange).map_err(|e| {
+        let (code, msg) = e
+            .downcast_ref::<Refused>()
+            .map(|v| (v.0, v.1))
+            .unwrap_or((ErrorCode::Internal, "Psyche bridge evidence unavailable."));
+        rejection(code, msg)
+    })
+}
+
+#[derive(Debug)]
+struct Refused(ErrorCode, &'static str);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.1)
+    }
+}
+impl std::error::Error for Refused {}
+fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
+    Refused(code, message).into()
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostOperation {
+    Negotiate,
+    Adopt,
+    Lookup,
+}
+type Exchange = fn(&Path, &Value, HostOperation) -> Result<Value>;
+
+fn run(command: Command, conn: &Connection, home: &Path, exchange: Exchange) -> Result<Value> {
+    let check = |p: String| {
+        ensure!(p == PROFILE, "profile mismatch");
+        Ok::<_, anyhow::Error>(())
+    };
+    match command {
+        Command::Pin { profile } => {
+            check(profile)?;
+            let key = authority_keys::current_signing_key(
+                conn,
+                home,
+                AuthorityKeyRole::DispatchAuthority,
+                Utc::now(),
+            )?;
+            let k = key.record();
+            Ok(
+                json!({"producerInstance":k.producer_instance_id,"role":k.role.as_str(),"keyId":k.key_id,"proofRef":k.proof_ref,"publicKeyDerHex":k.public_key_der_hex,"validFrom":k.valid_from.millis_z(),"validUntil":k.valid_until.map(|t|t.millis_z()),"revokedAt":k.revoked_at.map(|t|t.millis_z())}),
+            )
+        }
+        Command::Dispatch {
+            profile,
+            adoption_key,
+            automation_id,
+            expected_revision,
+        } => {
+            check(profile)?;
+            authority_keys::ensure_role_keys(conn, home, Utc::now())?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let key = adoption_key.as_str();
+            let (packet, fresh) = match packet(&tx, key)? {
+                Some(packet) => {
+                    if packet["invocation"]["automationId"] != automation_id
+                        || packet["invocation"]["automationRevision"] != expected_revision
+                    {
+                        return Err(refused(
+                            ErrorCode::AdoptionReplayMismatch,
+                            "Psyche adoption key already identifies another revision.",
+                        ));
+                    }
+                    (packet, false)
+                }
+                None => {
+                    exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
+                        refused(
+                            ErrorCode::CapabilityUnsupported,
+                            "Installed Psyche does not support the negotiated profile.",
+                        )
+                    })?;
+                    (
+                        reserve(&tx, home, key, &automation_id, expected_revision)?,
+                        true,
+                    )
+                }
+            };
+            tx.commit()?;
+            // The packet reservation survives an interrupted call. Only the first
+            // caller can take this branch. Serialize the bounded adopt with withdrawals.
+            let gate = fresh
+                .then(|| Transaction::new_unchecked(conn, TransactionBehavior::Immediate))
+                .transpose()?;
+            if let Some(tx) = &gate {
+                authorize_host_entry(tx, &packet)?;
+            }
+            let result = exchange(
+                home,
+                &packet,
+                if fresh {
+                    HostOperation::Adopt
+                } else {
+                    HostOperation::Lookup
+                },
+            )
+            .map_err(|_| {
+                refused(
+                    ErrorCode::IllegalTransition,
+                    "Psyche execution indeterminate. Lookup is required.",
+                )
+            })?;
+            if let Some(tx) = gate {
+                tx.commit()?;
+            }
+            validate_result(&packet, &result)?;
+            Ok(json!({"packet":packet,"result":result}))
+        }
+        Command::Lookup {
+            profile,
+            adoption_key,
+        } => {
+            check(profile)?;
+            let tx = conn.unchecked_transaction()?;
+            let packet = required_packet(&tx, adoption_key.as_str())?;
+            let receipt = read_receipt(&tx, home, &packet, adoption_key.as_str())?;
+            tx.commit()?;
+            Ok(json!({"packet":packet,"receipt":receipt}))
+        }
+        Command::Settle {
+            profile,
+            adoption_key,
+            result,
+        } => {
+            check(profile)?;
+            let key = adoption_key.as_str();
+            let packet = required_packet(conn, key)?;
+            let result = serde_json::to_value(result)?;
+            validate_result(&packet, &result)?;
+            if let Some(existing) = read_receipt(conn, home, &packet, key)? {
+                ensure_same(&existing["result"], &result)?;
+                return Ok(existing);
+            }
+            let observed = exchange(home, &packet, HostOperation::Lookup).map_err(|_| {
+                refused(
+                    ErrorCode::IllegalTransition,
+                    "Psyche result is unavailable.",
+                )
+            })?;
+            ensure_same(&result, &observed)?;
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if let Some(existing) = read_receipt(&tx, home, &packet, key)? {
+                ensure_same(&existing["result"], &result)?;
+                return Ok(existing);
+            }
+            settle(&tx, home, &packet, &result, key)?;
+            let evidence =
+                read_receipt(&tx, home, &packet, key)?.context("receipt not committed")?;
+            tx.commit()?;
+            Ok(evidence)
+        }
+    }
+}
+
+fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
+    let binding = &packet["executionBinding"];
+    let decision = binding["threads"]["decisionId"]
+        .as_str()
+        .context("missing decision")?;
+    let now = Utc::now();
+    let refused_grant = || {
+        refused(
+            ErrorCode::AuthorityRequired,
+            "Current Psyche dispatch authority was withdrawn.",
+        )
+    };
+    let record =
+        super::threads_decisions::valid_at(conn, decision, now)?.map_err(|_| refused_grant())?;
+    ensure!(
+        record.outcome == "permit" && super::threads_decisions::consumed(conn, decision)?,
+        "decision unavailable"
+    );
+    let base = &binding["base"];
+    let (pinned,deadline):(String,Option<String>)=conn.query_row(
+        "SELECT a.authority_extension_json,r.timeout_at FROM automation_attempts a JOIN automation_runs r ON r.id=a.run_id JOIN automation_occurrences o ON o.id=r.occurrence_id WHERE a.id=?1 AND a.run_id=?2 AND a.occurrence_id=o.id AND a.occurrence_fence_generation=o.attempt AND o.state='running' AND r.status='running' AND r.runtime='psyche' AND a.state='started' AND a.session_id IS NULL AND r.session_id IS NULL",
+        params![base["attemptId"].as_str(),base["runId"].as_str()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(refused_grant)?;
+    let ext: Value = serde_json::from_str(&pinned)?;
+    ensure!(
+        &ext["executionBinding"] == binding,
+        "pinned binding mismatch"
+    );
+    let held =
+        super::store_gate::Held::new(&pinned, binding, "", &record.decision, &record.request)?;
+    super::store_gate::authorized_live_attempt(conn, &held, deadline, now)?
+        .map_err(|_| refused_grant())?;
+    Ok(())
+}
+
+fn ensure_same(a: &Value, b: &Value) -> Result<()> {
+    if a != b {
+        return Err(refused(
+            ErrorCode::AdoptionReplayMismatch,
+            "Psyche result differs from the retained execution.",
+        ));
+    }
+    Ok(())
+}
+fn packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT packet FROM automation_psyche_invocations_v1 WHERE adoption_key=?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(text.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+fn required_packet(conn: &Connection, key: &str) -> Result<Value> {
+    packet(conn, key)?.ok_or_else(|| refused(ErrorCode::NotFound, "Unknown Psyche invocation."))
+}
+fn validate_result(packet: &Value, result: &Value) -> Result<()> {
+    let r: HostResult = serde_json::from_value(result.clone())?;
+    let invocation = &packet["invocation"];
+    let expected = format!(
+        "sha256:{}",
+        super::contract::canonical_json::sha256_hex(
+            packet["request"]["text"]
+                .as_str()
+                .context("missing text")?
+                .as_bytes()
+        )
+    );
+    let id = r
+        .execution_id
+        .strip_prefix("psyche-execution:")
+        .unwrap_or_default();
+    if r.profile != "psyche.automation.result.v1"
+        || invocation["producerInstance"] != r.producer_instance
+        || invocation["invocationKey"] != r.invocation_key
+        || invocation["attemptId"] != r.attempt_id
+        || invocation["requestDigest"] != r.request_digest
+        || expected != r.output_digest
+        || id.len() != 26
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return Err(refused(
+            ErrorCode::AdoptionReplayMismatch,
+            "Psyche result correlation or digest mismatch.",
+        ));
+    }
+    Ok(())
+}
+
+fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
+    let (raw, current, definition_digest): (String, i64, String) = conn
+        .query_row(
+            "SELECT definition_json,revision,definition_digest FROM automation_definitions
+         WHERE id=?1 AND tombstoned_at IS NULL",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| refused(ErrorCode::NotFound, "No such definition."))?;
+    if Some(revision) != u64::try_from(current).ok() {
+        return Err(refused(
+            ErrorCode::RevisionConflict,
+            "Psyche definition revision is stale.",
+        ));
+    }
+    let definition: RoutineDefinition = serde_json::from_str(&raw)?;
+    definition
+        .validate_durable()
+        .map_err(|_| refused(ErrorCode::ValidationFailed, "Invalid stored definition."))?;
+    let authority = definition
+        .authority
+        .as_ref()
+        .filter(|_| definition.runtime == RUNTIME)
+        .ok_or_else(|| {
+            refused(
+                ErrorCode::CapabilityUnsupported,
+                "Definition has no Psyche digest action.",
+            )
+        })?;
+    let request = authority
+        .psyche_request
+        .as_ref()
+        .context("no digest action")?;
+    let now = Utc::now();
+    let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
+    let run = format!("run-{}", Uuid::new_v4().simple());
+    let attempt = format!("attempt-{run}-1");
+    if !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
+        .map_err(|e| anyhow!(e))?
+    {
+        return Err(refused(
+            ErrorCode::OverlapForbidden,
+            "Psyche occurrence unavailable or already running.",
+        ));
+    }
+    runs::record_run_start(
+        conn,
+        &run,
+        runs::RunStart {
+            automation_id: id,
+            occurrence_id: Some(&occurrence),
+            authority_profile: Some(AUTHORITY_PROFILE),
+            session_id: None,
+            familiar_id: definition.familiar_id.as_deref(),
+            runtime: RUNTIME,
+            timeout_at: now + TimeDelta::minutes(i64::from(definition.timeout_minutes)),
+        },
+        now,
+    )?;
+    let fence: i64 = conn.query_row(
+        "SELECT attempt FROM automation_occurrences WHERE id=?1 AND state='claimed'",
+        [&occurrence],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO automation_attempts
+         (id, run_id, occurrence_id, attempt_number, adoption_key, occurrence_fence_generation,
+          state, retry_classification, not_before, opened_at)
+         VALUES (?1,?2,?3,1,?4,?5,'adopted','initial',?6,?6)",
+        params![attempt, run, occurrence, key, fence, now.millis_z()],
+    )?;
+    let adapter = TrustedAuthority::new(conn, home, now);
+    let extensions = adapter
+        .resolve(&AutomationAuthorityRequest {
+            automation_id: id.to_owned(),
+            automation_revision: revision,
+            definition_digest,
+            occurrence_id: occurrence.clone(),
+            occurrence_key: format!("{id}@manual-{key}"),
+            occurrence_fence_generation: u64::try_from(fence)?,
+            run_id: run,
+            attempt_id: attempt.clone(),
+            attempt_number: 1,
+            adoption_key: key.to_owned(),
+            runtime_id: RUNTIME.to_owned(),
+        })
+        .map_err(|_| {
+            refused(
+                ErrorCode::AuthorityRequired,
+                "Current Psyche dispatch authority refused.",
+            )
+        })?;
+    let disposition = validate_authority_profile(
+        &extensions,
+        AuthorityConsumerClass::RuntimeAuthorityV1,
+        &[BASE_PROFILE, AUTHORITY_PROFILE],
+        &[RUNTIME_AUTHORITY_CAPABILITY],
+        AuthorityValidationPhase::PreDispatch,
+        Some(&adapter),
+    )?;
+    let AuthorityProfileDisposition::Validated(extension) = disposition else {
+        bail!("unverified binding")
+    };
+    let binding = serde_json::to_value(&extension.execution_binding)?;
+    let project = Path::new(definition.cwd.as_deref().context("no project")?);
+    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
+    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
+    let mut reader = ScopedReader::new(
+        &authority.scopes,
+        &[(RootKind::Project, project)],
+        &protected,
+        scoped_read::ReadPolicy {
+            file_bytes: 4096,
+            ..R0_READ_POLICY
+        },
+    )
+    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
+    let input = reader
+        .serve(&json!({"operation":"read_file","root":"project","path":INPUT}))
+        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
+    if !matches!(input.body,Body::File {content} if content==request.text) {
+        return Err(refused(
+            ErrorCode::ValidationFailed,
+            "Psyche input differs from the authorized definition.",
+        ));
+    }
+    let invocation = adapter.psyche_invocation(&binding, request)?;
+    let packet = json!({"invocation":invocation,"executionBinding":binding,"request":request});
+    let promoted=conn.execute(
+        "UPDATE automation_attempts SET state='started',dispatch_generation=1,authority_extension_json=?2
+         WHERE id=?1 AND state='adopted'",params![attempt,serde_json::to_string(extension.as_ref())?],
+    )?;
+    ensure!(promoted == 1, "attempt was not adopted");
+    ensure!(
+        occurrences::mark_occurrence_running(conn, &occurrence, now).map_err(|e| anyhow!(e))?,
+        "occurrence not claimed"
+    );
+    conn.execute(
+        "INSERT INTO automation_psyche_invocations_v1(adoption_key,attempt_id,packet) VALUES(?1,?2,?3)",
+        params![key,attempt,serde_json::to_string(&packet)?],
+    )?;
+    Ok(packet)
+}
+
+fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &str) -> Result<()> {
+    let binding: AutomationExecutionBinding =
+        serde_json::from_value(packet["executionBinding"].clone())?;
+    let run = binding.base.run_id.as_str();
+    let attempt = binding.base.attempt_id.as_str();
+    let occurrence = binding.base.occurrence_id.as_str();
+    let now = Utc::now();
+    let familiar:String=conn.query_row("SELECT familiar_id FROM automation_runs WHERE id=?1 AND status='running' AND runtime='psyche'",[run],|r|r.get(0))?;
+    ensure!(conn.execute("UPDATE automation_attempts SET state='succeeded',settled_at=?2 WHERE id=?1 AND state='started' AND adoption_key=?3",params![attempt,now.millis_z(),key])?==1,"attempt not live");
+    ensure!(
+        occurrences::settle_occurrence(conn, occurrence, "succeeded", None, now)
+            .map_err(|e| anyhow!(e))?,
+        "occurrence not live"
+    );
+    ensure!(
+        runs::record_run_finish(
+            conn,
+            run,
+            runs::RunFinish {
+                status: "succeeded",
+                exit_code: None,
+                session_id: None,
+                log_json: None,
+                output_commit: None
+            },
+            now
+        )?,
+        "run not live"
+    );
+    let id = format!("receipt-{}", Uuid::new_v4().simple());
+    let receipt = receipts::build_psyche_receipt(&id, &binding, &familiar, now, result)?;
+    let adapter = TrustedAuthority::new(conn, home, now);
+    let key_record =
+        authority_keys::existing_signing_key(conn, home, AuthorityKeyRole::DispatchAuthority)?
+            .context("terminal signing unavailable")?;
+    ensure!(
+        packet["invocation"]["authentication"]["keyId"] == key_record.record().key_id,
+        "terminal signer changed"
+    );
+    let sidecar = adapter.produce_terminal_evidence(&AutomationTerminalAuthorityRequest {
+        execution_binding: &binding,
+        receipt: &receipt,
+    })?;
+    let head = super::contract::events::stream_head(conn, "run", run)?;
+    let sequence = head
+        .map(|v| v.checked_add(1).context("sequence overflow"))
+        .transpose()?
+        .unwrap_or(0);
+    let event = receipts::build_receipt_recorded_event(
+        &format!("evt{}", Uuid::new_v4().simple()),
+        &receipt,
+        sequence,
+    )?;
+    receipts::commit_authorized_receipt(conn, &receipt, &event, &sidecar, &adapter)?;
+    conn.execute(
+        "INSERT INTO automation_psyche_results_v1(adoption_key,receipt_id,result) VALUES(?1,?2,?3)",
+        params![key, id, serde_json::to_string(result)?],
+    )?;
+    Ok(())
+}
+
+fn read_receipt(
+    conn: &Connection,
+    home: &Path,
+    packet: &Value,
+    key: &str,
+) -> Result<Option<Value>> {
+    let record: Option<(String, String)> = conn
+        .query_row(
+            "SELECT receipt_id,result FROM automation_psyche_results_v1 WHERE adoption_key=?1",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, result)) = record else {
+        return Ok(None);
+    };
+    let retained = receipts::read_authorized_receipt(
+        conn,
+        &id,
+        &TrustedAuthority::new(conn, home, Utc::now()),
+    )?
+    .context("authorized receipt missing")?;
+    let result: Value = serde_json::from_str(&result)?;
+    validate_result(packet, &result)?;
+    let result_digest = super::contract::canonical_json::sha256_digest(&result)?;
+    ensure!(
+        serde_json::to_value(&retained.authority.execution_binding)? == packet["executionBinding"]
+            && retained
+                .receipt
+                .result_digest
+                .as_ref()
+                .is_some_and(|d| d.value.as_str() == result_digest),
+        "receipt binding mismatch"
+    );
+    Ok(Some(
+        json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence}),
+    ))
+}
+
+#[cfg(test)]
+mod tests;
