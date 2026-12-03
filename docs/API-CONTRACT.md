@@ -3626,3 +3626,15 @@ The admission journal records `prepared` with the reservation. The fresh dispatc
 For planned key rotation, stop fresh admissions and settle or preserve outstanding attempts first. Export the historical public pin by its exact `keyId` and independently update the consumer’s original pin with the authority’s recorded `validUntil` and `revokedAt`. Add the separately provisioned successor pin for future work. Completed receipts can verify within their original signing window after retirement. Revocation invalidates trust in signatures from that key, including earlier receipts. An outstanding attempt cannot use a successor to finish an original-key receipt. A key-specific pin inspection never creates a replacement key. Calling the original pin action without a key ID retains its current-key provisioning behavior. Bridge actions expose public lifecycle metadata; rotation and revocation remain functions of the controller authority key store.
 
 An offline backup can lack a newer producer or host record. Restore both stores to an isolated location and keep fresh admissions disabled during historical inspection. The absence of an issuance, result or receipt in a snapshot cannot establish continuity or authorize a retry. A live host already retaining a verified receipt prevents a restored producer from minting a second one. Use a verified pre-upgrade backup for a rollback with an older binary, and retain the authoritative upgraded stores for reconciliation.
+
+### Read the original execution’s events
+
+Use `coven.automations.psyche.events.v1` on the owner-local control socket. Supply the original adoption key and execution ID. The daemon invokes the installed, digest-pinned Psyche binary with its owner-provisioned configuration and the original signed packet. Psyche can return three observations in order: `reserved`, `result_available`, and `receipt_verified`. Receipt verification and settlement still use the existing signed terminal receipt.
+
+```sh
+jq -n --arg key "$ADOPTION_KEY" --arg execution "$EXECUTION_ID" '{action:"coven.automations.psyche.events.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key,executionId:$execution,limit:1,reset:false}' | action | jq -e '.result'
+```
+
+A limit from 1 to 8 bounds each normal read. The response includes the full acknowledged list in `observations`, its `checkpoint`, and `hasMore`. Repeating the request after a lost reply returns the accumulated prefix. Concurrent readers can receive `REVISION_CONFLICT` and resume with the same request. Coven verifies the stream identity, epoch, event types and sequence before committing progress in SQLite. No event contains the input text or artifact content.
+
+The UTC day bounds cursor validity. After `CURSOR_EXPIRED`, repeat the request with `reset:true`. Reset rechecks the entire v1 prefix, deduplicates it against the retained checkpoint and refuses a host behind that checkpoint. The separately named optional checkpoint table lets an earlier digest bridge read its original attempts and receipts on rollback. Keep the newer binary for subscription access.

@@ -960,3 +960,164 @@ mod recovery_cases {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn event_subscription_commits_only_a_contiguous_authenticated_prefix() {
+    let home = Home::new();
+    home.register("register:digest:1");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(INPUT), "public").unwrap();
+    create(&home, project.path(), "ACTIVE");
+    let key = "dispatch:event:1";
+    let initial = run(request(key), &home.conn, home.path(), host).unwrap();
+    let execution = initial["result"]["executionId"].as_str().unwrap();
+    let inv = &initial["packet"]["invocation"];
+    let stream = json!({"attemptId":inv["attemptId"],"producerInstance":inv["producerInstance"],"invocationKey":key,
+        "requestDigest":inv["requestDigest"],"executionId":execution});
+    let id = digest(&stream).unwrap();
+    let epoch = Utc::now().timestamp() / 86400;
+    let page = |after: u8, last: u8, more: bool| {
+        let kinds = ["reserved", "result_available", "receipt_verified"];
+        let events = (after + 1..=last)
+            .map(|seq| json!({"streamId":id,"sequence":seq,"kind":kinds[usize::from(seq-1)]}))
+            .collect::<Vec<_>>();
+        json!({"profile":"psyche.automation.events.page.v1","stream":stream,"streamId":id,"after":after,
+        "events":events,"cursor":{"streamId":id,"sequence":last,"epoch":epoch},"hasMore":more})
+    };
+    let poll = |reset: bool, reply: Value, after: Option<u64>| {
+        events::poll(&home.conn, key, execution, 1, reset, |packet, query| {
+            assert_eq!(packet, &initial["packet"]);
+            assert_eq!(query["cursor"]["sequence"].as_u64(), after);
+            Ok(reply)
+        })
+    };
+    let first = poll(false, page(0, 1, true), None).unwrap();
+    assert_eq!(first["observations"], json!(["reserved"]));
+    for field in ["streamId", "sequence", "kind"] {
+        let mut bad = page(1, 2, false);
+        bad["events"][0][field] = json!("foreign");
+        assert!(poll(false, bad, Some(1)).is_err());
+    }
+    for field in [
+        "producerInstance",
+        "invocationKey",
+        "executionId",
+        "attemptId",
+        "requestDigest",
+    ] {
+        let mut bad = page(1, 2, false);
+        bad["stream"][field] = json!("foreign");
+        assert!(poll(false, bad, Some(1)).is_err());
+    }
+    for (path, wrong) in [
+        ("profile", json!("future")),
+        ("after", json!(0)),
+        ("hasMore", json!("yes")),
+        ("extra", json!(0)),
+    ] {
+        let mut bad = page(1, 2, false);
+        bad[path] = wrong;
+        assert!(poll(false, bad, Some(1)).is_err());
+    }
+    let mut expired = page(1, 2, false);
+    expired["cursor"]["epoch"] = json!(epoch - 1);
+    assert!(poll(false, expired, Some(1)).is_err());
+    assert!(poll(false, page(1, 3, false), Some(1)).is_err());
+    assert_eq!(
+        poll(false, page(1, 2, false), Some(1)).unwrap()["observations"],
+        json!(["reserved", "result_available"])
+    );
+    assert!(poll(true, page(0, 1, true), None).is_err());
+    let replay = poll(true, page(0, 2, false), None).unwrap();
+    assert_eq!(replay, poll(false, page(2, 2, false), Some(2)).unwrap());
+    assert!(events::poll(
+        &home.conn,
+        key,
+        "psyche-execution:01K6METTTA1HY0JWWPMAT8BPF0",
+        1,
+        false,
+        |_, _| panic!("foreign checkpoint reached host")
+    )
+    .is_err());
+    // Simulate a competing subscriber finishing the last page while the first host read is open.
+    let stale = events::poll(&home.conn, key, execution, 1, false, |_, _| {
+        let completed = poll(false, page(2, 3, false), Some(2))?;
+        assert_eq!(completed["checkpoint"]["sequence"], 3);
+        Ok(page(2, 2, false))
+    })
+    .unwrap_err();
+    assert_eq!(
+        stale.downcast_ref::<Refused>().unwrap().0,
+        ErrorCode::RevisionConflict
+    );
+
+    // Move the stored checkpoint to the preceding UTC day, preserving its integrity digest.
+    let old = json!({"streamId":id,"sequence":3,"epoch":epoch-1});
+    let sum = digest(&json!([key, old])).unwrap();
+    home.conn
+        .execute(
+            "UPDATE coven_psyche_event_cursors_v1 SET epoch=?1,checksum=?2 WHERE adoption_key=?3",
+            params![epoch - 1, sum, key],
+        )
+        .unwrap();
+    let expired = events::poll(&home.conn, key, execution, 1, false, |_, _| {
+        panic!("expired checkpoint reached host")
+    })
+    .unwrap_err();
+    assert_eq!(
+        expired.downcast_ref::<Refused>().unwrap().0,
+        ErrorCode::CursorExpired
+    );
+    assert!(poll(true, page(0, 2, false), None).is_err());
+    assert_eq!(
+        poll(true, page(0, 3, false), None).unwrap()["checkpoint"]["epoch"],
+        epoch
+    );
+
+    // Detect local corruption and schema drift before even invoking the pinned process.
+    home.conn
+        .execute(
+            "UPDATE coven_psyche_event_cursors_v1 SET sequence=1 WHERE adoption_key=?1",
+            [key],
+        )
+        .unwrap();
+    assert!(
+        events::poll(&home.conn, key, execution, 1, false, |_, _| panic!(
+            "damaged checkpoint reached host"
+        ))
+        .is_err()
+    );
+    home.conn.execute_batch("CREATE TRIGGER corrupt_event_checkpoint AFTER INSERT ON coven_psyche_event_cursors_v1 BEGIN SELECT 1; END;").unwrap();
+    assert!(
+        events::poll(&home.conn, key, execution, 1, true, |_, _| panic!(
+            "changed checkpoint schema reached host"
+        ))
+        .is_err()
+    );
+    assert!(
+        read_receipt(&home.conn, home.path(), &initial["packet"], key)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn event_frame_preserves_duplicate_detection_and_byte_bound() {
+    let vector: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/psyche-bridge/paired.json"
+    ))
+    .unwrap();
+    let result = &vector["receipt"]["result"];
+    let stream = json!({"producerInstance":result["producerInstance"],"executionId":result["executionId"],"invocationKey":result["invocationKey"],"attemptId":result["attemptId"],"requestDigest":result["requestDigest"]});
+    assert_eq!(
+        digest(&stream).unwrap(),
+        "sha256:a4642f97bef3c49fc34240b5633808ba472dcec81becd93520f099e43e77a88c"
+    );
+    assert!(events::decode_frame(br#"{"status":"cursor_ahead","status":"not_found"}"#).is_err());
+    let mut bytes = br#"{"status":"cursor_ahead"}"#.to_vec();
+    bytes.resize(8192, b' ');
+    assert!(events::decode_frame(&bytes).is_ok());
+    bytes.push(b' ');
+    assert!(events::decode_frame(&bytes).is_err());
+}
