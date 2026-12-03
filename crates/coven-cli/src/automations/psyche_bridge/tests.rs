@@ -18,13 +18,21 @@ fn settle_command(key: &str, result: &Value) -> Command {
         json!({"action":"coven.automations.psyche.settle.v1","profile":PROFILE,"adoptionKey":key,"result":result}),
     )
 }
+fn fresh_host_nonce() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+
+    let mut bytes = [0_u8; 32];
+    SystemRandom::new().fill(&mut bytes).unwrap();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 fn host(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
     let file = home.join("observed");
     if matches!(mode, HostOperation::Negotiate) {
         return Ok(Value::Null);
     }
     if let HostOperation::Adopt(conn, delivery_started) = mode {
-        let permit = recovery::commit_issuance(conn, home, p, &"ab".repeat(32))?;
+        let permit = recovery::commit_issuance(conn, home, p, &fresh_host_nonce())?;
         recovery::deliver_issued(conn, home, p, &permit, delivery_started, || {
             let _entry = std::fs::File::create_new(&file)?;
             std::fs::write(
@@ -306,7 +314,7 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
         reserve(&home.conn, home.path(), "dispatch:withheld:1", "digest", 1)
     })
     .unwrap();
-    let nonce = "ab".repeat(32);
+    let nonce = fresh_host_nonce();
     {
         let tx = Transaction::new_unchecked(&home.conn, TransactionBehavior::Immediate).unwrap();
         let permit = host_admission(&tx, home.path(), &packet, &nonce).unwrap();
@@ -800,7 +808,7 @@ mod recovery_cases {
                     CommandAuthority::OwnerLocal,
                 );
                 assert!(response.accepted);
-                recovery::commit_issuance(conn, home, p, &"ab".repeat(32))?;
+                recovery::commit_issuance(conn, home, p, &fresh_host_nonce())?;
                 unreachable!("withdrawn grant signed a permit")
             }
             Ok(Value::Null)
@@ -830,10 +838,11 @@ mod recovery_cases {
     #[test]
     fn postcommit_issuance_barrier_failure_withholds_permit_and_remains_ambiguous() {
         let (home, _project) = setup();
+        let nonce = fresh_host_nonce();
         let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
             if let HostOperation::Adopt(conn, _) = mode {
                 crate::durable_fs::fail_next_directory_sync();
-                recovery::commit_issuance(conn, home, p, &"bc".repeat(32))?;
+                recovery::commit_issuance(conn, home, p, &nonce)?;
                 unreachable!("failed durability barrier permitted delivery")
             }
             Ok(Value::Null)
@@ -845,7 +854,7 @@ mod recovery_cases {
         assert_eq!(result["admission"], "issuance_committed");
         assert_eq!(result["permitVerification"], "authenticated");
         assert!(result["permitDigest"].is_string() && result["receiptId"].is_null());
-        assert!(!result.to_string().contains(&"bc".repeat(32)));
+        assert!(!result.to_string().contains(&nonce));
         assert!(!home.path().join("observed").exists());
     }
 
@@ -855,7 +864,7 @@ mod recovery_cases {
             let (home, _project) = setup();
             let initial = run(request(KEY), &home.conn, home.path(), |home, p, mode| {
                 if let HostOperation::Adopt(conn, delivery_started) = mode {
-                    let permit = recovery::commit_issuance(conn, home, p, &"cd".repeat(32))?;
+                    let permit = recovery::commit_issuance(conn, home, p, &fresh_host_nonce())?;
                     let id = permit["authentication"]["keyId"].as_str().unwrap();
                     let at = Utc::now() + TimeDelta::milliseconds(1);
                     if revoke {
