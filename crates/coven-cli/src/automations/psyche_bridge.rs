@@ -31,6 +31,7 @@ use crate::timestamp::Rfc3339;
 mod host;
 mod recovery;
 mod schema;
+pub(super) mod stop;
 pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
@@ -417,6 +418,7 @@ fn host_admission(tx: &Connection, home: &Path, packet: &Value, nonce: &str) -> 
         required_packet(tx, key)? == *packet,
         "unreserved invocation"
     );
+    stop::check(tx, packet)?;
     authorize_host_entry(tx, packet)?;
     let now = Utc::now();
     let binding = &packet["executionBinding"];
