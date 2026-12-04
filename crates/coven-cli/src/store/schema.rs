@@ -101,6 +101,7 @@ pub(super) fn initialize_store_connection(
         .with_context(|| format!("failed to open Coven store at {}", path.display()))?;
     ensure_private_store_file(path)?;
     observe(StoreInitializationPhase::ConnectionOpened);
+    crate::automations::psyche_bridge::check_existing_schema(&conn)?;
     configure_initializing_connection(&conn)?;
     observe(StoreInitializationPhase::ConnectionConfigured);
     // Table-rebuild migrators own their transactions so they can change SQLite
@@ -581,6 +582,7 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::automations::contract::events::AUTOMATION_EVENTS_SCHEMA_SQL)
         .context("failed to initialize automation events schema")?;
     crate::automations::transition_events::ensure_transition_triggers(conn)?;
+    crate::automations::psyche_bridge::check_existing_schema(conn)?;
     conn.execute_batch(crate::automations::receipts::AUTOMATION_RECEIPTS_SCHEMA_SQL)
         .context("failed to initialize automation receipts schema")?;
     conn.execute_batch(

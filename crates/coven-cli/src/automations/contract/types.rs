@@ -12,7 +12,9 @@ use super::error::ErrorEnvelope;
 
 pub type JsonObject = BTreeMap<String, Value>;
 
-pub(super) fn deserialize_non_null_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(in crate::automations) fn deserialize_non_null_option<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

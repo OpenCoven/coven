@@ -1608,7 +1608,7 @@ fn validate_approval_evidence(evidence: &ApprovalEvidence) -> Result<(), Authori
     Ok(())
 }
 
-fn validate_integrity<T: Serialize>(
+pub(in crate::automations) fn validate_integrity<T: Serialize>(
     value: &T,
     integrity: &DigestValue,
     authentication: &AuthorityAuthentication,
