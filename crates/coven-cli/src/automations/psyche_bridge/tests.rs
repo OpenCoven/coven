@@ -402,7 +402,15 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
     create(&home, project.path(), "ACTIVE");
     authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
     let packet = crate::store::durable_transaction(&home.conn, || {
-        reserve(&home.conn, home.path(), "dispatch:withheld:1", "digest", 1)
+        reserve(
+            &home.conn,
+            home.path(),
+            "dispatch:withheld:1",
+            "digest",
+            1,
+            PROFILE,
+            None,
+        )
     })
     .unwrap();
     let nonce = fresh_host_nonce();
@@ -456,7 +464,7 @@ fn first_reservation_rolls_back_its_schema_with_the_attempt() {
     create(&home, project.path(), "ACTIVE");
     authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
     let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
-        reserve(&home.conn, home.path(), key, "digest", 1)?;
+        reserve(&home.conn, home.path(), key, "digest", 1, PROFILE, None)?;
         assert!(schema::installed(&home.conn)?);
         assert!(packet(&home.conn, key)?.is_some());
         bail!("injected failure before first commit")
