@@ -206,7 +206,7 @@ pub(crate) fn authenticate_authority_extension(
     }
 }
 
-fn authenticate_authority_object(
+pub(super) fn authenticate_authority_object(
     keys: &TrustedKeys,
     authentication: &AuthorityAuthentication,
     producer: &AuthorityProducer,

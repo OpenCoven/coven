@@ -1,0 +1,441 @@
+{
+  "pin": {
+    "role": "dispatch-authority",
+    "producerInstance": "local-authority",
+    "keyId": "key:synthetic-paired-v1",
+    "proofRef": "proof:synthetic-paired-v1",
+    "publicKeyDerHex": "302a300506032b6570032100d416999140dd6dce8e9c84db70fae68ae53bbbb5dd73b0b256bd99eacbcd92c0",
+    "validFrom": "2026-09-01T00:00:00.000Z",
+    "validUntil": null,
+    "revokedAt": null
+  },
+  "receipt": {
+    "packet": {
+      "invocation": {
+        "profile": "coven.psyche.invocation.v1",
+        "audience": "psyche.automation.v1",
+        "producerInstance": "local-authority",
+        "invocationKey": "adopt:daily-notes-1-1",
+        "automationId": "daily-notes",
+        "automationRevision": 4,
+        "definitionDigest": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        "occurrenceId": "occurrence.daily-notes-20260903",
+        "occurrenceFenceGeneration": 7,
+        "runId": "run.daily-notes-1",
+        "attemptId": "attempt.daily-notes-1-1",
+        "attemptNumber": 1,
+        "bindingDigest": "sha256:0921f450095ef1018353ff5ce748ff7575e3c84c7f5da6a6981be052ddbf5823",
+        "requestDigest": "sha256:401fa21d50915c67ed5feacae776d76790df38018dedc4a5cc20db7b031fe993",
+        "integrity": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "c1b70df1697bcb8495ce19f044565ea6cac1f5778f20c70151d1badd76e4a37b"
+        },
+        "authentication": {
+          "method": "ed25519",
+          "keyId": "key:synthetic-paired-v1",
+          "proofRef": "proof:synthetic-paired-v1",
+          "signedDigest": "c1b70df1697bcb8495ce19f044565ea6cac1f5778f20c70151d1badd76e4a37b",
+          "signature": "0a23453f57b6102025dae2ce56a40fb770b43eadde53e47fc57f7ba1eb0edd2c5f979538054f7d2fe75f198bdd580bc1d5706ae117225a575d4e18c7f12af50e"
+        }
+      },
+      "executionBinding": {
+        "profile": "coven.automations.authority.v1",
+        "kind": "AutomationExecutionBinding",
+        "bindingId": "binding:daily-notes-1",
+        "base": {
+          "automationId": "daily-notes",
+          "automationRevision": 4,
+          "definitionDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "occurrenceId": "occurrence.daily-notes-20260903",
+          "occurrenceKey": "daily-notes@2026-09-03T12:00:00.000Z",
+          "occurrenceFenceGeneration": 7,
+          "runId": "run.daily-notes-1",
+          "attemptId": "attempt.daily-notes-1-1",
+          "attemptNumber": 1,
+          "adoptionKey": "adopt:daily-notes-1-1"
+        },
+        "principal": {
+          "principalId": "principal:val",
+          "authorizationProofRef": "proof:principal-session-1",
+          "authenticationState": "authenticated"
+        },
+        "authorization": {
+          "operation": "automation.dispatch.scheduled",
+          "requestId": "request:daily-notes-1",
+          "requestDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "2222222222222222222222222222222222222222222222222222222222222222"
+          },
+          "decisionId": "decision:daily-notes-1",
+          "decisionDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "nonce": "nonce:daily-notes-1",
+          "issuedAt": "2026-09-03T11:59:00.000Z",
+          "validFrom": "2026-09-03T11:59:00.000Z",
+          "validUntil": "2026-09-03T12:05:00.000Z",
+          "replayState": "fresh",
+          "consumptionSnapshotId": "snapshot:authority-19",
+          "consumptionSnapshotDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "4444444444444444444444444444444444444444444444444444444444444444"
+          },
+          "consumptionStoreRevision": 19,
+          "outcome": "permit"
+        },
+        "familiar": {
+          "familiarRootId": "familiar:charm",
+          "identityRevisionId": "revision:charm-42",
+          "declarationDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "5555555555555555555555555555555555555555555555555555555555555555"
+          },
+          "embodimentBindingId": "embodiment:daily-notes-1",
+          "embodimentDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "6666666666666666666666666666666666666666666666666666666666666666"
+          },
+          "statusAtDecision": "active",
+          "verifiedAt": "2026-09-03T11:59:59.000Z",
+          "freshnessPolicyVersion": "familiar-freshness:1",
+          "freshnessBoundSeconds": 300,
+          "validTime": {
+            "notBefore": "2026-09-01T00:00:00.000Z",
+            "notAfter": "2026-09-04T00:00:00.000Z"
+          },
+          "revocation": {
+            "state": "not_revoked",
+            "checkedAt": "2026-09-03T11:59:59.000Z"
+          },
+          "retirement": {
+            "state": "not_retired",
+            "checkedAt": "2026-09-03T11:59:59.000Z"
+          }
+        },
+        "contextProjection": {
+          "projectId": "project:coven",
+          "workspaceId": "workspace:c857",
+          "contextProjectionIds": [
+            "context:automation-definition-4"
+          ],
+          "memoryProjectionIds": [
+            "memory-projection:daily-notes-approved"
+          ]
+        },
+        "threads": {
+          "decisionId": "decision:daily-notes-1",
+          "decisionDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "protectedSurfaceManifestId": "manifest:protected-surfaces-8",
+          "protectedSurfaceManifestDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "9999999999999999999999999999999999999999999999999999999999999999"
+          }
+        },
+        "capabilities": {
+          "requested": [
+            "analysis.read"
+          ],
+          "granted": [
+            "analysis.read"
+          ],
+          "denied": [],
+          "degraded": []
+        },
+        "approval": {
+          "requirement": "not_required",
+          "evidence": null,
+          "scopeDigest": null,
+          "expiresAt": null,
+          "use": null,
+          "consumption": {
+            "state": "not_required"
+          }
+        },
+        "risk": {
+          "riskClass": "R0",
+          "sideEffectClass": "local_read"
+        },
+        "runtime": {
+          "runtimeId": "psyche",
+          "descriptorVersion": "sha256-text.1",
+          "descriptorDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "ac379bb0266889ae2680512b90d13a50cd28f8661a57b68e62d67c862f10d3b9"
+          },
+          "capabilities": [
+            "analysis.read"
+          ],
+          "selectionRationale": "exact_requirement_match"
+        },
+        "versions": {
+          "baseProfile": "coven.automations.v1",
+          "authorityProfile": "coven.automations.authority.v1",
+          "familiarProfile": "familiar.embodiment_binding.v1",
+          "threadsProfile": "automation-authority/1.0.0",
+          "policyVersion": "policy:automation-12",
+          "policyDigest": {
+            "algorithm": "sha256",
+            "canonicalization": "jcs-rfc8785",
+            "value": "8888888888888888888888888888888888888888888888888888888888888888"
+          }
+        },
+        "decisionTimestamp": "2026-09-03T11:59:59.000Z",
+        "producer": {
+          "component": "coven-daemon",
+          "instanceId": "local-authority",
+          "implementationVersion": "0.4.4"
+        },
+        "privacy": {
+          "classification": "operational",
+          "retention": "authority_evidence_90d",
+          "redactionStatus": "not_required",
+          "sensitiveMaterialIncluded": false
+        },
+        "integrity": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "0921f450095ef1018353ff5ce748ff7575e3c84c7f5da6a6981be052ddbf5823"
+        },
+        "authentication": {
+          "method": "ed25519",
+          "keyId": "key:synthetic-paired-v1",
+          "proofRef": "proof:synthetic-paired-v1",
+          "signedDigest": "0921f450095ef1018353ff5ce748ff7575e3c84c7f5da6a6981be052ddbf5823",
+          "signature": "dd8fb01bad4678dab52c7f4c63c3a5b5cfa1ad53c1f4f8a579cd57c6352b88f49182d90d8336ac72cbd4d934e7c8655c893df867015e8055045e29ba6db9fc04"
+        }
+      },
+      "request": {
+        "operation": "sha256",
+        "text": "Hello, Psyche! 🐈\n"
+      }
+    },
+    "result": {
+      "profile": "psyche.automation.result.v1",
+      "producerInstance": "local-authority",
+      "invocationKey": "adopt:daily-notes-1-1",
+      "attemptId": "attempt.daily-notes-1-1",
+      "executionId": "psyche-execution:01K4X7VWMG0000000000000000",
+      "requestDigest": "sha256:401fa21d50915c67ed5feacae776d76790df38018dedc4a5cc20db7b031fe993",
+      "outputDigest": "sha256:432819be7f63b58243acc1442613fdb76b159bda49712909d06390956719a23a"
+    },
+    "baseReceipt": {
+      "schemaVersion": "coven.automations.v1",
+      "receiptId": "receipt.daily-notes-1",
+      "automationId": "daily-notes",
+      "automationRevision": 4,
+      "definitionDigest": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "occurrenceId": "occurrence.daily-notes-20260903",
+      "occurrenceFenceGeneration": 7,
+      "runId": "run.daily-notes-1",
+      "attemptId": "attempt.daily-notes-1-1",
+      "attemptNumber": 1,
+      "identity": {
+        "familiarId": "fixture"
+      },
+      "authority": {
+        "principal": {
+          "principalId": "principal:val"
+        }
+      },
+      "runtime": {
+        "runtimeId": "psyche",
+        "capabilities": [
+          "analysis.read"
+        ]
+      },
+      "resultDigest": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "6c6f174ab7bf90bba100b82a1774d03c0071ff7691a89f8b0c804b8ed6d3ebe3"
+      },
+      "exercisedCapabilities": [
+        "analysis.read"
+      ],
+      "sideEffectClass": "local_read",
+      "outcome": {
+        "disposition": "succeeded"
+      },
+      "producedAt": "2026-09-03T12:00:01.000Z",
+      "producer": {
+        "component": "coven-daemon",
+        "instanceId": "local-authority",
+        "implementationVersion": "0.4.4"
+      },
+      "privacy": {
+        "classification": "operational",
+        "retention": {
+          "classification": "standard"
+        }
+      },
+      "integrity": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "2cad046b0006bc32ab0a7b9c27cdc6e8591300c07213f176b7aa04bcace93ac8",
+        "authentication": "none"
+      }
+    },
+    "receiptEvidence": {
+      "profile": "coven.automations.authority.v1",
+      "kind": "AutomationReceiptAuthorityEvidence",
+      "receiptId": "receipt.daily-notes-1",
+      "automationId": "daily-notes",
+      "automationRevision": 4,
+      "definitionDigest": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "occurrenceId": "occurrence.daily-notes-20260903",
+      "occurrenceFenceGeneration": 7,
+      "runId": "run.daily-notes-1",
+      "attemptId": "attempt.daily-notes-1-1",
+      "attemptNumber": 1,
+      "baseReceiptDigest": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "2cad046b0006bc32ab0a7b9c27cdc6e8591300c07213f176b7aa04bcace93ac8"
+      },
+      "bindingId": "binding:daily-notes-1",
+      "bindingDigest": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "0921f450095ef1018353ff5ce748ff7575e3c84c7f5da6a6981be052ddbf5823"
+      },
+      "principalId": "principal:val",
+      "familiar": {
+        "familiarRootId": "familiar:charm",
+        "identityRevisionId": "revision:charm-42",
+        "declarationDigest": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "5555555555555555555555555555555555555555555555555555555555555555"
+        },
+        "statusAtDecision": "active",
+        "verifiedAt": "2026-09-03T11:59:59.000Z",
+        "freshnessPolicyVersion": "familiar-freshness:1",
+        "freshnessBoundSeconds": 300,
+        "validTime": {
+          "notBefore": "2026-09-01T00:00:00.000Z",
+          "notAfter": "2026-09-04T00:00:00.000Z"
+        },
+        "revocation": {
+          "state": "not_revoked",
+          "checkedAt": "2026-09-03T11:59:59.000Z"
+        },
+        "retirement": {
+          "state": "not_retired",
+          "checkedAt": "2026-09-03T11:59:59.000Z"
+        }
+      },
+      "authorization": {
+        "operation": "automation.dispatch.scheduled",
+        "requestId": "request:daily-notes-1",
+        "requestDigest": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "2222222222222222222222222222222222222222222222222222222222222222"
+        },
+        "decisionId": "decision:daily-notes-1",
+        "decisionDigest": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "consumptionSnapshotDigest": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "4444444444444444444444444444444444444444444444444444444444444444"
+        },
+        "outcome": "permit"
+      },
+      "capabilities": {
+        "requested": [
+          "analysis.read"
+        ],
+        "granted": [
+          "analysis.read"
+        ],
+        "denied": [],
+        "degraded": [],
+        "exercised": [
+          "analysis.read"
+        ]
+      },
+      "approval": {
+        "requirement": "not_required",
+        "evidence": null,
+        "scopeDigest": null,
+        "expiresAt": null,
+        "use": null,
+        "consumption": {
+          "state": "not_required"
+        }
+      },
+      "risk": {
+        "riskClass": "R0",
+        "sideEffectClass": "local_read"
+      },
+      "runtime": {
+        "runtimeId": "psyche",
+        "descriptorVersion": "sha256-text.1",
+        "descriptorDigest": {
+          "algorithm": "sha256",
+          "canonicalization": "jcs-rfc8785",
+          "value": "ac379bb0266889ae2680512b90d13a50cd28f8661a57b68e62d67c862f10d3b9"
+        },
+        "capabilities": [
+          "analysis.read"
+        ]
+      },
+      "decisionTimestamp": "2026-09-03T11:59:59.000Z",
+      "producer": {
+        "component": "coven-daemon",
+        "instanceId": "local-authority",
+        "implementationVersion": "0.4.4"
+      },
+      "privacy": {
+        "classification": "operational",
+        "retention": "authority_evidence_90d",
+        "redactionStatus": "not_required",
+        "sensitiveMaterialIncluded": false
+      },
+      "integrity": {
+        "algorithm": "sha256",
+        "canonicalization": "jcs-rfc8785",
+        "value": "0f7dcbc8063bf7e106407d445d8c51ed5a47d8687d618342daac027a25b0015f"
+      },
+      "authentication": {
+        "method": "ed25519",
+        "keyId": "key:synthetic-paired-v1",
+        "proofRef": "proof:synthetic-paired-v1",
+        "signedDigest": "0f7dcbc8063bf7e106407d445d8c51ed5a47d8687d618342daac027a25b0015f",
+        "signature": "ec19ed9f77ec3aed65e25f1a60ac993a04bc846b0d884bf1e67263809be0b994f58e290e6fe0092fead6a85b9315a2bb157c1020b8037fd9060365f923821a08"
+      }
+    }
+  }
+}

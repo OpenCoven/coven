@@ -15,6 +15,7 @@
 //! - The attempt's channel is opened, and the harness is pointed at its MCP
 //!   configuration.
 
+use super::protected_paths;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::Read;
@@ -38,21 +39,6 @@ use crate::automations::runtime_envelope::{RuntimeEnvelope, ServiceBinding};
 const VERSION_TIME: Duration = Duration::from_secs(10);
 /// The most version output read.
 const VERSION_BYTES: u64 = 4096;
-/// The owner's harness configuration and credential folders and files,
-/// relative to their home. The reader refuses each, and anything beneath.
-const OWNER_PROTECTED: &[&str] = &[
-    ".aws",
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".config/claude",
-    ".config/gh",
-    ".docker",
-    ".gemini",
-    ".gnupg",
-    ".netrc",
-    ".ssh",
-];
 
 /// Why a scoped read launch was not admitted. Each message says what to do.
 #[derive(Debug)]
@@ -337,15 +323,6 @@ fn search_path(program: &Path) -> Result<String, AdmissionError> {
         Some(folder) => Ok(format!("{}:/usr/bin:/bin", text(folder)?)),
         None => Ok("/usr/bin:/bin".to_owned()),
     }
-}
-
-/// What the reader refuses beyond the grant's own exclusions.
-fn protected_paths(coven_home: &Path, owner_home: Option<&Path>, launch: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![coven_home.to_path_buf(), launch.to_path_buf()];
-    if let Some(home) = owner_home {
-        paths.extend(OWNER_PROTECTED.iter().map(|entry| home.join(entry)));
-    }
-    paths
 }
 
 fn text(path: &Path) -> Result<String, AdmissionError> {
