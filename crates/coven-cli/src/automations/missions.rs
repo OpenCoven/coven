@@ -1383,9 +1383,17 @@ fn mission_view_in(
     } else {
         None
     };
-    // A run whose process ended cleanly completed the mission only if its
-    // harness produced a result that is not an error (decided 2026-11-06).
-    let (state, reason) = if state == "completed" && envelope_id == "retention-report.1" {
+    let retention = envelope_id == super::contract::psyche::Operation::RetentionReport.version();
+    let retention_report = if state == "completed" && retention {
+        super::psyche_bridge::retained_mission_report(conn, mission_id, &principal_id).map_err(
+            |error| format!("failed to verify the mission's retention receipt: {error:#}"),
+        )?
+    } else {
+        None
+    };
+    // Retention completes through its signed result. Harness missions still
+    // require a result event that reports no error.
+    let (state, reason) = if state == "completed" && retention && retention_report.is_none() {
         ("reconciling", Some("ambiguous_execution"))
     } else if state == "completed" && observed.as_ref().is_some_and(Observed::result_failed) {
         ("failed", Some("harness_failed"))
@@ -1498,7 +1506,31 @@ fn mission_view_in(
     if let Some(cancellation) = cancellation {
         view["cancellation"] = cancellation;
     }
-    if terminal {
+    if let Some(report) = retention_report {
+        let canonical = canonicalize(&json!(report.content))
+            .map_err(|error| format!("a retention report cannot be canonicalized: {error:#}"))?;
+        if report.content.len() > MAX_REPORT_BYTES {
+            return Err("retention report exceeds the mission report byte bound".into());
+        }
+        let digest = digest_value(&sha256_hex(&canonical));
+        view["result"] = json!({
+            "outcome": state,
+            "settledAt": settled_at,
+            "observation": "complete",
+            "usage": null,
+            "resultDigest": digest,
+            "artifacts": [{
+                "kind": "report",
+                "ref": format!("psyche:receipt:{}", report.receipt_id),
+                "mediaType": "text/markdown",
+                "bytes": report.content.len(),
+                "digest": digest,
+            }],
+        });
+        if let Some(destination) = report_content {
+            *destination = Some(report.content);
+        }
+    } else if terminal {
         view["result"] = terminal_result(observed.as_ref(), state, &settled_at)?;
         // terminal_result validates the signed digest and UTF-8 byte bound before
         // projecting an artifact. Hand back only that same snapshot's verified bytes.

@@ -220,15 +220,9 @@ fn run(
                 Some(&json!(expected_principal_id)),
             )
             .map_err(|_| inaccessible())?;
-            let key:String=tx.query_row("SELECT a.adoption_key FROM automation_missions m JOIN automation_attempts a ON a.occurrence_id=m.occurrence_id JOIN automation_runs r ON r.id=a.run_id AND r.occurrence_id=m.occurrence_id AND r.automation_id=m.automation_id WHERE m.mission_id=?1 AND m.principal_id=?2 AND a.id=?3 AND m.envelope_id='retention-report.1'",params![mission_id,principal,attempt_id],|r|r.get(0)).optional()?.ok_or_else(inaccessible)?;
-            let packet = required_packet(&tx, &key)?;
-            let binding = &packet["executionBinding"];
-            ensure!(
-                binding["base"]["automationId"] == mission_id
-                    && binding["base"]["attemptId"] == attempt_id
-                    && binding["principal"]["principalId"] == principal,
-                "mission binding differs"
-            );
+            let (key, packet) =
+                bound_mission_attempt(&tx, &mission_id, &principal, Some(&attempt_id))?
+                    .ok_or_else(inaccessible)?;
             let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
             if let Some(receipt) = read_receipt(&tx, home, &packet, &key)? {
                 let checked = exchange(home, &packet, HostOperation::Inspect)?;
@@ -239,6 +233,7 @@ fn run(
                     "receipt not verified by pinned host"
                 );
                 result["verdict"] = json!("verified");
+                result["receiptId"] = checked["receiptId"].clone();
                 result["report"] = receipt["result"]["report"].clone();
                 result["receiptDigest"] = json!(format!(
                     "sha256:{}",
@@ -421,6 +416,86 @@ fn run(
             Ok(evidence)
         }
     }
+}
+
+/// Select the owner's exact attempt, or the sole settlement of the one-shot retention mission.
+fn bound_mission_attempt(
+    conn: &Connection,
+    mission_id: &str,
+    principal: &str,
+    attempt_id: Option<&str>,
+) -> Result<Option<(String, Value)>> {
+    let retained = conn
+        .query_row(
+            "SELECT a.adoption_key, a.id, m.occurrence_id, r.id
+             FROM automation_missions m
+             JOIN automation_attempts a ON a.occurrence_id = m.occurrence_id
+             JOIN automation_runs r ON r.id = a.run_id AND r.occurrence_id = m.occurrence_id
+                                                   AND r.automation_id = m.automation_id
+             WHERE m.mission_id = ?1 AND m.principal_id = ?2 AND m.envelope_id = ?3
+               AND (a.id = ?4 OR (?4 IS NULL AND a.attempt_number = 1 AND a.state = 'succeeded'))",
+            params![
+                mission_id,
+                principal,
+                Operation::RetentionReport.version(),
+                attempt_id
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((key, attempt, occurrence, run)) = retained else {
+        return Ok(None);
+    };
+    let packet = required_packet(conn, &key)?;
+    let binding = &packet["executionBinding"];
+    ensure!(
+        binding["base"]["automationId"] == mission_id
+            && binding["base"]["attemptId"] == attempt
+            && binding["base"]["adoptionKey"] == key
+            && binding["base"]["occurrenceId"] == occurrence
+            && binding["base"]["runId"] == run
+            && binding["principal"]["principalId"] == principal,
+        "mission binding differs"
+    );
+    Ok(Some((key, packet)))
+}
+
+pub(super) struct RetainedMissionReport {
+    pub(super) receipt_id: String,
+    pub(super) content: String,
+}
+
+/// Reuse the producer's signed receipt and deterministic report check. This opens
+/// no host process and is safe inside the caller's existing SQLite snapshot.
+pub(super) fn retained_mission_report(
+    conn: &Connection,
+    mission_id: &str,
+    principal: &str,
+) -> Result<Option<RetainedMissionReport>> {
+    let Some((key, packet)) = bound_mission_attempt(conn, mission_id, principal, None)? else {
+        return Ok(None);
+    };
+    let home = authority_keys::store_home(conn).context("no persistent controller home")?;
+    let Some(receipt) = read_receipt(conn, &home, &packet, &key)? else {
+        return Ok(None);
+    };
+    Ok(Some(RetainedMissionReport {
+        receipt_id: receipt["baseReceipt"]["receiptId"]
+            .as_str()
+            .context("missing retained receipt id")?
+            .to_owned(),
+        content: receipt["result"]["report"]
+            .as_str()
+            .context("missing signed retention report")?
+            .to_owned(),
+    }))
 }
 
 fn unsupported_host_platform() -> anyhow::Error {
