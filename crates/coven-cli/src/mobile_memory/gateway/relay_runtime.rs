@@ -1,12 +1,20 @@
 //! Daemon-owned outbound workers; network state never changes device authority.
-mod budget;
-mod counter;
 use super::*;
-use crate::mobile_memory::transport::{self, cancellation::Cancellation, storage, websocket};
+use crate::mobile_memory::transport::{
+    self, authority, cancellation::Cancellation, storage, websocket,
+};
 use p256::ecdsa::SigningKey;
 use std::collections::BTreeMap;
 use std::sync::Condvar;
 use std::time::Instant;
+
+mod budget;
+mod cache;
+mod counter;
+use cache::Cache;
+
+#[cfg(test)]
+mod tests;
 
 const MAX_WORKERS: usize = 32;
 const MANAGER_INTERVAL: Duration = Duration::from_secs(1);
@@ -48,6 +56,9 @@ impl WorkerControl {
         control.1 = Some(cancellation.clone());
         Ok(cancellation)
     }
+    fn cancelled(&self) -> bool {
+        self.0.lock().unwrap_or_else(|error| error.into_inner()).0
+    }
     fn cancel(&self) {
         let mut control = self.0.lock().unwrap_or_else(|error| error.into_inner());
         control.0 = true;
@@ -74,6 +85,7 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Debug)]
 struct Retry {
     count: usize,
     after: Instant,
@@ -114,17 +126,62 @@ impl Drop for RelayHandle {
     }
 }
 
-fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Stop>) {
-    let _storage_scope = state.storage_runtime.enter();
-    let mut workers: BTreeMap<Uuid, Worker> = BTreeMap::new();
-    let mut retries: BTreeMap<Uuid, Retry> = BTreeMap::new();
-    let mut configuration: Option<storage::RelayConfig> = None;
-    let budget = budget::ListenerBudget::new(storage::MAX_LISTENERS).expect("fixed listener limit");
-    let mut counters = counter::Workers::default();
-    let mut endpoints: Vec<Arc<websocket::RelayEndpoint>> = Vec::new();
-    let mut cursor = 0_usize;
-    while !stop.requested.load(Ordering::Acquire) {
-        let finished: Vec<_> = workers
+struct Manager {
+    workers: BTreeMap<Uuid, Worker>,
+    retries: BTreeMap<Uuid, Retry>,
+    configuration: Option<storage::RelayConfig>,
+    endpoints: Vec<Arc<websocket::RelayEndpoint>>,
+    identity: Cache<bool>,
+    registry: Cache<Vec<super::super::registry::DeviceAuthorizationRecord>>,
+    current: BTreeMap<Uuid, Cache<()>>,
+    budget: Arc<budget::ListenerBudget>,
+    counters: counter::Workers,
+    cursor: usize,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            workers: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            configuration: None,
+            endpoints: Vec::new(),
+            identity: Cache::default(),
+            registry: Cache::default(),
+            current: BTreeMap::new(),
+            budget: budget::ListenerBudget::new(storage::MAX_LISTENERS)
+                .expect("fixed listener limit"),
+            counters: counter::Workers::default(),
+            cursor: 0,
+        }
+    }
+}
+
+impl Retry {
+    fn failed<K: Ord>(retries: &mut BTreeMap<K, Self>, id: K, recovered: bool, now: Instant) {
+        let retry = retries.entry(id).or_insert(Self {
+            count: 0,
+            after: now,
+        });
+        retry.count = if recovered {
+            0
+        } else {
+            retry.count.saturating_add(1)
+        };
+        retry.after = now + retry_delay(retry.count);
+    }
+}
+
+impl Manager {
+    fn tick(
+        &mut self,
+        state: &Arc<MobileGatewayState>,
+        signer: &Arc<SigningKey>,
+        stop: &Stop,
+        now: Instant,
+    ) {
+        let finished: Vec<_> = self
+            .workers
             .iter()
             .filter(|(_, worker)| {
                 worker
@@ -134,23 +191,7 @@ fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Sto
             })
             .map(|(id, _)| *id)
             .collect();
-        for id in finished {
-            let worker = workers.remove(&id).expect("worker exists");
-            let authenticated = worker.authenticated.load(Ordering::Acquire);
-            drop(worker);
-            let retry = retries.entry(id).or_insert(Retry {
-                count: 0,
-                after: Instant::now(),
-            });
-            retry.count = if authenticated {
-                0
-            } else {
-                retry.count.saturating_add(1)
-            };
-            let seconds = (1_u64 << retry.count.min(5)).min(30);
-            let jitter = retry_jitter();
-            retry.after = Instant::now() + Duration::from_secs(seconds) + jitter;
-        }
+        let worker_event = !finished.is_empty() || self.counters.has_finished();
         let next = storage::RelayConfig::load(&state.coven_home)
             .ok()
             .flatten()
@@ -158,16 +199,19 @@ fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Sto
         let network_changed = next
             .as_ref()
             .map(|config| (&config.enabled, &config.endpoints))
-            != configuration
+            != self
+                .configuration
                 .as_ref()
                 .map(|config| (&config.enabled, &config.endpoints));
-        let _ = budget.set_limit(next.as_ref().map_or(0, |config| config.listener_limit));
+        let _ = self
+            .budget
+            .set_limit(next.as_ref().map_or(0, |config| config.listener_limit));
         if network_changed {
-            for worker in workers.values() {
+            for worker in self.workers.values() {
                 worker.control.cancel();
             }
-            counters.cancel();
-            endpoints = next
+            self.counters.cancel();
+            self.endpoints = next
                 .as_ref()
                 .map(|config| {
                     config
@@ -180,73 +224,143 @@ fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Sto
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            retries.clear();
+            // Configuration changes must not erase a policy failure's history.
         }
-        configuration = next;
-        let identity_matches =
-            super::super::identity::load_existing_host_identity(&state.coven_home)
-                .is_ok_and(|identity| identity.public_key_fingerprint == state.host_fingerprint);
-        let devices = state
-            .registry
-            .reload()
-            .and_then(|()| state.registry.list_status());
-        if endpoints.is_empty() || !identity_matches || devices.is_err() {
-            counters.cancel();
-            counters.reap();
-            for worker in workers.values() {
+        self.configuration = next;
+        self.identity.refresh(
+            &state.coven_home,
+            &["host-key.pem", "host-identity.json"],
+            worker_event,
+            now,
+            || {
+                super::super::identity::load_existing_host_identity(&state.coven_home)
+                    .map(|identity| identity.public_key_fingerprint == state.host_fingerprint)
+            },
+        );
+        self.registry.refresh(
+            &state.coven_home,
+            super::super::registry::SCHEDULING_FILES,
+            worker_event,
+            now,
+            || {
+                state.registry.reload()?;
+                state.registry.authorization_snapshot()
+            },
+        );
+        // Preserve the durable v2 floor/restore checks for legacy channels.
+        // Their scheduling result is reusable only while every dependency is unchanged.
+        self.current.retain(|id, _| self.workers.contains_key(id));
+        for (id, worker) in &self.workers {
+            self.current.entry(*id).or_default().refresh(
+                &state.coven_home,
+                &cache::channel_files(*id),
+                finished.contains(id),
+                now,
+                || {
+                    storage::v2::check_channel(
+                        &state.coven_home,
+                        &state.registry,
+                        &worker.pairing,
+                        transport::routing::Transport::Relay,
+                        None,
+                    )
+                },
+            );
+        }
+        for id in finished {
+            let worker = self.workers.remove(&id).expect("worker exists");
+            // Read cancellation before Drop cancels the control for cleanup.
+            // Authentication from an earlier policy generation is not recovery.
+            let recovered = worker.authenticated.load(Ordering::Acquire)
+                && !worker.control.cancelled()
+                && self.identity.value == Some(true)
+                && self
+                    .current
+                    .get(&id)
+                    .is_some_and(|current| current.value.is_some())
+                && self.registry.value.as_ref().is_some_and(|records| {
+                    records
+                        .iter()
+                        .find(|record| record.device.id == id)
+                        .is_some_and(|record| {
+                            authority::check_record(record, &worker.pairing, false, Utc::now())
+                                .is_ok()
+                        })
+                });
+            drop(worker);
+            Retry::failed(&mut self.retries, id, recovered, now);
+        }
+        let Some(devices) = self.registry.value.as_ref() else {
+            for worker in self.workers.values() {
                 worker.control.cancel();
             }
-            stop.wait();
-            continue;
+            self.counters.cancel();
+            self.counters.reap(now, &[]);
+            return;
+        };
+        self.retries
+            .retain(|id, _| devices.iter().any(|record| record.device.id == *id));
+        if self.endpoints.is_empty() || self.identity.value != Some(true) {
+            for worker in self.workers.values() {
+                worker.control.cancel();
+            }
+            self.counters.cancel();
+            self.counters.reap(now, devices);
+            return;
         }
-        for worker in workers.values() {
-            if storage::v2::check_channel(
-                &state.coven_home,
-                &state.registry,
-                &worker.pairing,
-                transport::routing::Transport::Relay,
-                None,
-            )
-            .is_err()
+        for (id, worker) in &self.workers {
+            let valid = devices
+                .iter()
+                .find(|record| record.device.id == *id)
+                .is_some_and(|record| {
+                    authority::check_record(record, &worker.pairing, false, Utc::now()).is_ok()
+                });
+            if !valid
+                || self
+                    .current
+                    .get(id)
+                    .is_none_or(|current| current.value.is_none())
             {
                 worker.control.cancel();
             }
         }
-        let devices = devices.unwrap_or_default();
-        retries.retain(|id, _| devices.iter().any(|device| device.id == *id));
         for offset in 0..devices.len() {
-            if workers.len() + counters.pairing_count() >= MAX_WORKERS
+            if self.workers.len() + self.counters.pairing_count() >= MAX_WORKERS
                 || stop.requested.load(Ordering::Acquire)
             {
                 break;
             }
-            let device = &devices[cursor.wrapping_add(offset) % devices.len()];
-            if workers.contains_key(&device.id)
-                || counters.contains(device.id)
-                || retries
-                    .get(&device.id)
-                    .is_some_and(|retry| retry.after > Instant::now())
+            let record = &devices[self.cursor.wrapping_add(offset) % devices.len()];
+            let id = record.device.id;
+            if self.workers.contains_key(&id)
+                || self.counters.contains(id)
+                || self.retries.get(&id).is_some_and(|retry| retry.after > now)
             {
                 continue;
             }
+            // Capacity cannot improve by rereading a waiting device's material.
+            // Hold the permit through spawn; failures release it on this iteration.
+            let Some(permit) = self.budget.acquire() else {
+                break;
+            };
             let material = match storage::load_existing(
                 &state.coven_home,
                 &state.registry,
                 signer.verifying_key(),
-                device.id,
+                id,
             ) {
                 Ok(Some(material)) => material,
-                _ => continue,
+                _ => {
+                    Retry::failed(&mut self.retries, id, false, now);
+                    continue;
+                }
             };
-            let Some(permit) = budget.acquire() else {
-                break;
-            };
-            let attempt = retries.get(&device.id).map_or(0, |retry| retry.count);
-            let endpoint = Arc::clone(&endpoints[attempt % endpoints.len()]);
+            let attempt = self.retries.get(&id).map_or(0, |retry| retry.count);
+            let endpoint = Arc::clone(&self.endpoints[attempt % self.endpoints.len()]);
             let control = Arc::new(WorkerControl::default());
             let authenticated = Arc::new(AtomicBool::new(false));
-            let worker_state = Arc::clone(&state);
-            let worker_signer = Arc::clone(&signer);
+            let worker_state = Arc::clone(state);
+            let worker_signer = Arc::clone(signer);
             let worker_control = Arc::clone(&control);
             let worker_authenticated = Arc::clone(&authenticated);
             let pairing = material.pairing.clone();
@@ -264,8 +378,8 @@ fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Sto
                 });
             match spawned {
                 Ok(thread) => {
-                    workers.insert(
-                        device.id,
+                    self.workers.insert(
+                        id,
                         Worker {
                             _listener: permit,
                             control,
@@ -275,38 +389,47 @@ fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Sto
                         },
                     );
                 }
-                Err(_) => {
-                    retries.insert(
-                        device.id,
-                        Retry {
-                            count: attempt.saturating_add(1),
-                            after: Instant::now() + Duration::from_secs(30),
-                        },
-                    );
-                }
+                Err(_) => Retry::failed(&mut self.retries, id, false, now),
             }
         }
         let ids: Vec<_> = (0..devices.len())
-            .map(|offset| devices[cursor.wrapping_add(offset) % devices.len()].id)
+            .map(|offset| {
+                devices[self.cursor.wrapping_add(offset) % devices.len()]
+                    .device
+                    .id
+            })
             .collect();
-        counters.tick(counter::Tick {
-            state: &state,
-            signer: &signer,
-            endpoints: &endpoints,
-            budget: &budget,
+        self.counters.tick(counter::Tick {
+            state,
+            signer,
+            endpoints: &self.endpoints,
+            budget: &self.budget,
             ids: &ids,
-            legacy: &workers,
-            stop: &stop,
+            records: devices,
+            legacy: &self.workers,
+            stop,
+            now,
         });
-        cursor = cursor.wrapping_add(1);
+        self.cursor = self.cursor.wrapping_add(1);
+    }
+}
+
+fn manage(state: Arc<MobileGatewayState>, signer: Arc<SigningKey>, stop: Arc<Stop>) {
+    let _storage_scope = state.storage_runtime.enter();
+    let mut manager = Manager::default();
+    while !stop.requested.load(Ordering::Acquire) {
+        manager.tick(&state, &signer, &stop, Instant::now());
         stop.wait();
     }
-    for worker in workers.values() {
+    for worker in manager.workers.values() {
         worker.control.cancel();
     }
-    counters.cancel();
-    drop(counters);
-    drop(workers);
+    manager.counters.cancel();
+    drop(manager);
+}
+
+fn retry_delay(count: usize) -> Duration {
+    Duration::from_secs((1_u64 << count.min(5)).min(30)) + retry_jitter()
 }
 
 fn retry_jitter() -> Duration {

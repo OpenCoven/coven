@@ -427,6 +427,8 @@ fn requires_v2(home: &Path, device_id: Uuid) -> Result<bool> {
 
 fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     validate_private_file(path)?;
+    #[cfg(test)]
+    super::super::test_io::read(path);
     let mut bytes = Zeroizing::new(Vec::new());
     fs::File::open(path)?
         .take(MAX_STATE_BYTES + 1)
