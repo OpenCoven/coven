@@ -220,15 +220,16 @@ fn run(
                 Some(&json!(expected_principal_id)),
             )
             .map_err(|_| inaccessible())?;
-            let (key, packet) =
-                bound_mission_attempt(&tx, &mission_id, &principal, Some(&attempt_id))?
-                    .ok_or_else(inaccessible)?;
+            let attempt = bound_mission_attempt(&tx, &mission_id, &principal, Some(&attempt_id))?
+                .ok_or_else(inaccessible)?;
+            let packet = attempt.checked_packet(&tx, &mission_id, &principal)?;
             let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
-            if let Some(receipt) = read_receipt(&tx, home, &packet, &key)? {
+            if let Some(receipt) = read_receipt(&tx, home, &packet, &attempt.key)? {
                 let checked = exchange(home, &packet, HostOperation::Inspect)?;
                 ensure!(
                     checked["receiptId"].is_string()
                         && checked["receiptId"] == receipt["baseReceipt"]["receiptId"]
+                        && checked["receiptId"].as_str() == attempt.receipt_id.as_deref()
                         && checked["result"] == receipt["result"],
                     "receipt not verified by pinned host"
                 );
@@ -419,15 +420,45 @@ fn run(
 }
 
 /// Select the owner's exact attempt, or the sole settlement of the one-shot retention mission.
+struct BoundMissionAttempt {
+    key: String,
+    id: String,
+    occurrence_id: String,
+    run_id: String,
+    receipt_id: Option<String>,
+}
+
+impl BoundMissionAttempt {
+    fn checked_packet(
+        &self,
+        conn: &Connection,
+        mission_id: &str,
+        principal: &str,
+    ) -> Result<Value> {
+        let packet = required_packet(conn, &self.key)?;
+        let binding = &packet["executionBinding"];
+        ensure!(
+            binding["base"]["automationId"] == mission_id
+                && binding["base"]["attemptId"] == self.id
+                && binding["base"]["adoptionKey"] == self.key
+                && binding["base"]["occurrenceId"] == self.occurrence_id
+                && binding["base"]["runId"] == self.run_id
+                && binding["principal"]["principalId"] == principal,
+            "mission binding differs"
+        );
+        Ok(packet)
+    }
+}
+
 fn bound_mission_attempt(
     conn: &Connection,
     mission_id: &str,
     principal: &str,
     attempt_id: Option<&str>,
-) -> Result<Option<(String, Value)>> {
-    let retained = conn
+) -> Result<Option<BoundMissionAttempt>> {
+    Ok(conn
         .query_row(
-            "SELECT a.adoption_key, a.id, m.occurrence_id, r.id
+            "SELECT a.adoption_key, a.id, m.occurrence_id, r.id, r.receipt_id
              FROM automation_missions m
              JOIN automation_attempts a ON a.occurrence_id = m.occurrence_id
              JOIN automation_runs r ON r.id = a.run_id AND r.occurrence_id = m.occurrence_id
@@ -441,35 +472,22 @@ fn bound_mission_attempt(
                 attempt_id
             ],
             |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
+                Ok(BoundMissionAttempt {
+                    key: row.get(0)?,
+                    id: row.get(1)?,
+                    occurrence_id: row.get(2)?,
+                    run_id: row.get(3)?,
+                    receipt_id: row.get(4)?,
+                })
             },
         )
-        .optional()?;
-    let Some((key, attempt, occurrence, run)) = retained else {
-        return Ok(None);
-    };
-    let packet = required_packet(conn, &key)?;
-    let binding = &packet["executionBinding"];
-    ensure!(
-        binding["base"]["automationId"] == mission_id
-            && binding["base"]["attemptId"] == attempt
-            && binding["base"]["adoptionKey"] == key
-            && binding["base"]["occurrenceId"] == occurrence
-            && binding["base"]["runId"] == run
-            && binding["principal"]["principalId"] == principal,
-        "mission binding differs"
-    );
-    Ok(Some((key, packet)))
+        .optional()?)
 }
 
-pub(super) struct RetainedMissionReport {
-    pub(super) receipt_id: String,
-    pub(super) content: String,
+pub(super) enum RetainedMissionReport {
+    Missing,
+    Withheld,
+    Verified { receipt_id: String, content: String },
 }
 
 /// Reuse the producer's signed receipt and deterministic report check. This opens
@@ -478,24 +496,35 @@ pub(super) fn retained_mission_report(
     conn: &Connection,
     mission_id: &str,
     principal: &str,
-) -> Result<Option<RetainedMissionReport>> {
-    let Some((key, packet)) = bound_mission_attempt(conn, mission_id, principal, None)? else {
-        return Ok(None);
+) -> Result<RetainedMissionReport> {
+    let Some(attempt) = bound_mission_attempt(conn, mission_id, principal, None)? else {
+        return Ok(RetainedMissionReport::Missing);
     };
-    let home = authority_keys::store_home(conn).context("no persistent controller home")?;
-    let Some(receipt) = read_receipt(conn, &home, &packet, &key)? else {
-        return Ok(None);
+    let Some(receipt_id) = attempt.receipt_id.as_deref() else {
+        return Ok(RetainedMissionReport::Missing);
     };
-    Ok(Some(RetainedMissionReport {
-        receipt_id: receipt["baseReceipt"]["receiptId"]
-            .as_str()
-            .context("missing retained receipt id")?
-            .to_owned(),
-        content: receipt["result"]["report"]
-            .as_str()
-            .context("missing signed retention report")?
-            .to_owned(),
-    }))
+    let verified = (|| {
+        let home = authority_keys::store_home(conn).context("no persistent controller home")?;
+        let packet = attempt.checked_packet(conn, mission_id, principal)?;
+        read_receipt(conn, &home, &packet, &attempt.key)
+    })();
+    let receipt = match verified {
+        Ok(Some(receipt)) => receipt,
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        // The successful attempt and its receipt were committed together. Later
+        // trust loss withholds the artifact without changing that settlement.
+        _ => return Ok(RetainedMissionReport::Withheld),
+    };
+    let content = receipt["result"]["report"].as_str();
+    Ok(match content {
+        Some(content) if receipt["baseReceipt"]["receiptId"] == receipt_id => {
+            RetainedMissionReport::Verified {
+                receipt_id: receipt_id.to_owned(),
+                content: content.to_owned(),
+            }
+        }
+        _ => RetainedMissionReport::Withheld,
+    })
 }
 
 fn unsupported_host_platform() -> anyhow::Error {
