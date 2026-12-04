@@ -237,6 +237,9 @@ fn run(
             let missing = packet(&preflight, key)?.is_none();
             if missing {
                 check_unclaimed_key(&preflight, key)?;
+                if !cfg!(unix) {
+                    return Err(unsupported_host_platform());
+                }
                 let (definition, _) =
                     definition_at_revision(&preflight, &automation_id, expected_revision)?;
                 profile_request(&definition, &profile)?;
@@ -244,9 +247,6 @@ fn run(
             preflight.commit()?;
             let mut workers = None;
             if missing {
-                if !cfg!(unix) {
-                    return Err(unsupported_host_platform());
-                }
                 let negotiation = if profile == PAIR_PROFILE {
                     HostOperation::NegotiatePair
                 } else {

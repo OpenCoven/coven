@@ -1022,11 +1022,12 @@ mod tests {
 
     #[test]
     fn a_registered_pair_never_selects_the_legacy_digest_authority() {
+        let project = tempfile::tempdir().unwrap();
         let mut definition = json!({
             "schemaVersion": 1, "id": "digest", "name": "digest", "status": "ACTIVE",
             "rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "utc", "misfire": "latest",
             "overlap": "forbid", "timeoutMinutes": 5, "runtime": "psyche",
-            "familiarId": "sage", "cwd": "/tmp", "prompt": "Hash bounded input.",
+            "familiarId": "sage", "cwd": project.path(), "prompt": "Hash bounded input.",
             "authority": {
                 "actionType": "analysis.read", "riskClass": "R0",
                 "capabilities": ["analysis.read"], "proposalSafe": false,
