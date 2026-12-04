@@ -53,8 +53,12 @@ fn host(home: &Path, p: &Value, mode: HostOperation) -> Result<Value> {
     }
     Ok(result)
 }
+fn digest_definition(project: &Path, status: &str) -> Value {
+    json!({"schemaVersion":1,"id":"digest","name":"digest","status":status,"rrule":"FREQ=DAILY;BYHOUR=9","timezone":"utc","misfire":"latest","overlap":"forbid","timeoutMinutes":5,"runtime":"psyche","familiarId":"sage","cwd":project,"prompt":"Hash the bounded public input.","authority":{"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[{"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false}],"proposalSafe":false,"psycheRequest":{"operation":"sha256","text":"public"}}})
+}
+
 fn create(home: &Home, project: &Path, status: &str) {
-    let def = json!({"schemaVersion":1,"id":"digest","name":"digest","status":status,"rrule":"FREQ=DAILY;BYHOUR=9","timezone":"utc","misfire":"latest","overlap":"forbid","timeoutMinutes":5,"runtime":"psyche","familiarId":"sage","cwd":project,"prompt":"Hash the bounded public input.","authority":{"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[{"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false}],"proposalSafe":false,"psycheRequest":{"operation":"sha256","text":"public"}}});
+    let def = digest_definition(project, status);
     let (_, r) = route_action_with_authority(
         json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:digest:1"}),
         &home.conn,
@@ -63,6 +67,93 @@ fn create(home: &Home, project: &Path, status: &str) {
     );
     assert!(r.accepted, "{:?}", r.reason);
 }
+
+#[test]
+fn registers_the_opt_in_pair_without_entering_the_legacy_dispatch_path() {
+    let home = Home::new();
+    home.register("register:pair:1");
+    let project = tempfile::tempdir().unwrap();
+    let mut def = digest_definition(project.path(), "ACTIVE");
+    def["authority"]["psycheRequest"] = json!({
+        "profile": "coven.psyche.two-lane-digest.v1",
+        "operation": "sha256-then-verify",
+        "text": "public",
+    });
+    let create = json!({
+        "action": "coven.automations.definition.create.v1",
+        "definition": def,
+        "adoptionKey": "setup:pair:1",
+    });
+    for (index, invalid) in [
+        json!({"profile":"coven.psyche.two-lane-digest.v2","operation":"sha256-then-verify","text":"public"}),
+        json!({"profile":"coven.psyche.two-lane-digest.v1","operation":"sha256","text":"public"}),
+        json!({"operation":"sha256-then-verify","text":"public"}),
+        json!({"profile":"coven.psyche.two-lane-digest.v1","operation":"sha256-then-verify","text":"public","capabilities":["analysis.read"]}),
+        json!({"profile":"coven.psyche.two-lane-digest.v1","operation":"sha256-then-verify","text":"é".repeat(2049)}),
+    ].into_iter().enumerate() {
+        let mut invalid_create = create.clone();
+        invalid_create["adoptionKey"] = json!(format!("setup:rejected-pair:{index}"));
+        invalid_create["definition"]["authority"]["psycheRequest"] = invalid;
+        let (_, result) = route_action_with_authority(
+            invalid_create,
+            &home.conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert!(!result.accepted, "invalid pair variant {index} was stored");
+    }
+    for _ in 0..2 {
+        let (_, result) = route_action_with_authority(
+            create.clone(),
+            &home.conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert!(result.accepted, "{:?}", result.reason);
+    }
+    let saved: String = home
+        .conn
+        .query_row(
+            "SELECT definition_json FROM automation_definitions WHERE id='digest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        saved["authority"]["psycheRequest"],
+        def["authority"]["psycheRequest"]
+    );
+
+    let outcome = run(
+        request("dispatch:pair:1"),
+        &home.conn,
+        home.path(),
+        |_, _, _| {
+            panic!("the digest-v1 route must refuse a pair before contacting a host");
+        },
+    );
+    let error = outcome.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Refused>(),
+        Some(Refused(ErrorCode::CapabilityUnsupported, _))
+    ));
+    for table in [
+        "automation_occurrences",
+        "automation_runs",
+        "automation_attempts",
+    ] {
+        let count: i64 = home
+            .conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
+    assert!(!schema::installed(&home.conn).unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn authorized_host_result_and_receipt_survive_redelivery() {

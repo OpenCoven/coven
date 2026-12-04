@@ -23,6 +23,42 @@ pub struct DigestRequest {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum PsycheRequest {
+    Digest(DigestRequest),
+    Pair(PairRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairRequest {
+    profile: PairProfile,
+    operation: PairOperation,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+enum PairProfile {
+    #[serde(rename = "coven.psyche.two-lane-digest.v1")]
+    TwoLaneDigestV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum PairOperation {
+    Sha256ThenVerify,
+}
+
+impl PsycheRequest {
+    fn text(&self) -> &str {
+        match self {
+            Self::Digest(request) => &request.text,
+            Self::Pair(request) => &request.text,
+        }
+    }
+}
+
 pub(crate) fn descriptor_digest() -> String {
     sha256_hex(&canonicalize(&json!({"profile":PROFILE,"runtime":RUNTIME,"operation":"sha256","maxTextBytes":4096,"capabilities":["analysis.read"]})).expect("constant descriptor is canonical"))
 }
@@ -39,7 +75,7 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
     }
     let scope = json!({"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false});
     if def.runtime == RUNTIME
-        && action.is_some_and(|r| r.text.len() <= 4096)
+        && action.is_some_and(|r| r.text().len() <= 4096)
         && def.authority.as_ref().is_some_and(|a| {
             a.risk_class == RoutineRiskClass::R0
                 && a.action_type == "analysis.read"
@@ -58,5 +94,5 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
     {
         return Ok(());
     }
-    Err("Psyche requires a bounded sha256 request, an explicit project and familiar, and its exact R0 analysis.read grant".to_owned())
+    Err("Psyche requires a bounded digest request, an explicit project and familiar, and its exact R0 analysis.read grant".to_owned())
 }

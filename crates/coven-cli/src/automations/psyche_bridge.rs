@@ -229,6 +229,9 @@ fn run(
             let missing = packet(&preflight, key)?.is_none();
             if missing {
                 check_unclaimed_key(&preflight, key)?;
+                let (definition, _) =
+                    definition_at_revision(&preflight, &automation_id, expected_revision)?;
+                digest_request(&definition)?;
             }
             preflight.commit()?;
             if missing {
@@ -507,9 +510,11 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
-    // Repeat under the durable writer lock in case another command won after negotiation.
-    check_unclaimed_key(conn, key)?;
+fn definition_at_revision(
+    conn: &Connection,
+    id: &str,
+    revision: u64,
+) -> Result<(RoutineDefinition, String)> {
     let (raw, current, definition_digest): (String, i64, String) = conn
         .query_row(
             "SELECT definition_json,revision,definition_digest FROM automation_definitions
@@ -529,20 +534,40 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     definition
         .validate_durable()
         .map_err(|_| refused(ErrorCode::ValidationFailed, "Invalid stored definition."))?;
+    Ok((definition, definition_digest))
+}
+
+fn digest_request(
+    definition: &RoutineDefinition,
+) -> Result<&super::contract::psyche::DigestRequest> {
+    use super::contract::psyche::PsycheRequest;
+
+    match definition
+        .authority
+        .as_ref()
+        .and_then(|a| a.psyche_request.as_ref())
+    {
+        Some(PsycheRequest::Digest(request)) => Ok(request),
+        Some(PsycheRequest::Pair(_)) => Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Two-lane Psyche definitions require a host that supports the two-lane profile.",
+        )),
+        None => Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Definition has no Psyche digest action.",
+        )),
+    }
+}
+
+fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
+    // Repeat under the durable writer lock in case another command won after negotiation.
+    check_unclaimed_key(conn, key)?;
+    let (definition, definition_digest) = definition_at_revision(conn, id, revision)?;
+    let request = digest_request(&definition)?;
     let authority = definition
         .authority
         .as_ref()
-        .filter(|_| definition.declares_psyche_action())
-        .ok_or_else(|| {
-            refused(
-                ErrorCode::CapabilityUnsupported,
-                "Definition has no Psyche digest action.",
-            )
-        })?;
-    let request = authority
-        .psyche_request
-        .as_ref()
-        .context("no digest action")?;
+        .context("no Psyche authority")?;
     let now = Utc::now();
     let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
     let run = format!("run-{}", Uuid::new_v4().simple());
