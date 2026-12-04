@@ -880,3 +880,38 @@ fn fresh_intake_retry_after_missing_reply_returns_the_same_replacement() -> Resu
         Ok(())
     })
 }
+
+
+#[cfg(unix)]
+#[test]
+fn recovered_window_holds_when_before_bytes_temporarily_unreadable() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    run_lifecycle_journey("restored-transient-read", |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(pending)?;
+        fixture.start_daemon()?;
+        let review = fixture.request("GET", &format!("/api/v1/threads/proposals/{id}"), None)?;
+        anyhow::ensure!(review.status == 200);
+        anyhow::ensure!(review.body["proposal"]["automaticSettlementBlockedReason"] == "proposal-window-visibility-interrupted");
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let original_permissions = fs::metadata(&target)?.permissions();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+        let tick = (|| -> Result<()> {
+            anyhow::ensure!(fs::read(&target).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied);
+            advance_clock_to_offset(fixture, capability, 7200)?;
+            tick_scheduler(fixture, capability)?;
+            Ok(())
+        })();
+        fs::set_permissions(&target, original_permissions)?;
+        tick?;
+        for label in ["after-read-failure", "after-restart"] {
+            let w = census(fixture, &id, label, "open_unverified")?;
+            anyhow::ensure!(w["terminalRows"] == json!([]) && w["applyIntentRows"] == json!([]));
+            anyhow::ensure!(fs::read_to_string(&target)? == FORMAT_BEFORE);
+            fixture.restart_daemon()?;
+            tick_scheduler(fixture, capability)?;
+        }
+        Ok(())
+    })
+}
