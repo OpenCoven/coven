@@ -78,33 +78,150 @@ struct Record {
     response: Value,
     event: Value,
 }
+impl Record {
+    fn verify(&self, conn: &Connection, key: &str) -> Result<()> {
+        let d = threads_decisions::recorded(conn, &self.decision_id)?.map_err(|_| denied())?;
+        if d.request["replay"]["adoption_key"] != key
+            || d.request["automation"]["id"] != self.routine
+            || d.request["automation"]["definition_revision"] != self.revision
+            || d.decision["decision_id"] != self.decision_id
+            || self.response.as_object().is_none_or(|o| o.len() != 2)
+        {
+            return Err(mismatch());
+        }
+        let Some(parent) = &self.parent else {
+            if self.response["status"] != "proposal_only" || !self.event.is_null() {
+                return Err(mismatch());
+            }
+            return threads_decisions::protected::check_proposal(
+                conn,
+                &d,
+                &self.response["proposal"],
+            )
+            .map_err(|_| denied());
+        };
+        let packet = &self.response["packet"];
+        let parent = required_packet(conn, parent)?;
+        let inv = &parent["invocation"];
+        if d.outcome != "requires_approval"
+            || self.response["status"] != "pending"
+            || packet["phase"] != "pending"
+            || packet["profile"] != PROTECTED_PROFILE
+            || packet["operation"] != "record-fixture-marker"
+            || packet["invocationId"] != inv["invocationKey"]
+            || packet["attemptId"] != inv["attemptId"]
+            || packet["producerInstance"] != inv["producerInstance"]
+            || packet["authentication"]["keyId"] != inv["authentication"]["keyId"]
+            || packet["authentication"]["proofRef"] != inv["authentication"]["proofRef"]
+            || packet["requestDigest"]
+                != d.request_digest
+                    .strip_prefix("sha256:")
+                    .ok_or_else(mismatch)?
+            || packet["approvalRef"] != self.event["approval_id"]
+            || self.event["decision_digest"] != d.decision_digest
+            || packet.get("decisionRef") != Some(&Value::Null)
+        {
+            return Err(mismatch());
+        }
+        verify_signature(conn, packet, &parent)?;
+        Ok(())
+    }
+}
+fn verify_signature(conn: &Connection, packet: &Value, parent: &Value) -> Result<()> {
+    let auth: AuthorityAuthentication = serde_json::from_value(packet["authentication"].clone())?;
+    validate_integrity(
+        packet,
+        &serde_json::from_value(packet["integrity"].clone())?,
+        &auth,
+        DOMAIN,
+    )?;
+    super::super::ed25519_trust::authenticate_authority_object(
+        &authority_keys::trusted_keys(conn, AuthorityKeyRole::DispatchAuthority)?,
+        &auth,
+        &serde_json::from_value(parent["executionBinding"]["producer"].clone())?,
+        &serde_json::from_value(packet["issuedAt"].clone())?,
+    )?;
+    Ok(())
+}
+
+fn approved_packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    let row=conn.query_row("SELECT approval_id,bundle,packet FROM automation_psyche_protected_approvals_v1 WHERE adoption_key=?1",[key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    let Some((approval, bundle, packet)) = row else {
+        return Ok(None);
+    };
+    let retained = record(conn, key)?.ok_or_else(missing)?;
+    let packet: Value = serde_json::from_str(&packet)?;
+    let bundle: Value = serde_json::from_str(&bundle)?;
+    let pending = &retained.response["packet"];
+    let parent = required_packet(conn, retained.parent.as_deref().ok_or_else(mismatch)?)?;
+    let hash = coven_threads_core::automation_authority::canonical_digest(
+        &bundle["approval"],
+        coven_threads_core::automation_authority::Domain::Approval.as_str(),
+    )?;
+    if !threads_decisions::consumed(conn, &retained.decision_id)?
+        || packet["phase"] != "approved"
+        || packet["decisionRef"] != format!("sha256:{hash}")
+        || bundle["approval"]["approval_id"] != approval
+        || pending["approvalRef"] != approval
+        || bundle["decision"]["decision_id"] != retained.decision_id
+        || packet["authentication"]["keyId"] != pending["authentication"]["keyId"]
+        || packet["authentication"]["proofRef"] != pending["authentication"]["proofRef"]
+        || [
+            "profile",
+            "producerInstance",
+            "invocationId",
+            "attemptId",
+            "graphId",
+            "laneId",
+            "stepId",
+            "operation",
+            "scopeDigest",
+            "requestDigest",
+            "approvalRef",
+            "expiresAt",
+        ]
+        .iter()
+        .any(|field| packet[field] != pending[field])
+    {
+        return Err(mismatch());
+    }
+    verify_signature(conn, &packet, &parent)?;
+    Ok(Some(packet))
+}
+
 fn record(conn: &Connection, key: &str) -> Result<Option<Record>> {
     let row=conn.query_row("SELECT routine,revision,parent_key,decision_id,response,event FROM automation_psyche_protected_requests_v1 WHERE adoption_key=?1",[key],|r|
-        Ok((r.get(0)?,r.get::<_,i64>(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
+        Ok((r.get(0)?,r.get::<_,i64>(1)?,r.get(2)?,r.get(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))).optional()?;
     row.map(
         |(routine, revision, parent, decision_id, response, event)| {
-            let response: Value = serde_json::from_str(&response)?;
-            if response["status"] == "proposal_only" {
-                let decision =
-                    threads_decisions::recorded(conn, &decision_id)?.map_err(|_| denied())?;
-                threads_decisions::protected::check_proposal(
-                    conn,
-                    &decision,
-                    &response["proposal"],
-                )
-                .map_err(|_| denied())?;
-            }
-            Ok(Record {
+            let row = Record {
                 routine,
                 revision: u64::try_from(revision)?,
                 parent,
                 decision_id,
-                response,
+                response: serde_json::from_str(&response)?,
                 event: serde_json::from_str(&event)?,
-            })
+            };
+            row.verify(conn, key)?;
+            Ok(row)
         },
     )
     .transpose()
+}
+
+#[cfg(test)]
+pub(super) fn check_proposal_row_shapes(conn: &Connection, key: &str) {
+    for response in [
+        json!({"status":"unknown","proposal":{}}),
+        json!({"status":"pending","packet":{}}),
+    ] {
+        let mut restored = record(conn, key).unwrap().unwrap();
+        restored.response = response;
+        assert!(restored.verify(conn, key).is_err());
+    }
+    let mut restored = record(conn, key).unwrap().unwrap();
+    restored.routine = "another".to_owned();
+    assert!(restored.verify(conn, key).is_err());
 }
 
 fn original(conn: &Connection, home: &Path, parent: &str) -> Result<Value> {
@@ -369,8 +486,14 @@ pub(super) fn allow_settlement(conn: &Connection, home: &Path, parent: &str) -> 
     if schema::generation(conn)? != schema::Generation::Protected {
         return Ok(());
     }
-    let held=conn.query_row("SELECT req.response, ap.packet FROM automation_psyche_protected_requests_v1 req LEFT JOIN automation_psyche_protected_approvals_v1 ap ON ap.adoption_key=req.adoption_key WHERE req.parent_key=?1",[parent],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
-    let Some((request, approved)) = held else {
+    let key = conn
+        .query_row(
+            "SELECT adoption_key FROM automation_psyche_protected_requests_v1 WHERE parent_key=?1",
+            [parent],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(key) = key else {
         return Ok(());
     };
     let wait = || {
@@ -379,8 +502,8 @@ pub(super) fn allow_settlement(conn: &Connection, home: &Path, parent: &str) -> 
             "An owner-authorized protected step is still pending on this pair.",
         )
     };
-    let pending: Value = serde_json::from_str(&request)?;
-    let approved: Value = serde_json::from_str(&approved.ok_or_else(wait)?)?;
+    let pending = record(conn, &key)?.ok_or_else(wait)?.response;
+    let approved = approved_packet(conn, &key)?.ok_or_else(wait)?;
     let observed = host::Installed::prepare(home)?
         .exchange(home, &pending["packet"], HostOperation::ProtectedLookup)
         .map_err(|_| wait())?;
@@ -469,15 +592,7 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
     if profile != PROTECTED_PROFILE {
         return Err(denied());
     }
-    let approved = tx
-        .query_row(
-            "SELECT packet FROM automation_psyche_protected_approvals_v1 WHERE adoption_key=?1",
-            [&key],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|s| serde_json::from_str::<Value>(&s))
-        .transpose()?;
+    let approved = approved_packet(&tx, &key)?;
     if approved.is_some() && response["status"] == "pending" {
         lookup = true;
     }

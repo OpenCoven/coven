@@ -882,6 +882,8 @@ mod recovery_cases {
         assert_eq!(count("familiar_bindings"), 0);
         assert_eq!(count("automation_psyche_invocations_v1"), 0);
         assert_eq!(count("automation_psyche_protected_identity_v1"), 1);
+        // Inspect restored-row shapes in isolation without altering the immutable store.
+        protected::check_proposal_row_shapes(&reopened, "draft:propose:1");
     }
 
     #[test]
