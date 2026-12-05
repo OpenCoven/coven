@@ -173,11 +173,24 @@ pub(super) fn deadline_replay_matches(
     let Some(config) = ward::WardConfig::load(&workspace)? else {
         return Ok(None);
     };
-    Ok(Some(
-        revalidate_scheduled_materialized_before(&workspace, scheduled).is_ok()
-            && revalidate_scheduled_approval_policy(&config, scheduled).is_ok()
-            && revalidate_auto_regression(conn, &config, document).is_ok(),
-    ))
+    // An unavailable input cannot establish divergence or authorize fresh intake.
+    if let Err(reason) = revalidate_scheduled_materialized_before(&workspace, scheduled) {
+        return Ok((reason == "proposal-evidence-diverged").then_some(false));
+    }
+    if let Err(reason) = revalidate_scheduled_approval_policy(&config, scheduled) {
+        return Ok(matches!(
+            reason,
+            "proposal-live-approval-policy-changed"
+                | "proposal-live-approval-policy-missing"
+                | "proposal-live-region-unbound"
+        )
+        .then_some(false));
+    }
+    Ok(match revalidate_auto_regression(conn, &config, document) {
+        Ok(()) => Some(true),
+        Err((_, coven_threads_core::WindowCloseReason::EvidenceDiverged)) => Some(false),
+        Err(_) => None,
+    })
 }
 
 #[derive(Deserialize)]

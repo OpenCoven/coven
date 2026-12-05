@@ -10687,6 +10687,16 @@ fn decide_threads_proposal_inner(
     };
     let auto_failure = revalidate_auto_regression(&conn, &config, &document).err();
     if let Some((reason, close_reason)) = identity_failure.or(auto_failure) {
+        if visibility_interrupted
+            && close_reason != coven_threads_core::WindowCloseReason::EvidenceDiverged
+        {
+            claim.restore_pending(&document)?;
+            audit_reservation.finish()?;
+            return json_response(
+                409,
+                &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+            );
+        }
         if scheduled.is_some() && applying_state.is_none() {
             let window_close = scheduled_rejection_window_close(
                 scheduled,
@@ -10770,6 +10780,19 @@ fn decide_threads_proposal_inner(
                 revalidate_scheduled_approval_policy(&config, scheduled).err()
             };
             if let Some(reason) = rejection {
+                if visibility_interrupted
+                    && matches!(
+                        reason,
+                        "proposal-evidence-replay-failed" | "proposal-live-approval-policy-invalid"
+                    )
+                {
+                    claim.restore_pending(&document)?;
+                    audit_reservation.finish()?;
+                    return json_response(
+                        409,
+                        &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+                    );
+                }
                 claim.preserve();
                 let close_reason = if reason == "proposal-evidence-diverged" {
                     coven_threads_core::WindowCloseReason::EvidenceDiverged
