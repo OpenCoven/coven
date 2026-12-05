@@ -686,7 +686,10 @@ mod tests {
             Err(MobileAuthError::RequestReplayed)
         );
         // A nonce is device-scoped, not a reason to reject another paired device.
-        auth.insert_nonce(Uuid::new_v4(), [1; 32], 101, 101)
+        let mut other_device_nonce = [0u8; 32];
+        other_device_nonce[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        other_device_nonce[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        auth.insert_nonce(Uuid::new_v4(), other_device_nonce, 101, 101)
             .unwrap();
     }
 
