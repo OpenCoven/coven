@@ -30,12 +30,17 @@ use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
 mod events;
 mod host;
+mod protected;
 mod recovery;
 mod schema;
 pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.protected.prepare.v1",
+    "coven.automations.psyche.protected.approve.v1",
+    "coven.automations.psyche.protected.lookup.v1",
+    "coven.automations.psyche.protected.reconcile.v1",
     "coven.automations.psyche.events.v1",
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
@@ -141,6 +146,15 @@ pub(crate) fn execute(
             "Psyche bridge requires owner-local IPC.",
         ));
     }
+    if payload["profile"] == PROTECTED_PROFILE {
+        return protected::execute(payload, conn).map_err(|e| {
+            let (code, msg) = e
+                .downcast_ref::<Refused>()
+                .map(|v| (v.0, v.1))
+                .unwrap_or((ErrorCode::Internal, "Protected step evidence unavailable."));
+            rejection(code, msg)
+        });
+    }
     if payload["profile"] != PROFILE && payload["profile"] != PAIR_PROFILE {
         return Err(rejection(
             ErrorCode::CapabilityUnsupported,
@@ -191,6 +205,9 @@ fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
 enum HostOperation<'a> {
     Negotiate,
     NegotiatePair,
+    NegotiateProtected,
+    ProtectedStep,
+    ProtectedLookup,
     Events(&'a Value),
     Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
@@ -578,7 +595,8 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
         [key],
         |row| row.get(0),
     )?;
-    if taken {
+    let protected = schema::generation(conn)? == schema::Generation::Protected && conn.query_row("SELECT EXISTS (SELECT 1 FROM automation_psyche_protected_requests_v1 WHERE adoption_key=?1)", [key], |r| r.get::<_,bool>(0))?;
+    if taken || protected {
         return Err(refused(
             ErrorCode::AdoptionReplayMismatch,
             "Adoption key already belongs to another automation command or attempt.",
@@ -746,7 +764,7 @@ fn reserve(
     let input = reader
         .serve(&json!({"operation":"read_file","root":"project","path":INPUT}))
         .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
-    if !matches!(input.body,Body::File {content} if content==request.text()) {
+    if !matches!(input.body,Body::File {content} if Some(content.as_str())==request.text()) {
         return Err(refused(
             ErrorCode::ValidationFailed,
             "Psyche input differs from the authorized definition.",
@@ -776,6 +794,7 @@ fn reserve(
 }
 
 fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &str) -> Result<()> {
+    protected::allow_settlement(conn, home, key)?;
     recovery::require_original_signer(conn, home, packet)?;
     let binding: AutomationExecutionBinding =
         serde_json::from_value(packet["executionBinding"].clone())?;

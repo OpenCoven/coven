@@ -28,6 +28,7 @@ pub struct DigestRequest {
 pub enum PsycheRequest {
     Digest(DigestRequest),
     Pair(PairRequest),
+    Protected(ProtectedRequest),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,11 +51,44 @@ enum PairOperation {
     Sha256ThenVerify,
 }
 
+pub(crate) const PROTECTED_PROFILE: &str = "coven.psyche.protected-step.v1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectedRequest {
+    #[serde(
+        rename = "parentAdoptionKey",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::types::deserialize_non_null_option"
+    )]
+    pub(crate) parent: Option<super::types::AdoptionKey>,
+    profile: ProtectedProfile,
+    operation: ProtectedOperation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+enum ProtectedProfile {
+    #[serde(rename = "coven.psyche.protected-step.v1")]
+    ProtectedStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+enum ProtectedOperation {
+    #[serde(rename = "record-fixture-marker")]
+    RecordFixtureMarker,
+}
+
+pub(crate) fn marker_scope(owner: &str, routine: &str) -> Value {
+    json!({"kind":"evidence","principal_id":owner,"automation_id":routine,"retention_classes":["authority_evidence_90d"]})
+}
+
 impl PsycheRequest {
-    pub(crate) fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> Option<&str> {
         match self {
-            Self::Digest(request) => &request.text,
-            Self::Pair(request) => &request.text,
+            Self::Digest(request) => Some(&request.text),
+            Self::Pair(request) => Some(&request.text),
+            Self::Protected(_) => None,
         }
     }
 }
@@ -74,14 +108,36 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
         return Ok(());
     }
     let scope = json!({"kind":"filesystem","root":"project","path":INPUT,"access":"read","recursive":false});
+    let declared = def
+        .authority
+        .as_ref()
+        .expect("request belongs to a declaration");
+    let exact_grant = match action {
+        Some(PsycheRequest::Protected(request)) => {
+            let principal = declared
+                .scopes
+                .first()
+                .and_then(|s| s["principal_id"].as_str());
+            (request.parent.is_none() == declared.proposal_safe)
+                && declared.risk_class == RoutineRiskClass::R3
+                && declared.action_type == "state.migrate"
+                && declared.capabilities == ["state.mutate"]
+                && principal.is_some_and(|id| {
+                    !id.is_empty() && declared.scopes == [marker_scope(id, &def.id)]
+                })
+        }
+        _ => {
+            action
+                .and_then(PsycheRequest::text)
+                .is_some_and(|text| text.len() <= 4096)
+                && declared.risk_class == RoutineRiskClass::R0
+                && declared.action_type == "analysis.read"
+                && declared.capabilities == ["analysis.read"]
+                && declared.scopes == [scope]
+        }
+    };
     if def.runtime == RUNTIME
-        && action.is_some_and(|r| r.text().len() <= 4096)
-        && def.authority.as_ref().is_some_and(|a| {
-            a.risk_class == RoutineRiskClass::R0
-                && a.action_type == "analysis.read"
-                && a.capabilities == ["analysis.read"]
-                && a.scopes == [scope]
-        })
+        && exact_grant
         && def.familiar_id.is_some()
         && def
             .cwd

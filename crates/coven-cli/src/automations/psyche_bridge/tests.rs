@@ -829,6 +829,62 @@ mod recovery_cases {
     }
 
     #[test]
+    fn protected_parent_requires_original_project_workspace_and_familiar() {
+        let (home, _project) = setup();
+        run(request(KEY), &home.conn, home.path(), host).unwrap();
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        let binding = &packet["executionBinding"];
+        let (mut definition, _) = definition_at_revision(&home.conn, "digest", 1).unwrap();
+        protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap();
+        let previous = definition.cwd.replace("/another-owner-project".to_owned());
+        assert_code(
+            protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap_err(),
+            ErrorCode::AuthorityRequired,
+        );
+        definition.cwd = previous;
+        definition.familiar_id = Some("another-familiar".to_owned());
+        assert_code(
+            protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap_err(),
+            ErrorCode::AuthorityRequired,
+        );
+    }
+
+    #[test]
+    fn protected_proposal_reopens_without_a_dispatch_binding() {
+        let (home, project) = setup();
+        let owner = crate::automations::owner_grants::owner_principal_id(
+            &home.conn,
+            &Utc::now().millis_z(),
+        )
+        .unwrap();
+        let mut def = digest_definition(project.path(), "ACTIVE");
+        def["id"] = json!("propose");
+        def["authority"] = json!({"actionType":"state.migrate","riskClass":"R3","capabilities":["state.mutate"],"scopes":[marker_scope(&owner,"propose")],"proposalSafe":true,"psycheRequest":{"profile":PROTECTED_PROFILE,"operation":"record-fixture-marker"}});
+        let (_, created) = route_action_with_authority(
+            json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:propose:1"}),
+            &home.conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert!(created.accepted, "{:?}", created.reason);
+        let cmd = json!({"action":"coven.automations.psyche.protected.prepare.v1","profile":PROTECTED_PROFILE,"automationId":"propose","expectedRevision":1,"adoptionKey":"draft:propose:1"});
+        let proposal = protected::execute(&cmd, &home.conn).unwrap();
+        assert_eq!(proposal["status"], "proposal_only");
+        let reopened = crate::store::open_store(&home.path().join("coven.sqlite3")).unwrap();
+        assert_eq!(protected::execute(&cmd, &reopened).unwrap(), proposal);
+        let count = |table: &str| {
+            reopened
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count("familiar_bindings"), 0);
+        assert_eq!(count("automation_psyche_invocations_v1"), 0);
+        assert_eq!(count("automation_psyche_protected_identity_v1"), 1);
+    }
+
+    #[test]
     fn exact_base_schema_upgrades_once_and_never_backfills_a_legacy_admission() {
         let (home, _project) = setup();
         let out = run(request(KEY), &home.conn, home.path(), host).unwrap();

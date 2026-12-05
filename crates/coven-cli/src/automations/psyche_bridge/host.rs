@@ -81,6 +81,16 @@ impl Installed {
             .arg("automation");
         let mut event_query;
         match operation {
+            HostOperation::ProtectedStep | HostOperation::ProtectedLookup => {
+                command
+                    .arg(if matches!(operation, HostOperation::ProtectedStep) {
+                        "protected-step"
+                    } else {
+                        "protected-lookup"
+                    })
+                    .arg("--packet")
+                    .arg(input.path());
+            }
             HostOperation::Events(query) => {
                 event_query = tempfile::NamedTempFile::new_in(root)?;
                 let bytes = serde_json::to_vec(query)?;
@@ -93,6 +103,9 @@ impl Installed {
                     .arg(input.path())
                     .arg("--query")
                     .arg(event_query.path());
+            }
+            HostOperation::NegotiateProtected => {
+                command.arg("protected-count");
             }
             HostOperation::Negotiate => {
                 command.arg("host-count");
@@ -320,6 +333,24 @@ fn finish(
         ),
         "extra consumer output"
     );
+    if matches!(
+        operation,
+        HostOperation::ProtectedStep | HostOperation::ProtectedLookup
+    ) {
+        ensure!(status.success(), "protected operation refused");
+        return Ok(response);
+    }
+    if matches!(operation, HostOperation::NegotiateProtected) {
+        ensure!(
+            status.success()
+                && response["profile"] == super::PROTECTED_PROFILE
+                && response["status"] == "observed"
+                && response["count"].as_u64().is_some()
+                && response["freshAdmission"] == true,
+            "fresh protected admission unavailable"
+        );
+        return Ok(response);
+    }
     if matches!(operation, HostOperation::Events(_)) {
         if status.success() {
             ensure!(response["profile"].is_string(), "expected event page");
