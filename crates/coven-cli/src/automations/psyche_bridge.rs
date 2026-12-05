@@ -2,7 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
@@ -95,11 +95,11 @@ enum Command {
     Settle {
         profile: String,
         adoption_key: AdoptionKey,
-        result: HostResult,
+        result: Value,
     },
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostResult {
     profile: String,
@@ -115,6 +115,11 @@ struct HostResult {
         deserialize_with = "super::contract::types::deserialize_non_null_option"
     )]
     report: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    workers: Option<Vec<Value>>,
 }
 
 fn rejection(code: ErrorCode, reason: &str) -> ErrorEnvelope {
@@ -132,7 +137,7 @@ pub(crate) fn execute(
             "Psyche bridge requires owner-local IPC.",
         ));
     }
-    if payload["profile"] != PROFILE {
+    if payload["profile"] != PROFILE && payload["profile"] != PAIR_PROFILE {
         return Err(rejection(
             ErrorCode::CapabilityUnsupported,
             "Psyche bridge profile is unsupported.",
@@ -181,6 +186,7 @@ fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
 #[derive(Clone, Copy)]
 enum HostOperation<'a> {
     Negotiate,
+    NegotiatePair,
     Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
     Inspect,
@@ -193,7 +199,7 @@ fn run(
     mut exchange: impl FnMut(&Path, &Value, HostOperation<'_>) -> Result<Value>,
 ) -> Result<Value> {
     let check = |p: String| {
-        ensure!(p == PROFILE, "profile mismatch");
+        ensure!(p == PROFILE || p == PAIR_PROFILE, "profile mismatch");
         Ok::<_, anyhow::Error>(())
     };
     match command {
@@ -216,7 +222,9 @@ fn run(
             profile,
             adoption_key,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
+            let packet = required_packet(conn, adoption_key.as_str())?;
+            check_packet_profile(&packet, &profile)?;
             recovery::reconcile(conn, home, adoption_key.as_str(), exchange)
         }
         Command::Dispatch {
@@ -225,7 +233,7 @@ fn run(
             automation_id,
             expected_revision,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
             let key = adoption_key.as_str();
             // Key creation takes its own transaction. Historical reads never provision
             // a replacement key, even if a signing role has since been revoked.
@@ -233,30 +241,53 @@ fn run(
             // between two separate autocommit reads. Classify both in one snapshot.
             let preflight = conn.unchecked_transaction()?;
             let missing = packet(&preflight, key)?.is_none();
-            let mut retention_supported = false;
             if missing {
                 check_unclaimed_key(&preflight, key)?;
-            }
-            preflight.commit()?;
-            if missing {
                 if !cfg!(unix) {
                     return Err(unsupported_host_platform());
                 }
-                let catalog =
-                    exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
-                        refused(
-                            ErrorCode::CapabilityUnsupported,
-                            "Installed Psyche does not support the negotiated profile.",
-                        )
-                    })?;
-                retention_supported = catalog["operationDescriptors"]
-                    .as_array()
-                    .is_some_and(|ops| ops.iter().any(|op| op == "retention-report.1"));
+                let (definition, _) =
+                    definition_at_revision(&preflight, &automation_id, expected_revision)?;
+                profile_request(&definition, &profile)?;
+            }
+            preflight.commit()?;
+            let mut negotiated = HostNegotiation::default();
+            if missing {
+                let negotiation = if profile == PAIR_PROFILE {
+                    HostOperation::NegotiatePair
+                } else {
+                    HostOperation::Negotiate
+                };
+                let advertised = exchange(home, &Value::Null, negotiation).map_err(|_| {
+                    refused(
+                        ErrorCode::CapabilityUnsupported,
+                        "Installed Psyche does not support the negotiated profile.",
+                    )
+                })?;
+                if profile == PAIR_PROFILE {
+                    negotiated.workers = Some(
+                        Workers::parse(&advertised["workerEnrollment"]).map_err(|_| {
+                            refused(
+                                ErrorCode::CapabilityUnsupported,
+                                "Installed Psyche has no valid two-worker enrollment.",
+                            )
+                        })?,
+                    );
+                } else {
+                    negotiated.retention_supported = advertised["operationDescriptors"]
+                        .as_array()
+                        .is_some_and(|operations| {
+                            operations
+                                .iter()
+                                .any(|operation| operation == Operation::RetentionReport.version())
+                        });
+                }
                 authority_keys::ensure_role_keys(conn, home, Utc::now())?;
             }
             let (packet, fresh) = crate::store::durable_transaction(conn, || {
                 let found = match packet(conn, key)? {
                     Some(packet) => {
+                        check_packet_profile(&packet, &profile)?;
                         if packet["invocation"]["automationId"] != automation_id
                             || packet["invocation"]["automationRevision"] != expected_revision
                         {
@@ -274,7 +305,8 @@ fn run(
                             key,
                             &automation_id,
                             expected_revision,
-                            retention_supported,
+                            &profile,
+                            &negotiated,
                         )?,
                         true,
                     ),
@@ -312,9 +344,10 @@ fn run(
             profile,
             adoption_key,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
             let tx = conn.unchecked_transaction()?;
             let packet = required_packet(&tx, adoption_key.as_str())?;
+            check_packet_profile(&packet, &profile)?;
             let receipt = read_receipt(&tx, home, &packet, adoption_key.as_str())?;
             tx.commit()?;
             crate::store::durable_barrier(conn)?;
@@ -325,10 +358,10 @@ fn run(
             adoption_key,
             result,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
             let key = adoption_key.as_str();
             let packet = required_packet(conn, key)?;
-            let result = serde_json::to_value(result)?;
+            check_packet_profile(&packet, &profile)?;
             validate_result(&packet, &result)?;
             if let Some(existing) = read_receipt(conn, home, &packet, key)? {
                 ensure_same(&existing["result"], &result)?;
@@ -475,12 +508,12 @@ fn required_packet(conn: &Connection, key: &str) -> Result<Value> {
 fn validate_result(packet: &Value, result: &Value) -> Result<()> {
     let r: HostResult = serde_json::from_value(result.clone())?;
     let invocation = &packet["invocation"];
-    let request: DigestRequest = serde_json::from_value(packet["request"].clone())?;
-    let expected_report = match request.operation {
-        Operation::Sha256 => None,
-        Operation::RetentionReport => Some(retention_report(&request.text)?),
-    };
-    let output = expected_report.as_deref().unwrap_or(&request.text);
+    let request: PsycheRequest = serde_json::from_value(packet["request"].clone())?;
+    let expected_report = request
+        .is_retention()
+        .then(|| retention_report(request.text()))
+        .transpose()?;
+    let output = expected_report.as_deref().unwrap_or_else(|| request.text());
     let expected = format!(
         "sha256:{}",
         super::contract::canonical_json::sha256_hex(output.as_bytes())
@@ -489,7 +522,17 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
         .execution_id
         .strip_prefix("psyche-execution:")
         .unwrap_or_default();
-    if r.profile != "psyche.automation.result.v1"
+    let correct_profile = match (&request, invocation["profile"].as_str()) {
+        (PsycheRequest::Pair(_), Some(PAIR_PROFILE)) => {
+            let workers = Workers::parse(&invocation["workerEnrollment"])?;
+            r.workers.is_some() && workers.validates_result(invocation, result, &expected)?
+        }
+        (PsycheRequest::Digest(_), Some(PROFILE)) => {
+            r.profile == "psyche.automation.result.v1" && r.workers.is_none()
+        }
+        _ => false,
+    };
+    if !correct_profile
         || invocation["producerInstance"] != r.producer_instance
         || invocation["invocationKey"] != r.invocation_key
         || invocation["attemptId"] != r.attempt_id
@@ -527,16 +570,11 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn reserve(
+fn definition_at_revision(
     conn: &Connection,
-    home: &Path,
-    key: &str,
     id: &str,
     revision: u64,
-    retention_supported: bool,
-) -> Result<Value> {
-    // Repeat under the durable writer lock in case another command won after negotiation.
-    check_unclaimed_key(conn, key)?;
+) -> Result<(RoutineDefinition, String)> {
     let (raw, current, definition_digest): (String, i64, String) = conn
         .query_row(
             "SELECT definition_json,revision,definition_digest FROM automation_definitions
@@ -556,21 +594,61 @@ fn reserve(
     definition
         .validate_durable()
         .map_err(|_| refused(ErrorCode::ValidationFailed, "Invalid stored definition."))?;
+    Ok((definition, definition_digest))
+}
+
+fn check_packet_profile(packet: &Value, profile: &str) -> Result<()> {
+    if packet["invocation"]["profile"] != profile {
+        return Err(refused(
+            ErrorCode::AdoptionReplayMismatch,
+            "Psyche invocation has a different retained profile.",
+        ));
+    }
+    Ok(())
+}
+
+fn profile_request<'a>(
+    definition: &'a RoutineDefinition,
+    profile: &str,
+) -> Result<&'a PsycheRequest> {
+    let request = definition
+        .authority
+        .as_ref()
+        .and_then(|a| a.psyche_request.as_ref());
+    match (request, profile) {
+        (Some(request @ PsycheRequest::Digest(_)), PROFILE)
+        | (Some(request @ PsycheRequest::Pair(_)), PAIR_PROFILE) => Ok(request),
+        _ => Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Definition does not support the exact requested Psyche profile.",
+        )),
+    }
+}
+
+#[derive(Default)]
+struct HostNegotiation {
+    workers: Option<Workers>,
+    retention_supported: bool,
+}
+
+fn reserve(
+    conn: &Connection,
+    home: &Path,
+    key: &str,
+    id: &str,
+    revision: u64,
+    profile: &str,
+    negotiated: &HostNegotiation,
+) -> Result<Value> {
+    // Repeat under the durable writer lock in case another command won after negotiation.
+    check_unclaimed_key(conn, key)?;
+    let (definition, definition_digest) = definition_at_revision(conn, id, revision)?;
+    let request = profile_request(&definition, profile)?;
     let authority = definition
         .authority
         .as_ref()
-        .filter(|_| definition.declares_psyche_action())
-        .ok_or_else(|| {
-            refused(
-                ErrorCode::CapabilityUnsupported,
-                "Definition has no Psyche digest action.",
-            )
-        })?;
-    let request = authority
-        .psyche_request
-        .as_ref()
-        .context("no digest action")?;
-    if matches!(request.operation, Operation::RetentionReport) && !retention_supported {
+        .context("no Psyche authority")?;
+    if request.is_retention() && !negotiated.retention_supported {
         return Err(refused(
             ErrorCode::CapabilityUnsupported,
             "Host did not advertise retention-report.1.",
@@ -614,7 +692,8 @@ fn reserve(
          VALUES (?1,?2,?3,1,?4,?5,'adopted','initial',?6,?6)",
         params![attempt, run, occurrence, key, fence, now.millis_z()],
     )?;
-    let adapter = TrustedAuthority::new(conn, home, now);
+    let adapter =
+        TrustedAuthority::new(conn, home, now).with_psyche_workers(negotiated.workers.as_ref());
     let extensions = adapter
         .resolve(&AutomationAuthorityRequest {
             automation_id: id.to_owned(),
@@ -661,9 +740,9 @@ fn reserve(
     )
     .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
     let input = reader
-        .serve(&json!({"operation":"read_file","root":"project","path":request.operation.input_path()}))
+        .serve(&json!({"operation":"read_file","root":"project","path":request.input_path()}))
         .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
-    if !matches!(input.body,Body::File {content} if content==request.text) {
+    if !matches!(input.body,Body::File {content} if content==request.text()) {
         return Err(refused(
             ErrorCode::ValidationFailed,
             "Psyche input differs from the authorized definition.",

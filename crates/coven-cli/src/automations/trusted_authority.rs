@@ -85,6 +85,7 @@ pub(crate) struct TrustedAuthority<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
     now: DateTime<Utc>,
+    psyche_workers: Option<&'a super::contract::psyche::Workers>,
 }
 
 impl<'a> TrustedAuthority<'a> {
@@ -96,7 +97,16 @@ impl<'a> TrustedAuthority<'a> {
             conn,
             coven_home,
             now,
+            psyche_workers: None,
         }
+    }
+
+    pub(super) fn with_psyche_workers(
+        mut self,
+        workers: Option<&'a super::contract::psyche::Workers>,
+    ) -> Self {
+        self.psyche_workers = workers;
+        self
     }
 
     fn compose(
@@ -156,10 +166,11 @@ impl<'a> TrustedAuthority<'a> {
         // 2. The envelope that enforces the declared grant: the scoped read
         // envelope, whose only file tools are the daemon's scoped read
         // service, and only for scopes that service can enforce as written.
-        let envelope = match AuthorityEnvelope::for_definition(&definition, authority) {
-            Ok(envelope) => envelope,
-            Err(reason) => return refuse(AuthorityProfileErrorCode::RuntimeDowngrade, reason),
-        };
+        let envelope =
+            match AuthorityEnvelope::for_definition(&definition, authority, self.psyche_workers) {
+                Ok(envelope) => envelope,
+                Err(reason) => return refuse(AuthorityProfileErrorCode::RuntimeDowngrade, reason),
+            };
 
         // 3. The familiar embodiment binding. The contract's opaque ids carry a
         // namespace, which Coven's attempt ids do not.
@@ -367,15 +378,23 @@ impl<'a> TrustedAuthority<'a> {
     pub(super) fn psyche_invocation(
         &self,
         binding: &Value,
-        request: &super::contract::psyche::DigestRequest,
+        request: &super::contract::psyche::PsycheRequest,
     ) -> Result<Value> {
+        use super::contract::psyche::{PsycheRequest, PAIR_PROFILE, PROFILE};
         let base = &binding["base"];
+        let profile = match request {
+            PsycheRequest::Digest(_) => PROFILE,
+            PsycheRequest::Pair(_) => PAIR_PROFILE,
+        };
         let mut invocation = json!({
-            "profile": super::contract::psyche::PROFILE, "audience":"psyche.automation.v1",
+            "profile": profile, "audience":"psyche.automation.v1",
             "producerInstance":binding["producer"]["instanceId"], "invocationKey":base["adoptionKey"],
             "bindingDigest":format!("sha256:{}", binding["integrity"]["value"].as_str().context("binding digest")?),
             "requestDigest":super::contract::psyche::digest(&serde_json::to_value(request)?)?,
         });
+        if let Some(workers) = self.psyche_workers {
+            invocation["workerEnrollment"] = json!(workers);
+        }
         for field in [
             "automationId",
             "automationRevision",
@@ -592,17 +611,29 @@ impl AuthorityEnvelope {
     fn for_definition(
         definition: &RoutineDefinition,
         authority: &RoutineAuthority,
+        workers: Option<&super::contract::psyche::Workers>,
     ) -> std::result::Result<Self, String> {
-        if definition.declares_psyche_action() {
-            super::contract::psyche::validate_definition(definition)?;
-            let operation = &authority
-                .psyche_request
-                .as_ref()
-                .ok_or("missing Psyche operation")?
-                .operation;
+        if let Some(request) = &authority.psyche_request {
+            use super::contract::psyche::{self, PsycheRequest};
+
+            psyche::validate_definition(definition)?;
+            let (descriptor_version, digest) =
+                match (request, workers) {
+                    (PsycheRequest::Digest(digest), None) => (
+                        digest.operation.version(),
+                        digest.operation.descriptor_digest(),
+                    ),
+                    (PsycheRequest::Pair(_), Some(workers)) => {
+                        (psyche::PAIR_VERSION, workers.descriptor_digest())
+                    }
+                    _ => return Err(
+                        "Psyche pair execution requires a negotiated two-lane authority envelope"
+                            .to_owned(),
+                    ),
+                };
             return Ok(Self {
-                descriptor_version: operation.version(),
-                digest: operation.descriptor_digest(),
+                descriptor_version,
+                digest,
                 capabilities: &["analysis.read"],
                 side_effect: json!("local_read"),
             });
@@ -988,6 +1019,43 @@ mod tests {
             panic!("not validated");
         };
         Ok(serde_json::to_value(&extension.execution_binding).unwrap())
+    }
+
+    #[test]
+    fn a_registered_pair_never_selects_the_legacy_digest_authority() {
+        let project = tempfile::tempdir().unwrap();
+        let mut definition = json!({
+            "schemaVersion": 1, "id": "digest", "name": "digest", "status": "ACTIVE",
+            "rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "utc", "misfire": "latest",
+            "overlap": "forbid", "timeoutMinutes": 5, "runtime": "psyche",
+            "familiarId": "sage", "cwd": project.path(), "prompt": "Hash bounded input.",
+            "authority": {
+                "actionType": "analysis.read", "riskClass": "R0",
+                "capabilities": ["analysis.read"], "proposalSafe": false,
+                "scopes": [{"kind": "filesystem", "root": "project", "path": "psyche-input.txt",
+                            "access": "read", "recursive": false}],
+                "psycheRequest": {"operation": "sha256", "text": "public"}
+            }
+        });
+        let legacy = RoutineDefinition::from_json(&definition).unwrap();
+        let authority = legacy.authority.as_ref().unwrap();
+        let envelope = AuthorityEnvelope::for_definition(&legacy, authority, None).unwrap();
+        assert_eq!(envelope.descriptor_version, "sha256-text.1");
+        assert_eq!(
+            envelope.digest,
+            super::super::contract::psyche::descriptor_digest()
+        );
+
+        definition["authority"]["psycheRequest"] = json!({
+            "profile": "coven.psyche.two-lane-digest.v1",
+            "operation": "sha256-then-verify",
+            "text": "é".repeat(2048)
+        });
+        let pair = RoutineDefinition::from_json(&definition).unwrap();
+        assert!(
+            AuthorityEnvelope::for_definition(&pair, pair.authority.as_ref().unwrap(), None)
+                .is_err()
+        );
     }
 
     #[test]
