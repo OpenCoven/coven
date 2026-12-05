@@ -36,6 +36,7 @@ pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.inspectMissionAttempt.v1",
     "coven.automations.psyche.events.v1",
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
@@ -67,6 +68,13 @@ BEGIN SELECT RAISE(ABORT,'retained Psyche result'); END;
 #[derive(Deserialize)]
 #[serde(tag = "action", deny_unknown_fields, rename_all_fields = "camelCase")]
 enum Command {
+    #[serde(rename = "coven.automations.psyche.inspectMissionAttempt.v1")]
+    InspectMissionAttempt {
+        profile: String,
+        expected_principal_id: String,
+        mission_id: String,
+        attempt_id: String,
+    },
     #[serde(rename = "coven.automations.psyche.pin.v1")]
     Pin {
         profile: String,
@@ -214,6 +222,52 @@ fn run(
         Ok::<_, anyhow::Error>(())
     };
     match command {
+        Command::InspectMissionAttempt {
+            profile,
+            expected_principal_id,
+            mission_id,
+            attempt_id,
+        } => {
+            if profile != PROFILE {
+                return Err(refused(
+                    ErrorCode::CapabilityUnsupported,
+                    "Mission inspection requires the single-operation Psyche profile.",
+                ));
+            }
+            let inaccessible = || refused(ErrorCode::NotFound, "Mission attempt unavailable.");
+            let tx = conn.unchecked_transaction()?;
+            let principal = super::missions::checked_owner(
+                &tx,
+                CommandAuthority::OwnerLocal,
+                Some(&json!(expected_principal_id)),
+            )
+            .map_err(|_| inaccessible())?;
+            let attempt = bound_mission_attempt(&tx, &mission_id, &principal, Some(&attempt_id))?
+                .ok_or_else(inaccessible)?;
+            let packet = attempt.checked_packet(&tx, &mission_id, &principal)?;
+            let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
+            if let Some(receipt) = read_receipt(&tx, home, &packet, &attempt.key)? {
+                let checked = exchange(home, &packet, HostOperation::Inspect)?;
+                ensure!(
+                    checked["receiptId"].is_string()
+                        && checked["receiptId"] == receipt["baseReceipt"]["receiptId"]
+                        && checked["receiptId"].as_str() == attempt.receipt_id.as_deref()
+                        && checked["result"] == receipt["result"],
+                    "receipt not verified by pinned host"
+                );
+                result["verdict"] = json!("verified");
+                result["receiptId"] = checked["receiptId"].clone();
+                result["report"] = receipt["result"]["report"].clone();
+                result["receiptDigest"] = json!(format!(
+                    "sha256:{}",
+                    receipt["baseReceipt"]["integrity"]["value"]
+                        .as_str()
+                        .context("missing receipt digest")?
+                ));
+            }
+            tx.commit()?;
+            Ok(result)
+        }
         Command::Events {
             profile,
             adoption_key,
@@ -440,6 +494,114 @@ fn run(
     }
 }
 
+/// Select the owner's exact attempt, or the sole settlement of the one-shot retention mission.
+struct BoundMissionAttempt {
+    key: String,
+    id: String,
+    occurrence_id: String,
+    run_id: String,
+    receipt_id: Option<String>,
+}
+
+impl BoundMissionAttempt {
+    fn checked_packet(
+        &self,
+        conn: &Connection,
+        mission_id: &str,
+        principal: &str,
+    ) -> Result<Value> {
+        let packet = required_packet(conn, &self.key)?;
+        let binding = &packet["executionBinding"];
+        ensure!(
+            binding["base"]["automationId"] == mission_id
+                && binding["base"]["attemptId"] == self.id
+                && binding["base"]["adoptionKey"] == self.key
+                && binding["base"]["occurrenceId"] == self.occurrence_id
+                && binding["base"]["runId"] == self.run_id
+                && binding["principal"]["principalId"] == principal,
+            "mission binding differs"
+        );
+        Ok(packet)
+    }
+}
+
+fn bound_mission_attempt(
+    conn: &Connection,
+    mission_id: &str,
+    principal: &str,
+    attempt_id: Option<&str>,
+) -> Result<Option<BoundMissionAttempt>> {
+    Ok(conn
+        .query_row(
+            "SELECT a.adoption_key, a.id, m.occurrence_id, r.id, r.receipt_id
+             FROM automation_missions m
+             JOIN automation_attempts a ON a.occurrence_id = m.occurrence_id
+             JOIN automation_runs r ON r.id = a.run_id AND r.occurrence_id = m.occurrence_id
+                                                   AND r.automation_id = m.automation_id
+             WHERE m.mission_id = ?1 AND m.principal_id = ?2 AND m.envelope_id = ?3
+               AND (a.id = ?4 OR (?4 IS NULL AND a.attempt_number = 1 AND a.state = 'succeeded'))",
+            params![
+                mission_id,
+                principal,
+                Operation::RetentionReport.version(),
+                attempt_id
+            ],
+            |row| {
+                Ok(BoundMissionAttempt {
+                    key: row.get(0)?,
+                    id: row.get(1)?,
+                    occurrence_id: row.get(2)?,
+                    run_id: row.get(3)?,
+                    receipt_id: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(super) enum RetainedMissionReport {
+    Missing,
+    Withheld,
+    Verified { receipt_id: String, content: String },
+}
+
+/// Reuse the producer's signed receipt and deterministic report check. This opens
+/// no host process and is safe inside the caller's existing SQLite snapshot.
+pub(super) fn retained_mission_report(
+    conn: &Connection,
+    mission_id: &str,
+    principal: &str,
+) -> Result<RetainedMissionReport> {
+    let Some(attempt) = bound_mission_attempt(conn, mission_id, principal, None)? else {
+        return Ok(RetainedMissionReport::Missing);
+    };
+    let Some(receipt_id) = attempt.receipt_id.as_deref() else {
+        return Ok(RetainedMissionReport::Missing);
+    };
+    let verified = (|| {
+        let home = authority_keys::store_home(conn).context("no persistent controller home")?;
+        let packet = attempt.checked_packet(conn, mission_id, principal)?;
+        read_receipt(conn, &home, &packet, &attempt.key)
+    })();
+    let receipt = match verified {
+        Ok(Some(receipt)) => receipt,
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        // The successful attempt and its receipt were committed together. Later
+        // trust loss withholds the artifact without changing that settlement.
+        _ => return Ok(RetainedMissionReport::Withheld),
+    };
+    let content = receipt["result"]["report"].as_str();
+    Ok(match content {
+        Some(content) if receipt["baseReceipt"]["receiptId"] == receipt_id => {
+            RetainedMissionReport::Verified {
+                receipt_id: receipt_id.to_owned(),
+                content: content.to_owned(),
+            }
+        }
+        _ => RetainedMissionReport::Withheld,
+    })
+}
+
 fn unsupported_host_platform() -> anyhow::Error {
     refused(
         ErrorCode::CapabilityUnsupported,
@@ -607,6 +769,33 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn read_operation_input(
+    home: &Path,
+    project: &Path,
+    scopes: &[Value],
+    path: &str,
+) -> Result<String> {
+    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
+    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
+    let mut reader = ScopedReader::new(
+        scopes,
+        &[(RootKind::Project, project)],
+        &protected,
+        scoped_read::ReadPolicy {
+            file_bytes: 4096,
+            ..R0_READ_POLICY
+        },
+    )
+    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
+    let input = reader
+        .serve(&json!({"operation":"read_file","root":"project","path":path}))
+        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
+    match input.body {
+        Body::File { content } => Ok(content),
+        _ => bail!("Psyche requires a complete authorized file"),
+    }
+}
+
 fn definition_at_revision(
     conn: &Connection,
     id: &str,
@@ -692,11 +881,32 @@ fn reserve(
         ));
     }
     let now = Utc::now();
-    let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
+    let mission: Option<(String, String)> = conn
+        .query_row(
+            "SELECT occurrence_id,envelope_id FROM automation_missions WHERE automation_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let occurrence = match &mission {
+        Some((occurrence, envelope)) => {
+            ensure!(
+                request.is_retention()
+                    && envelope == Operation::RetentionReport.version()
+                    && key == format!("psyche:{id}"),
+                "mission binding differs"
+            );
+            let available: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM automation_occurrences o WHERE o.id=?1 AND o.automation_id=?2 AND o.state='claimed' AND NOT EXISTS(SELECT 1 FROM automation_runs r WHERE r.occurrence_id=o.id))",params![occurrence,id],|r|r.get(0))?;
+            ensure!(available, "mission occurrence unavailable");
+            occurrence.clone()
+        }
+        None => format!("occurrence-{}", Uuid::new_v4().simple()),
+    };
     let run = format!("run-{}", Uuid::new_v4().simple());
     let attempt = format!("attempt-{run}-1");
-    if !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
-        .map_err(|e| anyhow!(e))?
+    if mission.is_none()
+        && !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
+            .map_err(|e| anyhow!(e))?
     {
         return Err(refused(
             ErrorCode::OverlapForbidden,
@@ -764,22 +974,9 @@ fn reserve(
     };
     let binding = serde_json::to_value(&extension.execution_binding)?;
     let project = Path::new(definition.cwd.as_deref().context("no project")?);
-    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
-    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
-    let mut reader = ScopedReader::new(
-        &authority.scopes,
-        &[(RootKind::Project, project)],
-        &protected,
-        scoped_read::ReadPolicy {
-            file_bytes: 4096,
-            ..R0_READ_POLICY
-        },
-    )
-    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
-    let input = reader
-        .serve(&json!({"operation":"read_file","root":"project","path":request.input_path()}))
-        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
-    if !matches!(input.body,Body::File {content} if content==request.text()) {
+    if read_operation_input(home, project, &authority.scopes, request.input_path())?
+        != request.text()
+    {
         return Err(refused(
             ErrorCode::ValidationFailed,
             "Psyche input differs from the authorized definition.",
