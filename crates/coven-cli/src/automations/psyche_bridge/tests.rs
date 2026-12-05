@@ -829,6 +829,28 @@ mod recovery_cases {
     }
 
     #[test]
+    fn host_protected_commitment_requires_original_producer_record_before_settlement() {
+        let (home, _project) = setup();
+        let result = run(request(KEY), &home.conn, home.path(), host).unwrap()["result"].clone();
+        let outcome = run(
+            settle_command(KEY, &result),
+            &home.conn,
+            home.path(),
+            |home, packet, mode| {
+                let mut response = host(home, packet, mode)?;
+                response["protectedStepDigest"] = json!(format!("sha256:{}", "a".repeat(64)));
+                Ok(response)
+            },
+        )
+        .unwrap_err();
+        assert_code(outcome, ErrorCode::AmbiguousRetryForbidden);
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        assert!(read_receipt(&home.conn, home.path(), &packet, KEY)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn protected_parent_requires_original_project_workspace_and_familiar() {
         let (home, _project) = setup();
         run(request(KEY), &home.conn, home.path(), host).unwrap();

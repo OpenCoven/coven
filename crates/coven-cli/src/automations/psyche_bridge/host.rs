@@ -428,7 +428,20 @@ fn finish(
                 None
             }
         };
-        return Ok(serde_json::json!({"result":response["result"],"receiptId":receipt}));
+        let mut inspected = serde_json::json!({"result":response["result"],"receiptId":receipt});
+        if let Some(commitment) = response.get("protectedStepDigest") {
+            ensure!(
+                commitment
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("sha256:"))
+                    .is_some_and(|v| v.len() == 64
+                        && v.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                "invalid protected parent commitment"
+            );
+            inspected["protectedStepDigest"] = commitment.clone();
+        }
+        return Ok(inspected);
     }
     Ok(response["result"].clone())
 }

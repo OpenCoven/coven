@@ -434,7 +434,14 @@ fn run(
                         "Host retains a receipt absent from this producer. Preserve the original.",
                     ));
                 }
-                settle(conn, home, &packet, &result, key)?;
+                settle(
+                    conn,
+                    home,
+                    &packet,
+                    &result,
+                    key,
+                    observed.get("protectedStepDigest"),
+                )?;
                 read_receipt(conn, home, &packet, key)?.context("receipt not committed")
             })?;
             crate::store::durable_barrier(conn)?;
@@ -793,8 +800,15 @@ fn reserve(
     Ok(packet)
 }
 
-fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &str) -> Result<()> {
-    protected::allow_settlement(conn, home, key)?;
+fn settle(
+    conn: &Connection,
+    home: &Path,
+    packet: &Value,
+    result: &Value,
+    key: &str,
+    protected_digest: Option<&Value>,
+) -> Result<()> {
+    protected::allow_settlement(conn, home, key, protected_digest)?;
     recovery::require_original_signer(conn, home, packet)?;
     let binding: AutomationExecutionBinding =
         serde_json::from_value(packet["executionBinding"].clone())?;

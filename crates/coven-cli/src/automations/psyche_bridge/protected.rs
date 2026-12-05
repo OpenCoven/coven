@@ -482,9 +482,24 @@ fn approve(
 }
 
 /// Runs inside the same writer transaction that creates the aggregate receipt.
-pub(super) fn allow_settlement(conn: &Connection, home: &Path, parent: &str) -> Result<()> {
+pub(super) fn allow_settlement(
+    conn: &Connection,
+    home: &Path,
+    parent: &str,
+    host_digest: Option<&Value>,
+) -> Result<()> {
+    let ordinary = || {
+        if host_digest.is_none() {
+            Ok(())
+        } else {
+            Err(refused(
+                ErrorCode::AmbiguousRetryForbidden,
+                "The host retains a protected request absent from this producer.",
+            ))
+        }
+    };
     if schema::generation(conn)? != schema::Generation::Protected {
-        return Ok(());
+        return ordinary();
     }
     let key = conn
         .query_row(
@@ -494,7 +509,7 @@ pub(super) fn allow_settlement(conn: &Connection, home: &Path, parent: &str) -> 
         )
         .optional()?;
     let Some(key) = key else {
-        return Ok(());
+        return ordinary();
     };
     let wait = || {
         refused(
@@ -503,6 +518,9 @@ pub(super) fn allow_settlement(conn: &Connection, home: &Path, parent: &str) -> 
         )
     };
     let pending = record(conn, &key)?.ok_or_else(wait)?.response;
+    if host_digest.and_then(Value::as_str) != Some(digest(&pending["packet"])?.as_str()) {
+        return Err(mismatch());
+    }
     let approved = approved_packet(conn, &key)?.ok_or_else(wait)?;
     let observed = host::Installed::prepare(home)?
         .exchange(home, &pending["packet"], HostOperation::ProtectedLookup)
