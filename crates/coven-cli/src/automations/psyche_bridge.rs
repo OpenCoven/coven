@@ -28,6 +28,7 @@ use super::scoped_read::{
 use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
+mod events;
 mod host;
 mod recovery;
 mod schema;
@@ -35,6 +36,7 @@ pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.events.v1",
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
     "coven.automations.psyche.lookup.v1",
@@ -80,6 +82,14 @@ enum Command {
         adoption_key: AdoptionKey,
         automation_id: String,
         expected_revision: u64,
+    },
+    #[serde(rename = "coven.automations.psyche.events.v1")]
+    Events {
+        profile: String,
+        adoption_key: AdoptionKey,
+        execution_id: String,
+        limit: u8,
+        reset: bool,
     },
     #[serde(rename = "coven.automations.psyche.lookup.v1")]
     Lookup {
@@ -187,6 +197,7 @@ fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
 enum HostOperation<'a> {
     Negotiate,
     NegotiatePair,
+    Events(&'a Value),
     Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
     Inspect,
@@ -203,6 +214,32 @@ fn run(
         Ok::<_, anyhow::Error>(())
     };
     match command {
+        Command::Events {
+            profile,
+            adoption_key,
+            execution_id,
+            limit,
+            reset,
+        } => {
+            check(profile)?;
+            events::poll(
+                conn,
+                adoption_key.as_str(),
+                &execution_id,
+                limit,
+                reset,
+                |packet, query| {
+                    let capabilities = exchange(home, &Value::Null, HostOperation::Negotiate)?;
+                    if capabilities["eventProfile"] != events::PAGE_PROFILE {
+                        return Err(refused(
+                            ErrorCode::CapabilityUnsupported,
+                            "The installed Psyche does not advertise event pages v1.",
+                        ));
+                    }
+                    exchange(home, packet, HostOperation::Events(query))
+                },
+            )
+        }
         Command::Pin { profile, key_id } => {
             check(profile)?;
             let record = match key_id {

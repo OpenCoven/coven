@@ -79,7 +79,21 @@ impl Installed {
             .arg("--config")
             .arg(config)
             .arg("automation");
+        let mut event_query;
         match operation {
+            HostOperation::Events(query) => {
+                event_query = tempfile::NamedTempFile::new_in(root)?;
+                let bytes = serde_json::to_vec(query)?;
+                ensure!(bytes.len() <= 4096, "event query too large");
+                event_query.write_all(&bytes)?;
+                event_query.flush()?;
+                command
+                    .arg("events")
+                    .arg("--packet")
+                    .arg(input.path())
+                    .arg("--query")
+                    .arg(event_query.path());
+            }
             HostOperation::Negotiate => {
                 command.arg("host-count");
             }
@@ -190,6 +204,7 @@ fn frames(
     let deadline = Instant::now() + Duration::from_secs(10);
     let stdout = child.stdout.take().context("missing consumer stdout")?;
     let (send, recv) = mpsc::sync_channel(2);
+    let event_page = matches!(operation, HostOperation::Events(_));
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout.take(32769));
         for _ in 0..3 {
@@ -202,7 +217,11 @@ fn frames(
                 let _ = send.send(Err("unbounded frame"));
                 break;
             }
-            let frame = serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid frame");
+            let frame = if event_page {
+                super::events::decode_frame(&bytes[..bytes.len() - 1])
+            } else {
+                serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid frame")
+            };
             if send.send(frame).is_err() {
                 break;
             }
@@ -301,6 +320,14 @@ fn finish(
         ),
         "extra consumer output"
     );
+    if matches!(operation, HostOperation::Events(_)) {
+        if status.success() {
+            ensure!(response["profile"].is_string(), "expected event page");
+            return Ok(response);
+        }
+        ensure!(status.code() == Some(5), "unexpected event reader exit");
+        return Err(super::events::host_error(&response));
+    }
     if !status.success() {
         if matches!(operation, HostOperation::Lookup | HostOperation::Inspect) {
             if status.code() == Some(5) && response == serde_json::json!({"status":"not_found"}) {
