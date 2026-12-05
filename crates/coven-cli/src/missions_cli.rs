@@ -35,6 +35,17 @@ pub(crate) const EXIT_OUTCOME_UNKNOWN: i32 = 3;
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum MissionsCommand {
+    /// Read the store principal through authenticated owner IPC.
+    Owner {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open one mission's retained and verified Markdown report.
+    Report {
+        mission_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Submit one mission from a JSON payload; `--json -` reads standard input")]
     Submit {
         /// The submit payload: a file path, or `-` for standard input.
@@ -97,11 +108,51 @@ impl fmt::Display for MissionsExit {
 
 impl std::error::Error for MissionsExit {}
 
-pub(crate) fn run(command: MissionsCommand) -> Result<()> {
+pub(crate) fn run(command: MissionsCommand, expected_principal: Option<String>) -> Result<()> {
     let home = crate::paths::coven_home_dir()?;
-    let mut daemon = Daemon::connect(&home)?;
+    let mut daemon = Daemon::connect(&home, expected_principal)?;
     let stdout = &mut io::stdout().lock();
     match command {
+        MissionsCommand::Owner { json } => {
+            let body = json!({"action": crate::automations::missions::OWNER_ACTION});
+            let owner = daemon.read_action(body, "")?;
+            if json {
+                writeln!(stdout, "{owner}")?;
+            } else {
+                writeln!(
+                    stdout,
+                    "{}",
+                    owner["principalId"].as_str().context("missing owner")?
+                )?;
+            }
+            Ok(())
+        }
+        MissionsCommand::Report { mission_id, json } => {
+            if daemon.expected.is_none() {
+                bail!("a report needs --expected-principal");
+            }
+            let body = json!({"action": crate::automations::missions::REPORT_ACTION,"missionId":mission_id});
+            let result = daemon
+                .read_action(body, &mission_id)
+                .map_err(|e| read_failed(e, json, stdout))?;
+            if result["missionId"] != mission_id
+                || result["principalId"].as_str() != daemon.expected.as_deref()
+            {
+                bail!("report identity mismatch");
+            }
+            if json {
+                writeln!(stdout, "{result}")?;
+            } else {
+                writeln!(
+                    stdout,
+                    "{}",
+                    result["content"]
+                        .as_str()
+                        .context("missing report content")?
+                )?;
+            }
+            Ok(())
+        }
         MissionsCommand::Submit {
             json,
             adoption_key,
@@ -157,20 +208,33 @@ pub(crate) fn run(command: MissionsCommand) -> Result<()> {
 }
 
 /// The running daemon, reached over its owner-only transport.
-struct Daemon(DaemonClient);
+struct Daemon {
+    client: DaemonClient,
+    expected: Option<String>,
+}
 
 impl Daemon {
-    fn connect(home: &Path) -> Result<Self> {
+    fn connect(home: &Path, expected: Option<String>) -> Result<Self> {
         let endpoint = DaemonEndpoint::discover(home).map_err(|error| {
             anyhow!(
                 "no running Coven daemon was found ({error}); start it with `coven daemon start`"
             )
         })?;
-        Ok(Self(DaemonClient::new(endpoint)))
+        Ok(Self {
+            client: DaemonClient::new(endpoint),
+            expected,
+        })
     }
 
     fn send(&mut self, body: &Value) -> Delivery {
-        match self.0.request_json("POST", ACTIONS_PATH, Some(body)) {
+        let mut request = body.clone();
+        if let Some(owner) = &self.expected {
+            request["expectedPrincipalId"] = json!(owner);
+        }
+        match self
+            .client
+            .request_json("POST", ACTIONS_PATH, Some(&request))
+        {
             Ok(response) => Delivery::Answered {
                 status: response.status,
                 body: response.body,
@@ -180,10 +244,39 @@ impl Daemon {
         }
     }
 
+    fn read_action(&mut self, body: Value, id: &str) -> Result<Value> {
+        match self.send(&body) {
+            Delivery::Answered {
+                status,
+                body: bytes,
+            } => {
+                let wrapper: Value = serde_json::from_slice(&bytes)?;
+                if wrapper["action"] != body["action"] {
+                    bail!("unexpected daemon action");
+                }
+                if status != 200 || wrapper["ok"] != true {
+                    let error = wrapper
+                        .get("error")
+                        .filter(|e| e["code"].is_string())
+                        .context("untyped read refusal")?;
+                    bail!(MissionRefused {
+                        mission_id: id.to_owned(),
+                        error: error.clone()
+                    });
+                }
+                wrapper
+                    .get("result")
+                    .cloned()
+                    .context("missing action result")
+            }
+            Delivery::NotSent(e) | Delivery::Unknown(e) => Err(anyhow!(e)),
+        }
+    }
+
     /// The envelopes the daemon's capability catalog advertises for missions.
     fn envelopes(&mut self) -> Result<Value> {
         let response = self
-            .0
+            .client
             .request_json("GET", CAPABILITIES_PATH, None)
             .map_err(|error| anyhow!(error).context("failed to read the daemon's capabilities"))?;
         catalog_envelopes(response.status, &response.body)
@@ -574,28 +667,28 @@ fn print_view(view: &Value, json: bool, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Prints each view whose revision increased, and returns after the first
-/// terminal one. A failed read ends the watch; run it again to resume.
+/// Prints each changed view and returns after the first terminal one. Compare
+/// the whole view so older daemons that reused a revision for cancellation
+/// still show that transition. A failed read ends the watch; rerun to resume.
 fn watch(
     mut read: impl FnMut() -> Result<Value>,
     interval: Duration,
     json: bool,
     out: &mut impl Write,
 ) -> Result<()> {
-    let mut shown = 0;
+    let mut shown = None;
     loop {
         let view = read().map_err(|error| read_failed(error, json, out))?;
-        let revision = view
-            .get("revision")
+        view.get("revision")
             .and_then(Value::as_u64)
             .context("the daemon's view has no revision")?;
-        if revision > shown {
-            shown = revision;
+        if shown.as_ref() != Some(&view) {
             print_view(&view, json, out)?;
         }
         if view.get("terminal") == Some(&json!(true)) {
             return Ok(());
         }
+        shown = Some(view);
         thread::sleep(interval);
     }
 }
@@ -609,7 +702,7 @@ mod tests {
     fn payload() -> Value {
         json!({
             "familiar": { "rootId": format!("familiar:{}", "a".repeat(32)), "revisionId": format!("familiar-revision:{}:3", "a".repeat(32)) },
-            "envelope": { "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "b".repeat(64) } },
+            "envelope": { "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "b".repeat(64) } },
             "project": { "cwd": "/work/project" },
             "task": { "statement": "Diagnose the failing build", "prompt": "Read the last CI log." },
             "limits": { "timeoutMinutes": 10 },
@@ -820,18 +913,18 @@ mod tests {
         };
         let advertised = catalog(json!({
             "id": "coven.automations",
-            "missionEnvelopes": [{ "id": "r0-read.1", "descriptorDigest": digest }],
+            "missionEnvelopes": [{ "id": "r0-read.2", "descriptorDigest": digest }],
         }));
         let envelopes = catalog_envelopes(200, &advertised).unwrap();
         assert_eq!(
             envelopes,
-            json!({ "envelopes": [{ "id": "r0-read.1", "descriptorDigest": digest }] })
+            json!({ "envelopes": [{ "id": "r0-read.2", "descriptorDigest": digest }] })
         );
         let mut out = Vec::new();
         print_envelopes(&envelopes, false, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            format!("r0-read.1 sha256:{}\n", "3".repeat(64))
+            format!("r0-read.2 sha256:{}\n", "3".repeat(64))
         );
 
         // A daemon from before the advertisement, a refusal, and a malformed
@@ -840,9 +933,9 @@ mod tests {
         assert!(catalog_envelopes(200, &older).is_err());
         assert!(catalog_envelopes(503, &advertised).is_err());
         for bad in [
-            json!({ "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "3".repeat(63) } }),
-            json!({ "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "A".repeat(64) } }),
-            json!({ "id": "r0-read.1", "descriptorDigest": { "algorithm": "sha512", "canonicalization": "jcs-rfc8785", "value": "3".repeat(64) } }),
+            json!({ "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "3".repeat(63) } }),
+            json!({ "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "A".repeat(64) } }),
+            json!({ "id": "r0-read.2", "descriptorDigest": { "algorithm": "sha512", "canonicalization": "jcs-rfc8785", "value": "3".repeat(64) } }),
             json!({ "id": "", "descriptorDigest": digest }),
         ] {
             let malformed =
@@ -874,6 +967,39 @@ mod tests {
             format!("{id} queued (revision 1)\n{id} running (revision 2)\n{id} unavailable (revision 3)\n")
         );
         assert!(views.next().is_none());
+    }
+
+    #[test]
+    fn watch_prints_a_changed_cancellation_view_at_the_same_revision() {
+        let running = view(2, "running", false);
+        let mut cancelling = view(2, "cancelling", false);
+        cancelling["cancellation"] = json!({
+            "cancellationId": "mc:pending-cancellation",
+            "requestedAt": "2026-10-18T12:01:00.000Z",
+            "outcome": "pending",
+        });
+        let terminal = view(3, "cancelled", true);
+        let mut views = vec![
+            running.clone(),
+            cancelling.clone(),
+            cancelling.clone(),
+            terminal.clone(),
+        ]
+        .into_iter();
+        let mut out = Vec::new();
+        watch(
+            || views.next().context("read past the end"),
+            Duration::ZERO,
+            true,
+            &mut out,
+        )
+        .unwrap();
+        let printed: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(printed, vec![running, cancelling, terminal]);
     }
 
     #[test]
