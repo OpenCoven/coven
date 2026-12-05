@@ -162,9 +162,7 @@ historical database corruption or infer missing close evidence for past writes.
 
 ## Deployed-history classification boundary
 
-Startup and decision recovery classify retained pending items; they do not
-perform a census of every historical `ward_audit` opening. The separate operator
-command below inventories that history without changing recovery behavior.
+Decision recovery classifies retained items. The scheduler also checks committed submissions and openings for the missing-envelope case below. The operator census inventories the history independently and is read-only.
 
 | Evidence available | Existing recovery disposition |
 | --- | --- |
@@ -172,8 +170,10 @@ command below inventories that history without changing recovery behavior.
 | Human-labelled envelope contradicts its opening, but original receipt and opening are fully provable and unapplied | Reconstruct rejection context only; never execute or rewrite it as approved history. |
 | Transient authority read failure | Preserve request, claim, and reservation for retry; an I/O error is not proof of invalid authority. |
 | Existing valid terminal plus leftover pending item | Consume leftover state idempotently without another write or terminal. |
-| Interrupted apply, corrupt/misbound receipt, unprovable original opening, or invalid decision origin | Preserve/quarantine evidence for explicit recovery; no fabricated no-write assertion or close. |
-| Audit opening without any retained pending/claim item | Outside the pending-item classifier; not automatically repaired or certified closed. |
+| Interrupted apply, corrupt/misbound receipt, unprovable original opening, or invalid decision origin | Preserve the original evidence for explicit recovery. A retained applying sidecar, durable intent, or ambiguous receipt prevents automatic orphan settlement. |
+| Audit opening without any retained pending/claim item | Restore a valid retained replay copy for owner review if available. With the staged bytes and replay copy both missing, the scheduler may issue one typed `revalidation_failed` after the original deadline under the staging and receipt checks below. |
+
+The first writable initialization with the marker records the current highest audit row ID in store metadata. Eligibility depends on the submission row falling strictly after that boundary. Opening a pre-marker proposal after the upgrade leaves it held. For an audit-only orphan, the scheduler rechecks the matching submission and opening, derived deadline and scope, absence of further proposal history, replay copy and reservations, and the pending and quarantine inventory under the Ward write lock and durable transaction. Unattributed artifacts or failed reads prevent settlement. A successful rejection has `replay_hash_matched=false` and records no apply.
 
 ### Read-only operator census
 
@@ -200,8 +200,8 @@ target contents, approval rationale, or proposal bodies.
 | --- | --- |
 | `typed_terminal_recorded` | Exactly one opening and one core-valid typed terminal, with consistent familiar/target context, compatible available channels, and append order. This is not independent proof of original submission authority, replay inputs, or applied bytes. Existing recovery may consume retained leftovers idempotently. |
 | `open_unverified` | No terminal; a pending/claim filename was observed. Its contents, eligibility, and authority were not validated. Use existing daemon recovery only under its own receipt and revalidation gates. |
-| `quarantined_opening` / `untrusted_artifacts` | No terminal; only quarantined or untrusted matching names were observed. Preserve evidence for explicit recovery; do not promote these artifacts into the active queue. |
-| `orphaned_opening` | No terminal or recognized matching artifact name was observed. This is outside automatic per-item recovery; preserve the audit snapshot and investigate missing or unattributed proposal evidence. |
+| `quarantined_opening` / `untrusted_artifacts` | The census found retained artifacts. Preserve them for investigation. Automatic orphan settlement excludes these proposals. The adopted design calls for separate replay qualification and an owner restore path for replayable quarantines. Those paths require their own daemon evidence. |
+| `orphaned_opening` | The census observed no terminal or matching artifact name. Preserve its snapshot. Only the daemon can establish post-marker eligibility, recheck the original deadline and receipts, and append the typed rejection. Legacy and ambiguous histories remain held. |
 | `unprovable_apply` | Apply intent exists without a terminal. Neither current bytes nor an absent claim proves that no write occurred. Preserve intent and before-image evidence for explicit recovery. |
 | `inconsistent_history` | Invalid records, missing typed closes, duplicate openings/terminals, reverse append order, apply intent outside its opening/terminal interval, or contradictory scope. Preserve the original rows; do not manufacture an approval or balancing rejection. |
 
