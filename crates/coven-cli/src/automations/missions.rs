@@ -1197,7 +1197,7 @@ fn claim_in(
             &home,
             &cwd,
             std::slice::from_ref(&scope),
-            &operation,
+            operation.input_path(),
         ) {
             Ok(input) if super::contract::psyche::retention_report(&input).is_ok() => input,
             _ => {

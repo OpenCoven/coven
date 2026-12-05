@@ -83,6 +83,9 @@ impl Installed {
             HostOperation::Negotiate => {
                 command.arg("host-count");
             }
+            HostOperation::NegotiatePair => {
+                command.arg("pair-host-count");
+            }
             HostOperation::Adopt(..) => {
                 command
                     .arg("adopt")
@@ -313,13 +316,28 @@ fn finish(
         }
         anyhow::bail!("consumer refused");
     }
-    if let HostOperation::Negotiate = operation {
+    if matches!(
+        operation,
+        HostOperation::Negotiate | HostOperation::NegotiatePair
+    ) {
+        let recognized = match operation {
+            HostOperation::Negotiate => {
+                response["profile"] == super::PROFILE && response["count"].as_u64().is_some()
+            }
+            HostOperation::NegotiatePair => {
+                response["profile"] == super::PAIR_PROFILE
+                    && response["counts"].as_array().is_some_and(|counts| {
+                        counts.len() == 2 && counts.iter().all(|v| v.as_u64().is_some())
+                    })
+                    && super::Workers::parse(&response["workerEnrollment"]).is_ok()
+            }
+            _ => false,
+        };
         ensure!(
-            response["status"] == "observed"
-                && response["profile"] == super::PROFILE
+            recognized
+                && response["status"] == "observed"
                 && response["audience"] == "psyche.automation.v1"
-                && response["freshAdmission"] == super::HOST_ADMISSION
-                && response["count"].as_u64().is_some(),
+                && response["freshAdmission"] == super::HOST_ADMISSION,
             "unsupported consumer profile"
         );
         return Ok(response);
