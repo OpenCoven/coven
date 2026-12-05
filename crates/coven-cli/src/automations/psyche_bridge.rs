@@ -30,12 +30,17 @@ use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
 mod events;
 mod host;
+mod protected;
 mod recovery;
 mod schema;
 pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.protected.prepare.v1",
+    "coven.automations.psyche.protected.approve.v1",
+    "coven.automations.psyche.protected.lookup.v1",
+    "coven.automations.psyche.protected.reconcile.v1",
     "coven.automations.psyche.inspectMissionAttempt.v1",
     "coven.automations.psyche.events.v1",
     "coven.automations.psyche.pin.v1",
@@ -155,6 +160,15 @@ pub(crate) fn execute(
             "Psyche bridge requires owner-local IPC.",
         ));
     }
+    if payload["profile"] == PROTECTED_PROFILE {
+        return protected::execute(payload, conn).map_err(|e| {
+            let (code, msg) = e
+                .downcast_ref::<Refused>()
+                .map(|v| (v.0, v.1))
+                .unwrap_or((ErrorCode::Internal, "Protected step evidence unavailable."));
+            rejection(code, msg)
+        });
+    }
     if payload["profile"] != PROFILE && payload["profile"] != PAIR_PROFILE {
         return Err(rejection(
             ErrorCode::CapabilityUnsupported,
@@ -205,6 +219,9 @@ fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
 enum HostOperation<'a> {
     Negotiate,
     NegotiatePair,
+    NegotiateProtected,
+    ProtectedStep,
+    ProtectedLookup,
     Events(&'a Value),
     Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
@@ -485,7 +502,14 @@ fn run(
                         "Host retains a receipt absent from this producer. Preserve the original.",
                     ));
                 }
-                settle(conn, home, &packet, &result, key)?;
+                settle(
+                    conn,
+                    home,
+                    &packet,
+                    &result,
+                    key,
+                    observed.get("protectedStepDigest"),
+                )?;
                 read_receipt(conn, home, &packet, key)?.context("receipt not committed")
             })?;
             crate::store::durable_barrier(conn)?;
@@ -708,11 +732,14 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
     let r: HostResult = serde_json::from_value(result.clone())?;
     let invocation = &packet["invocation"];
     let request: PsycheRequest = serde_json::from_value(packet["request"].clone())?;
+    let text = request
+        .text()
+        .context("worker result requires a read-only request")?;
     let expected_report = request
         .is_retention()
-        .then(|| retention_report(request.text()))
+        .then(|| retention_report(text))
         .transpose()?;
-    let output = expected_report.as_deref().unwrap_or_else(|| request.text());
+    let output = expected_report.as_deref().unwrap_or(text);
     let expected = format!(
         "sha256:{}",
         super::contract::canonical_json::sha256_hex(output.as_bytes())
@@ -760,7 +787,8 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
         [key],
         |row| row.get(0),
     )?;
-    if taken {
+    let protected = schema::generation(conn)? == schema::Generation::Protected && conn.query_row("SELECT EXISTS (SELECT 1 FROM automation_psyche_protected_requests_v1 WHERE adoption_key=?1)", [key], |r| r.get::<_,bool>(0))?;
+    if taken || protected {
         return Err(refused(
             ErrorCode::AdoptionReplayMismatch,
             "Adoption key already belongs to another automation command or attempt.",
@@ -974,9 +1002,13 @@ fn reserve(
     };
     let binding = serde_json::to_value(&extension.execution_binding)?;
     let project = Path::new(definition.cwd.as_deref().context("no project")?);
-    if read_operation_input(home, project, &authority.scopes, request.input_path())?
-        != request.text()
-    {
+    let path = request
+        .input_path()
+        .context("worker input requires a read-only request")?;
+    let expected = request
+        .text()
+        .context("worker input requires a read-only request")?;
+    if read_operation_input(home, project, &authority.scopes, path)? != expected {
         return Err(refused(
             ErrorCode::ValidationFailed,
             "Psyche input differs from the authorized definition.",
@@ -1005,7 +1037,15 @@ fn reserve(
     Ok(packet)
 }
 
-fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &str) -> Result<()> {
+fn settle(
+    conn: &Connection,
+    home: &Path,
+    packet: &Value,
+    result: &Value,
+    key: &str,
+    protected_digest: Option<&Value>,
+) -> Result<()> {
+    protected::allow_settlement(conn, home, key, protected_digest)?;
     recovery::require_original_signer(conn, home, packet)?;
     let binding: AutomationExecutionBinding =
         serde_json::from_value(packet["executionBinding"].clone())?;

@@ -81,6 +81,16 @@ impl Installed {
             .arg("automation");
         let mut event_query;
         match operation {
+            HostOperation::ProtectedStep | HostOperation::ProtectedLookup => {
+                command
+                    .arg(if matches!(operation, HostOperation::ProtectedStep) {
+                        "protected-step"
+                    } else {
+                        "protected-lookup"
+                    })
+                    .arg("--packet")
+                    .arg(input.path());
+            }
             HostOperation::Events(query) => {
                 event_query = tempfile::NamedTempFile::new_in(root)?;
                 let bytes = serde_json::to_vec(query)?;
@@ -93,6 +103,9 @@ impl Installed {
                     .arg(input.path())
                     .arg("--query")
                     .arg(event_query.path());
+            }
+            HostOperation::NegotiateProtected => {
+                command.arg("protected-count");
             }
             HostOperation::Negotiate => {
                 command.arg("host-count");
@@ -320,6 +333,24 @@ fn finish(
         ),
         "extra consumer output"
     );
+    if matches!(
+        operation,
+        HostOperation::ProtectedStep | HostOperation::ProtectedLookup
+    ) {
+        ensure!(status.success(), "protected operation refused");
+        return Ok(response);
+    }
+    if matches!(operation, HostOperation::NegotiateProtected) {
+        ensure!(
+            status.success()
+                && response["profile"] == super::PROTECTED_PROFILE
+                && response["status"] == "observed"
+                && response["count"].as_u64().is_some()
+                && response["freshAdmission"] == true,
+            "fresh protected admission unavailable"
+        );
+        return Ok(response);
+    }
     if matches!(operation, HostOperation::Events(_)) {
         if status.success() {
             ensure!(response["profile"].is_string(), "expected event page");
@@ -397,7 +428,20 @@ fn finish(
                 None
             }
         };
-        return Ok(serde_json::json!({"result":response["result"],"receiptId":receipt}));
+        let mut inspected = serde_json::json!({"result":response["result"],"receiptId":receipt});
+        if let Some(commitment) = response.get("protectedStepDigest") {
+            ensure!(
+                commitment
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("sha256:"))
+                    .is_some_and(|v| v.len() == 64
+                        && v.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                "invalid protected parent commitment"
+            );
+            inspected["protectedStepDigest"] = commitment.clone();
+        }
+        return Ok(inspected);
     }
     Ok(response["result"].clone())
 }

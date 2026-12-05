@@ -430,6 +430,104 @@ impl<'a> TrustedAuthority<'a> {
         Ok(Ok(binding))
     }
 
+    /// Prepare a separately scoped owner request. It produces no execution binding.
+    pub(super) fn protected_decision(
+        &self,
+        definition: &RoutineDefinition,
+        request: &AutomationAuthorityRequest,
+        parent: Option<&Value>,
+    ) -> Result<ThreadsDecision> {
+        use super::contract::psyche::{marker_scope, PROTECTED_PROFILE};
+        let authority = definition
+            .authority
+            .as_ref()
+            .context("missing marker authority")?;
+        let owner = owner_grants::authorize_scheduled_dispatch(
+            self.conn,
+            &definition.id,
+            request.automation_revision,
+            self.now,
+            VALIDITY,
+        )?
+        .map_err(|_| anyhow::anyhow!("no current owner activation"))?;
+        anyhow::ensure!(
+            parent.is_none_or(|b| b["principal"]["principalId"] == owner.principal_id)
+                && authority.scopes == [marker_scope(&owner.principal_id, &definition.id)],
+            "marker scope differs from owner"
+        );
+        let familiar = definition
+            .familiar_id
+            .as_deref()
+            .context("missing familiar")?;
+        let (root_id, embodiment_digest) = if let Some(binding) = parent {
+            let familiar = &binding["familiar"];
+            (
+                familiar["familiarRootId"]
+                    .as_str()
+                    .context("missing original familiar")?
+                    .to_owned(),
+                familiar["embodimentDigest"]["value"]
+                    .as_str()
+                    .context("missing original embodiment")?
+                    .to_owned(),
+            )
+        } else {
+            let evidence = familiar_issuer::issue_in(
+                self.conn,
+                self.coven_home,
+                &BindingRequest {
+                    familiar_id: familiar,
+                    purpose: BindingPurpose::HistoricalVerification,
+                    target_type: TargetType::AutomationAttempt,
+                    target_id: &format!("proposal:{}", request.adoption_key),
+                    principal_id: &owner.principal_id,
+                },
+                self.now,
+            )?
+            .map_err(|_| anyhow::anyhow!("no current historical identity"))?;
+            (
+                evidence.authority.familiar_root_id.as_str().to_owned(),
+                evidence.binding_digest,
+            )
+        };
+        let cwd = definition.cwd.as_deref().context("missing project")?;
+        let envelope = AuthorityEnvelope {
+            descriptor_version: PROTECTED_PROFILE,
+            digest: descriptor_digest(
+                &json!({"profile":PROTECTED_PROFILE,"operation":"record-fixture-marker","capability":"state.mutate"}),
+            ),
+            capabilities: &["state.mutate"],
+            side_effect: json!("fixture_evidence"),
+        };
+        let inputs = RequestInputs {
+            // A protected request uses its registered routine activation. The
+            // operator's marker consent is single-use independently of that grant.
+            one_run: false,
+            request,
+            authority,
+            owner: &owner,
+            envelope: &envelope,
+            familiar_root_id: &root_id,
+            embodiment_digest: &format!("sha256:{embodiment_digest}"),
+            definition_digest: &format!("sha256:{}", request.definition_digest),
+            project_id: &opaque_id("project", cwd),
+            workspace_id: &opaque_id("workspace", cwd),
+        };
+        let mut draft = inputs.request_draft(&self.timestamp(owner.issued_at));
+        // Distinct requests may target the same original pair attempt.
+        draft["request_id"] = json!(format!("protected-request:{}", request.adoption_key));
+        let mut policy = inputs.policy_snapshot(self.conn, &self.timestamp(self.now))?;
+        let manifest = descriptor_digest(
+            &json!({"profile":PROTECTED_PROFILE,"writableSurfaces":["owner_fixture_evidence_marker"]}),
+        );
+        for object in [&mut draft["versions"], &mut policy] {
+            object["manifest"] = json!(PROTECTED_PROFILE);
+            object["manifest_digest"] = json!(format!("sha256:{manifest}"));
+        }
+        threads_decisions::decide_in(self.conn, self.coven_home, &draft, &policy, self.now)?
+            .map_err(|err| anyhow::anyhow!("protected request refused: {err:?}"))
+    }
+
     /// Only caller is the bridge after its transaction pins this binding and definition request.
     pub(super) fn psyche_invocation(
         &self,
@@ -441,6 +539,9 @@ impl<'a> TrustedAuthority<'a> {
         let profile = match request {
             PsycheRequest::Digest(_) => PROFILE,
             PsycheRequest::Pair(_) => PAIR_PROFILE,
+            PsycheRequest::Protected(_) => {
+                anyhow::bail!("protected steps require their own owner approval protocol")
+            }
         };
         let mut invocation = json!({
             "profile": profile, "audience":"psyche.automation.v1",
@@ -486,7 +587,7 @@ impl<'a> TrustedAuthority<'a> {
 
     /// Signs `value` in place with the `dispatch-authority` key under
     /// `domain`, as the contract's integrity rule reads it.
-    fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
+    pub(super) fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
         let key = authority_keys::existing_signing_key(
             self.conn,
             self.coven_home,
