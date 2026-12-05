@@ -803,11 +803,12 @@ pub(crate) fn route_action_at(
             }
         }
         crate::automations::cancel_commands::ATTEMPT_CANCEL_ACTION => {
-            match crate::automations::cancel_commands::execute_attempt_cancel(
+            match crate::automations::cancel_commands::execute_attempt_cancel_with_authority(
                 conn,
                 runtime,
                 payload.clone(),
                 chrono::Utc::now(),
+                authority,
             ) {
                 Ok(crate::automations::cancel_commands::CancelExecution::Success {
                     payload: result,

@@ -756,6 +756,367 @@ mod recovery_cases {
         );
     }
 
+    fn stop(
+        home: &Home,
+        attempt: &Value,
+        key: &str,
+        authority: CommandAuthority,
+    ) -> (u16, crate::control_plane::ControlActionResponse) {
+        route_action_with_authority(
+            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),
+            &home.conn,
+            &NoopSessionRuntime,
+            authority,
+        )
+    }
+
+    #[test]
+    fn exact_stop_before_challenge_blocks_the_host_and_requires_original_withholding_to_confirm() {
+        let (home, _project) = setup();
+        let cancelled = run(request(KEY), &home.conn, home.path(), |root, p, op| {
+            if let HostOperation::Adopt(..) = op {
+                let attempt = &p["invocation"]["attemptId"];
+                let (code, body) = stop(
+                    &home,
+                    attempt,
+                    "exact-stop:first",
+                    CommandAuthority::OwnerLocal,
+                );
+                assert_eq!(code, 409);
+                assert_eq!(body.error.unwrap()["code"], "CANCEL_PENDING");
+                assert_eq!(reconcile(&home.conn, root)["stop"]["state"], "requested");
+                assert!(!root.join("observed").exists());
+            }
+            host(root, p, op)
+        });
+        assert_code(cancelled.unwrap_err(), ErrorCode::CancelPending);
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        let attempt = &packet["invocation"]["attemptId"];
+        let (code, body) = stop(
+            &home,
+            attempt,
+            "exact-stop:first",
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body.result.unwrap()["status"], "cancelled");
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        let report = reconcile(&reopened, home.path());
+        assert_eq!(report["stop"]["state"], "confirmed_no_entry");
+        assert_eq!(report["admission"], "withheld");
+        assert!(report["receiptId"].is_null());
+        assert!(!home.path().join("observed").exists());
+    }
+
+    fn reserve_only(home: &Home) -> Value {
+        authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+        crate::store::durable_transaction(&home.conn, || {
+            reserve(&home.conn, home.path(), KEY, "digest", 1)
+        })
+        .unwrap()
+    }
+
+    fn envelope(attempt: &Value, key: &str) -> Value {
+        json!({"action":"coven.automations.command.v1","envelope":{
+            "schemaVersion":"coven.automations.v1","command":"attempt.cancel.v1","adoptionKey":key,
+            "origin":{"principal":{"principalId":"principal:owner"},"channel":"sdk","correlationId":"corr-exact-stop"},
+            "intent":{"statement":"Stop the original attempt."},"payload":{"attemptId":attempt}}})
+    }
+
+    #[test]
+    fn exact_stop_survives_failed_ack_and_restart_and_missing_fence_evidence() {
+        let (home, _project) = setup();
+        let p = reserve_only(&home);
+        let attempt = &p["invocation"]["attemptId"];
+        let k = "exact-stop:restart";
+        crate::durable_fs::fail_next_directory_sync();
+        let (code, _) = stop(&home, attempt, k, CommandAuthority::OwnerLocal);
+        assert_eq!(code, 500);
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        let prove_fence = || {
+            assert_code(
+                recovery::commit_issuance(&reopened, home.path(), &p, &fresh_host_nonce())
+                    .unwrap_err(),
+                ErrorCode::CancelPending,
+            );
+            let r = reconcile(&reopened, home.path());
+            assert_eq!(r["admission"], "prepared");
+            assert_eq!(r["disposition"], "indeterminate");
+            assert!(r["receiptId"].is_null());
+            assert!(!home.path().join("observed").exists());
+            r["stop"]["state"].clone()
+        };
+        assert_eq!(prove_fence(), "requested");
+        let (code, answer) = stop(&home, attempt, k, CommandAuthority::OwnerLocal);
+        assert_eq!(code, 409);
+        assert_eq!(answer.error.unwrap()["code"], "CANCEL_PENDING");
+        let (_, mismatch) = route_action_with_authority(
+            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":k,"reason":"changed"}),
+            &reopened,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(mismatch.error.unwrap()["code"], "ADOPTION_REPLAY_MISMATCH");
+        let fences: i64 = reopened
+            .query_row("SELECT COUNT(*) FROM automation_psyche_stops_v1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fences, 1);
+        reopened
+            .execute_batch("DROP TABLE automation_psyche_stops_v1")
+            .unwrap();
+        assert_eq!(prove_fence(), "evidence_unavailable");
+        let (_, again) = stop(&home, attempt, k, CommandAuthority::OwnerLocal);
+        assert_eq!(again.error.unwrap()["code"], "CANCEL_PENDING");
+    }
+
+    #[test]
+    fn exact_stop_after_issue_before_pipe_blocks_delivery_but_cannot_confirm_containment() {
+        let (home, _project) = setup();
+        let p = reserve_only(&home);
+        let permit =
+            recovery::commit_issuance(&home.conn, home.path(), &p, &fresh_host_nonce()).unwrap();
+        let (code, response) = stop(
+            &home,
+            &p["invocation"]["attemptId"],
+            "exact-stop:issued",
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(code, 409);
+        assert_eq!(response.error.unwrap()["code"], "CANCEL_PENDING");
+        let sent = std::cell::Cell::new(false);
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        assert_code(
+            recovery::deliver_issued(
+                &reopened,
+                home.path(),
+                &p,
+                &permit,
+                &sent,
+                || -> Result<()> { panic!("stop released permit") },
+            )
+            .unwrap_err(),
+            ErrorCode::CancelPending,
+        );
+        assert!(!sent.get());
+        let r = reconcile(&reopened, home.path());
+        assert_eq!(r["stop"]["state"], "requested");
+        assert_eq!(r["admission"], "issuance_committed");
+        assert_eq!(r["disposition"], "indeterminate");
+        assert!(r["receiptId"].is_null());
+        assert!(!home.path().join("observed").exists());
+    }
+
+    #[test]
+    fn exact_stop_after_effect_keeps_original_result_and_receipt_across_restart() {
+        let (home, _project) = setup();
+        let first = run(request(KEY), &home.conn, home.path(), host).unwrap();
+        let p = required_packet(&home.conn, KEY).unwrap();
+        let attempt = &p["invocation"]["attemptId"];
+        let k = "exact-stop:after-host";
+        let (code, r) = stop(&home, attempt, k, CommandAuthority::OwnerLocal);
+        assert_eq!(code, 409);
+        assert_eq!(r.error.unwrap()["code"], "CANCEL_PENDING");
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        assert_eq!(
+            reconcile(&reopened, home.path())["stop"]["state"],
+            "effect_observed"
+        );
+        assert_eq!(
+            run(request(KEY), &reopened, home.path(), host).unwrap(),
+            first
+        );
+        let original = run(
+            settle_command(KEY, &first["result"]),
+            &reopened,
+            home.path(),
+            host,
+        )
+        .unwrap();
+        std::fs::remove_file(home.path().join("observed")).unwrap();
+        let r = reconcile(&reopened, home.path());
+        assert_eq!(r["receipt"], original);
+        assert_eq!(r["stop"]["state"], "effect_observed");
+        let (_, late) = stop(&home, attempt, k, CommandAuthority::OwnerLocal);
+        assert_eq!(late.error.unwrap()["code"], "ILLEGAL_TRANSITION");
+    }
+
+    #[test]
+    fn exact_stop_transport_and_immutable_envelope_confirmation() {
+        let (home, _project) = setup();
+        let k = "exact-stop:authority";
+        let err = run(request(KEY), &home.conn, home.path(), |root, p, mode| {
+            if matches!(mode, HostOperation::Adopt(..)) {
+                let attempt = &p["invocation"]["attemptId"];
+                let (code, r) = stop(&home, attempt, k, CommandAuthority::Unauthenticated);
+                assert_eq!(code, 403);
+                assert_eq!(r.error.unwrap()["code"], "AUTHORITY_REQUIRED");
+                let request = envelope(attempt, k);
+                let (code, r) = route_action_with_authority(
+                    request.clone(),
+                    &home.conn,
+                    &NoopSessionRuntime,
+                    CommandAuthority::Unauthenticated,
+                );
+                assert_eq!(code, 403);
+                assert_eq!(r.result.unwrap()["error"]["code"], "AUTHORITY_REQUIRED");
+                assert!(reconcile(&home.conn, root)["stop"].is_null());
+                let (code, r) = route_action_with_authority(
+                    request,
+                    &home.conn,
+                    &NoopSessionRuntime,
+                    CommandAuthority::OwnerLocal,
+                );
+                assert_eq!(code, 409);
+                assert_eq!(r.result.unwrap()["error"]["code"], "CANCEL_PENDING");
+            }
+            host(root, p, mode)
+        })
+        .unwrap_err();
+        assert_code(err, ErrorCode::CancelPending);
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        let (code, r) = route_action_with_authority(
+            envelope(&packet["invocation"]["attemptId"], k),
+            &home.conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(code, 200, "{r:?}");
+        let r = r.result.unwrap();
+        assert_eq!(r["outcome"], "replayed");
+        assert_eq!(r["result"]["cancelledAt"], r["replay"]["firstCommittedAt"]);
+        assert_eq!(r["result"]["status"], "cancelled");
+    }
+
+    #[test]
+    fn exact_stop_restored_pre_request_backup_never_promotes_missing_intent_to_containment() {
+        let (home, _project) = setup();
+        let archive = tempfile::tempdir().unwrap();
+        let path = archive.path().join("before-stop.sqlite3");
+        let result = run(request(KEY), &home.conn, home.path(), |root, p, mode| {
+            if let HostOperation::Adopt(conn, _) = mode {
+                conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])?;
+                let (code, r) = stop(
+                    &home,
+                    &p["invocation"]["attemptId"],
+                    "exact-stop:pre-backup",
+                    CommandAuthority::OwnerLocal,
+                );
+                assert_eq!(code, 409);
+                assert_eq!(r.error.unwrap()["code"], "CANCEL_PENDING");
+            }
+            host(root, p, mode)
+        });
+        assert_code(result.unwrap_err(), ErrorCode::CancelPending);
+        assert_eq!(
+            reconcile(&home.conn, home.path())["stop"]["state"],
+            "confirmed_no_entry"
+        );
+        let restored = crate::store::open_store(&path).unwrap();
+        let observation = reconcile(&restored, home.path());
+        assert_eq!(observation["admission"], "prepared");
+        assert_eq!(observation["disposition"], "indeterminate");
+        assert!(observation["stop"].is_null());
+        assert!(observation["receiptId"].is_null());
+        assert_code(
+            run(request(KEY), &restored, home.path(), host).unwrap_err(),
+            ErrorCode::IllegalTransition,
+        );
+        assert!(!home.path().join("observed").exists());
+    }
+
+    #[test]
+    fn exact_stop_rolls_back_the_entire_first_install_if_command_adoption_fails() {
+        let (home, _project) = setup();
+        let packet = reserve_only(&home);
+        let attempt = &packet["invocation"]["attemptId"];
+        home.conn.execute_batch(
+            "CREATE TEMP TRIGGER deny_stop_adoption BEFORE INSERT ON automation_command_adoptions
+             WHEN NEW.adoption_key='exact-stop:rollback' BEGIN SELECT RAISE(ABORT,'test'); END;"
+        ).unwrap();
+        let (status, _) = stop(
+            &home,
+            attempt,
+            "exact-stop:rollback",
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(status, 500);
+        let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        assert!(matches!(
+            schema::generation(&reopened).unwrap(),
+            schema::Generation::Recovery
+        ));
+        let report = reconcile(&reopened, home.path());
+        assert!(report["stop"].is_null());
+        assert_eq!(report["admission"], "prepared");
+        home.conn
+            .execute_batch("DROP TRIGGER deny_stop_adoption")
+            .unwrap();
+        let (status, response) = stop(
+            &home,
+            attempt,
+            "exact-stop:rollback",
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(status, 409);
+        assert_eq!(response.error.unwrap()["code"], "CANCEL_PENDING");
+        assert_eq!(
+            reconcile(&reopened, home.path())["stop"]["state"],
+            "requested"
+        );
+        assert!(!home.path().join("observed").exists());
+    }
+
+    #[test]
+    fn exact_stop_preserves_legacy_rejection_and_rejects_partial_schema() {
+        let (home, _project) = setup();
+        let p = reserve_only(&home);
+        let attempt = &p["invocation"]["attemptId"];
+        let key = "exact-stop:legacy";
+        let original = crate::automations::cancel_commands::execute_attempt_cancel(&home.conn,&NoopSessionRuntime,
+            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),Utc::now()).unwrap();
+        assert!(
+            matches!(original,crate::automations::cancel_commands::CancelExecution::Rejected(err) if err.code()==ErrorCode::CancelPending)
+        );
+        let (code, r) = stop(&home, attempt, key, CommandAuthority::OwnerLocal);
+        assert_eq!(code, 409);
+        assert_eq!(r.error.unwrap()["code"], "CANCEL_PENDING");
+        assert!(reconcile(&home.conn, home.path())["stop"].is_null());
+        assert!(matches!(
+            schema::generation(&home.conn).unwrap(),
+            schema::Generation::Recovery
+        ));
+        let (code, _) = stop(
+            &home,
+            attempt,
+            "exact-stop:new",
+            CommandAuthority::OwnerLocal,
+        );
+        assert_eq!(code, 409);
+        assert_eq!(
+            reconcile(&home.conn, home.path())["stop"]["state"],
+            "requested"
+        );
+        assert!(home
+            .conn
+            .execute("DELETE FROM automation_psyche_stops_v1", [])
+            .is_err());
+        assert!(home
+            .conn
+            .execute(
+                "UPDATE automation_psyche_stops_v1 SET requested_at='rewritten'",
+                []
+            )
+            .is_err());
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_stop_confirmation")
+            .unwrap();
+        assert!(check_existing_schema(&home.conn).is_err());
+        assert!(crate::store::initialize_store(&crate::api::store_path(home.path())).is_err());
+        assert!(!home.path().join("observed").exists());
+    }
+
     #[test]
     fn restored_preissuance_snapshot_conflicts_with_actual_later_host_and_cannot_settle() {
         let (home, _project) = setup();

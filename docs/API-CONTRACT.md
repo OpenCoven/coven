@@ -3609,12 +3609,24 @@ To disable fresh work, pause the definition using its current revision. Preserve
 
 ### Reconcile a fenced producer attempt
 
-Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. The generic attempt-cancel route can return `CANCEL_PENDING` for this sessionless runtime, recording a rejected command response. Use the definition pause to withdraw fresh authority and inspect the actual outcome through reconciliation.
+Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. Use the definition pause to withdraw fresh authority for the whole definition. An exact owner stop applies only to its named attempt.
 
 ```sh
 jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.reconcile.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -e '.result'
 jq -n --arg id "$ORIGINAL_KEY_ID" '{action:"coven.automations.psyche.pin.v1",profile:"coven.psyche.invocation.v1",keyId:$id}' | action | jq -e '.result'
 ```
+
+To stop one reserved Psyche attempt, obtain its immutable attempt ID from the producer lookup and choose a separate cancellation adoption key. The existing flat or command-envelope `attempt.cancel.v1` route requires the authenticated owner-local transport. Preserve the exact attempt, cancellation key and request bytes across retries.
+
+```sh
+attempt_id=$(jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.lookup.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -er '.result.packet.invocation.attemptId')
+jq -n --arg id "$attempt_id" --arg key "$CANCEL_KEY" '{action:"coven.automations.attempt.cancel.v1",attemptId:$id,adoptionKey:$key}' > "$bridge/stop.json"
+action < "$bridge/stop.json"
+```
+
+A new `CANCEL_PENDING` on this bridge records the owner stop in the same durable transaction as its adoption. Both permit signing and live delivery consult the exact fence under the producer writer lock. A reopened store continues to refuse admission. When the original dispatcher confirms it withheld the permit before issuance, it cancels the correlated attempt, run and occurrence together. Replaying the original stop then returns `cancelled`. Reusing a cancellation key with changed request bytes returns `ADOPTION_REPLAY_MISMATCH`. Rejections retained by older versions keep their original outcome and confer no stop authority. Inspect the reconciliation report and use a fresh cancellation key to request a stop after upgrading.
+
+Reconciliation reports `stop: null` when the store has no exact stop evidence. `requested` means future admission is fenced and the outcome remains pending. `confirmed_no_entry` requires the retained no-delivery confirmation and all three correlated terminal states. `effect_observed` records the independent host result or a verified original receipt. Preserve and settle that original result. Once a receipt exists the cancel route returns `ILLEGAL_TRANSITION`. `evidence_conflict` and `evidence_unavailable` require preserving the original producer and host stores. A missing dispatcher, an old backup or a missing host result cannot confirm cancellation. The producer installs the stop table and its immutable constraints with the first owner stop. An older binary can inspect a pre-upgrade backup in isolation. Retain the upgraded store and its exact-stop history for recovery.
 
 | Reconciliation disposition | Interpretation and next action |
 | --- | --- |

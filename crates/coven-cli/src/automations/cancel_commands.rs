@@ -186,6 +186,7 @@ pub(crate) fn execute_occurrence_cancel_at_stop_fence(
     )
 }
 
+#[cfg(test)]
 pub fn execute_attempt_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
@@ -193,6 +194,71 @@ pub fn execute_attempt_cancel(
     now: DateTime<Utc>,
 ) -> Result<CancelExecution, String> {
     execute(conn, runtime, Target::Attempt, body, now, None)
+}
+
+/// Flat and enveloped commands preserve the transport authority for an exact Psyche stop.
+pub(crate) fn execute_attempt_cancel_with_authority(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    body: Value,
+    now: DateTime<Utc>,
+    authority: super::owner_grants::CommandAuthority,
+) -> Result<CancelExecution, String> {
+    let Some(attempt) = body["attemptId"].as_str() else {
+        return execute(conn, runtime, Target::Attempt, body, now, None);
+    };
+    if super::psyche_bridge::stop::packet_for_attempt(conn, attempt)
+        .map_err(|_| "Psyche attempt lookup unavailable".to_owned())?
+        .is_none()
+    {
+        return execute(conn, runtime, Target::Attempt, body, now, None);
+    }
+    if authority != super::owner_grants::CommandAuthority::OwnerLocal {
+        return Ok(CancelExecution::Rejected(typed_error(
+            ErrorCode::AuthorityRequired,
+            "Owner-local authority is required for a Psyche attempt stop.".to_owned(),
+        )));
+    }
+    let request = match parse(Target::Attempt, &body) {
+        Ok(request) => request,
+        Err(err) => return Ok(CancelExecution::Rejected(err)),
+    };
+    let digest = sha256_hex(&canonicalize(&body).map_err(|e| e.to_string())?);
+    let result = crate::store::durable_transaction(conn, || {
+        use super::psyche_bridge::stop;
+        let packet = stop::packet_for_attempt(conn, &request.target_id)?
+            .ok_or_else(|| anyhow::anyhow!("original attempt unavailable"))?;
+        if let Some(prior) = adopted(conn, Target::Attempt, &request.adoption_key, &digest)
+            .map_err(anyhow::Error::msg)?
+        {
+            return match prior {
+                Adopted::PsycheStop(attempt) if packet["invocation"]["attemptId"] == attempt => {
+                    stop::reply(conn, &packet, &request.adoption_key)
+                }
+                Adopted::Answered(answer) => Ok(answer),
+                Adopted::Delegated(_) | Adopted::PsycheStop(_) => Ok(CancelExecution::Rejected(replay_mismatch())),
+            };
+        }
+
+        let answer = stop::request(conn, &packet, &request.adoption_key, now)?;
+        let stored = match &answer {
+            CancelExecution::Rejected(err) if err.code() != ErrorCode::CancelPending => {
+                json!({"outcome":"rejected","error":err})
+            }
+            _ => json!({"outcome":"committed","result":{"psycheStopRequest":true,"attemptId":request.target_id}}),
+        };
+        conn.execute(
+            "INSERT INTO automation_command_adoptions
+             (adoption_key,command,automation_id,request_digest,outcome,revision,response_json,adopted_at)
+             VALUES(?1,'attempt.cancel.v1',?2,?3,?4,NULL,?5,?6)",
+            params![request.adoption_key, packet["invocation"]["automationId"].as_str(), digest,
+                stored["outcome"].as_str(), stored.to_string(), iso(now)],
+        )?;
+        Ok(answer)
+    }).map_err(|_| "Durable Psyche attempt stop unavailable.".to_owned())?;
+    crate::store::durable_barrier(conn)
+        .map_err(|_| "Psyche attempt stop durability unconfirmed.".to_owned())?;
+    Ok(result)
 }
 
 /// `attempt.cancel.v1` with any delegated stop fenced at `stop_fence_at`, as
@@ -271,6 +337,12 @@ fn execute(
                 );
             }
             Some(Adopted::Answered(answer)) => return Ok(answer),
+            Some(Adopted::PsycheStop(_)) => {
+                return Ok(CancelExecution::Rejected(typed_error(
+                    ErrorCode::CancelPending,
+                    "Original Psyche stop evidence unavailable.".to_owned(),
+                )))
+            }
             None => {}
         }
     }
@@ -440,6 +512,7 @@ fn delegate(
 }
 
 enum Adopted {
+    PsycheStop(String),
     Delegated(Value),
     Answered(CancelExecution),
 }
@@ -490,6 +563,12 @@ fn adopted(
     let response: Value = serde_json::from_str(&response_json)
         .map_err(|error| format!("stored cancel response is invalid: {error}"))?;
     Ok(Some(match response["outcome"].as_str() {
+        Some("committed") if response["result"]["psycheStopRequest"] == true => {
+            let attempt = response["result"]["attemptId"]
+                .as_str()
+                .ok_or("missing retained stop target")?;
+            Adopted::PsycheStop(attempt.to_owned())
+        }
         Some("committed") => match response["result"].get("runCancellation") {
             Some(run_cancel) => Adopted::Delegated(run_cancel.clone()),
             None => Adopted::Answered(CancelExecution::Success {

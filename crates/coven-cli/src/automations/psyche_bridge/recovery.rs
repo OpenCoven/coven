@@ -72,7 +72,10 @@ enum Admission {
     Issued(Value),
 }
 fn admission(conn: &Connection, packet: &Value) -> Result<Admission> {
-    if schema::generation(conn)? != schema::Generation::Recovery {
+    if !matches!(
+        schema::generation(conn)?,
+        schema::Generation::Recovery | schema::Generation::Stop
+    ) {
         return Ok(Admission::Unknown);
     }
     let row: Option<(String, Option<String>)> = conn
@@ -93,12 +96,19 @@ fn admission(conn: &Connection, packet: &Value) -> Result<Admission> {
     }
 }
 
+pub(super) fn is_withheld(conn: &Connection, packet: &Value) -> Result<bool> {
+    Ok(matches!(admission(conn, packet)?, Admission::Withheld))
+}
+
 pub(super) fn record_withholding(conn: &Connection, packet: &Value) -> Result<()> {
     // Only the fresh issuer calls this after its child exits or is reaped. If
     // issuance committed, even a failed pipe write can no longer prove non-entry.
     crate::store::durable_transaction(conn, || {
         ensure_same(&required_packet(conn, key(packet)?)?, packet)?;
-        conn.execute("UPDATE automation_psyche_admission_v2 SET stage='withheld' WHERE adoption_key=?1 AND stage='prepared'", [key(packet)?])?;
+        let withheld=conn.execute("UPDATE automation_psyche_admission_v2 SET stage='withheld' WHERE adoption_key=?1 AND stage='prepared'", [key(packet)?])?;
+        if withheld == 1 {
+            super::stop::acknowledge_withheld(conn, packet)?;
+        }
         Ok(())
     })
 }
@@ -136,6 +146,7 @@ pub(super) fn deliver_issued<T>(
         matches!(admission(&gate, packet)?,Admission::Issued(saved) if &saved == permit),
         "issuance evidence unavailable"
     );
+    super::stop::check(&gate, packet)?;
     authorize_host_entry(&gate, packet)?;
     require_original_signer(&gate, home, packet)?;
     let issued = permit["issuedAt"]
@@ -301,8 +312,10 @@ pub(super) fn reconcile(
     } else {
         "indeterminate"
     };
+    let verified_effect = result.is_some() || receipt.as_ref().is_ok_and(|r| r.is_some());
+    let stop = super::stop::projection(&tx, &packet, conflict, verified_effect)?;
     tx.commit()?;
     Ok(
-        json!({"profile":"coven.psyche.recovery.v1","disposition":disposition,"admission":stage,"permitDigest":commitment,"permitVerification":permit_status,"attemptId":packet["invocation"]["attemptId"],"invocationKey":adoption_key,"signerStatus":signer_status,"signerKeyId":signer_id(&packet)?,"hostStatus":host_status,"hostReceiptId":host_receipt,"receiptId":receipt_id,"receipt":receipt.ok().flatten(),"result":result}),
+        json!({"profile":"coven.psyche.recovery.v1","stop":stop,"disposition":disposition,"admission":stage,"permitDigest":commitment,"permitVerification":permit_status,"attemptId":packet["invocation"]["attemptId"],"invocationKey":adoption_key,"signerStatus":signer_status,"signerKeyId":signer_id(&packet)?,"hostStatus":host_status,"hostReceiptId":host_receipt,"receiptId":receipt_id,"receipt":receipt.ok().flatten(),"result":result}),
     )
 }

@@ -19,10 +19,11 @@ pub(super) enum Generation {
     Empty,
     Base,
     Recovery,
+    Stop,
 }
 
 pub(super) fn generation(conn: &Connection) -> Result<Generation> {
-    static FORMS: OnceLock<(Vec<Form>, Vec<Form>)> = OnceLock::new();
+    static FORMS: OnceLock<[Vec<Form>; 3]> = OnceLock::new();
     let actual = forms(conn)?;
     if actual.is_empty() {
         return Ok(Generation::Empty);
@@ -32,9 +33,14 @@ pub(super) fn generation(conn: &Connection) -> Result<Generation> {
         reference.execute_batch(super::SCHEMA)?;
         let base = forms(&reference)?;
         reference.execute_batch(super::recovery::SCHEMA)?;
-        let _ = FORMS.set((base, forms(&reference)?));
+        let recovery = forms(&reference)?;
+        reference.execute_batch(super::stop::SCHEMA)?;
+        let _ = FORMS.set([base, recovery, forms(&reference)?]);
     }
-    let (base, recovery) = FORMS.get().expect("canonical forms initialized");
+    let [base, recovery, stop] = FORMS.get().expect("canonical forms initialized");
+    if &actual == stop {
+        return Ok(Generation::Stop);
+    }
     if &actual == recovery {
         return Ok(Generation::Recovery);
     }
@@ -58,7 +64,7 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
         "Psyche schema creation requires the reservation transaction"
     );
     let before = generation(conn)?;
-    if before == Generation::Recovery {
+    if matches!(before, Generation::Recovery | Generation::Stop) {
         return Ok(());
     }
     if before == Generation::Empty {
@@ -68,6 +74,19 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     ensure!(
         generation(conn)? == Generation::Recovery,
         "missing Psyche recovery schema"
+    );
+    Ok(())
+}
+
+pub(super) fn ensure_stop_schema(conn: &Connection) -> Result<()> {
+    if generation(conn)? == Generation::Stop {
+        return Ok(());
+    }
+    ensure_schema(conn)?;
+    conn.execute_batch(super::stop::SCHEMA)?;
+    ensure!(
+        generation(conn)? == Generation::Stop,
+        "missing exact-attempt stop schema"
     );
     Ok(())
 }
