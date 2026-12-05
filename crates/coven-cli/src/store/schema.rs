@@ -321,6 +321,13 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
             wal_limit_bytes    INTEGER NOT NULL CHECK (wal_limit_bytes > 0)
         );
 
+        CREATE TABLE IF NOT EXISTS coven_window_replay (
+            proposal_id TEXT PRIMARY KEY NOT NULL,
+            submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+            envelope BLOB NOT NULL,
+            visibility_interrupted INTEGER NOT NULL DEFAULT 0 CHECK (visibility_interrupted IN (0,1))
+        );
+
         CREATE TABLE IF NOT EXISTS coven_ward_audit_reservations (
             token          TEXT PRIMARY KEY NOT NULL,
             purpose        TEXT NOT NULL,
