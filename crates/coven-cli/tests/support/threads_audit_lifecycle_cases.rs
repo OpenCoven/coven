@@ -178,7 +178,7 @@ fn census_with_count(
     Ok(window.clone())
 }
 
-fn open(fixture: &mut ThreadsFixture, capability: &str) -> Result<(String, PathBuf)> {
+fn stage(fixture: &mut ThreadsFixture) -> Result<(String, PathBuf)> {
     let staged = submit_output_auto(fixture)?;
     let id = staged["proposalId"]
         .as_str()
@@ -195,6 +195,11 @@ fn open(fixture: &mut ThreadsFixture, capability: &str) -> Result<(String, PathB
             "pending_document": serde_json::from_slice::<Value>(&fs::read(&pending)?)?,
         }),
     )?;
+    Ok((id, pending))
+}
+
+fn open(fixture: &mut ThreadsFixture, capability: &str) -> Result<(String, PathBuf)> {
+    let (id, pending) = stage(fixture)?;
     tick_scheduler(fixture, capability)?;
     let (submitted, opened, terminals): (i64, i64, i64) = fixture.store()?.query_row(
         "SELECT SUM(event_type='proposal_submitted'), SUM(event_type='proposal_window_opened'),
@@ -276,7 +281,32 @@ enum Corruption {
 
 fn corrupt_case(name: &str, corruption: Corruption) -> Result<()> {
     run_lifecycle_journey(name, |fixture, capability| {
-        let (id, pending) = open(fixture, capability)?;
+        let (id, pending) = if matches!(corruption, Corruption::Orphan) {
+            let (id, pending) = stage(fixture)?;
+            fixture.stop_daemon()?;
+            // Model an upgrade from a store whose producer had no marker.
+            // The new daemon must install its boundary before opening the window.
+            let removed = fixture.store()?.execute(
+                "DELETE FROM store_meta WHERE key='threads_window_durability_v1'",
+                [],
+            )?;
+            anyhow::ensure!(removed == 1);
+            fixture.start_daemon()?;
+            tick_scheduler(fixture, capability)?;
+            let (submitted, boundary, opened): (i64, String, i64) = fixture.store()?.query_row(
+                "SELECT s.id, m.value, o.id FROM ward_audit s JOIN ward_audit o
+                 ON o.proposal_id=s.proposal_id CROSS JOIN store_meta m
+                 WHERE s.proposal_id=?1 AND s.event_type='proposal_submitted'
+                 AND o.event_type='proposal_window_opened' AND m.key='threads_window_durability_v1'",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let boundary: i64 = boundary.parse()?;
+            anyhow::ensure!(submitted <= boundary && boundary < opened);
+            (id, pending)
+        } else {
+            open(fixture, capability)?
+        };
         if matches!(corruption, Corruption::ExpiredClaimName) {
             advance_clock_to_offset(fixture, capability, 3601)?;
         }
@@ -332,6 +362,9 @@ fn corrupt_case(name: &str, corruption: Corruption) -> Result<()> {
         let unverified = census(fixture, &id, "before-restart", before)?;
         anyhow::ensure!(unverified["terminalRows"] == json!([]));
         fixture.start_daemon()?;
+        if matches!(corruption, Corruption::Orphan) {
+            advance_clock_to_offset(fixture, capability, 7200)?;
+        }
         tick_scheduler(fixture, capability)?;
         let recovered = census(fixture, &id, "after-restart", after)?;
         anyhow::ensure!(
@@ -911,6 +944,85 @@ fn recovered_window_holds_when_before_bytes_temporarily_unreadable() -> Result<(
             anyhow::ensure!(fs::read_to_string(&target)? == FORMAT_BEFORE);
             fixture.restart_daemon()?;
             tick_scheduler(fixture, capability)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn post_marker_audit_only_orphan_closes_once_after_deadline() -> Result<()> {
+    run_lifecycle_journey("post-marker-audit-only-orphan", |fixture, capability| {
+        // A fresh daemon-owned store must establish the durability boundary before intake.
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(pending)?;
+        let deleted = fixture.store()?.execute(
+            "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+            [&id],
+        )?;
+        anyhow::ensure!(deleted == 1);
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        let before = census(fixture, &id, "before-deadline", "orphaned_opening")?;
+        anyhow::ensure!(before["terminalRows"] == json!([]));
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        let mut settled = None;
+        for label in ["deadline", "after-first-restart", "after-second-restart"] {
+            if settled.is_some() {
+                fixture.restart_daemon()?;
+            }
+            tick_scheduler(fixture, capability)?;
+            let window = census(fixture, &id, label, "typed_terminal_recorded")?;
+            anyhow::ensure!(window["applyIntentRows"] == json!([]));
+            assert_window_terminal(fixture, &id, "proposal_rejected", "revalidation_failed", json!(false))?;
+            anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+            let applies: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='apply_audit'",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(applies == 0, "orphan settlement recorded an applied write");
+            let observed = state(fixture)?;
+            if let Some(first) = &settled {
+                anyhow::ensure!(&observed == first, "restart changed settled authority or effects");
+            } else {
+                settled = Some(observed);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn post_marker_duplicate_opening_remains_an_integrity_incident() -> Result<()> {
+    run_lifecycle_journey("post-marker-duplicate-opening", |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::remove_file(pending)?;
+        let conn = fixture.store()?;
+        anyhow::ensure!(conn.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id])? == 1);
+        let copied = conn.execute(
+            "INSERT INTO ward_audit (event_type, proposal_id, familiar_id, ward_hash,
+                decision, files_touched, channel, submitted_at, decided_at, detail)
+             SELECT event_type, proposal_id, familiar_id, ward_hash, decision,
+                files_touched, channel, submitted_at, decided_at, detail FROM ward_audit
+             WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+            [&id],
+        )?;
+        anyhow::ensure!(copied == 1);
+        drop(conn);
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for label in ["deadline", "restart"] {
+            tick_scheduler(fixture, capability)?;
+            let window = census(fixture, &id, label, "inconsistent_history")?;
+            anyhow::ensure!(window["issues"] == json!(["multiple_openings"]));
+            anyhow::ensure!(window["terminalRows"] == json!([]));
+            anyhow::ensure!(window["applyIntentRows"] == json!([]));
+            anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+            if label == "deadline" {
+                fixture.restart_daemon()?;
+            }
         }
         Ok(())
     })
