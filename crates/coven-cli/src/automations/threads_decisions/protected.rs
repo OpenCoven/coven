@@ -158,17 +158,64 @@ pub(crate) fn consent(
         "consumption_revision":consumption["store_revision"],"policy_snapshot":d.policy,"approval_authorization_policy_snapshot":null});
     let bundle = json!({"request":r,"decision":d.decision,"approval":approval,"approval_authorization_request":null,"approval_authorization_decision":null,
         "lifecycle_events":[requested,approved],"consumption_snapshot":consumption,"snapshot":snapshot});
-    let ring = keyring_at(conn, owner, now)?;
-    let required = verify_dispatch(&bundle, &ring, &Ed25519)?.required_consumption;
-    anyhow::ensure!(
-        required.decision_digest == d.decision_digest
-            && required.approval_id.as_deref() == Some(id)
-            && required.approval_usage_before == Some(0),
-        "different approval consumption required"
-    );
+    check_bundle(conn, d, requested, &bundle, &at)?;
     anyhow::ensure!(
         consume_in(conn, d, now)?.is_ok(),
         "replayed protected decision"
     );
     Ok(bundle)
+}
+
+fn check_bundle(
+    conn: &Connection,
+    d: &ThreadsDecision,
+    requested: &Value,
+    bundle: &Value,
+    at: &str,
+) -> Result<()> {
+    let now = profile_instant(at).context("invalid signed approval time")?;
+    anyhow::ensure!(
+        bundle["request"] == d.request
+            && bundle["decision"] == d.decision
+            && bundle["snapshot"]["policy_snapshot"] == d.policy
+            && bundle["snapshot"]["now"] == at
+            && bundle["approval"]["issued_at"] == at
+            && bundle["consumption_snapshot"]["recorded_at"] == at
+            && bundle["lifecycle_events"][0] == *requested
+            && bundle["lifecycle_events"]
+                .as_array()
+                .is_some_and(|v| v.len() == 2),
+        "approval differs from original decision or lifecycle"
+    );
+    let owner = d.request["principal"]["id"]
+        .as_str()
+        .context("missing owner")?;
+    let required =
+        verify_dispatch(bundle, &keyring_at(conn, owner, now)?, &Ed25519)?.required_consumption;
+    anyhow::ensure!(
+        required.decision_digest == d.decision_digest
+            && required.approval_id.as_deref() == requested["approval_id"].as_str()
+            && required.approval_usage_before == Some(0),
+        "different approval consumption required"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_consumed_bundle(
+    conn: &Connection,
+    d: &ThreadsDecision,
+    requested: &Value,
+    bundle: &Value,
+    at: &str,
+) -> Result<()> {
+    check_bundle(conn, d, requested, bundle, at)?;
+    let (event_time, predecessor):(String,i64)=conn.query_row(
+        "SELECT recorded_at, (SELECT COALESCE(MAX(previous.revision),0) FROM automation_threads_store_events previous WHERE previous.revision<event.revision)
+         FROM automation_threads_store_events event WHERE kind='consumption' AND decision_id=?1",
+        [d.decision["decision_id"].as_str().context("missing decision id")?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    anyhow::ensure!(
+        event_time == at && bundle["consumption_snapshot"]["store_revision"] == predecessor,
+        "consumption differs from retained decision"
+    );
+    Ok(())
 }

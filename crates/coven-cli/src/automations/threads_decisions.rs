@@ -866,6 +866,21 @@ mod tests {
             protected::consent(&conn, temp.path(), &pending, &requested, at(9, 1)).unwrap();
         assert_eq!(bundle["approval"]["request_digest"], pending.request_digest);
         assert_eq!(bundle["approval"]["use"]["kind"], "single_use");
+        let signed_at = timestamp(at(9, 1));
+        protected::check_consumed_bundle(&conn, &pending, &requested, &bundle, &signed_at).unwrap();
+        for member in ["lifecycle_events", "consumption_snapshot", "snapshot"] {
+            let mut incomplete = bundle.clone();
+            incomplete[member] = Value::Null;
+            assert!(protected::check_consumed_bundle(
+                &conn,
+                &pending,
+                &requested,
+                &incomplete,
+                &signed_at
+            )
+            .is_err());
+        }
+
         assert!(protected::consent(&conn, temp.path(), &pending, &requested, at(9, 2)).is_err());
     }
 

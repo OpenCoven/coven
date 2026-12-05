@@ -158,8 +158,17 @@ fn approved_packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
         &bundle["approval"],
         coven_threads_core::automation_authority::Domain::Approval.as_str(),
     )?;
-    if !threads_decisions::consumed(conn, &retained.decision_id)?
-        || packet["phase"] != "approved"
+    let decided =
+        threads_decisions::recorded(conn, &retained.decision_id)?.map_err(|_| denied())?;
+    threads_decisions::protected::check_consumed_bundle(
+        conn,
+        &decided,
+        &retained.event,
+        &bundle,
+        text(&packet, "issuedAt")?,
+    )
+    .map_err(|_| denied())?;
+    if packet["phase"] != "approved"
         || packet["decisionRef"] != format!("sha256:{hash}")
         || bundle["approval"]["approval_id"] != approval
         || pending["approvalRef"] != approval
@@ -481,6 +490,51 @@ fn approve(
     Ok(json!({"status":"approved","packet":packet}))
 }
 
+/// No new consent is issued here. Keep withdrawal serialized through delivery
+/// of the exact previously committed packet for both first use and recovery.
+fn deliver_consent(
+    conn: &Connection,
+    home: &Path,
+    endpoint: &host::Installed,
+    key: &str,
+    packet: &Value,
+) -> Result<Value> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let row = record(&tx, key)?.ok_or_else(missing)?;
+    if approved_packet(&tx, key)?.as_ref() != Some(packet) {
+        return Err(mismatch());
+    }
+    let original = original(&tx, home, row.parent.as_deref().ok_or_else(denied)?)?;
+    let now = Utc::now();
+    let signed = threads_decisions::valid_at(&tx, &row.decision_id, now)?.map_err(|_| denied())?;
+    let (definition, digest) = definition_at_revision(&tx, &row.routine, row.revision)?;
+    let owner = owner_grants::authorize_scheduled_dispatch(
+        &tx,
+        &row.routine,
+        row.revision,
+        now,
+        TimeDelta::minutes(5),
+    )?
+    .map_err(|_| denied())?;
+    parent_context(
+        &tx,
+        home,
+        &original["packet"]["executionBinding"],
+        &definition,
+    )?;
+    if signed.request["principal"]["id"] != owner.principal_id
+        || signed.request["automation"]["definition_digest"] != format!("sha256:{digest}")
+        || original["result"]["executionId"] != packet["graphId"]
+        || original["result"]["workers"][1]["assignmentDigest"] != packet["laneId"]
+    {
+        return Err(denied());
+    }
+    fresh_host(home)?;
+    let observed = endpoint.exchange(home, packet, HostOperation::ProtectedStep)?;
+    tx.commit()?;
+    Ok(observed)
+}
+
 /// Runs inside the same writer transaction that creates the aggregate receipt.
 pub(super) fn allow_settlement(
     conn: &Connection,
@@ -618,15 +672,13 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
     crate::store::durable_barrier(conn)?;
     if let Some(packet) = response.get("packet") {
         let endpoint = host::Installed::prepare(&home)?;
-        let mut observed = endpoint.exchange(
-            &home,
-            packet,
-            if lookup {
-                HostOperation::ProtectedLookup
-            } else {
-                HostOperation::ProtectedStep
-            },
-        )?;
+        let mut observed = if lookup {
+            endpoint.exchange(&home, packet, HostOperation::ProtectedLookup)?
+        } else if packet["phase"] == "approved" {
+            deliver_consent(conn, &home, &endpoint, &key, packet)?
+        } else {
+            endpoint.exchange(&home, packet, HostOperation::ProtectedStep)?
+        };
         let verify = |observed: &Value| -> Result<()> {
             if !same_step(packet, observed) {
                 return Err(mismatch());
@@ -646,12 +698,17 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
         verify(&observed)?;
         if reconcile && observed["status"] == "pending" {
             if let Some(consent) = &approved {
-                fresh_host(&home)?;
-                observed = endpoint
-                    .exchange(&home, consent, HostOperation::ProtectedStep)
-                    .or_else(|_| {
-                        endpoint.exchange(&home, packet, HostOperation::ProtectedLookup)
-                    })?;
+                observed = deliver_consent(conn, &home, &endpoint, &key, consent).or_else(
+                    |delivery_error| {
+                        let retained =
+                            endpoint.exchange(&home, packet, HostOperation::ProtectedLookup)?;
+                        if retained["status"] == "applied" {
+                            Ok(retained)
+                        } else {
+                            Err(delivery_error)
+                        }
+                    },
+                )?;
                 verify(&observed)?;
             }
         }
