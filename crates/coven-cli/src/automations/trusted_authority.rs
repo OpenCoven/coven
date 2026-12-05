@@ -717,9 +717,10 @@ impl AuthorityEnvelope {
             psyche::validate_definition(definition)?;
             let (descriptor_version, digest) =
                 match (request, workers) {
-                    (PsycheRequest::Digest(_), None) => {
-                        (psyche::DESCRIPTOR_VERSION, psyche::descriptor_digest())
-                    }
+                    (PsycheRequest::Digest(digest), None) => (
+                        digest.operation.version(),
+                        digest.operation.descriptor_digest(),
+                    ),
                     (PsycheRequest::Pair(_), Some(workers)) => {
                         (psyche::PAIR_VERSION, workers.descriptor_digest())
                     }

@@ -58,7 +58,24 @@ fn digest_definition(project: &Path, status: &str) -> Value {
 }
 
 fn create(home: &Home, project: &Path, status: &str) {
-    let def = digest_definition(project, status);
+    submit_definition(home, digest_definition(project, status));
+}
+
+fn create_request(
+    home: &Home,
+    project: &Path,
+    status: &str,
+    path: &str,
+    operation: &str,
+    text: &str,
+) {
+    let mut definition = digest_definition(project, status);
+    definition["authority"]["scopes"][0]["path"] = json!(path);
+    definition["authority"]["psycheRequest"] = json!({"operation": operation, "text": text});
+    submit_definition(home, definition);
+}
+
+fn submit_definition(home: &Home, def: Value) {
     let (_, r) = route_action_with_authority(
         json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:digest:1"}),
         &home.conn,
@@ -212,7 +229,7 @@ fn consumer_and_producer_agree_on_first_signed_vector() {
     assert_eq!(inv["requestDigest"], digest(&packet["request"]).unwrap());
     assert_eq!(
         packet["executionBinding"]["runtime"]["descriptorDigest"]["value"],
-        descriptor_digest()
+        Operation::Sha256.descriptor_digest()
     );
     // The same owner-provisioned public key must verify all three independent domains.
     use crate::automations::contract::canonical_json::{canonicalize, sha256_hex};
@@ -409,7 +426,7 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
             "digest",
             1,
             PROFILE,
-            None,
+            &HostNegotiation::default(),
         )
     })
     .unwrap();
@@ -464,7 +481,15 @@ fn first_reservation_rolls_back_its_schema_with_the_attempt() {
     create(&home, project.path(), "ACTIVE");
     authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
     let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
-        reserve(&home.conn, home.path(), key, "digest", 1, PROFILE, None)?;
+        reserve(
+            &home.conn,
+            home.path(),
+            key,
+            "digest",
+            1,
+            PROFILE,
+            &HostNegotiation::default(),
+        )?;
         assert!(schema::installed(&home.conn)?);
         assert!(packet(&home.conn, key)?.is_some());
         bail!("injected failure before first commit")
@@ -1151,6 +1176,54 @@ mod recovery_cases {
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn retention_operation_requires_negotiation_and_checks_report_bytes() {
+    const TEXT: &str =
+        "Project: Control\nRequired retention: 17 days\nConfigured retention: 12 days\n";
+    const REPORT: &str =
+        "Required retention: 17 days\nConfigured retention: 12 days\nRetention shortfall: 5 days\n";
+    let home = Home::new();
+    home.register("register:retention:control");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("retention.txt"), TEXT).unwrap();
+    create_request(
+        &home,
+        project.path(),
+        "ACTIVE",
+        "retention.txt",
+        "retention-report",
+        TEXT,
+    );
+    let key = "dispatch:retention:control";
+    assert!(run(request(key), &home.conn, home.path(), host).is_err());
+    assert!(packet(&home.conn, key).unwrap().is_none());
+    let packet = crate::store::durable_transaction(&home.conn, || {
+        reserve(
+            &home.conn,
+            home.path(),
+            key,
+            "digest",
+            1,
+            PROFILE,
+            &HostNegotiation {
+                retention_supported: true,
+                ..HostNegotiation::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(
+        packet["executionBinding"]["runtime"]["descriptorVersion"],
+        "retention-report.1"
+    );
+    let i = &packet["invocation"];
+    let mut result = json!({"profile":"psyche.automation.result.v1","producerInstance":i["producerInstance"],"invocationKey":i["invocationKey"],"attemptId":i["attemptId"],"executionId":"psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8","requestDigest":i["requestDigest"],"outputDigest":format!("sha256:{}",super::super::contract::canonical_json::sha256_hex(REPORT.as_bytes())),"report":REPORT});
+    validate_result(&packet, &result).unwrap();
+    result["report"] = json!("different report");
+    assert!(validate_result(&packet, &result).is_err());
 }
 
 #[cfg(unix)]

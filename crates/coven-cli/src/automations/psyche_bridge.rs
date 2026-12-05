@@ -126,6 +126,12 @@ struct HostResult {
     output_digest: String,
     #[serde(
         default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    report: Option<String>,
+    #[serde(
+        default,
         deserialize_with = "super::contract::types::deserialize_non_null_option"
     )]
     workers: Option<Vec<Value>>,
@@ -299,7 +305,7 @@ fn run(
                 profile_request(&definition, &profile)?;
             }
             preflight.commit()?;
-            let mut workers = None;
+            let mut negotiated = HostNegotiation::default();
             if missing {
                 let negotiation = if profile == PAIR_PROFILE {
                     HostOperation::NegotiatePair
@@ -313,14 +319,22 @@ fn run(
                     )
                 })?;
                 if profile == PAIR_PROFILE {
-                    workers = Some(Workers::parse(&advertised["workerEnrollment"]).map_err(
-                        |_| {
+                    negotiated.workers = Some(
+                        Workers::parse(&advertised["workerEnrollment"]).map_err(|_| {
                             refused(
                                 ErrorCode::CapabilityUnsupported,
                                 "Installed Psyche has no valid two-worker enrollment.",
                             )
-                        },
-                    )?);
+                        })?,
+                    );
+                } else {
+                    negotiated.retention_supported = advertised["operationDescriptors"]
+                        .as_array()
+                        .is_some_and(|operations| {
+                            operations
+                                .iter()
+                                .any(|operation| operation == Operation::RetentionReport.version())
+                        });
                 }
                 authority_keys::ensure_role_keys(conn, home, Utc::now())?;
             }
@@ -346,7 +360,7 @@ fn run(
                             &automation_id,
                             expected_revision,
                             &profile,
-                            workers.as_ref(),
+                            &negotiated,
                         )?,
                         true,
                     ),
@@ -555,30 +569,39 @@ fn required_packet(conn: &Connection, key: &str) -> Result<Value> {
 fn validate_result(packet: &Value, result: &Value) -> Result<()> {
     let r: HostResult = serde_json::from_value(result.clone())?;
     let invocation = &packet["invocation"];
+    let request: PsycheRequest = serde_json::from_value(packet["request"].clone())?;
+    let text = request
+        .text()
+        .context("worker result requires a read-only request")?;
+    let expected_report = request
+        .is_retention()
+        .then(|| retention_report(text))
+        .transpose()?;
+    let output = expected_report.as_deref().unwrap_or(text);
     let expected = format!(
         "sha256:{}",
-        super::contract::canonical_json::sha256_hex(
-            packet["request"]["text"]
-                .as_str()
-                .context("missing text")?
-                .as_bytes()
-        )
+        super::contract::canonical_json::sha256_hex(output.as_bytes())
     );
     let id = r
         .execution_id
         .strip_prefix("psyche-execution:")
         .unwrap_or_default();
-    let correct_profile = if invocation["profile"] == PAIR_PROFILE {
-        let workers = Workers::parse(&invocation["workerEnrollment"])?;
-        r.workers.is_some() && workers.validates_result(invocation, result, &expected)?
-    } else {
-        r.profile == "psyche.automation.result.v1" && r.workers.is_none()
+    let correct_profile = match (&request, invocation["profile"].as_str()) {
+        (PsycheRequest::Pair(_), Some(PAIR_PROFILE)) => {
+            let workers = Workers::parse(&invocation["workerEnrollment"])?;
+            r.workers.is_some() && workers.validates_result(invocation, result, &expected)?
+        }
+        (PsycheRequest::Digest(_), Some(PROFILE)) => {
+            r.profile == "psyche.automation.result.v1" && r.workers.is_none()
+        }
+        _ => false,
     };
     if !correct_profile
         || invocation["producerInstance"] != r.producer_instance
         || invocation["invocationKey"] != r.invocation_key
         || invocation["attemptId"] != r.attempt_id
         || invocation["requestDigest"] != r.request_digest
+        || expected_report != r.report
         || expected != r.output_digest
         || id.len() != 26
         || !id
@@ -667,6 +690,12 @@ fn profile_request<'a>(
     }
 }
 
+#[derive(Default)]
+struct HostNegotiation {
+    workers: Option<Workers>,
+    retention_supported: bool,
+}
+
 fn reserve(
     conn: &Connection,
     home: &Path,
@@ -674,7 +703,7 @@ fn reserve(
     id: &str,
     revision: u64,
     profile: &str,
-    workers: Option<&Workers>,
+    negotiated: &HostNegotiation,
 ) -> Result<Value> {
     // Repeat under the durable writer lock in case another command won after negotiation.
     check_unclaimed_key(conn, key)?;
@@ -684,6 +713,12 @@ fn reserve(
         .authority
         .as_ref()
         .context("no Psyche authority")?;
+    if request.is_retention() && !negotiated.retention_supported {
+        return Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Host did not advertise retention-report.1.",
+        ));
+    }
     let now = Utc::now();
     let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
     let run = format!("run-{}", Uuid::new_v4().simple());
@@ -722,7 +757,8 @@ fn reserve(
          VALUES (?1,?2,?3,1,?4,?5,'adopted','initial',?6,?6)",
         params![attempt, run, occurrence, key, fence, now.millis_z()],
     )?;
-    let adapter = TrustedAuthority::new(conn, home, now).with_psyche_workers(workers);
+    let adapter =
+        TrustedAuthority::new(conn, home, now).with_psyche_workers(negotiated.workers.as_ref());
     let extensions = adapter
         .resolve(&AutomationAuthorityRequest {
             automation_id: id.to_owned(),
@@ -768,8 +804,11 @@ fn reserve(
         },
     )
     .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
+    let path = request
+        .input_path()
+        .context("worker input requires a read-only request")?;
     let input = reader
-        .serve(&json!({"operation":"read_file","root":"project","path":INPUT}))
+        .serve(&json!({"operation":"read_file","root":"project","path":path}))
         .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
     if !matches!(input.body,Body::File {content} if Some(content.as_str())==request.text()) {
         return Err(refused(
