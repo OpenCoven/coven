@@ -1,6 +1,7 @@
 //! Owner-local subscription progress. Only the independent terminal receipt settles an attempt.
 use super::*;
 use rusqlite::OptionalExtension;
+use serde::Serialize;
 
 pub(super) const PAGE_PROFILE: &str = "psyche.automation.events.page.v1";
 const KINDS: [&str; 3] = ["reserved", "result_available", "receipt_verified"];
