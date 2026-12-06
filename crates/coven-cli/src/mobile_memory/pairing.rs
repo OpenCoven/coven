@@ -1607,7 +1607,7 @@ mod tests {
         assert_eq!(manager.pending.lock().unwrap().len(), 1);
 
         let next = manager
-            .begin_pairing([9; 32], Utc::now() + Duration::minutes(5))
+            .begin_pairing(random::<[u8; 32]>(), Utc::now() + Duration::minutes(5))
             .unwrap();
 
         assert_eq!(manager.pending.lock().unwrap().len(), 1);
