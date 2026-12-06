@@ -18,7 +18,106 @@ const POLL: Duration = Duration::from_secs(2);
 const WATCH_LEASE: Duration = Duration::from_secs(8);
 const MAX_COMPLETED: usize = 32;
 const MAX_QUEUED: usize = 32;
-type Outcome = std::result::Result<Value, String>;
+/// Error codes of the two workspace refusals (#1901). Every other host
+/// operation failure keeps `host_sync_failed`.
+const WORKSPACE_OVERLAP: &str = "host_root_overlaps_workspace";
+const WORKSPACE_UNVERIFIED: &str = "host_workspace_check_failed";
+const FAILED: &str = "host_sync_failed";
+
+/// A failed run: the code for the error envelope and the owner-facing message.
+#[derive(Clone, Debug)]
+struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn of(error: &anyhow::Error) -> Self {
+        Self {
+            code: error
+                .downcast_ref::<WorkspaceRefusal>()
+                .map_or(FAILED, |refusal| refusal.code),
+            message: format!("{error:#}"),
+        }
+    }
+}
+
+type Outcome = std::result::Result<Value, Failure>;
+
+/// Castle sync writes peer-committed bytes below its root with no Ward or
+/// Threads decision on the path. A familiar's workspace holds its identity and
+/// Ward files, so a root may not equal, contain or lie inside one.
+#[derive(Debug)]
+struct WorkspaceRefusal {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for WorkspaceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkspaceRefusal {}
+
+/// Components for an overlap comparison. macOS and Windows volumes ignore
+/// case by default, so their components compare without it. On a
+/// case-sensitive volume there, that refuses two distinct folders that differ
+/// only in case, which is the safe direction.
+fn comparable(path: &Path) -> Vec<std::ffi::OsString> {
+    path.components()
+        .map(|part| {
+            let part = part.as_os_str();
+            if cfg!(any(target_os = "macos", windows)) {
+                part.to_string_lossy().to_lowercase().into()
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect()
+}
+
+fn overlap(left: &Path, right: &Path) -> bool {
+    let (left, right) = (comparable(left), comparable(right));
+    let shared = left.len().min(right.len());
+    left[..shared] == right[..shared]
+}
+
+/// Refuse `root` when it equals, contains or lies inside any familiar
+/// workspace in this daemon's roster. The roster is read on every call, so a
+/// workspace configured after a Castle was bound takes effect on the next run.
+/// A roster or workspace that cannot be read or resolved refuses as well: the
+/// check is never skipped.
+fn refuse_workspace_overlap(root: &Path, home: &Path) -> Result<()> {
+    let unverified = |error: anyhow::Error| {
+        WorkspaceRefusal {
+        code: WORKSPACE_UNVERIFIED,
+        message: format!(
+            "cannot check the Castle folder against familiar workspaces: {error:#}; fix familiars.toml and retry"
+        ),
+    }
+    };
+    let root = physical_path(root)?;
+    let workspaces = crate::cockpit_sources::familiar_workspaces(home).map_err(unverified)?;
+    for workspace in workspaces {
+        let physical = physical_path(&workspace)
+            .with_context(|| format!("familiar workspace {}", workspace.display()))
+            .map_err(unverified)?;
+        if overlap(&root, &physical) {
+            return Err(WorkspaceRefusal {
+                code: WORKSPACE_OVERLAP,
+                message: format!(
+                    "Castle folder {} overlaps the familiar workspace {}; choose a folder outside every familiar workspace",
+                    root.display(),
+                    physical.display()
+                ),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
 
 pub struct Workers {
     demo: Worker,
@@ -108,8 +207,34 @@ struct Shared {
     castle: CastleId,
     home: PathBuf,
     state_dir: PathBuf,
+    /// The bound Castle root, read once from the client state and again after
+    /// each configuration change. Only this daemon profile can rebind it.
+    root: Mutex<Option<PathBuf>>,
     jobs: Mutex<Jobs>,
     wake: Condvar,
+}
+
+impl Shared {
+    /// The run-time half of the workspace refusal: every sync, resolution and
+    /// watch poll passes this before the reconciler can write.
+    fn refuse_workspace_overlap(&self, client: &coven_host::Client) -> Result<()> {
+        let root = {
+            let mut bound = self.root.lock().unwrap_or_else(|err| err.into_inner());
+            match &*bound {
+                Some(root) => root.clone(),
+                None => {
+                    let status = client.status()?;
+                    let root = PathBuf::from(
+                        status["root"]
+                            .as_str()
+                            .context("host status reported no Castle folder")?,
+                    );
+                    bound.insert(root).clone()
+                }
+            }
+        };
+        refuse_workspace_overlap(&root, &self.home)
+    }
 }
 
 #[derive(Default)]
@@ -225,6 +350,7 @@ impl Worker {
                 castle,
                 home: home.to_owned(),
                 state_dir,
+                root: Mutex::default(),
                 jobs: Mutex::default(),
                 wake: Condvar::new(),
             }),
@@ -264,7 +390,15 @@ impl Worker {
         };
         // Filesystem and database operations can block. Keep the queue mutex
         // available for ticket polling and the daemon's bounded shutdown.
-        apply()?;
+        let applied = apply();
+        // The operation may have bound a root, or failed part-way through
+        // doing so. Read it again before the next run either way.
+        *self
+            .shared
+            .root
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
+        applied?;
         let mut jobs = self.jobs();
         jobs.last_sync = None;
         jobs.next_poll = Some(Instant::now());
@@ -360,13 +494,16 @@ fn reconcile(shared: &Shared) {
         jobs.current = Some(Running { id, sync: is_sync });
         drop(jobs);
         let outcome = std::panic::catch_unwind(|| {
-            task.perform(
-                coven_host::Client::for_profile(&shared.state_dir, &shared.home)
-                    .for_castle(&shared.castle),
-            )
+            let client = coven_host::Client::for_profile(&shared.state_dir, &shared.home)
+                .for_castle(&shared.castle);
+            shared.refuse_workspace_overlap(&client)?;
+            task.perform(client)
         })
-        .map_err(|_| "host worker panicked; inspect status before retrying".to_owned())
-        .and_then(|result| result.map_err(|err| format!("{err:#}")));
+        .map_err(|_| Failure {
+            code: FAILED,
+            message: "host worker panicked; inspect status before retrying".to_owned(),
+        })
+        .and_then(|result| result.map_err(|err| Failure::of(&err)));
         jobs = shared.jobs.lock().unwrap_or_else(|err| err.into_inner());
         jobs.current = None;
         if is_sync {
@@ -375,7 +512,12 @@ fn reconcile(shared: &Shared) {
                 .is_ok_and(|value| value["phase"] == "offline");
             jobs.last_sync = Some(match &outcome {
                 Ok(value) => value.clone(),
-                Err(error) => json!({"phase":"needs attention","error":error}),
+                Err(error) if error.code == FAILED => {
+                    json!({"phase":"needs attention","error":error.message})
+                }
+                Err(error) => {
+                    json!({"phase":"needs attention","error":error.message,"code":error.code})
+                }
             });
             jobs.next_poll = Some(Instant::now() + if offline { backoff } else { POLL });
             backoff = if offline {
@@ -434,6 +576,7 @@ fn dispatch(worker: &Worker, method: &str, route: &str, body: Option<&str>) -> R
                 !root.starts_with(&home) && !home.starts_with(&root),
                 "keep the daemon home and Castle folder separate"
             );
+            refuse_workspace_overlap(&input.root, &worker.shared.home)?;
             worker.configure(|| client.initialize(&input.root))?;
         }
         ("POST", "/host/connect") => {
@@ -494,7 +637,7 @@ pub(crate) fn route(
         }
         return match jobs.completed.iter().find(|(previous, _)| *previous == id) {
             Some((_, Ok(outcome))) => json_response(200, outcome),
-            Some((_, Err(error))) => api_error(409, "host_sync_failed", error, None),
+            Some((_, Err(error))) => api_error(409, error.code, &error.message, None),
             None => api_error(404, "not_found", "Unknown or expired host run.", None),
         };
     }
@@ -510,16 +653,16 @@ pub(crate) fn route(
         Err(error) if error.is::<serde_json::Error>() => {
             api_error(400, "invalid_request", &error.to_string(), None)
         }
-        Err(error) => api_error(409, "host_sync_failed", &format!("{error:#}"), None),
+        Err(error) => {
+            let failure = Failure::of(&error);
+            api_error(409, failure.code, &failure.message, None)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const WORKSPACE_OVERLAP: &str = "host_root_overlaps_workspace";
-    const WORKSPACE_UNVERIFIED: &str = "host_workspace_check_failed";
 
     /// A daemon profile with one familiar whose workspace lies outside the
     /// daemon home, as `familiars.toml` allows.
