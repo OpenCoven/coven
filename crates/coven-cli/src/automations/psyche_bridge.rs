@@ -39,6 +39,8 @@ use schema::ensure_schema;
 pub(crate) const ACTIONS: &[&str] = &[
     "coven.automations.psyche.protected.prepare.v1",
     "coven.automations.psyche.protected.approve.v1",
+    "coven.automations.psyche.protected.expire.v1",
+    "coven.automations.psyche.protected.withdraw.v1",
     "coven.automations.psyche.protected.lookup.v1",
     "coven.automations.psyche.protected.reconcile.v1",
     "coven.automations.psyche.inspectMissionAttempt.v1",
@@ -160,7 +162,7 @@ pub(crate) fn execute(
             "Psyche bridge requires owner-local IPC.",
         ));
     }
-    if payload["profile"] == PROTECTED_PROFILE {
+    if payload["profile"] == PROTECTED_PROFILE || payload["profile"] == RECOVERABLE_PROFILE {
         return protected::execute(payload, conn).map_err(|e| {
             let (code, msg) = e
                 .downcast_ref::<Refused>()
@@ -222,6 +224,8 @@ enum HostOperation<'a> {
     NegotiateProtected,
     ProtectedStep,
     ProtectedLookup,
+    ProtectedClose,
+    ProtectedReserve,
     Events(&'a Value),
     Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
@@ -787,7 +791,7 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
         [key],
         |row| row.get(0),
     )?;
-    let protected = schema::generation(conn)? == schema::Generation::Protected && conn.query_row("SELECT EXISTS (SELECT 1 FROM automation_psyche_protected_requests_v1 WHERE adoption_key=?1)", [key], |r| r.get::<_,bool>(0))?;
+    let protected = matches!(schema::generation(conn)?,schema::Generation::Protected|schema::Generation::Recoverable) && conn.query_row("SELECT EXISTS (SELECT 1 FROM automation_psyche_protected_requests_v1 WHERE adoption_key=?1)", [key], |r| r.get::<_,bool>(0))?;
     if taken || protected {
         return Err(refused(
             ErrorCode::AdoptionReplayMismatch,
@@ -1045,7 +1049,7 @@ fn settle(
     key: &str,
     protected_digest: Option<&Value>,
 ) -> Result<()> {
-    protected::allow_settlement(conn, home, key, protected_digest)?;
+    let closure = protected::allow_settlement(conn, home, key, protected_digest)?;
     recovery::require_original_signer(conn, home, packet)?;
     let binding: AutomationExecutionBinding =
         serde_json::from_value(packet["executionBinding"].clone())?;
@@ -1093,9 +1097,18 @@ fn settle(
         sequence,
     )?;
     receipts::commit_authorized_receipt(conn, &receipt, &event, &sidecar, &adapter)?;
+    let stored_result = if let Some(closure) = closure {
+        let retained = receipts::read_authorized_receipt(conn, &id, &adapter)?
+            .context("authorized receipt missing")?;
+        let base = json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence});
+        protected::closure::attach(conn, home, key, &base, &closure, now)?;
+        json!({"result":result,"protectedClosureDigest":digest(&closure)?})
+    } else {
+        result.clone()
+    };
     conn.execute(
         "INSERT INTO automation_psyche_results_v1(adoption_key,receipt_id,result) VALUES(?1,?2,?3)",
-        params![key, id, serde_json::to_string(result)?],
+        params![key, id, serde_json::to_string(&stored_result)?],
     )?;
     Ok(())
 }
@@ -1143,9 +1156,19 @@ fn read_receipt(
     if produced < record.valid_from || record.valid_until.is_some_and(|end| produced >= end) {
         return Err(unavailable());
     }
-    let result: Value = serde_json::from_str(&result)?;
-    validate_result(packet, &result)?;
-    let result_digest = super::contract::canonical_json::sha256_digest(&result)?;
+    let stored: Value = serde_json::from_str(&result)?;
+    let commitment = stored.get("protectedClosureDigest");
+    let result = if commitment.is_some() {
+        ensure!(
+            stored.as_object().is_some_and(|o| o.len() == 2),
+            "invalid protected result"
+        );
+        &stored["result"]
+    } else {
+        &stored
+    };
+    validate_result(packet, result)?;
+    let result_digest = super::contract::canonical_json::sha256_digest(result)?;
     ensure!(
         serde_json::to_value(&retained.authority.execution_binding)? == packet["executionBinding"]
             && retained
@@ -1155,9 +1178,13 @@ fn read_receipt(
                 .is_some_and(|d| d.value.as_str() == result_digest),
         "receipt binding mismatch"
     );
-    Ok(Some(
-        json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence}),
-    ))
+    let mut base = json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence});
+    protected::closure::restore_receipt(conn, home, key, &mut base)?;
+    ensure!(
+        base.get("protectedClosure").map(|e| &e["closureDigest"]) == commitment,
+        "incomplete protected terminal evidence"
+    );
+    Ok(Some(base))
 }
 
 #[cfg(test)]

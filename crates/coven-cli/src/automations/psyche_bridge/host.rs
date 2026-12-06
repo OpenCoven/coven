@@ -81,12 +81,16 @@ impl Installed {
             .arg("automation");
         let mut event_query;
         match operation {
-            HostOperation::ProtectedStep | HostOperation::ProtectedLookup => {
+            HostOperation::ProtectedStep
+            | HostOperation::ProtectedLookup
+            | HostOperation::ProtectedClose
+            | HostOperation::ProtectedReserve => {
                 command
-                    .arg(if matches!(operation, HostOperation::ProtectedStep) {
-                        "protected-step"
-                    } else {
-                        "protected-lookup"
+                    .arg(match operation {
+                        HostOperation::ProtectedStep => "protected-step",
+                        HostOperation::ProtectedClose => "protected-close",
+                        HostOperation::ProtectedReserve => "protected-reserve-approval",
+                        _ => "protected-lookup",
                     })
                     .arg("--packet")
                     .arg(input.path());
@@ -335,7 +339,10 @@ fn finish(
     );
     if matches!(
         operation,
-        HostOperation::ProtectedStep | HostOperation::ProtectedLookup
+        HostOperation::ProtectedStep
+            | HostOperation::ProtectedLookup
+            | HostOperation::ProtectedClose
+            | HostOperation::ProtectedReserve
     ) {
         ensure!(status.success(), "protected operation refused");
         return Ok(response);

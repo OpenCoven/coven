@@ -437,11 +437,15 @@ impl<'a> TrustedAuthority<'a> {
         request: &AutomationAuthorityRequest,
         parent: Option<&Value>,
     ) -> Result<ThreadsDecision> {
-        use super::contract::psyche::{marker_scope, PROTECTED_PROFILE};
+        use super::contract::psyche::{marker_scope, PsycheRequest};
         let authority = definition
             .authority
             .as_ref()
             .context("missing marker authority")?;
+        let Some(PsycheRequest::Protected(marker)) = authority.psyche_request.as_ref() else {
+            anyhow::bail!("missing protected request");
+        };
+        let profile = marker.profile();
         let owner = owner_grants::authorize_scheduled_dispatch(
             self.conn,
             &definition.id,
@@ -492,9 +496,9 @@ impl<'a> TrustedAuthority<'a> {
         };
         let cwd = definition.cwd.as_deref().context("missing project")?;
         let envelope = AuthorityEnvelope {
-            descriptor_version: PROTECTED_PROFILE,
+            descriptor_version: profile,
             digest: descriptor_digest(
-                &json!({"profile":PROTECTED_PROFILE,"operation":"record-fixture-marker","capability":"state.mutate"}),
+                &json!({"profile":profile,"operation":"record-fixture-marker","capability":"state.mutate"}),
             ),
             capabilities: &["state.mutate"],
             side_effect: json!("fixture_evidence"),
@@ -518,10 +522,10 @@ impl<'a> TrustedAuthority<'a> {
         draft["request_id"] = json!(format!("protected-request:{}", request.adoption_key));
         let mut policy = inputs.policy_snapshot(self.conn, &self.timestamp(self.now))?;
         let manifest = descriptor_digest(
-            &json!({"profile":PROTECTED_PROFILE,"writableSurfaces":["owner_fixture_evidence_marker"]}),
+            &json!({"profile":profile,"writableSurfaces":["owner_fixture_evidence_marker"]}),
         );
         for object in [&mut draft["versions"], &mut policy] {
-            object["manifest"] = json!(PROTECTED_PROFILE);
+            object["manifest"] = json!(profile);
             object["manifest_digest"] = json!(format!("sha256:{manifest}"));
         }
         threads_decisions::decide_in(self.conn, self.coven_home, &draft, &policy, self.now)?

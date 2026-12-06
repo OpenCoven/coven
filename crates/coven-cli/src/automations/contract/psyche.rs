@@ -118,8 +118,19 @@ pub struct ProtectedRequest {
 enum ProtectedProfile {
     #[serde(rename = "coven.psyche.protected-step.v1")]
     ProtectedStep,
+    #[serde(rename = "coven.psyche.protected-step.v2")]
+    Recoverable,
 }
 
+impl ProtectedRequest {
+    pub(crate) fn profile(&self) -> &'static str {
+        match self.profile {
+            ProtectedProfile::ProtectedStep => PROTECTED_PROFILE,
+            ProtectedProfile::Recoverable => RECOVERABLE_PROFILE,
+        }
+    }
+}
+pub(crate) const RECOVERABLE_PROFILE: &str = "coven.psyche.protected-step.v2";
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 enum ProtectedOperation {
     #[serde(rename = "record-fixture-marker")]

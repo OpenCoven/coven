@@ -2,6 +2,7 @@
 use super::*;
 use crate::automations::{owner_grants, threads_decisions};
 
+pub(super) mod closure;
 const DOMAIN: &[u8] = b"opencoven:coven-psyche-protected-step:v1";
 pub(super) const DDL: &str = "
 CREATE TABLE IF NOT EXISTS automation_psyche_protected_identity_v1 (binding_digest TEXT PRIMARY KEY NOT NULL, binding TEXT NOT NULL);
@@ -33,6 +34,22 @@ enum Request {
     },
     #[serde(rename = "coven.automations.psyche.protected.approve.v1")]
     Approve {
+        profile: String,
+        adoption_key: AdoptionKey,
+        approval_ref: String,
+        scope_digest: String,
+        attempt_id: String,
+    },
+    #[serde(rename = "coven.automations.psyche.protected.expire.v1")]
+    Expire {
+        profile: String,
+        adoption_key: AdoptionKey,
+        approval_ref: String,
+        scope_digest: String,
+        attempt_id: String,
+    },
+    #[serde(rename = "coven.automations.psyche.protected.withdraw.v1")]
+    Withdraw {
         profile: String,
         adoption_key: AdoptionKey,
         approval_ref: String,
@@ -106,7 +123,8 @@ impl Record {
         if d.outcome != "requires_approval"
             || self.response["status"] != "pending"
             || packet["phase"] != "pending"
-            || packet["profile"] != PROTECTED_PROFILE
+            || (packet["profile"] != PROTECTED_PROFILE && packet["profile"] != RECOVERABLE_PROFILE)
+            || packet["profile"] != d.request["versions"]["manifest"]
             || packet["operation"] != "record-fixture-marker"
             || packet["invocationId"] != inv["invocationKey"]
             || packet["attemptId"] != inv["attemptId"]
@@ -128,18 +146,34 @@ impl Record {
     }
 }
 fn verify_signature(conn: &Connection, packet: &Value, parent: &Value) -> Result<()> {
+    verify_signed(conn, packet, parent, step_domain(packet)?, "issuedAt")
+}
+fn step_domain(packet: &Value) -> Result<&'static [u8]> {
+    match packet["profile"].as_str() {
+        Some(PROTECTED_PROFILE) => Ok(DOMAIN),
+        Some(RECOVERABLE_PROFILE) => Ok(b"opencoven:coven-psyche-protected-step:v2"),
+        _ => Err(mismatch()),
+    }
+}
+fn verify_signed(
+    conn: &Connection,
+    packet: &Value,
+    parent: &Value,
+    domain: &[u8],
+    time: &str,
+) -> Result<()> {
     let auth: AuthorityAuthentication = serde_json::from_value(packet["authentication"].clone())?;
     validate_integrity(
         packet,
         &serde_json::from_value(packet["integrity"].clone())?,
         &auth,
-        DOMAIN,
+        domain,
     )?;
     super::super::ed25519_trust::authenticate_authority_object(
         &authority_keys::trusted_keys(conn, AuthorityKeyRole::DispatchAuthority)?,
         &auth,
         &serde_json::from_value(parent["executionBinding"]["producer"].clone())?,
-        &serde_json::from_value(packet["issuedAt"].clone())?,
+        &serde_json::from_value(packet[time].clone())?,
     )?;
     Ok(())
 }
@@ -305,9 +339,19 @@ pub(super) fn parent_context(
     Ok(())
 }
 
-fn prepare(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
+fn prepare(
+    conn: &Connection,
+    home: &Path,
+    key: &str,
+    id: &str,
+    revision: u64,
+    profile: &str,
+) -> Result<Value> {
     if let Some(existing) = record(conn, key)? {
-        if existing.routine != id || existing.revision != revision {
+        if existing.routine != id
+            || existing.revision != revision
+            || (existing.parent.is_some() && existing.response["packet"]["profile"] != profile)
+        {
             return Err(mismatch());
         }
         return Ok(existing.response);
@@ -321,13 +365,28 @@ fn prepare(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     else {
         return Err(denied());
     };
+    if request.profile() != profile || (profile == RECOVERABLE_PROFILE && request.parent.is_none())
+    {
+        return Err(denied());
+    }
     let parent_key = request.parent.as_ref().map(AdoptionKey::as_str);
     let parent = parent_key
         .map(|parent| original(conn, home, parent))
         .transpose()?;
     if let Some(p) = &parent {
         parent_context(conn, home, &p["packet"]["executionBinding"], &definition)?;
-        fresh_host(home)?;
+        if profile == RECOVERABLE_PROFILE {
+            let host = host::Installed::prepare(home)?.exchange(
+                home,
+                &Value::Null,
+                HostOperation::NegotiateProtected,
+            )?;
+            if host["closeProfile"] != closure::CLOSE {
+                return Err(denied());
+            }
+        } else {
+            fresh_host(home)?;
+        }
     }
     let inv = parent.as_ref().map(|p| &p["packet"]["invocation"]);
     let uid = Uuid::new_v4().simple().to_string();
@@ -368,16 +427,20 @@ fn prepare(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
         let lane = text(&result["workers"][1], "assignmentDigest")?;
         let step = format!("step:{uid}");
         let scope = super::super::contract::canonical_json::sha256_digest(
-            &json!({"profile":PROTECTED_PROFILE,"operation":"record-fixture-marker",
+            &json!({"profile":profile,"operation":"record-fixture-marker",
             "attemptId":attempt,"graphId":graph,"laneId":lane,"stepId":step,"scopes":decided.request["scopes"]}),
         )?;
         let approval = format!("approval:{uid}");
         let event = threads_decisions::protected::request_event(conn, home, &decided, &approval)?;
-        let mut packet = json!({"profile":PROTECTED_PROFILE,"phase":"pending","producerInstance":p["packet"]["invocation"]["producerInstance"],
+        let mut packet = json!({"profile":profile,"phase":"pending","producerInstance":p["packet"]["invocation"]["producerInstance"],
             "invocationId":parent_key,"attemptId":attempt,"graphId":graph,"laneId":lane,"stepId":step,"operation":"record-fixture-marker",
             "scopeDigest":scope,"requestDigest":decided.request_digest.strip_prefix("sha256:").ok_or_else(mismatch)?,
             "approvalRef":approval,"decisionRef":null,"issuedAt":decided.decision["issued_at"],"expiresAt":decided.request["replay"]["expires_at"]});
-        authority.seal(&mut packet, DOMAIN)?;
+        let domain = step_domain(&packet)?;
+        authority.seal(&mut packet, domain)?;
+        if profile == RECOVERABLE_PROFILE {
+            closure::enroll(conn, home, &packet)?;
+        }
         (json!({"status":"pending","packet":packet}), event)
     } else {
         let proposal = threads_decisions::protected::proposal(conn, home, &decided)?;
@@ -414,10 +477,12 @@ fn approve(
     approval: &str,
     scope: &str,
     attempt: &str,
+    profile: &str,
 ) -> Result<Value> {
     let row = record(conn, key)?.ok_or_else(missing)?;
     let mut packet = row.response["packet"].clone();
-    if packet["approvalRef"] != approval
+    if packet["profile"] != profile
+        || packet["approvalRef"] != approval
         || packet["scopeDigest"] != scope
         || packet["attemptId"] != attempt
     {
@@ -463,11 +528,19 @@ fn approve(
             )
         })?;
     if !same_step(&packet, &observed)
-        || observed["status"] != "pending"
+        || !(observed["status"] == "pending"
+            || (profile == RECOVERABLE_PROFILE && observed["status"] == "reserved"))
         || observed.get("decisionRef") != Some(&Value::Null)
     {
         return Err(mismatch());
     }
+    if profile == RECOVERABLE_PROFILE {
+        closure::reserve(conn, home, key, &row)?;
+    }
+    // Reservation may cross the signed deadline while the installed host responds.
+    let now = Utc::now();
+    let decided =
+        threads_decisions::valid_at(conn, &row.decision_id, now)?.map_err(|_| denied())?;
     let bundle = threads_decisions::protected::consent(conn, home, &decided, &row.event, now)
         .map_err(|_| denied())?;
     packet["phase"] = json!("approved");
@@ -479,9 +552,13 @@ fn approve(
         )?
     ));
     packet["issuedAt"] = json!(now.millis_z());
-    TrustedAuthority::new(conn, home, now).seal(&mut packet, DOMAIN)?;
+    let domain = step_domain(&packet)?;
+    TrustedAuthority::new(conn, home, now).seal(&mut packet, domain)?;
     if packet["authentication"]["keyId"] != row.response["packet"]["authentication"]["keyId"] {
         return Err(denied());
+    }
+    if profile == RECOVERABLE_PROFILE {
+        closure::mark_issued(conn, home, key, &row)?;
     }
     conn.execute(
         "INSERT INTO automation_psyche_protected_approvals_v1 VALUES (?1,?2,?3,?4)",
@@ -541,10 +618,10 @@ pub(super) fn allow_settlement(
     home: &Path,
     parent: &str,
     host_digest: Option<&Value>,
-) -> Result<()> {
+) -> Result<Option<Value>> {
     let ordinary = || {
         if host_digest.is_none() {
-            Ok(())
+            Ok(None)
         } else {
             Err(refused(
                 ErrorCode::AmbiguousRetryForbidden,
@@ -552,7 +629,10 @@ pub(super) fn allow_settlement(
             ))
         }
     };
-    if schema::generation(conn)? != schema::Generation::Protected {
+    if !matches!(
+        schema::generation(conn)?,
+        schema::Generation::Protected | schema::Generation::Recoverable
+    ) {
         return ordinary();
     }
     let key = conn
@@ -571,9 +651,28 @@ pub(super) fn allow_settlement(
             "An owner-authorized protected step is still pending on this pair.",
         )
     };
-    let pending = record(conn, &key)?.ok_or_else(wait)?.response;
+    let row = record(conn, &key)?.ok_or_else(wait)?;
+    let pending = &row.response;
     if host_digest.and_then(Value::as_str) != Some(digest(&pending["packet"])?.as_str()) {
         return Err(mismatch());
+    }
+    let decision = closure::retained(conn, &key, &row)?;
+    if let Some(packet) = decision.as_ref().filter(|d| d["profile"] == closure::CLOSE) {
+        if approved_packet(conn, &key)?.is_some()
+            || threads_decisions::consumed(conn, &row.decision_id)?
+        {
+            return Err(mismatch());
+        }
+        let observed = host::Installed::prepare(home)?.exchange(
+            home,
+            &pending["packet"],
+            HostOperation::ProtectedLookup,
+        )?;
+        closure::check_ack(packet, &observed)?;
+        return Ok(Some(packet.clone()));
+    }
+    if pending["packet"]["profile"] == RECOVERABLE_PROFILE && decision.is_none() {
+        return Err(wait());
     }
     let approved = approved_packet(conn, &key)?.ok_or_else(wait)?;
     let observed = host::Installed::prepare(home)?
@@ -586,7 +685,7 @@ pub(super) fn allow_settlement(
     {
         return Err(wait());
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
@@ -601,30 +700,85 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     ensure_schema(&tx)?;
     tx.execute_batch(DDL)?;
+    if raw["profile"] == RECOVERABLE_PROFILE {
+        tx.execute_batch(closure::DDL)?;
+    }
     ensure!(
-        schema::generation(&tx)? == schema::Generation::Protected,
+        matches!(
+            schema::generation(&tx)?,
+            schema::Generation::Protected | schema::Generation::Recoverable
+        ),
         "protected schema unavailable"
     );
+    let closing = match &cmd {
+        Request::Expire {
+            profile,
+            adoption_key,
+            approval_ref,
+            scope_digest,
+            attempt_id,
+        } => Some((
+            "expired",
+            profile,
+            adoption_key,
+            approval_ref,
+            scope_digest,
+            attempt_id,
+        )),
+        Request::Withdraw {
+            profile,
+            adoption_key,
+            approval_ref,
+            scope_digest,
+            attempt_id,
+        } => Some((
+            "withdrawn",
+            profile,
+            adoption_key,
+            approval_ref,
+            scope_digest,
+            attempt_id,
+        )),
+        _ => None,
+    };
+    if let Some((kind, profile, key, approval, scope, attempt)) = closing {
+        if profile != RECOVERABLE_PROFILE {
+            return Err(denied());
+        }
+        let packet = closure::close(&tx, &home, key.as_str(), kind, approval, scope, attempt)?;
+        tx.commit()?;
+        crate::store::durable_barrier(conn)?;
+        let observed = host::Installed::prepare(&home)?.exchange(
+            &home,
+            &packet,
+            HostOperation::ProtectedClose,
+        )?;
+        closure::check_ack(&packet, &observed)?;
+        return Ok(json!({"status":"closed","packet":packet,"host":observed}));
+    }
     let (key, reconcile) = match &cmd {
+        Request::Expire { .. } | Request::Withdraw { .. } => unreachable!(),
         Request::Reconcile { adoption_key, .. } => (adoption_key.as_str().to_owned(), true),
         Request::Prepare { adoption_key, .. }
         | Request::Approve { adoption_key, .. }
         | Request::Lookup { adoption_key, .. } => (adoption_key.as_str().to_owned(), false),
     };
     let (profile, mut response, mut lookup) = match cmd {
+        Request::Expire { .. } | Request::Withdraw { .. } => unreachable!(),
         Request::Prepare {
             profile,
             adoption_key,
             automation_id,
             expected_revision,
         } => (
-            profile,
+            profile.clone(),
             prepare(
                 &tx,
                 &home,
                 adoption_key.as_str(),
                 &automation_id,
                 expected_revision,
+                &profile,
             )?,
             false,
         ),
@@ -635,7 +789,7 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
             scope_digest,
             attempt_id,
         } => (
-            profile,
+            profile.clone(),
             approve(
                 &tx,
                 &home,
@@ -643,6 +797,7 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
                 &approval_ref,
                 &scope_digest,
                 &attempt_id,
+                &profile,
             )?,
             false,
         ),
@@ -661,10 +816,35 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
             true,
         ),
     };
-    if profile != PROTECTED_PROFILE {
+    if (profile != PROTECTED_PROFILE && profile != RECOVERABLE_PROFILE)
+        || (response["packet"].is_object() && response["packet"]["profile"] != profile)
+    {
         return Err(denied());
     }
+    let row = record(&tx, &key)?.ok_or_else(missing)?;
+    let decision = closure::retained(&tx, &key, &row)?;
     let approved = approved_packet(&tx, &key)?;
+    if profile == RECOVERABLE_PROFILE && approved.is_some() && decision.is_none() {
+        return Err(mismatch());
+    }
+    if let Some(packet) = decision.as_ref().filter(|d| d["profile"] == closure::CLOSE) {
+        if approved.is_some() || threads_decisions::consumed(&tx, &row.decision_id)? {
+            return Err(mismatch());
+        }
+        tx.commit()?;
+        let endpoint = host::Installed::prepare(&home)?;
+        let observed = if reconcile {
+            endpoint.exchange(&home, packet, HostOperation::ProtectedClose)?
+        } else {
+            endpoint.exchange(
+                &home,
+                &row.response["packet"],
+                HostOperation::ProtectedLookup,
+            )?
+        };
+        closure::check_ack(packet, &observed)?;
+        return Ok(json!({"status":"closed","packet":packet,"host":observed}));
+    }
     if approved.is_some() && response["status"] == "pending" {
         lookup = true;
     }
@@ -684,6 +864,11 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
                 return Err(mismatch());
             }
             match observed["status"].as_str() {
+                Some("reserved")
+                    if decision.is_some() && observed.get("decisionRef") == Some(&Value::Null) =>
+                {
+                    Ok(())
+                }
                 Some("pending") if observed.get("decisionRef") == Some(&Value::Null) => Ok(()),
                 Some("applied")
                     if approved.as_ref().is_some_and(|a| {
@@ -696,7 +881,7 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
             }
         };
         verify(&observed)?;
-        if reconcile && observed["status"] == "pending" {
+        if reconcile && (observed["status"] == "pending" || observed["status"] == "reserved") {
             if let Some(consent) = &approved {
                 observed = deliver_consent(conn, &home, &endpoint, &key, consent).or_else(
                     |delivery_error| {
