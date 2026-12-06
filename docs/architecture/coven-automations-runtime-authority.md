@@ -10,7 +10,9 @@ that declare it, under the scoped read envelope only. The daemon launches
 that envelope only through `trusted_launch::prepare`, under the store gate
 ([gate proposal](coven-automations-scoped-read-gate-proposal.md)), so
 definitions may declare an `authority` block. The capability is not
-advertised, and containment is not certified (#858, #854).
+advertised, and containment is not certified (#858, #854). The tuple
+proposed for certification, and what its evidence does and does not claim,
+is in the [tuple proposal](coven-automations-scoped-read-tuple.md) (#1608).
 
 Tracks: #857 (dispatch authority, receipts), #1137 (familiar identity),
 OpenCoven/coven-runtimes#48 (terminal observations), #858 (certification)
@@ -428,7 +430,8 @@ unadvertised until slice 6.
    - Every operation runs under a `StoreGate`. `admit` checks P and records
      nothing. `commit` checks P again and records one immutable row, inside
      one `BEGIN IMMEDIATE` transaction. If a revocation commits first, the
-     result is withheld. A busy store also withholds it.
+     result is withheld. A busy store also withholds it. Settlement holds a
+     run with a withheld read for recovery (#1608).
    - At startup the daemon sweeps channel directories that a crash left
      behind.
    - Definition validation admits an `authority` block.
@@ -443,9 +446,12 @@ unadvertised until slice 6.
    a definition revision that is no longer current and active.
 
    A refusal before launch records its profile code on the occurrence.
-   Manual occurrences, including run-now and claimed manual ones, stay
-   refused until the Runtime Authority grant integration for
-   `occurrence.runNow.v1` lands. Settlement reads the terminal-observer keys
+   Manual occurrences of a routine that declares authority, including
+   run-now and claimed manual ones, stay refused until the Runtime Authority
+   grant integration for `occurrence.runNow.v1` lands. A mission's manual
+   occurrence has its own admitted path (#1313): its submit is the one-run
+   owner grant, and it dispatches under Runtime Authority through the trusted
+   adapter (see `coven-automations-missions.md`). Settlement reads the terminal-observer keys
    only when a Runtime Authority run is waiting, so a bad key record never
    stops ordinary settlement. It verifies terminal evidence with those keys,
    so a clean run settles from its own evidence with a signed receipt.

@@ -3,6 +3,7 @@ mod proposal_decision_origin;
 mod proposal_document;
 mod proposal_preflight;
 mod proposal_revision;
+mod window_recovery;
 #[cfg(test)]
 use crate::proposal_store::read_scheduler_cursor;
 use crate::proposal_store::{scheduler_candidate_batch, write_scheduler_cursor};
@@ -1169,7 +1170,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let id = path
                 .trim_start_matches("/familiars/")
                 .trim_end_matches("/edits");
-            apply_familiar_edits(coven_home, id, body)
+            apply_familiar_edits(coven_home, id, body, authority)
         }
         // The append-only ward_audit ledger for one familiar — where the
         // /edits write path persists its Gate 4 apply records (#414).
@@ -6158,6 +6159,7 @@ fn apply_familiar_edits(
     coven_home: &Path,
     familiar_id: &str,
     body: Option<&str>,
+    authority: RequestAuthority,
 ) -> Result<ApiResponse> {
     use crate::threads_clock::request_diagnostics::{checkpoint, Phase};
     use crate::ward;
@@ -6265,6 +6267,28 @@ fn apply_familiar_edits(
         .lock()
         .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
     checkpoint(Phase::LockAcquired);
+    let fresh_id = if let Some(reference) = payload.get("freshIntakeFor") {
+        if !authority.allows_ward_proposal_access() {
+            return api_error(
+                403,
+                "transport_forbidden",
+                "Fresh proposal intake requires owner-local IPC.",
+                None,
+            );
+        }
+        match window_recovery::fresh_intake(
+            coven_home,
+            familiar_id,
+            reference,
+            &edits,
+            &authorization,
+        )? {
+            window_recovery::FreshIntake::Stage(id) => Some(id),
+            window_recovery::FreshIntake::Respond(response) => return Ok(response),
+        }
+    } else {
+        None
+    };
     let workspace = crate::cockpit_sources::familiar_workspace(coven_home, familiar_id);
     let config = match ward::WardConfig::load(&workspace) {
         Ok(Some(config)) => config,
@@ -6533,11 +6557,14 @@ fn apply_familiar_edits(
         let staged = match crate::threads_gate::stage_coherence_proposal(
             &mut audit_reservation,
             coven_home,
-            familiar_id,
-            &workspace,
-            &config,
             &staged_edits,
-            &authorization,
+            crate::threads_gate::StagingProbeContext {
+                familiar_id,
+                workspace: &workspace,
+                config: &config,
+                authorization: &authorization,
+            },
+            fresh_id,
         ) {
             Ok(staged) => staged,
             Err(error) if crate::proposal_store::quota_failure(&error).is_some() => {
@@ -6580,6 +6607,10 @@ fn apply_familiar_edits(
     let apply_now = crate::threads_clock::now(coven_home)?;
     let admitted_config = serde_json::to_vec(&config)?;
     let mut final_routing_check = || {
+        anyhow::ensure!(
+            fresh_id.is_none(),
+            "fresh intake requires a scheduled veto window"
+        );
         pause_threads_final_commit_fixture(coven_home)?;
         let current_config = ward::WardConfig::load(&workspace)?
             .context("ordinary apply Ward configuration is unavailable")?;
@@ -6713,11 +6744,14 @@ fn apply_familiar_edits(
             let staged = crate::threads_gate::stage_coherence_proposal(
                 &mut audit_reservation,
                 coven_home,
-                familiar_id,
-                &workspace,
-                &config,
                 &staged_edits,
-                &authorization,
+                crate::threads_gate::StagingProbeContext {
+                    familiar_id,
+                    workspace: &workspace,
+                    config: &config,
+                    authorization: &authorization,
+                },
+                fresh_id,
             );
             let staged = match staged {
                 Ok(staged) => staged,
@@ -7734,6 +7768,21 @@ fn threads_proposals_response(
     };
 
     let pending_dir = coven_home.join("pending");
+    let recovery_store = store_path(coven_home);
+    let conn = recovery_store
+        .try_exists()?
+        .then(|| store::open_store(&recovery_store))
+        .transpose()?;
+    if let Some(conn) = &conn {
+        // Ordinary inspection of a live proposal must not wait behind a
+        // decision. Recheck all evidence under the write lock only on loss.
+        if !window_recovery::missing_windows(coven_home, conn, id)?.is_empty() {
+            let _guard = ward_write_audit_lock()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
+            window_recovery::restore_for_review(coven_home, conn, id)?;
+        }
+    }
     crate::proposal_store::reconcile_invalid_active_names(coven_home)?;
     let entries = match fs::read_dir(&pending_dir) {
         Ok(entries) => entries,
@@ -7903,6 +7952,12 @@ fn threads_proposals_response(
             "proposalRevision": document.revision()?,
             "probeSummary": probe_summary,
         });
+        if let Some(conn) = &conn {
+            if window_recovery::visibility_interrupted(conn, &proposal.id.to_string())? {
+                view["automaticSettlementBlockedReason"] =
+                    json!("proposal-window-visibility-interrupted");
+            }
+        }
         if let Some(reason) = probe_evidence_degraded {
             view.as_object_mut()
                 .expect("proposal view is always a JSON object")
@@ -8063,6 +8118,7 @@ fn proposal_decision_semantics(
     now: time::OffsetDateTime,
     expired: bool,
     superseded: bool,
+    owner_replacing_restored_window: bool,
 ) -> std::result::Result<ProposalDecisionSemantics, &'static str> {
     if expired {
         if decision != "reject" {
@@ -8132,9 +8188,10 @@ fn proposal_decision_semantics(
             coven_threads_core::ApprovalPath::AutoRegression { veto: Some(_) }
             | coven_threads_core::ApprovalPath::FamiliarCoherence { .. },
         ) => {
-            if scheduled
-                .veto_deadline()
-                .is_some_and(|deadline| now >= deadline)
+            if !(superseded && owner_replacing_restored_window)
+                && scheduled
+                    .veto_deadline()
+                    .is_some_and(|deadline| now >= deadline)
             {
                 return Err("proposal-veto-window-closed");
             }
@@ -8880,7 +8937,9 @@ fn decide_threads_proposal_inner(
             ("approve", "proposal_approved")
                 | ("reject", "proposal_rejected")
                 | ("reject", "proposal_vetoed")
-        );
+        ) && requested_replacement
+            .as_ref()
+            .is_none_or(|requested| terminal.replacement.as_ref() == Some(requested));
         cleanup_terminal_proposal_artifacts(coven_home, proposal_uuid)?;
         if !matches_request {
             return json_response(
@@ -8901,6 +8960,16 @@ fn decide_threads_proposal_inner(
                 "filesTouched": terminal.files_touched,
                 "idempotent": true,
             }),
+        );
+    }
+    if decision_actor == Some(OWNER_LOCAL_DECISION_ACTOR) && decision == "reject" {
+        window_recovery::restore_for_review(coven_home, &conn, Some(proposal_id))?;
+    }
+    let visibility_interrupted = window_recovery::visibility_interrupted(&conn, proposal_id)?;
+    if decision == "approve" && visibility_interrupted && decision_actor.is_some() {
+        return json_response(
+            409,
+            &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
         );
     }
     let mut effective_decision = decision;
@@ -9500,6 +9569,13 @@ fn decide_threads_proposal_inner(
     };
     let scheduled = document.scheduled();
     let pending = document.pending();
+    let claimed_at = durable_request
+        .as_ref()
+        .map(|request| request.claimed_at)
+        .unwrap_or(decision_now);
+    let restored_deadline = scheduled
+        .and_then(|s| s.veto_deadline())
+        .filter(|deadline| visibility_interrupted && claimed_at >= *deadline);
     if let Some(replacement) = replacement_intent.as_ref() {
         match validate_superseding_replacement(
             coven_home,
@@ -9507,6 +9583,7 @@ fn decide_threads_proposal_inner(
             &document,
             review_kind,
             replacement,
+            restored_deadline.map(|deadline| (deadline, claimed_at)),
         ) {
             Ok(()) => {}
             Err(why) => {
@@ -10036,12 +10113,10 @@ fn decide_threads_proposal_inner(
         scheduled,
         decision,
         note.as_deref(),
-        durable_request
-            .as_ref()
-            .map(|request| request.claimed_at)
-            .unwrap_or(decision_now),
+        claimed_at,
         expired,
         replacement_intent.is_some(),
+        visibility_interrupted && decision_origin.approver().is_some(),
     ) {
         Ok(semantics) => semantics,
         Err(reason) => {
@@ -10114,7 +10189,9 @@ fn decide_threads_proposal_inner(
             ("approve", "proposal_approved")
                 | ("reject", "proposal_rejected")
                 | ("reject", "proposal_vetoed")
-        );
+        ) && replacement_intent
+            .as_ref()
+            .is_none_or(|requested| terminal.replacement.as_ref() == Some(requested));
         audit_reservation.finish()?;
         release_terminal_proposal_reservations(&conn, proposal_uuid)?;
         claim.consume()?;
@@ -10537,7 +10614,7 @@ fn decide_threads_proposal_inner(
         // closure. Keep the terminal row canonical; coherence probe evidence
         // remains available in the decision response (approval details permit
         // additive fields and carry it durably there).
-        append_proposal_decision_audit(
+        append_proposal_decision_audit_with_evidence(
             &conn,
             ProposalDecisionAudit {
                 event_type: decision_semantics.rejection_event,
@@ -10552,6 +10629,8 @@ fn decide_threads_proposal_inner(
                 window_close: decision_semantics.window_close.as_ref(),
                 channel: pending.channel,
             },
+            None,
+            replacement_intent.as_ref(),
             decision_now,
         )?;
         audit_reservation.finish()?;
@@ -10608,6 +10687,16 @@ fn decide_threads_proposal_inner(
     };
     let auto_failure = revalidate_auto_regression(&conn, &config, &document).err();
     if let Some((reason, close_reason)) = identity_failure.or(auto_failure) {
+        if visibility_interrupted
+            && close_reason != coven_threads_core::WindowCloseReason::EvidenceDiverged
+        {
+            claim.restore_pending(&document)?;
+            audit_reservation.finish()?;
+            return json_response(
+                409,
+                &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+            );
+        }
         if scheduled.is_some() && applying_state.is_none() {
             let window_close = scheduled_rejection_window_close(
                 scheduled,
@@ -10691,6 +10780,19 @@ fn decide_threads_proposal_inner(
                 revalidate_scheduled_approval_policy(&config, scheduled).err()
             };
             if let Some(reason) = rejection {
+                if visibility_interrupted
+                    && matches!(
+                        reason,
+                        "proposal-evidence-replay-failed" | "proposal-live-approval-policy-invalid"
+                    )
+                {
+                    claim.restore_pending(&document)?;
+                    audit_reservation.finish()?;
+                    return json_response(
+                        409,
+                        &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+                    );
+                }
                 claim.preserve();
                 let close_reason = if reason == "proposal-evidence-diverged" {
                     coven_threads_core::WindowCloseReason::EvidenceDiverged
@@ -10737,6 +10839,16 @@ fn decide_threads_proposal_inner(
         }
     }
 
+    // Replay can establish a rejection. A matching replay cannot establish
+    // continuous visibility during file loss or authorize a recovered write.
+    if visibility_interrupted {
+        claim.restore_pending(&document)?;
+        audit_reservation.finish()?;
+        return json_response(
+            409,
+            &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+        );
+    }
     if !ward::supports_atomic_approved_writes() {
         return json_response(
             409,
@@ -11561,19 +11673,24 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         .lock()
         .map_err(|_| anyhow::anyhow!("threads proposal scheduler lock is poisoned"))?;
     checkpoint(Phase::SchedulerPassLockAcquired);
-    let deferred = {
+    let (deferred, mut completed) = {
         checkpoint(Phase::SchedulerAuditLockWait);
         let _audit_guard = ward_write_audit_lock()
             .lock()
             .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
         checkpoint(Phase::SchedulerAuditLockAcquired);
-        reconcile_scheduled_submission_reservations(coven_home)?
+        let deferred = reconcile_scheduled_submission_reservations(coven_home)?;
+        let conn = store::open_store(&store_path(coven_home))?;
+        window_recovery::restore_for_review(coven_home, &conn, None)?;
+        (
+            deferred,
+            window_recovery::settle_due_orphans(coven_home, &conn)?,
+        )
     };
     checkpoint(Phase::SchedulerReconcileReady);
     let candidates = scheduler_candidate_batch(coven_home)?;
     checkpoint(Phase::SchedulerCandidatesReady);
     let last_cursor = candidates.last().map(|(name, _)| name.clone());
-    let mut completed = 0;
     let now = crate::threads_clock::now(coven_home)?;
     for (name, path) in candidates {
         if deferred.paths.contains(&path) {
@@ -11624,6 +11741,12 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         checkpoint(Phase::SchedulerDocumentReady);
         let conn = store::open_store(&store_path(coven_home))?;
         checkpoint(Phase::SchedulerStoreReady);
+        if window_recovery::visibility_interrupted(&conn, &document.pending().id.to_string())?
+            && window_recovery::deadline_replay_matches(coven_home, &conn, &document, now)?
+                != Some(false)
+        {
+            continue;
+        }
         let mut rejection_only = false;
         if document.scheduled().is_some()
             || PendingReviewKind::from_stored_value(document.review_kind.as_deref()).is_some()
@@ -12141,6 +12264,7 @@ fn reconcile_scheduled_submission_reservations_with_conn(
                 document.auto_regression_evidence,
                 recovery.familiar_id(),
                 recovery.weave_hash(),
+                recovery.window_replay_body(&raw),
             ) {
                 reservation.release_if_unneeded()?;
                 if !recoverable_submission_append_failure(&error) {
@@ -12228,6 +12352,28 @@ fn ensure_proposal_window_opened_audit(
     )
 }
 
+fn committed_opening_detail(
+    classification: &coven_threads_core::ProposalClassification,
+    deadline: time::OffsetDateTime,
+    earliest_close: time::OffsetDateTime,
+) -> coven_threads_core::ProposalWindowAuditDetail {
+    coven_threads_core::ProposalWindowAuditDetail {
+        approval_path_label: classification.approval_path.display_label().to_string(),
+        deadline,
+        earliest_close,
+        evidence_replay_hash_hex: classification
+            .evidence_replay_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        affected_regions: classification
+            .affected_regions
+            .iter()
+            .map(|region| region.as_str().to_string())
+            .collect(),
+    }
+}
+
 fn ensure_proposal_window_opened_audit_with_conn(
     _coven_home: &Path,
     conn: &rusqlite::Connection,
@@ -12256,27 +12402,7 @@ fn ensure_proposal_window_opened_audit_with_conn(
         .iter()
         .map(|edit| edit.surface.as_str().to_string())
         .collect();
-    let detail = coven_threads_core::ProposalWindowAuditDetail {
-        approval_path_label: proposal
-            .classification()
-            .approval_path
-            .display_label()
-            .to_string(),
-        deadline,
-        earliest_close,
-        evidence_replay_hash_hex: proposal
-            .classification()
-            .evidence_replay_hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        affected_regions: proposal
-            .classification()
-            .affected_regions
-            .iter()
-            .map(|region| region.as_str().to_string())
-            .collect(),
-    };
+    let detail = committed_opening_detail(proposal.classification(), deadline, earliest_close);
     let detail = serde_json::to_string(&detail)?;
     let files_touched = serde_json::to_string(&targets)?;
     let submitted_at = pending
@@ -12763,23 +12889,8 @@ fn original_opened_window_proof(
         invalid_submission_authority(format!("original window time is invalid: {error}"))
     })?;
     let label = original.classification().approval_path.display_label();
-    let expected_detail = coven_threads_core::ProposalWindowAuditDetail {
-        approval_path_label: label.to_string(),
-        deadline,
-        earliest_close,
-        evidence_replay_hash_hex: original
-            .classification()
-            .evidence_replay_hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        affected_regions: original
-            .classification()
-            .affected_regions
-            .iter()
-            .map(|region| region.as_str().to_string())
-            .collect(),
-    };
+    let expected_detail =
+        committed_opening_detail(original.classification(), deadline, earliest_close);
     let detail: Value = serde_json::from_str(&opened.detail).map_err(|error| {
         invalid_submission_authority(format!("original window detail is invalid: {error}"))
     })?;
@@ -13063,6 +13174,31 @@ fn scheduled_submission_authority_inner(
             "scheduled proposal submission detail is invalid: {error}"
         ))
     })?;
+    if let Some(binding) = recorded_detail
+        .as_object_mut()
+        .and_then(|d| d.remove("windowReplayV1"))
+    {
+        if !binding
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || proposal.veto_deadline().is_none()
+        {
+            return Err(invalid_submission_authority(
+                "invalid window replay binding",
+            ));
+        }
+        let retained: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
+              WHERE r.proposal_id=?1 AND a.proposal_id=r.proposal_id AND a.event_type='proposal_submitted')",
+            [pending.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !retained {
+            return Err(invalid_submission_authority(
+                "missing bound window replay record",
+            ));
+        }
+    }
     if auto_regression_evidence.is_none()
         && !matches!(
             proposal.classification().approval_path,
@@ -14354,6 +14490,7 @@ fn verify_recoverable_apply_state(
 }
 
 struct ProposalTerminalAudit {
+    replacement: Option<ProposalReplacementIntent>,
     event_type: String,
     files_touched: Vec<String>,
     window_close: Option<coven_threads_core::ProposalWindowCloseAuditDetail>,
@@ -14400,6 +14537,25 @@ fn proposal_terminal_event(
         .context("loading proposal terminal audit event")?;
     row.map(|(event_type, files_touched, detail)| {
         Ok(ProposalTerminalAudit {
+            replacement: if event_type == "proposal_rejected" {
+                let detail: Option<Value> =
+                    detail.as_deref().map(serde_json::from_str).transpose()?;
+                match detail.as_ref().map(|d| {
+                    (
+                        d.get("replacementProposalId"),
+                        d.get("replacementProposalRevision"),
+                    )
+                }) {
+                    Some((Some(id), Some(revision))) => Some(ProposalReplacementIntent {
+                        proposal_id: serde_json::from_value(id.clone())?,
+                        proposal_revision: serde_json::from_value(revision.clone())?,
+                    }),
+                    None | Some((None, None)) => None,
+                    _ => anyhow::bail!("incomplete terminal replacement identity"),
+                }
+            } else {
+                None
+            },
             window_close: if event_type
                 == coven_threads_core::AuditEventType::ProposalRejected.tag()
             {
@@ -14522,6 +14678,7 @@ fn validate_superseding_replacement(
     current: &ProposalEnvelopeDocument,
     current_review_kind: PendingReviewKind,
     replacement: &ProposalReplacementIntent,
+    restored_window: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
 ) -> std::result::Result<(), &'static str> {
     if replacement.proposal_id == current.pending().id.0 {
         return Err("proposal-replacement-self-reference");
@@ -14568,6 +14725,30 @@ fn validate_superseding_replacement(
         return Err("proposal-replacement-revision-mismatch");
     }
     let replacement_staged_at = replacement_document.pending().staged_at;
+    if let Some((original_deadline, claimed_at)) = restored_window {
+        let id = replacement.proposal_id.to_string();
+        if replacement_staged_at < original_deadline
+            || replacement_document
+                .scheduled()
+                .and_then(|s| s.veto_deadline())
+                .is_none_or(|end| end <= claimed_at)
+            || !proposal_window_opened(conn, &id).map_err(|_| "proposal-replacement-ambiguous")?
+            || window_recovery::visibility_interrupted(conn, &id)
+                .map_err(|_| "proposal-replacement-ambiguous")?
+            || !matches!(
+                validate_proposal_submission_document(coven_home, conn, &replacement_document),
+                Ok(ScheduledSubmissionValidation::Verified)
+            )
+        {
+            return Err("proposal-replacement-fresh-window-required");
+        }
+        if window_recovery::deadline_replay_matches(coven_home, conn, current, claimed_at)
+            .map_err(|_| "proposal-replacement-replay-unavailable")?
+            != Some(true)
+        {
+            return Err("proposal-replacement-replay-unavailable");
+        }
+    }
     let current_staged_at = current.pending().staged_at;
     if replacement_staged_at == current_staged_at {
         return Err("proposal-replacement-ambiguous");
@@ -14943,7 +15124,7 @@ fn finalize_approved_proposal(
                 expected_bytes,
             )?;
         }
-        append_proposal_decision_audit_with_probe_summary(
+        append_proposal_decision_audit_with_evidence(
             conn,
             ProposalDecisionAudit {
                 event_type: coven_threads_core::AuditEventType::ProposalApproved,
@@ -14959,6 +15140,7 @@ fn finalize_approved_proposal(
                 channel: finalization.channel,
             },
             finalization.probe_summary,
+            None,
             finalization.decided_at,
         )?;
         Ok(())
@@ -14970,13 +15152,14 @@ fn append_proposal_decision_audit(
     audit: ProposalDecisionAudit<'_>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
-    append_proposal_decision_audit_with_probe_summary(conn, audit, None, now)
+    append_proposal_decision_audit_with_evidence(conn, audit, None, None, now)
 }
 
-fn append_proposal_decision_audit_with_probe_summary(
+fn append_proposal_decision_audit_with_evidence(
     conn: &rusqlite::Connection,
     audit: ProposalDecisionAudit<'_>,
     probe_summary: Option<&crate::ward_probes::ProbeSummary>,
+    replacement: Option<&ProposalReplacementIntent>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
     let terminal = matches!(
@@ -15031,7 +15214,12 @@ fn append_proposal_decision_audit_with_probe_summary(
         }
         coven_threads_core::AuditEventType::ProposalRejected
         | coven_threads_core::AuditEventType::ProposalVetoed => {
-            audit.window_close.map(serde_json::to_string).transpose()?
+            let mut detail = audit.window_close.map(serde_json::to_value).transpose()?;
+            if let (Some(detail), Some(replacement)) = (&mut detail, replacement) {
+                detail["replacementProposalId"] = json!(replacement.proposal_id);
+                detail["replacementProposalRevision"] = json!(replacement.proposal_revision);
+            }
+            detail.map(|value| value.to_string())
         }
         _ => None,
     };
@@ -15057,6 +15245,12 @@ fn append_proposal_decision_audit_with_probe_summary(
             ],
         )
         .context("appending proposal decision to ward_audit")?;
+        if terminal {
+            conn.execute(
+                "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+                [audit.proposal_id],
+            )?;
+        }
         Ok(())
     };
     if terminal {
@@ -39486,6 +39680,11 @@ tier = 0
             value["pending"]["id"] = json!(new_id);
             value["classification"]["proposal_id"] = json!(new_id);
             receipt["detail"]["classification"]["proposal_id"] = json!(new_id);
+            // This fixture copies the legacy audit-only proof into a fresh history.
+            receipt["detail"]
+                .as_object_mut()
+                .context("receipt detail")?
+                .remove("windowReplayV1");
             match change {
                 "valid" => {}
                 "receipt-missing" | "receipt-duplicate" | "opening-missing"
@@ -44613,6 +44812,7 @@ tier = 0
                         document.auto_regression_evidence,
                         binding.familiar_id(),
                         binding.weave_hash(),
+                        None,
                     )?;
                 }
                 let receipt_count = staged.receipts(home)?;

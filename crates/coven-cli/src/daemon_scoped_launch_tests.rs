@@ -37,12 +37,14 @@ fn stand_in(program: &Path, capture: &Path) {
              pwd -P > '{capture}/cwd'\n\
              ls -A > '{capture}/entries'\n\
              env | sed 's/=.*//' > '{capture}/environment'\n\
+             for n in 3 4 5 6 7 8 9; do if (: <&$n) 2>/dev/null || (: >&$n) 2>/dev/null; then echo $n; fi; done > '{capture}/fds'\n\
              touch '{capture}/started'\n\
              while [ ! -e '{capture}/release' ]; do sleep 0.05; done\n\
              if [ -e '{capture}/stream' ]; then cat '{capture}/stream'; fi\n"
         ),
     )
     .unwrap();
+    crate::automations::scoped_read::admission::pin_harness_for_test(program);
 }
 
 /// The text of each tool result in `output`, after the initialize reply.
@@ -136,6 +138,10 @@ fn a_scoped_read_launch_runs_under_the_store_gate_in_an_empty_folder() {
         .map(|name| (*name).to_owned())
         .collect();
     assert_eq!(names, expected);
+    // It inherited no descriptor but its standard streams: duplicating
+    // each of 3 to 9 fails (#1608). The shell's own descriptors sit at 10
+    // and above.
+    assert_eq!(fs::read_to_string(capture.join("fds")).unwrap(), "");
 
     // Both reads were committed, and at session end the channel and the
     // launch folder are gone.
@@ -258,11 +264,9 @@ fn a_launch_refused_after_consumption_records_its_profile_code() {
     assert_eq!(recorded, expected);
 }
 
-/// A scoped read run through the live runtime whose harness prints `stream`
-/// as its output after the test reads the granted note and the sibling
-/// through its channel. Returns once the session has ended and its terminal
-/// evidence is stored.
-fn scoped_run_ending_with(fixture: &Fixture, stream: &[String]) -> LiveSessionRuntime {
+/// The stand-in harness's capture folder, with the stand-in installed and
+/// `stream` as what it prints once released.
+fn capture_printing(fixture: &Fixture, stream: &[String]) -> PathBuf {
     let capture = fixture
         .program
         .parent()
@@ -276,12 +280,33 @@ fn scoped_run_ending_with(fixture: &Fixture, stream: &[String]) -> LiveSessionRu
         crate::automations::stream_observation::test_support::stream(stream),
     )
     .unwrap();
-    fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
-    fixture.schedule("notes");
-    let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
-        .with_scoped_harness(fixture.program.clone());
-    let (report, runtime) = fixture.dispatch_pass_with(runtime);
-    assert_eq!(report.dispatched.len(), 1, "{:?}", report.failed);
+    capture
+}
+
+/// Once the launched harness has started, reads the granted note and the
+/// sibling through its channel, as it would through the relay, releases it,
+/// and returns once the session has ended and its terminal evidence is
+/// stored.
+fn read_both_and_finish(fixture: &Fixture, capture: &Path) {
+    read_and_finish(
+        fixture,
+        capture,
+        |_| {},
+        |results| {
+            assert_eq!(results[0]["content"], GRANTED);
+            assert_eq!(results[1]["refusal"], "scope_missing");
+        },
+    );
+}
+
+/// The same channel lifecycle, with authority changed before the reads and
+/// the caller checking the resulting replies.
+fn read_and_finish(
+    fixture: &Fixture,
+    capture: &Path,
+    before_reads: impl FnOnce(&Fixture),
+    check: impl FnOnce(&[Value]),
+) {
     wait_for("the harness to start", || capture.join("started").exists());
     let args = fs::read_to_string(capture.join("args")).unwrap();
     let args: Vec<&str> = args.lines().collect();
@@ -292,6 +317,7 @@ fn scoped_run_ending_with(fixture: &Fixture, stream: &[String]) -> LiveSessionRu
         .unwrap();
     let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
     let server = &config["mcpServers"]["coven"];
+    before_reads(fixture);
     let mut input = Vec::new();
     for message in [
         json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize",
@@ -312,9 +338,7 @@ fn scoped_run_ending_with(fixture: &Fixture, stream: &[String]) -> LiveSessionRu
         &mut output,
     )
     .expect("the relay runs");
-    let results = tool_results(&output);
-    assert_eq!(results[0]["content"], GRANTED);
-    assert_eq!(results[1]["refusal"], "scope_missing");
+    check(&tool_results(&output));
     fs::write(capture.join("release"), "").unwrap();
     wait_for("the session's terminal evidence", || {
         fixture
@@ -327,6 +351,40 @@ fn scoped_run_ending_with(fixture: &Fixture, stream: &[String]) -> LiveSessionRu
             )
             .is_ok_and(|stored| stored == 1)
     });
+}
+
+/// A scoped read run through the live runtime whose harness prints `stream`
+/// as its output after the test reads the granted note and the sibling
+/// through its channel. Returns once the session has ended and its terminal
+/// evidence is stored.
+fn scoped_run_ending_with(fixture: &Fixture, stream: &[String]) -> LiveSessionRuntime {
+    scoped_run(
+        fixture,
+        stream,
+        |_| {},
+        |results| {
+            assert_eq!(results[0]["content"], GRANTED);
+            assert_eq!(results[1]["refusal"], "scope_missing");
+        },
+    )
+}
+
+/// [`scoped_run_ending_with`], with `before_reads` run once the harness has
+/// started and before the reads, and `check` given the reads' results.
+fn scoped_run(
+    fixture: &Fixture,
+    stream: &[String],
+    before_reads: impl FnOnce(&Fixture),
+    check: impl FnOnce(&[Value]),
+) -> LiveSessionRuntime {
+    let capture = capture_printing(fixture, stream);
+    fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
+    fixture.schedule("notes");
+    let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
+        .with_scoped_harness(fixture.program.clone());
+    let (report, runtime) = fixture.dispatch_pass_with(runtime);
+    assert_eq!(report.dispatched.len(), 1, "{:?}", report.failed);
+    read_and_finish(fixture, &capture, before_reads, check);
     runtime
 }
 
@@ -539,6 +597,310 @@ fn a_malformed_scoped_read_row_holds_its_run_and_settlement_goes_on() {
                 .as_deref()
                 .is_some_and(|reason| reason.contains("scoped read commitments do not reconcile")),
             "{reason:?}"
+        );
+        drop(runtime);
+    }
+}
+
+/// A mission (#1313) submitted on the live runtime with `r0-read.2` and one
+/// scope, whose harness prints `stream` after reading the granted note and
+/// the sibling. Returns once its session has ended and its terminal evidence
+/// is stored, with the mission's id.
+fn mission_ending_with(fixture: &Fixture, stream: &[String]) -> (LiveSessionRuntime, String) {
+    use crate::automations::missions::{self, MissionExecution};
+    let capture = capture_printing(fixture, stream);
+    let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
+        .with_scoped_harness(fixture.program.clone());
+    let now = chrono::DurationRound::duration_trunc(
+        chrono::Utc::now(),
+        chrono::TimeDelta::milliseconds(1),
+    )
+    .unwrap();
+    let head = fixture.home.head();
+    let key = "adopt:mission:live";
+    let answer = missions::execute_mission_submit(
+        &fixture.home.conn,
+        &runtime,
+        crate::automations::owner_grants::CommandAuthority::OwnerLocal,
+        json!({
+            "action": missions::SUBMIT_ACTION,
+            "adoptionKey": key,
+            "familiar": { "rootId": head.root.root_id, "revisionId": head.head.revision_id },
+            "envelope": missions::advertised_envelopes()[0].clone(),
+            "project": { "cwd": fixture.project_text() },
+            "scopes": [scope("notes/today.md", false)],
+            "task": { "statement": "Summarize the notes.", "prompt": "Summarise the notes." },
+            "limits": { "timeoutMinutes": 10 },
+            "validUntil": (now + chrono::TimeDelta::minutes(10))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        }),
+        now,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            answer,
+            MissionExecution::Success {
+                replayed: false,
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+    let mission_id = missions::mission_id_for(key);
+    let view = missions::mission_view(&fixture.home.conn, &mission_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view["state"], "running", "{view:#}");
+    read_both_and_finish(fixture, &capture);
+    (runtime, mission_id)
+}
+
+fn mission_view(fixture: &Fixture, mission_id: &str) -> Value {
+    crate::automations::missions::mission_view(&fixture.home.conn, mission_id)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn a_mission_launches_under_the_store_gate_and_settles_from_its_evidence() {
+    use crate::automations::stream_observation::test_support::scoped_read_run_calling;
+    let fixture = Fixture::new();
+    // The harness reports what the run used on its result event.
+    let mut stream = scoped_read_run_calling(2);
+    let report = "# Résumé\n\nThe granted note says “café”.\n";
+    *stream.last_mut().unwrap() = json!({
+        "type": "result", "subtype": "success", "is_error": false, "result": report,
+        "total_cost_usd": 0.0042,
+        "usage": { "input_tokens": 1500, "output_tokens": 120,
+                   "cache_read_input_tokens": 900, "cache_creation_input_tokens": 60 },
+    })
+    .to_string();
+    let (runtime, mission_id) = mission_ending_with(&fixture, &stream);
+    let settled =
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+            .unwrap();
+    assert_eq!(
+        settled.succeeded,
+        1,
+        "{settled:?}: {:?}",
+        run_state(&fixture)
+    );
+
+    let view = mission_view(&fixture, &mission_id);
+    assert_eq!(
+        (view["state"].as_str(), view["terminal"].as_bool()),
+        (Some("completed"), Some(true)),
+        "{view:#}"
+    );
+    let result = &view["result"];
+    assert_eq!(result["outcome"], "completed");
+    assert_eq!(result["observation"], "complete");
+    assert_eq!(
+        result["usage"],
+        json!({ "source": "harness_result_event", "inputTokens": 1500, "outputTokens": 120,
+                "cacheReadTokens": 900, "cacheWriteTokens": 60, "costUsd": 0.0042 })
+    );
+    let digest = crate::automations::contract::canonical_json::sha256_hex(
+        &crate::automations::contract::canonical_json::canonicalize(&json!(report)).unwrap(),
+    );
+    assert_eq!(result["resultDigest"]["value"], digest);
+    let artifacts = result["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 1, "{result:#}");
+    assert_eq!(artifacts[0]["kind"], "report");
+    assert_eq!(artifacts[0]["mediaType"], "text/markdown");
+    assert_eq!(artifacts[0]["bytes"], report.len());
+    assert_eq!(artifacts[0]["digest"]["value"], digest);
+    use crate::automations::missions::{execute_mission_report, MissionExecution};
+    use crate::automations::owner_grants::CommandAuthority;
+    let request =
+        json!({"missionId":mission_id, "expectedPrincipalId":view["principal"]["principalId"]});
+    let fetch = |payload: &Value| {
+        execute_mission_report(&fixture.home.conn, CommandAuthority::OwnerLocal, payload).unwrap()
+    };
+    let MissionExecution::Success {
+        payload: opened, ..
+    } = fetch(&request)
+    else {
+        panic!("report unavailable")
+    };
+    assert_eq!(opened["content"], report);
+    assert_eq!(opened["artifact"], artifacts[0]);
+    let mut wrong_owner = request.clone();
+    wrong_owner["expectedPrincipalId"] =
+        json!("principal:coven-local-owner:ffffffffffffffffffffffffffffffff");
+    assert!(matches!(fetch(&wrong_owner), MissionExecution::Rejected(_)));
+
+    let session = artifacts[0]["ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("session:")
+        .unwrap()
+        .strip_suffix(":result")
+        .unwrap();
+    assert!(
+        fixture
+            .home
+            .conn
+            .execute(
+                "DELETE FROM events WHERE session_id = ?1 AND kind = 'output'",
+                [session]
+            )
+            .unwrap()
+            > 0
+    );
+    let MissionExecution::Rejected(error) = fetch(&request) else {
+        panic!("expired report was disclosed")
+    };
+    assert_eq!(serde_json::to_value(error).unwrap()["code"], "NOT_FOUND");
+    drop(runtime);
+}
+
+#[test]
+fn a_mission_whose_harness_reports_an_error_fails_with_the_usage_it_reports() {
+    use crate::automations::stream_observation::test_support::scoped_read_run_calling;
+    let fixture = Fixture::new();
+    // The model refused the harness's key, and the harness still exits 0.
+    let mut stream = scoped_read_run_calling(2);
+    *stream.last_mut().unwrap() = json!({
+        "type": "result", "subtype": "success", "is_error": true,
+        "result": "Failed to authenticate. API Error: 401",
+        "total_cost_usd": 0.0,
+        "usage": { "input_tokens": 7, "output_tokens": 0,
+                   "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0 },
+    })
+    .to_string();
+    let (runtime, mission_id) = mission_ending_with(&fixture, &stream);
+    crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+        .unwrap();
+
+    let view = mission_view(&fixture, &mission_id);
+    assert_eq!(
+        (
+            view["state"].as_str(),
+            view["reason"].as_str(),
+            view["terminal"].as_bool()
+        ),
+        (Some("failed"), Some("harness_failed"), Some(true)),
+        "{view:#}"
+    );
+    let result = &view["result"];
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(
+        result["usage"],
+        json!({ "source": "harness_result_event", "inputTokens": 7, "outputTokens": 0,
+                "cacheReadTokens": 0, "cacheWriteTokens": 0, "costUsd": 0.0 })
+    );
+    assert_eq!(result["artifacts"], json!([]), "{result:#}");
+    assert!(result.get("resultDigest").is_none(), "{result:#}");
+    drop(runtime);
+}
+
+#[test]
+fn a_mission_cancel_after_its_conclusive_completion_loses_to_it() {
+    use crate::automations::missions::{self, MissionExecution};
+    let fixture = Fixture::new();
+    let (runtime, mission_id) = mission_ending_with(&fixture, &two_reads());
+    // The harness has finished and its complete evidence is stored, but no
+    // settlement pass has run yet when the owner cancels.
+    let answer = missions::execute_mission_cancel(
+        &fixture.home.conn,
+        &runtime,
+        crate::automations::owner_grants::CommandAuthority::OwnerLocal,
+        json!({ "action": missions::CANCEL_ACTION, "adoptionKey": "adopt:mission-cancel:late",
+                "missionId": mission_id }),
+        chrono::Utc::now(),
+    )
+    .unwrap();
+    let MissionExecution::Rejected(error) = answer else {
+        panic!("the cancel won: {answer:?}");
+    };
+    let error = serde_json::to_value(error).unwrap();
+    assert_eq!(error["code"], "ILLEGAL_TRANSITION");
+    let view = &error["details"]["mission"];
+    assert_eq!(view["state"], "completed", "{view:#}");
+    assert_eq!(view["cancellation"]["outcome"], "lost_to_completion");
+    // The harness reported no usage, so none is claimed.
+    assert_eq!(view["result"]["usage"], Value::Null);
+    assert_eq!(view["result"]["observation"], "complete");
+    assert_eq!(mission_view(&fixture, &mission_id), *view);
+    drop(runtime);
+}
+
+/// Authority withdrawn or expired while the harness runs, before it reads
+/// (#1608, work breakdown 4). The gate withholds the read and stops the
+/// service, no byte of the note reaches the harness, and settlement holds
+/// the run for recovery: the harness's stream claims both reads, and the
+/// authority a success would rest on is gone.
+#[test]
+fn a_run_whose_authority_ends_while_it_runs_reads_nothing_and_never_succeeds() {
+    type End = (&'static str, fn(&Fixture));
+    let ends: [End; 3] = [
+        ("familiar revision revoked", |fixture| {
+            fixture
+                .home
+                .conn
+                .execute(
+                    "UPDATE familiar_ledger_revisions
+                     SET status = 'revoked', revoked_at = '2026-10-30T00:00:00.000Z',
+                         revocation_reason = 'compromised'",
+                    [],
+                )
+                .unwrap();
+        }),
+        ("definition paused", |fixture| {
+            fixture
+                .home
+                .conn
+                .execute(
+                    "UPDATE automation_definitions SET lifecycle_state = 'paused'",
+                    [],
+                )
+                .unwrap();
+        }),
+        ("run timed out", |fixture| {
+            let past = (chrono::Utc::now() - chrono::TimeDelta::seconds(1))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            fixture
+                .home
+                .conn
+                .execute("UPDATE automation_runs SET timeout_at = ?1", [past])
+                .unwrap();
+        }),
+    ];
+    for (name, end) in ends {
+        let fixture = Fixture::new();
+        let runtime = scoped_run(&fixture, &two_reads(), end, |results| {
+            assert_eq!(results.len(), 1, "{name}: the service stops: {results:?}");
+            assert!(
+                results[0]["refusal"].is_string() && results[0].get("content").is_none(),
+                "{name}: {results:?}"
+            );
+        });
+        let served: i64 = fixture
+            .home
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_scoped_read_commitments WHERE outcome = 'served'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(served, 0, "{name}: nothing was authorized");
+        let report = crate::automations::runner::settle_finished_runs(
+            &fixture.home.conn,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let (status, receipt, reason) = run_state(&fixture);
+        assert_eq!(report.succeeded, 0, "{name}: {report:?}");
+        assert_eq!(status, "running", "{name}: held, not settled");
+        assert!(receipt.is_none(), "{name}: no receipt");
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("a scoped read was withheld")),
+            "{name}: {reason:?}"
         );
         drop(runtime);
     }

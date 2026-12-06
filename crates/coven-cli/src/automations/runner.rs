@@ -63,6 +63,8 @@ const RUNTIME_TERMINAL_EVIDENCE_LATE_REASON: &str =
     "verified runtime terminal evidence arrived after the recovery hold; operator recovery required";
 const SCOPED_READ_UNRECONCILED_REASON: &str =
     "scoped read commitments do not reconcile with the channel's operations; recovery required";
+const SCOPED_READ_WITHHELD_REASON: &str =
+    "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required";
 
 pub(crate) fn containment_receipt_path(coven_home: &Path, session_id: &str) -> PathBuf {
     coven_home
@@ -356,7 +358,7 @@ struct PersistLaunchContext<'a> {
 
 /// How a Runtime Authority refusal before launch begins, so dispatch can
 /// record its code on the occurrence.
-const AUTHORITY_REFUSAL_PREFIX: &str = "automation authority refused dispatch: ";
+pub(crate) const AUTHORITY_REFUSAL_PREFIX: &str = "automation authority refused dispatch: ";
 
 fn authority_refusal(error: &AuthorityProfileError) -> String {
     format!("{AUTHORITY_REFUSAL_PREFIX}{}", error.code().as_str())
@@ -543,6 +545,7 @@ fn persist_launch_with_clock(
         occurrence_id,
         definition,
         existing_run.then_some(run_id),
+        context.authority,
     )?;
     let overlapping_run: bool = transaction
         .query_row(
@@ -1340,6 +1343,11 @@ fn dispatch_occurrence_with_clock(
     now: DateTime<Utc>,
     control: &mut DispatchControl<'_>,
 ) -> Result<DispatchAttempt, String> {
+    if definition.declares_psyche_action() {
+        return Err(
+            "Psyche dispatch requires an owner-local negotiated bridge invocation".to_owned(),
+        );
+    }
     let run_id =
         current_run_id_for_occurrence(conn, occurrence_id)?.unwrap_or_else(|| fresh_id("run"));
     let launch = build_session_launch(definition, cwd)?;
@@ -2065,6 +2073,7 @@ fn ensure_dispatch_definition_pin(
     occurrence_id: &str,
     definition: &RoutineDefinition,
     existing_run_id: Option<&str>,
+    authority: AutomationAuthorityMode<'_>,
 ) -> Result<(), String> {
     let (automation_id, automation_revision, occurrence_digest): (String, i64, Option<String>) =
         conn.query_row(
@@ -2134,9 +2143,16 @@ fn ensure_dispatch_definition_pin(
         }
         return Ok(());
     }
-    let Some(current) =
-        super::store::get_definition(conn, &automation_id).map_err(|error| format!("{error:#}"))?
-    else {
+    // A mission's internal definition is absent to every routine read: only
+    // Runtime Authority, under the trusted adapter its submit grants,
+    // dispatches it.
+    let current = match authority {
+        AutomationAuthorityMode::RuntimeAuthority(_) => {
+            super::store::get_dispatch_definition(conn, &automation_id)
+        }
+        AutomationAuthorityMode::BaseV1 => super::store::get_definition(conn, &automation_id),
+    };
+    let Some(current) = current.map_err(|error| format!("{error:#}"))? else {
         return Err(format!(
             "routine `{automation_id}` vanished after occurrence fencing"
         ));
@@ -2244,6 +2260,82 @@ pub(crate) fn dispatch_manual_occurrence(
                 ));
             }
             Err(error)
+        }
+    }
+}
+
+/// What a mission's occurrence records when its dispatch refused before
+/// runtime ownership, so nothing was launched; a Runtime Authority refusal
+/// follows it with its profile code.
+pub(crate) const BEFORE_OWNERSHIP_REASON: &str = "dispatch failed before runtime ownership";
+
+/// Dispatches a mission's claimed manual occurrence on `clock`, under Runtime
+/// Authority, through the trusted adapter, whose grant is the mission's submit
+/// (#857). The caller has already run the decision-free preflight. An adapter
+/// refusal rolls back with the launch transaction, so it leaves no decision. A
+/// dispatch that refuses before runtime ownership settles the occurrence
+/// failed, recording a Runtime Authority refusal under its profile code and
+/// any other reason only as a failure before ownership, as the daemon's
+/// dispatch does. The refusal is settled when it happened, on `clock`.
+pub(crate) fn dispatch_mission_occurrence(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    definition: &RoutineDefinition,
+    occurrence_id: &str,
+    clock: &mut dyn FnMut() -> DateTime<Utc>,
+) -> Result<RunOutcome, String> {
+    let error = match dispatch_mission_attempt(conn, runtime, definition, occurrence_id, clock) {
+        Ok(outcome) => return Ok(outcome),
+        Err(error) => error,
+    };
+    let recorded = if error.starts_with(AUTHORITY_REFUSAL_PREFIX) {
+        format!("{BEFORE_OWNERSHIP_REASON}: {error}")
+    } else {
+        BEFORE_OWNERSHIP_REASON.to_owned()
+    };
+    if !settle_occurrence(conn, occurrence_id, "failed", Some(&recorded), clock())? {
+        return Err(format!(
+            "{error}; mission occurrence changed before rejection settlement"
+        ));
+    }
+    Err(error)
+}
+
+fn dispatch_mission_attempt(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    definition: &RoutineDefinition,
+    occurrence_id: &str,
+    clock: &mut dyn FnMut() -> DateTime<Utc>,
+) -> Result<RunOutcome, String> {
+    let cwd = definition
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .ok_or_else(|| "mission has no project directory".to_string())?;
+    let now = clock();
+    let home = prepare_runtime_authority(conn, now)?;
+    let trusted = super::trusted_authority::TrustedAuthority::new(conn, &home, now);
+    let cancelled = || false;
+    let mut control = DispatchControl {
+        clock,
+        cancelled: &cancelled,
+        authority: AutomationAuthorityMode::RuntimeAuthority(&trusted),
+        scheduler_fence: None,
+    };
+    match dispatch_occurrence_with_clock(
+        conn,
+        runtime,
+        definition,
+        occurrence_id,
+        cwd,
+        now,
+        &mut control,
+    )? {
+        DispatchAttempt::Completed(outcome) => Ok(outcome),
+        DispatchAttempt::Deferred => {
+            Err("mission dispatch was deferred before runtime ownership".to_string())
         }
     }
 }
@@ -4697,8 +4789,8 @@ fn consume_runtime_terminal_evidence(
             // authorized and what the channel did reconcile, whatever the
             // evidence says (#1606). This comes before the late check, which
             // the hold itself trips, so a held run keeps saying why.
-            if !scoped_reads_reconciled(conn, &binding, &attempt_id)? {
-                return Ok(EvidenceConsumption::Held(SCOPED_READ_UNRECONCILED_REASON));
+            if let Some(reason) = scoped_reads_unsettled(conn, &binding, &attempt_id)? {
+                return Ok(EvidenceConsumption::Held(reason));
             }
             if !matches!(occurrence_state, Some("claimed" | "running")) {
                 return Ok(EvidenceConsumption::Held(
@@ -4741,21 +4833,27 @@ fn consume_runtime_terminal_evidence(
 
 /// Whether `binding`'s attempt either runs no scoped read service, or its
 /// scoped read commitments and close reconcile.
-fn scoped_reads_reconciled(
+fn scoped_reads_unsettled(
     conn: &Connection,
     binding: &AutomationExecutionBinding,
     attempt_id: &str,
-) -> Result<bool, String> {
+) -> Result<Option<&'static str>, String> {
+    use super::scoped_read_settlement::{reconcile, Discrepancy};
     let scoped = super::runtime_envelope::by_descriptor_digest(
         binding.runtime.descriptor_digest.value.as_str(),
     )
     .is_some_and(|envelope| envelope.service.is_some());
     if !scoped {
-        return Ok(true);
+        return Ok(None);
     }
-    super::scoped_read_settlement::reconcile(conn, attempt_id, None)
-        .map(|reconciled| reconciled.is_ok())
-        .map_err(|error| format!("failed to reconcile scoped read commitments: {error:#}"))
+    match reconcile(conn, attempt_id, None) {
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(Discrepancy::OperationWithheld)) => Ok(Some(SCOPED_READ_WITHHELD_REASON)),
+        Ok(Err(_)) => Ok(Some(SCOPED_READ_UNRECONCILED_REASON)),
+        Err(error) => Err(format!(
+            "failed to reconcile scoped read commitments: {error:#}"
+        )),
+    }
 }
 
 struct TerminalEvidenceSettlement<'a> {
@@ -13520,5 +13618,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decided, 0, "no decision is made or consumed for it");
+    }
+
+    /// A mission's internal definition is absent to every routine read, so
+    /// only Runtime Authority, whose trusted adapter its submit grants,
+    /// dispatches it. The ambient path finds no definition to pin.
+    #[cfg(unix)]
+    #[test]
+    fn only_runtime_authority_pins_a_mission_definition() {
+        use crate::automations::missions;
+        use crate::automations::trusted_launch::test_support::{scope, Fixture};
+        let fixture = Fixture::new();
+        let conn = &fixture.home.conn;
+        let head = fixture.home.head();
+        let at = Utc::now();
+        missions::execute_mission_submit(
+            conn,
+            &crate::api::NoopSessionRuntime,
+            crate::automations::owner_grants::CommandAuthority::OwnerLocal,
+            json!({
+                "action": missions::SUBMIT_ACTION,
+                "adoptionKey": "adopt:mission:ambient",
+                "familiar": { "rootId": head.root.root_id, "revisionId": head.head.revision_id },
+                "envelope": missions::advertised_envelopes()[0].clone(),
+                "project": { "cwd": fixture.project_text() },
+                "scopes": [scope("notes/today.md", false)],
+                "task": { "statement": "Summarize.", "prompt": "Summarize the notes." },
+                "limits": { "timeoutMinutes": 10 },
+                "validUntil": (at + chrono::Duration::minutes(10)).millis_z(),
+            }),
+            at,
+        )
+        .unwrap();
+        let (occurrence_id, definition_json): (String, String) = conn
+            .query_row(
+                "SELECT mission.occurrence_id, definition.definition_json
+                 FROM automation_missions AS mission
+                 JOIN automation_definitions AS definition
+                   ON definition.id = mission.automation_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let definition: RoutineDefinition = serde_json::from_str(&definition_json).unwrap();
+        let refusal = ensure_dispatch_definition_pin(
+            conn,
+            &occurrence_id,
+            &definition,
+            None,
+            AutomationAuthorityMode::BaseV1,
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains("vanished after occurrence fencing"),
+            "{refusal}"
+        );
+        let trusted = crate::automations::trusted_authority::TrustedAuthority::new(
+            conn,
+            fixture.home.path(),
+            at,
+        );
+        ensure_dispatch_definition_pin(
+            conn,
+            &occurrence_id,
+            &definition,
+            None,
+            AutomationAuthorityMode::RuntimeAuthority(&trusted),
+        )
+        .unwrap();
     }
 }

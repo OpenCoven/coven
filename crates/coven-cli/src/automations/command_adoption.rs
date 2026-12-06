@@ -18,6 +18,29 @@ use super::definition::RoutineDefinition;
 
 const DEFINITION_VALIDATION_FAILED_MESSAGE: &str = "automation definition failed validation";
 
+/// Internal cancellation keys share the command ledger with public keys.
+/// Reject them before any public command can reserve or adopt even a refusal:
+/// mission projections trust `mc:`/`mr:`, and delegated stops require `rc:`.
+pub(crate) fn reserved_adoption_key_error(key: &str) -> Option<ErrorEnvelope> {
+    ["mc:", "mr:", "rc:"]
+        .into_iter()
+        .find(|prefix| key.trim().starts_with(prefix))
+        .map(|prefix| {
+            protocol_error(
+                ErrorCode::ValidationFailed,
+                format!(
+                    "adoption keys beginning `{prefix}` are reserved for internal cancellations"
+                ),
+            )
+        })
+}
+
+pub(crate) fn reserved_request_adoption_key_error(body: &Value) -> Option<ErrorEnvelope> {
+    body.get("adoptionKey")
+        .and_then(Value::as_str)
+        .and_then(reserved_adoption_key_error)
+}
+
 pub const AUTOMATION_COMMAND_ADOPTIONS_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS automation_command_reservations (
         adoption_key TEXT PRIMARY KEY NOT NULL,
@@ -312,6 +335,9 @@ pub fn execute_definition_command(
     adopted_at: &str,
     authority: CommandAuthority,
 ) -> Result<DefinitionCommandResponse> {
+    if let Some(error) = reserved_adoption_key_error(adoption_key) {
+        return Ok(rejected(error.code(), error.message.as_str(), None));
+    }
     let adoption_key = match AdoptionKey::new(adoption_key.to_owned()) {
         Ok(adoption_key) => adoption_key,
         Err(_) => {

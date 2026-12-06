@@ -62,6 +62,7 @@ pub(crate) const FAMILIAR_BINDINGS_SCHEMA_SQL: &str = "
 pub(crate) enum BindingPurpose {
     Dispatch,
     SessionCreation,
+    HistoricalVerification,
 }
 
 impl BindingPurpose {
@@ -69,6 +70,7 @@ impl BindingPurpose {
         match self {
             Self::Dispatch => "dispatch",
             Self::SessionCreation => "session_creation",
+            Self::HistoricalVerification => "historical_verification",
         }
     }
 }
@@ -231,25 +233,31 @@ pub(crate) fn issue_in(
     }
 
     let authority = projection(&binding, &head, now)?;
-    conn.execute(
-        "INSERT INTO familiar_bindings
+    if request.purpose == BindingPurpose::HistoricalVerification {
+        // The opt-in profile retains this as identity evidence. The dispatch ledger
+        // accepts executable purposes only and must stay unchanged for proposals.
+        conn.execute("INSERT INTO automation_psyche_protected_identity_v1 (binding_digest,binding) VALUES (?1,?2)", params![binding_digest, binding_text])?;
+    } else {
+        conn.execute(
+            "INSERT INTO familiar_bindings
                 (binding_id, root_id, revision_id, binding_digest, binding_json, purpose,
                  target_type, target_id, ledger_generation, issued_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            binding["bindingId"].as_str(),
-            head.root.root_id,
-            head.head.revision_id,
-            binding_digest,
-            binding_text,
-            request.purpose.as_str(),
-            request.target_type.as_str(),
-            request.target_id,
-            i64::try_from(head.root.generation).context("generation exceeds SQLite range")?,
-            timestamp(now),
-        ],
-    )
-    .context("failed to record the issued familiar binding")?;
+            params![
+                binding["bindingId"].as_str(),
+                head.root.root_id,
+                head.head.revision_id,
+                binding_digest,
+                binding_text,
+                request.purpose.as_str(),
+                request.target_type.as_str(),
+                request.target_id,
+                i64::try_from(head.root.generation).context("generation exceeds SQLite range")?,
+                timestamp(now),
+            ],
+        )
+        .context("failed to record the issued familiar binding")?;
+    }
     Ok(Ok(IssuedBinding {
         binding,
         binding_digest,

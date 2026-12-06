@@ -26,6 +26,7 @@ mod api_routes;
 mod capabilities;
 mod chat_context_admission;
 mod chat_workspace_policy;
+mod claude_owner_grants;
 mod claude_policy;
 mod claude_write_scope;
 mod claude_write_scope_audit;
@@ -884,6 +885,9 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
         about = "Submit, read, watch and cancel one familiar mission on the running daemon"
     )]
     Missions {
+        /// Require the daemon to verify the reviewed store for this operation.
+        #[arg(long, global = true)]
+        expected_principal: Option<String>,
         #[command(subcommand)]
         command: missions_cli::MissionsCommand,
     },
@@ -2635,7 +2639,10 @@ fn run_cli(cli: Cli) -> Result<()> {
             SchedulerCommand::Loop { loop_id, json } => observe::run_scheduler_loop(&loop_id, json),
         },
         Some(Command::Automations { command }) => run_automations_command(command),
-        Some(Command::Missions { command }) => missions_cli::run(command),
+        Some(Command::Missions {
+            command,
+            expected_principal,
+        }) => missions_cli::run(command, expected_principal),
         Some(Command::Travel { command }) => match command {
             TravelCommand::State {
                 client,
@@ -6152,10 +6159,13 @@ fn run_session(
             .unwrap_or_else(|| source.id.clone())
     });
 
+    // Held until this process exits, so a later start sees this run as live.
+    let mut _fresh_owner = None;
     let engine_claim = if selected_harness.id == engine::ENGINE_HARNESS_ID {
         if let Some(engine_session_id) = resume_group_id.as_deref() {
             run_budget::state::start(
                 &conn,
+                &coven_home,
                 &record,
                 engine_session_id,
                 max_turns.is_some(),
@@ -6163,7 +6173,7 @@ fn run_session(
             )?
         } else {
             if budget_engine.is_some() {
-                run_budget::state::start_fresh(&conn, &record)?;
+                _fresh_owner = Some(run_budget::state::start_fresh(&conn, &coven_home, &record)?);
             } else {
                 store::insert_session(&conn, &record)?;
             }
@@ -6264,18 +6274,23 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
-        let stream_conversation_hint = if is_resume {
-            harness::ConversationHint::Resume {
-                id: resume_group_id
-                    .as_ref()
-                    .expect("resume group exists")
-                    .clone(),
-            }
-        } else {
-            harness::ConversationHint::Init {
-                id: record.id.clone(),
-            }
-        };
+        let stream_conversation_hint =
+            if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
+                harness::ConversationHint::Init {
+                    id: claim.engine_session_id.clone(),
+                }
+            } else if is_resume {
+                harness::ConversationHint::Resume {
+                    id: resume_group_id
+                        .as_ref()
+                        .expect("resume group exists")
+                        .clone(),
+                }
+            } else {
+                harness::ConversationHint::Init {
+                    id: record.id.clone(),
+                }
+            };
         let familiar_for_args = spec
             .as_ref()
             .filter(|s| s.system_prompt_flag.is_some())
