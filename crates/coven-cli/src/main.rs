@@ -1644,6 +1644,29 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Page through committed events through the owner-local daemon")]
+    Events {
+        /// The stream to read; the feed is every stream's events in commit order
+        #[arg(long, value_enum, default_value = "feed")]
+        stream: automations::events_cli::StreamArg,
+        /// The routine, occurrence or run whose stream to read; not used with the feed
+        #[arg(long)]
+        id: Option<String>,
+        /// Return the events after this cursor, taken from an earlier page
+        #[arg(
+            long,
+            conflicts_with = "from",
+            value_parser = clap::value_parser!(u64).range(..=automations::events_cli::CURSOR_MAX)
+        )]
+        after: Option<u64>,
+        /// Start at the first event recorded at or after this RFC 3339 time
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Inspect occurrence lease metadata through the owner-local daemon")]
     Leases {
         #[arg(long)]
@@ -2193,6 +2216,7 @@ fn main() -> Result<()> {
                 | AutomationsCommand::ScopedReadRelay
                 | AutomationsCommand::ApiKey { .. }
                 | AutomationsCommand::Leases { .. }
+                | AutomationsCommand::Events { .. }
                 | AutomationsCommand::Status { .. }
                 | AutomationsCommand::Occurrence { .. }
                 | AutomationsCommand::Run { .. }
@@ -4941,6 +4965,23 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             cursor,
             json,
         } => automations::lease_cli::run(automation_id.as_deref(), limit, cursor.as_deref(), json),
+        AutomationsCommand::Events {
+            stream,
+            id,
+            after,
+            from,
+            limit,
+            json,
+        } => automations::events_cli::run(
+            &automations::events_cli::Query {
+                stream,
+                id: id.as_deref(),
+                after,
+                from: from.as_deref(),
+                limit,
+            },
+            json,
+        ),
         AutomationsCommand::ScopedReadRelay => run_scoped_read_relay(),
         AutomationsCommand::ApiKey { command } => run_api_key_command(command),
         AutomationsCommand::Conformance { command } => match command {
@@ -7455,6 +7496,49 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["coven", "reset", "--apply", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn automations_events_parses_a_page_request_and_refuses_bad_arguments() {
+        let events = |args: &[&str]| {
+            Cli::try_parse_from(["coven", "automations", "events"].iter().chain(args))
+                .map(|_| ())
+                .map_err(|error| error.kind())
+        };
+        assert_eq!(events(&[]), Ok(()));
+        assert_eq!(
+            events(&["--stream", "run", "--id", "run-1", "--after", "7", "--limit", "1000"]),
+            Ok(())
+        );
+        assert_eq!(
+            events(&["--from", "2026-09-01T09:00:00Z", "--limit", "1", "--json"]),
+            Ok(())
+        );
+        assert_eq!(
+            events(&["--after", "7", "--from", "2026-09-01T09:00:00Z"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+        for args in [
+            ["--limit", "0"],
+            ["--limit", "1001"],
+            ["--after", "9007199254740992"],
+        ] {
+            assert_eq!(
+                events(&args),
+                Err(clap::error::ErrorKind::ValueValidation),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            events(&["--stream", "private"]),
+            Err(clap::error::ErrorKind::InvalidValue)
+        );
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("automations")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("  events "), "{help}");
     }
 
     #[test]

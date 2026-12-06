@@ -135,7 +135,9 @@ Issues outside these plans are listed under [Standalone issues](#standalone-issu
 
 **On `main`:** the independent runner (#1006), diagnostics and explain (#1381, #1386, #1515, #1519, #1621), `automations retry` (#1572), and the Windows runner foundation (#1384, #1385, #1389).
 
-**Remaining with no issue:** the missing `events --after`, `schedule --dry-run`, `reconcile --dry-run` and `cancel` commands; continuity, privacy and full-profile suites; the golden-scenario set; load and SLO harnesses; fault suites; and consumer canaries.
+**Open children:** the four missing operator commands: `events` (#1907), `schedule --dry-run` (#1908), `reconcile --dry-run` (#1909) and `cancel` (#1910).
+
+**Remaining with no issue:** continuity, privacy and full-profile suites; the golden-scenario set; load and SLO harnesses; fault suites; and consumer canaries.
 
 **Owner decisions:** the win32 refusal (#1378) and SLO ratification.
 
