@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::time::Instant;
 
 pub(super) struct Fixture {
-    _home: tempfile::TempDir,
+    pub(super) _home: tempfile::TempDir,
     pub(super) state: MobileGatewayState,
     pub(super) device: SigningKey,
     pub(super) pairing: Pairing,

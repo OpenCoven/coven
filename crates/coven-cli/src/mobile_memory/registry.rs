@@ -34,6 +34,8 @@ use super::grant::{AssuranceLevel, DeviceGrant};
 use super::introduction::IntroductionTransition;
 
 pub const DEVICES_FILE: &str = "devices.json";
+/// A pending enrollment must invalidate scheduling even before registry publication.
+pub(in crate::mobile_memory) const SCHEDULING_FILES: &[&str] = &[DEVICES_FILE, enrollment::JOURNAL];
 const DEVICE_REGISTRY_VERSION: u16 = 2;
 const LEGACY_DEVICE_REGISTRY_VERSION: u16 = 1;
 const MAX_DEVICE_RECORDS: usize = 128;
@@ -105,6 +107,8 @@ impl DeviceRegistryStoreLock {
         }
         // Cancellation stops admission, never interrupts an acquired transaction.
         check()?;
+        #[cfg(test)]
+        super::test_io::lock(path);
         let guard = Self {
             _process: process,
             file,
@@ -971,6 +975,22 @@ impl DeviceRegistry {
             }))
     }
 
+    /// Bounded scheduling projection; callers must refresh it on durable change.
+    pub(in crate::mobile_memory) fn authorization_snapshot(
+        &self,
+    ) -> Result<Vec<DeviceAuthorizationRecord>> {
+        Ok(self
+            .devices
+            .read()
+            .map_err(|_| anyhow::anyhow!("mobile device registry lock poisoned"))?
+            .iter()
+            .map(|record| DeviceAuthorizationRecord {
+                device: record.device.clone(),
+                grant: record.grant.clone(),
+            })
+            .collect())
+    }
+
     pub fn authorization_key(
         &self,
         device_id: Uuid,
@@ -1218,6 +1238,8 @@ fn read_registry(path: &Path) -> Result<LoadedRegistry> {
             return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
         }
     }
+    #[cfg(test)]
+    super::test_io::read(path);
     let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     decode_registry(&bytes).with_context(|| format!("failed to parse {}", path.display()))
 }
