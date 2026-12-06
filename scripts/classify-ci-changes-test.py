@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -178,8 +180,22 @@ class ClassifyTest(unittest.TestCase):
         self.assertTrue(result['channels'])
 
     def test_empty_input(self):
-        with self.assertRaises(ValueError):
-            self.classify()
+        result = self.classify()
+        self.assertFalse(result['docs_only'])
+        for key in MOD.CATEGORY_NAMES:
+            if key != 'docs_only':
+                self.assertTrue(result[key], key)
+
+    def test_empty_stdin_writes_github_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'output'
+            subprocess.run(
+                [sys.executable, str(Path(MOD.__file__)), '--github-output', str(output)],
+                input='', text=True, check=True,
+            )
+            expected = io.StringIO()
+            MOD.write_github_output(self.classify(), expected)
+            self.assertEqual(output.read_text(encoding='utf-8'), expected.getvalue())
 
     def test_github_output_lowercase(self):
         result = self.classify('docs/a.md')

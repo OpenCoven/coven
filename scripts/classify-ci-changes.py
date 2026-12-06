@@ -26,7 +26,7 @@ def normalize(path: str) -> str:
 
 def classify(paths: list[str]) -> dict[str, bool]:
     if not paths:
-        raise ValueError('no paths provided')
+        return {name: name != 'docs_only' for name in CATEGORY_NAMES}
     categories = {name: False for name in CATEGORY_NAMES}
     docs_only = True
     for raw in paths:
