@@ -2821,12 +2821,6 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
         )?;
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
 
-        let pair = native_pty_system().openpty(PtySize {
-            rows: 24,
-            cols: 160,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
         let mut command = CommandBuilder::new(coven_bin());
         command.args(["setup", selector, "--verify"]);
         command.cwd(temp.path());
@@ -2834,7 +2828,18 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
         command.env("COVEN_HOME", temp.path().join("coven-home"));
         command.env("HOME", temp.path());
         command.env("TERM", "xterm-256color");
-        let mut child = pair.slave.spawn_command(command)?;
+        // The pair is open before it is close-on-exec, so opening it and
+        // spawning into it share the lock every other launch here takes.
+        let (pair, mut child) = setup::process::launch_serialized(|| -> Result<_> {
+            let pair = native_pty_system().openpty(PtySize {
+                rows: 24,
+                cols: 160,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+            let child = pair.slave.spawn_command(command)?;
+            Ok((pair, child))
+        })?;
         drop(pair.slave);
 
         let transcript = Arc::new(Mutex::new(String::new()));
