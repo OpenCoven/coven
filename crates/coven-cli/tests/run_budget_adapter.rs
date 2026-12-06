@@ -9,9 +9,19 @@ use std::process::{Command, Output, Stdio};
 
 const CAPS: &str = r#"{"engine_contract_version":1,"run_budget_version":1,"flag":"--max-turns","minimum":1,"maximum":4294967295,"default":10,"exhausted_outcome":"turn_budget_exhausted","one_shot_exhausted_exit_code":1,"stream_eof_exit_code":0}"#;
 
-struct Fixture(tempfile::TempDir);
+struct Fixture(
+    tempfile::TempDir,
+    std::cell::Cell<Option<std::time::Instant>>,
+);
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(start) = self.1.get() {
+            eprintln!(
+                "fixture test={} elapsed_from_last_coven_command_ms={}",
+                std::thread::current().name().unwrap_or("unknown"),
+                start.elapsed().as_millis()
+            );
+        }
         if let Ok(phases) = fs::read_to_string(self.0.path().join("fixture-phases")) {
             eprintln!(
                 "fixture test={} phases={}",
@@ -146,10 +156,11 @@ print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))
 sys.exit(int(os.environ.get('TEST_ENGINE_EXIT','0')))
 "#).unwrap();
         fs::set_permissions(engine, fs::Permissions::from_mode(0o755)).unwrap();
-        Self(root)
+        Self(root, std::cell::Cell::new(None))
     }
 
     fn command(&self) -> Command {
+        self.1.set(Some(std::time::Instant::now()));
         let mut c = match std::env::var_os(FD_LOG) {
             Some(log) => {
                 let mut shim = Command::new("/usr/bin/python3");
