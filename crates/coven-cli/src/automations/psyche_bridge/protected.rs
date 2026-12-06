@@ -679,6 +679,7 @@ pub(super) fn allow_settlement(
         return Ok(Some(packet.clone()));
     }
     if pending["packet"]["profile"] == RECOVERABLE_PROFILE && decision.is_none() {
+        closure::require_unspent(conn, home, &pending["packet"])?;
         return Err(wait());
     }
     let approved = approved_packet(conn, &key)?.ok_or_else(wait)?;
@@ -831,6 +832,9 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
     }
     let row = record(&tx, &key)?.ok_or_else(missing)?;
     let decision = closure::retained(&tx, &key, &row)?;
+    if profile == RECOVERABLE_PROFILE && decision.is_none() {
+        closure::require_unspent(&tx, &home, &row.response["packet"])?;
+    }
     let approved = approved_packet(&tx, &key)?;
     if profile == RECOVERABLE_PROFILE && approved.is_some() && decision.is_none() {
         return Err(mismatch());

@@ -109,6 +109,15 @@ fn live_state(conn: &Connection, home: &Path, pending: &Value) -> Result<(PathBu
     }
     Ok((dir, state))
 }
+/// Only an original, positively enrolled, unspent request may be projected as pending.
+/// A restored SQL snapshot must not conceal a decision in the independent journal.
+pub(super) fn require_unspent(conn: &Connection, home: &Path, pending: &Value) -> Result<()> {
+    let (_, state) = live_state(conn, home, pending).map_err(|_| ambiguous())?;
+    if state.get("decision") != Some(&Value::Null) || state["issued"] != false {
+        return Err(ambiguous());
+    }
+    Ok(())
+}
 // Commit the complete signed consent and its exact reservation in the same
 // filesystem transition. No reservation may reach the worker from this path.
 pub(super) fn commit_approval(
@@ -507,6 +516,7 @@ mod tests {
         enroll(&conn, home.path(), &pending).unwrap();
         let (dir, mut state) = live_state(&conn, home.path(), &pending).unwrap();
         assert_eq!(state["issued"], false);
+        assert!(require_unspent(&conn, home.path(), &pending).is_ok());
         let copy = home.path().join("copy");
         fs::copy(&path, &copy).unwrap();
         assert!(live_state(&Connection::open(copy).unwrap(), home.path(), &pending).is_err());
@@ -525,6 +535,7 @@ mod tests {
             0
         );
         assert_eq!(live_state(&conn, home.path(), &pending).unwrap().1, state);
+        assert!(require_unspent(&conn, home.path(), &pending).is_err());
         fs::remove_file(dir.join("state")).unwrap();
         assert!(live_state(&conn, home.path(), &pending).is_err());
         assert!(enroll(&conn, home.path(), &pending).is_err());
