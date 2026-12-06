@@ -1752,6 +1752,16 @@ admission. Their error envelopes are returned as-is. When such a refusal hits
 the very first turn, the just-created pointer is removed again, so the next
 turn is a clean first turn rather than a mismatch.
 
+A launch with `conversation: "init"` is a fresh conversation: the first turn,
+the first turn after a reset or rollover, and the retry after a stale resume.
+Before each one the daemon asks context admission to prime the familiar from
+its workspace. Admission refuses every such request today (#1137), so nothing
+is added to the prompt and the response is unchanged: the harness still gets
+only the one-line identity preamble. The daemon writes one line to its log for
+each refusal, naming the scope and the code
+`chat_context_admission_unavailable`. Live input and resumed conversations do
+not ask.
+
 Turn, reset, and rollover are serialized per `scope`: each holds an
 exclusive lock (`$COVEN_HOME/main-session-locks/`) for its whole
 read → launch or rotate → bind sequence, so two requests for the same Home
