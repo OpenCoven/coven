@@ -19,10 +19,12 @@ pub(super) enum Generation {
     Empty,
     Base,
     Recovery,
+    Protected,
+    Recoverable,
 }
 
 pub(super) fn generation(conn: &Connection) -> Result<Generation> {
-    static FORMS: OnceLock<(Vec<Form>, Vec<Form>)> = OnceLock::new();
+    static FORMS: OnceLock<[Vec<Form>; 4]> = OnceLock::new();
     let actual = forms(conn)?;
     if actual.is_empty() {
         return Ok(Generation::Empty);
@@ -32,9 +34,20 @@ pub(super) fn generation(conn: &Connection) -> Result<Generation> {
         reference.execute_batch(super::SCHEMA)?;
         let base = forms(&reference)?;
         reference.execute_batch(super::recovery::SCHEMA)?;
-        let _ = FORMS.set((base, forms(&reference)?));
+        let recovery = forms(&reference)?;
+        reference.execute_batch(super::protected::DDL)?;
+        let protected = forms(&reference)?;
+        reference.execute_batch(super::protected::closure::DDL)?;
+        let _ = FORMS.set([base, recovery, protected, forms(&reference)?]);
     }
-    let (base, recovery) = FORMS.get().expect("canonical forms initialized");
+    let [base, recovery, protected, recoverable] =
+        FORMS.get().expect("canonical forms initialized");
+    if &actual == recoverable {
+        return Ok(Generation::Recoverable);
+    }
+    if &actual == protected {
+        return Ok(Generation::Protected);
+    }
     if &actual == recovery {
         return Ok(Generation::Recovery);
     }
@@ -58,7 +71,10 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
         "Psyche schema creation requires the reservation transaction"
     );
     let before = generation(conn)?;
-    if before == Generation::Recovery {
+    if matches!(
+        before,
+        Generation::Recovery | Generation::Protected | Generation::Recoverable
+    ) {
         return Ok(());
     }
     if before == Generation::Empty {

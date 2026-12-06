@@ -72,7 +72,12 @@ enum Admission {
     Issued(Value),
 }
 fn admission(conn: &Connection, packet: &Value) -> Result<Admission> {
-    if schema::generation(conn)? != schema::Generation::Recovery {
+    if !matches!(
+        schema::generation(conn)?,
+        schema::Generation::Recovery
+            | schema::Generation::Protected
+            | schema::Generation::Recoverable
+    ) {
         return Ok(Admission::Unknown);
     }
     let row: Option<(String, Option<String>)> = conn
