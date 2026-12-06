@@ -885,6 +885,9 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
         about = "Submit, read, watch and cancel one familiar mission on the running daemon"
     )]
     Missions {
+        /// Require the daemon to verify the reviewed store for this operation.
+        #[arg(long, global = true)]
+        expected_principal: Option<String>,
         #[command(subcommand)]
         command: missions_cli::MissionsCommand,
     },
@@ -2636,7 +2639,10 @@ fn run_cli(cli: Cli) -> Result<()> {
             SchedulerCommand::Loop { loop_id, json } => observe::run_scheduler_loop(&loop_id, json),
         },
         Some(Command::Automations { command }) => run_automations_command(command),
-        Some(Command::Missions { command }) => missions_cli::run(command),
+        Some(Command::Missions {
+            command,
+            expected_principal,
+        }) => missions_cli::run(command, expected_principal),
         Some(Command::Travel { command }) => match command {
             TravelCommand::State {
                 client,

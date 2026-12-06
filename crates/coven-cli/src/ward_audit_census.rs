@@ -393,6 +393,24 @@ fn classify(proposal_id: Option<Uuid>, history: History, artifacts: Artifacts) -
     }
 }
 
+/// Use the same bounded filename inventory for discovery and reporting. A
+/// partial or ambiguous inventory cannot establish absence for any proposal.
+pub(crate) fn exclude_observed_artifacts(
+    home: &Path,
+    ids: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let (observed, unattributed) = observe_artifacts(home)?;
+    if unattributed != 0 {
+        ids.clear();
+    } else {
+        ids.retain(|id| Uuid::parse_str(id).is_ok_and(|id| !observed.contains_key(&id)));
+    }
+    Ok(())
+}
+
 fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> {
     let mut artifacts = BTreeMap::<Uuid, Artifacts>::new();
     let mut entries = 0;
@@ -910,6 +928,29 @@ mod tests {
             std::os::unix::fs::symlink(home.path(), &registry)?;
             assert_eq!(load(home.path(), 100)?.unattributed_artifact_entries, 1);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_discovery_excludes_claims_and_unattributed_artifacts() -> Result<()> {
+        use std::collections::BTreeSet;
+        let home = tempfile::tempdir()?;
+        let pending = home.path().join("pending");
+        fs::create_dir(&pending)?;
+        let claimed = Uuid::new_v4().to_string();
+        let missing = Uuid::new_v4().to_string();
+        let both = BTreeSet::from([claimed.clone(), missing.clone()]);
+        fs::write(
+            pending.join(format!("sage-{claimed}.json.approve.deciding")),
+            b"",
+        )?;
+        let mut candidates = both.clone();
+        exclude_observed_artifacts(home.path(), &mut candidates)?;
+        assert_eq!(candidates, BTreeSet::from([missing]));
+        fs::write(pending.join("unknown"), b"")?;
+        let mut candidates = both;
+        exclude_observed_artifacts(home.path(), &mut candidates)?;
+        assert!(candidates.is_empty());
         Ok(())
     }
 

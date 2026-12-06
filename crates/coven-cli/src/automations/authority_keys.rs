@@ -488,6 +488,15 @@ fn current_record(conn: &Connection, role: AuthorityKeyRole) -> Result<Option<Au
     .transpose()
 }
 
+/// Inspect one public lifecycle record without initializing a pristine key store.
+pub(crate) fn inspect_record(conn: &Connection, id: &str) -> Result<Option<AuthorityKeyRecord>> {
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='automation_authority_keys')", [], |r|r.get(0))?;
+    if !exists {
+        return Ok(None);
+    }
+    record_by_id(conn, id)
+}
+
 fn record_by_id(conn: &Connection, key_id: &str) -> Result<Option<AuthorityKeyRecord>> {
     conn.query_row(
         &format!("SELECT {RECORD_COLUMNS} FROM automation_authority_keys WHERE key_id = ?1"),
