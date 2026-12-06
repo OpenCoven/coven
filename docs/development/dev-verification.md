@@ -132,6 +132,9 @@ prove their results:
   digest verification, and artifact upload. Their unit tests are in Policy guard;
   unit tests do not prove artifact delivery.
 - Release-target npm onboarding matrix and the pinned engine contract job.
+  A pull request that changes packaging smokes the Linux package only. The
+  Windows and Intel macOS rows first run when the merge queue builds the entry,
+  and the Apple Silicon row first runs on `main`.
 - Informational/post-merge performance collection and the real mount probe.
 - Fresh Debian/Ubuntu bootstrap execution on routed setup, dependency and workflow changes.
 - GitHub's required `PR gate`, merge-queue evaluation, and protected-main review.
