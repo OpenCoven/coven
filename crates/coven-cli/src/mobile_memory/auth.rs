@@ -701,7 +701,6 @@ mod tests {
         for _ in 0..8 {
             let authenticator = authenticator.clone();
             let barrier = barrier.clone();
-            let shared_nonce = shared_nonce;
             workers.push(std::thread::spawn(move || {
                 barrier.wait();
                 authenticator.insert_nonce(Uuid::from_u128(1), shared_nonce, 100, 100)
