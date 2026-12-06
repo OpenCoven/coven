@@ -9,33 +9,7 @@ use std::process::{Command, Output, Stdio};
 
 const CAPS: &str = r#"{"engine_contract_version":1,"run_budget_version":1,"flag":"--max-turns","minimum":1,"maximum":4294967295,"default":10,"exhausted_outcome":"turn_budget_exhausted","one_shot_exhausted_exit_code":1,"stream_eof_exit_code":0}"#;
 
-struct Fixture(
-    tempfile::TempDir,
-    std::cell::Cell<Option<std::time::Instant>>,
-);
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if let Some(start) = self.1.get() {
-            eprintln!(
-                "fixture test={} elapsed_from_last_coven_command_ms={}",
-                std::thread::current().name().unwrap_or("unknown"),
-                start.elapsed().as_millis()
-            );
-        }
-        if let Ok(phases) = fs::read_to_string(self.0.path().join("fixture-phases")) {
-            eprintln!(
-                "fixture test={} phases={}",
-                std::thread::current().name().unwrap_or("unknown"),
-                phases.trim().replace('\n', ",")
-            );
-        } else {
-            eprintln!(
-                "fixture test={} phases=none",
-                std::thread::current().name().unwrap_or("unknown")
-            );
-        }
-    }
-}
+struct Fixture(tempfile::TempDir);
 
 /// Serializes process creation in this test binary (#1814).
 ///
@@ -133,12 +107,10 @@ if [ "$#" -eq 1 ]; then
     case "$1" in
         --version) printf '%s\n' '0.9.1'; exit 0 ;;
         --run-budget-capabilities)
-            printf 'probe-entry\n' >> fixture-phases
             : > capability-checked
             caps='{}'
             if [ "${TEST_BUDGET_CAPS+x}" = x ]; then caps=$TEST_BUDGET_CAPS; fi
             printf '%s\n' "$caps"
-            printf 'probe-flushed\n' >> fixture-phases
             exit 0 ;;
     esac
 fi
@@ -147,9 +119,6 @@ exec /usr/bin/python3 ./engine-work.py "$@"
         )
         .unwrap();
         fs::write(root.path().join("engine-work.py"), r#"import sys,os,json,pathlib,time
-def phase(name):
- with open("fixture-phases","a") as log: print(name,time.monotonic_ns(),file=log)
-phase('work-entry')
 pathlib.Path('argv.json').write_text(json.dumps(sys.argv[1:]))
 limit = int(sys.argv[sys.argv.index('--max-turns')+1]) if '--max-turns' in sys.argv else 10
 sid = 'engine-session'
@@ -169,11 +138,10 @@ print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))
 sys.exit(int(os.environ.get('TEST_ENGINE_EXIT','0')))
 "#).unwrap();
         fs::set_permissions(engine, fs::Permissions::from_mode(0o755)).unwrap();
-        Self(root, std::cell::Cell::new(None))
+        Self(root)
     }
 
     fn command(&self) -> Command {
-        self.1.set(Some(std::time::Instant::now()));
         let mut c = match std::env::var_os(FD_LOG) {
             Some(log) => {
                 let mut shim = Command::new("/usr/bin/python3");
