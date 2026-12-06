@@ -2647,7 +2647,12 @@ mod tests {
             now(),
         )
         .unwrap_err();
-        assert!(error.contains("injected outer adoption failure"), "{error}");
+        // The message names the expected failure instead of echoing the
+        // daemon's error text, which can carry a session identifier.
+        assert!(
+            error.contains("injected outer adoption failure"),
+            "the cancellation failed for another reason than the injected outer adoption failure"
+        );
         assert_eq!(view_of(&fixture, &mission_id)["state"], "cancelled");
         fixture
             .home
