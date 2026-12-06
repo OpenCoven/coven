@@ -26,7 +26,8 @@
 //! and state change share one transaction, and an exact replay returns the
 //! first answer.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::timestamp::Rfc3339;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -87,6 +88,9 @@ pub fn execute_occurrence_recovery(
     body: Value,
     now: DateTime<Utc>,
 ) -> Result<RecoveryExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(RecoveryExecution::Rejected(error));
+    }
     let digest = sha256_hex(
         &canonicalize(&body)
             .map_err(|error| format!("failed to canonicalize recovery request: {error:#}"))?,
@@ -510,7 +514,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
 }
 
 fn iso(now: DateTime<Utc>) -> String {
-    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+    now.millis_z()
 }
 
 #[cfg(test)]

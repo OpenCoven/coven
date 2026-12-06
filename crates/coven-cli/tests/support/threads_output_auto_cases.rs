@@ -18,6 +18,11 @@ mod review_cases {
     include!("threads_output_auto_review_cases.rs");
 }
 
+mod audit_lifecycle_cases {
+    use super::*;
+    include!("threads_audit_lifecycle_cases.rs");
+}
+
 fn seed_output_auto(home: &Path, workspace: &Path, veto: bool) -> Result<()> {
     fs::write(
         home.join("familiars.toml"),

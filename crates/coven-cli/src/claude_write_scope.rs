@@ -128,9 +128,7 @@ impl ClaudeWriteScope {
     fn audit_denied_objects(&self) -> Result<()> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
-            const MAX_ENTRIES: usize = 200_000;
-            let mut pending: Vec<PathBuf> = self
+            let roots: Vec<PathBuf> = self
                 .protected_roots
                 .iter()
                 .chain(
@@ -140,29 +138,8 @@ impl ClaudeWriteScope {
                 )
                 .map(PathBuf::from)
                 .collect();
-            let mut visited = BTreeSet::new();
-            while let Some(path) = pending.pop() {
-                if !visited.insert(path.clone()) {
-                    continue;
-                }
-                ensure!(
-                    visited.len() <= MAX_ENTRIES,
-                    "writeScope protected-resource audit exceeds 200000 entries"
-                );
-                let metadata =
-                    fs::symlink_metadata(&path).context("writeScope filesystem audit failed")?;
-                if metadata.is_dir() {
-                    for entry in fs::read_dir(&path).context("writeScope directory audit failed")? {
-                        pending.push(entry?.path());
-                    }
-                } else if metadata.is_file() {
-                    ensure!(
-                        metadata.nlink() == 1,
-                        "writeScope protected or read-only files have hardlink aliases; remove the extra links or narrow the grants"
-                    );
-                }
-            }
-            Ok(())
+            crate::claude_write_scope_audit::audit_denied_objects(&roots)
+                .context("writeScope filesystem audit failed")
         }
         #[cfg(not(unix))]
         anyhow::bail!("writeScope filesystem-object qualification is unavailable on this platform")
@@ -171,6 +148,8 @@ impl ClaudeWriteScope {
     pub fn native_args(&self) -> Result<Vec<String>> {
         let scope = self.validate_for_cwd(Path::new(&self.primary_root))?;
         scope.audit_denied_objects()?;
+        let owner_grants =
+            crate::claude_owner_grants::for_launch(&scope.writable_roots, &scope.protected_roots)?;
         let mut allow: Vec<String> = ["Bash", "WebFetch", "WebSearch"].map(String::from).to_vec();
         allow.extend(
             scope
@@ -204,7 +183,7 @@ impl ClaudeWriteScope {
         // Allowing Bash is safe only because every command stays sandboxed:
         // the launch fails if the sandbox cannot start, and the model cannot
         // ask to leave it. trustd lets Go tools such as `gh` verify TLS.
-        let settings = json!({
+        let mut settings = json!({
             "permissions": {"allow": allow, "deny": deny},
             "sandbox": {
                 "enabled": true,
@@ -216,6 +195,12 @@ impl ClaudeWriteScope {
                 "network": {"allowedDomains": ["*"], "allowLocalBinding": true},
             },
         });
+        // Owner-only additions (#1834). They only add paths, services and
+        // excluded commands; the four keys above that make Bash safe to allow
+        // are never touched.
+        if let Some(grants) = &owner_grants {
+            grants.apply(&mut settings);
+        }
         let mcp_config = scope
             .mcp_config_file
             .clone()
@@ -263,7 +248,7 @@ fn canonical_root(root: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-fn native_rule_path_is_supported(value: &str, windows_separators: bool) -> bool {
+pub(crate) fn native_rule_path_is_supported(value: &str, windows_separators: bool) -> bool {
     !value
         .chars()
         .any(|c| c.is_control() || "*?[]{}!()".contains(c) || (c == '\\' && !windows_separators))
@@ -319,8 +304,12 @@ pub fn verify_native_profile(program: &str) -> Result<()> {
         current_dir: None,
         env_overrides: Vec::new(),
     };
-    let version = crate::setup::process::probe_version(&request, Duration::from_secs(2))?
-        .context("could not establish the Claude scoped-write profile")?;
+    let version = crate::setup::process::probe_version(
+        &request,
+        crate::setup::ProviderId::Claude,
+        Duration::from_secs(2),
+    )?
+    .context("could not establish the Claude scoped-write profile")?;
     ensure!(
         native_version_is_qualified(&version),
         "Claude scoped-write profile is unsupported; qualified versions start at 2.1.318"
@@ -428,6 +417,104 @@ mod tests {
         assert_eq!(args[setting_sources + 1], "");
     }
 
+    /// A read-only root outside every writable root gets no `Edit` deny. A
+    /// file-tool write there is refused only because no rule allows it and
+    /// nobody can approve the prompt. That default rests on three facts,
+    /// pinned here on the complete launch argv: the launch is headless with
+    /// no approval path, nothing but the writable roots is granted for
+    /// edits, and the mode is `acceptEdits`. If scoped launches ever gain an
+    /// approval path, give leaf read-only roots explicit `Edit` denies in the
+    /// same change. A blanket deny is not an option: a read-only ancestor of
+    /// a writable root would deny that root too.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_roots_stay_refused_by_default_without_an_explicit_deny() {
+        use crate::harness::{
+            command_parts_for_harness_with_conversation, HarnessLaunchMode, HarnessLaunchOptions,
+            LaunchPolicy,
+        };
+        let (temp, mut value) = fixture();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("leaf")).unwrap();
+        value["readOnlyRoots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(root.join("leaf")));
+        let cwd = PathBuf::from(value["primaryRoot"].as_str().unwrap());
+        let path = |name: &str| root.join(name).to_str().unwrap().to_owned();
+        let policy =
+            LaunchPolicy::ClaudeScopedWrite(ClaudeWriteScope::from_value(value, &cwd).unwrap());
+        let options = HarnessLaunchOptions {
+            launch_policy: Some(&policy),
+            ..HarnessLaunchOptions::default()
+        };
+        let launch = |mode| {
+            command_parts_for_harness_with_conversation("claude", "", mode, None, None, options)
+        };
+        let (_program, args) = launch(HarnessLaunchMode::Stream).unwrap();
+        let values_of = |flag: &str| -> Vec<&str> {
+            args.windows(2)
+                .filter(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str())
+                .collect()
+        };
+
+        // 1. Headless, with no way to approve a prompt.
+        assert!(args.iter().any(|arg| arg == "--print"));
+        assert!(!args
+            .iter()
+            .any(|arg| arg.starts_with("--permission-prompt-tool")));
+        for mode in [
+            HarnessLaunchMode::Interactive,
+            HarnessLaunchMode::NonInteractive,
+        ] {
+            assert!(launch(mode).is_err(), "{mode:?}");
+        }
+
+        // 2. Edits are granted for the writable roots and nothing else.
+        // Exactly one settings payload, so the one parsed below is the one
+        // Claude applies.
+        let settings = values_of("--settings");
+        assert_eq!(settings.len(), 1, "{settings:?}");
+        let settings: Value = serde_json::from_str(settings[0]).unwrap();
+        let keys =
+            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+        assert_eq!(keys(&settings), ["permissions", "sandbox"]);
+        assert_eq!(keys(&settings["permissions"]), ["allow", "deny"]);
+        for rule in settings["permissions"]["allow"].as_array().unwrap() {
+            let rule = rule.as_str().unwrap();
+            assert!(
+                ["Bash", "WebFetch", "WebSearch"].contains(&rule)
+                    || rule.starts_with("Read(")
+                    || rule.starts_with("mcp__"),
+                "{rule}"
+            );
+        }
+        assert_eq!(values_of("--add-dir"), [path("read/write")]);
+        assert_eq!(
+            settings["sandbox"]["filesystem"]["allowWrite"],
+            json!([path("primary"), path("read/write")])
+        );
+
+        // 3. The mode that grants only cwd and the additional roots.
+        assert_eq!(values_of("--permission-mode"), ["acceptEdits"]);
+        assert!(!args
+            .iter()
+            .any(|arg| arg.contains("bypassPermissions") || arg.contains("skip-permissions")));
+
+        // The decision itself: only the protected root is denied. Neither the
+        // leaf read-only root nor the read-only ancestor of a writable root is.
+        let skills = path("primary/skills");
+        assert_eq!(
+            settings["permissions"]["deny"],
+            json!([format!("Edit(/{skills})"), format!("Edit(/{skills}/**)")])
+        );
+        assert_eq!(
+            settings["sandbox"]["filesystem"]["denyWrite"],
+            json!([skills])
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_listed_mcp_servers_are_loaded_and_allowed() {
@@ -470,6 +557,33 @@ mod tests {
             "a protected object must not become writable through a hardlink name"
         );
         assert_eq!(fs::read_to_string(protected).unwrap(), "protected sentinel");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_internal_dependency_aliases_preserve_native_sandbox_denials() {
+        let (_temp, mut value) = fixture();
+        let cwd = PathBuf::from(value["primaryRoot"].as_str().unwrap());
+        let denied = cwd.join("read-only-dependencies");
+        fs::create_dir(&denied).unwrap();
+        fs::write(denied.join("esbuild"), "protected binary").unwrap();
+        fs::hard_link(denied.join("esbuild"), denied.join("package-esbuild")).unwrap();
+        value["readOnlyRoots"] = json!([denied]);
+        let scope = ClaudeWriteScope::from_value(value, &cwd).unwrap();
+        let args = scope.native_args().unwrap();
+        let settings: Value = serde_json::from_str(
+            &args[args.iter().position(|arg| arg == "--settings").unwrap() + 1],
+        )
+        .unwrap();
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+        assert!(settings["sandbox"]["filesystem"]["denyWrite"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(denied)));
+        assert!(!args
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions" || arg == "bypassPermissions"));
     }
 
     #[cfg(unix)]
@@ -675,5 +789,65 @@ mod tests {
         ] {
             assert!(ClaudeWriteScope::from_value(bad, &cwd).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_grants_reach_the_launch_settings_and_a_forged_file_refuses_it() {
+        use crate::claude_owner_grants::{OWNER_GRANTS_FILE, TEST_COVEN_HOME};
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, value) = fixture();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = PathBuf::from(value["primaryRoot"].as_str().unwrap());
+        let scope = ClaudeWriteScope::from_value(value, &cwd).unwrap();
+        let settings_of = |args: &[String]| -> Value {
+            serde_json::from_str(
+                &args[args.iter().position(|arg| arg == "--settings").unwrap() + 1],
+            )
+            .unwrap()
+        };
+        let baseline = settings_of(&scope.native_args().unwrap());
+
+        let home = root.join("owner-home");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(root.join("derived")).unwrap();
+        let file = home.join(OWNER_GRANTS_FILE);
+        fs::write(
+            &file,
+            serde_json::to_vec(&json!({"version":1,
+                "allowWrite":[root.join("derived")],
+                "excludedCommands":["git worktree unlock /repo/.worktrees/*"]}))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = Some(home.clone()));
+        let granted = settings_of(&scope.native_args().unwrap());
+        for key in [
+            "enabled",
+            "failIfUnavailable",
+            "autoAllowBashIfSandboxed",
+            "allowUnsandboxedCommands",
+        ] {
+            assert_eq!(granted["sandbox"][key], baseline["sandbox"][key], "{key}");
+        }
+        assert_eq!(granted["permissions"], baseline["permissions"]);
+        assert_eq!(
+            granted["sandbox"]["excludedCommands"],
+            json!(["git worktree unlock /repo/.worktrees/*"])
+        );
+        assert!(granted["sandbox"]["filesystem"]["allowWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path.as_str().unwrap().ends_with("/derived")));
+
+        // The same file inside a writable root is one a familiar could have written.
+        let forged_home = cwd.join("owner-home");
+        fs::create_dir_all(&forged_home).unwrap();
+        fs::copy(&file, forged_home.join(OWNER_GRANTS_FILE)).unwrap();
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = Some(forged_home));
+        assert!(scope.native_args().is_err());
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = None);
     }
 }

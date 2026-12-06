@@ -29,12 +29,13 @@
 //!
 //! Nothing here constructs Runtime Authority or signs a production artifact.
 
+use crate::timestamp::Rfc3339;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -487,6 +488,15 @@ fn current_record(conn: &Connection, role: AuthorityKeyRole) -> Result<Option<Au
     .transpose()
 }
 
+/// Inspect one public lifecycle record without initializing a pristine key store.
+pub(crate) fn inspect_record(conn: &Connection, id: &str) -> Result<Option<AuthorityKeyRecord>> {
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='automation_authority_keys')", [], |r|r.get(0))?;
+    if !exists {
+        return Ok(None);
+    }
+    record_by_id(conn, id)
+}
+
 fn record_by_id(conn: &Connection, key_id: &str) -> Result<Option<AuthorityKeyRecord>> {
     conn.query_row(
         &format!("SELECT {RECORD_COLUMNS} FROM automation_authority_keys WHERE key_id = ?1"),
@@ -681,7 +691,7 @@ fn persisted(value: DateTime<Utc>) -> Result<DateTime<Utc>> {
 }
 
 fn timestamp(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Millis, true)
+    value.millis_z()
 }
 
 fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {

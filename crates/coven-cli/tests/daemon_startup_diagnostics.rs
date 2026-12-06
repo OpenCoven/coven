@@ -1,3 +1,7 @@
+#[path = "support/serialized_spawn.rs"]
+mod serialized_spawn;
+use serialized_spawn::SerializedSpawn;
+
 #[path = "fixtures/daemon_startup_diagnostics.rs"]
 mod daemon_startup_diagnostics;
 
@@ -233,7 +237,7 @@ fn exercise_startup_with(
     let mut daemon = OwnedChild(
         command(&root, &["daemon", "serve"])
             .stderr(File::create(&stderr_path)?)
-            .spawn()?,
+            .spawn_serialized()?,
     );
     after_launch(&home, &mut daemon)?;
     // A harness hang guard, not a startup-performance assertion or a change
@@ -258,7 +262,7 @@ fn exercise_startup_with(
             let mut probe = OwnedChild(
                 command(&root, &["daemon", "status", "--json"])
                     .stdout(File::create(&output)?)
-                    .spawn()?,
+                    .spawn_serialized()?,
             );
             let status = wait_exit(&mut probe, deadline)?;
             let result = read_bounded(&output)?;
@@ -289,6 +293,70 @@ fn exercise_startup_with(
     Ok(())
 }
 
+/// A real daemon start removes the launch folder a crash left behind, keeps one
+/// it can't positively identify, and logs only counts (#1607). The temporary
+/// folder is this test's own, through `TMPDIR`.
+#[cfg(unix)]
+#[test]
+fn a_starting_daemon_removes_the_launch_folder_a_crash_left() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::Builder::new()
+        .prefix("coven-reap-")
+        .tempdir_in("/tmp")?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("coven");
+    for directory in [&home, &root.join("user"), &root.join("tmp")] {
+        fs::create_dir(directory)?;
+    }
+    let digest: String = Sha256::digest(home.as_os_str().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let prefix = format!("coven-launch-{}-", &digest[..16]);
+    let crashed = root.join("tmp").join(format!("{prefix}crashed"));
+    let unmarked = root.join("tmp").join(format!("{prefix}unmarked"));
+    for folder in [&crashed, &unmarked] {
+        fs::create_dir_all(folder.join("home"))?;
+        fs::write(folder.join("home/transcript.jsonl"), "synthetic")?;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(
+        crashed.join(".coven-launch"),
+        format!("coven-scoped-launch/1\n{digest}\n"),
+    )?;
+
+    let _daemon = OwnedChild(command(&root, &["daemon", "serve"]).spawn_serialized()?);
+
+    // A harness hang guard, not a startup-performance assertion.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let log_path = home.join("daemon-recovery.log");
+    let log = loop {
+        let log = read_bounded(&log_path).unwrap_or_default();
+        if log.contains("scoped launch folders:") {
+            break log;
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "the daemon logged no launch-folder sweep"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    assert!(
+        log.contains(
+            "scoped launch folders: removed=1 live=0 unattributed=1 incomplete=0 failed=0"
+        ),
+        "{log}"
+    );
+    assert!(!crashed.exists());
+    assert!(unmarked.join("home/transcript.jsonl").exists());
+    assert!(!log.contains(&prefix), "{log}");
+    Ok(())
+}
+
 #[test]
 fn native_startup_checkpoints_cover_initialization_through_authenticated_serving() -> Result<()> {
     exercise_startup(false, false)
@@ -310,7 +378,7 @@ impl Drop for BackgroundCleanup<'_> {
     fn drop(&mut self) {
         // The normal stop command authenticates the instance in this isolated
         // home; never signal a PID obtained from unauthenticated metadata.
-        if let Ok(child) = command(self.0, &["daemon", "stop"]).spawn() {
+        if let Ok(child) = command(self.0, &["daemon", "stop"]).spawn_serialized() {
             let _ = wait_exit(
                 &mut OwnedChild(child),
                 Instant::now() + Duration::from_secs(30),
@@ -350,7 +418,7 @@ fn exercise_background_failure(action: &str) -> Result<()> {
     let mut launch = OwnedChild(
         command(&root, &["daemon", action])
             .stderr(File::create(&stderr)?)
-            .spawn()?,
+            .spawn_serialized()?,
     );
     let exit = wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?;
     assert!(!exit.success(), "invalid enabled gateway must fail startup");
@@ -382,13 +450,13 @@ fn exercise_background_failure(action: &str) -> Result<()> {
     // Explicit operator correction, retaining the rejected file for recovery.
     let rejected = mobile.join("gateway.rejected.json");
     fs::rename(&config, &rejected)?;
-    let mut launch = OwnedChild(command(&root, &["daemon", action]).spawn()?);
+    let mut launch = OwnedChild(command(&root, &["daemon", action]).spawn_serialized()?);
     assert!(wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?.success());
     let output = root.join("status.json");
     let mut probe = OwnedChild(
         command(&root, &["daemon", "status", "--json"])
             .stdout(File::create(&output)?)
-            .spawn()?,
+            .spawn_serialized()?,
     );
     assert!(wait_exit(&mut probe, Instant::now() + Duration::from_secs(30))?.success());
     let status: serde_json::Value = serde_json::from_str(&read_bounded(&output)?)?;
@@ -460,7 +528,7 @@ fn early_errors_and_unwinds_report_only_bounded_startup_checkpoints() -> Result<
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(File::create(&output)?);
-        let mut fixture = OwnedChild(fixture.spawn()?);
+        let mut fixture = OwnedChild(fixture.spawn_serialized()?);
         let status = wait_exit(&mut fixture, Instant::now() + Duration::from_secs(30))?;
         assert!(!status.success(), "injected fixture must still fail");
         let report = read_bounded(&output)?;

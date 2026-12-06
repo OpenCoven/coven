@@ -19,13 +19,15 @@
 //! An occurrence that needs recovery is recovered with `occurrence.recover.v1`
 //! instead. Anything already settled refuses.
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::timestamp::Rfc3339;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::cancellation::{
-    execute_run_cancellation, execute_run_cancellation_at_stop_fence, CancellationExecution,
+    execute_delegated_run_cancellation, execute_run_cancellation_at_stop_fence,
+    CancellationExecution,
 };
 use super::contract::canonical_json::{canonicalize, sha256_hex};
 use super::contract::error::{ErrorCode, ErrorEnvelope};
@@ -162,6 +164,20 @@ pub fn execute_occurrence_cancel(
     body: Value,
     now: DateTime<Utc>,
 ) -> Result<CancelExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(CancelExecution::Rejected(error));
+    }
+    execute(conn, runtime, Target::Occurrence, body, now, None)
+}
+
+/// `occurrence.cancel.v1` under a key the mission layer derived, which
+/// [`execute_occurrence_cancel`] refuses to anyone else.
+pub(crate) fn execute_mission_occurrence_cancel(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    body: Value,
+    now: DateTime<Utc>,
+) -> Result<CancelExecution, String> {
     execute(conn, runtime, Target::Occurrence, body, now, None)
 }
 
@@ -191,6 +207,9 @@ pub fn execute_attempt_cancel(
     body: Value,
     now: DateTime<Utc>,
 ) -> Result<CancelExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(CancelExecution::Rejected(error));
+    }
     execute(conn, runtime, Target::Attempt, body, now, None)
 }
 
@@ -221,6 +240,9 @@ pub fn execute_run_cancel_envelope(
     body: Value,
     now: DateTime<Utc>,
 ) -> Result<CancelExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(CancelExecution::Rejected(error));
+    }
     execute(conn, runtime, Target::Run, body, now, None)
 }
 
@@ -404,7 +426,7 @@ fn delegate(
             now,
             stop_fence_at,
         )?,
-        (_, None) => execute_run_cancellation(conn, runtime, run_cancel.clone(), now)?,
+        (_, None) => execute_delegated_run_cancellation(conn, runtime, run_cancel.clone(), now)?,
     };
     match execution {
         CancellationExecution::Success(success) => {
@@ -903,7 +925,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
 }
 
 fn iso(now: DateTime<Utc>) -> String {
-    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+    now.millis_z()
 }
 
 #[cfg(test)]

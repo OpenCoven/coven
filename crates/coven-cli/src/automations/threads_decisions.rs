@@ -27,11 +27,12 @@
 //! signs the store as it bears on one decision, and [`consume_in`] consumes a
 //! decision at most once.
 
+use crate::timestamp::Rfc3339;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use coven_threads_core::automation_authority::{
     canonical_digest, evaluate_authorization, sign_artifact, verify_decision_bundle,
     ArtifactSigner, AuthorityError, Domain, ErrorCode, Keyring, SignatureVerifier,
@@ -45,6 +46,7 @@ use super::contract::authority::{
     AuthorityCapabilities, AuthorityOutcome, AuthorityThreadsBinding, RiskClass,
 };
 use super::owner_grants;
+pub(crate) mod protected;
 
 pub(crate) const AUTOMATION_THREADS_DECISIONS_SCHEMA_SQL: &str = "
     CREATE TABLE IF NOT EXISTS automation_threads_decisions (
@@ -640,7 +642,7 @@ fn whole_millis(value: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 fn timestamp(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Millis, true)
+    value.millis_z()
 }
 
 #[cfg(test)]
@@ -840,6 +842,46 @@ mod tests {
             |row| row.get(0),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn protected_artifacts_preserve_decision_identity_and_single_use() {
+        let (temp, conn) = store();
+        let proposal_decision = decided(&conn, temp.path(), "marker-proposal", "R3");
+        let proposal = protected::proposal(&conn, temp.path(), &proposal_decision).unwrap();
+        assert_eq!(proposal["protected_effects_performed"], false);
+        assert_eq!(proposal["request_digest"], proposal_decision.request_digest);
+        assert_eq!(
+            proposal["content_digest"],
+            proposal_decision.decision_digest
+        );
+        let pending = decided(&conn, temp.path(), "marker-request", "R2");
+        assert!(protected::proposal(&conn, temp.path(), &pending).is_err());
+        let requested =
+            protected::request_event(&conn, temp.path(), &pending, "approval:marker").unwrap();
+        assert!(protected::consent(&conn, temp.path(), &pending, &requested, at(10, 1)).is_err());
+        let other = decided(&conn, temp.path(), "other-marker-request", "R2");
+        assert!(protected::consent(&conn, temp.path(), &other, &requested, at(9, 1)).is_err());
+        let bundle =
+            protected::consent(&conn, temp.path(), &pending, &requested, at(9, 1)).unwrap();
+        assert_eq!(bundle["approval"]["request_digest"], pending.request_digest);
+        assert_eq!(bundle["approval"]["use"]["kind"], "single_use");
+        let signed_at = timestamp(at(9, 1));
+        protected::check_consumed_bundle(&conn, &pending, &requested, &bundle, &signed_at).unwrap();
+        for member in ["lifecycle_events", "consumption_snapshot", "snapshot"] {
+            let mut incomplete = bundle.clone();
+            incomplete[member] = Value::Null;
+            assert!(protected::check_consumed_bundle(
+                &conn,
+                &pending,
+                &requested,
+                &incomplete,
+                &signed_at
+            )
+            .is_err());
+        }
+
+        assert!(protected::consent(&conn, temp.path(), &pending, &requested, at(9, 2)).is_err());
     }
 
     #[test]

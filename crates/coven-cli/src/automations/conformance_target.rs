@@ -1,3 +1,4 @@
+use crate::timestamp::Rfc3339;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,7 +6,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -3984,10 +3985,20 @@ struct SchedulerConformanceClock {
     system: super::daemon_tick::SystemAutomationClock,
     waits: AtomicUsize,
     first_reason: Mutex<Option<super::daemon_tick::WakeReason>>,
+    /// Where the scheduler thread got to, for a join that misses its deadline
+    /// (#1067 row 11). `pass_ended` is set at the second wait, which returns
+    /// shutdown once the wake pass is complete. `shutdown_started` is set at
+    /// the scheduler's next clock read, which is the timestamp argument of its
+    /// shutdown reconciliation; only store work follows it.
+    pass_ended: std::sync::OnceLock<StdInstant>,
+    shutdown_started: std::sync::OnceLock<StdInstant>,
 }
 
 impl super::daemon_tick::AutomationClock for SchedulerConformanceClock {
     fn now_utc(&self) -> DateTime<Utc> {
+        if self.pass_ended.get().is_some() {
+            let _ = self.shutdown_started.set(StdInstant::now());
+        }
         self.now
     }
 
@@ -4002,6 +4013,7 @@ impl super::daemon_tick::AutomationClock for SchedulerConformanceClock {
         observed_generation: u64,
     ) -> super::daemon_tick::WakeReason {
         if self.waits.fetch_add(1, Ordering::SeqCst) != 0 {
+            let _ = self.pass_ended.set(StdInstant::now());
             return super::daemon_tick::WakeReason::Shutdown;
         }
         let reason = super::daemon_tick::AutomationClock::sleep_until_or_wake(
@@ -4113,6 +4125,8 @@ fn startup_reconciliation_wake_case_in_home(
         )),
         waits: AtomicUsize::new(0),
         first_reason: Mutex::new(None),
+        pass_ended: std::sync::OnceLock::new(),
+        shutdown_started: std::sync::OnceLock::new(),
     });
     let handle = observed!(
         SchedulerStart,
@@ -4203,14 +4217,25 @@ fn startup_reconciliation_wake_case_in_home(
         );
     }
     // Keep the joined scheduler home alive through the final store assertions.
-    let _scheduler_home = finish_startup_reconciliation_scheduler(
+    let finished = finish_startup_reconciliation_scheduler(
         handle,
         scheduler_home,
         synchronization_deadline,
         trace,
         #[cfg(test)]
         || {},
-    )?;
+    );
+    // Read after the joins: an unjoined thread may still set a marker later,
+    // and only what it had reached by then explains the missed deadline.
+    trace.marker(
+        StartupWakePhase::SchedulerPassEnd,
+        clock.pass_ended.get().copied(),
+    );
+    trace.marker(
+        StartupWakePhase::SchedulerShutdownStart,
+        clock.shutdown_started.get().copied(),
+    );
+    let _scheduler_home = finished?;
 
     let first_wait_reason = *clock
         .first_reason
@@ -4375,10 +4400,7 @@ fn scheduler_leadership_contender_acquired(
         "--home",
     ])
     .arg(scheduler_home)
-    .args([
-        "--at",
-        &second_attempt_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-    ])
+    .args(["--at", &second_attempt_at.millis_z()])
     .output()
     .map_err(|_| "conformance suite execution failed")?;
     if !output.status.success() {
@@ -4692,7 +4714,7 @@ fn canonical_timestamp(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|timestamp| timestamp.with_timezone(&Utc))
-        .filter(|timestamp| timestamp.to_rfc3339_opts(SecondsFormat::Millis, true) == value)
+        .filter(|timestamp| timestamp.millis_z() == value)
 }
 
 fn evaluate_occurrence_fence_uniqueness(vector: &Value) -> Result<bool, &'static str> {
@@ -4736,12 +4758,8 @@ fn evaluate_occurrence_fence_uniqueness(vector: &Value) -> Result<bool, &'static
 fn valid_occurrence_fence_input(input: &OccurrenceFenceInput) -> bool {
     OccurrenceId::new(input.occurrence_id.clone()).is_ok()
         && AutomationId::new(input.automation_id.clone()).is_ok()
-        && DateTime::parse_from_rfc3339(&input.scheduled_for).is_ok_and(|timestamp| {
-            timestamp
-                .with_timezone(&Utc)
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-                == input.scheduled_for
-        })
+        && DateTime::parse_from_rfc3339(&input.scheduled_for)
+            .is_ok_and(|timestamp| timestamp.with_timezone(&Utc).millis_z() == input.scheduled_for)
 }
 
 fn occurrence_fence_scenario_matches(case: &OccurrenceFenceVectorCase) -> bool {

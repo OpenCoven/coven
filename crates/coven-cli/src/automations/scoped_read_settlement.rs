@@ -23,11 +23,19 @@
 //! [`Discrepancy`], and the evidence stays partial: the run is held for
 //! recovery rather than settled, and nothing is replayed or invented.
 //!
+//! Records that agree still do not settle a run whose service withheld an
+//! operation (#1608). The gate withholds when it cannot confirm the
+//! attempt's authority: it was withdrawn, the run's deadline passed, or the
+//! store could not be reached. A success would rest on that authority, and
+//! whatever the harness reports after it is not evidence the service
+//! answered.
+//!
 //! Like a commitment, a close holds no file content, no path, no search
 //! pattern and no entry name.
 
+use crate::timestamp::Rfc3339;
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -107,7 +115,7 @@ pub(crate) fn record(
             channel_id,
             i64::try_from(closed.len()).context("the operation count fits")?,
             text,
-            now.to_rfc3339_opts(SecondsFormat::Millis, true),
+            now.millis_z(),
         ],
     )
     .context("failed to record the scoped read close")?;
@@ -154,6 +162,9 @@ pub(crate) enum Discrepancy {
     /// its relay can die after the socket write, and the harness then carries
     /// on and exits cleanly.
     ServedNotAnswered,
+    /// The records agree, and the service withheld an operation: the
+    /// attempt's authority ended, or could not be confirmed, during the run.
+    OperationWithheld,
 }
 
 impl Discrepancy {
@@ -174,6 +185,7 @@ impl Discrepancy {
             Self::CommittedNotWritten => "scoped_read_committed_not_written",
             Self::OperationNotInStream => "scoped_read_operation_not_in_stream",
             Self::ServedNotAnswered => "scoped_read_served_not_answered",
+            Self::OperationWithheld => "scoped_read_operation_withheld",
         }
     }
 }
@@ -357,6 +369,12 @@ pub(crate) fn reconcile(
         if served > stream.answered {
             return Ok(Err(ServedNotAnswered));
         }
+    }
+    if closed
+        .iter()
+        .any(|operation| operation.outcome == "withheld")
+    {
+        return Ok(Err(OperationWithheld));
     }
     Ok(Ok(closed.len()))
 }

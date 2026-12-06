@@ -247,6 +247,37 @@ impl ChildKiller for SharedPtyKiller {
 }
 
 impl HarnessCommand {
+    pub(crate) fn bind_run_budget_engine(&mut self, negotiated: &crate::run_budget::Negotiated) {
+        self.program.clone_from(&negotiated.program);
+    }
+
+    pub(crate) fn bind_chat_workspace_policy(
+        &mut self,
+        file: &Path,
+        policy: &crate::chat_workspace_policy::ChatWorkspacePolicy,
+    ) -> Result<()> {
+        let program = Path::new(&self.program);
+        anyhow::ensure!(program.is_absolute(),
+            "Workspace access requires a resolved Coven Code installation. Update Coven Code and retry.");
+        policy.require_protected(program)?;
+        let end = self
+            .args
+            .iter()
+            .position(|arg| arg == "--")
+            .context("Missing Coven Code prompt boundary")?;
+        self.args.splice(
+            end..end,
+            [
+                "--chat-workspace-policy-v1".into(),
+                file.canonicalize()?
+                    .to_str()
+                    .context("Invalid workspace policy path")?
+                    .into(),
+            ],
+        );
+        Ok(())
+    }
+
     pub fn program(&self) -> &str {
         &self.program
     }
@@ -554,7 +585,10 @@ fn build_harness_command_with_conversation_inner(
         cfg!(windows) || force_codex_stdin,
     );
     let (program, args) = qualify_scoped_write_command(cwd, options, program, args)?;
-    let (program, env_overrides) = prepare_harness_program(harness_id, mode, program)?;
+    let policy = crate::claude_policy::for_launch(harness_id, mode, options)?;
+    let args = policy.prepend_args(harness_id, mode, &program, args);
+    let (program, mut env_overrides) = prepare_harness_program(harness_id, mode, program)?;
+    env_overrides.extend(policy.env);
 
     Ok(HarnessCommand {
         program,
@@ -1895,7 +1929,7 @@ fn terminate_unix_process_group(pid: u32) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn poll_child_exit_without_reaping(child: &std::process::Child) -> io::Result<bool> {
+pub(crate) fn poll_child_exit_without_reaping(child: &std::process::Child) -> io::Result<bool> {
     loop {
         // POSIX leaves siginfo contents unspecified when WNOHANG finds no
         // waitable child, so initialize it for every call and trust si_pid
@@ -3847,11 +3881,11 @@ pub fn build_stream_harness_command_with_conversation(
         args,
     );
     let (program, args) = qualify_scoped_write_command(cwd, options, program, args)?;
-    let (program, env_overrides) = prepare_harness_program(
-        harness_id,
-        crate::harness::HarnessLaunchMode::Stream,
-        program,
-    )?;
+    let mode = crate::harness::HarnessLaunchMode::Stream;
+    let policy = crate::claude_policy::for_launch(harness_id, mode, options)?;
+    let args = policy.prepend_args(harness_id, mode, &program, args);
+    let (program, mut env_overrides) = prepare_harness_program(harness_id, mode, program)?;
+    env_overrides.extend(policy.env);
     Ok(HarnessCommand {
         program,
         args,
@@ -4274,10 +4308,25 @@ fn spawn_captured_drain(
 /// relaying `error: null` (#1268).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeStreamExit {
+    pub budget_result: Option<crate::run_budget::Receipt>,
+    pub budget_queries_complete: bool,
     pub exit_code: i32,
     pub harness_error: Option<String>,
     pub stderr_tail: String,
 }
+
+#[derive(Debug)]
+pub struct NativeReceiptEvidence {
+    pub receipt: crate::run_budget::Receipt,
+}
+
+impl std::fmt::Display for NativeReceiptEvidence {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("engine result was observed before output delivery failed")
+    }
+}
+
+impl std::error::Error for NativeReceiptEvidence {}
 
 /// Redact before bounding: truncating raw text can remove the prefix that
 /// identifies a credential. Bound bytes at a UTF-8 boundary after redaction.
@@ -4322,8 +4371,9 @@ impl NativeStreamExit {
     }
 }
 
-pub fn stream_harness<W: Write>(
+pub(crate) fn stream_harness_with_chat_policy<W: Write>(
     command: &HarnessCommand,
+    policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
     forward_stdin: bool,
     harness_id: &str,
     ledger_session_id: &str,
@@ -4340,6 +4390,7 @@ pub fn stream_harness<W: Write>(
         ledger_session_id,
         privacy,
         out,
+        policy,
     )
 }
 
@@ -4496,7 +4547,11 @@ fn spawn_native_stdout_reader(
     });
 }
 
-fn spawn_native_stdin_forwarder(child_stdin: std::process::ChildStdin, stopped: Arc<AtomicBool>) {
+fn spawn_native_stdin_forwarder(
+    child_stdin: std::process::ChildStdin,
+    stopped: Arc<AtomicBool>,
+    inputs: Arc<Mutex<crate::run_budget::input::Progress>>,
+) {
     #[cfg(unix)]
     thread::spawn(move || {
         use std::os::fd::AsRawFd;
@@ -4523,7 +4578,15 @@ fn spawn_native_stdin_forwarder(child_stdin: std::process::ChildStdin, stopped: 
             }
             let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
             if count <= 0 {
+                if count == 0 {
+                    if let Ok(mut progress) = inputs.lock() {
+                        progress.eof();
+                    }
+                }
                 break;
+            }
+            if let Ok(mut progress) = inputs.lock() {
+                progress.observe(&buffer[..count as usize]);
             }
             if stopped.load(Ordering::Relaxed)
                 || child_stdin.write_all(&buffer[..count as usize]).is_err()
@@ -4543,8 +4606,17 @@ fn spawn_native_stdin_forwarder(child_stdin: std::process::ChildStdin, stopped: 
         while !stopped.load(Ordering::Relaxed) {
             buffer.clear();
             match handle.read_line(&mut buffer) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => {
+                    if let Ok(mut progress) = inputs.lock() {
+                        progress.eof();
+                    }
+                    break;
+                }
+                Err(_) => break,
                 Ok(_) => {
+                    if let Ok(mut progress) = inputs.lock() {
+                        progress.observe(buffer.as_bytes());
+                    }
                     if stopped.load(Ordering::Relaxed)
                         || child_stdin.write_all(buffer.as_bytes()).is_err()
                         || child_stdin.flush().is_err()
@@ -4579,25 +4651,60 @@ fn native_result_error(
         .map(|text| native_failure_text(text, privacy))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn normalize_native_stream_line<W: Write>(
     line: &str,
     harness_id: &str,
     ledger_session_id: &str,
     out: &mut W,
     harness_error: &mut Option<String>,
+    budget_result: &mut Option<crate::run_budget::Receipt>,
     privacy: &crate::privacy::PrivacyConfig,
-) -> Result<()> {
+    policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
+    workspace_admitted: &mut bool,
+) -> Result<bool> {
     if line.trim().is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut frame: serde_json::Value = serde_json::from_str(line)
         .with_context(|| format!("invalid JSON from {harness_id} native stream"))?;
     let object = frame
         .as_object_mut()
         .with_context(|| format!("invalid JSON object from {harness_id} native stream"))?;
+    if let Some(policy) = policy {
+        let init = object.get("type").and_then(serde_json::Value::as_str) == Some("system")
+            && object.get("subtype").and_then(serde_json::Value::as_str) == Some("init");
+        if !*workspace_admitted {
+            anyhow::ensure!(init, "Coven Code returned output before confirming workspace write access. Update Coven Code and retry.");
+            policy.verify_receipt(object.get("effectiveAccess"))?;
+            *workspace_admitted = true;
+        } else if init {
+            // The scoped startup already supplied the one canonical init.
+            return Ok(false);
+        }
+    }
+    if harness_id == crate::engine::ENGINE_HARNESS_ID
+        && object.get("type").and_then(serde_json::Value::as_str) == Some("user")
+    {
+        // A later streamed query must not inherit an earlier query's saved
+        // receipt if the later query crashes or fails before its own result.
+        *budget_result = None;
+        *harness_error = None;
+    }
+    if harness_id == crate::engine::ENGINE_HARNESS_ID
+        && object.get("type").and_then(serde_json::Value::as_str) == Some("result")
+    {
+        *budget_result = crate::run_budget::Receipt::from_native(object)?;
+        if budget_result.is_some() {
+            *harness_error = native_result_error(object, privacy);
+        }
+    }
     if let Some(error) = native_result_error(object, privacy) {
         *harness_error = Some(error);
     }
+    let budget_completed = harness_id == crate::engine::ENGINE_HARNESS_ID
+        && object.get("type").and_then(serde_json::Value::as_str) == Some("result")
+        && budget_result.is_some();
     if !object.contains_key("harness_session_id") {
         if let Some(native_session_id) = object
             .get("session_id")
@@ -4618,7 +4725,8 @@ fn normalize_native_stream_line<W: Write>(
         .with_context(|| format!("forwarding {harness_id} stdout"))?;
     writeln!(out).with_context(|| format!("forwarding {harness_id} stdout"))?;
     out.flush()
-        .with_context(|| format!("flushing {harness_id} stdout"))
+        .with_context(|| format!("flushing {harness_id} stdout"))?;
+    Ok(budget_completed)
 }
 
 #[cfg(test)]
@@ -4666,6 +4774,7 @@ fn stream_harness_with_program_and_env<W: Write>(
         ledger_session_id,
         &crate::privacy::PrivacyConfig::default(),
         out,
+        None,
     )
 }
 
@@ -4680,6 +4789,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     ledger_session_id: &str,
     privacy: &crate::privacy::PrivacyConfig,
     out: &mut W,
+    policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
 ) -> Result<NativeStreamExit> {
     let mut command = std::process::Command::new(program);
     command
@@ -4747,6 +4857,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
         }
     };
     let stdin_stopped = Arc::new(AtomicBool::new(false));
+    let inputs = Arc::new(Mutex::new(crate::run_budget::input::Progress::default()));
     let child_stdin = if forward_stdin {
         match child.stdin.take() {
             Some(stdin) => Some(stdin),
@@ -4773,7 +4884,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     spawn_native_stdout_reader(child_stdout, sender.clone());
     spawn_native_stderr_reader(child_stderr, sender, privacy.clone());
     if let Some(child_stdin) = child_stdin {
-        spawn_native_stdin_forwarder(child_stdin, Arc::clone(&stdin_stopped));
+        spawn_native_stdin_forwarder(child_stdin, Arc::clone(&stdin_stopped), Arc::clone(&inputs));
     }
 
     let activation_signal = match cancellation.activate() {
@@ -4795,7 +4906,10 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     let mut stderr_closed = false;
     let mut stderr_tail = String::new();
     let mut stderr_forwarded = false;
+    let mut workspace_admitted = false;
     let mut harness_error: Option<String> = None;
+    let mut budget_result = None;
+    let mut completed_budget_queries = 0;
     let mut post_exit_deadline = None;
     let mut post_exit_queued_messages = 0_usize;
     let post_exit_drain_timeout = native_post_exit_drain_timeout();
@@ -4870,14 +4984,19 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
 
             match message {
                 Ok(NativeStreamMessage::Line(line)) => {
-                    normalize_native_stream_line(
+                    if normalize_native_stream_line(
                         &line,
                         harness_id,
                         ledger_session_id,
                         out,
                         &mut harness_error,
+                        &mut budget_result,
                         privacy,
-                    )?;
+                        policy,
+                        &mut workspace_admitted,
+                    )? {
+                        completed_budget_queries += 1;
+                    }
                 }
                 Ok(NativeStreamMessage::ReadError(error)) => {
                     anyhow::bail!("reading {harness_id} stdout: {error}");
@@ -4913,18 +5032,39 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
             &cancellation_context
         ));
     }
-    result?;
+    if let Err(error) = result {
+        return Err(match budget_result {
+            Some(receipt) => error.context(NativeReceiptEvidence { receipt }),
+            None => error,
+        });
+    }
     let status = match status {
         Some(status) => status,
         None => waited_status?,
     };
+    if policy.is_some() && !workspace_admitted {
+        anyhow::bail!(
+            "Coven Code did not establish workspace write access. Update Coven Code and retry."
+        );
+    }
     // The reader publishes only at end of stream, so an unfinished capture holds
     // an unredacted prefix that must stay private. Say it is missing instead of
     // reporting an empty tail, which would read as a harness that wrote nothing.
     if !stderr_closed {
         stderr_tail = NATIVE_STDERR_OMITTED.to_string();
     }
+    let budget_queries_complete = !forward_stdin
+        || inputs
+            .lock()
+            .is_ok_and(|progress| progress.saved_queries_cover_input(completed_budget_queries));
+    if forward_stdin && (!budget_queries_complete || !status.success()) {
+        if let Some(receipt) = budget_result.as_mut() {
+            receipt.continuation.resumable = false;
+        }
+    }
     Ok(NativeStreamExit {
+        budget_result,
+        budget_queries_complete,
         exit_code: status.code().unwrap_or(1),
         harness_error,
         stderr_tail,
@@ -6607,6 +6747,11 @@ fn env_u16(name: &str) -> Option<u16> {
         .parse()
         .ok()
         .filter(|value| *value > 0)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn test_macos_process_has_exited(pid: u32) -> std::io::Result<bool> {
+    process_exit_test::macos_process_has_exited(pid)
 }
 
 #[cfg(all(test, unix))]
@@ -9496,6 +9641,8 @@ exit 1
     #[test]
     fn native_stream_failure_summary_without_stderr_names_only_the_exit_code() {
         let exit = NativeStreamExit {
+            budget_result: None,
+            budget_queries_complete: true,
             exit_code: 3,
             harness_error: None,
             stderr_tail: "   \n".to_string(),

@@ -1258,12 +1258,16 @@ fn dispatch_via_local_pty(
         None,
         false,
         None,
+        // max-turns: shell launches do not request a budget.
+        None,
         // permission: the cast/shell path uses the harness default.
         None,
         // add-dirs: the cast/shell path grants no extra directories.
         Vec::new(),
         false,
         false,
+        None,
+        None,
         None,
         None,
     )?;
@@ -2003,12 +2007,16 @@ fn run_guided_harness_session() -> Result<()> {
         None,
         false,
         None,
+        // max-turns: shell launches do not request a budget.
+        None,
         // permission: the cast/shell path uses the harness default.
         None,
         // add-dirs: the cast/shell path grants no extra directories.
         Vec::new(),
         false,
         false,
+        None,
+        None,
         None,
         None,
     )

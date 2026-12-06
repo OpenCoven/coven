@@ -1,3 +1,4 @@
+use crate::timestamp::Rfc3339;
 use std::collections::HashSet;
 use std::env::VarError;
 use std::ffi::{OsStr, OsString};
@@ -12,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use uuid::Uuid;
 
@@ -24,7 +25,11 @@ mod api_response;
 mod api_routes;
 mod capabilities;
 mod chat_context_admission;
+mod chat_workspace_policy;
+mod claude_owner_grants;
+mod claude_policy;
 mod claude_write_scope;
+mod claude_write_scope_audit;
 mod cockpit_sources;
 mod config_paths;
 mod control_plane;
@@ -38,6 +43,8 @@ mod eval_loop;
 mod eval_loop_cli;
 mod event_writer;
 mod execution_binding;
+mod host_cli;
+mod host_sync;
 mod install_conflict;
 #[rustfmt::skip]
 mod request_adoption;
@@ -79,7 +86,7 @@ mod parallel_protocol;
 mod patch;
 mod paths;
 mod pc;
-#[cfg(test)]
+#[cfg(any(test, feature = "threads-test-clock"))]
 mod power_loss_tests;
 mod privacy;
 mod project;
@@ -90,6 +97,7 @@ mod pty_runner;
 mod repos_config;
 mod request_authority;
 mod reset;
+mod run_budget;
 mod session_launch;
 mod session_policy;
 mod settings;
@@ -100,6 +108,7 @@ mod stream_json;
 mod stream_turn_state;
 mod theme;
 mod threads_clock;
+mod timestamp;
 mod tui;
 mod verification;
 mod ward_audit_census;
@@ -111,6 +120,8 @@ mod ward_probes;
 mod ward;
 mod ward_decision;
 mod ward_migrate;
+#[cfg(feature = "threads-test-clock")]
+mod ward_power_loss_fixture;
 // The coven-threads validator call site: typed authority-state gating of
 // protected-surface mutations (OpenCoven/coven-threads Phase 2). Runs before
 // Ward::apply on the same write path; see threads_gate.rs.
@@ -342,6 +353,23 @@ impl From<MemoryImportSourceArg> for memory_import::MemoryImportSourceKind {
     }
 }
 
+#[derive(clap::Args, Debug)]
+struct ChatWorkspaceArgs {
+    #[arg(
+        long,
+        value_name = "FILE",
+        help = "Host-owned Chat workspace policy v1; fails closed unless native enforcement can be verified"
+    )]
+    chat_workspace_policy_v1: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "chat_workspace_policy_v1",
+        help = "Read-only staged Chat input folder, never a write grant"
+    )]
+    chat_input_directory: Option<PathBuf>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
@@ -402,6 +430,14 @@ enum Command {
         #[command(subcommand)]
         command: EngineCommand,
     },
+    /// Reconcile a local Castle folder or run an independent peer.
+    Host {
+        /// Select the Castle for this operation.
+        #[arg(long, global = true, default_value = "demo")]
+        castle: coven_host::CastleId,
+        #[command(subcommand)]
+        command: host_cli::Command,
+    },
     #[command(about = "Manage the local Coven daemon")]
     #[command(
         long_about = "Manage the local Coven daemon that hosts live sessions and the local socket API. `daemon start` launches the background daemon process when it is not already running; the long-running foreground server process stays internal and is not meant to be run by hand."
@@ -419,6 +455,13 @@ enum Command {
     ProcessSupervisor {
         #[arg(long, value_name = "PROTOCOL")]
         protocol: String,
+    },
+    #[command(hide = true, name = "mobile-gateway-worker")]
+    MobileGatewayWorker {
+        #[arg(long)]
+        protocol: String,
+        #[arg(long)]
+        home: PathBuf,
     },
     #[command(about = "Inspect and decide Ward proposals or migrate configuration")]
     Ward {
@@ -514,6 +557,12 @@ enum Command {
         speed: Option<String>,
         #[arg(
             long,
+            value_name = "N",
+            help = "Positive finite model-round budget; requires a declared adapter and negotiated engine run-budget v1"
+        )]
+        max_turns: Option<std::num::NonZeroU32>,
+        #[arg(
+            long,
             value_name = "MODE",
             value_parser = ["full", "read-only"],
             help = "Sandbox/permission policy for the harness: full (default) or read-only. Maps to each harness's native flag (codex --sandbox, claude --permission-mode). Harnesses with no sandbox mechanism warn and continue."
@@ -531,6 +580,8 @@ enum Command {
             help = "Explicit Claude scoped-write v1 authority document; requires a qualified Claude streamed profile, and cannot be combined with --permission or --add-dir"
         )]
         write_scope: Option<PathBuf>,
+        #[command(flatten)]
+        chat_workspace: Box<ChatWorkspaceArgs>,
         #[arg(
             long,
             help = "Emit JSONL events on stdout (system.init / user / assistant / tool_result / result)"
@@ -835,6 +886,9 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
         about = "Submit, read, watch and cancel one familiar mission on the running daemon"
     )]
     Missions {
+        /// Require the daemon to verify the reviewed store for this operation.
+        #[arg(long, global = true)]
+        expected_principal: Option<String>,
         #[command(subcommand)]
         command: missions_cli::MissionsCommand,
     },
@@ -968,7 +1022,11 @@ enum MobileRestoreCommand {
             help = "Separate selected snapshot home; copied only after the restore fence is durable"
         )]
         snapshot_home: PathBuf,
-        #[arg(long, help = "Previously pinned installation fingerprint (base64url)")]
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            help = "Previously pinned installation fingerprint (base64url)"
+        )]
         installation_fingerprint: String,
         #[arg(long, help = "Stable UUID for this restore and every retry")]
         operation_id: uuid::Uuid,
@@ -1010,6 +1068,16 @@ enum MobileRelayCommand {
     Enable,
     #[command(about = "Disable relay access while retaining paired devices and endpoint settings")]
     Disable,
+    #[command(
+        about = "Reset relay settings to disabled with no endpoints, retaining devices and identity"
+    )]
+    Reset {
+        #[arg(
+            long,
+            help = "Confirm discarding all relay endpoints and certificate trust"
+        )]
+        yes: bool,
+    },
     #[command(about = "Show relay configuration status (not connection status)")]
     Status {
         #[arg(long)]
@@ -2110,6 +2178,11 @@ fn main() -> Result<()> {
             }
         }
     }
+    // Peer commands are independent of the desktop profile. Client commands
+    // acquire their state through the daemon, including its existing startup gate.
+    if matches!(&cli.command, Some(Command::Host { .. })) {
+        return run_cli(cli);
+    }
     if matches!(
         &cli.command,
         Some(Command::Config {
@@ -2147,6 +2220,14 @@ fn main() -> Result<()> {
             std::process::exit(70);
         }
         unreachable!("process supervisor exits with its target status");
+    }
+
+    if let Some(Command::MobileGatewayWorker { protocol, home }) = &cli.command {
+        if let Err(error) = mobile_memory::gateway::process::run_worker(protocol, home) {
+            eprintln!("coven mobile worker failed: {error:#}");
+            std::process::exit(70);
+        }
+        unreachable!("mobile worker exits after native authority cleanup");
     }
 
     let loaded =
@@ -2279,9 +2360,13 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Some(Command::Adapter { command }) => run_adapter_command(command),
         Some(Command::Engine { command }) => run_engine_command(command),
+        Some(Command::Host { castle, command }) => host_cli::run(castle, command),
         Some(Command::Daemon { command }) => run_daemon_command(command),
         Some(Command::ProcessSupervisor { .. }) => {
             unreachable!("process supervisor runs before state initialization")
+        }
+        Some(Command::MobileGatewayWorker { .. }) => {
+            unreachable!("mobile gateway worker runs before state initialization")
         }
         Some(Command::Ward { command }) => run_ward_command(command),
         Some(Command::FamiliarLedger { command }) => familiar_cli::run(command),
@@ -2301,9 +2386,11 @@ fn run_cli(cli: Cli) -> Result<()> {
             model,
             think,
             speed,
+            max_turns,
             permission,
             add_dir,
             write_scope,
+            chat_workspace,
             stream_json,
             stream_json_input,
         }) => run_session(
@@ -2320,12 +2407,15 @@ fn run_cli(cli: Cli) -> Result<()> {
             model.as_deref(),
             think,
             speed.as_deref(),
+            max_turns.map(std::num::NonZeroU32::get),
             permission.as_deref(),
             add_dir,
             stream_json,
             stream_json_input,
             context_admission.as_deref(),
             write_scope.as_deref(),
+            chat_workspace.chat_workspace_policy_v1.as_deref(),
+            chat_workspace.chat_input_directory.as_deref(),
         ),
         Some(Command::Sessions {
             command,
@@ -2497,6 +2587,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                     }
                     MobileRelayCommand::Enable => mobile_memory::relay::run_enable(),
                     MobileRelayCommand::Disable => mobile_memory::relay::run_disable(),
+                    MobileRelayCommand::Reset { yes } => mobile_memory::relay::run_reset(yes),
                     MobileRelayCommand::Status { json } => mobile_memory::relay::run_status(json),
                 },
                 MobileMemoryCommand::Enable { bind, endpoint } => {
@@ -2551,7 +2642,10 @@ fn run_cli(cli: Cli) -> Result<()> {
             SchedulerCommand::Loop { loop_id, json } => observe::run_scheduler_loop(&loop_id, json),
         },
         Some(Command::Automations { command }) => run_automations_command(command),
-        Some(Command::Missions { command }) => missions_cli::run(command),
+        Some(Command::Missions {
+            command,
+            expected_principal,
+        }) => missions_cli::run(command, expected_principal),
         Some(Command::Travel { command }) => match command {
             TravelCommand::State {
                 client,
@@ -2953,7 +3047,7 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     // so they become searchable. This is a one-time cost per session: once
     // `transcript_indexed_at` is set the ingest function is a no-op.
     let coven_home = coven_home_dir()?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let now = chrono::Utc::now().nanos_z();
     let mut ingest_warned = false;
     match store::list_uningest_external_sessions(&conn) {
         Ok(pending) => {
@@ -5794,12 +5888,15 @@ fn run_session(
     model: Option<&str>,
     think: bool,
     speed: Option<&str>,
+    max_turns: Option<u32>,
     permission: Option<&str>,
     add_dirs: Vec<String>,
     stream_json: bool,
     stream_json_input: bool,
     context_admission: Option<&Path>,
     write_scope: Option<&Path>,
+    chat_workspace_policy_v1: Option<&Path>,
+    chat_input_directory: Option<&Path>,
 ) -> Result<()> {
     let context_admission = context_admission
         .map(chat_context_admission::Request::read)
@@ -5819,8 +5916,41 @@ fn run_session(
         anyhow::bail!("--detach and --continue are mutually exclusive");
     }
 
+    let chat_policy = if let Some(file) = chat_workspace_policy_v1 {
+        anyhow::ensure!(stream_json && !detach && permission.is_none() && add_dirs.is_empty() && write_scope.is_none() && context_admission.is_none(),
+            "Chat workspace access requires streamed execution without separate permission, add-dir, write-scope or context options");
+        anyhow::ensure!(
+            harness_id == engine::ENGINE_HARNESS_ID && cfg!(target_os = "macos"),
+            "This engine cannot verify workspace write access on this host. Use an updated Coven Code on macOS, or select an engine with verified workspace access."
+        );
+        let cwd = cwd.unwrap_or(Path::new("."));
+        let policy = chat_workspace_policy::ChatWorkspacePolicy::read(file, cwd)?;
+        policy.require_protected(file)?;
+        policy.require_protected(&std::env::current_exe()?)?;
+        if let Some(directory) = chat_input_directory {
+            anyhow::ensure!(
+                directory.is_absolute() && directory.is_dir(),
+                "Chat input folder is unavailable"
+            );
+            policy.require_protected(directory)?;
+        }
+        Some((file, policy))
+    } else {
+        None
+    };
+    let mut budget_engine = if max_turns.is_some() {
+        Some(run_budget::negotiate(harness_id, max_turns)?)
+    } else {
+        None
+    };
     let selected_harness =
         session_launch::validate_harness(harness_id, session_launch::HarnessCheck::Available)?;
+    if chat_policy.is_some() {
+        anyhow::ensure!(
+            selected_harness.source == "bundled" && selected_harness.capabilities.stream,
+            "Workspace access requires the built-in Coven Code adapter."
+        );
+    }
     let current_dir = std::env::current_dir().context("failed to read current directory")?;
     let session_launch::LaunchPaths { project_root, cwd } =
         session_launch::resolve_launch_paths(&current_dir, cwd).map_err(|error| match error {
@@ -5853,7 +5983,7 @@ fn run_session(
     let coven_home = coven_home_dir()?;
     let store_path = coven_store_path()?;
     let conn = store::open_store(&store_path)?;
-    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let now = Utc::now().nanos_z();
 
     // Expand @path / @T-<id> / @@search refs before dispatching to the harness.
     // Keep the original `prompt` for session title and human-facing output so titles
@@ -5960,6 +6090,7 @@ fn run_session(
         model: requested_model,
         think,
         speed: requested_speed,
+        max_turns,
         permission: requested_permission,
         add_dirs: &requested_add_dirs,
         launch_policy: scoped_policy.as_ref(),
@@ -6044,7 +6175,30 @@ fn run_session(
             .unwrap_or_else(|| source.id.clone())
     });
 
-    store::insert_session(&conn, &record)?;
+    // Held until this process exits, so a later start sees this run as live.
+    let mut _fresh_owner = None;
+    let engine_claim = if selected_harness.id == engine::ENGINE_HARNESS_ID {
+        if let Some(engine_session_id) = resume_group_id.as_deref() {
+            run_budget::state::start(
+                &conn,
+                &coven_home,
+                &record,
+                engine_session_id,
+                max_turns.is_some(),
+                &mut budget_engine,
+            )?
+        } else {
+            if budget_engine.is_some() {
+                _fresh_owner = Some(run_budget::state::start_fresh(&conn, &coven_home, &record)?);
+            } else {
+                store::insert_session(&conn, &record)?;
+            }
+            None
+        }
+    } else {
+        store::insert_session(&conn, &record)?;
+        None
+    };
 
     if !stream_json {
         println!(
@@ -6058,7 +6212,7 @@ fn run_session(
     }
 
     let stream_started = std::time::Instant::now();
-    if stream_json {
+    if stream_json && chat_policy.is_none() {
         emit_stream_event(&stream_json::Event::System(stream_json::System {
             subtype: "init".into(),
             cwd: cwd.to_string_lossy().into_owned(),
@@ -6078,7 +6232,8 @@ fn run_session(
     // *not* emit it itself: detach (no harness runs) and codex / generic
     // non-stream harnesses. Native pass-through skips this so we don't
     // duplicate the user message the harness echoes through its protocol.
-    let stream_harness_passthrough = stream_json && selected_harness.capabilities.stream;
+    let stream_harness_passthrough = (stream_json || max_turns.is_some() || engine_claim.is_some())
+        && selected_harness.capabilities.stream;
     let synthesize_user_event = should_synthesize_stream_user_event(
         stream_json,
         &expanded_prompt,
@@ -6130,19 +6285,28 @@ fn run_session(
     if stream_harness_passthrough {
         let privacy_config = privacy::load_config(&coven_home).unwrap_or_default();
         let stdout = io::stdout();
-        let mut handle = stdout.lock();
-        let stream_conversation_hint = if is_resume {
-            harness::ConversationHint::Resume {
-                id: resume_group_id
-                    .as_ref()
-                    .expect("resume group exists")
-                    .clone(),
-            }
+        let mut handle: Box<dyn Write + '_> = if stream_json {
+            Box::new(stdout.lock())
         } else {
-            harness::ConversationHint::Init {
-                id: record.id.clone(),
-            }
+            Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
+        let stream_conversation_hint =
+            if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
+                harness::ConversationHint::Init {
+                    id: claim.engine_session_id.clone(),
+                }
+            } else if is_resume {
+                harness::ConversationHint::Resume {
+                    id: resume_group_id
+                        .as_ref()
+                        .expect("resume group exists")
+                        .clone(),
+                }
+            } else {
+                harness::ConversationHint::Init {
+                    id: record.id.clone(),
+                }
+            };
         let familiar_for_args = spec
             .as_ref()
             .filter(|s| s.system_prompt_flag.is_some())
@@ -6157,9 +6321,16 @@ fn run_session(
             launch_options,
         );
         let stream_exit = command.and_then(|mut command| {
+            if let Some(negotiated) = &budget_engine {
+                command.bind_run_budget_engine(negotiated);
+            }
             apply_maintenance_participant(&mut command, maintenance_writer.as_ref())?;
-            pty_runner::stream_harness(
+            if let Some((file, policy)) = &chat_policy {
+                command.bind_chat_workspace_policy(file, policy)?;
+            }
+            pty_runner::stream_harness_with_chat_policy(
                 &command,
+                chat_policy.as_ref().map(|(_, policy)| policy),
                 stream_json_input,
                 &selected_harness.id,
                 &record.id,
@@ -6182,6 +6353,28 @@ fn run_session(
         let stream_exit = match stream_exit {
             Ok(exit) => exit,
             Err(error) => {
+                let retained = if let Some(evidence) =
+                    error.downcast_ref::<pty_runner::NativeReceiptEvidence>()
+                {
+                    let confirmed = run_budget::validate_applied(
+                        &evidence.receipt,
+                        max_turns,
+                        engine_claim.as_ref(),
+                    )
+                    .is_ok();
+                    // A one-shot result is its last query. For a stream-input
+                    // disconnect, unread later input/output may exist: retain
+                    // identity and evidence without promising safe resumption.
+                    run_budget::state::retain(
+                        &conn,
+                        &record.id,
+                        &evidence.receipt,
+                        engine_claim.as_ref(),
+                        confirmed && !stream_json_input,
+                    )
+                } else {
+                    Ok(())
+                };
                 store::update_session_status(
                     &conn,
                     &record.id,
@@ -6195,24 +6388,73 @@ fn run_session(
                     persist_terminal(FAILED_SESSION_STATUS, None, Some(failure.clone()));
                 // The original protocol/runner error remains primary even if
                 // the consumer also closed stdout before the terminal frame.
-                let _ = emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
-                    subtype: "error_during_execution".into(),
-                    duration_ms: stream_started.elapsed().as_millis() as u64,
-                    is_error: true,
-                    num_turns: 1,
-                    session_id: record.id.clone(),
-                    harness_session_id: None,
-                    error: Some(failure),
-                    usage: None,
-                }));
+                if stream_json {
+                    let _ =
+                        emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
+                            subtype: "error_during_execution".into(),
+                            duration_ms: stream_started.elapsed().as_millis() as u64,
+                            is_error: true,
+                            num_turns: 1,
+                            session_id: record.id.clone(),
+                            harness_session_id: None,
+                            error: Some(failure),
+                            usage: None,
+                        }));
+                }
+                if let Err(retention_error) = retained {
+                    return Err(error.context(format!(
+                        "failed to retain engine receipt: {retention_error:#}"
+                    )));
+                }
                 if let Err(persistence_error) = persistence {
                     return Err(error.context(format!("{persistence_error:#}")));
                 }
                 return Err(error);
             }
         };
-        let exit_code = stream_exit.exit_code;
-        let is_error = exit_code != 0;
+        let mut budget_result = stream_exit.budget_result.clone();
+        let mut confirmation_error = match budget_result.as_ref() {
+            Some(_) if !stream_exit.budget_queries_complete => Some(
+                "The streamed engine did not confirm a saved result for all forwarded input; unfinished work cannot safely continue.".to_owned()
+            ),
+            Some(receipt) => run_budget::validate_applied(receipt, max_turns, engine_claim.as_ref()).err().map(|error| error.to_string()),
+            None if (max_turns.is_some() || engine_claim.is_some()) && stream_exit.harness_error.is_none() && stream_exit.exit_code == 0 =>
+                Some("The engine did not confirm its applied budget and saved continuation; unfinished work is retained.".to_owned()),
+            None => None,
+        };
+        if let Some(receipt) = budget_result.as_mut() {
+            let confirmed = confirmation_error.is_none();
+            if let Err(error) = run_budget::state::retain(
+                &conn,
+                &record.id,
+                receipt,
+                engine_claim.as_ref(),
+                confirmed,
+            ) {
+                confirmation_error = Some(format!(
+                    "Failed to retain verified engine continuation: {error:#}"
+                ));
+            }
+            if confirmation_error.is_some() {
+                receipt.continuation.resumable = false;
+            }
+        }
+        if !stream_exit.budget_queries_complete {
+            // Its receipt belongs to an earlier query. Keep it as durable
+            // evidence above, but do not present its outcome/count as the
+            // final unconfirmed query's applied result.
+            budget_result = None;
+        }
+        let exit_code = if confirmation_error.is_some() {
+            1
+        } else {
+            stream_exit.exit_code
+        };
+        let is_error = exit_code != 0
+            || stream_exit.harness_error.is_some()
+            || budget_result
+                .as_ref()
+                .is_some_and(|receipt| receipt.is_error);
         let status = if is_error { "failed" } else { "completed" };
         // A non-zero exit without a harness `result` frame used to reach
         // clients as `error: null` and leave the ledger empty (#1268). Carry
@@ -6220,7 +6462,9 @@ fn run_session(
         // stderr tail, on both the result frame and the terminal event.
         let failure = is_error.then(|| {
             pty_runner::native_failure_text(
-                &stream_exit.failure_summary(&selected_harness.id),
+                &confirmation_error
+                    .clone()
+                    .unwrap_or_else(|| stream_exit.failure_summary(&selected_harness.id)),
                 &privacy_config,
             )
         });
@@ -6234,7 +6478,7 @@ fn run_session(
         // Persist independently of stdout delivery. A disconnected client
         // must not erase terminal evidence from the session ledger.
         let persistence = persist_terminal(status, Some(exit_code), failure.clone());
-        let emission = emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
+        let terminal = stream_json::RunResult {
             subtype: if is_error {
                 "error_during_execution".into()
             } else {
@@ -6247,14 +6491,33 @@ fn run_session(
             harness_session_id: None,
             error: failure.clone(),
             usage: None,
-        }));
+        };
+        let emission = if !stream_json {
+            println!();
+            if let Some(receipt) = budget_result.as_ref() {
+                println!(
+                    "Model rounds: {}/{} ({:?}).",
+                    receipt.turn_budget.consumed,
+                    receipt.turn_budget.max_turns,
+                    receipt.turn_budget.source
+                );
+            }
+            if let Some(error) = &failure {
+                eprintln!("Run unfinished: {error}");
+            }
+            Ok(())
+        } else if let Some(receipt) = budget_result.as_ref() {
+            receipt.emit(terminal)
+        } else {
+            emit_stream_event(&stream_json::Event::Result(terminal))
+        };
         persistence?;
         emission?;
         if archive {
             let archived_at = current_timestamp();
             store::archive_session(&conn, &record.id, &archived_at)?;
         }
-        if is_error {
+        if is_error && exit_code != 0 {
             exit_with_session_code(exit_code, true);
         }
         return Ok(());
@@ -6901,9 +7164,7 @@ fn post_daemon_request(coven_home: &Path, path: &str, body: &str) -> Result<u16>
     stream
         .write_all(request.as_bytes())
         .context("failed to write Coven daemon request")?;
-    stream
-        .shutdown(std::net::Shutdown::Write)
-        .context("failed to finish Coven daemon request")?;
+    daemon::finish_daemon_request(&stream).context("failed to finish Coven daemon request")?;
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
@@ -6933,7 +7194,7 @@ fn joined_prompt(prompt_args: &[String]) -> Result<String> {
 }
 
 pub(crate) fn current_timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
+    Utc::now().nanos_z()
 }
 
 fn session_title(title: Option<&str>, prompt: &str) -> String {
@@ -9809,6 +10070,7 @@ mod tests {
             available,
             install_hint: String::new(),
             capabilities: coven_runtime_spec::Capabilities::BASELINE,
+            run_budget: None,
             source: "built-in".to_string(),
             manifest_path: None,
         }
@@ -9965,6 +10227,7 @@ mod tests {
             available,
             install_hint: install_hint.to_string(),
             capabilities: coven_runtime_spec::Capabilities::BASELINE,
+            run_budget: None,
             source: "built-in".to_string(),
             manifest_path: None,
         }
@@ -10684,6 +10947,87 @@ mod tests {
             "coven 0.7.0-3-gabc123 (engine not installed, pinned 0.6.1)"
         );
     }
+    #[test]
+    fn mobile_restore_install_accepts_every_base64url_prefix() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+        for prefix in 0_u8..64 {
+            let mut bytes = [0_u8; 32];
+            bytes[0] = prefix << 2;
+            let pin = URL_SAFE_NO_PAD.encode(bytes);
+            for equals in [false, true] {
+                let mut args: Vec<String> = [
+                    "coven",
+                    "memory",
+                    "mobile",
+                    "restore",
+                    "install",
+                    "--authority",
+                    "authority.json",
+                    "--snapshot-home",
+                    "snapshot",
+                    "--operation-id",
+                    "00000000-0000-0000-0000-000000000001",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+                if equals {
+                    args.push(format!("--installation-fingerprint={pin}"));
+                } else {
+                    args.extend(["--installation-fingerprint".to_owned(), pin.clone()]);
+                }
+                let parsed = Cli::try_parse_from(args).unwrap_or_else(|error| {
+                    panic!("valid base64url prefix {prefix}, equals={equals}: {error}")
+                });
+                match parsed.command {
+                    Some(Command::Memory {
+                        command:
+                            Some(MemoryCommand::Mobile {
+                                command:
+                                    MobileMemoryCommand::Restore {
+                                        command:
+                                            MobileRestoreCommand::Install {
+                                                installation_fingerprint,
+                                                ..
+                                            },
+                                    },
+                            }),
+                        ..
+                    }) => assert_eq!(installation_fingerprint, pin),
+                    other => panic!("expected mobile restore install, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_restore_install_rejects_unknown_options_and_missing_values() {
+        let args = [
+            "coven",
+            "memory",
+            "mobile",
+            "restore",
+            "install",
+            "--authority",
+            "authority.json",
+            "--snapshot-home",
+            "snapshot",
+            "--operation-id",
+            "00000000-0000-0000-0000-000000000001",
+        ];
+        let mut unknown = args.to_vec();
+        unknown.extend([
+            "--installation-fingerprint",
+            "-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "--unrecognized-option",
+        ]);
+        assert!(Cli::try_parse_from(unknown).is_err());
+        let mut missing = args.to_vec();
+        missing.push("--installation-fingerprint");
+        assert!(Cli::try_parse_from(missing).is_err());
+    }
+
     #[test]
     fn mobile_restore_export_cli_requires_explicit_private_output() {
         for json in [false, true] {

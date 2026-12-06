@@ -1,13 +1,21 @@
 mod proposal_apply_intent;
+mod proposal_decision_origin;
 mod proposal_document;
 mod proposal_preflight;
 mod proposal_revision;
+mod window_recovery;
 #[cfg(test)]
 use crate::proposal_store::read_scheduler_cursor;
 use crate::proposal_store::{scheduler_candidate_batch, write_scheduler_cursor};
+use crate::timestamp::Rfc3339;
 use proposal_apply_intent::{
     append_proposal_apply_intent, invalid_proposal_apply_intent, load_proposal_apply_intent,
     ProposalApplyingState, ProposalBeforeImage,
+};
+use proposal_decision_origin::{
+    bound_proposal_decision_purpose, invalid_proposal_decision_origin, trusted_decision_approver,
+    trusted_decision_approver_for_purpose, TrustedProposalDecisionOrigin,
+    HISTORICAL_UNKNOWN_DECISION_ACTOR,
 };
 use proposal_document::{ProposalAuthority, ProposalEnvelopeDocument};
 pub(crate) use proposal_preflight::validate_proposal_envelope_preflight;
@@ -23,7 +31,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use chrono::{Duration, SecondsFormat, Utc};
+use chrono::{Duration, Utc};
 use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -73,34 +81,52 @@ struct DirectApplyPauseState {
     released: bool,
     watchdog_expired: bool,
     fail_audit_directory_sync: bool,
+    /// Set when a traced worker returns without reaching the pause.
+    worker_returned: Option<String>,
 }
 
 #[cfg(test)]
 struct DirectApplyPause {
     state: Mutex<DirectApplyPauseState>,
     changed: std::sync::Condvar,
+    /// Checkpoints the traced worker passed, for the guard's failure message.
+    phases: std::sync::Arc<crate::threads_clock::request_diagnostics::test_recorder::PhaseLog>,
 }
 
 #[cfg(test)]
 impl DirectApplyPause {
     fn wait_until_reached(&self, description: &str) {
-        let deadline = std::time::Instant::now() + TEST_SYNC_TIMEOUT;
+        self.wait_until_reached_within(description, TEST_SYNC_TIMEOUT);
+    }
+
+    /// Wait for the worker to reach the pre-audit pause.
+    ///
+    /// The timeout is a hang guard, not a latency claim (#1811). When it
+    /// expires, the panic lists the checkpoints the traced worker passed, so
+    /// a starved run shows where it stalled. A traced worker that returns
+    /// early fails the wait at once with its response instead of a timeout.
+    fn wait_until_reached_within(&self, description: &str, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
         let mut state = self.state.lock().expect("direct apply pause lock poisoned");
         while !state.reached && !state.watchdog_expired {
+            if let Some(returned) = state.worker_returned.take() {
+                drop(state);
+                panic!(
+                    "{description}: the worker returned before reaching the pause: {returned}\n\
+                     phases:\n{}",
+                    self.phases.render()
+                );
+            }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 drop(state);
-                panic!("timed out after {TEST_SYNC_TIMEOUT:?} waiting for {description}");
+                self.panic_timed_out(description, timeout);
             }
-            let (next, timeout) = self
+            let (next, _) = self
                 .changed
                 .wait_timeout(state, remaining)
                 .expect("direct apply pause lock poisoned");
             state = next;
-            if timeout.timed_out() && !state.reached && !state.watchdog_expired {
-                drop(state);
-                panic!("timed out after {TEST_SYNC_TIMEOUT:?} waiting for {description}");
-            }
         }
         let watchdog_expired = state.watchdog_expired;
         drop(state);
@@ -108,6 +134,24 @@ impl DirectApplyPause {
             !watchdog_expired,
             "direct apply pre-audit pause watchdog expired before {description}"
         );
+    }
+
+    fn panic_timed_out(&self, description: &str, timeout: std::time::Duration) -> ! {
+        panic!(
+            "timed out after {timeout:?} waiting for {description}\nphases:\n{}",
+            self.phases.render()
+        );
+    }
+
+    fn worker_returned(&self, summary: String) {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !state.reached {
+            state.worker_returned = Some(summary);
+            self.changed.notify_all();
+        }
     }
 
     fn release(&self) {
@@ -151,6 +195,33 @@ impl DirectApplyPauseGuard {
     fn fail_audit_directory_sync(&self) {
         self.pause.state.lock().unwrap().fail_audit_directory_sync = true;
     }
+
+    /// Wrap the worker that should reach this pause.
+    ///
+    /// The worker records its checkpoints into the pause's phase log, and
+    /// reports its response if it returns while the test is still waiting.
+    fn traced(
+        &self,
+        work: impl FnOnce() -> Result<ApiResponse> + Send + 'static,
+    ) -> impl FnOnce() -> Result<ApiResponse> + Send + 'static {
+        let pause = std::sync::Arc::clone(&self.pause);
+        move || {
+            let recording = pause.phases.record_on_this_thread();
+            pause.phases.note("worker-start");
+            let result = work();
+            pause.phases.note("worker-returned");
+            drop(recording);
+            pause.worker_returned(match &result {
+                Ok(response) => format!(
+                    "status {} body {}",
+                    response.status,
+                    response.body.chars().take(400).collect::<String>()
+                ),
+                Err(error) => format!("error {error:#}"),
+            });
+            result
+        }
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +255,7 @@ fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPa
     let pause = std::sync::Arc::new(DirectApplyPause {
         state: Mutex::new(DirectApplyPauseState::default()),
         changed: std::sync::Condvar::new(),
+        phases: crate::threads_clock::request_diagnostics::test_recorder::PhaseLog::new(),
     });
     direct_apply_pauses()
         .lock()
@@ -342,6 +414,7 @@ fn maybe_pause_direct_apply_before_audit(coven_home: &Path, familiar_id: &str) {
         .state
         .lock()
         .expect("direct apply pause lock poisoned");
+    pause.phases.note("pre-audit-pause-reached");
     state.reached = true;
     pause.changed.notify_all();
     let deadline = std::time::Instant::now() + TEST_SYNC_TIMEOUT;
@@ -609,6 +682,9 @@ pub(crate) const RUNTIME_AUTHORITY_PROJECTION_UNSUPPORTED: &str =
     "runtime does not accept automation authority projections; no process started";
 
 pub trait SessionRuntime {
+    fn host_worker(&self) -> Option<&crate::host_sync::Workers> {
+        None
+    }
     fn launch_session(&self, launch: &SessionLaunch) -> Result<()>;
     fn launch_session_with_writer(
         &self,
@@ -938,6 +1014,20 @@ fn handle_request_with_runtime_authority_and_automation_time(
             200,
             &health_response_with_hub(coven_home, daemon, runtime.event_writer_health(), authority),
         ),
+        (_, route) if route.starts_with("/host/") => {
+            if authority != RequestAuthority::OwnerLocalIpc {
+                return api_error(
+                    403,
+                    "owner_local_required",
+                    "Host sync requires owner-local IPC.",
+                    None,
+                );
+            }
+            let Some(worker) = runtime.host_worker() else {
+                return api_error(503, "unavailable", "Host sync worker is unavailable.", None);
+            };
+            worker.route(method, route, body)
+        }
         ("GET", "/capabilities") => json_response(200, &control_plane::capabilities()),
         ("GET", "/session-policy") => crate::session_policy::discovery_response(),
         ("POST", "/sessions/restricted") => crate::session_policy::restricted_response(
@@ -1080,7 +1170,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let id = path
                 .trim_start_matches("/familiars/")
                 .trim_end_matches("/edits");
-            apply_familiar_edits(coven_home, id, body)
+            apply_familiar_edits(coven_home, id, body, authority)
         }
         // The append-only ward_audit ledger for one familiar — where the
         // /edits write path persists its Gate 4 apply records (#414).
@@ -1105,6 +1195,16 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 })),
             )
         }
+        #[cfg(feature = "threads-test-clock")]
+        (_, "/internal/ward/power-loss") if !authority.allows_ward_proposal_access() => api_error(
+            403,
+            "transport_forbidden",
+            "Synthetic Ward power-loss control requires the owner-gated local IPC transport.",
+            Some(json!({
+                "requiredAuthority": "owner_local_ipc",
+                "writeApplied": false,
+            })),
+        ),
         #[cfg(feature = "threads-test-clock")]
         (_, path)
             if (path == "/internal/threads/test-clock"
@@ -1155,6 +1255,8 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ("POST", "/internal/threads/test-clock/tick") => {
             deterministic_threads_tick_response(coven_home, body)
         }
+        #[cfg(feature = "threads-test-clock")]
+        ("POST", "/internal/ward/power-loss") => ward_power_loss_fixture_response(coven_home, body),
         ("GET", "/skills") => json_response(200, &crate::cockpit_sources::scan_skills(coven_home)?),
         ("GET", p) if p.starts_with("/skills/eval-loop/") && !p.ends_with("/run") => {
             let familiar_id = p.trim_start_matches("/skills/eval-loop/");
@@ -1587,11 +1689,9 @@ fn generate_travel_profile(coven_home: &Path, body: Option<&str>) -> Result<ApiR
     )?;
 
     let now = Utc::now();
-    let generated_at = now.to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let expires_at =
-        (now + Duration::seconds(expires_in_seconds)).to_rfc3339_opts(SecondsFormat::Nanos, true);
-    let stale_after =
-        (now + Duration::seconds(stale_after_seconds)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let generated_at = now.nanos_z();
+    let expires_at = (now + Duration::seconds(expires_in_seconds)).nanos_z();
+    let stale_after = (now + Duration::seconds(stale_after_seconds)).nanos_z();
     let profile_id = format!("travel_{}", Uuid::new_v4());
     let source_revision = json!({
         "memoryRevision": format!("mem_{}", Uuid::new_v4()),
@@ -6059,6 +6159,7 @@ fn apply_familiar_edits(
     coven_home: &Path,
     familiar_id: &str,
     body: Option<&str>,
+    authority: RequestAuthority,
 ) -> Result<ApiResponse> {
     use crate::threads_clock::request_diagnostics::{checkpoint, Phase};
     use crate::ward;
@@ -6166,6 +6267,28 @@ fn apply_familiar_edits(
         .lock()
         .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
     checkpoint(Phase::LockAcquired);
+    let fresh_id = if let Some(reference) = payload.get("freshIntakeFor") {
+        if !authority.allows_ward_proposal_access() {
+            return api_error(
+                403,
+                "transport_forbidden",
+                "Fresh proposal intake requires owner-local IPC.",
+                None,
+            );
+        }
+        match window_recovery::fresh_intake(
+            coven_home,
+            familiar_id,
+            reference,
+            &edits,
+            &authorization,
+        )? {
+            window_recovery::FreshIntake::Stage(id) => Some(id),
+            window_recovery::FreshIntake::Respond(response) => return Ok(response),
+        }
+    } else {
+        None
+    };
     let workspace = crate::cockpit_sources::familiar_workspace(coven_home, familiar_id);
     let config = match ward::WardConfig::load(&workspace) {
         Ok(Some(config)) => config,
@@ -6434,11 +6557,14 @@ fn apply_familiar_edits(
         let staged = match crate::threads_gate::stage_coherence_proposal(
             &mut audit_reservation,
             coven_home,
-            familiar_id,
-            &workspace,
-            &config,
             &staged_edits,
-            &authorization,
+            crate::threads_gate::StagingProbeContext {
+                familiar_id,
+                workspace: &workspace,
+                config: &config,
+                authorization: &authorization,
+            },
+            fresh_id,
         ) {
             Ok(staged) => staged,
             Err(error) if crate::proposal_store::quota_failure(&error).is_some() => {
@@ -6481,6 +6607,10 @@ fn apply_familiar_edits(
     let apply_now = crate::threads_clock::now(coven_home)?;
     let admitted_config = serde_json::to_vec(&config)?;
     let mut final_routing_check = || {
+        anyhow::ensure!(
+            fresh_id.is_none(),
+            "fresh intake requires a scheduled veto window"
+        );
         pause_threads_final_commit_fixture(coven_home)?;
         let current_config = ward::WardConfig::load(&workspace)?
             .context("ordinary apply Ward configuration is unavailable")?;
@@ -6614,11 +6744,14 @@ fn apply_familiar_edits(
             let staged = crate::threads_gate::stage_coherence_proposal(
                 &mut audit_reservation,
                 coven_home,
-                familiar_id,
-                &workspace,
-                &config,
                 &staged_edits,
-                &authorization,
+                crate::threads_gate::StagingProbeContext {
+                    familiar_id,
+                    workspace: &workspace,
+                    config: &config,
+                    authorization: &authorization,
+                },
+                fresh_id,
             );
             let staged = match staged {
                 Ok(staged) => staged,
@@ -6683,63 +6816,50 @@ fn apply_familiar_edits(
     maybe_pause_direct_apply_before_audit(coven_home, familiar_id);
     // Gate 4 persistence (#414): the audit records returned to the client
     // also land in the append-only ward_audit ledger, so applied writes stay
-    // observable across daemon restarts. Persist before advancing protected
-    // baselines so a post-write failure is less likely to leave an audit gap.
+    // observable across daemon restarts. The audit rows and any protected
+    // baseline advances commit as one durable transaction before the 200
+    // (#1640), so neither DB effect can survive without the other.
     // On persistence failure, return a structured 500 that includes the applied
     // changes so clients can distinguish "write applied, audit failed" from a
     // full failure and avoid blind retries that would produce duplicate writes.
+    if let Err(error) = maybe_fail_direct_audit_store_verification(&store_path)
+        .and_then(|()| audit_reservation.verify_store_path(&store_path))
     {
-        if let Err(error) = maybe_fail_direct_audit_store_verification(&store_path)
-            .and_then(|()| audit_reservation.verify_store_path(&store_path))
-        {
-            audit_reservation.preserve()?;
-            return direct_audit_persist_failed_response(&changes, &error);
-        }
-        let persist_error = crate::threads_gate::persist_apply_audit_records_on_connection(
-            audit_reservation.connection(),
-            familiar_id,
-            &workspace,
-            &config,
-            &report,
-            apply_now,
-        )
-        .err();
-        if let Some(err) = persist_error {
-            audit_reservation.preserve()?;
-            return direct_audit_persist_failed_response(&changes, &err);
-        }
+        audit_reservation.preserve()?;
+        return direct_audit_persist_failed_response(&changes, &error);
     }
-    if let Err(error) = advance_applied_protected_baselines_on_connection(
+    if let Err(failure) = persist_direct_apply_evidence(
         audit_reservation.connection(),
         familiar_id,
         &workspace,
-        &report.changes,
+        &config,
+        &report,
+        apply_now,
     ) {
         audit_reservation.preserve()?;
-        return json_response(
-            500,
-            &json!({
-                "error": {
-                    "code": "ward_baseline_advance_failed",
-                    "message": format!(
-                        "The file write was applied and audited, but protected-surface \
-                         baseline advancement failed: {error:#}"
-                    ),
-                    "details": {
-                        "writeApplied": true,
-                        "retrySafe": false,
+        return match failure {
+            DirectEvidenceFailure::Audit(error) | DirectEvidenceFailure::Durability(error) => {
+                direct_audit_persist_failed_response(&changes, &error)
+            }
+            DirectEvidenceFailure::Baseline(error) => json_response(
+                500,
+                &json!({
+                    "error": {
+                        "code": "ward_baseline_advance_failed",
+                        "message": format!(
+                            "The file write was applied, but protected-surface baseline \
+                             advancement failed, so neither its audit evidence nor the \
+                             baseline advance was recorded: {error:#}"
+                        ),
+                        "details": {
+                            "writeApplied": true,
+                            "retrySafe": false,
+                        },
                     },
-                },
-                "changes": changes,
-            }),
-        );
-    }
-    // Flush both the audit batch and any baseline advances before acknowledging
-    // the installed bytes. Keep their existing failure ordering and retain the
-    // reservation if the WAL or checked namespace barrier cannot be synced.
-    if let Err(error) = store::durable_barrier(audit_reservation.connection()) {
-        audit_reservation.preserve()?;
-        return direct_audit_persist_failed_response(&changes, &error);
+                    "changes": changes,
+                }),
+            ),
+        };
     }
     if let Err(error) = audit_reservation.finish() {
         return json_response(
@@ -6788,6 +6908,63 @@ fn apply_familiar_edits(
             "threadsGate": threads_gate_json,
         }),
     )
+}
+
+/// Which part of a direct write's DB evidence failed. The audit rows and the
+/// baseline advances share one durable transaction, so an `Audit` or
+/// `Baseline` failure rolls back both. A `Durability` failure covers the
+/// mode switch, COMMIT, SQLite sync and the post-COMMIT directory barrier;
+/// after a failed barrier the evidence may already be committed.
+#[derive(Debug)]
+enum DirectEvidenceFailure {
+    Audit(anyhow::Error),
+    Baseline(anyhow::Error),
+    Durability(anyhow::Error),
+}
+
+#[derive(Clone, Copy)]
+enum DirectEvidenceStage {
+    Audit,
+    Baseline,
+}
+
+/// Persist a direct write's Gate-4 audit rows and applicable protected
+/// baseline advances in one durable transaction (#1640). The direct API
+/// refuses Tier-0 edits, so the baseline branch is reached only by callers
+/// that already hold an applied protected change; this boundary adds no
+/// protected-write route.
+fn persist_direct_apply_evidence(
+    conn: &rusqlite::Connection,
+    familiar_id: &str,
+    workspace: &Path,
+    config: &ward::WardConfig,
+    report: &ward::ApplyReport,
+    now: time::OffsetDateTime,
+) -> std::result::Result<(), DirectEvidenceFailure> {
+    let failed = std::cell::Cell::new(None);
+    let result = store::durable_transaction(conn, || {
+        crate::threads_gate::persist_apply_audit_records_on_connection(
+            conn,
+            familiar_id,
+            workspace,
+            config,
+            report,
+            now,
+        )
+        .inspect_err(|_| failed.set(Some(DirectEvidenceStage::Audit)))?;
+        advance_applied_protected_baselines_on_connection(
+            conn,
+            familiar_id,
+            workspace,
+            &report.changes,
+        )
+        .inspect_err(|_| failed.set(Some(DirectEvidenceStage::Baseline)))
+    });
+    result.map_err(|error| match failed.get() {
+        Some(DirectEvidenceStage::Audit) => DirectEvidenceFailure::Audit(error),
+        Some(DirectEvidenceStage::Baseline) => DirectEvidenceFailure::Baseline(error),
+        None => DirectEvidenceFailure::Durability(error),
+    })
 }
 
 fn advance_applied_protected_baselines_on_connection(
@@ -7591,6 +7768,21 @@ fn threads_proposals_response(
     };
 
     let pending_dir = coven_home.join("pending");
+    let recovery_store = store_path(coven_home);
+    let conn = recovery_store
+        .try_exists()?
+        .then(|| store::open_store(&recovery_store))
+        .transpose()?;
+    if let Some(conn) = &conn {
+        // Ordinary inspection of a live proposal must not wait behind a
+        // decision. Recheck all evidence under the write lock only on loss.
+        if !window_recovery::missing_windows(coven_home, conn, id)?.is_empty() {
+            let _guard = ward_write_audit_lock()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
+            window_recovery::restore_for_review(coven_home, conn, id)?;
+        }
+    }
     crate::proposal_store::reconcile_invalid_active_names(coven_home)?;
     let entries = match fs::read_dir(&pending_dir) {
         Ok(entries) => entries,
@@ -7760,6 +7952,12 @@ fn threads_proposals_response(
             "proposalRevision": document.revision()?,
             "probeSummary": probe_summary,
         });
+        if let Some(conn) = &conn {
+            if window_recovery::visibility_interrupted(conn, &proposal.id.to_string())? {
+                view["automaticSettlementBlockedReason"] =
+                    json!("proposal-window-visibility-interrupted");
+            }
+        }
         if let Some(reason) = probe_evidence_degraded {
             view.as_object_mut()
                 .expect("proposal view is always a JSON object")
@@ -7920,6 +8118,7 @@ fn proposal_decision_semantics(
     now: time::OffsetDateTime,
     expired: bool,
     superseded: bool,
+    owner_replacing_restored_window: bool,
 ) -> std::result::Result<ProposalDecisionSemantics, &'static str> {
     if expired {
         if decision != "reject" {
@@ -7989,9 +8188,10 @@ fn proposal_decision_semantics(
             coven_threads_core::ApprovalPath::AutoRegression { veto: Some(_) }
             | coven_threads_core::ApprovalPath::FamiliarCoherence { .. },
         ) => {
-            if scheduled
-                .veto_deadline()
-                .is_some_and(|deadline| now >= deadline)
+            if !(superseded && owner_replacing_restored_window)
+                && scheduled
+                    .veto_deadline()
+                    .is_some_and(|deadline| now >= deadline)
             {
                 return Err("proposal-veto-window-closed");
             }
@@ -8737,7 +8937,9 @@ fn decide_threads_proposal_inner(
             ("approve", "proposal_approved")
                 | ("reject", "proposal_rejected")
                 | ("reject", "proposal_vetoed")
-        );
+        ) && requested_replacement
+            .as_ref()
+            .is_none_or(|requested| terminal.replacement.as_ref() == Some(requested));
         cleanup_terminal_proposal_artifacts(coven_home, proposal_uuid)?;
         if !matches_request {
             return json_response(
@@ -8758,6 +8960,16 @@ fn decide_threads_proposal_inner(
                 "filesTouched": terminal.files_touched,
                 "idempotent": true,
             }),
+        );
+    }
+    if decision_actor == Some(OWNER_LOCAL_DECISION_ACTOR) && decision == "reject" {
+        window_recovery::restore_for_review(coven_home, &conn, Some(proposal_id))?;
+    }
+    let visibility_interrupted = window_recovery::visibility_interrupted(&conn, proposal_id)?;
+    if decision == "approve" && visibility_interrupted && decision_actor.is_some() {
+        return json_response(
+            409,
+            &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
         );
     }
     let mut effective_decision = decision;
@@ -9357,6 +9569,13 @@ fn decide_threads_proposal_inner(
     };
     let scheduled = document.scheduled();
     let pending = document.pending();
+    let claimed_at = durable_request
+        .as_ref()
+        .map(|request| request.claimed_at)
+        .unwrap_or(decision_now);
+    let restored_deadline = scheduled
+        .and_then(|s| s.veto_deadline())
+        .filter(|deadline| visibility_interrupted && claimed_at >= *deadline);
     if let Some(replacement) = replacement_intent.as_ref() {
         match validate_superseding_replacement(
             coven_home,
@@ -9364,6 +9583,7 @@ fn decide_threads_proposal_inner(
             &document,
             review_kind,
             replacement,
+            restored_deadline.map(|deadline| (deadline, claimed_at)),
         ) {
             Ok(()) => {}
             Err(why) => {
@@ -9893,12 +10113,10 @@ fn decide_threads_proposal_inner(
         scheduled,
         decision,
         note.as_deref(),
-        durable_request
-            .as_ref()
-            .map(|request| request.claimed_at)
-            .unwrap_or(decision_now),
+        claimed_at,
         expired,
         replacement_intent.is_some(),
+        visibility_interrupted && decision_origin.approver().is_some(),
     ) {
         Ok(semantics) => semantics,
         Err(reason) => {
@@ -9971,7 +10189,9 @@ fn decide_threads_proposal_inner(
             ("approve", "proposal_approved")
                 | ("reject", "proposal_rejected")
                 | ("reject", "proposal_vetoed")
-        );
+        ) && replacement_intent
+            .as_ref()
+            .is_none_or(|requested| terminal.replacement.as_ref() == Some(requested));
         audit_reservation.finish()?;
         release_terminal_proposal_reservations(&conn, proposal_uuid)?;
         claim.consume()?;
@@ -10394,7 +10614,7 @@ fn decide_threads_proposal_inner(
         // closure. Keep the terminal row canonical; coherence probe evidence
         // remains available in the decision response (approval details permit
         // additive fields and carry it durably there).
-        append_proposal_decision_audit(
+        append_proposal_decision_audit_with_evidence(
             &conn,
             ProposalDecisionAudit {
                 event_type: decision_semantics.rejection_event,
@@ -10409,6 +10629,8 @@ fn decide_threads_proposal_inner(
                 window_close: decision_semantics.window_close.as_ref(),
                 channel: pending.channel,
             },
+            None,
+            replacement_intent.as_ref(),
             decision_now,
         )?;
         audit_reservation.finish()?;
@@ -10465,6 +10687,16 @@ fn decide_threads_proposal_inner(
     };
     let auto_failure = revalidate_auto_regression(&conn, &config, &document).err();
     if let Some((reason, close_reason)) = identity_failure.or(auto_failure) {
+        if visibility_interrupted
+            && close_reason != coven_threads_core::WindowCloseReason::EvidenceDiverged
+        {
+            claim.restore_pending(&document)?;
+            audit_reservation.finish()?;
+            return json_response(
+                409,
+                &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+            );
+        }
         if scheduled.is_some() && applying_state.is_none() {
             let window_close = scheduled_rejection_window_close(
                 scheduled,
@@ -10548,6 +10780,19 @@ fn decide_threads_proposal_inner(
                 revalidate_scheduled_approval_policy(&config, scheduled).err()
             };
             if let Some(reason) = rejection {
+                if visibility_interrupted
+                    && matches!(
+                        reason,
+                        "proposal-evidence-replay-failed" | "proposal-live-approval-policy-invalid"
+                    )
+                {
+                    claim.restore_pending(&document)?;
+                    audit_reservation.finish()?;
+                    return json_response(
+                        409,
+                        &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+                    );
+                }
                 claim.preserve();
                 let close_reason = if reason == "proposal-evidence-diverged" {
                     coven_threads_core::WindowCloseReason::EvidenceDiverged
@@ -10594,6 +10839,16 @@ fn decide_threads_proposal_inner(
         }
     }
 
+    // Replay can establish a rejection. A matching replay cannot establish
+    // continuous visibility during file loss or authorize a recovered write.
+    if visibility_interrupted {
+        claim.restore_pending(&document)?;
+        audit_reservation.finish()?;
+        return json_response(
+            409,
+            &json!({"blocked": true, "why": "proposal-window-visibility-interrupted", "terminal": false}),
+        );
+    }
     if !ward::supports_atomic_approved_writes() {
         return json_response(
             409,
@@ -11418,19 +11673,24 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         .lock()
         .map_err(|_| anyhow::anyhow!("threads proposal scheduler lock is poisoned"))?;
     checkpoint(Phase::SchedulerPassLockAcquired);
-    let deferred = {
+    let (deferred, mut completed) = {
         checkpoint(Phase::SchedulerAuditLockWait);
         let _audit_guard = ward_write_audit_lock()
             .lock()
             .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
         checkpoint(Phase::SchedulerAuditLockAcquired);
-        reconcile_scheduled_submission_reservations(coven_home)?
+        let deferred = reconcile_scheduled_submission_reservations(coven_home)?;
+        let conn = store::open_store(&store_path(coven_home))?;
+        window_recovery::restore_for_review(coven_home, &conn, None)?;
+        (
+            deferred,
+            window_recovery::settle_due_orphans(coven_home, &conn)?,
+        )
     };
     checkpoint(Phase::SchedulerReconcileReady);
     let candidates = scheduler_candidate_batch(coven_home)?;
     checkpoint(Phase::SchedulerCandidatesReady);
     let last_cursor = candidates.last().map(|(name, _)| name.clone());
-    let mut completed = 0;
     let now = crate::threads_clock::now(coven_home)?;
     for (name, path) in candidates {
         if deferred.paths.contains(&path) {
@@ -11481,6 +11741,12 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         checkpoint(Phase::SchedulerDocumentReady);
         let conn = store::open_store(&store_path(coven_home))?;
         checkpoint(Phase::SchedulerStoreReady);
+        if window_recovery::visibility_interrupted(&conn, &document.pending().id.to_string())?
+            && window_recovery::deadline_replay_matches(coven_home, &conn, &document, now)?
+                != Some(false)
+        {
+            continue;
+        }
         let mut rejection_only = false;
         if document.scheduled().is_some()
             || PendingReviewKind::from_stored_value(document.review_kind.as_deref()).is_some()
@@ -11998,6 +12264,7 @@ fn reconcile_scheduled_submission_reservations_with_conn(
                 document.auto_regression_evidence,
                 recovery.familiar_id(),
                 recovery.weave_hash(),
+                recovery.window_replay_body(&raw),
             ) {
                 reservation.release_if_unneeded()?;
                 if !recoverable_submission_append_failure(&error) {
@@ -12085,6 +12352,28 @@ fn ensure_proposal_window_opened_audit(
     )
 }
 
+fn committed_opening_detail(
+    classification: &coven_threads_core::ProposalClassification,
+    deadline: time::OffsetDateTime,
+    earliest_close: time::OffsetDateTime,
+) -> coven_threads_core::ProposalWindowAuditDetail {
+    coven_threads_core::ProposalWindowAuditDetail {
+        approval_path_label: classification.approval_path.display_label().to_string(),
+        deadline,
+        earliest_close,
+        evidence_replay_hash_hex: classification
+            .evidence_replay_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        affected_regions: classification
+            .affected_regions
+            .iter()
+            .map(|region| region.as_str().to_string())
+            .collect(),
+    }
+}
+
 fn ensure_proposal_window_opened_audit_with_conn(
     _coven_home: &Path,
     conn: &rusqlite::Connection,
@@ -12113,27 +12402,7 @@ fn ensure_proposal_window_opened_audit_with_conn(
         .iter()
         .map(|edit| edit.surface.as_str().to_string())
         .collect();
-    let detail = coven_threads_core::ProposalWindowAuditDetail {
-        approval_path_label: proposal
-            .classification()
-            .approval_path
-            .display_label()
-            .to_string(),
-        deadline,
-        earliest_close,
-        evidence_replay_hash_hex: proposal
-            .classification()
-            .evidence_replay_hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        affected_regions: proposal
-            .classification()
-            .affected_regions
-            .iter()
-            .map(|region| region.as_str().to_string())
-            .collect(),
-    };
+    let detail = committed_opening_detail(proposal.classification(), deadline, earliest_close);
     let detail = serde_json::to_string(&detail)?;
     let files_touched = serde_json::to_string(&targets)?;
     let submitted_at = pending
@@ -12620,23 +12889,8 @@ fn original_opened_window_proof(
         invalid_submission_authority(format!("original window time is invalid: {error}"))
     })?;
     let label = original.classification().approval_path.display_label();
-    let expected_detail = coven_threads_core::ProposalWindowAuditDetail {
-        approval_path_label: label.to_string(),
-        deadline,
-        earliest_close,
-        evidence_replay_hash_hex: original
-            .classification()
-            .evidence_replay_hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        affected_regions: original
-            .classification()
-            .affected_regions
-            .iter()
-            .map(|region| region.as_str().to_string())
-            .collect(),
-    };
+    let expected_detail =
+        committed_opening_detail(original.classification(), deadline, earliest_close);
     let detail: Value = serde_json::from_str(&opened.detail).map_err(|error| {
         invalid_submission_authority(format!("original window detail is invalid: {error}"))
     })?;
@@ -12920,6 +13174,31 @@ fn scheduled_submission_authority_inner(
             "scheduled proposal submission detail is invalid: {error}"
         ))
     })?;
+    if let Some(binding) = recorded_detail
+        .as_object_mut()
+        .and_then(|d| d.remove("windowReplayV1"))
+    {
+        if !binding
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || proposal.veto_deadline().is_none()
+        {
+            return Err(invalid_submission_authority(
+                "invalid window replay binding",
+            ));
+        }
+        let retained: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
+              WHERE r.proposal_id=?1 AND a.proposal_id=r.proposal_id AND a.event_type='proposal_submitted')",
+            [pending.id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !retained {
+            return Err(invalid_submission_authority(
+                "missing bound window replay record",
+            ));
+        }
+    }
     if auto_regression_evidence.is_none()
         && !matches!(
             proposal.classification().approval_path,
@@ -13441,27 +13720,6 @@ struct ProposalDecisionRequest {
 }
 
 #[derive(Debug)]
-struct InvalidProposalDecisionOrigin(String);
-
-impl std::fmt::Display for InvalidProposalDecisionOrigin {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for InvalidProposalDecisionOrigin {}
-
-fn invalid_proposal_decision_origin(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<InvalidProposalDecisionOrigin>()
-        .is_some()
-}
-
-fn invalid_decision_origin(message: impl Into<String>) -> anyhow::Error {
-    InvalidProposalDecisionOrigin(message.into()).into()
-}
-
-#[derive(Debug)]
 struct HistoricalDecisionReviewRequired(&'static str);
 
 impl std::fmt::Display for HistoricalDecisionReviewRequired {
@@ -13475,216 +13733,6 @@ impl std::fmt::Display for HistoricalDecisionReviewRequired {
 }
 
 impl std::error::Error for HistoricalDecisionReviewRequired {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TrustedProposalDecisionOrigin {
-    OwnerLocal(coven_threads_core::WriterId),
-    Automatic,
-    Expiry,
-    Legacy,
-    HistoricalRequest,
-}
-
-const HISTORICAL_UNKNOWN_DECISION_ACTOR: &str = "unknown:historical";
-
-impl TrustedProposalDecisionOrigin {
-    fn approver(&self) -> Option<&coven_threads_core::WriterId> {
-        match self {
-            Self::OwnerLocal(approver) => Some(approver),
-            Self::Automatic | Self::Expiry | Self::Legacy | Self::HistoricalRequest => None,
-        }
-    }
-
-    fn verify_apply_intent_actor(&self) -> bool {
-        matches!(self, Self::OwnerLocal(_) | Self::Automatic)
-    }
-}
-
-fn trusted_decision_approver(
-    conn: &rusqlite::Connection,
-    proposal_id: &str,
-    reservation_decision: &str,
-    request: Option<&ProposalDecisionRequest>,
-    applying: bool,
-) -> Result<TrustedProposalDecisionOrigin> {
-    use rusqlite::OptionalExtension;
-
-    let purpose: Option<String> = conn
-        .query_row(
-            "SELECT purpose
-             FROM coven_ward_audit_reservations
-             WHERE token = ?1",
-            [format!("proposal:{proposal_id}:{reservation_decision}")],
-            |row| row.get(0),
-        )
-        .optional()
-        .context("loading proposal decision origin")?;
-    let Some(purpose) = purpose else {
-        return Err(invalid_decision_origin(
-            "proposal decision request has no durable reservation",
-        ));
-    };
-    trusted_decision_approver_for_purpose(
-        conn,
-        proposal_id,
-        reservation_decision,
-        request,
-        applying,
-        &purpose,
-    )
-}
-
-fn trusted_decision_approver_for_purpose(
-    conn: &rusqlite::Connection,
-    proposal_id: &str,
-    reservation_decision: &str,
-    request: Option<&ProposalDecisionRequest>,
-    applying: bool,
-    purpose: &str,
-) -> Result<TrustedProposalDecisionOrigin> {
-    let Some(request) = request else {
-        let legacy_purpose = match reservation_decision {
-            "approve" => "proposal-approval",
-            "reject" => "proposal-rejection",
-            _ => {
-                return Err(invalid_decision_origin(
-                    "proposal decision reservation has an invalid decision",
-                ))
-            }
-        };
-        if purpose != legacy_purpose {
-            return Err(invalid_decision_origin(
-                "applying proposal without a request lacks compatible legacy authority",
-            ));
-        }
-        if !applying {
-            return Err(HistoricalDecisionReviewRequired("no bound historical apply").into());
-        }
-        return Ok(TrustedProposalDecisionOrigin::Legacy);
-    };
-    if request.expired {
-        if applying {
-            return Err(invalid_decision_origin(
-                "applying proposal cannot carry an expiry request",
-            ));
-        }
-        let expected_purpose = bound_proposal_decision_purpose("proposal-expiry", request)?;
-        if request.decision != "reject"
-            || purpose != expected_purpose
-            || request.revision_required
-            || request.expected_revision.is_some()
-            || request.decision_actor.is_some()
-        {
-            return Err(invalid_decision_origin(
-                "proposal expiry does not match its server-owned durable reservation",
-            ));
-        }
-        return Ok(TrustedProposalDecisionOrigin::Expiry);
-    }
-    let historical_purpose = match reservation_decision {
-        "approve" => "proposal-approval",
-        "reject" => "proposal-rejection",
-        _ => "",
-    };
-    if purpose == historical_purpose
-        && request.decision_actor.is_none()
-        && request.replacement_proposal_id.is_none()
-        && request.replacement_proposal_revision.is_none()
-    {
-        // Main 0f861716 and the pre-publication v3 producer persisted requests
-        // before origin hashes existed. Their append-only apply intent, not
-        // the proposal writer, proves the historical operation being resumed.
-        if !applying || request.decision != "approve" || request.decision != reservation_decision {
-            return Err(HistoricalDecisionReviewRequired("no bound historical apply").into());
-        }
-        let intent = match load_proposal_apply_intent(conn, proposal_id) {
-            Ok(Some(intent)) => intent,
-            Ok(None) => return Err(HistoricalDecisionReviewRequired("missing apply intent").into()),
-            Err(error) if invalid_proposal_apply_intent(&error) => {
-                return Err(HistoricalDecisionReviewRequired("unverifiable apply intent").into());
-            }
-            Err(error) => return Err(error),
-        };
-        let decided_at: String = conn
-            .query_row(
-                "SELECT decided_at FROM ward_audit
-             WHERE proposal_id = ?1 AND event_type = 'validation_verdict'
-               AND decision = 'proposal-apply-intent' ORDER BY id DESC LIMIT 1",
-                [proposal_id],
-                |row| row.get(0),
-            )
-            .context("loading historical apply time")?;
-        let claimed_at = request
-            .claimed_at
-            .format(&time::format_description::well_known::Rfc3339)?;
-        if intent.state.decision != request.decision
-            || intent.state.rationale != request.rationale
-            || decided_at != claimed_at
-        {
-            return Err(HistoricalDecisionReviewRequired(
-                "request is not bound to the recorded apply",
-            )
-            .into());
-        }
-        return Ok(TrustedProposalDecisionOrigin::HistoricalRequest);
-    }
-    let expected_purpose = match request.decision.as_str() {
-        "approve" => (
-            "proposal-approval-owner-local",
-            "proposal-approval-automatic",
-        ),
-        "reject" => (
-            "proposal-rejection-owner-local",
-            "proposal-rejection-automatic",
-        ),
-        _ => {
-            return Err(invalid_decision_origin(
-                "proposal decision request has an invalid decision",
-            ))
-        }
-    };
-    let manual_purpose = bound_proposal_decision_purpose(expected_purpose.0, request)?;
-    let automatic_purpose = bound_proposal_decision_purpose(expected_purpose.1, request)?;
-    match purpose {
-        purpose if purpose == manual_purpose => {
-            if !request.revision_required
-                || request.decision_actor.as_deref() != Some(OWNER_LOCAL_DECISION_ACTOR)
-            {
-                return Err(invalid_decision_origin(
-                    "manual proposal decision origin does not match its durable reservation",
-                ));
-            }
-            Ok(TrustedProposalDecisionOrigin::OwnerLocal(
-                coven_threads_core::WriterId::new(OWNER_LOCAL_DECISION_ACTOR),
-            ))
-        }
-        purpose if purpose == automatic_purpose => {
-            if request.revision_required || request.decision_actor.is_some() {
-                return Err(invalid_decision_origin(
-                    "automatic proposal decision origin does not match its durable reservation",
-                ));
-            }
-            Ok(TrustedProposalDecisionOrigin::Automatic)
-        }
-        _ => Err(invalid_decision_origin(
-            "proposal decision reservation purpose is invalid",
-        )),
-    }
-}
-
-fn bound_proposal_decision_purpose(
-    purpose: &str,
-    request: &ProposalDecisionRequest,
-) -> Result<String> {
-    let request = serde_json::to_vec(request).context("serializing proposal decision request")?;
-    let digest = Sha256::digest(request);
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        write!(&mut encoded, "{byte:02x}").expect("writing to a String cannot fail");
-    }
-    Ok(format!("{purpose}:{encoded}"))
-}
 
 fn bool_is_false(value: &bool) -> bool {
     !*value
@@ -14442,6 +14490,7 @@ fn verify_recoverable_apply_state(
 }
 
 struct ProposalTerminalAudit {
+    replacement: Option<ProposalReplacementIntent>,
     event_type: String,
     files_touched: Vec<String>,
     window_close: Option<coven_threads_core::ProposalWindowCloseAuditDetail>,
@@ -14488,6 +14537,25 @@ fn proposal_terminal_event(
         .context("loading proposal terminal audit event")?;
     row.map(|(event_type, files_touched, detail)| {
         Ok(ProposalTerminalAudit {
+            replacement: if event_type == "proposal_rejected" {
+                let detail: Option<Value> =
+                    detail.as_deref().map(serde_json::from_str).transpose()?;
+                match detail.as_ref().map(|d| {
+                    (
+                        d.get("replacementProposalId"),
+                        d.get("replacementProposalRevision"),
+                    )
+                }) {
+                    Some((Some(id), Some(revision))) => Some(ProposalReplacementIntent {
+                        proposal_id: serde_json::from_value(id.clone())?,
+                        proposal_revision: serde_json::from_value(revision.clone())?,
+                    }),
+                    None | Some((None, None)) => None,
+                    _ => anyhow::bail!("incomplete terminal replacement identity"),
+                }
+            } else {
+                None
+            },
             window_close: if event_type
                 == coven_threads_core::AuditEventType::ProposalRejected.tag()
             {
@@ -14610,6 +14678,7 @@ fn validate_superseding_replacement(
     current: &ProposalEnvelopeDocument,
     current_review_kind: PendingReviewKind,
     replacement: &ProposalReplacementIntent,
+    restored_window: Option<(time::OffsetDateTime, time::OffsetDateTime)>,
 ) -> std::result::Result<(), &'static str> {
     if replacement.proposal_id == current.pending().id.0 {
         return Err("proposal-replacement-self-reference");
@@ -14656,6 +14725,30 @@ fn validate_superseding_replacement(
         return Err("proposal-replacement-revision-mismatch");
     }
     let replacement_staged_at = replacement_document.pending().staged_at;
+    if let Some((original_deadline, claimed_at)) = restored_window {
+        let id = replacement.proposal_id.to_string();
+        if replacement_staged_at < original_deadline
+            || replacement_document
+                .scheduled()
+                .and_then(|s| s.veto_deadline())
+                .is_none_or(|end| end <= claimed_at)
+            || !proposal_window_opened(conn, &id).map_err(|_| "proposal-replacement-ambiguous")?
+            || window_recovery::visibility_interrupted(conn, &id)
+                .map_err(|_| "proposal-replacement-ambiguous")?
+            || !matches!(
+                validate_proposal_submission_document(coven_home, conn, &replacement_document),
+                Ok(ScheduledSubmissionValidation::Verified)
+            )
+        {
+            return Err("proposal-replacement-fresh-window-required");
+        }
+        if window_recovery::deadline_replay_matches(coven_home, conn, current, claimed_at)
+            .map_err(|_| "proposal-replacement-replay-unavailable")?
+            != Some(true)
+        {
+            return Err("proposal-replacement-replay-unavailable");
+        }
+    }
     let current_staged_at = current.pending().staged_at;
     if replacement_staged_at == current_staged_at {
         return Err("proposal-replacement-ambiguous");
@@ -15031,7 +15124,7 @@ fn finalize_approved_proposal(
                 expected_bytes,
             )?;
         }
-        append_proposal_decision_audit_with_probe_summary(
+        append_proposal_decision_audit_with_evidence(
             conn,
             ProposalDecisionAudit {
                 event_type: coven_threads_core::AuditEventType::ProposalApproved,
@@ -15047,6 +15140,7 @@ fn finalize_approved_proposal(
                 channel: finalization.channel,
             },
             finalization.probe_summary,
+            None,
             finalization.decided_at,
         )?;
         Ok(())
@@ -15058,13 +15152,14 @@ fn append_proposal_decision_audit(
     audit: ProposalDecisionAudit<'_>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
-    append_proposal_decision_audit_with_probe_summary(conn, audit, None, now)
+    append_proposal_decision_audit_with_evidence(conn, audit, None, None, now)
 }
 
-fn append_proposal_decision_audit_with_probe_summary(
+fn append_proposal_decision_audit_with_evidence(
     conn: &rusqlite::Connection,
     audit: ProposalDecisionAudit<'_>,
     probe_summary: Option<&crate::ward_probes::ProbeSummary>,
+    replacement: Option<&ProposalReplacementIntent>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
     let terminal = matches!(
@@ -15119,7 +15214,12 @@ fn append_proposal_decision_audit_with_probe_summary(
         }
         coven_threads_core::AuditEventType::ProposalRejected
         | coven_threads_core::AuditEventType::ProposalVetoed => {
-            audit.window_close.map(serde_json::to_string).transpose()?
+            let mut detail = audit.window_close.map(serde_json::to_value).transpose()?;
+            if let (Some(detail), Some(replacement)) = (&mut detail, replacement) {
+                detail["replacementProposalId"] = json!(replacement.proposal_id);
+                detail["replacementProposalRevision"] = json!(replacement.proposal_revision);
+            }
+            detail.map(|value| value.to_string())
         }
         _ => None,
     };
@@ -15145,6 +15245,12 @@ fn append_proposal_decision_audit_with_probe_summary(
             ],
         )
         .context("appending proposal decision to ward_audit")?;
+        if terminal {
+            conn.execute(
+                "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+                [audit.proposal_id],
+            )?;
+        }
         Ok(())
     };
     if terminal {
@@ -15422,7 +15528,7 @@ fn session_action_id<'a>(path: &'a str, suffix: &str) -> &'a str {
 }
 
 pub(crate) fn current_timestamp() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
+    Utc::now().nanos_z()
 }
 
 #[cfg(feature = "threads-test-clock")]
@@ -15452,6 +15558,50 @@ fn deterministic_threads_clock_response(
             }),
         ),
         Err(error) => map_deterministic_threads_clock_error(error),
+    }
+}
+
+/// Owner-IPC control of the synthetic Ward power-loss fixture (#1640).
+#[cfg(feature = "threads-test-clock")]
+fn ward_power_loss_fixture_response(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
+    use crate::ward_power_loss_fixture as fixture;
+    let request: fixture::ControlRequest = match serde_json::from_str(body.unwrap_or_default()) {
+        Ok(request) => request,
+        Err(error) => {
+            return api_error(
+                400,
+                "invalid_request",
+                &format!("Synthetic Ward power-loss request is invalid: {error}"),
+                None,
+            );
+        }
+    };
+    match fixture::control(coven_home, &request) {
+        Ok(report) => json_response(200, &json!({ "ok": true, "report": report })),
+        Err(error) if error.is::<fixture::InactiveFixture>() => api_error(
+            409,
+            "ward_power_loss_fixture_inactive",
+            "The synthetic Ward power-loss fixture is not active for this daemon.",
+            None,
+        ),
+        Err(error) if error.is::<fixture::InvalidFixtureCapability>() => api_error(
+            403,
+            "ward_power_loss_fixture_forbidden",
+            "The synthetic Ward power-loss capability was rejected.",
+            None,
+        ),
+        Err(error) if error.is::<fixture::FixtureNotQuiescent>() => api_error(
+            503,
+            "ward_power_loss_fixture_not_quiescent",
+            &format!("{error}"),
+            None,
+        ),
+        Err(error) => api_error(
+            500,
+            "ward_power_loss_fixture_failed",
+            &format!("{error:#}"),
+            None,
+        ),
     }
 }
 
@@ -15595,8 +15745,7 @@ fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
         // Another connection claimed this tick.
         return;
     }
-    let cutoff = (Utc::now() - Duration::seconds(crate::daemon::STALE_CREATED_TTL_SECS))
-        .to_rfc3339_opts(SecondsFormat::Nanos, true);
+    let cutoff = (Utc::now() - Duration::seconds(crate::daemon::STALE_CREATED_TTL_SECS)).nanos_z();
     let _ = store::mark_stale_created_sessions_failed(conn, &cutoff, &current_timestamp());
 }
 
@@ -16223,7 +16372,7 @@ pub(crate) mod tests {
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![
                 run_id,
-                (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339()
+                (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset()
             ],
         )?;
         drop(conn);
@@ -16308,7 +16457,7 @@ pub(crate) mod tests {
         assert!(crashed.is_err(), "the fixture must simulate a crash");
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
                      SET execution_expires_at = ?2
@@ -16629,7 +16778,7 @@ pub(crate) mod tests {
             Utc::now(),
         )
         .map_err(anyhow::Error::msg)?;
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -16704,7 +16853,7 @@ pub(crate) mod tests {
             Some(0),
             &current_timestamp(),
         )?);
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -16810,7 +16959,7 @@ pub(crate) mod tests {
                 "pending cancellation must adopt its recovery outcome before aggregate settlement"
             );
         }
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -16968,7 +17117,7 @@ pub(crate) mod tests {
         };
         let settled = if retry_window { "running" } else { "failed" };
         assert_eq!(read_run()?, (settled.into(), "failed".into()));
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -17088,7 +17237,7 @@ pub(crate) mod tests {
         conn: &rusqlite::Connection,
         adoption_key: &str,
     ) -> anyhow::Result<usize> {
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -17602,7 +17751,7 @@ pub(crate) mod tests {
              WHERE adoption_key = ?1 AND state = 'stopping'",
             rusqlite::params![
                 "adopt:cancel:cancellation-target:crash-window",
-                (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339()
+                (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset()
             ],
         )?;
 
@@ -17671,7 +17820,7 @@ pub(crate) mod tests {
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let reconciled_at = Utc::now();
-        let expired = (reconciled_at - chrono::Duration::seconds(1)).to_rfc3339();
+        let expired = (reconciled_at - chrono::Duration::seconds(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -17770,7 +17919,7 @@ pub(crate) mod tests {
         .is_err());
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -17870,7 +18019,7 @@ pub(crate) mod tests {
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let reconciled_at = Utc::now();
-        let expired = (reconciled_at - chrono::Duration::seconds(1)).to_rfc3339();
+        let expired = (reconciled_at - chrono::Duration::seconds(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -17967,7 +18116,7 @@ pub(crate) mod tests {
         paused_rx.recv()?;
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        let expired = (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -30133,6 +30282,35 @@ description = "digs deep"
         Ok(())
     }
 
+    // #1800: one entry without `description` used to answer 500 for the
+    // whole roster.
+    #[test]
+    fn familiars_route_serves_an_entry_without_description() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        std::fs::write(
+            home.join("familiars.toml"),
+            r#"[[familiar]]
+id = "sage"
+display_name = "Sage"
+role = "Research"
+
+[[familiar]]
+id = "cody"
+display_name = "Cody"
+role = "Code"
+description = "Builds and debugs."
+"#,
+        )?;
+        let response = handle_request("GET", "/api/v1/familiars", home, None)?;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body: serde_json::Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body[0]["id"], "sage");
+        assert_eq!(body[0]["description"], "");
+        assert_eq!(body[1]["description"], "Builds and debugs.");
+        Ok(())
+    }
+
     #[test]
     fn memory_overview_route_reports_capabilities_and_opaque_list_ids() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -33081,12 +33259,15 @@ tier = 1
         let pause = set_direct_apply_pause(&home, "sage");
 
         let first_home = home.clone();
-        let first = TestWorker::spawn("first direct apply worker", move || {
-            post_edits(
-                &first_home,
-                r#"{"edits":[{"target":"notes/today.md","contents":"first"}]}"#,
-            )
-        });
+        let first = TestWorker::spawn(
+            "first direct apply worker",
+            pause.traced(move || {
+                post_edits(
+                    &first_home,
+                    r#"{"edits":[{"target":"notes/today.md","contents":"first"}]}"#,
+                )
+            }),
+        );
         pause.wait_until_reached("first direct apply to reach the pre-audit pause");
 
         let lock_probe = set_direct_apply_lock_probe(&home, "sage");
@@ -33121,6 +33302,92 @@ tier = 1
         Ok(())
     }
 
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn direct_apply_pause_fails_fast_when_the_traced_worker_returns_early() -> Result<()> {
+        // No familiar is seeded, so the edit is refused before the Ward lock
+        // and never reaches the pre-audit pause. The wait must report that
+        // response instead of spending its whole hang guard (#1811).
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().to_path_buf();
+        let pause = set_direct_apply_pause(&home, "sage");
+        let worker_home = home.clone();
+        let worker = TestWorker::spawn(
+            "early-returning direct apply worker",
+            pause.traced(move || {
+                post_edits(
+                    &worker_home,
+                    r#"{"edits":[{"target":"notes/today.md","contents":"x"}]}"#,
+                )
+            }),
+        );
+        let response = worker.wait()??;
+        assert_ne!(response.status, 200, "{}", response.body);
+
+        let message = panic_message(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pause.wait_until_reached("early worker to reach the pre-audit pause");
+            }))
+            .expect_err("an early return must fail the wait"),
+        );
+        assert!(
+            message.contains("the worker returned before reaching the pause")
+                && message.contains(&format!("status {}", response.status)),
+            "{message}"
+        );
+        for phase in ["worker-start", "intake", "worker-returned"] {
+            assert!(message.contains(phase), "missing {phase}: {message}");
+        }
+        assert!(!message.contains("pre-audit-pause-reached"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_apply_pause_timeout_names_the_last_phase_reached() {
+        use crate::threads_clock::request_diagnostics::{checkpoint, Phase};
+        let temp = tempfile::tempdir().unwrap();
+        let pause = set_direct_apply_pause(temp.path(), "sage");
+        {
+            let _recording = pause.pause.phases.record_on_this_thread();
+            checkpoint(Phase::LockWait);
+            checkpoint(Phase::LockAcquired);
+            checkpoint(Phase::StoreOpen);
+        }
+        // Outside the recording guard, checkpoints are not captured.
+        checkpoint(Phase::StoreReady);
+
+        let message = panic_message(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pause
+                    .pause
+                    .wait_until_reached_within("a stalled worker", std::time::Duration::ZERO);
+            }))
+            .expect_err("a zero hang guard must expire"),
+        );
+        assert!(
+            message.starts_with("timed out after 0ns waiting for a stalled worker"),
+            "{message}"
+        );
+        assert!(message.contains("last phase `store-open`"), "{message}");
+        let order: Vec<usize> = ["lock-wait", "lock-acquired", "store-open"]
+            .iter()
+            .map(|phase| {
+                message
+                    .find(phase)
+                    .unwrap_or_else(|| panic!("missing {phase}: {message}"))
+            })
+            .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{message}");
+        assert!(!message.contains("store-ready"), "{message}");
+    }
+
     #[test]
     fn direct_and_approved_tier2_writes_share_commit_audit_serialization() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -33137,12 +33404,15 @@ tier = 1
         let pause = set_direct_apply_pause(&home, "sage");
 
         let direct_home = home.clone();
-        let direct = TestWorker::spawn("direct apply worker", move || {
-            post_edits(
-                &direct_home,
-                r#"{"edits":[{"target":"notes/direct.md","contents":"direct"}]}"#,
-            )
-        });
+        let direct = TestWorker::spawn(
+            "direct apply worker",
+            pause.traced(move || {
+                post_edits(
+                    &direct_home,
+                    r#"{"edits":[{"target":"notes/direct.md","contents":"direct"}]}"#,
+                )
+            }),
+        );
         pause.wait_until_reached("direct apply to reach the pre-audit pause");
 
         let lock_probe = set_proposal_write_lock_probe(&home, &proposal_id);
@@ -38419,6 +38689,73 @@ tier = 0
 
     #[cfg(not(feature = "threads-test-clock"))]
     #[test]
+    fn ward_power_loss_fixture_route_is_unavailable_in_default_build() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for authority in [RequestAuthority::OwnerLocalIpc, RequestAuthority::Tcp] {
+            let response = handle_request_with_runtime_and_authority(
+                "POST",
+                "/api/v1/internal/ward/power-loss",
+                temp.path(),
+                None,
+                Some(r#"{"capability":"fixture-cap","action":"freeze"}"#),
+                &NoopSessionRuntime,
+                authority,
+            )?;
+            assert_eq!(response.status, 404, "{authority:?}: {}", response.body);
+        }
+        assert!(
+            !temp.path().join("test-fixtures").exists(),
+            "a default build must not create fixture state"
+        );
+        Ok(())
+    }
+
+    // The `threads_` prefix is load-bearing: hosted CI runs the feature-built
+    // unit tests with a `threads_` name filter, so this refusal contract is
+    // exercised on every platform there and not only locally.
+    #[cfg(feature = "threads-test-clock")]
+    #[test]
+    fn threads_ward_power_loss_fixture_control_requires_owner_transport_and_active_fixture(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let body = r#"{"capability":"fixture-cap","action":"fail-next-store-sync"}"#;
+        let response = handle_request_with_runtime_and_authority(
+            "POST",
+            "/api/v1/internal/ward/power-loss",
+            temp.path(),
+            None,
+            Some(body),
+            &NoopSessionRuntime,
+            RequestAuthority::Tcp,
+        )?;
+        assert_eq!(response.status, 403, "{}", response.body);
+        // This unit-test process never activates the fixture for this home.
+        let response = handle_request_with_runtime_and_authority(
+            "POST",
+            "/api/v1/internal/ward/power-loss",
+            temp.path(),
+            None,
+            Some(body),
+            &NoopSessionRuntime,
+            RequestAuthority::OwnerLocalIpc,
+        )?;
+        assert_eq!(response.status, 409, "{}", response.body);
+        // Requests name an action only; a path field is refused, not ignored.
+        let response = handle_request_with_runtime_and_authority(
+            "POST",
+            "/api/v1/internal/ward/power-loss",
+            temp.path(),
+            None,
+            Some(r#"{"capability":"fixture-cap","action":"freeze","path":"/tmp/elsewhere"}"#),
+            &NoopSessionRuntime,
+            RequestAuthority::OwnerLocalIpc,
+        )?;
+        assert_eq!(response.status, 400, "{}", response.body);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "threads-test-clock"))]
+    #[test]
     fn deterministic_threads_clock_route_is_unavailable_in_default_build() -> Result<()> {
         let temp = tempfile::tempdir()?;
         for route in [
@@ -39343,6 +39680,11 @@ tier = 0
             value["pending"]["id"] = json!(new_id);
             value["classification"]["proposal_id"] = json!(new_id);
             receipt["detail"]["classification"]["proposal_id"] = json!(new_id);
+            // This fixture copies the legacy audit-only proof into a fresh history.
+            receipt["detail"]
+                .as_object_mut()
+                .context("receipt detail")?
+                .remove("windowReplayV1");
             match change {
                 "valid" => {}
                 "receipt-missing" | "receipt-duplicate" | "opening-missing"
@@ -44470,6 +44812,7 @@ tier = 0
                         document.auto_regression_evidence,
                         binding.familiar_id(),
                         binding.weave_hash(),
+                        None,
                     )?;
                 }
                 let receipt_count = staged.receipts(home)?;

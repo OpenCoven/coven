@@ -3,10 +3,34 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
+#[cfg(test)]
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Serializes process creation in test builds (coven#1843).
+///
+/// On macOS, std makes each pipe with `pipe()` and sets close-on-exec in a
+/// second call, and `posix_spawn` runs without `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+/// A spawn on another test thread can land between the two calls and inherit
+/// that pipe end. A leaked write end delays the owner's EOF until the
+/// inheriting process exits. `tests/setup_cli.rs` compiles this module into
+/// its binary and routes its own launches through [`spawn_serialized`], so
+/// setup's launches and the test's launches share one lock. Release builds
+/// spawn directly.
+#[cfg(test)]
+static TEST_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// `command.spawn()`, holding the test-build spawn lock across the call only.
+pub(crate) fn spawn_serialized(command: &mut Command) -> io::Result<Child> {
+    #[cfg(test)]
+    let _spawning = TEST_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    command.spawn()
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchRequest {
@@ -97,7 +121,11 @@ impl ProcessLauncher for SystemProcessLauncher {
     }
 }
 
-pub fn probe_version(request: &LaunchRequest, timeout: Duration) -> io::Result<Option<String>> {
+pub fn probe_version(
+    request: &LaunchRequest,
+    provider: super::ProviderId,
+    timeout: Duration,
+) -> io::Result<Option<String>> {
     let mut command = Command::new(&request.executable);
     command
         .args(&request.args)
@@ -151,17 +179,8 @@ pub fn probe_version(request: &LaunchRequest, timeout: Duration) -> io::Result<O
     }
     Ok(extract_version(
         &String::from_utf8_lossy(&output),
-        version_program_marker(&request.executable),
+        Some(provider.as_str()),
     ))
-}
-
-fn version_program_marker(executable: &std::path::Path) -> Option<&str> {
-    let file_name = executable.file_name()?.to_str()?;
-    if valid_version(file_name) {
-        Some(file_name)
-    } else {
-        executable.file_stem()?.to_str()
-    }
 }
 
 fn apply_launch_context(command: &mut Command, request: &LaunchRequest) {
@@ -323,7 +342,7 @@ fn spawn_managed(command: &mut Command) -> io::Result<SystemRunningProcess> {
         command.creation_flags(CREATE_SUSPENDED);
     }
 
-    let child = command.spawn()?;
+    let child = spawn_serialized(command)?;
 
     #[cfg(windows)]
     let (child, job) = {
@@ -672,15 +691,9 @@ mod version_extraction_tests {
     use super::*;
 
     #[test]
-    fn numeric_canonical_executable_name_is_kept_as_version_marker() {
-        let executable = std::path::Path::new("managed/claude/versions/2.1.258");
+    fn numeric_managed_installation_banner_uses_provider_identity() {
         assert_eq!(
-            version_program_marker(executable),
-            Some("2.1.258"),
-            "file_stem would incorrectly truncate this marker to 2.1"
-        );
-        assert_eq!(
-            extract_version("2.1.258 (Claude Code)", version_program_marker(executable)),
+            extract_version("2.1.258 (Claude Code)", Some("claude")),
             Some("2.1.258".to_owned())
         );
     }

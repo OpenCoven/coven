@@ -26,8 +26,9 @@
 //!   operation the service ran. A committed result that was never written, a
 //!   channel that never closed, or any mismatch leaves coverage partial.
 
+use crate::timestamp::Rfc3339;
 use anyhow::{Context, Result};
-use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -167,7 +168,9 @@ fn scoped_reads_reconcile(
         answered: stream.answered_calls,
     };
     match scoped_read_settlement::reconcile(conn, attempt_id, Some(calls)) {
-        Ok(Ok(_)) => Ok(()),
+        // The records agree. That the authority ended during the run is
+        // settlement's to judge, not a gap in what the stream shows (#1608).
+        Ok(Ok(_) | Err(scoped_read_settlement::Discrepancy::OperationWithheld)) => Ok(()),
         Ok(Err(discrepancy)) => Err(discrepancy.code().to_owned()),
         Err(error) => Err(format!("{error:#}")),
     }
@@ -301,7 +304,7 @@ pub(crate) fn observe(
             "runtimeId": binding.runtime.runtime_id,
             "descriptorDigest": binding.runtime.descriptor_digest,
         },
-        "producedAt": now.to_rfc3339_opts(SecondsFormat::Millis, true),
+        "producedAt": now.millis_z(),
         "disposition": observation.disposition,
         "sideEffects": side_effects,
         "exercisedCapabilities": capabilities,

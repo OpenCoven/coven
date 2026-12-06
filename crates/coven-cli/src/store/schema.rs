@@ -101,6 +101,7 @@ pub(super) fn initialize_store_connection(
         .with_context(|| format!("failed to open Coven store at {}", path.display()))?;
     ensure_private_store_file(path)?;
     observe(StoreInitializationPhase::ConnectionOpened);
+    crate::automations::psyche_bridge::check_existing_schema(&conn)?;
     configure_initializing_connection(&conn)?;
     observe(StoreInitializationPhase::ConnectionConfigured);
     // Table-rebuild migrators own their transactions so they can change SQLite
@@ -165,6 +166,15 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
             execution_binding_json TEXT,
             external INTEGER NOT NULL DEFAULT 0,
             transcript_path TEXT
+        );
+
+        -- This confirmation must survive pruning one ledger row while older
+        -- aliases still name the same mutable engine history. No cascading FK.
+        CREATE TABLE IF NOT EXISTS engine_continuations (
+            engine_session_id TEXT PRIMARY KEY NOT NULL CHECK (length(engine_session_id) BETWEEN 1 AND 4096),
+            latest_ledger_id TEXT NOT NULL,
+            resumable INTEGER NOT NULL CHECK (resumable IN (0, 1)),
+            updated_at TEXT NOT NULL
         );
 
         CREATE TABLE IF NOT EXISTS request_adoptions (
@@ -303,12 +313,25 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
             value TEXT NOT NULL
         );
 
+        -- Bound eligibility to the committed submission id. Reopening an
+        -- upgraded store must never move the boundary past newer submissions.
+        INSERT INTO store_meta(key, value)
+            SELECT 'threads_window_durability_v1', CAST((SELECT COALESCE(MAX(id), 0) FROM ward_audit) AS TEXT)
+            WHERE NOT EXISTS (SELECT 1 FROM store_meta WHERE key = 'threads_window_durability_v1');
+
         CREATE TABLE IF NOT EXISTS coven_ward_audit_capacity (
             singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
             limit_bytes        INTEGER NOT NULL CHECK (limit_bytes > 0),
             used_bytes         INTEGER NOT NULL CHECK (used_bytes >= 0),
             row_overhead_bytes INTEGER NOT NULL CHECK (row_overhead_bytes > 0),
             wal_limit_bytes    INTEGER NOT NULL CHECK (wal_limit_bytes > 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS coven_window_replay (
+            proposal_id TEXT PRIMARY KEY NOT NULL,
+            submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+            envelope BLOB NOT NULL,
+            visibility_interrupted INTEGER NOT NULL DEFAULT 0 CHECK (visibility_interrupted IN (0,1))
         );
 
         CREATE TABLE IF NOT EXISTS coven_ward_audit_reservations (
@@ -572,6 +595,7 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::automations::contract::events::AUTOMATION_EVENTS_SCHEMA_SQL)
         .context("failed to initialize automation events schema")?;
     crate::automations::transition_events::ensure_transition_triggers(conn)?;
+    crate::automations::psyche_bridge::check_existing_schema(conn)?;
     conn.execute_batch(crate::automations::receipts::AUTOMATION_RECEIPTS_SCHEMA_SQL)
         .context("failed to initialize automation receipts schema")?;
     conn.execute_batch(

@@ -5,6 +5,7 @@
 //! runtime ownership begins; terminal settlement happens only after the
 //! session ledger contains completion evidence.
 
+use crate::timestamp::Rfc3339;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -62,6 +63,8 @@ const RUNTIME_TERMINAL_EVIDENCE_LATE_REASON: &str =
     "verified runtime terminal evidence arrived after the recovery hold; operator recovery required";
 const SCOPED_READ_UNRECONCILED_REASON: &str =
     "scoped read commitments do not reconcile with the channel's operations; recovery required";
+const SCOPED_READ_WITHHELD_REASON: &str =
+    "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required";
 
 pub(crate) fn containment_receipt_path(coven_home: &Path, session_id: &str) -> PathBuf {
     coven_home
@@ -113,7 +116,7 @@ pub(crate) fn recover_restart_containment(
             .map_err(|error| format!("failed to read containment recovery candidate: {error}"))?;
         candidates
     };
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let mut recovered = 0;
     for (session_id, created_at, occurrence_kind, lease_owner) in candidates {
         let created_at = DateTime::parse_from_rfc3339(&created_at)
@@ -211,8 +214,8 @@ pub(crate) fn fail_unlaunched_manual_claims(
                WHERE automation_missions.occurrence_id = automation_occurrences.id
            )",
         rusqlite::params![
-            now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            startup_cutoff.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            now.millis_z(),
+            startup_cutoff.millis_z(),
             MANUAL_CLAIM_RESTART_REASON,
         ],
     )
@@ -355,7 +358,7 @@ struct PersistLaunchContext<'a> {
 
 /// How a Runtime Authority refusal before launch begins, so dispatch can
 /// record its code on the occurrence.
-const AUTHORITY_REFUSAL_PREFIX: &str = "automation authority refused dispatch: ";
+pub(crate) const AUTHORITY_REFUSAL_PREFIX: &str = "automation authority refused dispatch: ";
 
 fn authority_refusal(error: &AuthorityProfileError) -> String {
     format!("{AUTHORITY_REFUSAL_PREFIX}{}", error.code().as_str())
@@ -441,7 +444,7 @@ fn persist_launch_with_clock(
         rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("failed to begin durable automation launch: {error}"))?;
     let now = clock().max(context.not_before);
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let existing_run: bool = transaction
         .query_row(
             "SELECT EXISTS(
@@ -542,6 +545,7 @@ fn persist_launch_with_clock(
         occurrence_id,
         definition,
         existing_run.then_some(run_id),
+        context.authority,
     )?;
     let overlapping_run: bool = transaction
         .query_row(
@@ -778,7 +782,7 @@ fn publish_runtime_ownership(
         require_current_scheduler_fence(&transaction, occurrence_id, fence)
             .map_err(anyhow::Error::msg)?;
     }
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let ownership_published = crate::store::update_session_status_if_current(
         &transaction,
         session_id,
@@ -1046,7 +1050,7 @@ fn settle_rejected_launch(
     if let Some(fence) = scheduler_fence {
         require_current_scheduler_fence(&transaction, occurrence_id, fence)?;
     }
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     crate::store::update_session_terminal_if_active(
         &transaction,
         session_id,
@@ -1126,7 +1130,7 @@ fn settle_rejected_launch(
         let next_attempt_number = attempt_number + 1;
         let retry_at =
             retry_backoff_timing(&definition.retry, run_id, next_attempt_number, now).not_before;
-        let retry_at_iso = retry_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let retry_at_iso = retry_at.millis_z();
         transaction
             .execute(
                 "INSERT INTO automation_attempts
@@ -1226,6 +1230,8 @@ fn settle_rejected_launch(
 
 /// Retain a known failed pre-ownership attempt without inventing a running
 /// occurrence. The failed session stays bound as evidence; no lease stays live.
+/// Only a run `attempt.retry.v1` could retry is held: when its routine is not
+/// active or is quarantined, the caller settles the run terminally instead.
 fn hold_failed_preownership_attempt_in(
     conn: &Connection,
     run_id: &str,
@@ -1243,10 +1249,21 @@ fn hold_failed_preownership_attempt_in(
              WHERE r.id = ?1 AND r.occurrence_id = ?2 AND r.status = 'running'
                AND r.authority_profile IS NULL AND r.timeout_at > ?4
                AND a.state = 'failed' AND a.attempt_number < ?5
+               -- Hold only what `attempt.retry.v1` can retry: a routine that is
+               -- not active or is quarantined settles now (coven#1793).
+               AND EXISTS (
+                   SELECT 1 FROM automation_definitions d
+                   WHERE d.id = r.automation_id AND d.tombstoned_at IS NULL
+                     AND d.lifecycle_state = 'active'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM automation_retry_state q
+                   WHERE q.automation_id = r.automation_id AND q.quarantined_at IS NOT NULL
+               )
          )",
         rusqlite::params![run_id, occurrence_id,
             format!("{reason}; held for an operator retry until the run's deadline"),
-            now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), MAX_ATTEMPT_NUMBER],
+            now.millis_z(), MAX_ATTEMPT_NUMBER],
     ).map_err(|error| format!("failed to retain pre-ownership retry hold: {error}"))?;
     Ok(changed == 1)
 }
@@ -1326,6 +1343,11 @@ fn dispatch_occurrence_with_clock(
     now: DateTime<Utc>,
     control: &mut DispatchControl<'_>,
 ) -> Result<DispatchAttempt, String> {
+    if definition.declares_psyche_action() {
+        return Err(
+            "Psyche dispatch requires an owner-local negotiated bridge invocation".to_owned(),
+        );
+    }
     let run_id =
         current_run_id_for_occurrence(conn, occurrence_id)?.unwrap_or_else(|| fresh_id("run"));
     let launch = build_session_launch(definition, cwd)?;
@@ -1811,10 +1833,7 @@ fn restore_preownership_launch_for_retry_in(
                  failure_reason = NULL,
                  updated_at = ?2
              WHERE id = ?1 AND state = 'claimed' AND lease_owner = 'daemon'",
-            rusqlite::params![
-                occurrence_id,
-                now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ],
+            rusqlite::params![occurrence_id, now.millis_z()],
         )
         .map_err(|error| format!("failed to restore cancelled automation occurrence: {error}"))?;
     if restored_occurrence != 1 {
@@ -1946,7 +1965,7 @@ fn retry_proven_preownership_lease_expiry_in(
         .map_err(|error| format!("failed to read expired automation attempt: {error}"))?;
     let attempt_number = u8::try_from(attempt_number)
         .map_err(|_| "expired attempt number exceeds supported range".to_string())?;
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     crate::store::update_session_terminal_if_active(conn, session_id, "failed", None, &now_iso)
         .map_err(|error| format!("failed to settle expired automation session: {error:#}"))?;
     let settled = conn
@@ -1969,7 +1988,7 @@ fn retry_proven_preownership_lease_expiry_in(
         let next_attempt_number = attempt_number + 1;
         let retry_at =
             retry_backoff_timing(&definition.retry, run_id, next_attempt_number, now).not_before;
-        let retry_at_iso = retry_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let retry_at_iso = retry_at.millis_z();
         conn.execute(
             "INSERT INTO automation_attempts
                 (id, run_id, occurrence_id, attempt_number, adoption_key,
@@ -2054,6 +2073,7 @@ fn ensure_dispatch_definition_pin(
     occurrence_id: &str,
     definition: &RoutineDefinition,
     existing_run_id: Option<&str>,
+    authority: AutomationAuthorityMode<'_>,
 ) -> Result<(), String> {
     let (automation_id, automation_revision, occurrence_digest): (String, i64, Option<String>) =
         conn.query_row(
@@ -2123,9 +2143,16 @@ fn ensure_dispatch_definition_pin(
         }
         return Ok(());
     }
-    let Some(current) =
-        super::store::get_definition(conn, &automation_id).map_err(|error| format!("{error:#}"))?
-    else {
+    // A mission's internal definition is absent to every routine read: only
+    // Runtime Authority, under the trusted adapter its submit grants,
+    // dispatches it.
+    let current = match authority {
+        AutomationAuthorityMode::RuntimeAuthority(_) => {
+            super::store::get_dispatch_definition(conn, &automation_id)
+        }
+        AutomationAuthorityMode::BaseV1 => super::store::get_definition(conn, &automation_id),
+    };
+    let Some(current) = current.map_err(|error| format!("{error:#}"))? else {
         return Err(format!(
             "routine `{automation_id}` vanished after occurrence fencing"
         ));
@@ -2237,6 +2264,82 @@ pub(crate) fn dispatch_manual_occurrence(
     }
 }
 
+/// What a mission's occurrence records when its dispatch refused before
+/// runtime ownership, so nothing was launched; a Runtime Authority refusal
+/// follows it with its profile code.
+pub(crate) const BEFORE_OWNERSHIP_REASON: &str = "dispatch failed before runtime ownership";
+
+/// Dispatches a mission's claimed manual occurrence on `clock`, under Runtime
+/// Authority, through the trusted adapter, whose grant is the mission's submit
+/// (#857). The caller has already run the decision-free preflight. An adapter
+/// refusal rolls back with the launch transaction, so it leaves no decision. A
+/// dispatch that refuses before runtime ownership settles the occurrence
+/// failed, recording a Runtime Authority refusal under its profile code and
+/// any other reason only as a failure before ownership, as the daemon's
+/// dispatch does. The refusal is settled when it happened, on `clock`.
+pub(crate) fn dispatch_mission_occurrence(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    definition: &RoutineDefinition,
+    occurrence_id: &str,
+    clock: &mut dyn FnMut() -> DateTime<Utc>,
+) -> Result<RunOutcome, String> {
+    let error = match dispatch_mission_attempt(conn, runtime, definition, occurrence_id, clock) {
+        Ok(outcome) => return Ok(outcome),
+        Err(error) => error,
+    };
+    let recorded = if error.starts_with(AUTHORITY_REFUSAL_PREFIX) {
+        format!("{BEFORE_OWNERSHIP_REASON}: {error}")
+    } else {
+        BEFORE_OWNERSHIP_REASON.to_owned()
+    };
+    if !settle_occurrence(conn, occurrence_id, "failed", Some(&recorded), clock())? {
+        return Err(format!(
+            "{error}; mission occurrence changed before rejection settlement"
+        ));
+    }
+    Err(error)
+}
+
+fn dispatch_mission_attempt(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    definition: &RoutineDefinition,
+    occurrence_id: &str,
+    clock: &mut dyn FnMut() -> DateTime<Utc>,
+) -> Result<RunOutcome, String> {
+    let cwd = definition
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|cwd| !cwd.is_empty())
+        .ok_or_else(|| "mission has no project directory".to_string())?;
+    let now = clock();
+    let home = prepare_runtime_authority(conn, now)?;
+    let trusted = super::trusted_authority::TrustedAuthority::new(conn, &home, now);
+    let cancelled = || false;
+    let mut control = DispatchControl {
+        clock,
+        cancelled: &cancelled,
+        authority: AutomationAuthorityMode::RuntimeAuthority(&trusted),
+        scheduler_fence: None,
+    };
+    match dispatch_occurrence_with_clock(
+        conn,
+        runtime,
+        definition,
+        occurrence_id,
+        cwd,
+        now,
+        &mut control,
+    )? {
+        DispatchAttempt::Completed(outcome) => Ok(outcome),
+        DispatchAttempt::Deferred => {
+            Err("mission dispatch was deferred before runtime ownership".to_string())
+        }
+    }
+}
+
 /// Builds the shared SessionLaunch for a routine run. Every run — manual or
 /// scheduled — dispatches through this exact launch shape.
 pub fn build_session_launch(
@@ -2332,7 +2435,7 @@ fn dispatch_claimed_occurrences_inner(
             recover_expired_leases(conn, now)?;
         }
     }
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let batch_limit =
         i64::try_from(super::occurrences::SCHEDULER_PASS_BATCH_LIMIT).map_err(|error| {
             format!("automation dispatch batch limit exceeds SQLite range: {error}")
@@ -2427,7 +2530,7 @@ fn dispatch_claimed_occurrences_inner(
                 )",
                 rusqlite::params![
                     occurrence_id,
-                    check_now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    check_now.millis_z(),
                     scheduler_fence.map(|fence| fence.generation()),
                     scheduler_fence.map(|fence| fence.owner_id()),
                 ],
@@ -2744,7 +2847,7 @@ fn restore_unlaunched_daemon_claims_for_retry_inner(
                )
            )",
             rusqlite::params![
-                now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                now.millis_z(),
                 scheduler_fence.map(|fence| fence.generation()),
                 scheduler_fence.map(|fence| fence.owner_id()),
             ],
@@ -2780,7 +2883,7 @@ pub fn recover_abandoned_launches(
     runtime: &dyn SessionRuntime,
     now: DateTime<Utc>,
 ) -> Result<Vec<String>, String> {
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let candidates: Vec<(String, String)> = {
         let mut statement = conn
             .prepare(
@@ -2920,7 +3023,7 @@ pub(super) fn settle_waiting_retry_timeout_in(
     occurrence_id: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let reason = "automation retry wait exceeded run timeout";
     let settled_attempt = conn
         .execute(
@@ -3229,9 +3332,8 @@ pub(crate) fn claim_stop_fence(
 ) -> Result<StopFenceClaim, String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin automation stop reservation: {error}"))?;
-    let acquired_at = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let execution_expires_at =
-        (now + chrono::Duration::seconds(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let acquired_at = now.millis_z();
+    let execution_expires_at = (now + chrono::Duration::seconds(30)).millis_z();
     let inserted = transaction
         .execute(
             "INSERT INTO automation_stop_fences (
@@ -3425,7 +3527,7 @@ pub(crate) fn settle_confirmed_stop(
     let transaction = conn
         .unchecked_transaction()
         .map_err(|error| format!("failed to begin automation stop settlement: {error}"))?;
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     if !crate::store::update_session_terminal_if_active(
         &transaction,
         session_id,
@@ -3717,6 +3819,45 @@ fn mark_unconfirmed_stop(
         .map_err(|error| format!("failed to commit ambiguous stop settlement: {error}"))
 }
 
+/// Whether settlement may apply the deadline rule behind a run's own expired
+/// timeout fence (#1489): only in the shape where holding the run for
+/// recovery would have succeeded, with exactly one active attempt, which is
+/// the run's latest attempt (the one settlement updates) and is bound to the
+/// fenced session, a live occurrence, and a deadline settlement can read. Any
+/// other shape keeps the unknown-stop path and its refusals.
+fn deadline_rule_reaches(
+    conn: &Connection,
+    run_id: &str,
+    fenced_session: &str,
+    timeout_at: Option<&str>,
+) -> Result<bool, String> {
+    if !timeout_at.is_some_and(|timeout_at| DateTime::parse_from_rfc3339(timeout_at).is_ok()) {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT (
+             SELECT COUNT(*) FROM automation_attempts
+             WHERE run_id = ?1 AND state IN ('dispatching', 'started', 'observing')
+         ) = 1
+         AND EXISTS (
+             SELECT 1 FROM automation_attempts AS a
+             WHERE a.run_id = ?1 AND a.state IN ('dispatching', 'started', 'observing')
+               AND (a.session_id = ?2 OR (a.state = 'dispatching' AND a.session_id IS NULL))
+               AND a.attempt_number = (
+                   SELECT MAX(attempt_number) FROM automation_attempts WHERE run_id = ?1
+               )
+         )
+         AND EXISTS (
+             SELECT 1 FROM automation_occurrences o
+             JOIN automation_runs r ON r.occurrence_id = o.id
+             WHERE r.id = ?1 AND o.state IN ('claimed', 'running', 'recovery_required')
+         )",
+        rusqlite::params![run_id, fenced_session],
+        |row| row.get(0),
+    )
+    .map_err(|error| format!("failed to inspect expired timeout fence: {error}"))
+}
+
 fn mark_unconfirmed_stop_for_recovery_in(
     conn: &Connection,
     run_id: &str,
@@ -3724,7 +3865,7 @@ fn mark_unconfirmed_stop_for_recovery_in(
     state_reason: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let attempt_changed = conn
         .execute(
             "UPDATE automation_attempts
@@ -3824,7 +3965,7 @@ pub(crate) fn mark_terminal_stop_for_recovery(
     let transaction = conn
         .unchecked_transaction()
         .map_err(|error| format!("failed to begin terminal stop recovery: {error}"))?;
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let attempt_changed = transaction
         .execute(
             "UPDATE automation_attempts
@@ -3897,7 +4038,7 @@ pub fn mark_active_attempts_for_restart_reconciliation(
     let transaction = conn
         .unchecked_transaction()
         .map_err(|error| format!("failed to begin shutdown reconciliation: {error}"))?;
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     let reason = "daemon shutdown requires restart reconciliation";
     let attempts = transaction
         .execute(
@@ -4265,6 +4406,7 @@ pub(crate) fn settle_finished_runs_with(
             )
             .optional()
             .map_err(|error| format!("failed to inspect settlement stop ownership: {error}"))?;
+        let mut deadline_fence = false;
         if let Some((fenced_session, owner, expires_at)) =
             stop_fence.filter(|_| attempt_state.as_deref() != Some("ambiguous"))
         {
@@ -4276,28 +4418,46 @@ pub(crate) fn settle_finished_runs_with(
                     continue;
                 }
             };
-            if expired
-                && matches!(owner.as_str(), "timeout" | "recovery")
+            let live_fenced_attempt = expired
                 && session_id.as_deref() == Some(fenced_session.as_str())
                 && matches!(
                     attempt_state.as_deref(),
                     Some("dispatching" | "started" | "observing")
-                )
-            {
-                // Expiry is evidence of an unknown stop, never acknowledgement.
-                // Cancellation fences have their own durable command reconciler.
-                mark_unconfirmed_stop_for_recovery_in(
+                );
+            if live_fenced_attempt
+                && owner == "timeout"
+                && deadline_rule_reaches(
                     &transaction,
                     &run_id,
-                    None,
-                    "stop owner expired after terminal session evidence",
-                    now,
-                )?;
-                transaction
-                    .commit()
-                    .map_err(|error| format!("failed to commit expired stop recovery: {error}"))?;
+                    &fenced_session,
+                    timeout_at.as_deref(),
+                )?
+            {
+                // A timeout fence is only taken from a live session once the
+                // deadline has passed, so whatever ended the session behind it
+                // ended it after the deadline. Settle by the deadline rule, as
+                // if no fence had committed, and release the fence (#1489).
+                deadline_fence = true;
+            } else {
+                // Any other expired timeout fence keeps the unknown-stop path,
+                // which fails the pass where it did before.
+                if live_fenced_attempt && matches!(owner.as_str(), "timeout" | "recovery") {
+                    // Expiry is evidence of an unknown stop, never
+                    // acknowledgement. Cancellation fences have their own
+                    // durable command reconciler.
+                    mark_unconfirmed_stop_for_recovery_in(
+                        &transaction,
+                        &run_id,
+                        None,
+                        "stop owner expired after terminal session evidence",
+                        now,
+                    )?;
+                    transaction.commit().map_err(|error| {
+                        format!("failed to commit expired stop recovery: {error}")
+                    })?;
+                }
+                continue;
             }
-            continue;
         }
 
         let deadline = timeout_at
@@ -4346,23 +4506,33 @@ pub(crate) fn settle_finished_runs_with(
             continue;
         }
         let ambiguous = attempt_state.as_deref() == Some("ambiguous");
-        let timed_out = !ambiguous
-            && match (timeout_at.as_deref(), terminal_at.as_deref()) {
-                (Some(timeout_at), Some(terminal_at)) => {
-                    let timeout_at = DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
-                        format!("run `{run_id}` has invalid timeout_at: {error}")
-                    })?;
-                    let terminal_at = DateTime::parse_from_rfc3339(terminal_at).map_err(|error| {
+        let timed_out = deadline_fence
+            || (!ambiguous
+                && match (timeout_at.as_deref(), terminal_at.as_deref()) {
+                    (Some(timeout_at), Some(terminal_at)) => {
+                        let timeout_at =
+                            DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
+                                format!("run `{run_id}` has invalid timeout_at: {error}")
+                            })?;
+                        let terminal_at = DateTime::parse_from_rfc3339(terminal_at).map_err(|error| {
                     format!("session for run `{run_id}` has invalid terminal timestamp: {error}")
                 })?;
-                    terminal_at >= timeout_at
-                }
-                _ => false,
-            };
-        let succeeded = !ambiguous
+                        terminal_at >= timeout_at
+                    }
+                    _ => false,
+                });
+        let exited_cleanly = !ambiguous
             && session_status.as_deref() == Some("completed")
             && exit_code == Some(0)
             && !timed_out;
+        // Exit code 0 is success only once the run's pinned postcondition,
+        // if it declares one, is met (coven#1818).
+        let postcondition_unmet = if exited_cleanly {
+            super::postcondition::check_run(&transaction, &run_id, session_id.as_deref())?
+        } else {
+            None
+        };
+        let succeeded = exited_cleanly && postcondition_unmet.is_none();
         let cancelled = !ambiguous && session_status.as_deref() == Some("cancelled") && !timed_out;
         let status = if succeeded {
             "succeeded"
@@ -4387,6 +4557,8 @@ pub(crate) fn settle_finished_runs_with(
             Some("terminal session evidence observed after an ambiguous stop outcome".to_string())
         } else if succeeded {
             None
+        } else if let Some(reason) = postcondition_unmet {
+            Some(reason)
         } else if timed_out {
             Some(match session_status.as_deref() {
                 Some("completed") => "session completed after automation timeout".to_string(),
@@ -4475,7 +4647,7 @@ pub(crate) fn settle_finished_runs_with(
                         run_id,
                         attempt_status,
                         reason,
-                        settlement_time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        settlement_time.millis_z(),
                         attempt_number,
                     ],
                 )
@@ -4501,7 +4673,7 @@ pub(crate) fn settle_finished_runs_with(
                 .map_err(|error| format!("failed to commit held run: {error}"))?;
             continue;
         }
-        if ambiguous {
+        if ambiguous || deadline_fence {
             // Terminal evidence settles the stop whose outcome was unknown. A
             // finished run keeps no stop ownership, whoever claimed it.
             transaction
@@ -4617,8 +4789,8 @@ fn consume_runtime_terminal_evidence(
             // authorized and what the channel did reconcile, whatever the
             // evidence says (#1606). This comes before the late check, which
             // the hold itself trips, so a held run keeps saying why.
-            if !scoped_reads_reconciled(conn, &binding, &attempt_id)? {
-                return Ok(EvidenceConsumption::Held(SCOPED_READ_UNRECONCILED_REASON));
+            if let Some(reason) = scoped_reads_unsettled(conn, &binding, &attempt_id)? {
+                return Ok(EvidenceConsumption::Held(reason));
             }
             if !matches!(occurrence_state, Some("claimed" | "running")) {
                 return Ok(EvidenceConsumption::Held(
@@ -4661,21 +4833,27 @@ fn consume_runtime_terminal_evidence(
 
 /// Whether `binding`'s attempt either runs no scoped read service, or its
 /// scoped read commitments and close reconcile.
-fn scoped_reads_reconciled(
+fn scoped_reads_unsettled(
     conn: &Connection,
     binding: &AutomationExecutionBinding,
     attempt_id: &str,
-) -> Result<bool, String> {
+) -> Result<Option<&'static str>, String> {
+    use super::scoped_read_settlement::{reconcile, Discrepancy};
     let scoped = super::runtime_envelope::by_descriptor_digest(
         binding.runtime.descriptor_digest.value.as_str(),
     )
     .is_some_and(|envelope| envelope.service.is_some());
     if !scoped {
-        return Ok(true);
+        return Ok(None);
     }
-    super::scoped_read_settlement::reconcile(conn, attempt_id, None)
-        .map(|reconciled| reconciled.is_ok())
-        .map_err(|error| format!("failed to reconcile scoped read commitments: {error:#}"))
+    match reconcile(conn, attempt_id, None) {
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(Discrepancy::OperationWithheld)) => Ok(Some(SCOPED_READ_WITHHELD_REASON)),
+        Ok(Err(_)) => Ok(Some(SCOPED_READ_UNRECONCILED_REASON)),
+        Err(error) => Err(format!(
+            "failed to reconcile scoped read commitments: {error:#}"
+        )),
+    }
 }
 
 struct TerminalEvidenceSettlement<'a> {
@@ -4878,7 +5056,7 @@ fn hold_runtime_authority_terminal_settlement_in(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    let now_iso = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now_iso = now.millis_z();
     conn.execute(
         "UPDATE automation_attempts
              SET state_reason = ?2
@@ -6482,11 +6660,7 @@ mod tests {
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![
-                routine.id,
-                (now - chrono::Duration::days(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ],
+            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
         )
         .unwrap();
         let first = super::super::leadership::SchedulerLeadership::acquire(temp.path(), &conn, now)
@@ -6529,11 +6703,7 @@ mod tests {
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![
-                routine.id,
-                (now - chrono::Duration::days(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ],
+            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
         )
         .unwrap();
         let leadership =
@@ -6586,11 +6756,7 @@ mod tests {
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![
-                routine.id,
-                (now - chrono::Duration::days(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ],
+            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
         )
         .unwrap();
         let leadership =
@@ -6643,11 +6809,7 @@ mod tests {
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![
-                routine.id,
-                (now - chrono::Duration::days(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ],
+            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
         )
         .unwrap();
         let leadership =
@@ -6905,7 +7067,7 @@ mod tests {
         let receipt_id = state
             .receipt_id
             .expect("terminal Runtime Authority receipt");
-        let terminal_time = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let terminal_time = now.millis_z();
         assert_eq!(state.occurrence_state, "failed");
         assert_eq!(
             state.occurrence_reason.as_deref(),
@@ -8085,8 +8247,7 @@ mod tests {
              WHERE id = ?1",
             rusqlite::params![
                 routine.id,
-                (launched_at - chrono::Duration::days(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                (launched_at - chrono::Duration::days(1)).millis_z()
             ],
         )
         .unwrap();
@@ -8293,8 +8454,7 @@ mod tests {
              WHERE id = ?1",
             rusqlite::params![
                 routine.id,
-                (launched_at - chrono::Duration::days(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                (launched_at - chrono::Duration::days(1)).millis_z()
             ],
         )
         .unwrap();
@@ -8375,6 +8535,237 @@ mod tests {
         assert_eq!(state, "running");
     }
 
+    /// A routine whose run must leave `{cwd}/{localToday}.md` with a
+    /// `generatedAt:` line, written during the run (coven#1818).
+    fn postcondition_definition(id: &str, cwd: &std::path::Path) -> RoutineDefinition {
+        RoutineDefinition::from_json(&json!({
+            "schemaVersion": 1,
+            "id": id,
+            "name": id,
+            "status": "PAUSED",
+            "rrule": "FREQ=DAILY;BYHOUR=9",
+            "timezone": "utc",
+            "misfire": "latest",
+            "overlap": "forbid",
+            "timeoutMinutes": 30,
+            "runtime": "coven-code",
+            "cwd": cwd.to_str().unwrap(),
+            "familiarId": "charm",
+            "prompt": "Write today's entry.",
+            "postcondition": {
+                "kind": "file",
+                "path": "{cwd}/{localToday}.md",
+                "mustMatchLines": ["^generatedAt: *\\S"],
+                "modifiedDuringRun": true,
+                "acceptLeftAsWritten": true
+            }
+        }))
+        .unwrap()
+    }
+
+    /// Launches `definition`, lets `work` act while the session runs, records
+    /// `output`, and completes the session with exit code 0. Returns the
+    /// launch instant and the session's end.
+    fn run_to_exit_zero(
+        conn: &Connection,
+        definition: &RoutineDefinition,
+        output: &str,
+        work: impl FnOnce(DateTime<Utc>),
+    ) -> (DateTime<Utc>, DateTime<Utc>) {
+        insert_definition(conn, definition).unwrap();
+        let launched_at = Utc::now();
+        let outcome = run_routine_now(
+            conn,
+            &crate::api::NoopSessionRuntime,
+            definition,
+            launched_at,
+        )
+        .unwrap();
+        let session_id = outcome.session_id.unwrap();
+        work(launched_at);
+        crate::store::insert_event(
+            conn,
+            &crate::store::EventRecord {
+                seq: 0,
+                id: format!("event-{session_id}"),
+                session_id: session_id.clone(),
+                kind: "output".to_owned(),
+                payload_json: json!({ "data": output }).to_string(),
+                created_at: launched_at.millis_z(),
+            },
+        )
+        .unwrap();
+        let finished_at = launched_at + chrono::Duration::seconds(5);
+        crate::store::update_session_terminal_if_active(
+            conn,
+            &session_id,
+            "completed",
+            Some(0),
+            &finished_at.millis_z(),
+        )
+        .unwrap();
+        (launched_at, finished_at)
+    }
+
+    /// The run's status once settlement has run at the session's end and
+    /// again past the run's deadline, with every recorded reason.
+    fn settle_through_deadline(
+        conn: &Connection,
+        automation_id: &str,
+        launched_at: DateTime<Utc>,
+        finished_at: DateTime<Utc>,
+    ) -> (String, Vec<String>) {
+        settle_finished_runs(conn, finished_at).unwrap();
+        settle_finished_runs(conn, launched_at + chrono::Duration::minutes(31)).unwrap();
+        let runs = super::super::runs::list_runs(conn, automation_id, 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        let mut reasons: Vec<String> = conn
+            .prepare(
+                "SELECT state_reason FROM automation_attempts
+                 WHERE run_id = ?1 AND state_reason IS NOT NULL
+                 UNION ALL
+                 SELECT failure_reason FROM automation_occurrences
+                 WHERE automation_id = ?2 AND failure_reason IS NOT NULL",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![runs[0].id, automation_id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        reasons.sort();
+        (runs[0].status.clone(), reasons)
+    }
+
+    fn today_file(cwd: &std::path::Path, launched_at: DateTime<Utc>) -> std::path::PathBuf {
+        cwd.join(format!("{}.md", launched_at.format("%Y-%m-%d")))
+    }
+
+    #[test]
+    fn exit_zero_without_the_declared_output_settles_postcondition_unmet() {
+        let (temp, conn) = temp_store();
+        let definition = postcondition_definition("journal", temp.path());
+        let (launched_at, finished_at) =
+            run_to_exit_zero(&conn, &definition, "wrote today's entry\n", |_| {});
+
+        let report = settle_finished_runs(&conn, finished_at).unwrap();
+        assert_eq!(report.succeeded, 0, "exit 0 alone is not success");
+
+        let (status, reasons) = settle_through_deadline(&conn, "journal", launched_at, finished_at);
+        assert_eq!(status, "failed");
+        assert!(
+            reasons.iter().any(|reason| reason
+                .starts_with("postcondition_unmet: the declared file does not exist")),
+            "{reasons:?}"
+        );
+        let occurrence: String = conn
+            .query_row(
+                "SELECT state FROM automation_occurrences WHERE automation_id = 'journal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(occurrence, "failed");
+    }
+
+    #[test]
+    fn exit_zero_with_a_signed_out_runtime_settles_blocked() {
+        let (temp, conn) = temp_store();
+        let definition = postcondition_definition("journal", temp.path());
+        let (launched_at, finished_at) = run_to_exit_zero(
+            &conn,
+            &definition,
+            "Not logged in · Please run /login\n",
+            |_| {},
+        );
+
+        let (status, reasons) = settle_through_deadline(&conn, "journal", launched_at, finished_at);
+        assert_eq!(status, "failed");
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("blocked: the runtime is not logged in")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn exit_zero_after_writing_the_declared_output_succeeds() {
+        let (temp, conn) = temp_store();
+        let definition = postcondition_definition("journal", temp.path());
+        let cwd = temp.path().to_path_buf();
+        let (_, finished_at) = run_to_exit_zero(&conn, &definition, "wrote it\n", |launched_at| {
+            std::fs::write(
+                today_file(&cwd, launched_at),
+                "---\ngeneratedAt: 2026-11-22T18:00:00Z\n---\nentry\n",
+            )
+            .unwrap();
+        });
+
+        let report = settle_finished_runs(&conn, finished_at).unwrap();
+        assert_eq!(report.succeeded, 1);
+        let runs = super::super::runs::list_runs(&conn, "journal", 10).unwrap();
+        assert_eq!(runs[0].status, "succeeded");
+    }
+
+    #[test]
+    fn an_unreadable_run_start_fails_the_postcondition_not_the_pass() {
+        let (temp, conn) = temp_store();
+        let definition = postcondition_definition("journal", temp.path());
+        let (launched_at, finished_at) = run_to_exit_zero(&conn, &definition, "wrote it\n", |_| {});
+        conn.execute(
+            "UPDATE automation_runs SET started_at = 7 WHERE automation_id = 'journal'",
+            [],
+        )
+        .unwrap();
+
+        let (status, reasons) = settle_through_deadline(&conn, "journal", launched_at, finished_at);
+        assert_eq!(status, "failed");
+        assert!(
+            reasons.iter().any(|reason| reason
+                .starts_with("postcondition_unmet: the run's start time could not be read")),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn a_routine_without_a_postcondition_keeps_exit_code_success() {
+        let (_temp, conn) = temp_store();
+        let (_, finished_at) = run_to_exit_zero(
+            &conn,
+            &definition("daily"),
+            "Not logged in · Please run /login\nfailed: nothing written\n",
+            |_| {},
+        );
+
+        let report = settle_finished_runs(&conn, finished_at).unwrap();
+        assert_eq!(report.succeeded, 1);
+        let runs = super::super::runs::list_runs(&conn, "daily", 10).unwrap();
+        assert_eq!(runs[0].status, "succeeded");
+    }
+
+    #[test]
+    fn a_postcondition_pinned_at_launch_judges_the_run_after_a_revision() {
+        let (temp, conn) = temp_store();
+        let definition = postcondition_definition("journal", temp.path());
+        let (launched_at, finished_at) = run_to_exit_zero(&conn, &definition, "done\n", |_| {
+            // Dropping the postcondition mid-run does not excuse this run.
+            let mut revised = postcondition_definition("journal", temp.path());
+            revised.postcondition = None;
+            crate::automations::store::update_definition(&conn, &revised).unwrap();
+        });
+
+        let (status, reasons) = settle_through_deadline(&conn, "journal", launched_at, finished_at);
+        assert_eq!(status, "failed");
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.starts_with("postcondition_unmet:")),
+            "{reasons:?}"
+        );
+    }
+
     #[test]
     fn completed_session_evidence_settles_run_successfully() {
         let (_temp, conn) = temp_store();
@@ -8394,7 +8785,7 @@ mod tests {
             session_id,
             "completed",
             Some(0),
-            &finished_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &finished_at.millis_z(),
         )
         .unwrap();
 
@@ -8467,7 +8858,7 @@ mod tests {
                     }
                 })
                 .to_string(),
-                launched_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                launched_at.millis_z(),
             ],
         )
         .unwrap();
@@ -8477,7 +8868,7 @@ mod tests {
             session_id,
             "completed",
             Some(0),
-            &terminal_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &terminal_at.millis_z(),
         )
         .unwrap();
 
@@ -8629,7 +9020,7 @@ mod tests {
             &run.session_id,
             "completed",
             Some(0),
-            &terminal_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &terminal_at.millis_z(),
         )
         .unwrap();
         terminal_at
@@ -9057,7 +9448,7 @@ mod tests {
             session_id,
             "completed",
             Some(0),
-            &terminal_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &terminal_at.millis_z(),
         )
         .unwrap();
 
@@ -9295,11 +9686,7 @@ mod tests {
                 'legacy-normalized', 'Legacy normalized', 'ACTIVE', ?1, 1, ?2, 'active',
                 NULL, 0, ?3, ?3
              )",
-            rusqlite::params![
-                definition_json,
-                digest,
-                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            ],
+            rusqlite::params![definition_json, digest, Utc::now().millis_z()],
         )
         .unwrap();
         let definition: RoutineDefinition = serde_json::from_str(definition_json).unwrap();
@@ -9449,8 +9836,7 @@ mod tests {
              WHERE id = ?1",
             rusqlite::params![
                 "stale-sampled-time",
-                (Utc::now() - chrono::Duration::seconds(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                (Utc::now() - chrono::Duration::seconds(1)).millis_z()
             ],
         )
         .unwrap();
@@ -9666,7 +10052,7 @@ mod tests {
             terminal_id,
             "completed",
             Some(0),
-            &launched_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &launched_at.millis_z(),
         )
         .unwrap();
         let terminal_receipt = containment_receipt_path(temp.path(), terminal_id);
@@ -9718,7 +10104,7 @@ mod tests {
             outcome.session_id.as_deref().unwrap(),
             "completed",
             Some(0),
-            &completed_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &completed_at.millis_z(),
         )
         .unwrap();
 
@@ -9784,7 +10170,7 @@ mod tests {
             session_id,
             "completed",
             Some(0),
-            &finished_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &finished_at.millis_z(),
         )
         .unwrap();
         let report = settle_finished_runs(&conn, finished_at).unwrap();
@@ -9814,7 +10200,7 @@ mod tests {
             session_id,
             "failed",
             Some(17),
-            &finished_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &finished_at.millis_z(),
         )
         .unwrap();
 
@@ -9877,7 +10263,7 @@ mod tests {
             session_id,
             "cancelled",
             None,
-            &cancelled_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &cancelled_at.millis_z(),
         )
         .unwrap();
 
@@ -9927,7 +10313,7 @@ mod tests {
             session_id,
             "completed",
             Some(0),
-            &completed_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &completed_at.millis_z(),
         )
         .unwrap());
         assert!(!crate::store::update_session_terminal_if_active(
@@ -9935,8 +10321,7 @@ mod tests {
             session_id,
             "cancelled",
             None,
-            &(completed_at + chrono::Duration::seconds(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &(completed_at + chrono::Duration::seconds(1)).millis_z(),
         )
         .unwrap());
 
@@ -9981,7 +10366,7 @@ mod tests {
             outcome.session_id.as_deref().unwrap(),
             "cancelled",
             None,
-            &cancelled_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &cancelled_at.millis_z(),
         )
         .unwrap();
 
@@ -10015,9 +10400,12 @@ mod tests {
     #[test]
     fn failed_launch_holds_the_run_until_its_original_deadline() {
         let (_temp, conn) = temp_store();
-        insert_definition(&conn, &definition("daily")).unwrap();
+        // Only an active routine's run can be retried, so only it is held.
+        let mut routine = definition("daily");
+        routine.status = RoutineStatus::Active;
+        insert_definition(&conn, &routine).unwrap();
         let now = Utc::now();
-        let outcome = run_routine_now(&conn, &RejectingRuntime, &definition("daily"), now).unwrap();
+        let outcome = run_routine_now(&conn, &RejectingRuntime, &routine, now).unwrap();
         assert_eq!(outcome.status, "running");
         assert!(outcome.error.as_deref().unwrap().contains("synthetic"));
 
@@ -10048,7 +10436,8 @@ mod tests {
     #[test]
     fn held_failure_expires_after_its_unowned_session_is_sacrificed() {
         let (_temp, conn) = temp_store();
-        let routine = definition("sacrificed-hold");
+        let mut routine = definition("sacrificed-hold");
+        routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
         let outcome = run_routine_now(&conn, &RejectingRuntime, &routine, Utc::now()).unwrap();
         let (session, before): (String, String) = conn
@@ -10150,8 +10539,10 @@ mod tests {
     }
 
     #[test]
-    fn expired_stop_fence_preserves_unknown_terminal_outcome() {
-        for owner in ["timeout", "recovery"] {
+    fn expired_recovery_fence_preserves_unknown_terminal_outcome() {
+        // An expired timeout fence settles by the deadline rule instead
+        // (`expired_timeout_fence_settles_by_the_deadline_rule`, #1489).
+        for owner in ["recovery"] {
             let (_temp, conn) = temp_store();
             let routine = definition("expired-stop");
             insert_definition(&conn, &routine).unwrap();
@@ -10168,7 +10559,7 @@ mod tests {
                 session,
                 "completed",
                 Some(0),
-                &now.to_rfc3339(),
+                &now.rfc3339_offset(),
             )
             .unwrap();
             assert_eq!(
@@ -10321,7 +10712,7 @@ mod tests {
                     session,
                     "completed",
                     Some(0),
-                    &now.to_rfc3339(),
+                    &now.rfc3339_offset(),
                 )
                 .unwrap();
             }
@@ -10474,7 +10865,7 @@ mod tests {
                 "INSERT INTO automation_stop_fences
                     (run_id, session_id, owner, operation_key, acquired_at, execution_expires_at)
                  VALUES (?1, ?2, 'cancellation', 'adopt:cancel:healthy', ?3, X'80')",
-                rusqlite::params![runs[1].0, runs[1].1, now.to_rfc3339()],
+                rusqlite::params![runs[1].0, runs[1].1, now.rfc3339_offset()],
             )
             .unwrap();
             let runtime = RecordingStops::default();
@@ -10546,6 +10937,170 @@ mod tests {
                 .collect();
             assert_eq!(states, ["running", "cancelled"], "{damage}");
         }
+    }
+
+    #[test]
+    fn expired_timeout_fence_settles_by_the_deadline_rule() {
+        for (status, exit_code) in [
+            ("completed", Some(0)),
+            ("failed", Some(1)),
+            ("killed", None),
+        ] {
+            let (_temp, conn) = temp_store();
+            let routine = definition("expired-timeout-stop");
+            insert_definition(&conn, &routine).unwrap();
+            let now = Utc::now();
+            let outcome =
+                run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
+            let session = outcome.session_id.as_deref().unwrap();
+            let past_deadline = now + chrono::Duration::minutes(31);
+            assert!(matches!(
+                claim_stop_fence(
+                    &conn,
+                    &outcome.run_id,
+                    session,
+                    "timeout",
+                    None,
+                    None,
+                    past_deadline
+                )
+                .unwrap(),
+                StopFenceClaim::Acquired
+            ));
+            crate::store::update_session_terminal_if_active(
+                &conn,
+                session,
+                status,
+                exit_code,
+                &past_deadline.rfc3339_offset(),
+            )
+            .unwrap();
+            assert_eq!(
+                settle_finished_runs(&conn, past_deadline).unwrap(),
+                SettlementReport::default(),
+                "{status}: a live timeout owner is still trusted"
+            );
+            let expired = past_deadline + chrono::Duration::seconds(31);
+            assert_eq!(
+                settle_finished_runs(&conn, expired).unwrap().failed,
+                1,
+                "{status}"
+            );
+            let states: (String, String, String) = conn
+                .query_row(
+                    "SELECT r.status, o.state, a.state FROM automation_runs r
+                     JOIN automation_occurrences o ON o.id = r.occurrence_id
+                     JOIN automation_attempts a ON a.run_id = r.id WHERE r.id = ?1",
+                    [&outcome.run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                states,
+                ("failed".into(), "failed".into(), "timed_out".into()),
+                "{status}"
+            );
+            let fences: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_stop_fences WHERE run_id = ?1",
+                    [&outcome.run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(fences, 0, "{status}: settlement releases the timeout fence");
+            let held_for_recovery: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_events
+                     WHERE stream_kind = 'occurrence'
+                       AND stream_id = (SELECT occurrence_id FROM automation_runs WHERE id = ?1)
+                       AND event_json LIKE '%recovery_required%'",
+                    [&outcome.run_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                held_for_recovery, 0,
+                "{status}: no operator action is signalled"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_timeout_fence_keeps_the_deadline_rule_off_a_newer_attempt_elsewhere() {
+        // Two live attempts: the older one on the fenced session and a newer
+        // one bound to another session. Settlement updates the newer one, so
+        // the deadline rule must not reach it through the older one's fence.
+        let (_temp, conn) = temp_store();
+        let routine = definition("expired-timeout-two-attempts");
+        insert_definition(&conn, &routine).unwrap();
+        let now = Utc::now();
+        let outcome =
+            run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
+        let session = outcome.session_id.as_deref().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE other_session AS SELECT * FROM sessions WHERE id = '{session}';
+             UPDATE other_session SET id = 'other-session';
+             INSERT INTO sessions SELECT * FROM other_session;
+             CREATE TEMP TABLE newer_attempt AS
+                 SELECT * FROM automation_attempts WHERE run_id = '{run}';
+             UPDATE newer_attempt SET id = 'newer-attempt', attempt_number = 2,
+                 prior_attempt_number = 1, prior_disposition = 'failed',
+                 adoption_key = 'newer-attempt-key', session_id = 'other-session',
+                 state = 'started';
+             INSERT INTO automation_attempts SELECT * FROM newer_attempt;",
+            run = outcome.run_id
+        ))
+        .unwrap();
+        let past_deadline = now + chrono::Duration::minutes(31);
+        assert!(matches!(
+            claim_stop_fence(
+                &conn,
+                &outcome.run_id,
+                session,
+                "timeout",
+                None,
+                None,
+                past_deadline
+            )
+            .unwrap(),
+            StopFenceClaim::Acquired
+        ));
+        crate::store::update_session_terminal_if_active(
+            &conn,
+            session,
+            "killed",
+            None,
+            &past_deadline.rfc3339_offset(),
+        )
+        .unwrap();
+        // Whatever the unknown-stop path decides, it must not settle the
+        // newer attempt by the older attempt's deadline.
+        let _ = settle_finished_runs(&conn, past_deadline + chrono::Duration::seconds(31));
+        let newer: String = conn
+            .query_row(
+                "SELECT state FROM automation_attempts WHERE id = 'newer-attempt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(newer, "started");
+        let timed_out: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automation_attempts
+                 WHERE run_id = ?1 AND state = 'timed_out'",
+                [&outcome.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(timed_out, 0);
+        let run_status: String = conn
+            .query_row(
+                "SELECT status FROM automation_runs WHERE id = ?1",
+                [&outcome.run_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(run_status, "running");
     }
 
     #[test]
@@ -10912,7 +11467,7 @@ mod tests {
     }
 
     #[test]
-    fn operator_hold_after_launch_failure_preserves_quarantine_and_allows_explicit_retry() {
+    fn operator_hold_after_launch_failure_allows_explicit_retry_unless_quarantined() {
         use super::super::attempt_retry::{execute_attempt_retry, RetryExecution, RETRY_ACTION};
         for (runtime, quarantined) in [
             (&UnavailableRuntime as &dyn SessionRuntime, true),
@@ -10930,6 +11485,44 @@ mod tests {
             insert_definition(&conn, &routine).unwrap();
             let now = Utc::now();
             let outcome = run_routine_now(&conn, runtime, &routine, now).unwrap();
+            let request = |key| {
+                json!({"action": RETRY_ACTION, "adoptionKey": key,
+                "runId": outcome.run_id, "priorAttemptNumber": 1, "priorDisposition": "failed"})
+            };
+            if quarantined {
+                // Exhaustion quarantined the routine, so no operator retry can
+                // be admitted: the run settles at once with its failure class
+                // instead of blocking the routine until its deadline (#1793).
+                assert_eq!(outcome.status, "failed");
+                let settled: (String, String, String, Option<String>) = conn
+                    .query_row(
+                        "SELECT r.status, o.state, a.state, a.failure_class
+                         FROM automation_runs r
+                         JOIN automation_occurrences o ON o.id = r.occurrence_id
+                         JOIN automation_attempts a ON a.run_id = r.id WHERE r.id = ?1",
+                        [&outcome.run_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    settled,
+                    (
+                        "failed".into(),
+                        "failed".into(),
+                        "failed".into(),
+                        Some("runtime_unavailable".into())
+                    )
+                );
+                assert!(is_retry_quarantined(&conn, &routine.id).unwrap());
+                assert!(
+                    super::super::runs::clear_retry_quarantine(&conn, &routine.id, now).unwrap()
+                );
+                assert!(matches!(
+                    execute_attempt_retry(&conn, request("adopt:retry:settled"), now).unwrap(),
+                    RetryExecution::Rejected(_)
+                ));
+                continue;
+            }
             assert_eq!(
                 outcome.status, "running",
                 "failed launch must retain an operator retry window"
@@ -10945,23 +11538,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!((state.as_str(), attempt.as_str()), ("claimed", "failed"));
-            assert_eq!(
-                is_retry_quarantined(&conn, &routine.id).unwrap(),
-                quarantined
-            );
-            let request = |key| {
-                json!({"action": RETRY_ACTION, "adoptionKey": key,
-                "runId": outcome.run_id, "priorAttemptNumber": 1, "priorDisposition": "failed"})
-            };
-            if quarantined {
-                assert!(matches!(
-                    execute_attempt_retry(&conn, request("adopt:retry:quarantine"), now).unwrap(),
-                    RetryExecution::Rejected(_)
-                ));
-                assert!(
-                    super::super::runs::clear_retry_quarantine(&conn, &routine.id, now).unwrap()
-                );
-            }
+            assert!(!is_retry_quarantined(&conn, &routine.id).unwrap());
             // A graceful shutdown inside the hold window keeps the claim retryable.
             assert_eq!(
                 mark_active_attempts_for_restart_reconciliation(&conn, now).unwrap(),
@@ -11000,12 +11577,13 @@ mod tests {
     }
 
     #[test]
-    fn operator_hold_after_exhausted_lease_recovery_can_be_cancelled() {
-        use super::super::cancel_commands::{
-            execute_occurrence_cancel, CancelExecution, OCCURRENCE_CANCEL_ACTION,
-        };
+    fn exhausted_lease_recovery_settles_the_run_of_a_quarantined_routine() {
         let (temp, conn) = temp_store();
+        // Exhaustion quarantines the routine, and no operator retry of a
+        // quarantined routine is admitted, so recovery settles the run with
+        // its failure class instead of holding it until its deadline (#1793).
         let mut routine = definition("operator-lease-hold");
+        routine.status = RoutineStatus::Active;
         routine.retry = RoutineRetryPolicy {
             max_attempts: 1,
             backoff_policy: BackoffPolicy::None,
@@ -11045,40 +11623,35 @@ mod tests {
             recover_no_process_preownership_launches(temp.path(), &conn, recovered_at).unwrap(),
             1
         );
-        let state: (String, String, String, Option<String>) = conn
+        let state: (String, String, String, Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT r.status, o.state, a.state, o.lease_owner FROM automation_runs r
+                "SELECT r.status, o.state, a.state, a.failure_class, o.lease_owner
+             FROM automation_runs r
              JOIN automation_occurrences o ON o.id = r.occurrence_id
              JOIN automation_attempts a ON a.run_id = r.id WHERE r.id = 'held-lease-run'",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )
             .unwrap();
         assert_eq!(
             state,
-            ("running".into(), "claimed".into(), "failed".into(), None)
+            (
+                "failed".into(),
+                "failed".into(),
+                "failed".into(),
+                Some("lease_expired".into()),
+                None
+            )
         );
         assert!(is_retry_quarantined(&conn, &routine.id).unwrap());
-        let result = execute_occurrence_cancel(
-            &conn,
-            &crate::api::NoopSessionRuntime,
-            json!({"action": OCCURRENCE_CANCEL_ACTION, "adoptionKey": "adopt:cancel:lease-hold",
-                   "occurrenceId": "held-lease-occurrence"}),
-            recovered_at,
-        )
-        .unwrap();
-        assert!(
-            matches!(result, CancelExecution::Success { .. }),
-            "{result:?}"
-        );
-        let attempt: String = conn
-            .query_row(
-                "SELECT state FROM automation_attempts WHERE run_id = 'held-lease-run'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(attempt, "failed");
     }
 
     #[test]
@@ -11121,8 +11694,10 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .unwrap();
-        assert_eq!(state.0, "claimed");
-        assert_eq!(state.1, "running");
+        // Quarantined, so the exhausted run settles instead of being held
+        // for a retry it cannot get (#1793).
+        assert_eq!(state.0, "failed");
+        assert_eq!(state.1, "failed");
         assert_eq!(state.2, 1);
         assert!(state.3.is_some());
         let quarantined_tick =
@@ -11139,20 +11714,13 @@ mod tests {
             now + chrono::Duration::minutes(1)
         )
         .unwrap());
-        let held = run_routine_now(
-            &conn,
-            &UnavailableRuntime,
-            &routine,
-            now + chrono::Duration::minutes(1),
-        )
-        .unwrap();
-        assert_eq!(held.status, "failed");
-        assert!(held.error.unwrap().contains("overlap is forbidden"));
+        // Nothing was held, so nothing is left to settle at the deadline and
+        // the released routine's next occurrence runs.
         assert_eq!(
             settle_finished_runs(&conn, now + chrono::Duration::minutes(30))
                 .unwrap()
                 .failed,
-            1
+            0
         );
         let released =
             super::super::occurrences::tick(&conn, now + chrono::Duration::days(1)).unwrap();
@@ -11175,7 +11743,8 @@ mod tests {
 
         let outcome = run_routine_now(&conn, &UnavailableRuntime, &routine, now).unwrap();
 
-        assert_eq!(outcome.status, "running");
+        // Quarantined, so the run is not held for a retry it cannot get (#1793).
+        assert_eq!(outcome.status, "failed");
         assert!(
             super::super::runs::is_retry_quarantined(&conn, "single-attempt-exhausted").unwrap()
         );
@@ -11436,8 +12005,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
         let now = Utc::now();
-        let old_scheduled_for =
-            (now - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let old_scheduled_for = (now - chrono::Duration::hours(1)).millis_z();
         conn.execute(
             "INSERT INTO automation_occurrences
                 (id, automation_id, scheduled_for, state, attempt, created_at, updated_at)
@@ -11632,8 +12200,8 @@ mod tests {
         assert_eq!(
             crate::store::mark_stale_created_sessions_failed(
                 &conn,
-                &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                &now.millis_z(),
+                &now.millis_z(),
             )
             .unwrap(),
             0,
@@ -11719,13 +12287,12 @@ mod tests {
             )
             .unwrap();
         let adoption_key = "adopt:cancel:fenced-abandoned:0001";
-        let execution_expires_at = (now + chrono::Duration::seconds(30))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let execution_expires_at = (now + chrono::Duration::seconds(30)).millis_z();
         conn.execute(
             "INSERT INTO automation_command_reservations (
                  adoption_key, request_digest, command, reserved_at
              ) VALUES (?1, 'digest', 'run.cancel.v1', ?2)",
-            rusqlite::params![adoption_key, launched_at.to_rfc3339()],
+            rusqlite::params![adoption_key, launched_at.rfc3339_offset()],
         )
         .unwrap();
         conn.execute(
@@ -11742,7 +12309,7 @@ mod tests {
                 "fenced-abandoned-run",
                 attempt_id,
                 "fenced-abandoned-session",
-                launched_at.to_rfc3339(),
+                launched_at.rfc3339_offset(),
                 execution_expires_at
             ],
         )
@@ -12285,8 +12852,7 @@ mod tests {
                 outcome.session_id.as_deref().expect("linked session"),
                 "completed",
                 Some(0),
-                &(timed_out_at + chrono::Duration::milliseconds(1))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                &(timed_out_at + chrono::Duration::milliseconds(1)).millis_z(),
             )
             .unwrap(),
             "a late completion must lose to the already-recorded timeout stop"
@@ -12384,7 +12950,7 @@ mod tests {
                 session,
                 "completed",
                 Some(0),
-                &self.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                &self.at.millis_z(),
             )?;
             if !self.acknowledged {
                 anyhow::bail!("stop acknowledgement lost");
@@ -12463,7 +13029,7 @@ mod tests {
             outcome.session_id.as_deref().expect("linked session"),
             "completed",
             Some(0),
-            &completed_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &completed_at.millis_z(),
         )
         .unwrap());
         let settlement = settle_finished_runs(&conn, completed_at).unwrap();
@@ -12518,7 +13084,7 @@ mod tests {
                 outcome.session_id.as_deref().expect("linked session"),
                 "killed",
                 None,
-                &timed_out_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                &timed_out_at.millis_z(),
             )
             .unwrap(),
             "a timeout observed after completion must not rewrite the session terminal state"
@@ -12589,7 +13155,7 @@ mod tests {
             session_id,
             "completed",
             Some(0),
-            &finished_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &finished_at.millis_z(),
         )
         .unwrap();
         conn.execute_batch(
@@ -12687,10 +13253,9 @@ mod tests {
                  WHERE id = ?5",
                 rusqlite::params![
                     occurrence_id,
-                    scheduled_for.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    (now + chrono::Duration::minutes(60))
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                    now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    scheduled_for.millis_z(),
+                    (now + chrono::Duration::minutes(60)).millis_z(),
+                    now.millis_z(),
                     automation_id,
                 ],
             )
@@ -12787,7 +13352,7 @@ mod tests {
             session_id: session_id.clone(),
             kind: kind.to_owned(),
             payload_json: payload.to_string(),
-            created_at: ended.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            created_at: ended.millis_z(),
         };
         // Both reads reached the service, so the stream shows both.
         let stream = crate::automations::stream_observation::test_support::stream(
@@ -12801,7 +13366,7 @@ mod tests {
             &session_id,
             "completed",
             Some(0),
-            &ended.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &ended.millis_z(),
         )
         .unwrap());
         crate::store::insert_event(
@@ -12971,7 +13536,7 @@ mod tests {
             &session_id,
             "completed",
             Some(0),
-            &ended.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &ended.millis_z(),
         )
         .unwrap());
         let settled = settle_finished_runs(conn, ended).expect("BaseV1 settlement proceeds");
@@ -13053,5 +13618,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decided, 0, "no decision is made or consumed for it");
+    }
+
+    /// A mission's internal definition is absent to every routine read, so
+    /// only Runtime Authority, whose trusted adapter its submit grants,
+    /// dispatches it. The ambient path finds no definition to pin.
+    #[cfg(unix)]
+    #[test]
+    fn only_runtime_authority_pins_a_mission_definition() {
+        use crate::automations::missions;
+        use crate::automations::trusted_launch::test_support::{scope, Fixture};
+        let fixture = Fixture::new();
+        let conn = &fixture.home.conn;
+        let head = fixture.home.head();
+        let at = Utc::now();
+        missions::execute_mission_submit(
+            conn,
+            &crate::api::NoopSessionRuntime,
+            crate::automations::owner_grants::CommandAuthority::OwnerLocal,
+            json!({
+                "action": missions::SUBMIT_ACTION,
+                "adoptionKey": "adopt:mission:ambient",
+                "familiar": { "rootId": head.root.root_id, "revisionId": head.head.revision_id },
+                "envelope": missions::advertised_envelopes()[0].clone(),
+                "project": { "cwd": fixture.project_text() },
+                "scopes": [scope("notes/today.md", false)],
+                "task": { "statement": "Summarize.", "prompt": "Summarize the notes." },
+                "limits": { "timeoutMinutes": 10 },
+                "validUntil": (at + chrono::Duration::minutes(10)).millis_z(),
+            }),
+            at,
+        )
+        .unwrap();
+        let (occurrence_id, definition_json): (String, String) = conn
+            .query_row(
+                "SELECT mission.occurrence_id, definition.definition_json
+                 FROM automation_missions AS mission
+                 JOIN automation_definitions AS definition
+                   ON definition.id = mission.automation_id",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let definition: RoutineDefinition = serde_json::from_str(&definition_json).unwrap();
+        let refusal = ensure_dispatch_definition_pin(
+            conn,
+            &occurrence_id,
+            &definition,
+            None,
+            AutomationAuthorityMode::BaseV1,
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains("vanished after occurrence fencing"),
+            "{refusal}"
+        );
+        let trusted = crate::automations::trusted_authority::TrustedAuthority::new(
+            conn,
+            fixture.home.path(),
+            at,
+        );
+        ensure_dispatch_definition_pin(
+            conn,
+            &occurrence_id,
+            &definition,
+            None,
+            AutomationAuthorityMode::RuntimeAuthority(&trusted),
+        )
+        .unwrap();
     }
 }

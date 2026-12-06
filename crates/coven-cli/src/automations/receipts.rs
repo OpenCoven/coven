@@ -4,6 +4,7 @@
 // evidence without deriving unsupported result or delivery claims.
 #![allow(dead_code)]
 
+use crate::timestamp::Rfc3339;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
@@ -67,8 +68,7 @@ fn build_authority_receipt(
     produced_at: DateTime<Utc>,
     observation: ReceiptObservation,
 ) -> Result<AutomationReceipt> {
-    let produced_at =
-        Timestamp::new(produced_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))?;
+    let produced_at = Timestamp::new(produced_at.millis_z())?;
     let mut receipt = AutomationReceipt {
         schema_version: SchemaVersion::V1,
         receipt_id: ReceiptId::new(receipt_id.to_string())?,
@@ -243,6 +243,52 @@ pub(crate) fn build_launched_receipt(
                 recovery_disposition: Some(ReceiptRecoveryDisposition::NotRequired),
             },
             privacy: evidence.privacy.clone(),
+        },
+    )
+}
+
+/// Construct a receipt only after the configured Psyche runtime returned its independently retained result.
+pub(super) fn build_psyche_receipt(
+    receipt_id: &str,
+    binding: &AutomationExecutionBinding,
+    familiar_id: &str,
+    at: DateTime<Utc>,
+    result: &serde_json::Value,
+) -> Result<AutomationReceipt> {
+    build_authority_receipt(
+        receipt_id,
+        binding,
+        familiar_id,
+        at,
+        ReceiptObservation {
+            runtime: Some(RuntimeDescriptor {
+                runtime_id: binding.runtime.runtime_id.clone(),
+                capabilities: serde_json::from_value(serde_json::json!(["analysis.read"]))?,
+                model: None,
+            }),
+            side_effect_class: SideEffectClass::LocalRead,
+            exercised_capabilities: serde_json::from_value(serde_json::json!(["analysis.read"]))?,
+            result_digest: Some(DigestValue {
+                algorithm: DigestAlgorithm::Sha256,
+                canonicalization: Canonicalization::JcsRfc8785,
+                value: Sha256Digest::new(super::contract::canonical_json::sha256_digest(result)?)?,
+            }),
+            delivery_digest: None,
+            outcome: ReceiptOutcome {
+                disposition: TerminalOutcome::Succeeded,
+                failure_class: None,
+                detail: None,
+                partial_failures: None,
+                recovery_disposition: Some(ReceiptRecoveryDisposition::NotRequired),
+            },
+            privacy: ReceiptPrivacy {
+                classification: PrivacyClassification::Operational,
+                retention: RetentionClass {
+                    classification: RetentionClassification::Standard,
+                    delete_after: None,
+                },
+                notes: None,
+            },
         },
     )
 }
@@ -1488,7 +1534,8 @@ pub(super) mod tests {
     use crate::automations::runs::{record_run_finish, record_run_start, RunFinish, RunStart};
     use crate::automations::store::insert_definition;
     use crate::store::initialize_store;
-    use chrono::{DateTime, SecondsFormat, Utc};
+    use crate::timestamp::Rfc3339;
+    use chrono::{DateTime, Utc};
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use std::path::PathBuf;
@@ -1580,8 +1627,7 @@ pub(super) mod tests {
                  WHERE id = 'occurrence-daily-1'",
                 rusqlite::params![
                     attempt_occurrence_id,
-                    (opened_at + chrono::Duration::seconds(1))
-                        .to_rfc3339_opts(SecondsFormat::Nanos, true),
+                    (opened_at + chrono::Duration::seconds(1)).nanos_z(),
                 ],
             )
             .unwrap();
@@ -1618,9 +1664,8 @@ pub(super) mod tests {
                 attempt_occurrence_id,
                 "automation:run-daily-1:1",
                 authority_extension_json,
-                opened_at.to_rfc3339_opts(SecondsFormat::Millis, true),
-                (opened_at + chrono::Duration::seconds(5))
-                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+                opened_at.millis_z(),
+                (opened_at + chrono::Duration::seconds(5)).millis_z(),
             ],
         )
         .unwrap();
@@ -1669,7 +1714,7 @@ pub(super) mod tests {
                 "disposition": "succeeded",
                 "recoveryDisposition": "not_required"
             },
-            "producedAt": fixture.produced_at.to_rfc3339_opts(SecondsFormat::Millis, true),
+            "producedAt": fixture.produced_at.millis_z(),
             "producer": {
                 "component": "coven-daemon",
                 "instanceId": "local-authority",
@@ -1836,9 +1881,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             receipt_value["producedAt"],
-            json!(fixture
-                .produced_at
-                .to_rfc3339_opts(SecondsFormat::Millis, true))
+            json!(fixture.produced_at.millis_z())
         );
         assert_eq!(receipt_value["integrity"]["authentication"], json!("none"));
         assert_eq!(

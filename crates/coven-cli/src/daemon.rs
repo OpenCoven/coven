@@ -1,3 +1,4 @@
+use crate::timestamp::Rfc3339;
 use std::collections::HashMap;
 use std::io::Write;
 #[cfg(unix)]
@@ -259,6 +260,7 @@ fn recover_startup_after_launch_error(
 
 #[derive(Default)]
 pub struct LiveSessionRuntime {
+    host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
     sessions: Arc<Mutex<HashMap<String, LiveSessionHandle>>>,
@@ -298,6 +300,11 @@ struct TrackedRegistration {
 struct LostSession {
     id: String,
     registration: Arc<LiveSessionRegistration>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LIVE_LAUNCH_DRAIN_WAITS: std::cell::RefCell<Option<std::sync::mpsc::SyncSender<Duration>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -376,6 +383,10 @@ impl LiveLaunchGate {
     }
 
     fn close_and_wait(&self) -> Result<()> {
+        self.close_and_wait_before(None)
+    }
+
+    fn close_and_wait_before(&self, outer_deadline: Option<Instant>) -> Result<()> {
         const ADMISSION_DRAIN_BUDGET: Duration = Duration::from_millis(500);
         let mut state = match self.state.lock() {
             Ok(state) => state,
@@ -403,6 +414,7 @@ impl LiveLaunchGate {
         }
 
         let deadline = Instant::now() + ADMISSION_DRAIN_BUDGET;
+        let deadline = outer_deadline.map_or(deadline, |outer| outer.min(deadline));
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
@@ -412,6 +424,12 @@ impl LiveLaunchGate {
             if remaining.is_zero() {
                 break;
             }
+            #[cfg(test)]
+            LIVE_LAUNCH_DRAIN_WAITS.with(|slot| {
+                if let Some(observer) = slot.borrow().as_ref() {
+                    let _ = observer.try_send(remaining);
+                }
+            });
             let waited = self.drained.wait_timeout(state, remaining);
             state = match waited {
                 Ok((state, _)) => state,
@@ -668,6 +686,7 @@ impl LiveSessionRuntime {
     pub fn try_with_coven_home(coven_home: PathBuf) -> Result<Self> {
         let event_writer = crate::event_writer::EventWriter::start(coven_home.clone())?;
         Ok(Self {
+            host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
             sessions: Arc::default(),
@@ -998,6 +1017,17 @@ impl LiveSessionRuntime {
     /// backstop (notably KILL_ON_JOB_CLOSE on Windows), while this method gives
     /// graceful daemon shutdown a checked, observable cancellation path.
     fn shutdown_all(&self) -> Result<()> {
+        self.shutdown_all_before(None)
+    }
+
+    fn shutdown_all_until(&self, deadline: Instant) -> Result<()> {
+        self.shutdown_all_before(Some(deadline))
+    }
+
+    fn shutdown_all_before(&self, outer_deadline: Option<Instant>) -> Result<()> {
+        if let Some(worker) = &self.host_worker {
+            worker.stop();
+        }
         self.shutting_down.store(true, Ordering::Release);
         // No prompt bytes are delivered while an admission remains in this
         // gate. Closing it makes every pre-registration launcher either fail
@@ -1005,7 +1035,11 @@ impl LiveSessionRuntime {
         // before shutdown drains the live map. This is also the barrier that
         // keeps a detached Unix request thread from losing a locally owned
         // setsid child when the daemon process exits.
-        let admission_failure = self.launch_gate.close_and_wait().err();
+        let admission_failure = match outer_deadline {
+            Some(deadline) => self.launch_gate.close_and_wait_before(Some(deadline)),
+            None => self.launch_gate.close_and_wait(),
+        }
+        .err();
         let handles = {
             let mut sessions = match self.sessions.lock() {
                 Ok(sessions) => sessions,
@@ -1033,6 +1067,8 @@ impl LiveSessionRuntime {
         // deadline across the set so shutdown remains bounded instead of
         // multiplying the wait budget by the number of live sessions.
         let quiescence_deadline = Instant::now() + Duration::from_secs(1);
+        let quiescence_deadline =
+            outer_deadline.map_or(quiescence_deadline, |outer| outer.min(quiescence_deadline));
         for handle in handles {
             let remaining = quiescence_deadline.saturating_duration_since(Instant::now());
             let result = match handle.killer.lock() {
@@ -1214,6 +1250,10 @@ fn ensure_dir_trusted_in_config(config_path: &std::path::Path, dir: &str) {
 static CLAUDE_JSON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl SessionRuntime for LiveSessionRuntime {
+    fn host_worker(&self) -> Option<&crate::host_sync::Workers> {
+        self.host_worker.as_ref()
+    }
+
     fn launch_session(&self, launch: &SessionLaunch) -> Result<()> {
         self.launch_session_inner(launch, None, None, false)
     }
@@ -2188,7 +2228,14 @@ fn publish_established_runtime_ownership(
 
 impl Drop for LiveSessionRuntime {
     fn drop(&mut self) {
-        let _ = self.shutdown_all();
+        if self.shutting_down.load(Ordering::Acquire) {
+            // An explicit shutdown has already spent its shared allowance.
+            // Retry exact-tree signals/backstops with ZERO wait budget; never
+            // renew admission/quiescence waits during error-path unwinding.
+            let _ = self.shutdown_all_until(Instant::now());
+        } else {
+            let _ = self.shutdown_all();
+        }
     }
 }
 
@@ -2384,6 +2431,27 @@ pub fn daemon_status_path(coven_home: &Path) -> PathBuf {
 
 pub fn daemon_socket_path(coven_home: &Path) -> PathBuf {
     coven_home.join("coven.sock")
+}
+
+/// Half-closes a request on the daemon socket once all of its bytes are
+/// written.
+///
+/// The daemon answers as soon as it has read the request line, the headers and
+/// the declared body, then closes the connection without waiting for this
+/// half-close. When that close lands first, macOS fails `shutdown` with
+/// `ENOTCONN` (Linux reports success), although the whole response is still
+/// queued for reading. `NotConnected` here therefore means the daemon already
+/// finished: return `Ok` and let reading the response decide the outcome. A
+/// daemon that closed without answering still fails there, with an empty
+/// response. Every other error is returned unchanged (coven#1641).
+#[cfg(unix)]
+pub(crate) fn finish_daemon_request(
+    stream: &std::os::unix::net::UnixStream,
+) -> std::io::Result<()> {
+    match stream.shutdown(std::net::Shutdown::Write) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotConnected => Ok(()),
+        result => result,
+    }
 }
 
 /// `(length, limit)` in bytes when the daemon socket for `coven_home` is too
@@ -2861,7 +2929,106 @@ fn configure_background_server_command(command: &mut Command) {
 }
 
 #[cfg(not(windows))]
-fn configure_background_server_command(_command: &mut Command) {}
+fn configure_background_server_command(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // `Command` gives the daemon null standard streams, but on Unix every
+    // other descriptor the caller of `daemon start` left inheritable would
+    // follow it into `daemon serve` and stay open for the daemon's lifetime.
+    // A caller's pipe or FIFO then never reaches end of file for its reader
+    // (#1806). This is the Unix counterpart of the Windows handle-inherit
+    // clearing above. The daemon keeps only the descriptors it opens itself.
+    //
+    // SAFETY: the hook runs in the forked child before exec and only calls
+    // async-signal-safe functions; it allocates nothing and takes no locks.
+    unsafe {
+        command.pre_exec(|| mark_inherited_descriptors_close_on_exec(3));
+    }
+}
+
+/// Marks every descriptor at or above `from` close-on-exec, so it closes at
+/// `execve` instead of reaching the new program. Marking rather than closing
+/// leaves std's own close-on-exec exec-status pipe untouched. An error on a
+/// descriptor that is open is returned, so `pre_exec` fails the spawn rather
+/// than exec with that descriptor still inheritable. Only async-signal-safe
+/// calls and no allocation, for use from `pre_exec`.
+#[cfg(not(windows))]
+fn mark_inherited_descriptors_close_on_exec(from: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: getdtablesize only reads this process's descriptor limit.
+    let limit = unsafe { libc::getdtablesize() };
+    for fd in from..limit {
+        mark_close_on_exec(fd)?;
+    }
+    Ok(())
+}
+
+/// Marks one descriptor close-on-exec, retrying an interrupted call. A
+/// descriptor that is not open (`EBADF`) has nothing to inherit and is left
+/// alone; any other failure is returned.
+#[cfg(not(windows))]
+fn mark_close_on_exec(fd: libc::c_int) -> std::io::Result<()> {
+    let flags = loop {
+        // SAFETY: F_GETFD only reads this process's descriptor table.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            break flags;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EBADF) => return Ok(()),
+            _ => return Err(error),
+        }
+    };
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    loop {
+        // SAFETY: F_SETFD only changes this descriptor's flags.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod close_on_exec_tests {
+    use super::mark_close_on_exec;
+
+    fn descriptor_flags(fd: libc::c_int) -> libc::c_int {
+        // SAFETY: F_GETFD only reads this process's descriptor table.
+        unsafe { libc::fcntl(fd, libc::F_GETFD) }
+    }
+
+    #[test]
+    fn marks_an_inheritable_descriptor_close_on_exec() {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors pipe writes.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        for fd in fds {
+            assert_eq!(descriptor_flags(fd) & libc::FD_CLOEXEC, 0, "fd {fd}");
+            mark_close_on_exec(fd).unwrap();
+            assert_ne!(descriptor_flags(fd) & libc::FD_CLOEXEC, 0, "fd {fd}");
+            // Already marked: unchanged and still Ok.
+            mark_close_on_exec(fd).unwrap();
+            // SAFETY: this test owns the descriptor and closes it once.
+            unsafe { libc::close(fd) };
+        }
+    }
+
+    #[test]
+    fn skips_a_descriptor_that_is_not_open() {
+        // Far past any descriptor this process can hold, so F_GETFD fails
+        // with EBADF. A just-closed number is not used: a concurrent test
+        // could reuse it, and this call would then mark that test's
+        // descriptor.
+        mark_close_on_exec(1 << 20).unwrap();
+    }
+}
 
 #[cfg(windows)]
 fn windows_daemon_creation_flags() -> u32 {
@@ -2900,7 +3067,7 @@ pub(crate) fn daemon_lifecycle_lock_path(coven_home: &Path) -> PathBuf {
 
 #[cfg(unix)]
 fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, deadline: Instant) {
-    use sysinfo::System;
+    use sysinfo::{ProcessesToUpdate, RefreshKind, System};
 
     let (finished_tx, finished_rx) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {
@@ -2909,8 +3076,14 @@ fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, de
             let _ = finished_tx.send(());
             return;
         }
-        let mut sys = System::new_all();
-        sys.refresh_all();
+        let Ok(mut sys) = System::new_with_specifics(RefreshKind::nothing()) else {
+            return;
+        };
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            duplicate_daemon_scan_refresh_kind(),
+        );
         for (pid, process) in sys.processes() {
             if Instant::now() >= deadline {
                 return;
@@ -2941,6 +3114,35 @@ fn report_unreachable_duplicate_daemons(coven_home: PathBuf, active_pid: u32, de
     }
 }
 
+/// Exactly what [`process_is_unreachable_duplicate_daemon_candidate`] reads:
+/// each process's command line and environment. A full `refresh_all()` also
+/// gathers CPU, memory, disk and user data for every process and took ~1 s
+/// on a ~1,300-process macOS host, against ~20 ms for this (coven#1847).
+#[cfg(unix)]
+fn duplicate_daemon_scan_refresh_kind() -> sysinfo::ProcessRefreshKind {
+    use sysinfo::{ProcessRefreshKind, UpdateKind};
+
+    ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_environ(UpdateKind::Always)
+}
+
+/// Upper bound on the time an optional diagnostic may run while a lifecycle
+/// command holds the daemon lifecycle lock.
+///
+/// The lock is held until the command returns, so any time spent here is
+/// charged to every concurrent lifecycle command waiting for the lock. Bounded
+/// only by the caller's own deadline, a slow scan could hold the lock right up
+/// to that deadline and leave a concurrent `daemon start` with no budget even
+/// though the daemon it asked for is running (coven#1847).
+#[cfg(unix)]
+const OPTIONAL_DIAGNOSTIC_BUDGET: Duration = Duration::from_millis(250);
+
+#[cfg(unix)]
+fn optional_diagnostic_deadline(deadline: LifecycleDeadline, now: Instant) -> Instant {
+    deadline.instant.min(now + OPTIONAL_DIAGNOSTIC_BUDGET)
+}
+
 #[cfg(unix)]
 fn run_optional_lifecycle_diagnostic(
     deadline: LifecycleDeadline,
@@ -2950,7 +3152,7 @@ fn run_optional_lifecycle_diagnostic(
         .remaining("running optional daemon diagnostics")
         .is_ok()
     {
-        diagnostic(deadline.instant);
+        diagnostic(optional_diagnostic_deadline(deadline, Instant::now()));
     }
 }
 
@@ -3101,6 +3303,24 @@ pub(crate) fn recover_stale_scoped_read_channels(coven_home: &Path) {
     }
 }
 
+/// Remove the scoped launch folders a previous daemon left in the system's
+/// temporary folder (#1607). Each can hold the harness's transcripts. Only a
+/// folder positively identified as this home's, with no live owner, is
+/// removed, within a bounded budget; anything else is retained and counted.
+/// Never fatal to startup.
+#[cfg(unix)]
+pub(crate) fn recover_stale_scoped_launch_folders(coven_home: &Path) {
+    use crate::automations::scoped_read::launch_reaper;
+    match launch_reaper::reap_stale(coven_home) {
+        Ok(report) if report.is_quiet() => {}
+        Ok(report) => append_daemon_recovery_log(coven_home, &report.to_string()),
+        Err(error) => append_daemon_recovery_log(
+            coven_home,
+            &format!("could not sweep stale scoped launch folders: {error:#}"),
+        ),
+    }
+}
+
 /// Unmount AFS mounts whose owning daemon is gone (DESIGN.md §7).
 ///
 /// Never fatal to startup. A mount we cannot reclaim is a stale mount point,
@@ -3129,8 +3349,7 @@ pub const STALE_CREATED_TTL_SECS: i64 = 600;
 /// exit path will ever fail it; only age proves it dead.
 pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Result<usize> {
     let conn = crate::store::open_store(&coven_home.join("coven.sqlite3"))?;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS)).nanos_z();
     crate::store::mark_stale_created_sessions_failed(&conn, &cutoff, updated_at)
 }
 
@@ -4170,7 +4389,7 @@ impl DaemonStopController for SystemDaemonStopController {
             );
             Ok(
                 if process
-                    .terminate_and_wait_until(deadline.instant)
+                    .shutdown_and_wait_until(deadline.instant)
                     .map_err(anyhow::Error::new)?
                 {
                     VerifiedStopOutcome::Exited
@@ -4365,7 +4584,7 @@ fn stop_background_server_with_controller_until(
             VerifiedStopOutcome::Exited => break,
             VerifiedStopOutcome::TimedOut => {
                 anyhow::bail!(
-                    "Coven daemon pid {} did not exit after SIGTERM; not clearing daemon status",
+                    "Coven daemon pid {} did not exit before the lifecycle deadline; not clearing daemon status",
                     status.pid
                 );
             }
@@ -5654,7 +5873,7 @@ fn daemon_status_file_pid(status_path: &Path) -> Option<u32> {
         .map(|status| status.pid)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 static DAEMON_TERMINATION_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
@@ -5674,12 +5893,12 @@ extern "C" fn handle_termination_signal(sig: libc::c_int) {
     let _ = sig;
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn daemon_termination_requested() -> bool {
     DAEMON_TERMINATION_REQUESTED.load(Ordering::Acquire)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn daemon_termination_requested() -> bool {
     false
 }
@@ -5713,10 +5932,8 @@ fn install_termination_signal_handlers(socket_path: &Path, status_path: &Path) -
 }
 
 #[cfg(unix)]
-fn install_daemon_panic_hook(coven_home: &Path, socket_path: &Path, status_path: &Path) {
+fn install_daemon_panic_hook(coven_home: &Path) {
     let coven_home = coven_home.to_path_buf();
-    let socket_path = socket_path.to_path_buf();
-    let status_path = status_path.to_path_buf();
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // Capture the panic location and payload before any potentially
@@ -5727,11 +5944,10 @@ fn install_daemon_panic_hook(coven_home: &Path, socket_path: &Path, status_path:
             "daemon panic: {info}\nbacktrace:\n{backtrace}\n----------------------------------------"
         );
         append_daemon_recovery_log(&coven_home, &payload);
-        // Best-effort cleanup; Drop on ShutdownGuard would also run during
-        // unwinding, but a panic from inside Drop or from a thread that does
-        // not own the guard would otherwise leave the files behind.
-        let _ = std::fs::remove_file(&socket_path);
-        let _ = std::fs::remove_file(&status_path);
+        // Only the serving owner's ShutdownGuard may clear these paths.
+        // A worker-thread panic need not end the daemon, and during unwinding
+        // retained mobile ownership must quiesce before status is removed.
+        // Abort leaves recoverable stale metadata rather than hiding live work.
     }));
 }
 
@@ -6135,7 +6351,13 @@ impl StartupStore {
         let Some(conn) = self.conn.take() else {
             return Ok(());
         };
-        close_startup_store(conn, |phase| self.observer.append(&self.coven_home, phase))
+        let closed =
+            close_startup_store(conn, |phase| self.observer.append(&self.coven_home, phase));
+        // The synthetic power-loss fixture refuses a baseline until the
+        // startup checkpoint above can no longer run.
+        #[cfg(feature = "threads-test-clock")]
+        crate::ward_power_loss_fixture::note_startup_store_closed(&self.coven_home);
+        closed
     }
 }
 
@@ -6259,6 +6481,9 @@ pub fn serve_forever(
     // catching the wedged-but-alive incumbent the socket guard can't, and the
     // direct `daemon serve` path that bypasses ensure_background_server.
     let serve_lock = acquire_serve_lock(coven_home)?;
+    // Synthetic fixture builds only: observe store syncs before the first open.
+    #[cfg(feature = "threads-test-clock")]
+    crate::ward_power_loss_fixture::activate_for_daemon(coven_home)?;
     let mut startup_store = initialize_daemon_store(coven_home)?;
     let status = DaemonStatus {
         pid: std::process::id(),
@@ -6276,7 +6501,7 @@ pub fn serve_forever(
     let status_path = daemon_status_path(coven_home);
     // Install the shutdown hooks before anything else that can fail: a panic
     // during recovery or bind would otherwise leave a socket file behind.
-    install_daemon_panic_hook(coven_home, &socket_path, &status_path);
+    install_daemon_panic_hook(coven_home);
     install_termination_signal_handlers(&socket_path, &status_path)?;
     // Acquire the socket BEFORE claiming any on-disk daemon state. bind_api_socket
     // refuses to take over a socket a healthy daemon already owns; if it bails we
@@ -6298,6 +6523,7 @@ pub fn serve_forever(
         status_path: status_path.clone(),
         pid: status.pid,
     };
+    let retained_mobile_owner = crate::mobile_memory::gateway::process::RetainedOwnerGuard;
     let tcp_listener = if let Some(addr) = tcp_addr {
         let listener = bind_tcp_listener(addr)?;
         listener
@@ -6326,6 +6552,7 @@ pub fn serve_forever(
     recover_orphaned_afs_mounts(coven_home);
     startup.append(coven_home, StartupCheckpoint::AfsRecoveryEnd);
     recover_stale_scoped_read_channels(coven_home);
+    recover_stale_scoped_launch_folders(coven_home);
     let runtime = Arc::new(LiveSessionRuntime::try_with_coven_home(
         coven_home.to_path_buf(),
     )?);
@@ -6336,14 +6563,38 @@ pub fn serve_forever(
     startup.append(coven_home, StartupCheckpoint::MaintenanceSchedulerEnd);
     start_session_liveness_sweeper(coven_home, &runtime)?;
     startup.append(coven_home, StartupCheckpoint::LivenessSweeperEnd);
-    let automations_scheduler =
+    let mut automations_scheduler =
         crate::automations::daemon_tick::start_automations_scheduler(coven_home, runtime.clone())?;
     startup.append(coven_home, StartupCheckpoint::AutomationsSchedulerEnd);
-    let mobile_gateway = crate::mobile_memory::gateway::start_mobile_gateway_for_daemon(coven_home)
-        .inspect_err(|error| {
-            startup_store.close_before_reporting_failure();
-            startup_failure::record(coven_home, &status, error);
-        })?;
+    let mut mobile_gateway =
+        match crate::mobile_memory::gateway::start_mobile_gateway_for_daemon(coven_home) {
+            Ok(worker) => worker,
+            Err(error) => {
+                let deadline =
+                    crate::mobile_memory::gateway::process::startup_cleanup_deadline(&error)
+                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(1800));
+                automations_scheduler.request_shutdown();
+                let runtime_cleanup = runtime.shutdown_all_until(deadline);
+                let scheduler_cleanup = automations_scheduler.shutdown_and_join_until(deadline);
+                startup_store.close_before_reporting_failure();
+                startup_failure::record(coven_home, &status, &error);
+                // Preserve source/configuration/cancellation error types even when
+                // another cleanup guard also failed. Existing retained ownership
+                // still prevents metadata removal or daemon exit without proof.
+                let error = match runtime_cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => {
+                        error.context(format!("startup session cleanup failed: {cleanup:#}"))
+                    }
+                };
+                return Err(match scheduler_cleanup {
+                    Ok(()) => error,
+                    Err(cleanup) => {
+                        error.context(format!("startup scheduler cleanup failed: {cleanup:#}"))
+                    }
+                });
+            }
+        };
     startup.append(coven_home, StartupCheckpoint::MobileGatewayEnd);
 
     let (tcp_thread, active_tcp_connection) = if let Some(tcp_listener) = tcp_listener {
@@ -6542,17 +6793,23 @@ pub fn serve_forever(
     // a request and be sitting inside a 30-second socket read; the documented
     // daemon-stop budget is two seconds, so shutdown must not wait for that
     // client before it kills live sessions.
+    // One absolute budget includes session, scheduler, TCP and mobile cleanup.
+    // Leave room for accept-loop observation and the stop controller's polling.
+    let shutdown_deadline = Instant::now() + Duration::from_millis(1800);
+    if let Some(worker) = &mobile_gateway {
+        worker.request_shutdown();
+    }
     let scheduler_shutdown_deadline = Instant::now() + Duration::from_millis(250);
     automations_scheduler.request_shutdown();
     let runtime_shutdown = runtime
-        .shutdown_all()
+        .shutdown_all_until(shutdown_deadline)
         .context("failed to terminate live sessions during daemon shutdown");
     let scheduler_shutdown = automations_scheduler.finish_shutdown(scheduler_shutdown_deadline);
     let tcp_shutdown = if let Some(tcp_thread) = tcp_thread {
         if let Some(active) = active_tcp_connection.as_ref() {
             cancel_active_tcp_connection(active);
         }
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = (Instant::now() + Duration::from_millis(250)).min(shutdown_deadline);
         while !tcp_thread.is_finished() && Instant::now() < deadline {
             if let Some(active) = active_tcp_connection.as_ref() {
                 cancel_active_tcp_connection(active);
@@ -6580,9 +6837,18 @@ pub fn serve_forever(
         // the accept loop observing termination.
         cancel_active_tcp_connection(active);
     }
-    let shutdown_result = scheduler_shutdown.and(runtime_shutdown).and(tcp_shutdown);
-    drop(unix_listener);
+    let mobile_shutdown = mobile_gateway
+        .as_mut()
+        .map(|worker| worker.shutdown_until(shutdown_deadline))
+        .unwrap_or(Ok(()));
+    let shutdown_result = scheduler_shutdown
+        .and(runtime_shutdown)
+        .and(tcp_shutdown)
+        .and(mobile_shutdown);
     drop(mobile_gateway);
+    // Preserve status and the serving lock until every retained child exits.
+    drop(retained_mobile_owner);
+    drop(unix_listener);
     drop(shutdown_guard);
     drop(serve_lock);
     match shutdown_connections.lock() {
@@ -7015,7 +7281,7 @@ fn lifecycle_shutdown_response(
             &serde_json::json!({
                 "ok": true,
                 "apiVersion": crate::api::COVEN_API_NAMED_VERSION,
-                "capabilities": { "structuredErrors": true },
+                "capabilities": if cfg!(windows) { serde_json::json!({ "structuredErrors": true, "lifecycleShutdown": "observed-workers-v1" }) } else { serde_json::json!({ "structuredErrors": true }) },
                 "daemon": status,
             }),
         )?,
@@ -7374,8 +7640,8 @@ pub(crate) fn windows_pipe_path(coven_home: &Path) -> Result<PathBuf> {
 /// This supplies birth-time containment for the narrow interval before a
 /// suspended noninteractive child is assigned to its per-session Job. The
 /// handle is intentionally retained by the process until kernel teardown; an
-/// abrupt `TerminateProcess` from `daemon stop` then closes it and kills every
-/// inherited descendant, while the per-session Job remains the checked,
+/// abrupt daemon process termination then closes it and kills every inherited
+/// descendant, while the per-session Job remains the checked,
 /// explicit cancellation owner during normal operation.
 ///
 /// This Job is a required startup invariant, not an optional backstop. The
@@ -7475,7 +7741,7 @@ fn serve_forever_with_lifetime_job_installer(
     install_lifetime_job: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     use interprocess::{
-        local_socket::{prelude::*, GenericNamespaced, ListenerOptions},
+        local_socket::{prelude::*, GenericNamespaced, ListenerNonblockingMode, ListenerOptions},
         os::windows::local_socket::ListenerOptionsExt,
     };
     use std::sync::{
@@ -7487,7 +7753,11 @@ fn serve_forever_with_lifetime_job_installer(
     let _ = allowed_hosts; // only meaningful on the (Unix) TCP transport
 
     let _serve_lock = acquire_serve_lock(coven_home)?;
+    // Synthetic fixture builds only: observe store syncs before the first open.
+    #[cfg(feature = "threads-test-clock")]
+    crate::ward_power_loss_fixture::activate_for_daemon(coven_home)?;
     install_lifetime_job()?;
+    DAEMON_TERMINATION_REQUESTED.store(false, Ordering::Release);
     let pipe_name = windows_pipe_name(coven_home)?;
     let status = DaemonStatus {
         pid: std::process::id(),
@@ -7508,6 +7778,9 @@ fn serve_forever_with_lifetime_job_installer(
         .security_descriptor(security_descriptor)
         .create_sync()
         .context("failed to bind Windows named pipe")?;
+    listener
+        .set_nonblocking(ListenerNonblockingMode::Accept)
+        .context("failed to make Windows daemon accept interruptible")?;
     // Claim the pipe before mutating shared daemon/session state. A duplicate
     // daemon must fail at bind without replacing the incumbent's daemon.json
     // or marking sessions owned by that live daemon orphaned.
@@ -7533,10 +7806,11 @@ fn serve_forever_with_lifetime_job_installer(
     startup.append(coven_home, StartupCheckpoint::MaintenanceSchedulerEnd);
     start_session_liveness_sweeper(coven_home, &runtime)?;
     startup.append(coven_home, StartupCheckpoint::LivenessSweeperEnd);
-    let _automations_scheduler =
+    let automations_scheduler =
         crate::automations::daemon_tick::start_automations_scheduler(coven_home, runtime.clone())?;
     startup.append(coven_home, StartupCheckpoint::AutomationsSchedulerEnd);
-    let _mobile_gateway = crate::mobile_memory::gateway::start_mobile_gateway_for_daemon(
+    let retained_mobile_owner = crate::mobile_memory::gateway::process::RetainedOwnerGuard;
+    let mut mobile_gateway = crate::mobile_memory::gateway::start_mobile_gateway_for_daemon(
         coven_home,
     )
     .inspect_err(|error| {
@@ -7549,14 +7823,27 @@ fn serve_forever_with_lifetime_job_installer(
     let inflight = Arc::new(AtomicUsize::new(0));
     startup.append(coven_home, StartupCheckpoint::ApiAcceptLoopEnter);
     startup_store.close_after_readiness();
-    for conn in listener.incoming() {
-        let stream = match conn {
+    let shutdown_connections =
+        Arc::new(Mutex::new(Vec::<interprocess::local_socket::Stream>::new()));
+    loop {
+        if daemon_termination_requested() {
+            break;
+        }
+        let stream = match listener.accept() {
             Ok(s) => s,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             Err(error) => {
                 eprintln!("coven daemon: pipe accept error: {error:#}");
                 continue;
             }
         };
+        if daemon_termination_requested() {
+            drop(stream);
+            break;
+        }
         let conn_home = coven_home.to_path_buf();
         let conn_status = status.clone();
         let conn_runtime = Arc::clone(&runtime);
@@ -7567,17 +7854,24 @@ fn serve_forever_with_lifetime_job_installer(
 
         inflight.fetch_add(1, Ordering::Relaxed);
         let conn_inflight = Arc::clone(&inflight);
+        let conn_shutdown_connections = Arc::clone(&shutdown_connections);
         let spawn_result = std::thread::Builder::new()
             .name("coven-windows-api".into())
             .spawn(move || {
-                if let Err(error) = serve_named_pipe_connection(
+                match serve_named_pipe_connection(
                     &stream,
                     &conn_home,
                     Some(conn_status),
                     conn_runtime.as_ref(),
                 ) {
-                    if !is_client_disconnect(&error) {
-                        eprintln!("coven daemon: pipe connection error: {error:#}");
+                    Ok(HttpStreamOutcome::HoldForShutdown) => {
+                        retain_windows_shutdown_connection(&conn_shutdown_connections, stream);
+                    }
+                    Ok(HttpStreamOutcome::Complete) => {}
+                    Err(error) => {
+                        if !is_client_disconnect(&error) {
+                            eprintln!("coven daemon: pipe connection error: {error:#}");
+                        }
                     }
                 }
                 conn_inflight.fetch_sub(1, Ordering::Relaxed);
@@ -7587,8 +7881,54 @@ fn serve_forever_with_lifetime_job_installer(
             eprintln!("coven daemon: failed to spawn pipe handler: {error:#}");
         }
     }
-    Ok(())
+    // The exact same absolute stop budget includes scheduler/session work
+    // before the native authority boundary is asked to stop.
+    let shutdown_deadline = Instant::now() + Duration::from_millis(1800);
+    if let Some(worker) = mobile_gateway.as_ref() {
+        worker.request_shutdown();
+    }
+    let scheduler_deadline = Instant::now() + Duration::from_millis(250);
+    automations_scheduler.request_shutdown();
+    let runtime_shutdown = runtime
+        .shutdown_all_until(shutdown_deadline)
+        .context("failed to terminate live sessions during Windows daemon shutdown");
+    let scheduler_shutdown = automations_scheduler.finish_shutdown(scheduler_deadline);
+    let mobile_shutdown = mobile_gateway
+        .as_mut()
+        .map(|worker| worker.shutdown_until(shutdown_deadline))
+        .unwrap_or(Ok(()));
+    drop(mobile_gateway);
+    // On failure, this blocks while retaining the profile lease (owned by
+    // main), serving lock, pipe listener and daemon status. CLI timeout must
+    // not escalate termination of a peer advertising this contract.
+    drop(retained_mobile_owner);
+    drop(listener);
+    shutdown_connections
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    scheduler_shutdown
+        .and(runtime_shutdown)
+        .and(mobile_shutdown)
 }
+
+#[cfg(windows)]
+fn retain_windows_shutdown_connection(
+    connections: &Mutex<Vec<interprocess::local_socket::Stream>>,
+    stream: interprocess::local_socket::Stream,
+) {
+    connections
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(stream);
+    // Only a validated identity request whose acknowledgement was written and
+    // whose exact pipe is now retained may start cooperative shutdown.
+    DAEMON_TERMINATION_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(all(test, windows))]
+#[path = "daemon_windows_retained_tests.rs"]
+mod windows_retained_tests;
 
 #[cfg(windows)]
 fn serve_named_pipe_connection(
@@ -7619,11 +7959,15 @@ fn serve_named_pipe_connection(
         Some(MAX_SOCKET_BODY_BYTES),
         HttpStreamPolicy {
             host_guard: HostGuard::Disabled,
-            lifecycle: LifecycleControl::Disabled,
+            lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: Some(&configure),
         },
     );
-    if streaming.get() {
+    if streaming.get()
+        || result
+            .as_ref()
+            .is_ok_and(|outcome| *outcome == HttpStreamOutcome::HoldForShutdown)
+    {
         // A stalled SSE reader must not migrate to interprocess's background
         // flush/limbo pool when the connection is dropped.
         let interprocess::local_socket::Stream::NamedPipe(pipe) = stream;
@@ -7631,6 +7975,18 @@ fn serve_named_pipe_connection(
     }
     result
 }
+
+#[cfg(test)]
+#[path = "runtime_shutdown_deadline_tests.rs"]
+mod runtime_shutdown_deadline_tests;
+
+#[cfg(all(test, unix))]
+#[path = "daemon_startup_stop_tests.rs"]
+mod startup_mobile_stop_tests;
+
+#[cfg(all(test, unix))]
+#[path = "daemon_panic_retained_tests.rs"]
+mod panic_retained_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8128,6 +8484,138 @@ mod tests {
             !scanned.load(std::sync::atomic::Ordering::SeqCst),
             "an optional process scan started after the lifecycle deadline"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_diagnostic_deadline_caps_a_long_lifecycle_deadline() {
+        let now = Instant::now();
+        let far = LifecycleDeadline::from_instant(now + Duration::from_secs(10));
+        assert_eq!(
+            optional_diagnostic_deadline(far, now),
+            now + OPTIONAL_DIAGNOSTIC_BUDGET,
+            "an optional diagnostic must not inherit the whole lifecycle budget"
+        );
+
+        let near = LifecycleDeadline::from_instant(now + OPTIONAL_DIAGNOSTIC_BUDGET / 2);
+        assert_eq!(
+            optional_diagnostic_deadline(near, now),
+            near.instant,
+            "an optional diagnostic must still end by the lifecycle deadline"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slow_duplicate_scan_returns_within_its_own_budget_not_the_lifecycle_deadline() -> Result<()>
+    {
+        struct DiagnosticDelayGuard;
+
+        impl Drop for DiagnosticDelayGuard {
+            fn drop(&mut self) {
+                OPTIONAL_DIAGNOSTIC_DELAY_MILLIS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        // Shares the injected delay with the restart test above.
+        let _guard = DAEMON_TERMINATION_TEST_LOCK.lock().unwrap();
+        let temp_dir = tempfile::tempdir()?;
+        OPTIONAL_DIAGNOSTIC_DELAY_MILLIS.store(5_000, std::sync::atomic::Ordering::SeqCst);
+        let _delay_guard = DiagnosticDelayGuard;
+        // A lifecycle deadline well past the injected delay: before coven#1847
+        // the scan, and so the lifecycle lock, lasted the full 5 s delay.
+        let deadline = LifecycleDeadline::after(Duration::from_secs(10))?;
+        let started = Instant::now();
+
+        let home = temp_dir.path().to_path_buf();
+        run_optional_lifecycle_diagnostic(deadline, move |scan_deadline| {
+            report_unreachable_duplicate_daemons(home, std::process::id(), scan_deadline);
+        });
+
+        // Discriminating: ~250 ms when the scan is bounded by its own budget,
+        // not before 5 s when it inherits the lifecycle deadline.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(2_500),
+            "a slow optional scan held the lifecycle command for {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn duplicate_daemon_scan_refreshes_only_the_fields_the_candidate_filter_reads() {
+        use sysinfo::UpdateKind;
+
+        let kind = duplicate_daemon_scan_refresh_kind();
+        assert_eq!(kind.cmd(), UpdateKind::Always);
+        assert_eq!(kind.environ(), UpdateKind::Always);
+        assert!(!kind.cpu() && !kind.memory() && !kind.disk_usage());
+        assert_eq!(kind.user(), UpdateKind::Never);
+        assert_eq!(kind.exe(), UpdateKind::Never);
+        assert_eq!(kind.cwd(), UpdateKind::Never);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn targeted_duplicate_scan_still_reports_a_live_matching_process() -> Result<()> {
+        const TEST_NAME: &str =
+            "daemon::tests::targeted_duplicate_scan_still_reports_a_live_matching_process";
+        const CHILD_ENV: &str = "COVEN_TEST_DUPLICATE_SCAN_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // The stand-in duplicate: stay alive until the parent kills it.
+            std::thread::sleep(Duration::from_secs(30));
+            return Ok(());
+        }
+
+        struct KillOnDrop(std::process::Child);
+
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let temp_dir = tempfile::tempdir()?;
+        let coven_home = temp_dir.path().to_path_buf();
+        // Re-run this test binary as the stand-in, with `daemon serve` in its
+        // argv (extra --exact filters that match no test) and this home in its
+        // environment. It must not be an Apple platform binary such as
+        // /bin/sh: macOS withholds their environment from sysinfo whether the
+        // scan is targeted or full.
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST_NAME, "--nocapture", "daemon", "serve"])
+            .env(CHILD_ENV, "1")
+            .env("COVEN_HOME", &coven_home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let child = KillOnDrop(child);
+        let duplicate_pid = child.0.id();
+        let needle = format!("preserved unreachable duplicate daemon pid={duplicate_pid} ");
+        let log_path = daemon_recovery_log_path(&coven_home);
+
+        // The scan is a snapshot: retry briefly in case the first one ran
+        // before the child had finished exec'ing.
+        let give_up = Instant::now() + Duration::from_secs(10);
+        loop {
+            report_unreachable_duplicate_daemons(
+                coven_home.clone(),
+                std::process::id(),
+                Instant::now() + Duration::from_secs(5),
+            );
+            let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if log.contains(&needle) {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < give_up,
+                "the targeted scan never reported live duplicate pid {duplicate_pid}\n{log}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[cfg(unix)]
@@ -10059,7 +10547,7 @@ mod tests {
                     "created",
                     "running",
                     None,
-                    &chrono::Utc::now().to_rfc3339(),
+                    &chrono::Utc::now().rfc3339_offset(),
                 )?;
                 anyhow::ensure!(changed, "created row did not publish running");
                 let _ = published_tx.send(());
@@ -15715,7 +16203,6 @@ mod tests {
     #[test]
     fn serves_health_over_unix_socket() -> Result<()> {
         use std::io::{Read, Write};
-        use std::net::Shutdown;
         use std::os::unix::net::UnixStream;
         use std::thread;
 
@@ -15736,7 +16223,7 @@ mod tests {
 
         let mut stream = UnixStream::connect(daemon_socket_path(temp_dir.path()))?;
         stream.write_all(b"GET /health HTTP/1.1\r\nHost: coven\r\n\r\n")?;
-        stream.shutdown(Shutdown::Write)?;
+        finish_daemon_request(&stream)?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
 
@@ -15752,7 +16239,6 @@ mod tests {
     #[test]
     fn serves_memory_overview_over_unix_socket() -> Result<()> {
         use std::io::{Read, Write};
-        use std::net::Shutdown;
         use std::os::unix::net::UnixStream;
         use std::thread;
 
@@ -15767,7 +16253,7 @@ mod tests {
 
         let mut stream = UnixStream::connect(daemon_socket_path(temp_dir.path()))?;
         stream.write_all(b"GET /api/v1/memory/overview HTTP/1.1\r\nHost: coven\r\n\r\n")?;
-        stream.shutdown(Shutdown::Write)?;
+        finish_daemon_request(&stream)?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
         server.join().expect("server thread panicked")?;
@@ -15782,7 +16268,6 @@ mod tests {
     #[test]
     fn forwards_http_request_body_to_api() -> Result<()> {
         use std::io::{Read, Write};
-        use std::net::Shutdown;
         use std::os::unix::net::UnixStream;
         use std::thread;
 
@@ -15827,7 +16312,7 @@ mod tests {
         );
         let mut stream = UnixStream::connect(daemon_socket_path(temp_dir.path()))?;
         stream.write_all(request.as_bytes())?;
-        stream.shutdown(Shutdown::Write)?;
+        finish_daemon_request(&stream)?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
 
@@ -17612,7 +18097,6 @@ mod tests {
     #[test]
     fn unix_serve_loop_isolates_per_connection_errors() -> Result<()> {
         use std::io::{Read, Write};
-        use std::net::Shutdown;
         use std::os::unix::net::UnixStream;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -17656,7 +18140,7 @@ mod tests {
         // "empty API request" / parse errors; pre-fix this killed the daemon.
         let mut bad = UnixStream::connect(daemon_socket_path(temp_dir.path()))?;
         bad.write_all(b"not http\r\n\r\n")?;
-        bad.shutdown(Shutdown::Write)?;
+        finish_daemon_request(&bad)?;
         let mut bad_response = String::new();
         let _ = bad.read_to_string(&mut bad_response);
 
@@ -17665,7 +18149,7 @@ mod tests {
         // still exist on disk.
         let mut good = UnixStream::connect(daemon_socket_path(temp_dir.path()))?;
         good.write_all(b"GET /health HTTP/1.1\r\nHost: coven\r\n\r\n")?;
-        good.shutdown(Shutdown::Write)?;
+        finish_daemon_request(&good)?;
         let mut good_response = String::new();
         good.read_to_string(&mut good_response)?;
 
@@ -17684,6 +18168,60 @@ mod tests {
             daemon_socket_path(temp_dir.path()).exists(),
             "socket file should still exist while the loop is running"
         );
+        Ok(())
+    }
+
+    /// coven#1641: the daemon answers and closes without waiting for the
+    /// client's half-close. With that order made explicit, macOS fails a raw
+    /// `shutdown(Write)` with ENOTCONN although the whole response is queued.
+    /// Finishing the request must accept the order and keep the response.
+    #[cfg(unix)]
+    #[test]
+    fn finishing_a_request_after_the_daemon_answered_and_closed_keeps_the_response() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let request = b"GET /health HTTP/1.1\r\nHost: coven\r\n\r\n";
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let (mut client, mut daemon) = UnixStream::pair()?;
+        client.write_all(request)?;
+        let mut received = vec![0; request.len()];
+        daemon.read_exact(&mut received)?;
+        assert_eq!(received, request);
+        daemon.write_all(response.as_bytes())?;
+        drop(daemon);
+
+        finish_daemon_request(&client)?;
+        let mut read = String::new();
+        client.read_to_string(&mut read)?;
+        assert_eq!(read, response);
+        Ok(())
+    }
+
+    /// Accepting that order must not turn a daemon that closed without
+    /// answering into a success: the response read finds nothing, and the
+    /// CLI's status parser refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn finishing_a_request_after_the_daemon_closed_unanswered_yields_no_response() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let request = b"GET /health HTTP/1.1\r\nHost: coven\r\n\r\n";
+        let (mut client, mut daemon) = UnixStream::pair()?;
+        client.write_all(request)?;
+        let mut received = vec![0; request.len()];
+        daemon.read_exact(&mut received)?;
+        drop(daemon);
+
+        finish_daemon_request(&client)?;
+        let mut read = String::new();
+        client.read_to_string(&mut read)?;
+        assert!(
+            read.is_empty(),
+            "an unanswered request has no response: {read:?}"
+        );
+        assert!(crate::parse_http_status(&read).is_err());
         Ok(())
     }
 

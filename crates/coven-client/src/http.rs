@@ -180,6 +180,49 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// Dispatch one typed host operation after authenticating the local daemon and
+    /// negotiating hostSync. A run ticket keeps peer transfer latency off the IPC deadline.
+    pub fn host(&mut self, operation: crate::host::HostOperation) -> Result<Value, ClientError> {
+        self.host_for_castle("demo", operation)
+    }
+
+    /// Run an operation or poll its ticket in the selected Castle.
+    pub fn host_for_castle(
+        &mut self,
+        castle: &str,
+        operation: crate::host::HostOperation,
+    ) -> Result<Value, ClientError> {
+        if castle.is_empty()
+            || castle.len() > 63
+            || !castle
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return Err(ClientError::InvalidRouteParameter("castle"));
+        }
+        use crate::host::HostOperation::*;
+        self.ensure_health()?;
+        let missing = (!self.capabilities()?.host_sync).then_some("hostSync");
+        self.reject_missing_capability(missing)?;
+        let (method, action, body) = match operation {
+            Init(input) => ("POST", "init", Some(serde_json::to_vec(&input))),
+            Connect(input) => ("POST", "connect", Some(serde_json::to_vec(&input))),
+            Sync => ("POST", "sync", None),
+            Result(run) => ("POST", "result", Some(serde_json::to_vec(&run))),
+            Status => ("GET", "status", None),
+            Watch => ("POST", "watch", None),
+            Resolve(input) => ("POST", "resolve", Some(serde_json::to_vec(&input))),
+        };
+        let body = body.transpose().map_err(ClientError::InvalidJson)?;
+        let path = if castle == "demo" {
+            format!("/api/v1/host/{action}")
+        } else {
+            format!("/api/v1/host/castles/{castle}/{action}")
+        };
+        let response = self.send_bound(method, &path, body.as_deref())?;
+        self.decode(response)
+    }
+
     fn ensure_health(&mut self) -> Result<(), ClientError> {
         if self.negotiated.is_some() {
             Ok(())

@@ -22,6 +22,37 @@ use setup::{
     SetupRuntime, SystemClock, SystemExecutableDiscovery, SystemProcessLauncher, TerminalState,
 };
 
+/// Every launch in this binary goes through setup's test-build spawn lock, the
+/// same one `SystemProcessLauncher` and the version probe take, so no test's
+/// half-made pipe leaks into another test's child (coven#1843).
+trait SerializedSpawn {
+    fn spawn_serialized(&mut self) -> io::Result<std::process::Child>;
+    /// `output()` with its defaults (stdin null, stdout and stderr piped),
+    /// spawned under the lock and waited on outside it.
+    fn output_serialized(&mut self) -> io::Result<std::process::Output>;
+    /// `status()` with its default (inherited stdio), spawned under the lock
+    /// and waited on outside it.
+    fn status_serialized(&mut self) -> io::Result<std::process::ExitStatus>;
+}
+
+impl SerializedSpawn for Command {
+    fn spawn_serialized(&mut self) -> io::Result<std::process::Child> {
+        setup::process::spawn_serialized(self)
+    }
+
+    fn output_serialized(&mut self) -> io::Result<std::process::Output> {
+        self.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_serialized()?
+            .wait_with_output()
+    }
+
+    fn status_serialized(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.spawn_serialized()?.wait()
+    }
+}
+
 fn coven_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_coven"))
 }
@@ -30,6 +61,33 @@ fn test_tempdir() -> Result<tempfile::TempDir> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/setup-cli-tests");
     fs::create_dir_all(&root)?;
     Ok(tempfile::Builder::new().prefix("setup-").tempdir_in(root)?)
+}
+
+/// Writes a fixture script that the test later executes.
+///
+/// Other tests in this binary spawn processes concurrently. A child forked
+/// while `fs::write` still held the script open for writing keeps a copy of
+/// that descriptor until its own exec, and executing the script in that window
+/// fails with ETXTBSY (coven#1730). Writing through a short-lived shell leaves
+/// this process with no writable descriptor for the script, so no concurrent
+/// fork can copy one. Callers still set the mode the case needs.
+#[cfg(unix)]
+fn write_script(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf '%s' \"$2\" > \"$1\"", "write-script"])
+        .arg(path)
+        .arg(std::ffi::OsStr::from_bytes(contents.as_ref()))
+        .stdin(Stdio::null())
+        .status_serialized()
+        .with_context(|| format!("spawning the writer for {}", path.display()))?;
+    anyhow::ensure!(
+        status.success(),
+        "writing fixture script {} failed: {status}",
+        path.display()
+    );
+    Ok(())
 }
 
 fn descriptor(id: ProviderId) -> ProviderDescriptor {
@@ -71,7 +129,7 @@ fn compile_setup_provider_probe(root: &Path) -> Result<PathBuf> {
         .arg("-o")
         .arg(&executable)
         .arg(source)
-        .output()
+        .output_serialized()
         .context("compile setup provider probe")?;
     anyhow::ensure!(
         output.status.success(),
@@ -116,7 +174,7 @@ fn expected_verification_args(provider: ProviderId) -> &'static str {
 
 fn process_is_running_cross_platform(pid: u32) -> bool {
     let pid = Pid::from_u32(pid);
-    let mut system = System::new();
+    let mut system = System::new().expect("initialize process inspection");
     system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).is_some()
 }
@@ -138,7 +196,7 @@ fn setup_cli_parses_all_selectors_and_verification_modes() -> Result<()> {
     for selector in ["codex", "claude", "copilot", "all"] {
         let output = Command::new(coven_bin())
             .args(["setup", selector, "--help"])
-            .output()?;
+            .output_serialized()?;
         assert!(
             output.status.success(),
             "selector {selector} was rejected:\n{}",
@@ -148,17 +206,17 @@ fn setup_cli_parses_all_selectors_and_verification_modes() -> Result<()> {
 
     let invalid = Command::new(coven_bin())
         .args(["setup", "other"])
-        .output()?;
+        .output_serialized()?;
     assert!(!invalid.status.success());
 
     let conflicting = Command::new(coven_bin())
         .args(["setup", "codex", "--verify", "--verify-only"])
-        .output()?;
+        .output_serialized()?;
     assert!(!conflicting.status.success());
 
     let report_without_verification = Command::new(coven_bin())
         .args(["setup", "codex", "--report-json", "report.json"])
-        .output()?;
+        .output_serialized()?;
     assert!(!report_without_verification.status.success());
     Ok(())
 }
@@ -170,7 +228,7 @@ fn setup_cli_refuses_non_tty_without_waiting_or_launching() -> Result<()> {
         .args(["setup", "codex"])
         .env("COVEN_HOME", temp.path().join("home"))
         .stdin(Stdio::null())
-        .output()?;
+        .output_serialized()?;
 
     assert!(!output.status.success());
     assert_eq!(
@@ -1125,7 +1183,7 @@ fn inherited_terminal_io_stays_separate_from_the_redacted_report() -> Result<()>
         .stdin(Stdio::piped())
         .stdout(fs::File::create(&stdout_path)?)
         .stderr(fs::File::create(&stderr_path)?)
-        .spawn()?;
+        .spawn_serialized()?;
     child
         .stdin
         .as_mut()
@@ -1239,7 +1297,7 @@ fn copilot_fixture_inherits_terminal_streams_and_records_exact_login() -> Result
     let args_path = temp.path().join("args.txt");
     let stdout_path = temp.path().join("terminal.stdout");
     let stderr_path = temp.path().join("terminal.stderr");
-    fs::write(
+    write_script(
         &fake_copilot,
         concat!(
             "#!/bin/sh\n",
@@ -1266,7 +1324,7 @@ fn copilot_fixture_inherits_terminal_streams_and_records_exact_login() -> Result
         .stdin(Stdio::piped())
         .stdout(fs::File::create(&stdout_path)?)
         .stderr(fs::File::create(&stderr_path)?)
-        .spawn()?;
+        .spawn_serialized()?;
     child
         .stdin
         .as_mut()
@@ -1358,7 +1416,7 @@ fn every_provider_inherits_hostile_streams_without_report_leakage() -> Result<()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn_serialized()?;
         child
             .stdin
             .as_mut()
@@ -1420,7 +1478,9 @@ fn every_provider_login_and_verify_timeout_reaps_descendants() -> Result<()> {
     }
     let temp = test_tempdir()?;
     let executable = compile_setup_provider_probe(temp.path())?;
-    let warmup = Command::new(&executable).arg("--version").output()?;
+    let warmup = Command::new(&executable)
+        .arg("--version")
+        .output_serialized()?;
     anyhow::ensure!(
         warmup.status.success(),
         "setup provider probe warmup failed:\n{}",
@@ -1446,7 +1506,7 @@ fn every_provider_login_and_verify_timeout_reaps_descendants() -> Result<()> {
                 .env("COVEN_SETUP_PROBE_MODE", "timeout")
                 .env("COVEN_SETUP_PROBE_STATE", &state_path)
                 .stdin(Stdio::null())
-                .output()?;
+                .output_serialized()?;
             assert!(
                 output.status.success(),
                 "{} {action} timeout helper failed\nstdout:\n{}\nstderr:\n{}",
@@ -1559,7 +1619,7 @@ fn verify_ephemeral_state_reaches_provider_then_is_removed() -> Result<()> {
     let report_path = temp.path().join("verification-report.json");
     let stdout_path = temp.path().join("verification.stdout");
     let stderr_path = temp.path().join("verification.stderr");
-    fs::write(
+    write_script(
         &fake_codex,
         concat!(
             "#!/bin/sh\n",
@@ -1594,7 +1654,7 @@ fn verify_ephemeral_state_reaches_provider_then_is_removed() -> Result<()> {
         .stdin(Stdio::null())
         .stdout(fs::File::create(&stdout_path)?)
         .stderr(fs::File::create(&stderr_path)?)
-        .status()?;
+        .status_serialized()?;
     assert!(
         status.success(),
         "verification helper failed with {status}\nstdout:\n{}\nstderr:\n{}",
@@ -1672,7 +1732,7 @@ fn version_probe_reaps_detached_provider_descendants() -> Result<()> {
     let fake_codex = temp.path().join("codex");
     let pid_path = temp.path().join("version-descendant.pid");
     let report_path = temp.path().join("report.json");
-    fs::write(
+    write_script(
         &fake_codex,
         concat!(
             "#!/usr/bin/env python3\n",
@@ -1724,6 +1784,91 @@ fn version_probe_reaps_detached_provider_descendants() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn canonical_provider_launchers_produce_reports_with_trusted_provider_versions() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    for (provider, canonical_name, banner, expected_version) in [
+        (
+            copilot::descriptor(),
+            "npm-loader.js",
+            "GitHub Copilot CLI 1.0.107.\nRun 'copilot update' to check for updates.",
+            "1.0.107",
+        ),
+        (
+            codex::descriptor(),
+            "launcher.js",
+            "OpenAI Codex v0.167.0",
+            "v0.167.0",
+        ),
+        (
+            claude::descriptor(),
+            "2.1.322",
+            "2.1.322 (Claude Code)",
+            "2.1.322",
+        ),
+    ] {
+        let temp = test_tempdir()?;
+        let bin = temp.path().join("bin");
+        let package = temp.path().join("package");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(&package)?;
+        let executable = package.join(canonical_name);
+        write_script(
+            &executable,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  cat <<'BANNER'\n{banner}\nBANNER\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"${{0%/*}}/verification-args\"\n"
+            ),
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+        symlink(&executable, bin.join(&provider.executable))?;
+        let discovery =
+            SystemExecutableDiscovery::from_path(Some(std::env::join_paths([bin])?), None);
+        assert_eq!(
+            discovery
+                .discover(&provider)?
+                .context("provider discovered")?
+                .path,
+            fs::canonicalize(&executable)?,
+            "version recognition must retain canonical executable discovery"
+        );
+        let id = provider.id;
+        let providers = [provider];
+        let terminal = FixedTerminal(true);
+        let mut confirmer = FakeConfirmer::new([ConsentDecision::Accepted]);
+        let clock = SystemClock::new();
+        let mut launcher = SystemProcessLauncher;
+        let report_path = temp.path().join("report.json");
+        let mut setup_options = options(provider_selector(id));
+        setup_options.mode = SetupMode::VerifyOnly;
+        setup_options.report_json = Some(report_path.clone());
+        let mut runtime = SetupRuntime {
+            discovery: &discovery,
+            confirmer: &mut confirmer,
+            terminal: &terminal,
+            clock: &clock,
+            launcher: &mut launcher,
+        };
+
+        let summary = run_setup(&setup_options, &providers, &mut runtime)
+            .with_context(|| format!("report for {} via {canonical_name}", id.as_str()))?;
+
+        assert!(summary.completed());
+        let report: serde_json::Value = serde_json::from_slice(&fs::read(report_path)?)?;
+        assert_eq!(report["cli_version"], expected_version);
+        assert_eq!(report["harness"], id.as_str());
+        assert_eq!(report["candidate_commit"], setup_options.candidate_commit);
+        assert_eq!(report["completed"], true);
+        assert_eq!(report.as_object().context("report object")?.len(), 7);
+        assert_eq!(
+            fs::read_to_string(package.join("verification-args"))?,
+            format!("{}\n", expected_verification_args(id))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn version_probe_rejects_contextual_account_identifier() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1731,13 +1876,15 @@ fn version_probe_rejects_contextual_account_identifier() -> Result<()> {
     let fake_codex = temp.path().join("codex");
     let report_path = temp.path().join("report.json");
     let version_marker = temp.path().join("version-ran");
-    fs::write(
+    write_script(
         &fake_codex,
         concat!(
             "#!/bin/sh\n",
             "if [ \"$1\" = \"--version\" ]; then\n",
             "  printf 'probed\\n' > \"${0%/*}/version-ran\"\n",
             "  printf 'Authenticated account 123.456.789\\n'\n",
+            "else\n",
+            "  printf 'ran\\n' > \"${0%/*}/verification-ran\"\n",
             "fi\n",
         ),
     )?;
@@ -1771,6 +1918,10 @@ fn version_probe_rejects_contextual_account_identifier() -> Result<()> {
         fs::read_to_string(version_marker)?,
         "probed\n",
         "privacy refusal must exercise the hostile version output, not an earlier timeout"
+    );
+    assert!(
+        !temp.path().join("verification-ran").exists(),
+        "unusable report metadata must be refused before a potentially billable turn"
     );
     Ok(())
 }
@@ -1861,7 +2012,7 @@ fn declining_setup_does_not_execute_provider_version_command() -> Result<()> {
     fs::create_dir_all(&bin)?;
     let marker = temp.path().join("version-ran");
     let executable = bin.join("fake-codex");
-    fs::write(
+    write_script(
         &executable,
         format!(
             "#!/bin/sh\nprintf ran > '{}'\nprintf 'fake-codex 1.2.3\\n'\n",
@@ -1941,6 +2092,37 @@ fn completed_verification_reaps_detached_provider_descendants() -> Result<()> {
 }
 
 #[test]
+fn failed_verification_cannot_publish_a_preflight_version_report() -> Result<()> {
+    let temp = test_tempdir()?;
+    let report_path = temp.path().join("report.json");
+    let providers = [descriptor(ProviderId::Copilot)];
+    let discovery = FakeDiscovery::all_present(&providers, "1.0.107");
+    let terminal = FixedTerminal(true);
+    let mut confirmer = FakeConfirmer::new([ConsentDecision::Accepted]);
+    let clock = FakeClock::default();
+    let mut launcher = FakeLauncher::new([LaunchBehavior::exit(17)]);
+    let mut setup_options = options(Selector::Copilot);
+    setup_options.mode = SetupMode::VerifyOnly;
+    setup_options.report_json = Some(report_path.clone());
+    let mut runtime = SetupRuntime {
+        discovery: &discovery,
+        confirmer: &mut confirmer,
+        terminal: &terminal,
+        clock: &clock,
+        launcher: &mut launcher,
+    };
+
+    let error = run_setup(&setup_options, &providers, &mut runtime)
+        .expect_err("a version preflight cannot certify a failed verification turn");
+
+    assert!(matches!(error, SetupError::Rejected));
+    assert_eq!(launcher.launches.len(), 1);
+    assert!(!report_path.exists());
+    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn report_publication_is_fail_if_exists_atomic_and_redaction_closed() -> Result<()> {
     let temp = test_tempdir()?;
     let existing = temp.path().join("existing.json");
@@ -1989,6 +2171,10 @@ fn report_publication_is_fail_if_exists_atomic_and_redaction_closed() -> Result<
         .expect_err("unsafe report data must fail closed");
     assert!(matches!(error, SetupError::Rejected));
     assert!(!rejected.exists());
+    assert!(
+        launcher.launches.is_empty(),
+        "unsafe cached metadata must be refused before a potentially billable turn"
+    );
 
     let unresolved = temp.path().join("unresolved.json");
     let discovery = FixedDiscovery(Some(ResolvedExecutable {
@@ -2009,6 +2195,10 @@ fn report_publication_is_fail_if_exists_atomic_and_redaction_closed() -> Result<
         .expect_err("certification requires a resolved CLI version");
     assert!(matches!(error, SetupError::Rejected));
     assert!(!unresolved.exists());
+    assert!(
+        launcher.launches.is_empty(),
+        "unresolved metadata must be refused before a potentially billable turn"
+    );
 
     let published = temp.path().join("published.json");
     let discovery = FakeDiscovery::all_present(&providers, "1.2.3");
@@ -2070,7 +2260,7 @@ fn executable_discovery_is_injectable_and_rejects_non_executables() -> Result<()
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::write(&executable, b"#!/bin/sh\nprintf 'fake-cli 1.2.3\\n'\n")?;
+        write_script(&executable, b"#!/bin/sh\nprintf 'fake-cli 1.2.3\\n'\n")?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(not(unix))]
@@ -2112,7 +2302,7 @@ fn executable_discovery_normalizes_explicit_relative_paths() -> Result<()> {
 
     let temp = test_tempdir()?;
     let executable = temp.path().join("relative-cli");
-    fs::write(&executable, b"#!/bin/sh\nprintf 'relative-cli 1.2.3\\n'\n")?;
+    write_script(&executable, b"#!/bin/sh\nprintf 'relative-cli 1.2.3\\n'\n")?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
     let relative = executable.strip_prefix(std::env::current_dir()?)?;
     let provider = ProviderDescriptor::new(
@@ -2617,7 +2807,7 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
         let bin = temp.path().join("bin");
         fs::create_dir_all(&bin)?;
         let fake = bin.join(executable);
-        fs::write(
+        write_script(
             &fake,
             "#!/bin/sh\n\
              case \"$1\" in --version|-v|version) echo \"9.9.9\"; exit 0;; esac\n\

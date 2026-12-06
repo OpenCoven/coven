@@ -1,6 +1,7 @@
 //! Reconciling a scoped read attempt's commitments with its channel's close
 //! (#1606).
 
+use crate::timestamp::Rfc3339;
 use std::io::{self, Cursor, Write};
 use std::time::Duration;
 
@@ -127,22 +128,17 @@ fn matching_commitments_and_close_reconcile() {
         Some("scope_missing"),
         Some(DIGEST),
     );
-    commit(&conn, CHANNEL, 3, "withheld", Some("attempt_closed"), None);
     close(
         &conn,
         CHANNEL,
-        &[
-            served(1, DIGEST),
-            refused(2, Refusal::ScopeMissing),
-            withheld(3),
-        ],
+        &[served(1, DIGEST), refused(2, Refusal::ScopeMissing)],
     );
-    assert_eq!(reconciled(&conn), Ok(3));
+    assert_eq!(reconciled(&conn), Ok(2));
     // The stream must show every operation the service ran.
-    assert_eq!(reconcile(&conn, ATTEMPT, Some(shows(3))).unwrap(), Ok(3));
-    assert_eq!(reconcile(&conn, ATTEMPT, Some(shows(4))).unwrap(), Ok(3));
+    assert_eq!(reconcile(&conn, ATTEMPT, Some(shows(2))).unwrap(), Ok(2));
+    assert_eq!(reconcile(&conn, ATTEMPT, Some(shows(3))).unwrap(), Ok(2));
     assert_eq!(
-        reconcile(&conn, ATTEMPT, Some(shows(2))).unwrap(),
+        reconcile(&conn, ATTEMPT, Some(shows(1))).unwrap(),
         Err(Discrepancy::OperationNotInStream)
     );
 }
@@ -211,13 +207,38 @@ fn a_row_of_the_wrong_shape_is_a_discrepancy_and_not_a_store_error() {
     assert!(!malformed(&busy));
 }
 
+/// A withheld operation's records can agree, committed or not: a gate that
+/// refused at admit, or found the store busy, records nothing. They still
+/// never settle a run, because the authority it would rest on ended or could
+/// not be confirmed (#1608). A disagreement elsewhere is still reported as
+/// itself.
 #[test]
-fn a_withheld_operation_may_have_no_commitment() {
-    // A gate that refused at admit, or found the store busy, records nothing.
-    let conn = store();
-    commit(&conn, CHANNEL, 1, "served", None, Some(DIGEST));
-    close(&conn, CHANNEL, &[served(1, DIGEST), withheld(2)]);
-    assert_eq!(reconciled(&conn), Ok(2));
+fn a_withheld_operation_agrees_but_never_reconciles() {
+    let committed = store();
+    commit(&committed, CHANNEL, 1, "served", None, Some(DIGEST));
+    commit(
+        &committed,
+        CHANNEL,
+        2,
+        "withheld",
+        Some("attempt_closed"),
+        None,
+    );
+    close(&committed, CHANNEL, &[served(1, DIGEST), withheld(2)]);
+    assert_eq!(reconciled(&committed), Err(Discrepancy::OperationWithheld));
+    assert_eq!(
+        reconcile(&committed, ATTEMPT, Some(shows(1))).unwrap(),
+        Err(Discrepancy::OperationNotInStream)
+    );
+
+    let unrecorded = store();
+    commit(&unrecorded, CHANNEL, 1, "served", None, Some(DIGEST));
+    close(&unrecorded, CHANNEL, &[served(1, DIGEST), withheld(2)]);
+    assert_eq!(reconciled(&unrecorded), Err(Discrepancy::OperationWithheld));
+
+    let alone = store();
+    close(&alone, CHANNEL, &[withheld(1)]);
+    assert_eq!(reconciled(&alone), Err(Discrepancy::OperationWithheld));
 }
 
 #[test]
@@ -554,7 +575,7 @@ fn a_crash_after_commit_leaves_the_attempt_unreconciled_and_restart_invents_noth
 
     // The next daemon starts and recovers the session: it opens no channel,
     // adopts none and writes no close, so the attempt stays unreconciled.
-    let restarted = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    let restarted = Utc::now().millis_z();
     crate::daemon::recover_orphaned_sessions(fixture.home.path(), &restarted).unwrap();
     crate::daemon::recover_stale_scoped_read_channels(fixture.home.path());
     assert_eq!(

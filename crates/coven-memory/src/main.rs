@@ -7,6 +7,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use coven_memory::{
@@ -16,6 +17,7 @@ use coven_memory::{
     index::VecIndex,
     ingest::{ingest_dir, ingest_file},
     rebuild::rebuild_index,
+    MemoryDoc,
 };
 
 #[derive(Parser)]
@@ -144,7 +146,7 @@ fn main() -> Result<()> {
             }
             println!("────────────────────────────────────────────────────\n");
 
-            for (doc, score) in docs.iter().zip(scores.iter()) {
+            for (doc, score) in ranked_documents(&docs, &ids, &scores) {
                 let short_path = doc.path.replace(
                     &dirs_next::home_dir()
                         .unwrap_or_default()
@@ -180,4 +182,52 @@ fn truncate(s: &str, max: usize) -> String {
         s.push('…');
     }
     s
+}
+
+fn ranked_documents<'a>(
+    docs: &'a [MemoryDoc],
+    ids: &'a [u64],
+    scores: &'a [f32],
+) -> impl Iterator<Item = (&'a MemoryDoc, f32)> {
+    let by_id: HashMap<_, _> = docs.iter().map(|doc| (doc.id, doc)).collect();
+    ids.iter()
+        .zip(scores)
+        .filter_map(move |(id, &score)| by_id.get(id).map(|&doc| (doc, score)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(id: u64) -> MemoryDoc {
+        MemoryDoc {
+            id,
+            path: String::new(),
+            familiar: String::new(),
+            chunk: String::new(),
+            chunk_offset: 0,
+            content_hash: String::new(),
+            ingested_at: 0,
+        }
+    }
+
+    fn pairs(ids: &[u64], scores: &[f32]) -> Vec<(u64, f32)> {
+        let docs = [document(1), document(2)];
+        ranked_documents(&docs, ids, scores)
+            .map(|(doc, score)| (doc.id, score))
+            .collect()
+    }
+
+    #[test]
+    fn reversed_rank_keeps_each_documents_score() {
+        assert_eq!(pairs(&[2, 1], &[0.98, 0.50]), [(2, 0.98), (1, 0.50)]);
+    }
+
+    #[test]
+    fn missing_middle_id_does_not_shift_later_scores() {
+        assert_eq!(
+            pairs(&[2, 9, 1], &[0.98, 0.75, 0.50]),
+            [(2, 0.98), (1, 0.50)]
+        );
+    }
 }

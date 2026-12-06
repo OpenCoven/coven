@@ -4,8 +4,9 @@
 //! scheduler and run ledger join on `id`; the definition row is the identity
 //! anchor, so updates mutate in place while the id stays stable.
 
+use crate::timestamp::Rfc3339;
 use anyhow::{Context, Result};
-use chrono::{SecondsFormat, Utc};
+use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -185,7 +186,7 @@ pub(crate) fn ensure_mission_columns(conn: &Connection) -> Result<()> {
 }
 
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    Utc::now().millis_z()
 }
 
 pub(crate) fn monotonic_definition_timestamp(
@@ -298,6 +299,25 @@ pub fn get_definition_with_tombstone(
         Some(row) => Ok(Some(row.context("failed to read routine row")?)),
         None => Ok(None),
     }
+}
+
+/// The current definition `id` that a claimed occurrence dispatches: a
+/// routine's, as [`get_definition`] reads it, or a mission's internal one,
+/// which every routine read treats as absent.
+pub(crate) fn get_dispatch_definition(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<RoutineRecord>> {
+    conn.query_row(
+        "SELECT id, name, status, definition_json, revision, definition_digest, lifecycle_state,
+                tombstoned_at, updated_at
+         FROM automation_definitions
+         WHERE id = ?1 AND tombstoned_at IS NULL",
+        params![id],
+        routine_record_from_row,
+    )
+    .optional()
+    .context("failed to get the dispatched definition")
 }
 
 pub(crate) fn routine_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {

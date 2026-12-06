@@ -28,11 +28,12 @@
 //! ([`super::scoped_read_settlement`]), which settlement reconciles with these
 //! rows (#1606).
 
+use crate::timestamp::Rfc3339;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
@@ -141,7 +142,8 @@ pub(crate) struct Withdrawal {
 /// 5. The familiar revision is neither retired nor revoked
 ///    (`FamiliarStatusInvalid`).
 /// 6. The definition revision is still current and active, as
-///    `owner_grants::authorize_scheduled_dispatch` requires
+///    `owner_grants::authorize_scheduled_dispatch` requires, or for a
+///    mission, still the internal definition its submit recorded
 ///    (`DefinitionMismatch`).
 /// 7. The run's `timeout_at` has not passed (`Stale`).
 ///
@@ -186,6 +188,17 @@ pub(crate) fn authorized(
         );
     };
 
+    authorized_live_attempt(conn, held, timeout_at, now)
+}
+
+/// Shared withdrawal predicates after a runtime has proven its own live attempt correlation.
+pub(super) fn authorized_live_attempt(
+    conn: &Connection,
+    held: &Held,
+    timeout_at: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<(), Withdrawal>> {
+    let withdrawn = |code, why| Ok(Err(Withdrawal { code, why }));
     // 2. The binding.
     let pinned: Option<String> = conn
         .query_row(
@@ -267,10 +280,23 @@ pub(crate) fn authorized(
         );
     }
 
-    // 6. The definition revision.
-    if super::owner_grants::current_and_active(conn, &held.automation_id, held.automation_revision)?
-        .is_err()
-    {
+    // 6. The definition revision. A mission's internal definition is stored
+    // disabled and never revised: its one-run grant holds while that
+    // definition is the one its submit recorded.
+    let current = match super::missions::grant_stands_if_mission(
+        conn,
+        &held.automation_id,
+        held.automation_revision,
+    )? {
+        Some(stands) => stands,
+        None => super::owner_grants::current_and_active(
+            conn,
+            &held.automation_id,
+            held.automation_revision,
+        )?
+        .is_ok(),
+    };
+    if !current {
         return withdrawn(
             AuthorityProfileErrorCode::DefinitionMismatch,
             "the definition revision is no longer current and active",
@@ -304,6 +330,9 @@ pub(crate) struct StoreGate {
     /// order a deadline against the wait.
     #[cfg(test)]
     locking: Option<Box<dyn FnMut() + Send>>,
+    /// Observes successful write-lock acquisition before the clock is read.
+    #[cfg(test)]
+    acquired: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl StoreGate {
@@ -330,6 +359,8 @@ impl StoreGate {
             clock: Clock::default(),
             #[cfg(test)]
             locking: None,
+            #[cfg(test)]
+            acquired: None,
         })
     }
 
@@ -380,6 +411,10 @@ impl StoreGate {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| Refusal::AttemptClosed)?;
+        #[cfg(test)]
+        if let Some(acquired) = self.acquired.as_mut() {
+            acquired();
+        }
         // The time is read only once the write lock is held: the wait for it
         // can outlast the run's `timeout_at`, and P must hold when the row
         // commits, not when the call began to wait (#1605).
@@ -415,7 +450,7 @@ impl StoreGate {
                     refusal,
                     digest,
                     bytes.map(|bytes| i64::try_from(bytes).unwrap_or(i64::MAX)),
-                    now.to_rfc3339_opts(SecondsFormat::Millis, true),
+                    now.millis_z(),
                 ],
             )
             .map_err(|_| Refusal::AttemptClosed)?;

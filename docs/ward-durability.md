@@ -34,11 +34,28 @@ COMMIT may have succeeded even when its following directory barrier failed.
 A reported barrier failure never means that a preceding rename or commit did
 not happen. Retained intent/claims and terminal evidence drive reconciliation.
 
-Direct (non-proposal) Ward writes sync installed targets before persisting their
-Gate-4 audit rows and advancing any applied protected baselines. A checked FULL
-database barrier follows those writes before reservation release and HTTP 200.
-A barrier failure retains the reservation and returns `audit_persist_failed`
-with `writeApplied: true` and `retrySafe: false`. This acknowledgment guarantee
+For new scheduled veto windows, the daemon commits a private copy of the exact staged envelope in `coven_window_replay` in the same FULL transaction as the submission receipt. The receipt's `windowReplayV1` field binds the copy by SHA-256. The private copies share the pending store's count and byte limits as a separate storage budget. A missing envelope reserves its count and bytes against new pending admissions so later requests cannot displace its recovery. Committing a terminal row releases the corresponding copy. A pre-upgrade submission without the versioned binding stays on its original recovery path.
+
+The scheduler and the owner listing, detail, and veto routes can restore the bound bytes for an opened proposal whose pending file disappeared. It verifies the original submission and opening, checks for competing claims, quarantined artifacts, reservations, apply evidence and prior terminals, and durably records the interruption before publishing the file. The owner can veto through the usual revision-checked route before the original deadline. The restored proposal view carries `automaticSettlementBlockedReason` with value `proposal-window-visibility-interrupted`. The original timestamps alone cannot establish how long the proposal was reachable. After the original deadline and minimum visibility interval, the scheduler checks for replay failures. The decision path repeats its authoritative checks and can record a typed rejection when replay fails. A matching replay leaves the proposal on hold across restarts because the interruption precludes automatic approval. The audit census continues to inspect state read-only.
+
+After the original deadline an owner can replace a restored proposal whose replay still matches. Read its ID and revision from the owner-local proposal list. Submit the same edits and writer through `POST /api/v1/familiars/{familiar}/edits`, adding `"freshIntakeFor": {"proposalId": "<original UUID>", "expectedRevision": "<reviewed revision>"}`. This requests a new scheduled veto window. If the intake response is lost, repeat that request over owner-local IPC. The daemon reconciles interrupted publication and returns the committed replacement ID for an exact retry. HTTP 202 on a retry acknowledges submission; read the replacement to learn its current state.
+
+Review the replacement and its revision, then post the original revision, `replacementProposalId` and `replacementProposalRevision` to the original proposal's reject route. The active replacement must have fresh intake at or after the original deadline and its own open veto window. The old close records the owner, replacement ID and revision. A retry naming a conflicting replacement receives HTTP 409. The replacement retains its own veto, replay and terminal history.
+
+Older daemons do not understand the new receipt detail and can quarantine outstanding versioned windows after downgrade. Finish or retain those histories with the producing version before rollback.
+
+Direct (non-proposal) Ward writes sync installed targets, then commit their
+Gate-4 audit rows and any applied protected baseline advances in one FULL
+transaction, followed by the checked database-directory barrier, before
+reservation release and HTTP 200. A failed audit insert, COMMIT, SQLite sync or
+directory barrier retains the reservation and returns `audit_persist_failed`;
+a failed baseline advance returns `ward_baseline_advance_failed`. Both report
+`writeApplied: true` and `retrySafe: false`. An audit or baseline failure rolls
+back both DB effects. A failed directory barrier follows COMMIT, so its evidence
+may already be committed and durable. The audit reservation is acquired and
+released with NORMAL commits: power loss after a failed SQLite sync can drop a
+retained reservation, and power loss after an acknowledged write can resurrect
+a released one as held capacity. Neither grants authority. This acknowledgment guarantee
 does not close the pre-audit crash window: an unacknowledged direct write may
 have installed target bytes without audit evidence. The direct API continues
 to refuse Tier-0 edits; these barriers grant no additional write authority.
@@ -117,4 +134,13 @@ Decision cases cut after the claim is published and before the apply intent,
 for scheduled and legacy proposals. The retry reuses the surviving reservation
 and applies once. A failed reservation sync leaves the proposal unclaimed and
 unchanged.
+The direct API refuses Tier-0 edits, so the protected-baseline branch of the
+direct evidence transaction is tested at the persistence boundary with a
+synthetic report: a forced baseline failure after audit insertion leaves
+neither effect, and the positive branch survives the lost-suffix cut.
+
+Real-daemon journeys in `threads_e2e` repeat the direct and legacy cases through the ordinary edits endpoint over owner IPC. They need the `threads-test-clock` feature, which also compiles a synthetic power-loss fixture into the test daemon. Builds without that feature, including the current release CLI artifact builds, contain neither. Selecting Cargo's release profile alone does not disable an explicitly enabled feature. The fixture activates only from an owner-private `test-fixtures/ward-power-loss/` directory in the daemon's own home, and its owner-IPC control requires the fixture capability and names no paths. It observes exactly `coven.sqlite3` and its WAL, starts from a TRUNCATE checkpoint, and can fail the next store sync or post-COMMIT store-directory barrier once. The fixture refuses that checkpoint as not quiescent until the daemon's startup store, which checkpoints after readiness, has closed, and whenever another connection blocks it or commits behind it; a journey waits for it to be accepted. A journey's power cut freezes the synced images, terminates the daemon and restores only those images before restarting it. The journeys verify that acknowledged direct audit rows and legacy receipts and pending bytes survive, that the unsynced tail disappears, and that injected failures never acknowledge and recover coherently.
+
+Only the database and WAL images undergo simulated loss. Target and pending files are retained; their byte assertions establish consistency with the recovered database state, not an independent filesystem power-cut proof.
+
 These are deterministic protocol tests, not physical power-cut certification.

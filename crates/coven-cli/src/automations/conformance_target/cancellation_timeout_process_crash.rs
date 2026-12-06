@@ -359,8 +359,8 @@ fn expected_for(scene: Scene, boundary: Boundary) -> Expected {
     // cancellation reserved before the deadline is rejected. A cancellation's
     // unconfirmed stop needs recovery, and the same pass settles the
     // ambiguous run on its ended session and releases the fence. The
-    // timeout's expired fence settles the attempt ambiguous and needs
-    // recovery; the next pass settles the run and releases the fence (#1461).
+    // timeout's expired fence settles the run by the deadline rule, as the
+    // restart would have with no fence, and releases the fence (#1489).
     let (run_after_pass, cancellation_after_pass, resend, run_after_settle) = match (scene, stage) {
         (Scene::Cancellation, Stage::Untouched) => (
             Run::EndedAfterDeadline,
@@ -387,10 +387,10 @@ fn expected_for(scene: Scene, boundary: Boundary) -> Expected {
             Run::Cancelled,
         ),
         (Scene::Timeout, Stage::Fenced | Stage::Stopped) => (
-            Run::Ambiguous,
+            Run::EndedAfterDeadline,
             Cancellation::Refused,
             Answer::Rejected,
-            Run::FailedAfterTimeout,
+            Run::EndedAfterDeadline,
         ),
         // The run was already timed out: nothing is left to reconcile.
         (Scene::Timeout, _) => (
@@ -558,7 +558,7 @@ pub(super) fn worker(input: &Value) -> Result<(), &'static str> {
         .to_owned();
     let base = base()?;
     let leadership = launch_slot(&home, &synthetic_definition(), at(base, CLAIM))?;
-    let conn = crate::store::open_store(&crate::api::store_path(&home)).map_err(|_| FAILED)?;
+    let mut conn = crate::store::open_store(&crate::api::store_path(&home)).map_err(|_| FAILED)?;
     if run(&conn)? != Run::Running || cancellation(&conn)? != Cancellation::None {
         return Err(FAILED);
     }
@@ -566,7 +566,7 @@ pub(super) fn worker(input: &Value) -> Result<(), &'static str> {
     let handshake = json!({"state":"paused", "scene":case.scene, "boundary":case.boundary,
         "relativeHome":relative_home});
     if let Some(pause_at) = pause_at(case.scene, case.boundary) {
-        install_pause(&conn, pause_at, handshake.clone())?;
+        install_pause(&mut conn, pause_at, handshake.clone())?;
     }
     let runtime = RecordingStops {
         log: home.join(STOP_LOG),
@@ -1239,7 +1239,7 @@ mod tests {
         static CHANGES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn record_commit(_: &rusqlite::hooks::Wal, _: std::os::raw::c_int) -> rusqlite::Result<()> {
+    fn record_commit(_: &mut rusqlite::hooks::Wal, _: std::os::raw::c_int) -> rusqlite::Result<()> {
         let changes = CHANGES.with(|changes| changes.take());
         COMMITS.with(|commits| commits.borrow_mut().push(changes));
         Ok(())
@@ -1247,7 +1247,7 @@ mod tests {
 
     /// Records each commit's row changes, leaving out the event feed's own
     /// bookkeeping, which rides inside the transition it records.
-    fn record_changes(conn: &Connection) {
+    fn record_changes(conn: &mut Connection) {
         COMMITS.with(|commits| commits.take());
         CHANGES.with(|changes| changes.take());
         conn.update_hook(Some(
@@ -1264,7 +1264,7 @@ mod tests {
             },
         ))
         .unwrap();
-        conn.wal_hook(Some(record_commit));
+        conn.wal_hook(Some(record_commit)).unwrap();
     }
 
     fn vectors() -> Value {
@@ -1436,8 +1436,8 @@ mod tests {
     #[test]
     fn the_cancellation_commits_four_times_and_the_enforcement_twice() {
         let base = base().unwrap();
-        let (_temp, home, conn, _leadership, target) = launched_store();
-        record_changes(&conn);
+        let (_temp, home, mut conn, _leadership, target) = launched_store();
+        record_changes(&mut conn);
         execute_run_cancellation_at_stop_fence(
             &conn,
             &recording(&home),
@@ -1446,7 +1446,10 @@ mod tests {
             at(base, CANCEL),
         )
         .unwrap();
-        conn.wal_hook(None);
+        conn.wal_hook(
+            None::<fn(&mut rusqlite::hooks::Wal, std::os::raw::c_int) -> rusqlite::Result<()>>,
+        )
+        .unwrap();
         assert_eq!(
             COMMITS.with(|commits| commits.take()),
             [
@@ -1472,14 +1475,17 @@ mod tests {
                 ],
             ]
         );
-        let (_temp, home, conn, _leadership, _target) = launched_store();
-        record_changes(&conn);
+        let (_temp, home, mut conn, _leadership, _target) = launched_store();
+        record_changes(&mut conn);
         assert!(
             enforce_run_timeouts(&conn, &recording(&home), at(base, ENFORCE))
                 .unwrap()
                 .is_empty()
         );
-        conn.wal_hook(None);
+        conn.wal_hook(
+            None::<fn(&mut rusqlite::hooks::Wal, std::os::raw::c_int) -> rusqlite::Result<()>>,
+        )
+        .unwrap();
         assert_eq!(
             COMMITS.with(|commits| commits.take()),
             [
@@ -1763,7 +1769,7 @@ mod tests {
                 Scene::Timeout,
                 Boundary::AfterStop,
                 Some(&[PASS]),
-                Run::Ambiguous,
+                Run::EndedAfterDeadline,
                 "UPDATE automation_occurrences SET failure_reason =
                  'terminal session evidence observed after an ambiguous stop outcome'",
             ),
@@ -1778,8 +1784,8 @@ mod tests {
                 Scene::Timeout,
                 Boundary::AfterStop,
                 Some(&[PASS, SETTLE]),
-                Run::FailedAfterTimeout,
-                "UPDATE automation_occurrences SET state = 'recovery_required'",
+                Run::EndedAfterDeadline,
+                "UPDATE automation_attempts SET failure_class = 'ambiguous_evidence'",
             ),
         ];
         for (scene, boundary, passes, whole, sql) in cases {

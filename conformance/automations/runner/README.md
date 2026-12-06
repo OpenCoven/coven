@@ -346,13 +346,26 @@ Rust reducer both canonically and with an exact duplicate delivery, requiring
 the same normalized final state and expected digest.
 `mission-commands` sends `mission.submit.v1`, `mission.get.v1` and
 `mission.cancel.v1` to a store holding one familiar whose first revision has
-been superseded, on a clock that advances a minute per step. It covers the
-vectors M0 can reach (M-01 to M-06, M-09, M-11, M-15, M-17 and M-18 in
-`docs/architecture/coven-automations-missions.md`): a replayed submit, a reused
-key, a stale revision, an unenforced envelope, the no-launch settlement, a
-cancel after it, another caller, every bound, and a submit's project read
-`scopes`, accepted or refused. It checks what each refusal leaves behind, as
-`command-envelope-outcomes` does, and an expected `scopes` must equal the
+been superseded, on a clock that advances a minute per step. It covers M-01
+to M-07, M-09 to M-15, M-17 and M-18 in
+`docs/architecture/coven-automations-missions.md`: a replayed submit, a reused
+key, a stale revision, an unenforced envelope (`r0-read.1` among them), the
+preflight's no-launch settlement, a cancel after it, another caller, every
+bound, and a submit's project read `scopes`, accepted or refused. A case on
+the `launching` runtime launches its mission through the trusted adapter
+under `r0-read.2`; its `session.end`, `daemon.tick` and `familiar.revoke`
+steps end the session (with a seeded clean or errored stream, or none), run
+the daemon's mission stop, run timeouts and settlement, and revoke the
+familiar revision,
+so it covers a cancel losing to conclusive completion, a harness result
+reporting an error that reads `failed` / `harness_failed`, an unobserved ending
+or timeout, a revocation while running, expiry before dispatch and a
+repeated read. A stop on that runtime reads the mission's state while it is
+in flight, which `whileStopping` names; `attempts` and `sessions` count what
+a step left, and `artifacts` the reports its view lists. That runtime skips
+the trusted launch, so the store gate is held by the live-runtime tests
+instead. It checks what each refusal leaves behind,
+as `command-envelope-outcomes` does, and an expected `scopes` must equal the
 view's whole. Values that exist only at
 run time, such as the familiar's ids and `validUntil`, are whole-string tokens
 such as `{{revisionId}}` and `{{start:10m}}`.
@@ -1159,14 +1172,11 @@ the enforcement got:
   the run and occurrence `failed`.
 - **The fence committed, with or without the stop, or the settlement
   uncommitted:** the restart's containment marks the session `killed` and
-  leaves the run behind the fence. The pass after the lease takes the expired
-  fence as a stop whose outcome is unknown: the attempt settles `ambiguous` and
-  the occurrence `recovery_required`, and the fence stays. The next pass
-  settles the run and occurrence `failed` on the ended session and releases
-  the fence. That exit from `recovery_required` is the scheduler's
-  `terminal_evidence_after_ambiguous_stop` transition, ratified by #1461.
-  #1489 asks whether an expired `timeout` fence should settle by the deadline
-  instead.
+  leaves the run behind the fence. The pass after the lease settles the run
+  by the deadline rule, as if no fence had committed: a timeout fence is only
+  taken after the deadline, so the session ended after it. The attempt settles
+  `timed_out`, the run and occurrence `failed`, and the fence is released, in
+  one transaction (#1489). The occurrence never waits in `recovery_required`.
 - **The settlement committed,** and the control: the restart changes no row,
   and every pass leaves the run timed out.
 
@@ -1928,12 +1938,10 @@ passes and the requests make.
 - **The timeout fenced, stopped, or inside its settlement:** the restart's
   containment marks the session `killed` behind the timeout's fence. The owner's
   request is refused with `ILLEGAL_TRANSITION`, as no longer cancellable, and
-  leaves the fence alone. The pass after the lease settles the attempt
-  `ambiguous` and the occurrence `recovery_required`, and the second pass
-  settles the run and occurrence `failed` and releases the fence. That exit is
-  the scheduler's `terminal_evidence_after_ambiguous_stop` transition (#1461),
-  and #1489 asks whether an expired `timeout` fence should settle by the
-  deadline instead.
+  leaves the fence alone. The pass after the lease settles the run by the
+  deadline rule, as the restart would have with no fence: the attempt
+  `timed_out`, the run and occurrence `failed`, and the fence released
+  (#1489).
 - **The timeout settled:** the run stays timed out, and every request is
   refused.
 

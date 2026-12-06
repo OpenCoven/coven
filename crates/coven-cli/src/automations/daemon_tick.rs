@@ -3,6 +3,8 @@
 //! The daemon reconciles terminal session evidence before planning, recovering,
 //! claiming, and dispatching occurrences on a 60-second cadence.
 
+#[cfg(test)]
+use crate::timestamp::Rfc3339;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -424,6 +426,13 @@ pub(super) fn reconcile_automation_runs(
         .map_err(anyhow::Error::msg)?;
     super::cancellation::reconcile_expired_cancellations(conn, runtime, now)
         .map_err(anyhow::Error::msg)?;
+    // A mission whose familiar revision was revoked while it runs is stopped
+    // behind its run's stop fence (#1313, M-12).
+    for failure in
+        super::missions::stop_withdrawn_missions(conn, runtime, now).map_err(anyhow::Error::msg)?
+    {
+        crate::daemon::append_daemon_recovery_log(coven_home, &failure);
+    }
     for failure in
         super::runner::recover_abandoned_launches(conn, runtime, now).map_err(anyhow::Error::msg)?
     {
@@ -837,7 +846,9 @@ mod tests {
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         insert_definition(&conn, &definition("generation-pinned")).unwrap();
         set_created_at(&conn, "generation-pinned", "2020-01-01T08:00:00.000Z");
-        drop(conn);
+        // Keep this observer initialized while the scheduler finishes dispatch.
+        // The runtime signal precedes pass completion: reopening here can race
+        // the scheduler's last-connection WAL cleanup, unrelated to pinning.
         let (started_tx, started_rx) = sync_channel(1);
 
         let handle = start_automations_scheduler(
@@ -851,7 +862,6 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("startup pass should publish runtime ownership");
 
-        let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         let (occurrence_generation, authority_generation): (i64, i64) = conn
             .query_row(
                 "SELECT o.scheduler_generation, authority.generation
@@ -921,8 +931,7 @@ mod tests {
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         insert_definition(&conn, &definition("daily")).unwrap();
         // Backdate creation so the 09:00 slot is due at any tick hour.
-        let old_created = (chrono::Utc::now() - chrono::Duration::days(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let old_created = (chrono::Utc::now() - chrono::Duration::days(1)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -1302,8 +1311,7 @@ mod tests {
         let routine = definition("startup-order");
         insert_definition(&conn, &routine).unwrap();
         let previous_started = Utc::now();
-        let created_at = (previous_started - chrono::Duration::days(2))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let created_at = (previous_started - chrono::Duration::days(2)).millis_z();
         set_created_at(&conn, "startup-order", &created_at);
         let previous = super::super::runner::run_routine_now(
             &conn,
@@ -1318,7 +1326,7 @@ mod tests {
             previous.session_id.as_deref().unwrap(),
             "completed",
             Some(0),
-            &previous_finished.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            &previous_finished.millis_z(),
         )
         .unwrap();
         drop(conn);
@@ -1819,7 +1827,7 @@ mod tests {
             assert_eq!(row.identity.4, previous_authority.1);
             assert!(row.identity.6 >= 1);
         }
-        let restarted_iso = restarted_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let restarted_iso = restarted_at.millis_z();
         assert_eq!(
             crate::store::mark_running_sessions_orphaned(&conn, &restarted_iso).unwrap(),
             3

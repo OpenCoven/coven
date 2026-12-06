@@ -1,3 +1,7 @@
+#[path = "support/serialized_spawn.rs"]
+mod serialized_spawn;
+use serialized_spawn::SerializedSpawn;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -80,7 +84,7 @@ fn run_target(coven_home: &Path, operation: &str, input: Option<&Value>) -> anyh
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command.spawn()?;
+    let mut child = command.spawn_serialized()?;
     if let Some(input) = input {
         child
             .stdin
@@ -104,7 +108,7 @@ fn run_target_bytes(coven_home: &Path, operation: &str, input: &[u8]) -> anyhow:
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn_serialized()?;
     child
         .stdin
         .take()
@@ -639,7 +643,7 @@ fn run_startup_diagnostic_target(
         .stdin(Stdio::from(std::fs::File::open(input)?))
         .stdout(Stdio::from(std::fs::File::create(&stdout)?))
         .stderr(Stdio::from(std::fs::File::create(&stderr)?))
-        .spawn()?;
+        .spawn_serialized()?;
     let mut owned = OwnedChild {
         child,
         root: Some(root),
@@ -965,8 +969,8 @@ fn native_target_evaluates_checked_in_mission_command_vectors() -> anyhow::Resul
     let response: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(response["suiteId"], "mission-commands");
     assert_eq!(response["status"], "passed");
-    assert_eq!(response["evidence"]["executedCases"], 12);
-    assert_eq!(response["evidence"]["passedCases"], 12);
+    assert_eq!(response["evidence"]["executedCases"], 19);
+    assert_eq!(response["evidence"]["passedCases"], 19);
     assert!(!coven_home.exists());
     Ok(())
 }
@@ -2752,9 +2756,9 @@ fn native_target_evaluates_checked_in_timeout_enforcement_process_crash_vectors(
             _ => "timed_out",
         };
         // Behind the fence, the restart contains the session; the pass after
-        // the fence's lease needs recovery, and the next settles the run.
+        // the fence's lease settles the run by the deadline rule (#1489).
         let (run_after_restart, run_after_pass, run_after_settle) = match stage {
-            "fenced" | "stopped" => ("contained", "ambiguous", "failed"),
+            "fenced" | "stopped" => ("contained", "timed_out", "timed_out"),
             _ => ("timed_out", "timed_out", "timed_out"),
         };
         assert_eq!(observation["boundary"], boundary);
@@ -4220,10 +4224,10 @@ fn native_target_evaluates_checked_in_cancellation_timeout_process_crash_vectors
             0,
             "timeout_contained",
             "refused",
-            "ambiguous",
+            "ended_after_deadline",
             "refused",
             "rejected",
-            "failed_after_timeout",
+            "ended_after_deadline",
         ),
         (
             "timeout",
@@ -4234,10 +4238,10 @@ fn native_target_evaluates_checked_in_cancellation_timeout_process_crash_vectors
             1,
             "timeout_contained",
             "refused",
-            "ambiguous",
+            "ended_after_deadline",
             "refused",
             "rejected",
-            "failed_after_timeout",
+            "ended_after_deadline",
         ),
         (
             "timeout",
@@ -4248,10 +4252,10 @@ fn native_target_evaluates_checked_in_cancellation_timeout_process_crash_vectors
             1,
             "timeout_contained",
             "refused",
-            "ambiguous",
+            "ended_after_deadline",
             "refused",
             "rejected",
-            "failed_after_timeout",
+            "ended_after_deadline",
         ),
         (
             "timeout",

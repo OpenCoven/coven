@@ -1,4 +1,5 @@
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::timestamp::Rfc3339;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -818,6 +819,20 @@ enum CancellationReservation {
 }
 
 pub fn execute_run_cancellation(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    body: Value,
+    now: DateTime<Utc>,
+) -> Result<CancellationExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(CancellationExecution::Rejected(error));
+    }
+    execute_run_cancellation_with_stop_fence_time(conn, runtime, body, now, None, None)
+}
+
+/// The exact correlated stop derived by an adopted occurrence, attempt or
+/// run cancellation. Public callers cannot use its internal adoption key.
+pub(crate) fn execute_delegated_run_cancellation(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
@@ -2240,7 +2255,7 @@ fn valid_adoption_key(body: &Value) -> Option<String> {
 }
 
 fn iso(now: DateTime<Utc>) -> String {
-    now.to_rfc3339_opts(SecondsFormat::Millis, true)
+    now.millis_z()
 }
 
 #[cfg(test)]

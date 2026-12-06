@@ -32,6 +32,8 @@ pub(crate) mod admission;
 #[cfg(unix)]
 pub(crate) mod channel;
 pub(crate) mod credential;
+#[cfg(unix)]
+pub(crate) mod launch_reaper;
 pub(crate) mod open;
 pub(crate) mod scope;
 pub(crate) mod service;
@@ -192,3 +194,32 @@ pub(crate) const R0_READ_POLICY: ReadPolicy = ReadPolicy {
     pattern_bytes: 256,
     match_bytes: 512,
 };
+
+/// The owner's harness configuration and credential folders and files,
+/// relative to their home. The reader refuses each, and anything beneath.
+const OWNER_PROTECTED: &[&str] = &[
+    ".aws",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".config/claude",
+    ".config/gh",
+    ".docker",
+    ".gemini",
+    ".gnupg",
+    ".netrc",
+    ".ssh",
+];
+
+/// What the reader refuses beyond the grant's own exclusions.
+pub(crate) fn protected_paths(
+    coven_home: &std::path::Path,
+    owner_home: Option<&std::path::Path>,
+    launch: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![coven_home.to_path_buf(), launch.to_path_buf()];
+    if let Some(home) = owner_home {
+        paths.extend(OWNER_PROTECTED.iter().map(|entry| home.join(entry)));
+    }
+    paths
+}
