@@ -919,6 +919,15 @@ mod recovery_cases {
         assert_eq!(proposal["status"], "proposal_only");
         let reopened = crate::store::open_store(&home.path().join("coven.sqlite3")).unwrap();
         assert_eq!(protected::execute(&cmd, &reopened).unwrap(), proposal);
+        let mut v2 = cmd.clone();
+        v2["profile"] = json!(RECOVERABLE_PROFILE);
+        assert!(protected::execute(&v2, &reopened).is_err());
+        for action in ["lookup", "reconcile"] {
+            let owner_read = json!({"action":format!("coven.automations.psyche.protected.{action}.v1"),"profile":RECOVERABLE_PROFILE,"adoptionKey":"draft:propose:1"});
+            assert!(protected::execute(&owner_read, &reopened).is_err());
+        }
+        assert!(schema::generation(&reopened).unwrap() == schema::Generation::Protected);
+        assert_eq!(protected::execute(&cmd, &reopened).unwrap(), proposal);
         let count = |table: &str| {
             reopened
                 .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {

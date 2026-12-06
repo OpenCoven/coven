@@ -509,6 +509,9 @@ fn approve(
     )?
     .map_err(|_| denied())?;
     if decided.request["automation"]["definition_digest"] != format!("sha256:{digest}")
+        || (profile == RECOVERABLE_PROFILE
+            && decided.request["principal"]["authorization_proof_ref"]
+                != format!("owner-grant:{}", grant.grant.request_digest))
         || decided.request["principal"]["id"] != grant.principal_id
         || parent["packet"]["executionBinding"]["principal"]["principalId"] != grant.principal_id
         || parent["result"]["executionId"] != packet["graphId"]
@@ -528,16 +531,12 @@ fn approve(
             )
         })?;
     if !same_step(&packet, &observed)
-        || !(observed["status"] == "pending"
-            || (profile == RECOVERABLE_PROFILE && observed["status"] == "reserved"))
+        || observed["status"] != "pending"
         || observed.get("decisionRef") != Some(&Value::Null)
     {
         return Err(mismatch());
     }
-    if profile == RECOVERABLE_PROFILE {
-        closure::reserve(conn, home, key, &row)?;
-    }
-    // Reservation may cross the signed deadline while the installed host responds.
+    // Recheck the signed window after all installed preflight reads.
     let now = Utc::now();
     let decided =
         threads_decisions::valid_at(conn, &row.decision_id, now)?.map_err(|_| denied())?;
@@ -558,7 +557,7 @@ fn approve(
         return Err(denied());
     }
     if profile == RECOVERABLE_PROFILE {
-        closure::mark_issued(conn, home, key, &row)?;
+        closure::commit_approval(conn, home, key, &row, &packet, &bundle, now)?;
     }
     conn.execute(
         "INSERT INTO automation_psyche_protected_approvals_v1 VALUES (?1,?2,?3,?4)",
@@ -599,7 +598,10 @@ fn deliver_consent(
         &original["packet"]["executionBinding"],
         &definition,
     )?;
-    if signed.request["principal"]["id"] != owner.principal_id
+    if (packet["profile"] == RECOVERABLE_PROFILE
+        && signed.request["principal"]["authorization_proof_ref"]
+            != format!("owner-grant:{}", owner.grant.request_digest))
+        || signed.request["principal"]["id"] != owner.principal_id
         || signed.request["automation"]["definition_digest"] != format!("sha256:{digest}")
         || original["result"]["executionId"] != packet["graphId"]
         || original["result"]["workers"][1]["assignmentDigest"] != packet["laneId"]
@@ -607,6 +609,11 @@ fn deliver_consent(
         return Err(denied());
     }
     fresh_host(home)?;
+    if packet["profile"] == RECOVERABLE_PROFILE {
+        closure::reserve(&tx, home, key, &row, packet, endpoint)?;
+        // A delayed reservation acknowledgement never extends the original grant.
+        threads_decisions::valid_at(&tx, &row.decision_id, Utc::now())?.map_err(|_| denied())?;
+    }
     let observed = endpoint.exchange(home, packet, HostOperation::ProtectedStep)?;
     tx.commit()?;
     Ok(observed)
@@ -817,6 +824,7 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
         ),
     };
     if (profile != PROTECTED_PROFILE && profile != RECOVERABLE_PROFILE)
+        || (profile == RECOVERABLE_PROFILE && response["status"] == "proposal_only")
         || (response["packet"].is_object() && response["packet"]["profile"] != profile)
     {
         return Err(denied());

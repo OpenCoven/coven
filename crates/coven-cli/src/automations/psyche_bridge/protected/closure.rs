@@ -69,8 +69,11 @@ fn write_state(dir: &Path, value: &Value, initial: bool) -> Result<()> {
 }
 fn anchor(dir: &Path, name: &str) -> Result<Value> {
     let f = fs::File::open(dir.join(name)).map_err(|_| ambiguous())?;
-    ensure!(f.metadata()?.len() <= 16384, "oversize continuity evidence");
-    Ok(serde_json::from_reader(f.take(16385))?)
+    ensure!(
+        f.metadata()?.len() <= 262144,
+        "oversize continuity evidence"
+    );
+    Ok(serde_json::from_reader(f.take(262145))?)
 }
 pub(super) fn enroll(conn: &Connection, home: &Path, pending: &Value) -> Result<()> {
     let dir = directory(home, pending)?;
@@ -100,23 +103,48 @@ fn live_state(conn: &Connection, home: &Path, pending: &Value) -> Result<(PathBu
         || state["pendingDigest"] != digest(pending)?
         || state["database"] != identity(conn)?
         || !(state["decision"].is_object() || state.get("decision") == Some(&Value::Null))
-        || !state["issued"].is_boolean()
+        || !(state["issued"] == false || state["issued"].is_object())
     {
         return Err(ambiguous());
     }
     Ok((dir, state))
 }
-pub(super) fn mark_issued(conn: &Connection, home: &Path, key: &str, row: &Record) -> Result<()> {
-    let (dir, mut state) = live_state(conn, home, &row.response["packet"])?;
-    let reservation = retained(conn, key, row)?.ok_or_else(ambiguous)?;
-    if state["decision"] != reservation
+// Commit the complete signed consent and its exact reservation in the same
+// filesystem transition. No reservation may reach the worker from this path.
+pub(super) fn commit_approval(
+    conn: &Connection,
+    home: &Path,
+    key: &str,
+    row: &Record,
+    approval: &Value,
+    bundle: &Value,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let pending = &row.response["packet"];
+    let (dir, mut state) = live_state(conn, home, pending)?;
+    if state.get("decision") != Some(&Value::Null)
         || state["issued"] != false
-        || reservation["profile"] != ISSUE
+        || retained(conn, key, row)?.is_some()
     {
         return Err(ambiguous());
     }
-    state["issued"] = json!(true);
-    write_state(&dir, &state, false)
+    let reservation = sign_decision(conn, home, row, "reserved", now)?;
+    if reservation["reservedAt"] != approval["issuedAt"]
+        || bundle["approval"]["issued_at"] != approval["issuedAt"]
+    {
+        return Err(mismatch());
+    }
+    state["decision"] = reservation.clone();
+    state["issued"] = json!({"packet":approval,"bundle":bundle});
+    write_state(&dir, &state, false)?;
+    insert(conn, key, &reservation)
+}
+fn insert(conn: &Connection, key: &str, packet: &Value) -> Result<()> {
+    conn.execute(
+        "INSERT INTO automation_psyche_protected_decisions_v2 VALUES(?1,?2)",
+        params![key, packet.to_string()],
+    )?;
+    Ok(())
 }
 fn signature_kind(kind: &str) -> Result<(&'static str, &'static [u8], &'static str)> {
     match kind {
@@ -178,11 +206,28 @@ pub(super) fn retained(conn: &Connection, key: &str, row: &Record) -> Result<Opt
 }
 // A decision signature may leave the process only after this journal is durable.
 // An interrupted transaction can recover only the exact journaled signature.
-fn decide(conn: &Connection, home: &Path, key: &str, row: &Record, kind: &str) -> Result<Value> {
-    if let Some(packet) = retained(conn, key, row)? {
-        verify(conn, row, &packet, kind)?;
-        return Ok(packet);
+fn sign_decision(
+    conn: &Connection,
+    home: &Path,
+    row: &Record,
+    kind: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<Value> {
+    let pending = &row.response["packet"];
+    let (profile, domain, time) = signature_kind(kind)?;
+    let mut packet = json!({"profile":profile,"pendingDigest":digest(pending)?});
+    for f in FIELDS {
+        packet[f] = pending[f].clone();
     }
+    packet[time] = json!(now.millis_z());
+    if kind != "reserved" {
+        packet["outcome"] = json!(kind);
+    }
+    TrustedAuthority::new(conn, home, now).seal(&mut packet, domain)?;
+    verify(conn, row, &packet, kind)?;
+    Ok(packet)
+}
+fn decide(conn: &Connection, home: &Path, key: &str, row: &Record, kind: &str) -> Result<Value> {
     let pending = &row.response["packet"];
     let (dir, mut state) = live_state(conn, home, pending)?;
     if state["issued"] != false {
@@ -191,42 +236,55 @@ fn decide(conn: &Connection, home: &Path, key: &str, row: &Record, kind: &str) -
     let packet = if state["decision"].is_object() {
         state["decision"].clone()
     } else {
-        let (profile, domain, time) = signature_kind(kind)?;
-        let now = Utc::now();
-        let mut packet = json!({"profile":profile,"pendingDigest":digest(pending)?});
-        for f in FIELDS {
-            packet[f] = pending[f].clone();
-        }
-        packet[time] = json!(now.millis_z());
-        if kind != "reserved" {
-            packet["outcome"] = json!(kind);
-        }
-        TrustedAuthority::new(conn, home, now).seal(&mut packet, domain)?;
-        verify(conn, row, &packet, kind)?;
+        let packet = sign_decision(conn, home, row, kind, Utc::now())?;
         state["decision"] = packet.clone();
         write_state(&dir, &state, false)?;
         packet
     };
     verify(conn, row, &packet, kind)?;
-    conn.execute(
-        "INSERT INTO automation_psyche_protected_decisions_v2 VALUES(?1,?2)",
-        params![key, packet.to_string()],
-    )?;
+    insert(conn, key, &packet)?;
     Ok(packet)
 }
-pub(super) fn reserve(conn: &Connection, home: &Path, key: &str, row: &Record) -> Result<()> {
-    let (_, state) = live_state(conn, home, &row.response["packet"])?;
-    if state["issued"] != false {
+pub(super) fn reserve(
+    conn: &Connection,
+    home: &Path,
+    key: &str,
+    row: &Record,
+    approval: &Value,
+    endpoint: &host::Installed,
+) -> Result<()> {
+    let packet = retained(conn, key, row)?.ok_or_else(ambiguous)?;
+    verify(conn, row, &packet, "reserved")?;
+    if packet["reservedAt"] != approval["issuedAt"]
+        || approved_packet(conn, key)?.as_ref() != Some(approval)
+    {
         return Err(ambiguous());
     }
-    let packet = decide(conn, home, key, row, "reserved")?;
-    let observed =
-        host::Installed::prepare(home)?.exchange(home, &packet, HostOperation::ProtectedReserve)?;
+    confirm_before_expiry(
+        &packet,
+        approval,
+        || endpoint.exchange(home, &packet, HostOperation::ProtectedReserve),
+        Utc::now,
+    )
+}
+
+// Read the clock after the synchronous acknowledgement. The worker may have
+// reserved the request while the signed authorization expired in transit.
+fn confirm_before_expiry(
+    reservation: &Value,
+    approval: &Value,
+    receive: impl FnOnce() -> Result<Value>,
+    clock: impl FnOnce() -> chrono::DateTime<Utc>,
+) -> Result<()> {
+    let observed = receive().map_err(|_| ambiguous())?;
     if observed["status"] != "reserved"
-        || !same_step(&packet, &observed)
+        || !same_step(reservation, &observed)
         || observed.get("decisionRef") != Some(&Value::Null)
     {
         return Err(ambiguous());
+    }
+    if clock() >= stamp(approval, "expiresAt")? {
+        return Err(denied());
     }
     Ok(())
 }
@@ -453,7 +511,7 @@ mod tests {
         fs::copy(&path, &copy).unwrap();
         assert!(live_state(&Connection::open(copy).unwrap(), home.path(), &pending).is_err());
         state["decision"] = json!({"profile":ISSUE});
-        state["issued"] = json!(true);
+        state["issued"] = json!({"packet":{"phase":"approved"},"bundle":{"approval":{}}});
         write_state(&dir, &state, false).unwrap();
         // Reopen the original store after an in-place rollback of its contents.
         let prior = fs::read(&path).unwrap();
@@ -472,6 +530,37 @@ mod tests {
         assert!(enroll(&conn, home.path(), &pending).is_err());
     }
 
+    #[test]
+    fn delayed_reservation_acknowledgement_cannot_deliver_expired_approval() {
+        let before = "2026-01-02T00:00:00Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let deadline = before + TimeDelta::seconds(5);
+        let clock = std::cell::Cell::new(before);
+        let packet = json!({"attemptId":"attempt","graphId":"graph","laneId":"lane","stepId":"step","approvalRef":"approval"});
+        let mut approval = packet.clone();
+        approval["issuedAt"] = json!(before.millis_z());
+        approval["expiresAt"] = json!(deadline.millis_z());
+        let mut ack = packet.clone();
+        ack["status"] = json!("reserved");
+        ack["decisionRef"] = Value::Null;
+        assert!(
+            confirm_before_expiry(&packet, &approval, || Ok(ack.clone()), || clock.get()).is_ok()
+        );
+        let mut deliveries = 0;
+        let refused = confirm_before_expiry(
+            &packet,
+            &approval,
+            || {
+                clock.set(deadline);
+                Ok(ack)
+            },
+            || clock.get(),
+        )
+        .map(|()| deliveries += 1);
+        assert!(refused.is_err());
+        assert_eq!(deliveries, 0);
+    }
     #[test]
     fn closure_acknowledges_exact_signed_packet_and_outcome() {
         let packet = json!({"attemptId":"attempt","graphId":"graph","laneId":"lane","stepId":"step","approvalRef":"approval","closedAt":"2026-01-01T01:00:00Z","outcome":"expired"});
