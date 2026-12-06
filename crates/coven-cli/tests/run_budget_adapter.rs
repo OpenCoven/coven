@@ -10,6 +10,22 @@ use std::process::{Command, Output, Stdio};
 const CAPS: &str = r#"{"engine_contract_version":1,"run_budget_version":1,"flag":"--max-turns","minimum":1,"maximum":4294967295,"default":10,"exhausted_outcome":"turn_budget_exhausted","one_shot_exhausted_exit_code":1,"stream_eof_exit_code":0}"#;
 
 struct Fixture(tempfile::TempDir);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(phases) = fs::read_to_string(self.0.path().join("fixture-phases")) {
+            eprintln!(
+                "fixture test={} phases={}",
+                std::thread::current().name().unwrap_or("unknown"),
+                phases.trim().replace('\n', ",")
+            );
+        } else {
+            eprintln!(
+                "fixture test={} phases=none",
+                std::thread::current().name().unwrap_or("unknown")
+            );
+        }
+    }
+}
 
 /// Serializes process creation in this test binary (#1814).
 ///
@@ -102,11 +118,15 @@ impl Fixture {
         let engine = root.path().join("engine");
         fs::write(&engine, r#"#!/usr/bin/python3
 import sys,os,json,pathlib,time
+def phase(name):
+ with open("fixture-phases","a") as log: print(name,time.monotonic_ns(),file=log)
 if sys.argv[1:] == ['--version']:
  print('0.9.1'); sys.exit(0)
 if sys.argv[1:] == ['--run-budget-capabilities']:
+ phase('probe-entry')
  pathlib.Path('capability-checked').touch()
- print(os.environ.get('TEST_BUDGET_CAPS','{}')); sys.exit(0)
+ print(os.environ.get('TEST_BUDGET_CAPS','{}')); sys.stdout.flush(); phase('probe-flushed'); sys.exit(0)
+phase('work-entry')
 pathlib.Path('argv.json').write_text(json.dumps(sys.argv[1:]))
 limit = int(sys.argv[sys.argv.index('--max-turns')+1]) if '--max-turns' in sys.argv else 10
 sid = 'engine-session'
@@ -300,6 +320,14 @@ fn a_fresh_budgeted_history_is_pending_before_other_aliases_can_resume_it() {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
+    if first.is_empty() {
+        let o = child.wait_with_output().unwrap();
+        panic!(
+            "first frame missing: status={} stderr={}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     let init: Value = serde_json::from_str(&first).unwrap();
     let resumed = f
         .command()
@@ -345,6 +373,14 @@ fn end_a_run_without_a_receipt(f: &Fixture, args: &[&str], signal: i32) -> Strin
     BufReader::new(child.stdout.as_mut().unwrap())
         .read_line(&mut first)
         .unwrap();
+    if first.is_empty() {
+        let o = child.wait_with_output().unwrap();
+        panic!(
+            "engine did not enter work: status={} stderr={}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     let ready = f.0.path().join("ready");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !ready.exists() {
@@ -575,7 +611,11 @@ fn process_failure_cannot_be_erased_by_a_successful_budget_receipt() {
         .output_serialized()
         .unwrap();
     assert_eq!(o.status.code(), Some(7));
-    assert_eq!(frames(&o).last().unwrap()["is_error"], true, "{o:?}");
+    assert_eq!(
+        frames(&o).last().map(|v| &v["is_error"]),
+        Some(&json!(true)),
+        "{o:?}"
+    );
 }
 
 #[test]
@@ -714,7 +754,11 @@ fn a_negotiated_budget_requires_a_matching_applied_receipt() {
             ])
             .output_serialized()
             .unwrap();
-        assert_eq!(frames(&o).last().unwrap()["is_error"], true, "{o:?}");
+        assert_eq!(
+            frames(&o).last().map(|v| &v["is_error"]),
+            Some(&json!(true)),
+            "{o:?}"
+        );
     }
 }
 
