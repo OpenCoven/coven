@@ -162,7 +162,18 @@ fn start_fixture_with_enrollment(
         "pending pairing fixture path must be fresh"
     );
     let mut command = Command::new(std::env::current_exe()?);
-    command.args(["--exact", FIXTURE, "--ignored", "--nocapture"]);
+    // stdout is the worker protocol pipe. With more than one test thread,
+    // libtest prints "test ... has been running for over 60 seconds" onto it
+    // once the fixture is a minute old; the parent reads that as a corrupt
+    // frame and kills the worker, taking every relay room with it (#1855).
+    // One thread makes libtest wait on the fixture without that timer.
+    command.args([
+        "--exact",
+        FIXTURE,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
     // Normal settings initialization still runs against this isolated HOME.
     // Keep normal provider/settings behavior in production; never point unit
     // fixture children at the user's actual configured memory/provider roots.

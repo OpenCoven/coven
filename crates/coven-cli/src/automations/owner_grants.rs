@@ -137,7 +137,17 @@ pub(crate) fn owner_principal_id(conn: &Connection, now: &str) -> Result<String>
     read_owner_principal_id(conn)?.context("owner principal is missing after creation")
 }
 
-fn read_owner_principal_id(conn: &Connection) -> Result<Option<String>> {
+pub(crate) fn read_owner_principal_id(conn: &Connection) -> Result<Option<String>> {
+    // Older or unused stores may never have received an owner grant. A fenced
+    // read must neither create a principal there nor turn absence into an I/O error.
+    let initialized: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'automation_owner_principal')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !initialized {
+        return Ok(None);
+    }
     conn.query_row(
         "SELECT principal_id FROM automation_owner_principal WHERE singleton = 1",
         [],

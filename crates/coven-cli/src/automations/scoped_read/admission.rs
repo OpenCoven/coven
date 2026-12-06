@@ -21,6 +21,7 @@
 //!   whatever `--setting-sources` says, and they can add hooks, permissions
 //!   and environment the envelope never granted.
 
+use super::protected_paths;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::Read;
@@ -49,21 +50,6 @@ const VERSION_BYTES: u64 = 4096;
 /// Other builds need their own tuple and evidence, even at the same version.
 const HARNESS_BINARY_SHA256: &str =
     "ea3ea3c08d2a9634a4651e687fcf900d410c489bce2b00f22bd7352b91ba704f";
-/// The owner's harness configuration and credential folders and files,
-/// relative to their home. The reader refuses each, and anything beneath.
-const OWNER_PROTECTED: &[&str] = &[
-    ".aws",
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".config/claude",
-    ".config/gh",
-    ".docker",
-    ".gemini",
-    ".gnupg",
-    ".netrc",
-    ".ssh",
-];
 
 /// Where Claude Code 2.1.305 reads machine policy on this platform. Each is
 /// loaded as `policySettings`, which the harness always adds to its setting
@@ -556,15 +542,6 @@ fn supported_project(project: &Path, owner_home: Option<&Path>) -> Result<(), Ad
         return Err(AdmissionError::ProjectUnsupported(project));
     }
     Ok(())
-}
-
-/// What the reader refuses beyond the grant's own exclusions.
-fn protected_paths(coven_home: &Path, owner_home: Option<&Path>, launch: &Path) -> Vec<PathBuf> {
-    let mut paths = vec![coven_home.to_path_buf(), launch.to_path_buf()];
-    if let Some(home) = owner_home {
-        paths.extend(OWNER_PROTECTED.iter().map(|entry| home.join(entry)));
-    }
-    paths
 }
 
 fn text(path: &Path) -> Result<String, AdmissionError> {

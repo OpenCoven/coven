@@ -138,6 +138,8 @@ pub(crate) struct ScheduledSubmissionRecovery {
     familiar_id: String,
     weave_hash: Vec<u8>,
     body_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    window_replay_version: Option<u8>,
 }
 
 impl ScheduledSubmissionRecovery {
@@ -151,6 +153,7 @@ impl ScheduledSubmissionRecovery {
             familiar_id: familiar_id.to_string(),
             weave_hash: weave_hash.to_vec(),
             body_sha256: sha256_hex(body),
+            window_replay_version: None,
         })
     }
 
@@ -164,6 +167,10 @@ impl ScheduledSubmissionRecovery {
 
     pub(crate) fn weave_hash(&self) -> &[u8] {
         &self.weave_hash
+    }
+
+    pub(crate) fn window_replay_body<'a>(&self, body: &'a [u8]) -> Option<&'a [u8]> {
+        (self.window_replay_version == Some(1)).then_some(body)
     }
 
     pub(crate) fn matches_body(&self, body: &[u8]) -> bool {
@@ -187,6 +194,10 @@ pub(crate) fn parse_scheduled_submission_recovery(
     };
     let recovery: ScheduledSubmissionRecovery =
         serde_json::from_str(encoded).context("parsing scheduled submission recovery authority")?;
+    anyhow::ensure!(
+        matches!(recovery.window_replay_version, None | Some(1)),
+        "unsupported window replay version"
+    );
     uuid::Uuid::parse_str(&recovery.proposal_id)
         .context("scheduled submission recovery proposal id is invalid")?;
     anyhow::ensure!(
@@ -208,7 +219,7 @@ pub(crate) fn parse_scheduled_submission_recovery(
     Ok(Some(recovery))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -1182,12 +1193,16 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>> {
 pub(crate) fn stage_coherence_proposal(
     audit_reservation: &mut crate::store::WardAuditReservation<'_>,
     coven_home: &Path,
-    familiar_id: &str,
-    workspace: &Path,
-    config: &ward::WardConfig,
     edits: &[ward::FileEdit],
-    authorization: &ward::Authorization,
+    context: StagingProbeContext<'_>,
+    fresh_id: Option<uuid::Uuid>,
 ) -> Result<StagedCoherenceProposal> {
+    let StagingProbeContext {
+        familiar_id,
+        workspace,
+        config,
+        authorization,
+    } = context;
     ward::validate_file_edit_budget(edits)?;
     let request_writer = match &authorization.principal_signature_fingerprint {
         Some(fp) => threads::WriterId::new(format!("principal:{fp}")),
@@ -1213,11 +1228,15 @@ pub(crate) fn stage_coherence_proposal(
         },
         review_kind: Some("coherence"),
     };
-    let pending = pending_proposal(&state.familiar_uuid, &request_writer, &lane, edits, now);
+    let mut pending = pending_proposal(&state.familiar_uuid, &request_writer, &lane, edits, now);
+    if let Some(id) = fresh_id {
+        pending.id.0 = id;
+    }
     let staging = match config.compiled_approval_tiers()? {
         Some(bindings) => stage_scheduled_coherence_proposal(
             ScheduledSubmissionContext {
                 audit_reservation,
+                require_veto_window: fresh_id.is_some(),
                 familiar_id,
                 weave_hash: &weave_hash,
             },
@@ -1226,26 +1245,20 @@ pub(crate) fn stage_coherence_proposal(
             edits,
             &bindings,
             now,
-            StagingProbeContext {
-                familiar_id,
-                workspace,
-                config,
-                authorization,
-            },
+            context,
         )?,
         None => {
+            anyhow::ensure!(
+                fresh_id.is_none(),
+                "fresh intake requires scheduled approval tiers"
+            );
             let (pending_path, proposal_id) = stage_legacy_pending_proposal(
                 audit_reservation.connection(),
                 coven_home,
                 pending,
                 lane.review_kind,
                 edits,
-                StagingProbeContext {
-                    familiar_id,
-                    workspace,
-                    config,
-                    authorization,
-                },
+                context,
                 &weave_hash,
             )?;
             StagedCoherenceProposal {
@@ -1269,14 +1282,15 @@ struct StagingLane {
     review_kind: Option<&'static str>,
 }
 
-struct StagingProbeContext<'a> {
-    familiar_id: &'a str,
-    workspace: &'a Path,
-    config: &'a ward::WardConfig,
-    authorization: &'a ward::Authorization,
+pub(crate) struct StagingProbeContext<'a> {
+    pub(crate) familiar_id: &'a str,
+    pub(crate) workspace: &'a Path,
+    pub(crate) config: &'a ward::WardConfig,
+    pub(crate) authorization: &'a ward::Authorization,
 }
 
 struct ScheduledSubmissionContext<'a, 'conn> {
+    require_veto_window: bool,
     audit_reservation: &'a mut crate::store::WardAuditReservation<'conn>,
     familiar_id: &'a str,
     weave_hash: &'a [u8],
@@ -1530,6 +1544,10 @@ fn stage_scheduled_coherence_proposal(
                     reason: error.to_string(),
                 })
             })?;
+    anyhow::ensure!(
+        !submission.require_veto_window || scheduled.veto_deadline().is_some(),
+        "fresh intake requires a veto window"
+    );
     checkpoint(Phase::ProbesBegin);
     let (auto_regression_evidence, probes) = if matches!(
         scheduled.classification().approval_path,
@@ -1595,12 +1613,19 @@ fn stage_scheduled_coherence_proposal(
         .context("serializing scheduled proposal")?
     };
     crate::api::validate_proposal_envelope_preflight(&body)?;
-    let recovery = ScheduledSubmissionRecovery::new(
+    let mut recovery = ScheduledSubmissionRecovery::new(
         &scheduled.pending().id.0.to_string(),
         submission.familiar_id,
         submission.weave_hash,
         &body,
     )?;
+    if scheduled.veto_deadline().is_some() {
+        recovery.window_replay_version = Some(1);
+        crate::proposal_store::validate_replay_capacity(
+            submission.audit_reservation.connection(),
+            body.len(),
+        )?;
+    }
     checkpoint(Phase::SubmissionBindingBegin);
     crate::store::durable_transaction(submission.audit_reservation.connection(), || {
         submission
@@ -1621,6 +1646,7 @@ fn stage_scheduled_coherence_proposal(
         auto_regression_evidence,
         submission.familiar_id,
         submission.weave_hash,
+        recovery.window_replay_body(&body),
     )?;
     checkpoint(Phase::ReceiptReady);
     Ok(StagedCoherenceProposal {
@@ -1654,6 +1680,7 @@ pub(crate) fn append_scheduled_submission_audit(
     auto_regression_evidence: Option<[u8; 32]>,
     familiar_id: &str,
     weave_hash: &[u8],
+    staged_body: Option<&[u8]>,
 ) -> Result<()> {
     anyhow::ensure!(
         crate::threads_gate::familiar_weave_id(familiar_id) == scheduled.pending().familiar_id,
@@ -1674,11 +1701,13 @@ pub(crate) fn append_scheduled_submission_audit(
     let submitted_at = pending
         .staged_at
         .format(&time::format_description::well_known::Rfc3339)?;
-    let detail = serde_json::to_string(&scheduled_submission_detail(
-        scheduled,
-        identity_evidence,
-        auto_regression_evidence,
-    ))?;
+    let mut detail =
+        scheduled_submission_detail(scheduled, identity_evidence, auto_regression_evidence);
+    let body = staged_body.filter(|_| scheduled.veto_deadline().is_some());
+    if let Some(body) = body {
+        detail["windowReplayV1"] = json!(sha256_hex(body));
+    }
+    let detail = serde_json::to_string(&detail)?;
     crate::store::durable_transaction(conn, || {
         conn.execute(
         "INSERT INTO ward_audit (
@@ -1700,6 +1729,11 @@ pub(crate) fn append_scheduled_submission_audit(
         ],
     )
     .context("appending scheduled proposal submission audit")?;
+        if let Some(body) = body {
+            let submission_id = conn.last_insert_rowid();
+            crate::proposal_store::validate_replay_capacity(conn, body.len())?;
+            conn.execute("INSERT INTO coven_window_replay(proposal_id, submission_id, envelope) VALUES (?1, ?2, ?3)", rusqlite::params![pending.id.to_string(), submission_id, body])?;
+        }
         Ok(())
     })
 }

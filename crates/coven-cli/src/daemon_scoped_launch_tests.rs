@@ -668,7 +668,7 @@ fn a_mission_launches_under_the_store_gate_and_settles_from_its_evidence() {
     let fixture = Fixture::new();
     // The harness reports what the run used on its result event.
     let mut stream = scoped_read_run_calling(2);
-    let report = "It says granted notes.";
+    let report = "# Résumé\n\nThe granted note says “café”.\n";
     *stream.last_mut().unwrap() = json!({
         "type": "result", "subtype": "success", "is_error": false, "result": report,
         "total_cost_usd": 0.0042,
@@ -711,6 +711,48 @@ fn a_mission_launches_under_the_store_gate_and_settles_from_its_evidence() {
     assert_eq!(artifacts[0]["mediaType"], "text/markdown");
     assert_eq!(artifacts[0]["bytes"], report.len());
     assert_eq!(artifacts[0]["digest"]["value"], digest);
+    use crate::automations::missions::{execute_mission_report, MissionExecution};
+    use crate::automations::owner_grants::CommandAuthority;
+    let request =
+        json!({"missionId":mission_id, "expectedPrincipalId":view["principal"]["principalId"]});
+    let fetch = |payload: &Value| {
+        execute_mission_report(&fixture.home.conn, CommandAuthority::OwnerLocal, payload).unwrap()
+    };
+    let MissionExecution::Success {
+        payload: opened, ..
+    } = fetch(&request)
+    else {
+        panic!("report unavailable")
+    };
+    assert_eq!(opened["content"], report);
+    assert_eq!(opened["artifact"], artifacts[0]);
+    let mut wrong_owner = request.clone();
+    wrong_owner["expectedPrincipalId"] =
+        json!("principal:coven-local-owner:ffffffffffffffffffffffffffffffff");
+    assert!(matches!(fetch(&wrong_owner), MissionExecution::Rejected(_)));
+
+    let session = artifacts[0]["ref"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("session:")
+        .unwrap()
+        .strip_suffix(":result")
+        .unwrap();
+    assert!(
+        fixture
+            .home
+            .conn
+            .execute(
+                "DELETE FROM events WHERE session_id = ?1 AND kind = 'output'",
+                [session]
+            )
+            .unwrap()
+            > 0
+    );
+    let MissionExecution::Rejected(error) = fetch(&request) else {
+        panic!("expired report was disclosed")
+    };
+    assert_eq!(serde_json::to_value(error).unwrap()["code"], "NOT_FOUND");
     drop(runtime);
 }
 

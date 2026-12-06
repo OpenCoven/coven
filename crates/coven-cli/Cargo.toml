@@ -130,7 +130,7 @@ chrono-tz = "0.10.4"
 iana-time-zone = "0.1.65"
 tempfile = "3"
 # Noise framework for the candidate E2EE profile; enable only its required primitives.
-snow = { version = "0.10.0", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
 # Reuse the relay server's locked WebSocket implementation with verified rustls TLS.
 tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 # Encode fixed-array deterministic CBOR proofs locally; never decode peer-supplied CBOR graphs.

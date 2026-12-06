@@ -55,12 +55,15 @@ use super::contract::types::{AdoptionKey, MissionCancelPayload, MissionId, Missi
 use super::definition::{RoutineAuthority, RoutineDefinition, RoutineRiskClass};
 use super::occurrences::{insert_claimed_occurrence, settle_occurrence};
 use super::owner_grants::{CommandAuthority, OwnerGrant};
+use super::psyche_bridge::RetainedMissionReport;
 use super::runtime_envelope::{RuntimeEnvelope, CLAUDE_R0_SCOPED_READ};
 use super::scoped_read::scope::Grants;
 use super::scoped_read::R0_READ_POLICY;
 use crate::api::SessionRuntime;
 
 pub const SUBMIT_ACTION: &str = "coven.automations.mission.submit.v1";
+pub const OWNER_ACTION: &str = "coven.automations.mission.owner.v1";
+pub const REPORT_ACTION: &str = "coven.automations.mission.report.v1";
 pub const GET_ACTION: &str = "coven.automations.mission.get.v1";
 pub const CANCEL_ACTION: &str = "coven.automations.mission.cancel.v1";
 const SUBMIT_COMMAND: &str = "mission.submit.v1";
@@ -235,6 +238,39 @@ pub(crate) fn launch_mission(
         Standing::Withdrawn => return refuse(REVISION_REVOKED_REASON, now),
         Standing::Superseded => return refuse(REVISION_STALE_REASON, now),
     }
+    let definition = mission_definition(conn, mission_id)?;
+    if definition.declares_psyche_action() {
+        let key = format!("psyche:{mission_id}");
+        let call = |verb: &str, mut payload: Value| {
+            payload["action"] = json!(format!("coven.automations.psyche.{verb}.v1"));
+            payload["profile"] = json!(super::contract::psyche::PROFILE);
+            payload["adoptionKey"] = json!(key);
+            super::psyche_bridge::execute(&payload, conn, CommandAuthority::OwnerLocal)
+        };
+        match call(
+            "dispatch",
+            json!({"automationId":mission_id,"expectedRevision":1}),
+        ) {
+            Ok(reply) => {
+                call("settle", json!({"result":reply["result"]}))
+                    .map_err(|e| format!("mission receipt unresolved: {e:?}"))?;
+            }
+            Err(e) => {
+                // A reserved attempt must keep its original evidence after a lost response.
+                let reserved: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM automation_attempts WHERE occurrence_id=?1)",
+                        [&waiting.occurrence_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !reserved {
+                    return refuse(&format!("{AUTHORITY_UNAVAILABLE_REASON}: {e:?}"), clock());
+                }
+            }
+        }
+        return Ok(());
+    }
     let preflight = if runtime.accepts_automation_authority_projection() {
         runtime.preflight_authority_launch(MISSION_ENVELOPE.harness, MISSION_ENVELOPE)
     } else {
@@ -255,7 +291,6 @@ pub(crate) fn launch_mission(
             preflighted,
         );
     }
-    let definition = mission_definition(conn, mission_id)?;
     // A refusal is already recorded on the occurrence, with its reason.
     let _ = super::runner::dispatch_mission_occurrence(
         conn,
@@ -379,6 +414,7 @@ impl DispatchGrant {
     /// submit named, and nothing else.
     pub(crate) fn authority(&self) -> RoutineAuthority {
         RoutineAuthority {
+            psyche_request: None,
             action_type: "analysis.read".to_owned(),
             risk_class: RoutineRiskClass::R0,
             capabilities: vec!["analysis.read".to_owned()],
@@ -496,6 +532,12 @@ pub fn execute_mission_cancel(
     };
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin mission.cancel reservation: {error}"))?;
+    let request = serde_json::from_value::<MissionCancelPayload>(payload);
+    if let Ok(request) = &request {
+        if let Some(error) = wrong_cancellation_owner(&transaction, request.mission_id.as_str())? {
+            return Ok(MissionExecution::Rejected(error));
+        }
+    }
     if let Some(answer) = adopted(&transaction, CANCEL_COMMAND, &adoption_key, &digest)? {
         return Ok(answer);
     }
@@ -514,7 +556,7 @@ pub fn execute_mission_cancel(
     transaction
         .commit()
         .map_err(|error| format!("failed to commit mission.cancel reservation: {error}"))?;
-    let (mission_id, decided) = match serde_json::from_value::<MissionCancelPayload>(payload) {
+    let (mission_id, decided) = match request {
         Ok(request) => (
             request.mission_id.as_str().to_owned(),
             cancel(conn, runtime, &adoption_key, &request, now)?,
@@ -540,6 +582,9 @@ pub fn execute_mission_cancel(
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin mission.cancel: {error}"))?;
     // The same key may have been adopted while the cancellation ran.
+    if let Some(error) = wrong_cancellation_owner(&transaction, &mission_id)? {
+        return Ok(MissionExecution::Rejected(error));
+    }
     if let Some(answer) = adopted(&transaction, CANCEL_COMMAND, &adoption_key, &digest)? {
         transaction
             .commit()
@@ -577,6 +622,35 @@ pub fn execute_mission_cancel(
     })
 }
 
+fn wrong_cancellation_owner(
+    conn: &Connection,
+    mission_id: &str,
+) -> Result<Option<ErrorEnvelope>, String> {
+    let owner = super::owner_grants::read_owner_principal_id(conn)
+        .map_err(|_| "failed to read the mission cancellation owner")?;
+    let different_owner: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM automation_missions AS mission WHERE mission.mission_id = ?1
+                           AND (?2 IS NULL OR mission.principal_id != ?2))",
+            params![mission_id, owner],
+            |row| row.get(0),
+        )
+        .map_err(|_| "failed to read the mission cancellation owner")?;
+    Ok(different_owner
+        .then(|| typed_error(ErrorCode::NotFound, format!("no mission `{mission_id}`"))))
+}
+
+fn owner_mission_view(conn: &Connection, mission_id: &str) -> Result<Option<Value>, String> {
+    let snapshot = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .map_err(|_| "failed to begin the owner mission read")?;
+    let Some(owner) = super::owner_grants::read_owner_principal_id(&snapshot)
+        .map_err(|_| "failed to read the owner identity")?
+    else {
+        return Ok(None);
+    };
+    mission_view_in(&snapshot, mission_id, Some(&owner), None)
+}
+
 /// Cancels the mission's occurrence, or says why it cannot be.
 fn cancel(
     conn: &Connection,
@@ -586,7 +660,7 @@ fn cancel(
     now: DateTime<Utc>,
 ) -> Result<Result<Value, ErrorEnvelope>, String> {
     let mission_id = request.mission_id.as_str();
-    let Some(view) = mission_view(conn, mission_id)? else {
+    let Some(view) = owner_mission_view(conn, mission_id)? else {
         return Ok(Err(typed_error(
             ErrorCode::NotFound,
             format!("no mission `{mission_id}`"),
@@ -636,13 +710,16 @@ fn cancel(
         // conclusive completion beats the cancel that lost to it.
         super::runner::settle_finished_runs(conn, now)?;
         return Ok(Err(
-            match mission_view(conn, mission_id)?.filter(|view| view["terminal"] == json!(true)) {
+            match owner_mission_view(conn, mission_id)?
+                .filter(|view| view["terminal"] == json!(true))
+            {
                 Some(view) => nothing_to_cancel(view),
                 None => error,
             },
         ));
     }
-    let view = mission_view(conn, mission_id)?.ok_or("the cancelled mission is not readable")?;
+    let view =
+        owner_mission_view(conn, mission_id)?.ok_or("the cancelled mission is not readable")?;
     Ok(Ok(json!({
         "cancellation": view["cancellation"].clone(),
         "mission": view,
@@ -662,12 +739,131 @@ fn nothing_to_cancel(view: Value) -> ErrorEnvelope {
     .with_details(BTreeMap::from([("mission".to_owned(), view)]))
 }
 
+/// The principal comes from the current store behind the authenticated owner socket.
+pub(crate) fn checked_owner(
+    conn: &Connection,
+    authority: CommandAuthority,
+    expected: Option<&Value>,
+) -> Result<String, ErrorEnvelope> {
+    if authority != CommandAuthority::OwnerLocal {
+        return Err(typed_error(
+            ErrorCode::AuthorityRequired,
+            "Owner-local IPC is required.",
+        ));
+    }
+    let inaccessible = || typed_error(ErrorCode::Internal, "Cannot read the owner identity.");
+    if let Some(expected) = expected {
+        let principal =
+            super::owner_grants::read_owner_principal_id(conn).map_err(|_| inaccessible())?;
+        return principal
+            .filter(|p| expected.as_str() == Some(p.as_str()))
+            .ok_or_else(|| {
+                typed_error(
+                    ErrorCode::AuthorityRequired,
+                    "The reviewed owner store has changed.",
+                )
+            });
+    }
+    super::owner_grants::owner_principal_id(conn, &iso(Utc::now())).map_err(|_| inaccessible())
+}
+
+pub(crate) fn execute_mission_owner(
+    conn: &Connection,
+    authority: CommandAuthority,
+) -> Result<MissionExecution, String> {
+    Ok(match checked_owner(conn, authority, None) {
+        Ok(principal_id) => MissionExecution::Success {
+            payload: json!({"principalId":principal_id,"ownerFenceVersion":1}),
+            replayed: false,
+        },
+        Err(error) => MissionExecution::Rejected(error),
+    })
+}
+
+/// Read the mission and its source event under the same owner and SQLite snapshot.
+pub(crate) fn execute_mission_report(
+    conn: &Connection,
+    authority: CommandAuthority,
+    body: &Value,
+) -> Result<MissionExecution, String> {
+    if body.as_object().is_none_or(|object| {
+        object.keys().any(|key| {
+            !matches!(key.as_str(), "missionId" | "expectedPrincipalId")
+                && !ROUTING_KEYS.contains(&key.as_str())
+        })
+    }) {
+        return Ok(MissionExecution::Rejected(typed_error(
+            ErrorCode::ValidationFailed,
+            "A report read accepts only the mission id and reviewed owner.",
+        )));
+    }
+    let Some(expected) = body.get("expectedPrincipalId").filter(|v| v.is_string()) else {
+        return Ok(MissionExecution::Rejected(typed_error(
+            ErrorCode::ValidationFailed,
+            "A reviewed owner is required.",
+        )));
+    };
+    let txn = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .map_err(|e| e.to_string())?;
+    let principal = match checked_owner(&txn, authority, Some(expected)) {
+        Ok(value) => value,
+        Err(error) => return Ok(MissionExecution::Rejected(error)),
+    };
+    let Some(id) = body["missionId"]
+        .as_str()
+        .filter(|id| MissionId::new((*id).to_string()).is_ok())
+    else {
+        return Ok(MissionExecution::Rejected(typed_error(
+            ErrorCode::ValidationFailed,
+            "Invalid mission id.",
+        )));
+    };
+    let missing = || {
+        MissionExecution::Rejected(typed_error(
+            ErrorCode::NotFound,
+            "No retained report is available for this mission.",
+        ))
+    };
+    let mut report_content = None;
+    let Some(view) = mission_view_in(&txn, id, Some(&principal), Some(&mut report_content))? else {
+        return Ok(missing());
+    };
+    if view["state"] != "completed" {
+        return Ok(missing());
+    }
+    let Some(artifact) = view.pointer("/result/artifacts/0") else {
+        return Ok(missing());
+    };
+    let Some(text) = report_content else {
+        return Ok(missing());
+    };
+    Ok(MissionExecution::Success {
+        payload: json!({"missionId":id,"principalId":principal,"artifact":artifact,"content":text}),
+        replayed: false,
+    })
+}
+
 /// Executes one `mission.get.v1` read: the mission's current view.
 pub fn execute_mission_get(
     conn: &Connection,
     authority: CommandAuthority,
     body: &Value,
 ) -> Result<MissionExecution, String> {
+    let transaction = conn
+        .is_autocommit()
+        .then(|| rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred))
+        .transpose()
+        .map_err(|_| "failed to begin the owner mission read")?;
+    let snapshot = transaction.as_deref().unwrap_or(conn);
+    let expected = body.get("expectedPrincipalId");
+    let principal = if let Some(expected) = expected {
+        match checked_owner(snapshot, authority, Some(expected)) {
+            Ok(owner) => Some(owner),
+            Err(error) => return Ok(MissionExecution::Rejected(error)),
+        }
+    } else {
+        None
+    };
     let not_found = |mission_id: &str| {
         Ok(MissionExecution::Rejected(typed_error(
             ErrorCode::NotFound,
@@ -675,9 +871,11 @@ pub fn execute_mission_get(
         )))
     };
     if let Some(extra) = body.as_object().and_then(|object| {
-        object
-            .keys()
-            .find(|key| key.as_str() != "missionId" && !ROUTING_KEYS.contains(&key.as_str()))
+        object.keys().find(|key| {
+            key.as_str() != "missionId"
+                && key.as_str() != "expectedPrincipalId"
+                && !ROUTING_KEYS.contains(&key.as_str())
+        })
     }) {
         return Ok(MissionExecution::Rejected(typed_error(
             ErrorCode::ValidationFailed,
@@ -699,7 +897,16 @@ pub fn execute_mission_get(
     if authority != CommandAuthority::OwnerLocal {
         return not_found(mission_id);
     }
-    match mission_view(conn, mission_id)? {
+    let principal = match principal {
+        Some(owner) => Some(owner),
+        None => super::owner_grants::read_owner_principal_id(snapshot)
+            .map_err(|_| "failed to read the owner identity")?,
+    };
+    let Some(principal) = principal else {
+        return not_found(mission_id);
+    };
+    let view = mission_view_in(snapshot, mission_id, Some(&principal), None)?;
+    match view {
         Some(view) => Ok(MissionExecution::Success {
             payload: view,
             replayed: false,
@@ -890,8 +1097,15 @@ fn claim_in(
         );
     }
 
-    let supported_digest = MISSION_ENVELOPE.descriptor_digest();
-    if request.envelope.id.as_str() != MISSION_ENVELOPE.descriptor_version
+    let operation = super::contract::psyche::Operation::RetentionReport;
+    let retention =
+        retention_missions_enabled() && request.envelope.id.as_str() == operation.version();
+    let supported_digest = if retention {
+        operation.descriptor_digest()
+    } else {
+        MISSION_ENVELOPE.descriptor_digest()
+    };
+    if (!retention && request.envelope.id.as_str() != MISSION_ENVELOPE.descriptor_version)
         || request.envelope.descriptor_digest.value.as_str() != supported_digest
     {
         return Ok(Err(unsupported_envelope(request.envelope.id.as_str())));
@@ -954,7 +1168,7 @@ fn claim_in(
     let timeout_minutes = request.limits.timeout_minutes.get();
     let timeout_column = i64::try_from(timeout_minutes)
         .map_err(|_| "mission timeout does not fit the store".to_owned())?;
-    let definition = super::definition::RoutineDefinition::from_json(&json!({
+    let mut payload = json!({
         "schemaVersion": 1,
         "id": mission_id,
         "name": mission_id,
@@ -969,8 +1183,35 @@ fn claim_in(
         "familiarId": roster_id,
         "cwd": cwd_text,
         "prompt": request.task.prompt.as_str(),
-    }))
-    .map_err(|error| format!("mission definition is invalid: {error}"))?;
+    });
+    if retention {
+        let scope = json!({"kind":"filesystem","root":"project","path":operation.input_path(),"access":"read","recursive":false});
+        if request.scopes.as_deref() != Some(std::slice::from_ref(&scope)) {
+            return refuse(
+                ErrorCode::ValidationFailed,
+                "retention mission requires the exact retention file scope".into(),
+            );
+        }
+        let home = store_home(conn).ok_or("missing mission home")?;
+        let input = match super::psyche_bridge::read_operation_input(
+            &home,
+            &cwd,
+            std::slice::from_ref(&scope),
+            operation.input_path(),
+        ) {
+            Ok(input) if super::contract::psyche::retention_report(&input).is_ok() => input,
+            _ => {
+                return refuse(
+                    ErrorCode::ValidationFailed,
+                    "retention input unavailable or invalid".into(),
+                )
+            }
+        };
+        payload["runtime"] = json!("psyche");
+        payload["authority"] = json!({"actionType":"analysis.read","riskClass":"R0","capabilities":["analysis.read"],"scopes":[scope],"proposalSafe":false,"psycheRequest":{"operation":operation,"text":input}});
+    }
+    let definition = super::definition::RoutineDefinition::from_json(&payload)
+        .map_err(|error| format!("mission definition is invalid: {error}"))?;
     super::store::insert_definition_at(conn, &definition, &submitted_at)
         .map_err(|error| format!("failed to record the mission's definition: {error:#}"))?;
     let lease_minutes = ((valid_until - now).num_seconds() + 59) / 60;
@@ -1113,18 +1354,23 @@ fn active_mission_in_scope(conn: &Connection, root_id: &str, cwd: &str) -> Resul
 /// no such mission. Reuse a caller's transaction when it is already active.
 pub(crate) fn mission_view(conn: &Connection, mission_id: &str) -> Result<Option<Value>, String> {
     if !conn.is_autocommit() {
-        return mission_view_in(conn, mission_id);
+        return mission_view_in(conn, mission_id, None, None);
     }
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
         .map_err(|error| format!("failed to begin the mission view: {error}"))?;
-    let view = mission_view_in(&transaction, mission_id)?;
+    let view = mission_view_in(&transaction, mission_id, None, None)?;
     transaction
         .commit()
         .map_err(|error| format!("failed to finish the mission view: {error}"))?;
     Ok(view)
 }
 
-fn mission_view_in(conn: &Connection, mission_id: &str) -> Result<Option<Value>, String> {
+fn mission_view_in(
+    conn: &Connection,
+    mission_id: &str,
+    principal: Option<&str>,
+    report_content: Option<&mut Option<String>>,
+) -> Result<Option<Value>, String> {
     let row = conn
         .query_row(
             "SELECT mission.occurrence_id, mission.principal_id, mission.familiar_root_id,
@@ -1135,8 +1381,8 @@ fn mission_view_in(conn: &Connection, mission_id: &str) -> Result<Option<Value>,
                     mission.scopes_json
              FROM automation_missions AS mission
              JOIN automation_occurrences AS occurrence ON occurrence.id = mission.occurrence_id
-             WHERE mission.mission_id = ?1",
-            [mission_id],
+             WHERE mission.mission_id = ?1 AND (?2 IS NULL OR mission.principal_id = ?2)",
+            params![mission_id, principal],
             |row| {
                 Ok((
                     [
@@ -1179,24 +1425,36 @@ fn mission_view_in(conn: &Connection, mission_id: &str) -> Result<Option<Value>,
         failure_reason.as_deref(),
         settled_after_valid_until,
     );
+    let retention = envelope_id == super::contract::psyche::Operation::RetentionReport.version();
     // What the launched attempt left, once its occurrence settled in a state
     // that `project` reads as terminal.
-    let observed = if matches!(
-        occurrence_state.as_str(),
-        "succeeded" | "failed" | "cancelled" | "timed_out"
-    ) {
+    let observed = if !retention
+        && matches!(
+            occurrence_state.as_str(),
+            "succeeded" | "failed" | "cancelled" | "timed_out"
+        ) {
         observed(conn, &occurrence_id)?
     } else {
         None
     };
-    // A run whose process ended cleanly completed the mission only if its
-    // harness produced a result that is not an error (decided 2026-11-06).
-    let (state, reason) =
-        if state == "completed" && observed.as_ref().is_some_and(Observed::result_failed) {
-            ("failed", Some("harness_failed"))
-        } else {
-            (state, reason)
-        };
+    let retention_report = if state == "completed" && retention {
+        super::psyche_bridge::retained_mission_report(conn, mission_id, &principal_id)
+            .map_err(|_| "failed to read the mission's retention receipt")?
+    } else {
+        RetainedMissionReport::Missing
+    };
+    // Retention completes through its signed result. Harness missions still
+    // require a result event that reports no error.
+    let (state, reason) = if state == "completed"
+        && retention
+        && matches!(retention_report, RetainedMissionReport::Missing)
+    {
+        ("reconciling", Some("ambiguous_execution"))
+    } else if state == "completed" && observed.as_ref().is_some_and(Observed::result_failed) {
+        ("failed", Some("harness_failed"))
+    } else {
+        (state, reason)
+    };
     let cancellation = cancellation(conn, mission_id, &occurrence_state)?;
     // The daemon's stop after a revocation counts only while the revision is
     // withdrawn, so a stop record alone never makes one.
@@ -1303,8 +1561,52 @@ fn mission_view_in(conn: &Connection, mission_id: &str) -> Result<Option<Value>,
     if let Some(cancellation) = cancellation {
         view["cancellation"] = cancellation;
     }
-    if terminal {
+    if let RetainedMissionReport::Verified {
+        receipt_id,
+        content,
+    } = retention_report
+    {
+        let canonical = canonicalize(&json!(content))
+            .map_err(|error| format!("a retention report cannot be canonicalized: {error:#}"))?;
+        if content.len() > MAX_REPORT_BYTES {
+            return Err("retention report exceeds the mission report byte bound".into());
+        }
+        let digest = digest_value(&sha256_hex(&canonical));
+        view["result"] = json!({
+            "outcome": state,
+            "settledAt": settled_at,
+            "observation": "complete",
+            "usage": null,
+            "resultDigest": digest,
+            "artifacts": [{
+                "kind": "report",
+                "ref": format!("psyche:receipt:{receipt_id}"),
+                "mediaType": "text/markdown",
+                "bytes": content.len(),
+                "digest": digest,
+            }],
+        });
+        if let Some(destination) = report_content {
+            *destination = Some(content);
+        }
+    } else if terminal {
         view["result"] = terminal_result(observed.as_ref(), state, &settled_at)?;
+        if matches!(retention_report, RetainedMissionReport::Withheld) {
+            view["result"]["observation"] = json!("unknown");
+        }
+        // terminal_result validates the signed digest and UTF-8 byte bound before
+        // projecting an artifact. Hand back only that same snapshot's verified bytes.
+        if let Some(destination) = report_content {
+            if view.pointer("/result/artifacts/0").is_some()
+                && view.pointer("/result/observation").and_then(Value::as_str) == Some("complete")
+            {
+                *destination = observed
+                    .as_ref()
+                    .and_then(|o| o.result_event.as_ref())
+                    .and_then(|event| event["result"].as_str())
+                    .map(str::to_owned);
+            }
+        }
     }
     Ok(Some(view))
 }
@@ -1661,10 +1963,21 @@ pub(crate) fn stop_withdrawn_missions(
 /// advertises this list as `missionEnvelopes`, and an unsupported-envelope
 /// refusal repeats it, so a client learns the digest before it submits.
 pub(crate) fn advertised_envelopes() -> Value {
-    json!([{
-        "id": MISSION_ENVELOPE.descriptor_version,
-        "descriptorDigest": digest_value(&MISSION_ENVELOPE.descriptor_digest()),
-    }])
+    let mut envelopes = vec![
+        json!({"id":MISSION_ENVELOPE.descriptor_version,"descriptorDigest":digest_value(&MISSION_ENVELOPE.descriptor_digest())}),
+    ];
+    if retention_missions_enabled() {
+        let op = super::contract::psyche::Operation::RetentionReport;
+        envelopes.push(
+            json!({"id":op.version(),"descriptorDigest":digest_value(&op.descriptor_digest())}),
+        );
+    }
+    Value::Array(envelopes)
+}
+
+fn retention_missions_enabled() -> bool {
+    std::env::var_os("COVEN_EXPERIMENTAL_RETENTION_MISSIONS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
 }
 
 fn unsupported_envelope(requested: &str) -> ErrorEnvelope {
@@ -2143,6 +2456,67 @@ mod tests {
                 json!({ "action": GET_ACTION, "missionId": mission_id, "prompt": true })
             )["code"],
             "VALIDATION_FAILED"
+        );
+    }
+
+    #[test]
+    fn fenced_mission_read_requires_the_retained_mission_owner() {
+        let fixture = fixture();
+        let conn = &fixture.home.conn;
+        let key = "adopt:mission:fenced-read";
+        committed(submit(&fixture, flat(key, payload(&fixture, now()))));
+        let owner = crate::automations::owner_grants::read_owner_principal_id(conn)
+            .unwrap()
+            .unwrap();
+        let get = |principal: &str| {
+            execute_mission_get(conn, CommandAuthority::OwnerLocal,
+            &json!({"action": GET_ACTION, "missionId": mission_id_for(key), "expectedPrincipalId":principal})).unwrap()
+        };
+        assert!(matches!(get(&owner), MissionExecution::Success { .. }));
+        let unfenced = json!({"action": GET_ACTION, "missionId": mission_id_for(key)});
+        assert!(matches!(
+            execute_mission_get(conn, CommandAuthority::OwnerLocal, &unfenced).unwrap(),
+            MissionExecution::Success { .. }
+        ));
+        let cancel = |adoption_key| {
+            execute_mission_cancel(
+                conn,
+                &NoopSessionRuntime,
+                CommandAuthority::OwnerLocal,
+                json!({"action": CANCEL_ACTION, "adoptionKey": adoption_key, "missionId": mission_id_for(key)}),
+                now(),
+            )
+            .unwrap()
+        };
+        let retained_cancel = "adopt:mission:fenced-cancel";
+        cancel(retained_cancel);
+        assert!(conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automation_command_adoptions WHERE adoption_key=?1)",
+                [retained_cancel],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+        // Model a retained mission from a different owner in a disposable store.
+        conn.execute(
+            "UPDATE automation_owner_principal SET principal_id = ?1 WHERE singleton = 1",
+            ["principal:test:second-owner"],
+        )
+        .unwrap();
+        assert_eq!(refused(get(&owner))["code"], "AUTHORITY_REQUIRED");
+        assert_eq!(
+            refused(get("principal:test:second-owner"))["code"],
+            "NOT_FOUND"
+        );
+        assert_eq!(
+            refused(execute_mission_get(conn, CommandAuthority::OwnerLocal, &unfenced).unwrap())
+                ["code"],
+            "NOT_FOUND"
+        );
+        assert_eq!(refused(cancel(retained_cancel))["code"], "NOT_FOUND");
+        assert_eq!(
+            refused(cancel("adopt:mission:other-owner"))["code"],
+            "NOT_FOUND"
         );
     }
 

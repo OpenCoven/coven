@@ -1343,6 +1343,11 @@ fn dispatch_occurrence_with_clock(
     now: DateTime<Utc>,
     control: &mut DispatchControl<'_>,
 ) -> Result<DispatchAttempt, String> {
+    if definition.declares_psyche_action() {
+        return Err(
+            "Psyche dispatch requires an owner-local negotiated bridge invocation".to_owned(),
+        );
+    }
     let run_id =
         current_run_id_for_occurrence(conn, occurrence_id)?.unwrap_or_else(|| fresh_id("run"));
     let launch = build_session_launch(definition, cwd)?;

@@ -1211,7 +1211,7 @@ For Claude `launchMode: "stream"`, `writeScope` is a closed object: `{ version: 
 
 The local CLI equivalent is `coven run claude --cwd /repo --stream-json --write-scope /private/path/scope.json -- "prompt"`. The JSON file is bounded to 65536 bytes. Do not combine this self-contained scope with `--permission`, `--add-dir`, or API `launchPolicy`. The caller supplies an authorized write set; prompts and model reports cannot confer access. Cave derives this set from live grants and retains read-only resource roots even beneath writable projects.
 
-The execution profile is macOS with Claude Code 2.1.318 or later. Native settings files are not loaded, so the scope is the only permission source. Both direct streaming and daemon builders check the selected runtime and audit protected and nested read-only filesystem objects. Bash is allowed without a per-command list because every command runs in Claude's OS sandbox, whose writable paths are the scope's writable roots; the launch fails if the sandbox cannot start, and a command cannot ask to leave it. That sandbox also refuses new hardlinks to objects outside the writable roots. Only servers named in `mcpServerNames` start, and their tools run outside the sandbox. A file under a protected root or a read-only root nested inside a writable root may have several hardlink names only when every name lies inside those audited trees and its metadata is unchanged when rechecked; any other name, including a writable or ungranted one, is refused. Directories are counted once by device and inode, so alternate spellings of one directory (such as macOS firmlinks) cannot vote twice. An audit of those trees exceeding 2000000 entries is refused. The audit is a snapshot check, not an atomic filesystem transaction. Writable project trees are not walked: they can hold millions of entries and package-store hardlinks (for example pnpm `node_modules`), so a pre-existing alias between a writable name and an ungranted object remains writable, as it was under unrestricted Full. Native `CLAUDE_` permission/settings/add-directory environment overrides and background session kinds are refused rather than silently dropping a possible administrator restriction. Provider credential and endpoint variables remain available. User/project settings sources and MCP configuration cannot broaden the requested scope.
+The execution profile is macOS with Claude Code 2.1.318 or later. Native settings files are not loaded, so the scope is the only permission source, apart from the owner-only `$COVEN_HOME/claude-owner-grants.json`, which can only add sandbox write paths, macOS service lookups and excluded commands (see `docs/CLAUDE-PERMISSIONS.md`). Both direct streaming and daemon builders check the selected runtime and audit protected and nested read-only filesystem objects. Bash is allowed without a per-command list because every command runs in Claude's OS sandbox, whose writable paths are the scope's writable roots; the launch fails if the sandbox cannot start, and a command cannot ask to leave it. That sandbox also refuses new hardlinks to objects outside the writable roots. Only servers named in `mcpServerNames` start, and their tools run outside the sandbox. A file under a protected root or a read-only root nested inside a writable root may have several hardlink names only when every name lies inside those audited trees and its metadata is unchanged when rechecked; any other name, including a writable or ungranted one, is refused. Directories are counted once by device and inode, so alternate spellings of one directory (such as macOS firmlinks) cannot vote twice. An audit of those trees exceeding 2000000 entries is refused. The audit is a snapshot check, not an atomic filesystem transaction. Writable project trees are not walked: they can hold millions of entries and package-store hardlinks (for example pnpm `node_modules`), so a pre-existing alias between a writable name and an ungranted object remains writable, as it was under unrestricted Full. Native `CLAUDE_` permission/settings/add-directory environment overrides and background session kinds are refused rather than silently dropping a possible administrator restriction. Provider credential and endpoint variables remain available. User/project settings sources and MCP configuration cannot broaden the requested scope.
 
 This confines shell and file-tool writes. It does not confine shell reads, network access, listed MCP servers, the per-user temporary directory, or concurrent external filesystem actors. Same-user executable selection remains trusted. Other platforms/versions and unsupported layouts fail closed; no fallback to Full occurs. Permission-denial records and policy refusals must remain errors even if a later wrapper reports success. Scope admission, actual tool artifacts, provider-backed behavior, and release readiness require separate evidence.
 
@@ -3538,3 +3538,137 @@ profile/delta reconciliation, scheduler decision/recovery routes, and the
 Psyche execution-binding and request-adoption contracts described above. Do
 not treat route names outside this document as reserved API until they are
 implemented and documented here.
+
+## Owner-local Psyche digest exchange
+
+The Unix owner-local daemon supports the opt-in `coven.psyche.invocation.v1` profile for an R0 digest of up to 4,096 public UTF-8 bytes. Each action goes to `POST /api/v1/actions` over the controller socket. Discover the bridge action names under `coven.automations` in `GET /api/v1/capabilities`. The producer validates the installed consumer's profile and audience on its read-only `automation host-count` before reserving a fresh attempt. The consumer independently authenticates the signed invocation and execution binding. [Consumer implementation](https://github.com/OpenCoven/psyche/issues/93)
+
+Provision two installed candidate binaries, a disposable controller home, a separate Psyche data directory, and a project directory outside both. Run the matching daemon and create and register a familiar in that home. The following shell snippets use `COVEN_HOME`, `PSYCHE_BINARY`, `PSYCHE_DATA` and `PROJECT` as absolute paths. [Familiar creation](reference/cli-familiar-create.md) · [Ledger registration](reference/cli-familiar-ledger.md)
+
+```sh
+umask 077
+mkdir -p "$COVEN_HOME/psyche-bridge" "$PSYCHE_DATA" "$PROJECT"
+chmod 700 "$COVEN_HOME/psyche-bridge"
+coven daemon start
+coven familiar create Sage --id sage
+coven familiar-ledger register sage
+action() {
+  curl --silent --show-error --fail-with-body --unix-socket "$COVEN_HOME/coven.sock" -H 'Content-Type: application/json' --data-binary @- http://localhost/api/v1/actions
+}
+bridge="$COVEN_HOME/psyche-bridge"
+jq -n --arg exe "$PSYCHE_BINARY" --arg sha "$(shasum -a 256 "$PSYCHE_BINARY" | cut -d' ' -f1)" '{executable:$exe,executableSha256:$sha}' > "$bridge/integration.json"
+printf '%s' '{"action":"coven.automations.psyche.pin.v1","profile":"coven.psyche.invocation.v1"}' | action | jq -e '.result' > "$bridge/public-pin.json"
+```
+
+The pin is the producer's public dispatch-authority record. Install it in the consumer configuration as a separate owner action. Keep historical pins and their validity and revocation metadata with retained executions. The consumer ignores trust material supplied in execution packets. The producer verifies and executes a private snapshot of the pinned Psyche binary using only the fixed adoption and lookup commands for execution. Receipt lookup and historical verification can use retained proof after the producer goes offline.
+
+```sh
+python3 - "$bridge" "$PSYCHE_DATA" "$COVEN_HOME/coven.sock" <<'PY'
+import json, pathlib, sys
+bridge, data, socket = sys.argv[1:]
+pin = json.loads(pathlib.Path(bridge, "public-pin.json").read_text())
+lines = ['schema_version = "psyche.config.v1"', 'data_dir = ' + json.dumps(data),
+         '[coven]', 'socket = ' + json.dumps(socket), 'required_api_version = "coven.daemon.v1"',
+         '[[extensions."psyche.automation.v1".pins]]']
+lines += [key + ' = ' + json.dumps(value) for key, value in pin.items() if value is not None]
+pathlib.Path(bridge, 'config.toml').write_text('\n'.join(lines) + '\n')
+PY
+chmod 600 "$bridge/integration.json" "$bridge/config.toml"
+printf %s 'public digest input' > "$PROJECT/psyche-input.txt"
+jq -n --arg cwd "$PROJECT" --rawfile text "$PROJECT/psyche-input.txt" '{
+  action:"coven.automations.definition.create.v1",adoptionKey:"digest-example:create:1",
+  definition:{schemaVersion:1,id:"digest-example",name:"Digest example",status:"ACTIVE",
+    rrule:"FREQ=DAILY;BYHOUR=9",timezone:"utc",misfire:"latest",overlap:"forbid",
+    runtime:"psyche",timeoutMinutes:5,familiarId:"sage",cwd:$cwd,prompt:"Digest the public input.",
+    authority:{actionType:"analysis.read",riskClass:"R0",capabilities:["analysis.read"],proposalSafe:false,
+      scopes:[{kind:"filesystem",root:"project",path:"psyche-input.txt",access:"read",recursive:false}],
+      psycheRequest:{operation:"sha256",text:$text}}}}' | action
+```
+
+In the live exchange the child prints one newline-delimited `{"status":"admission_challenge","nonce":"…"}` frame with 32 fresh random bytes in lowercase hex. Coven sends a signed `coven.psyche.host-admission.v1` JSON object on stdin covering `audience`, `producerInstance`, `invocationKey`, `attemptId`, `requestDigest`, `bindingDigest`, `invocationDigest`, `nonce` and `issuedAt`. The producer signs the raw SHA-256 of the domain, one NUL and canonical JSON without the top-level integrity and authentication records. The consumer checks its own nonce and a ten-second issuance window within the original grant interval. Both admission and result frames are bounded, and the permit is available only to the live child.
+
+### Two-lane definition registration
+
+A definition may opt into the experimental `coven.psyche.two-lane-digest.v1` request by supplying `{"profile":"coven.psyche.two-lane-digest.v1","operation":"sha256-then-verify","text":"public input"}` as `authority.psycheRequest`. The same exact R0 grant and 4,096-byte UTF-8 bound apply. Definition creation, readback and exact command replay retain the request. The owner-local digest-v1 dispatch route refuses this profile with `CAPABILITY_UNSUPPORTED` before negotiation or reservation. The opt-in owner-local dispatch route requires the pinned Psyche host to advertise the exact pair profile and two distinct worker enrollments before Coven reserves an attempt. Coven signs both enrolled descriptors and the request on that one attempt. Psyche records the worker results and dependency, and Coven settles only against the correlated aggregate. For rollback, disable fresh admission and retain the compatible reader and existing receipts. [Paired qualification](https://github.com/OpenCoven/psyche/issues/98)
+
+
+Definitions with a `sha256` request under `authority.psycheRequest` dispatch through the versioned owner-local exchange. An existing external harness named `psyche` retains its normal scheduling and manual launch behavior. The daemon checks the current owner activation, familiar revision and Threads decision, confirms the file under the declared project grant contains the exact pinned bytes, and commits a run, attempt, execution binding and invocation in one SQLite transaction. The verified Psyche process generates a fresh nonce before host entry. Coven checks live authority and durably records the signed, attempt-bound nonce response in the `opencoven:coven-psyche-host-admission:v1` domain before releasing any bytes. After the commit and durability barrier, Coven reacquires the issuer writer lock, rechecks the grant, deadline, original signer and exact issuance, and holds the lock during child delivery and completion. A retained packet alone cannot obtain a new host entry. An ordinary harness launch or scheduler tick cannot start this action.
+
+```sh
+printf '%s' '{"action":"coven.automations.psyche.dispatch.v1","profile":"coven.psyche.invocation.v1","automationId":"digest-example","expectedRevision":1,"adoptionKey":"digest-example:attempt:1"}' > "$bridge/dispatch.json"
+action < "$bridge/dispatch.json" | jq -e '.result' > "$bridge/execution.json"
+jq '{action:"coven.automations.psyche.settle.v1",profile:"coven.psyche.invocation.v1",adoptionKey:"digest-example:attempt:1",result:.result}' "$bridge/execution.json" | action | jq -e '.result' > "$bridge/receipt.json"
+"$PSYCHE_BINARY" --config "$bridge/config.toml" automation verify --receipt "$bridge/receipt.json"
+"$PSYCHE_BINARY" --config "$bridge/config.toml" automation host-count
+```
+
+A lost dispatch reply is recoverable with the identical `dispatch.json`. The daemon calls the installed consumer's read-only lookup after an existing reservation, even after either process restarts. If the host returns no correlated result, the exchange reports `ILLEGAL_TRANSITION` and retains the reservation. Settlement checks the full result against the actual host record and its deterministic expected output. The run, attempt, base receipt, signed terminal evidence, receipt event and result association commit together. Subsequent settlement can replay the stored receipt while the consumer is offline. The entitled `lookup` action takes only `profile` and `adoptionKey` and returns `{packet,receipt}` with a null receipt until settlement. A divergent key reuse or substituted execution reports `ADOPTION_REPLAY_MISMATCH`. The existing receipt projection continues to apply its redaction policy.
+
+To disable fresh work, pause the definition using its current revision. Preserve the controller database, public trust records and Psyche data directory together while resolving outstanding attempts. Reservation and receipt use FULL synchronous authority transactions with checked namespace barriers. At startup the controller compares every bridge table, index, foreign key and trigger with the canonical version before accepting existing bridge state. The controller installs the versioned adjunct in the transaction that records the first authorized reservation. Inspection and refused dispatch leave unused stores free of bridge tables. Older binaries lack the exchange and cannot interpret its definitions. Use a tested pre-upgrade backup in a separate directory for rollback, and keep the upgraded stores for recovery and audit. A missing host record after the dispatch reservation remains indeterminate.
+
+
+### Reconcile a fenced producer attempt
+
+Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. The generic attempt-cancel route can return `CANCEL_PENDING` for this sessionless runtime, recording a rejected command response. Use the definition pause to withdraw fresh authority and inspect the actual outcome through reconciliation.
+
+```sh
+jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.reconcile.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -e '.result'
+jq -n --arg id "$ORIGINAL_KEY_ID" '{action:"coven.automations.psyche.pin.v1",profile:"coven.psyche.invocation.v1",keyId:$id}' | action | jq -e '.result'
+```
+
+| Reconciliation disposition | Interpretation and next action |
+| --- | --- |
+| `permit_withheld` | The original fresh dispatcher recorded its definite refusal before committing a permit. Keep the fenced original attempt and inspect its grant. |
+| `indeterminate` | The evidence cannot establish the outcome. An unissued-looking `prepared` backup may predate a real host entry. A host lookup reporting `not_found`, `indeterminate` or `unavailable` cannot establish non-entry. Preserve both stores and the original key. |
+| `evidence_conflict` or `issuance_unverified` | The producer and host disagree, or the signed issuance fails verification. Inspect `hostReceiptId`, the original archives and the authoritative producer. Keep divergent copies offline. |
+| `result_available` | The pinned host returned the original correlated result. On the authoritative controller, use the existing settlement action with that exact result. |
+| `original_signer_unavailable` | The original dispatch key can no longer issue the terminal evidence. Preserve the actual execution and result under their original identities. |
+| `verified_receipt` | The retained producer receipt verified against the recorded historical key. Archive the packet, receipt, and independently provisioned pin. |
+| `retained_receipt_unverified` | The local receipt ID and original evidence remain retained, but current verification fails. Use the original evidence for investigation and report the current verification outcome. |
+
+The admission journal records `prepared` with the reservation. The fresh dispatch can commit exactly one transition to `withheld` or `issuance_committed`. The latter establishes that the producer durably committed the signed permit before attempting delivery. It leaves host entry uncertain until the host is independently observed. Reconciliation exposes the complete permit’s SHA-256 commitment and verification outcome. It keeps the live challenge and reusable signing material private. Existing v1 packets remain readable with `admission: "unknown"`; upgrading preserves them without manufacturing an issuance record. The first new reservation installs the complete v2 journal transactionally. Partial or incompatible schema declines startup.
+
+For planned key rotation, stop fresh admissions and settle or preserve outstanding attempts first. Export the historical public pin by its exact `keyId` and independently update the consumer’s original pin with the authority’s recorded `validUntil` and `revokedAt`. Add the separately provisioned successor pin for future work. Completed receipts can verify within their original signing window after retirement. Revocation invalidates trust in signatures from that key, including earlier receipts. An outstanding attempt cannot use a successor to finish an original-key receipt. A key-specific pin inspection never creates a replacement key. Calling the original pin action without a key ID retains its current-key provisioning behavior. Bridge actions expose public lifecycle metadata; rotation and revocation remain functions of the controller authority key store.
+
+An offline backup can lack a newer producer or host record. Restore both stores to an isolated location and keep fresh admissions disabled during historical inspection. The absence of an issuance, result or receipt in a snapshot cannot establish continuity or authorize a retry. A live host already retaining a verified receipt prevents a restored producer from minting a second one. Use a verified pre-upgrade backup for a rollback with an older binary, and retain the authoritative upgraded stores for reconciliation.
+
+### Read the original execution’s events
+
+Use `coven.automations.psyche.events.v1` on the owner-local control socket. Supply the original adoption key and execution ID. The daemon invokes the installed, digest-pinned Psyche binary with its owner-provisioned configuration and the original signed packet. Psyche can return three observations in order: `reserved`, `result_available`, and `receipt_verified`. Receipt verification and settlement still use the existing signed terminal receipt.
+
+```sh
+jq -n --arg key "$ADOPTION_KEY" --arg execution "$EXECUTION_ID" '{action:"coven.automations.psyche.events.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key,executionId:$execution,limit:1,reset:false}' | action | jq -e '.result'
+```
+
+A limit from 1 to 8 bounds each normal read. The response includes the full acknowledged list in `observations`, its `checkpoint`, and `hasMore`. Repeating the request after a lost reply returns the accumulated prefix. Concurrent readers can receive `REVISION_CONFLICT` and resume with the same request. Coven verifies the stream identity, epoch, event types and sequence before committing progress in SQLite. No event contains the input text or artifact content.
+
+The pinned binary advertises the event page version through its existing host-count command. With an earlier digest-only binary the action returns `CAPABILITY_UNSUPPORTED` and its original digest operations remain available. The UTC day bounds cursor validity. After `CURSOR_EXPIRED`, repeat the request with `reset:true`. Reset rechecks the entire v1 prefix, deduplicates it against the retained checkpoint and refuses a host behind that checkpoint. The separately named optional checkpoint table lets an earlier digest bridge read its original attempts and receipts on rollback. Keep the newer binary for subscription access.
+
+### Propose or approve a protected step on the original digest pair
+
+The opt-in profile `coven.psyche.protected-step.v1` supports one operation, `record-fixture-marker`. The registered Psyche routine declares R3 `state.migrate`, capability `state.mutate`, and exactly one `evidence` scope naming its owner principal, its own automation ID and retention class `authority_evidence_90d`. A proposal-safe definition omits `authority.psycheRequest.parentAdoptionKey`. An executable definition sets `proposalSafe` to false and includes the original two-worker digest pair's adoption key. The worker chooses the local marker destination. The scope accepts no caller-selected path.
+
+Use the owner-local actions below with `profile: "coven.psyche.protected-step.v1"`. Each action name begins with `coven.automations.psyche.protected.` and ends with `.v1`.
+
+| Action | Additional inputs | Result |
+| --- | --- | --- |
+| `prepare` | `automationId`, `expectedRevision`, new `adoptionKey` | Returns the retained signed proposal or a signed pending request. A protected request requires the original pair's two worker results, the same project, workspace, owner and active familiar, and an unsettled parent. |
+| `approve` | Protected `adoptionKey`, original `approvalRef`, `scopeDigest`, `attemptId` | Consumes the single-use owner decision and submits the signed approval to the pinned worker. Success includes the independently observed applied marker and the original decision reference. Duplicate consent is refused. |
+| `lookup` | Protected `adoptionKey` | Returns the retained proposal, or the original request and the worker's matching pending or applied observation. |
+| `reconcile` | Protected `adoptionKey` | Checks the original worker record. If it is still pending and Coven already committed consent, it can deliver the exact retained approval within its original validity. A matching applied observation returns directly. |
+
+The producer commits the pending request before sending it. Repeat the same prepare command to recover a lost initial response. For a lost approval response, use lookup and then reconcile. Keep ambiguous producer and worker stores for investigation. A held parent can settle only after the worker confirms the exact approved decision and original attempt, graph, lane and step. The producer probes the installed host's protected profile and fresh admission before creating the pending request or consuming consent. The proposal retains a signed Familiar Contract historical-verification binding as identity evidence. The protected marker reuses the original signed embodiment. Neither operation issues a new dispatch-purpose familiar binding.
+
+The first successful protected operation installs a new, exactly fingerprinted SQLite schema generation. The previous Coven binary refuses that upgraded database on startup. For a downgrade, stop both processes, retain the authoritative upgraded databases and use matched pre-upgrade controller and worker backups in isolation with fresh admission disabled. Reopen the authoritative state with compatible binaries to reconcile outstanding work. Original digest and two-worker receipts remain readable by the upgraded binaries.
+
+The original pair receipt attests its two read-only worker results. To establish protected consent and its effect, retain a successful protected lookup whose worker reports `applied` with the same `decisionRef` that Coven derived from the signed, single-use owner approval. A restored producer that lacks the protected request or approval cannot establish this from an ordinary receipt, a worker count, or a pre-upgrade backup. Keep both stores from the same checkpoint and preserve any newer observations when reconciling.
+
+### Recover a protected pair after expiry or owner withdrawal
+
+Select `coven.psyche.protected-step.v2` on the executable routine’s `authority.psycheRequest` and its owner-local protected commands. Configure the installed Psyche worker with the protected-step extension and `[extensions."psyche.automation.protected-close.v1"] enabled=true`. Its `protected-count` reply must advertise `closeProfile: "coven.psyche.protected-close.v1"` before Coven creates a v2 request. Continue using v1 for proposals and existing v1 requests.
+
+The owner-local `coven.automations.psyche.protected.expire.v1` and `coven.automations.psyche.protected.withdraw.v1` actions take the same protected adoption key, approval reference, scope digest and attempt ID as approval. Expiry uses the signed deadline. Withdrawal checks the current owner’s original activation grant and definition revision. Both actions require the original pair and a pending worker record. They can recover with fresh admissions disabled. A successful response contains `status: "closed"`, the signed `packet`, and the worker’s confirmation of its digest, reason and closure time. Exact replay returns the same outcome across restart. Use `reconcile` if the host reply was lost.
+
+Before requesting a worker reservation, Coven durably retains the complete signed v2 approval, Threads consent and signed reservation. It rechecks the original deadline after the worker acknowledges the reservation and before it delivers the executable approval. A reserved step with unknown worker outcome stays held. Closing a never-approved step allows settlement of the original pair with its two read-only results. Its aggregate receipt includes a separately signed `protectedClosure` binding that receipt to the worker-confirmed closure digest. Preserve the receipt, signed closure and both stores for verification.
+
+Keep the authoritative journal under `protected-continuity-v1` alongside the Coven database. Fresh decisions require its positive enrollment for the original database file. A copied database can replay a committed closure with matching worker evidence. To roll back the binaries, preserve the current stores and journal, then open a matched pre-opt-in checkpoint in isolation. Restoring the entire machine, including a historical copy of the continuity journal at the same filesystem identity, lies outside the profile’s recovery guarantee.
