@@ -72,6 +72,153 @@ pub(super) fn missing_windows(
     Ok(missing)
 }
 
+// Candidate discovery only. Settlement must also check filesystem evidence,
+// validate both typed receipts and repeat the checks in its write transaction.
+fn audit_only_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTreeSet<String>> {
+    let mut statement = conn.prepare(
+        "SELECT o.proposal_id
+         FROM ward_audit o
+         JOIN ward_audit s ON s.proposal_id=o.proposal_id
+         JOIN store_meta m ON m.key='threads_window_durability_v1'
+         WHERE o.event_type='proposal_window_opened' AND o.decision='window-opened'
+           AND s.event_type='proposal_submitted' AND s.decision='staged:scheduled'
+           AND m.value=CAST(CAST(m.value AS INTEGER) AS TEXT)
+           AND CAST(m.value AS INTEGER)>=0
+           AND s.id>CAST(m.value AS INTEGER) AND o.id>s.id
+           AND o.familiar_id=s.familiar_id AND o.ward_hash=s.ward_hash
+           AND o.channel=s.channel AND o.files_touched=s.files_touched
+           AND o.submitted_at=s.submitted_at AND s.decided_at=s.submitted_at
+           AND julianday(o.decided_at)>=julianday(s.submitted_at)
+           AND o.approver IS NULL AND s.approver IS NULL
+           AND o.thread_id IS NULL AND s.thread_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM ward_audit x WHERE x.proposal_id=o.proposal_id
+                           AND x.id NOT IN (o.id,s.id))
+           AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)
+           AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations
+                           WHERE instr(token,o.proposal_id)>0)",
+    )?;
+    let ids = statement.query_map([], |row| row.get(0))?;
+    let mut candidates = ids.collect::<rusqlite::Result<_>>()?;
+    crate::ward_audit_census::exclude_observed_artifacts(home, &mut candidates)?;
+    Ok(candidates)
+}
+
+// Caller owns the write/audit lock. Recheck the inventory and both committed
+// receipts under the same durable write transaction as the typed close.
+pub(super) fn settle_due_orphans(home: &Path, conn: &rusqlite::Connection) -> Result<usize> {
+    if audit_only_candidates(home, conn)?.is_empty() {
+        return Ok(0);
+    }
+    crate::store::durable_transaction(conn, || {
+        let now = crate::threads_clock::now(home)?;
+        let mut completed = 0;
+        for id in audit_only_candidates(home, conn)? {
+            if settle_one_orphan(conn, &id, now)? {
+                completed += 1;
+            }
+        }
+        Ok(completed)
+    })
+}
+
+struct OrphanReceipts {
+    submission: String,
+    opening: String,
+    staged: String,
+    familiar: String,
+    hash: Vec<u8>,
+    targets: String,
+    channel: String,
+    tier: String,
+}
+
+fn settle_one_orphan(
+    conn: &rusqlite::Connection,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<bool> {
+    let OrphanReceipts { submission, opening, staged, familiar, hash, targets, channel, tier } = conn.query_row(
+        "SELECT s.detail,o.detail,s.submitted_at,s.familiar_id,s.ward_hash,s.files_touched,s.channel,s.tier
+         FROM ward_audit s JOIN ward_audit o ON o.proposal_id=s.proposal_id
+         WHERE s.proposal_id=?1 AND s.event_type='proposal_submitted' AND o.event_type='proposal_window_opened'",
+        [id], |row| Ok(OrphanReceipts {
+            submission: row.get(0)?,
+            opening: row.get(1)?,
+            staged: row.get(2)?,
+            familiar: row.get(3)?,
+            hash: row.get(4)?,
+            targets: row.get(5)?,
+            channel: row.get(6)?,
+            tier: row.get(7)?,
+        }),
+    )?;
+    let (Ok(receipt), Ok(actual), Ok(targets), Ok(staged)) = (
+        serde_json::from_str::<Value>(&submission),
+        serde_json::from_str::<Value>(&opening),
+        serde_json::from_str::<Vec<String>>(&targets),
+        time::OffsetDateTime::parse(&staged, &time::format_description::well_known::Rfc3339),
+    ) else {
+        return Ok(false);
+    };
+    let Ok(classification) = serde_json::from_value::<coven_threads_core::ProposalClassification>(
+        receipt["classification"].clone(),
+    ) else {
+        return Ok(false);
+    };
+    let Some(window) = classification.approval_path.veto_window() else {
+        return Ok(false);
+    };
+    let (Ok(deadline), Ok(earliest)) = (window.deadline(staged), window.earliest_close(staged))
+    else {
+        return Ok(false);
+    };
+    let expected = committed_opening_detail(&classification, deadline, earliest);
+    if now < deadline
+        || actual != serde_json::to_value(&expected)?
+        || receipt["veto_deadline"] != serde_json::to_value(deadline)?
+        || receipt["earliest_close"] != serde_json::to_value(earliest)?
+        || classification.proposal_id.0.to_string() != id
+        || classification.familiar_id != crate::threads_gate::familiar_weave_id(&familiar)
+        || hash.len() != 32
+        || !(1..=3).contains(&classification.path_tier_floor)
+        || tier != classification.path_tier_floor.to_string()
+        || channel != format!("{:?}", classification.channel).to_lowercase()
+        || targets.is_empty()
+        || !targets
+            .iter()
+            .map(String::as_str)
+            .eq(classification.affected_surfaces.iter().map(|s| s.as_str()))
+        || !receipt["windowReplayV1"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(false);
+    }
+    let close = coven_threads_core::ProposalWindowCloseAuditDetail {
+        reason: coven_threads_core::WindowCloseReason::RevalidationFailed,
+        replay_hash_matched: Some(false),
+        rationale: None,
+    };
+    append_proposal_decision_audit(
+        conn,
+        ProposalDecisionAudit {
+            event_type: coven_threads_core::AuditEventType::ProposalRejected,
+            proposal_id: id,
+            familiar_id: &familiar,
+            weave_hash: &hash,
+            approver: None,
+            files_touched: &targets,
+            decision: close.reason.tag(),
+            approval_rationale: None,
+            approval_path_label: &expected.approval_path_label,
+            window_close: Some(&close),
+            channel: classification.channel,
+        },
+        now,
+    )?;
+    Ok(true)
+}
+
 fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()> {
     use rusqlite::OptionalExtension;
     let row: Option<(Vec<u8>, String)> = conn.query_row(

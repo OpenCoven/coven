@@ -11673,7 +11673,7 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         .lock()
         .map_err(|_| anyhow::anyhow!("threads proposal scheduler lock is poisoned"))?;
     checkpoint(Phase::SchedulerPassLockAcquired);
-    let deferred = {
+    let (deferred, mut completed) = {
         checkpoint(Phase::SchedulerAuditLockWait);
         let _audit_guard = ward_write_audit_lock()
             .lock()
@@ -11682,13 +11682,15 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         let deferred = reconcile_scheduled_submission_reservations(coven_home)?;
         let conn = store::open_store(&store_path(coven_home))?;
         window_recovery::restore_for_review(coven_home, &conn, None)?;
-        deferred
+        (
+            deferred,
+            window_recovery::settle_due_orphans(coven_home, &conn)?,
+        )
     };
     checkpoint(Phase::SchedulerReconcileReady);
     let candidates = scheduler_candidate_batch(coven_home)?;
     checkpoint(Phase::SchedulerCandidatesReady);
     let last_cursor = candidates.last().map(|(name, _)| name.clone());
-    let mut completed = 0;
     let now = crate::threads_clock::now(coven_home)?;
     for (name, path) in candidates {
         if deferred.paths.contains(&path) {
@@ -12350,6 +12352,28 @@ fn ensure_proposal_window_opened_audit(
     )
 }
 
+fn committed_opening_detail(
+    classification: &coven_threads_core::ProposalClassification,
+    deadline: time::OffsetDateTime,
+    earliest_close: time::OffsetDateTime,
+) -> coven_threads_core::ProposalWindowAuditDetail {
+    coven_threads_core::ProposalWindowAuditDetail {
+        approval_path_label: classification.approval_path.display_label().to_string(),
+        deadline,
+        earliest_close,
+        evidence_replay_hash_hex: classification
+            .evidence_replay_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        affected_regions: classification
+            .affected_regions
+            .iter()
+            .map(|region| region.as_str().to_string())
+            .collect(),
+    }
+}
+
 fn ensure_proposal_window_opened_audit_with_conn(
     _coven_home: &Path,
     conn: &rusqlite::Connection,
@@ -12378,27 +12402,7 @@ fn ensure_proposal_window_opened_audit_with_conn(
         .iter()
         .map(|edit| edit.surface.as_str().to_string())
         .collect();
-    let detail = coven_threads_core::ProposalWindowAuditDetail {
-        approval_path_label: proposal
-            .classification()
-            .approval_path
-            .display_label()
-            .to_string(),
-        deadline,
-        earliest_close,
-        evidence_replay_hash_hex: proposal
-            .classification()
-            .evidence_replay_hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        affected_regions: proposal
-            .classification()
-            .affected_regions
-            .iter()
-            .map(|region| region.as_str().to_string())
-            .collect(),
-    };
+    let detail = committed_opening_detail(proposal.classification(), deadline, earliest_close);
     let detail = serde_json::to_string(&detail)?;
     let files_touched = serde_json::to_string(&targets)?;
     let submitted_at = pending
@@ -12885,23 +12889,8 @@ fn original_opened_window_proof(
         invalid_submission_authority(format!("original window time is invalid: {error}"))
     })?;
     let label = original.classification().approval_path.display_label();
-    let expected_detail = coven_threads_core::ProposalWindowAuditDetail {
-        approval_path_label: label.to_string(),
-        deadline,
-        earliest_close,
-        evidence_replay_hash_hex: original
-            .classification()
-            .evidence_replay_hash
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect(),
-        affected_regions: original
-            .classification()
-            .affected_regions
-            .iter()
-            .map(|region| region.as_str().to_string())
-            .collect(),
-    };
+    let expected_detail =
+        committed_opening_detail(original.classification(), deadline, earliest_close);
     let detail: Value = serde_json::from_str(&opened.detail).map_err(|error| {
         invalid_submission_authority(format!("original window detail is invalid: {error}"))
     })?;
