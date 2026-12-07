@@ -2,6 +2,7 @@
 summary: "Launch a harness session inside a project root."
 read_when:
   - Looking up run
+source_adjacent_reason: "Documents the coven run flags implemented in this repository, including the Coven Calls flags and the stream event they emit."
 title: "coven run"
 description: "Reference for coven run: one-shot harness execution that spawns a session, streams events, and records the result in the Coven ledger."
 ---
