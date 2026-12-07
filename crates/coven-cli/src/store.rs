@@ -5842,7 +5842,7 @@ END;
 
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -5861,7 +5861,7 @@ END;
         assert_legacy_ward_audit_row(&conn, None)?;
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -5903,6 +5903,147 @@ END;
             handle.join().expect("migrator thread panicked")?;
         }
         let conn = Connection::open(&path)?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        Ok(())
+    }
+
+    /// An exact v0.2.0 store holding the legacy row (id 7), as a daemon built
+    /// against coven-threads-core 0.2.0 leaves it.
+    fn exact_v020_store_with_legacy_row(path: &Path) -> Result<()> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(LEGACY_WARD_AUDIT_V013_SQL)?;
+        insert_legacy_ward_audit_row(&conn, None)?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_MIGRATION_V020_SQL)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_exact_v020_store_migrates_to_v030_without_losing_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+
+        let conn = open_store(&path)?;
+
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        drop(conn);
+        // Reopening an exact v0.3.0 store is a no-op, not a second migration.
+        let conn = open_store(&path)?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_concurrent_v020_migrators_converge_on_v030() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+
+        let connections = (0..2)
+            .map(|_| {
+                let conn = Connection::open(&path)?;
+                schema::configure_initializing_connection(&conn)?;
+                let state = schema::load_ward_audit_schema_state(&conn)?;
+                assert_eq!(
+                    state,
+                    coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020
+                );
+                Ok((conn, state))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles = connections
+            .into_iter()
+            .map(|(conn, state)| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    schema::apply_ward_audit_schema_state(&conn, &state)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().expect("migrator thread panicked")?;
+        }
+        let conn = Connection::open(&path)?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_stale_classification_is_reclassified_after_migration_error() -> Result<()> {
+        // Another process finished every migration between this process's
+        // classification and its migration: the guarded migration fails before
+        // any mutation, and reclassification finds exact v0.3.0.
+        for stale in [
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_LEGACY_V013,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        ] {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("coven.db");
+            exact_v020_store_with_legacy_row(&path)?;
+            drop(open_store(&path)?);
+            let conn = Connection::open(&path)?;
+            schema::configure_initializing_connection(&conn)?;
+
+            schema::apply_ward_audit_schema_state(&conn, stale)?;
+
+            assert!(conn.is_autocommit(), "a failed migration left a transaction open");
+            assert_legacy_ward_audit_row(&conn, None)?;
+            assert_ward_audit_schema_state(
+                &conn,
+                coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_v030_migration_error_on_a_v020_store_is_not_masked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        let conn = Connection::open(&path)?;
+        schema::configure_initializing_connection(&conn)?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        // Another writer holds the store, so the migration cannot begin.
+        let holder = Connection::open(&path)?;
+        holder.execute_batch("BEGIN IMMEDIATE")?;
+
+        let error = schema::apply_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        )
+        .expect_err("a migration that did not run must not report success");
+
+        assert!(
+            format!("{error:#}").contains("ward_audit"),
+            "unexpected error: {error:#}"
+        );
+        holder.execute_batch("ROLLBACK")?;
+        drop(holder);
+        assert!(conn.is_autocommit());
         assert_legacy_ward_audit_row(&conn, None)?;
         assert_ward_audit_schema_state(
             &conn,
@@ -5954,7 +6095,7 @@ END;
 
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -5969,7 +6110,7 @@ END;
 
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -6774,7 +6915,7 @@ END;
         );
         assert_ward_audit_schema_state(
             &recovered,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -6814,7 +6955,7 @@ END;
         assert!(list_sessions(&conn)?.is_empty());
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }

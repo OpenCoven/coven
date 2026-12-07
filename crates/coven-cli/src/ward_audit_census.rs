@@ -483,7 +483,7 @@ fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use coven_threads_core::{ProposalWindowAuditDetail, WARD_AUDIT_SCHEMA_SQL};
     use rusqlite::params;
@@ -1090,6 +1090,139 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Seed a held window through the 0.3.0 store guards: a scheduled
+    /// submission receipt, its opening (deadline `deadline`) and, when
+    /// `intent`, the daemon's apply intent row. No trigger is disabled.
+    pub(crate) fn seed_held_window(
+        conn: &Connection,
+        intent: bool,
+        deadline: OffsetDateTime,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let staged = OffsetDateTime::parse("2026-09-13T00:00:00Z", &Rfc3339)?;
+        let opening = serde_json::to_string(&ProposalWindowAuditDetail {
+            approval_path_label: "familiar_review".to_owned(),
+            deadline,
+            earliest_close: staged + time::Duration::minutes(1),
+            evidence_replay_hash_hex: "00".repeat(32),
+            affected_regions: Vec::new(),
+        })?;
+        let insert = |event: &str, decision: &str, detail: Option<String>| -> Result<()> {
+            conn.execute(
+                "INSERT INTO ward_audit (
+                    event_type, proposal_id, familiar_id, ward_hash, decision,
+                    detail, files_touched, channel, submitted_at, decided_at
+                 ) VALUES (?1, ?2, 'sage', ?3, ?4, ?5, '[\"reviewed/skill.md\"]',
+                           'mutation', '2026-09-13T00:00:00Z', '2026-09-13T00:00:00Z')",
+                params![event, id, vec![0_u8; 32], decision, detail],
+            )?;
+            Ok(())
+        };
+        insert(AuditEventType::ProposalSubmitted.tag(), "staged:scheduled", None)?;
+        insert(AuditEventType::ProposalWindowOpened.tag(), "window-opened", Some(opening))?;
+        if intent {
+            insert(
+                AuditEventType::ValidationVerdict.tag(),
+                "proposal-apply-intent",
+                Some("{}".to_owned()),
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// A held interrupted-apply window and the owner's outcome-unknown close,
+    /// inserted through the owner-attestation trigger like any other row.
+    pub(crate) fn seed_owner_outcome_unresolved(conn: &Connection) -> Result<(String, i64)> {
+        seed_owner_outcome_unresolved_with(conn, true)
+    }
+
+    /// As above; without an intent the close attests pre-marker history.
+    pub(crate) fn seed_owner_outcome_unresolved_with(
+        conn: &Connection,
+        intent: bool,
+    ) -> Result<(String, i64)> {
+        use coven_threads_core::{
+            AttestationMethod, OwnerAttestation, OwnerAttestedCloseAuditDetail,
+            UnresolvedEligibility,
+        };
+        let deadline = OffsetDateTime::parse("2026-09-13T00:05:00Z", &Rfc3339)?;
+        let id = seed_held_window(conn, intent, deadline)?;
+        let owner = WriterId::new("owner:local-ipc");
+        let attestation = OwnerAttestation::new(
+            ProposalId(Uuid::parse_str(&id)?),
+            owner.clone(),
+            AttestationMethod::OwnerCommand,
+            "ab".repeat(32),
+            "00".repeat(32),
+            if intent {
+                UnresolvedEligibility::InterruptedApply
+            } else {
+                UnresolvedEligibility::PreMarkerHistory
+            },
+            intent,
+            false,
+            OffsetDateTime::parse("2026-09-13T00:00:00Z", &Rfc3339)?,
+            (!intent).then_some(i64::from(i32::MAX)),
+        );
+        let detail = serde_json::to_string(&OwnerAttestedCloseAuditDetail::new(
+            attestation,
+            "The owner cannot tell whether the write happened.".to_owned(),
+        ))?;
+        conn.execute(
+            "INSERT INTO ward_audit (
+                event_type, proposal_id, familiar_id, ward_hash, decision,
+                approver, detail, files_touched, channel, submitted_at, decided_at
+             ) VALUES (?1, ?2, 'sage', ?3, ?4, ?5, ?6, '[\"reviewed/skill.md\"]',
+                       'mutation', '2026-09-13T00:06:00Z', '2026-09-13T00:06:00Z')",
+            params![
+                AuditEventType::ProposalOutcomeUnresolved.tag(),
+                id,
+                vec![0_u8; 32],
+                WindowCloseReason::RecoveryUnresolved.tag(),
+                owner.as_str(),
+                detail
+            ],
+        )?;
+        Ok((id, conn.last_insert_rowid()))
+    }
+
+    #[test]
+    fn owner_outcome_unresolved_close_is_a_typed_terminal() -> Result<()> {
+        let (home, conn) = store()?;
+        let (id, close) = seed_owner_outcome_unresolved(&conn)?;
+
+        let report = load(home.path(), 100)?;
+
+        assert_eq!(report.windows.len(), 1, "{report:?}");
+        let window = &report.windows[0];
+        assert_eq!(window.proposal_id, Some(Uuid::parse_str(&id)?));
+        assert!(
+            matches!(window.classification, Classification::TypedTerminalRecorded),
+            "{report:?}"
+        );
+        assert_eq!(window.terminal_rows, vec![close]);
+        assert_eq!(window.close_reason, Some(WindowCloseReason::RecoveryUnresolved));
+        assert_eq!(report.unresolved_histories, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn census_reads_an_exact_v020_store_without_migrating_it() -> Result<()> {
+        // A store last opened by a 0.2.x daemon is still inventoried read-only.
+        let home = tempfile::tempdir()?;
+        let conn = Connection::open(home.path().join(crate::STORE_FILE_NAME))?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_V020_SQL)?;
+        let id = Uuid::new_v4().to_string();
+        append(&conn, &id, "proposal_window_opened", Some(&opening()?), "sage")?;
+
+        let report = load(home.path(), 100)?;
+
+        assert_eq!(report.windows.len(), 1, "{report:?}");
+        let state: String = conn.query_row(WARD_AUDIT_SCHEMA_STATE_SQL, [], |row| row.get(0))?;
+        assert_eq!(state, coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020);
         Ok(())
     }
 
