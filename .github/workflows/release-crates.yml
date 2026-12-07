@@ -60,7 +60,11 @@ jobs:
         run: |
           set -euo pipefail
           tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if ! printf '%s' "$tag" | grep -Eq '^coven-client-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+          # Match the whole tag in Bash. A pipe into `grep -q` is a race under
+          # `pipefail` (ShellCheck SC2337), and grep would accept any one
+          # matching line of a multi-line input.
+          tag_pattern='^coven-client-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$tag" =~ $tag_pattern ]]; then
             echo "::error::Tag '$tag' is not a coven-client-v<major>.<minor>.<patch> tag."
             exit 1
           fi
