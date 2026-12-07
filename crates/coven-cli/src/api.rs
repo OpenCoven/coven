@@ -1354,14 +1354,30 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 ),
             }
         }
-        // Coven Calls delegation ledger
+        // Coven Calls delegation ledger. A `running` record is checked
+        // against its callee session on every read; nothing is written.
         ("GET", "/coven-calls") => {
-            let calls = crate::coven_calls::load_calls(coven_home)?;
+            let session_id = query.and_then(|q| decoded_query_param(q, "sessionId"));
+            let familiar_id = query.and_then(|q| decoded_query_param(q, "familiarId"));
+            let conn = store::open_store(&store_path(coven_home))?;
+            let calls = crate::coven_calls::report_calls(
+                coven_home,
+                &conn,
+                crate::coven_calls::CallFilter {
+                    session_id: session_id.as_deref(),
+                    familiar_id: familiar_id.as_deref(),
+                },
+            )?;
             json_response(200, &serde_json::json!({ "ok": true, "calls": calls }))
         }
         ("GET", path) if path.starts_with("/coven-calls/") => {
             let call_id = path.trim_start_matches("/coven-calls/");
-            let calls = crate::coven_calls::load_calls(coven_home)?;
+            let conn = store::open_store(&store_path(coven_home))?;
+            let calls = crate::coven_calls::report_calls(
+                coven_home,
+                &conn,
+                crate::coven_calls::CallFilter::default(),
+            )?;
             match calls.into_iter().find(|c| c.id == call_id) {
                 Some(call) => json_response(200, &serde_json::json!({ "ok": true, "call": call })),
                 None => api_error(
@@ -3873,6 +3889,7 @@ fn complete_external_session(
                 exit_code,
                 &current_timestamp(),
             )?;
+            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
             let updated = store::get_session(&conn, session_id)?.expect("session vanished");
             json_response(200, &updated)
         }
@@ -4913,7 +4930,10 @@ fn kill_session(
         },
         &mut action,
     ) {
-        Ok(()) => json_response(202, &json!({ "ok": true, "accepted": true })),
+        Ok(()) => {
+            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
+            json_response(202, &json!({ "ok": true, "accepted": true }))
+        }
         // Same structured-error pattern as the launch + input handlers: a
         // runtime kill failure (libc::kill returning EPERM, etc.) must
         // become a 500 response, not an Err that brings down the daemon.
@@ -15762,6 +15782,10 @@ pub(crate) mod tests {
     pub(super) mod output_auto_cases {
         use super::*;
         include!("api_output_auto_tests.rs");
+    }
+    mod coven_calls_cases {
+        use super::*;
+        include!("api_coven_calls_tests.rs");
     }
     use super::*;
     use crate::api_routes::{COVEN_API_ROUTE_VERSION, SUPPORTED_API_ROUTE_VERSIONS};

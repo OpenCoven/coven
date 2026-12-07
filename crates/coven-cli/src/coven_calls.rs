@@ -1,9 +1,16 @@
 // coven_calls.rs — daemon-side writer for the Coven Calls delegation log.
 //
-// Every time one familiar dispatches a task through the Cast interface,
-// `emit_running` appends a record to `~/.coven/cave-coven-calls.json`.
-// When the callee session reaches a terminal state, `emit_terminal` patches
-// the same record with the final status and `endedAt` timestamp.
+// Every time one familiar dispatches a task to another, `emit_running`
+// appends a record to `~/.coven/cave-coven-calls.json`. When the callee
+// session ends, `settle_session` closes the record by `sessionId` with the
+// session's outcome, `endedAt` and the result. The interactive chat closes
+// its own records by call id with `emit_terminal`. A closed record is never
+// rewritten.
+//
+// A session can end without anyone settling its call (a killed launcher, a
+// record written by an older Coven). `report_calls` therefore derives the
+// status a reader is shown from the session itself and never repairs the
+// file: see `docs/API-CONTRACT.md`, "Coven Calls".
 //
 // The coven-cave Next.js app reads this file via `GET /api/v1/coven-calls`
 // and renders it in the Coven Calls graph view (Delegations tab).
@@ -22,12 +29,15 @@
 //         "createdAt": "<ISO 8601>",
 //         "endedAt": "<ISO 8601>",      // only on terminal records
 //         "sessionId": "<uuid>",         // optional callee session linkback
-//         "artifact": "<string>"         // optional return value / summary
+//         "parentSessionId": "<uuid>",   // optional caller session
+//         "artifact": "<string>",        // the callee's final assistant text
+//         "artifactTruncated": true      // only when `artifact` was cut
 //       }
 //     ]
 //   }
 //
-// Writes are atomic: tmp file in the same directory + `fs::rename`.
+// Writes are atomic (tmp file in the same directory + `fs::rename`) and
+// serialized across threads and processes by a lock file beside the ledger.
 
 use crate::timestamp::Rfc3339;
 use std::fs;
@@ -43,9 +53,25 @@ use uuid::Uuid;
 
 pub const CALLS_FILE: &str = "cave-coven-calls.json";
 const CALLS_TMP_FILE: &str = ".cave-coven-calls.json.tmp";
+const CALLS_LOCK_FILE: &str = ".cave-coven-calls.lock";
+
+/// `statusSource` of a status derived from the callee session at read time.
+const STATUS_SOURCE_SESSION: &str = "session";
+
+/// Longest wait for another writer of the ledger.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Newest output events read when looking for a session's final reply.
+const ARTIFACT_SCAN_MAX_EVENTS: usize = 256;
+/// Stored payload bytes read when looking for a session's final reply.
+const ARTIFACT_SCAN_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Maximum length of the `request` field (characters, not bytes).
 const MAX_REQUEST_CHARS: usize = 300;
+
+/// Maximum size of the `artifact` field, in UTF-8 bytes.
+pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -57,6 +83,9 @@ pub enum CovenCallStatus {
     Completed,
     Failed,
     Cancelled,
+    /// Reported, never stored: the ledger says `running` but the callee
+    /// session cannot say how the call ended.
+    Unknown,
 }
 
 impl CovenCallStatus {
@@ -66,6 +95,23 @@ impl CovenCallStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// The final outcome of a call whose callee session is in
+    /// `session_status`, or `None` while the session has none.
+    ///
+    /// `idle` is a finished turn of a conversation that can take another.
+    /// `orphaned` is not final: a late exit still overwrites it with the
+    /// harness's real result, and daemon startup orphans every `running`
+    /// row, including a live `coven run`.
+    fn of_ended_session(session_status: &str) -> Option<Self> {
+        match session_status {
+            "completed" | "idle" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "killed" | "cancelled" => Some(Self::Cancelled),
+            _ => None,
         }
     }
 }
@@ -87,6 +133,16 @@ pub struct CovenCallRecord {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<String>,
+    /// `true` when `artifact` was cut at [`MAX_ARTIFACT_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_truncated: Option<bool>,
+    /// The caller's own session, when the launcher named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// Report-only: `"session"` when `status` was derived from the callee
+    /// session at read time instead of read from the ledger. Never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub status_source: Option<String>,
 }
 
 /// Top-level calls file wrapper.
@@ -122,7 +178,20 @@ pub fn emit_running(
     request: &str,
     session_id: Option<&str>,
 ) -> Result<String> {
+    emit_running_from(coven_home, caller_id, callee_id, request, session_id, None)
+}
+
+/// [`emit_running`] for a launcher that names the caller's own session.
+pub fn emit_running_from(
+    coven_home: &Path,
+    caller_id: &str,
+    callee_id: &str,
+    request: &str,
+    session_id: Option<&str>,
+    parent_session_id: Option<&str>,
+) -> Result<String> {
     let path = calls_path(coven_home);
+    let _writing = lock_ledger(coven_home)?;
     let mut file = load_file(&path)?;
 
     let id = Uuid::new_v4().to_string();
@@ -136,6 +205,9 @@ pub fn emit_running(
         ended_at: None,
         session_id: session_id.map(str::to_string),
         artifact: None,
+        artifact_truncated: None,
+        parent_session_id: parent_session_id.map(str::to_string),
+        status_source: None,
     };
 
     file.calls.push(record);
@@ -143,8 +215,9 @@ pub fn emit_running(
     Ok(id)
 }
 
-/// Patch an existing record to a terminal status (`completed`, `failed`,
-/// or `cancelled`). Sets `endedAt` and optionally `artifact`.
+/// Close an existing record with a final status (`completed`, `failed` or
+/// `cancelled`), `endedAt` and optionally `artifact`. A record that is
+/// already closed is left as it is.
 ///
 /// Returns an error if no record with `call_id` exists.
 pub fn emit_terminal(
@@ -155,6 +228,7 @@ pub fn emit_terminal(
     artifact: Option<&str>,
 ) -> Result<()> {
     let path = calls_path(coven_home);
+    let _writing = lock_ledger(coven_home)?;
     let mut file = load_file(&path)?;
 
     let record = file
@@ -163,14 +237,132 @@ pub fn emit_terminal(
         .find(|c| c.id == call_id)
         .ok_or_else(|| anyhow::anyhow!("coven call not found: {call_id}"))?;
 
-    record.status = status.as_str().to_string();
-    record.ended_at = Some(ended_at.to_string());
-    if let Some(a) = artifact {
-        record.artifact = Some(a.to_string());
+    if close(record, status, ended_at, artifact) {
+        save_file(&path, &file)?;
     }
-
-    save_file(&path, &file)?;
     Ok(())
+}
+
+/// Close the `running` call of a session that has ended: its status becomes
+/// the session's outcome, `endedAt` the time the session ended, and
+/// `artifact` the result. `artifact` is the result when the launcher already
+/// holds it; otherwise it is read from the session's stored output. Returns
+/// whether a record changed.
+///
+/// Nothing changes while the session is live, orphaned or not in the store,
+/// when it has no call, or when its call is already closed. Every path that
+/// ends a session can therefore call this without checking first.
+pub fn settle_session(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+) -> Result<bool> {
+    let path = calls_path(coven_home);
+    // Most sessions have no call: decide that without taking the lock.
+    if !path.exists() {
+        return Ok(false);
+    }
+    let Some(session) = crate::store::get_session(conn, session_id)? else {
+        return Ok(false);
+    };
+    let Some(status) = CovenCallStatus::of_ended_session(&session.status) else {
+        return Ok(false);
+    };
+    let is_open_call_of_session =
+        |call: &CovenCallRecord| call.session_id.as_deref() == Some(session_id) && is_running(call);
+    if !load_file(&path)?.calls.iter().any(is_open_call_of_session) {
+        return Ok(false);
+    }
+    // Read the result before taking the lock, so no writer waits on it.
+    let read;
+    let artifact = match artifact {
+        Some(artifact) => Some(artifact),
+        None => {
+            read = final_assistant_text(conn, session_id)?;
+            read.as_deref()
+        }
+    };
+
+    let _writing = lock_ledger(coven_home)?;
+    let mut file = load_file(&path)?;
+    let mut changed = false;
+    for call in file
+        .calls
+        .iter_mut()
+        .filter(|call| is_open_call_of_session(call))
+    {
+        changed |= close(call, status, &session.updated_at, artifact);
+    }
+    if changed {
+        save_file(&path, &file)?;
+    }
+    Ok(changed)
+}
+
+/// [`settle_session`] for a path that must not fail because the ledger
+/// could not be written: the session has already ended.
+pub fn settle_session_or_warn(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+) {
+    if let Err(error) = settle_session(coven_home, conn, session_id, artifact) {
+        eprintln!(
+            "[coven-calls] warn: failed to close the call of session {session_id}: {error:#}"
+        );
+    }
+}
+
+/// The calls a reader is shown, oldest first.
+///
+/// A record the ledger still says is `running` is checked against its callee
+/// session, and nothing is written:
+/// - the session ended: the call reports that outcome and when it ended;
+/// - the session is `orphaned` or not in the store: the call reports
+///   `unknown`, because nothing can say how it ended;
+/// - the session is live, or the record names no session: as recorded.
+///
+/// A status derived this way carries `statusSource: "session"`.
+pub fn report_calls(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    filter: CallFilter<'_>,
+) -> Result<Vec<CovenCallRecord>> {
+    let mut calls = load_calls(coven_home)?;
+    calls.retain(|call| filter.matches(call));
+    for call in calls.iter_mut().filter(|call| is_running(call)) {
+        let Some(session_id) = call.session_id.as_deref() else {
+            continue;
+        };
+        let session = crate::store::get_session(conn, session_id)?;
+        let derived = match session.as_ref().map(|session| session.status.as_str()) {
+            Some("created" | "running") => continue,
+            Some(status) => CovenCallStatus::of_ended_session(status),
+            None => None,
+        };
+        call.status = derived
+            .unwrap_or(CovenCallStatus::Unknown)
+            .as_str()
+            .to_string();
+        call.ended_at = derived.and(session).map(|session| session.updated_at);
+        call.status_source = Some(STATUS_SOURCE_SESSION.to_string());
+    }
+    Ok(calls)
+}
+
+/// Cut `text` to at most [`MAX_ARTIFACT_BYTES`] bytes on a character
+/// boundary. Returns the text and whether it was cut.
+pub(crate) fn cap_artifact(text: &str) -> (String, bool) {
+    if text.len() <= MAX_ARTIFACT_BYTES {
+        return (text.to_string(), false);
+    }
+    let mut end = MAX_ARTIFACT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
 }
 
 /// Load all call records, returning an empty vec when the file doesn't exist.
@@ -179,10 +371,170 @@ pub fn load_calls(coven_home: &Path) -> Result<Vec<CovenCallRecord>> {
     Ok(load_file(&path)?.calls)
 }
 
+/// Which calls a read returns. Empty means all of them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallFilter<'a> {
+    /// Only the call whose callee session is this id.
+    pub session_id: Option<&'a str>,
+    /// Only calls this familiar made or received.
+    pub familiar_id: Option<&'a str>,
+}
+
+impl CallFilter<'_> {
+    fn matches(&self, call: &CovenCallRecord) -> bool {
+        self.session_id
+            .is_none_or(|id| call.session_id.as_deref() == Some(id))
+            && self
+                .familiar_id
+                .is_none_or(|id| call.caller_familiar_id == id || call.callee_familiar_id == id)
+    }
+}
+
 // ── Private helpers ───────────────────────────────────────────────────────────
 
 pub(crate) fn calls_path(coven_home: &Path) -> PathBuf {
     coven_home.join(CALLS_FILE)
+}
+
+fn is_running(call: &CovenCallRecord) -> bool {
+    call.status == CovenCallStatus::Running.as_str()
+}
+
+/// Close `call` unless it is already closed. Returns whether it changed.
+fn close(
+    call: &mut CovenCallRecord,
+    status: CovenCallStatus,
+    ended_at: &str,
+    artifact: Option<&str>,
+) -> bool {
+    if !is_running(call) {
+        return false;
+    }
+    call.status = status.as_str().to_string();
+    call.ended_at = Some(ended_at.to_string());
+    if let Some(artifact) = artifact {
+        let (artifact, truncated) = cap_artifact(artifact);
+        call.artifact = Some(artifact);
+        call.artifact_truncated = truncated.then_some(true);
+    }
+    true
+}
+
+/// Held for one read-modify-write of the ledger. Released when dropped.
+struct LedgerLock(fs::File);
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn lock_ledger(coven_home: &Path) -> Result<LedgerLock> {
+    if !coven_home.is_dir() {
+        crate::durable_fs::create_dir_all(coven_home)
+            .with_context(|| format!("failed to create dir {}", coven_home.display()))?;
+    }
+    let path = coven_home.join(CALLS_LOCK_FILE);
+    let file = crate::state_lock::open_lock_file(&path)?;
+    // A holder keeps the lock for one small read-modify-write. The wait is
+    // bounded so a stopped holder cannot stall the daemon's event writer,
+    // which closes calls on its own thread.
+    let waiting_since = std::time::Instant::now();
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(LedgerLock(file)),
+            Err(error) if crate::state_lock::is_lock_contended(&error) => {
+                if waiting_since.elapsed() >= LOCK_WAIT {
+                    anyhow::bail!(
+                        "the Coven Calls ledger stayed locked for {:?}: {}",
+                        waiting_since.elapsed(),
+                        path.display()
+                    );
+                }
+                std::thread::sleep(LOCK_RETRY);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to lock {}", path.display()))
+            }
+        }
+    }
+}
+
+/// The text a session's harness last reported as its reply: the newest
+/// `result` frame's `result`, or else the text of the newest top-level
+/// `assistant` frame. `None` when the stored output holds neither, as with a
+/// harness that prints plain text.
+///
+/// Only the newest output within a fixed budget is read, so a reply older
+/// than that reads as absent rather than stale.
+fn final_assistant_text(conn: &rusqlite::Connection, session_id: &str) -> Result<Option<String>> {
+    // Identities and sizes only; payloads load one row at a time below.
+    let mut statement = conn.prepare(
+        "SELECT rowid, octet_length(payload_json) FROM events
+         WHERE session_id = ?1 AND kind = 'output' ORDER BY rowid DESC",
+    )?;
+    let mut rows = statement.query([session_id])?;
+    let mut window = Vec::new();
+    let mut bytes = ARTIFACT_SCAN_MAX_BYTES;
+    while let Some(row) = rows.next()? {
+        let size = u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default();
+        if window.len() == ARTIFACT_SCAN_MAX_EVENTS || size > bytes {
+            break;
+        }
+        bytes -= size;
+        window.push(row.get::<_, i64>(0)?);
+    }
+    drop(rows);
+
+    let mut lines = crate::main_session_transcript::OutputLines::default();
+    let mut result = None;
+    let mut assistant = None;
+    for seq in window.into_iter().rev() {
+        let payload = crate::main_session_transcript::event_payload(conn, seq)?;
+        for line in lines.feed(&payload) {
+            match reply(&line) {
+                Some(Reply::Result(text)) => result = Some(text),
+                Some(Reply::Assistant(text)) => {
+                    // A reply after the last result belongs to a later turn.
+                    result = None;
+                    assistant = Some(text);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(result.or(assistant))
+}
+
+enum Reply {
+    Result(String),
+    Assistant(String),
+}
+
+fn reply(line: &str) -> Option<Reply> {
+    let frame: serde_json::Value = serde_json::from_str(line).ok()?;
+    let text = match frame.get("type")?.as_str()? {
+        "result" => Reply::Result(frame.get("result")?.as_str()?.to_string()),
+        // A subagent's frame describes another conversation.
+        "assistant"
+            if frame
+                .get("parent_tool_use_id")
+                .is_none_or(serde_json::Value::is_null) =>
+        {
+            let blocks = frame.get("message")?.get("content")?.as_array()?;
+            let text: Vec<&str> = blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(|kind| kind.as_str()) == Some("text"))
+                .filter_map(|block| block.get("text")?.as_str())
+                .collect();
+            Reply::Assistant(text.join(""))
+        }
+        _ => return None,
+    };
+    match &text {
+        Reply::Result(text) | Reply::Assistant(text) if text.trim().is_empty() => None,
+        _ => Some(text),
+    }
 }
 
 fn load_file(path: &Path) -> Result<CovenCallsFile> {
@@ -322,5 +674,501 @@ mod tests {
             req.chars().count()
         );
         assert!(req.ends_with('…'));
+    }
+    // ── Lifecycle (#1914) ────────────────────────────────────────────────────
+
+    const STARTED: &str = "2026-12-06T10:00:00.000Z";
+    const ENDED: &str = "2026-12-06T10:05:00.000Z";
+
+    struct Home {
+        dir: tempfile::TempDir,
+        conn: rusqlite::Connection,
+    }
+
+    impl Home {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = crate::store::open_store(&crate::api::store_path(dir.path())).unwrap();
+            Self { dir, conn }
+        }
+
+        fn path(&self) -> &Path {
+            self.dir.path()
+        }
+
+        /// A callee session in `status`, last updated at [`ENDED`].
+        fn session(&self, id: &str, status: &str) {
+            let mut record = crate::session_launch::new_session_record(
+                crate::session_launch::NewSessionParams {
+                    id: id.to_string(),
+                    project_root: "/tmp/project".to_string(),
+                    harness: "claude".to_string(),
+                    title: "callee".to_string(),
+                    status: status.to_string(),
+                    now: STARTED.to_string(),
+                    conversation_id: None,
+                    familiar_id: Some("sage".to_string()),
+                    execution_binding: None,
+                    labels: Vec::new(),
+                    visibility: None,
+                },
+            );
+            record.updated_at = ENDED.to_string();
+            crate::store::insert_session(&self.conn, &record).unwrap();
+        }
+
+        fn set_status(&self, id: &str, status: &str, at: &str) {
+            crate::store::update_session_status(&self.conn, id, status, None, at).unwrap();
+        }
+
+        /// One stored chunk of the session's stdout.
+        fn output(&self, session: &str, data: &str) {
+            crate::store::insert_event_with_privacy(
+                &self.conn,
+                self.path(),
+                &crate::store::EventRecord {
+                    seq: 0,
+                    id: Uuid::new_v4().to_string(),
+                    session_id: session.to_string(),
+                    kind: "output".to_string(),
+                    payload_json: serde_json::json!({ "data": data }).to_string(),
+                    created_at: ENDED.to_string(),
+                },
+            )
+            .unwrap();
+        }
+
+        fn call(&self, session: &str) -> String {
+            emit_running(self.path(), "nova", "sage", "Research this", Some(session)).unwrap()
+        }
+
+        fn stored(&self, call_id: &str) -> CovenCallRecord {
+            load_calls(self.path())
+                .unwrap()
+                .into_iter()
+                .find(|call| call.id == call_id)
+                .expect("call is in the ledger")
+        }
+
+        fn reported(&self, filter: CallFilter<'_>) -> Vec<CovenCallRecord> {
+            report_calls(self.path(), &self.conn, filter).unwrap()
+        }
+
+        fn reported_one(&self, call_id: &str) -> CovenCallRecord {
+            self.reported(CallFilter::default())
+                .into_iter()
+                .find(|call| call.id == call_id)
+                .expect("call is reported")
+        }
+    }
+
+    fn assistant_frame(text: &str) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": text }] },
+        })
+        .to_string()
+            + "\n"
+    }
+
+    #[test]
+    fn settling_closes_the_call_with_the_outcome_of_each_way_a_session_ends() {
+        for (session_status, call_status) in [
+            ("completed", "completed"),
+            ("idle", "completed"),
+            ("failed", "failed"),
+            ("killed", "cancelled"),
+            ("cancelled", "cancelled"),
+        ] {
+            let home = Home::new();
+            home.session("sess-1", session_status);
+            let call_id = home.call("sess-1");
+
+            let changed = settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+            let call = home.stored(&call_id);
+            assert!(changed, "session `{session_status}` must close its call");
+            assert_eq!(call.status, call_status, "session `{session_status}`");
+            assert_eq!(
+                call.ended_at.as_deref(),
+                Some(ENDED),
+                "session `{session_status}`: the call ends when its session did"
+            );
+        }
+    }
+
+    #[test]
+    fn settling_leaves_the_call_running_while_the_session_has_no_final_outcome() {
+        // `orphaned` is not final: a late exit still overwrites it with the
+        // harness's real result, and daemon startup orphans live `coven run`
+        // sessions.
+        for session_status in ["created", "running", "orphaned"] {
+            let home = Home::new();
+            home.session("sess-1", session_status);
+            let call_id = home.call("sess-1");
+
+            let changed = settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+            let call = home.stored(&call_id);
+            assert!(
+                !changed,
+                "session `{session_status}` must not close its call"
+            );
+            assert_eq!(call.status, "running", "session `{session_status}`");
+            assert!(call.ended_at.is_none(), "session `{session_status}`");
+        }
+    }
+
+    #[test]
+    fn settling_a_session_that_is_not_in_the_store_changes_nothing() {
+        let home = Home::new();
+        let call_id = home.call("sess-gone");
+
+        let changed = settle_session(home.path(), &home.conn, "sess-gone", None).unwrap();
+
+        assert!(!changed);
+        assert_eq!(home.stored(&call_id).status, "running");
+    }
+
+    #[test]
+    fn a_closed_call_is_never_rewritten() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        assert!(settle_session(home.path(), &home.conn, "sess-1", Some("first result")).unwrap());
+
+        // The session row changes afterwards; the call must not follow it.
+        home.set_status("sess-1", "failed", "2026-12-06T11:00:00.000Z");
+        let changed = settle_session(home.path(), &home.conn, "sess-1", Some("second")).unwrap();
+        emit_terminal(
+            home.path(),
+            &call_id,
+            CovenCallStatus::Cancelled,
+            "2026-12-06T12:00:00.000Z",
+            Some("third"),
+        )
+        .unwrap();
+
+        let call = home.stored(&call_id);
+        assert!(!changed, "a second settle reports no change");
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.ended_at.as_deref(), Some(ENDED));
+        assert_eq!(call.artifact.as_deref(), Some("first result"));
+    }
+
+    #[test]
+    fn settling_closes_only_the_call_of_that_session() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        home.session("sess-2", "completed");
+        let first = home.call("sess-1");
+        let second = home.call("sess-2");
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(home.stored(&first).status, "completed");
+        assert_eq!(home.stored(&second).status, "running");
+    }
+
+    #[test]
+    fn the_artifact_is_the_sessions_final_assistant_text() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        // One line split across two stored chunks, then the final reply.
+        let early = assistant_frame("Looking into it.");
+        let (head, tail) = early.split_at(20);
+        home.output("sess-1", head);
+        home.output("sess-1", tail);
+        home.output("sess-1", &assistant_frame("The answer is 42."));
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        let call = home.stored(&call_id);
+        assert_eq!(call.artifact.as_deref(), Some("The answer is 42."));
+        assert_eq!(call.artifact_truncated, None);
+    }
+
+    #[test]
+    fn a_result_frame_is_preferred_over_the_last_assistant_frame() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &assistant_frame("Part one."));
+        home.output(
+            "sess-1",
+            &(serde_json::json!({ "type": "result", "subtype": "success", "result": "Whole reply." })
+                .to_string()
+                + "\n"),
+        );
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("Whole reply.")
+        );
+    }
+
+    #[test]
+    fn a_subagents_text_is_not_the_sessions_result() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &assistant_frame("The parent's reply."));
+        home.output(
+            "sess-1",
+            &(serde_json::json!({
+                "type": "assistant",
+                "parent_tool_use_id": "toolu_1",
+                "message": { "content": [{ "type": "text", "text": "A subagent's note." }] },
+            })
+            .to_string()
+                + "\n"),
+        );
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("The parent's reply.")
+        );
+    }
+
+    #[test]
+    fn a_session_that_reported_no_assistant_text_leaves_the_artifact_absent() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", "plain terminal output, not a protocol frame\n");
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        let call = home.stored(&call_id);
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.artifact, None);
+    }
+
+    #[test]
+    fn a_result_the_launcher_already_holds_is_used_as_the_artifact() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+
+        settle_session(
+            home.path(),
+            &home.conn,
+            "sess-1",
+            Some("Handed back directly."),
+        )
+        .unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("Handed back directly.")
+        );
+    }
+
+    #[test]
+    fn the_artifact_is_cut_at_the_documented_limit_on_a_character_boundary() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        // Three-byte characters, so the limit falls inside one.
+        let long = "界".repeat(MAX_ARTIFACT_BYTES);
+
+        settle_session(home.path(), &home.conn, "sess-1", Some(&long)).unwrap();
+
+        let call = home.stored(&call_id);
+        let artifact = call.artifact.expect("artifact is written");
+        assert!(
+            artifact.len() <= MAX_ARTIFACT_BYTES,
+            "artifact is {} bytes, limit is {MAX_ARTIFACT_BYTES}",
+            artifact.len()
+        );
+        assert!(
+            artifact.len() > MAX_ARTIFACT_BYTES - 4,
+            "artifact is {} bytes: cut further than one character short of the limit",
+            artifact.len()
+        );
+        assert!(long.starts_with(&artifact), "the kept text is a prefix");
+        assert_eq!(call.artifact_truncated, Some(true));
+    }
+
+    #[test]
+    fn an_artifact_exactly_at_the_limit_is_kept_whole() {
+        let exact = "x".repeat(MAX_ARTIFACT_BYTES);
+        assert_eq!(cap_artifact(&exact), (exact.clone(), false));
+        let over = "x".repeat(MAX_ARTIFACT_BYTES + 1);
+        assert_eq!(cap_artifact(&over), (exact, true));
+    }
+
+    #[test]
+    fn a_stale_running_record_reports_its_sessions_real_outcome() {
+        for (session_status, reported) in [
+            ("completed", "completed"),
+            ("idle", "completed"),
+            ("failed", "failed"),
+            ("killed", "cancelled"),
+        ] {
+            let home = Home::new();
+            home.session("sess-1", session_status);
+            let call_id = home.call("sess-1");
+
+            let call = home.reported_one(&call_id);
+
+            assert_eq!(call.status, reported, "session `{session_status}`");
+            assert_eq!(call.ended_at.as_deref(), Some(ENDED));
+            assert_eq!(call.status_source.as_deref(), Some("session"));
+            // Reading reports the truth; it does not repair the ledger.
+            assert_eq!(home.stored(&call_id).status, "running");
+        }
+    }
+
+    #[test]
+    fn a_running_record_whose_session_is_missing_reports_unknown_never_success() {
+        let home = Home::new();
+        let call_id = home.call("sess-gone");
+
+        let call = home.reported_one(&call_id);
+
+        assert_eq!(call.status, "unknown");
+        assert!(call.ended_at.is_none());
+        assert_eq!(call.status_source.as_deref(), Some("session"));
+        assert_eq!(home.stored(&call_id).status, "running");
+    }
+
+    #[test]
+    fn a_running_record_whose_session_was_orphaned_reports_unknown() {
+        let home = Home::new();
+        home.session("sess-1", "orphaned");
+        let call_id = home.call("sess-1");
+
+        let call = home.reported_one(&call_id);
+
+        assert_eq!(call.status, "unknown");
+        assert!(call.ended_at.is_none());
+    }
+
+    #[test]
+    fn a_running_record_whose_session_is_live_reports_running_as_recorded() {
+        for session_status in ["created", "running"] {
+            let home = Home::new();
+            home.session("sess-1", session_status);
+            let call_id = home.call("sess-1");
+
+            let call = home.reported_one(&call_id);
+
+            assert_eq!(call.status, "running", "session `{session_status}`");
+            assert_eq!(call.status_source, None);
+        }
+    }
+
+    #[test]
+    fn a_closed_record_reports_what_the_ledger_says() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        settle_session(home.path(), &home.conn, "sess-1", Some("done")).unwrap();
+        home.set_status("sess-1", "failed", "2026-12-06T11:00:00.000Z");
+
+        let call = home.reported_one(&call_id);
+
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.artifact.as_deref(), Some("done"));
+        assert_eq!(call.status_source, None);
+    }
+
+    #[test]
+    fn a_running_record_with_no_session_link_reports_as_recorded() {
+        let home = Home::new();
+        let call_id = emit_running(home.path(), "nova", "sage", "No link", None).unwrap();
+
+        let call = home.reported_one(&call_id);
+
+        assert_eq!(call.status, "running");
+        assert_eq!(call.status_source, None);
+    }
+
+    #[test]
+    fn calls_filter_by_callee_session_and_by_either_familiar() {
+        let home = Home::new();
+        let nova_sage = emit_running(home.path(), "nova", "sage", "A", Some("s1")).unwrap();
+        let sage_cody = emit_running(home.path(), "sage", "cody", "B", Some("s2")).unwrap();
+        let nova_cody = emit_running(home.path(), "nova", "cody", "C", Some("s3")).unwrap();
+        let ids = |filter: CallFilter<'_>| -> Vec<String> {
+            home.reported(filter)
+                .into_iter()
+                .map(|call| call.id)
+                .collect()
+        };
+
+        assert_eq!(
+            ids(CallFilter {
+                session_id: Some("s2"),
+                familiar_id: None
+            }),
+            vec![sage_cody.clone()]
+        );
+        assert_eq!(
+            ids(CallFilter {
+                session_id: None,
+                familiar_id: Some("sage")
+            }),
+            vec![nova_sage.clone(), sage_cody.clone()],
+            "a familiar's calls are the ones it made and the ones it received"
+        );
+        assert_eq!(
+            ids(CallFilter {
+                session_id: Some("s3"),
+                familiar_id: Some("nova")
+            }),
+            vec![nova_cody.clone()]
+        );
+        assert!(ids(CallFilter {
+            session_id: Some("s3"),
+            familiar_id: Some("sage")
+        })
+        .is_empty());
+        assert_eq!(
+            ids(CallFilter::default()),
+            vec![nova_sage, sage_cody, nova_cody]
+        );
+    }
+
+    #[test]
+    fn writers_on_several_threads_lose_no_record() {
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 25;
+        let dir = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let home = dir.path();
+                    scope.spawn(move || {
+                        (0..PER_THREAD)
+                            .map(|n| {
+                                emit_running(home, "nova", "sage", &format!("{thread}-{n}"), None)
+                                    .expect("a concurrent write succeeds")
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .flat_map(|writer| writer.join().expect("writer thread"))
+                .collect()
+        });
+
+        let stored = load_calls(dir.path()).unwrap();
+        assert_eq!(
+            stored.len(),
+            THREADS * PER_THREAD,
+            "every record written must be in the ledger"
+        );
+        for id in ids {
+            assert!(stored.iter().any(|call| call.id == id), "lost call {id}");
+        }
     }
 }

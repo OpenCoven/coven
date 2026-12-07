@@ -856,6 +856,20 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
     Calls {
         #[arg(help = "Call id for a detail view (omit to list all calls)")]
         id: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "id",
+            help = "List only the call whose callee session is this id"
+        )]
+        session: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "id",
+            help = "List only calls this familiar made or received"
+        )]
+        familiar: Option<String>,
         #[arg(long, help = "Print calls as JSON (machine-readable)")]
         json: bool,
     },
@@ -2624,7 +2638,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             None => observe::run_memory(json),
         },
         Some(Command::Research { json }) => observe::run_research(json),
-        Some(Command::Calls { id, json }) => observe::run_calls(id.as_deref(), json),
+        Some(Command::Calls {
+            id,
+            session,
+            familiar,
+            json,
+        }) => observe::run_calls(id.as_deref(), session.as_deref(), familiar.as_deref(), json),
         Some(Command::Hub { command }) => match command {
             HubCommand::Status { json } => observe::run_hub_status(json),
             HubCommand::Nodes { id, json } => observe::run_hub_nodes(id.as_deref(), json),
@@ -7334,11 +7353,33 @@ mod tests {
             Some(Command::Research { json: false })
         ));
         match Cli::parse_from(["coven", "calls", "call-1", "--json"]).command {
-            Some(Command::Calls { id, json }) => {
+            Some(Command::Calls { id, json, .. }) => {
                 assert_eq!(id.as_deref(), Some("call-1"));
                 assert!(json);
             }
             other => panic!("expected calls command, got {other:?}"),
+        }
+        match Cli::parse_from(["coven", "calls", "--session", "s-1", "--familiar", "sage"]).command
+        {
+            Some(Command::Calls {
+                id,
+                session,
+                familiar,
+                json,
+            }) => {
+                assert_eq!(id, None);
+                assert_eq!(session.as_deref(), Some("s-1"));
+                assert_eq!(familiar.as_deref(), Some("sage"));
+                assert!(!json);
+            }
+            other => panic!("expected calls command, got {other:?}"),
+        }
+        // A filter narrows the list; it has no meaning beside one call id.
+        for filter in ["--session", "--familiar"] {
+            assert!(
+                Cli::try_parse_from(["coven", "calls", "call-1", filter, "x"]).is_err(),
+                "`coven calls <id> {filter}` must be refused"
+            );
         }
         assert!(matches!(
             Cli::parse_from(["coven", "doctor"]).command,
