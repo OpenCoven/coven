@@ -369,6 +369,33 @@ struct ChatWorkspaceArgs {
     chat_input_directory: Option<PathBuf>,
 }
 
+/// The familiar a run is for and, when the run is a delegated call, who made
+/// it. One boxed group: `Command::Run` is already the largest variant, and
+/// three more strings inline would put it past clippy's size bound.
+#[derive(clap::Args, Debug)]
+struct RunFamiliars {
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Familiar id to inject as identity context (e.g. charm). The identity preamble is injected via each harness's preferred mechanism (--system-prompt flag or prompt prefix)."
+    )]
+    familiar: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "detach",
+        help = "Record this run in the Coven Calls ledger as a call from this familiar to --familiar. Coven records the call and closes it when the run ends; it does not decide who may call whom. With --stream-json, one `coven_call` event carries the call id."
+    )]
+    caller_familiar: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "caller_familiar",
+        help = "The caller's own Coven session, recorded on the call (requires --caller-familiar)"
+    )]
+    parent_session: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
@@ -524,26 +551,8 @@ enum Command {
         visibility: Option<String>,
         #[arg(long, help = "Archive the session after the run completes")]
         archive: bool,
-        #[arg(
-            long,
-            value_name = "ID",
-            help = "Familiar id to inject as identity context (e.g. charm). The identity preamble is injected via each harness's preferred mechanism (--system-prompt flag or prompt prefix)."
-        )]
-        familiar: Option<String>,
-        #[arg(
-            long,
-            value_name = "ID",
-            conflicts_with = "detach",
-            help = "Record this run in the Coven Calls ledger as a call from this familiar to --familiar. Coven records the call and closes it when the run ends; it does not decide who may call whom. With --stream-json, one `coven_call` event carries the call id."
-        )]
-        caller_familiar: Option<String>,
-        #[arg(
-            long,
-            value_name = "ID",
-            requires = "caller_familiar",
-            help = "The caller's own Coven session, recorded on the call (requires --caller-familiar)"
-        )]
-        parent_session: Option<String>,
+        #[command(flatten)]
+        familiars: Box<RunFamiliars>,
         #[arg(
             long,
             value_name = "FILE",
@@ -2406,9 +2415,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             labels,
             visibility,
             archive,
-            familiar,
-            caller_familiar,
-            parent_session,
+            familiars,
             context_admission,
             model,
             think,
@@ -2430,9 +2437,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             labels,
             visibility.as_deref(),
             archive,
-            familiar.as_deref(),
-            caller_familiar.as_deref(),
-            parent_session.as_deref(),
+            familiars.familiar.as_deref(),
+            familiars.caller_familiar.as_deref(),
+            familiars.parent_session.as_deref(),
             model.as_deref(),
             think,
             speed.as_deref(),
