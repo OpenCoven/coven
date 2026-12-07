@@ -139,8 +139,8 @@ These power `coven status`, `coven familiars`, `coven skills`, `coven memory`, `
 | GET | `/api/v1/memory/overview` | Memory counts plus explicit detail, verification, attestation, supersession, and mutation capability state. | overview object |
 | GET | `/api/v1/memory/:id` | Validated markdown content for an opaque id returned by the memory list. | memory detail · `400 invalid_request` / `404 memory_not_found` / `413 memory_content_too_large` / `422 memory_content_invalid` / `503 memory_content_unavailable` |
 | GET | `/api/v1/research` | Research loop log rows. | research list |
-| GET | `/api/v1/coven-calls` | Coven Calls delegation ledger. | `{ ok, calls }` |
-| GET | `/api/v1/coven-calls/:id` | One delegation call. | `{ ok, call }` · `404 call_not_found` |
+| GET | `/api/v1/coven-calls` | Coven Calls delegation ledger. `?sessionId=ID` keeps the call of that callee session; `?familiarId=ID` keeps calls that familiar made or received. A `running` record is checked against its session on every read, so `status` can also be `unknown`. See the [API contract](/API-CONTRACT#coven-calls-ledger-v1). | `{ ok, lifecycle, calls }` |
+| GET | `/api/v1/coven-calls/:id` | One delegation call. | `{ ok, lifecycle, call }` · `404 call_not_found` |
 | GET | `/api/v1/cast-codes` | Cast code catalog (`~?`, `~>` …). | code list |
 
 Memory list `path` values are relative compatibility fields, never absolute

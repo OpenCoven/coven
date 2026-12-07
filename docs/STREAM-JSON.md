@@ -50,6 +50,19 @@ chunk boundaries follow PTY reads rather than line breaks. Consumers that
 want clean text should concatenate the `text` fields in order and strip
 escapes. Never emitted on the native stream pass-through path.
 
+### `coven_call` - emitted once when the run records a Coven Call
+
+```json
+{"type":"coven_call","call_id":"...","session_id":"...","caller_familiar_id":"cody","callee_familiar_id":"sage","parent_session_id":null}
+```
+
+Emitted only for `coven run --caller-familiar`, exactly once, after the
+session is live and before any harness output. `call_id` identifies the call
+in the Coven Calls ledger (`coven calls <call_id>`,
+`GET /api/v1/coven-calls/<call_id>`), which Coven closes when the run ends.
+`session_id` is this run. `parent_session_id` is the `--parent-session` value,
+or `null`.
+
 ### `result` - emitted once at end
 
 ```json
@@ -110,5 +123,6 @@ This is a stable interface as of 2026-05. Additions are additive (new event
 types, new optional fields). Removals or breaking changes to existing event
 shapes require a major version bump of the CLI.
 
-The `output` event type was added 2026-07 as an additive change under this
-policy; consumers must ignore event types they don't recognize.
+The `output` event type was added 2026-07 and the `coven_call` event type
+2026-12 as additive changes under this policy; consumers must ignore event
+types they don't recognize.

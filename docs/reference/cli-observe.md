@@ -26,6 +26,7 @@ table.
 | `coven memory` | Memory file table | `GET /api/v1/memory` |
 | `coven research` | Research loop log | `GET /api/v1/research` |
 | `coven calls [<id>]` | Delegation ledger (list or detail) | `GET /api/v1/coven-calls[/:id]` |
+| `coven calls --session <id>` / `--familiar <id>` | The call of one callee session, or the calls a familiar made or received | `GET /api/v1/coven-calls?sessionId=…&familiarId=…` |
 | `coven hub status` | Hub role, nodes, queue depth (requires a running daemon) | `GET /api/v1/hub/status` |
 | `coven hub nodes` | Executor node table | `GET /api/v1/hub/nodes` |
 | `coven hub jobs [--state <s>]` | Job table | `GET /api/v1/hub/jobs[?state=s]` |

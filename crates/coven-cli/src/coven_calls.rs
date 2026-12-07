@@ -73,6 +73,11 @@ const ARTIFACT_SCAN_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// Maximum length of the `request` field (characters, not bytes).
 const MAX_REQUEST_CHARS: usize = 300;
 
+/// Named on every read of the ledger through the API. A response that
+/// carries it checked each `running` record against its session and applied
+/// the filters; one without it comes from a daemon that did neither.
+pub const LIFECYCLE_CONTRACT: &str = "coven.calls.lifecycle.v1";
+
 /// Maximum size of the `artifact` field, in UTF-8 bytes.
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024;
 
@@ -1391,5 +1396,25 @@ mod tests {
         tap.write_all(assistant_frame("A later reply.").as_bytes())
             .unwrap();
         assert_eq!(reply.take().as_deref(), Some("A later reply."));
+    }
+    /// The case that makes `orphaned` not final: daemon startup orphans a
+    /// live `coven run`, which then finishes and writes its real result.
+    #[test]
+    fn a_session_orphaned_and_then_finished_closes_its_call_with_the_real_outcome() {
+        let home = Home::new();
+        home.session("sess-1", "orphaned");
+        let call_id = home.call("sess-1");
+        assert!(!settle_session(home.path(), &home.conn, "sess-1", None).unwrap());
+        assert_eq!(home.reported_one(&call_id).status, "unknown");
+
+        home.set_status("sess-1", "completed", "2026-12-06T10:09:00.000Z");
+        assert!(
+            settle_session(home.path(), &home.conn, "sess-1", Some("Done after all.")).unwrap()
+        );
+
+        let call = home.stored(&call_id);
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.ended_at.as_deref(), Some("2026-12-06T10:09:00.000Z"));
+        assert_eq!(call.artifact.as_deref(), Some("Done after all."));
     }
 }

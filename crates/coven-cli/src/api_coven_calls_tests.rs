@@ -36,6 +36,22 @@ fn list_and_detail_report_a_stale_running_record_with_its_sessions_outcome() -> 
     Ok(())
 }
 
+/// A client cannot tell from a filtered list alone whether an older daemon
+/// ignored its filter. The marker says the filters and the session check ran.
+#[test]
+fn list_and_detail_say_which_lifecycle_contract_answered() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let call_id = call_to(temp.path(), "sess-1")?;
+
+    let list = get_json(temp.path(), "/api/v1/coven-calls?sessionId=other")?;
+    let detail = get_json(temp.path(), &format!("/api/v1/coven-calls/{call_id}"))?;
+
+    assert_eq!(list["lifecycle"], "coven.calls.lifecycle.v1");
+    assert_eq!(detail["lifecycle"], "coven.calls.lifecycle.v1");
+    assert_eq!(list["calls"], json!([]));
+    Ok(())
+}
+
 #[test]
 fn a_running_record_with_a_missing_session_is_reported_unknown() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -128,5 +144,128 @@ fn completing_an_external_session_closes_its_call() -> Result<()> {
         assert_eq!(call.status, status, "exit code {exit_code}");
         assert!(call.ended_at.is_some(), "exit code {exit_code}");
     }
+    Ok(())
+}
+
+/// A harness that is done before the launch request returns: its exit is
+/// recorded first, so nothing closes a call written afterwards.
+struct EndsDuringLaunch {
+    home: std::path::PathBuf,
+}
+
+impl EndsDuringLaunch {
+    fn end(&self, session_id: &str) -> Result<()> {
+        let conn = store::open_store(&store_path(&self.home))?;
+        anyhow::ensure!(
+            store::update_session_terminal_if_active(
+                &conn,
+                session_id,
+                "completed",
+                Some(0),
+                "2026-12-06T10:05:00.000Z",
+            )?,
+            "the launched session is live"
+        );
+        // The exit found no call to close.
+        anyhow::ensure!(!crate::coven_calls::settle_session(
+            &self.home, &conn, session_id, None
+        )?);
+        Ok(())
+    }
+}
+
+impl SessionRuntime for EndsDuringLaunch {
+    fn launch_session(&self, launch: &SessionLaunch) -> Result<()> {
+        self.end(&launch.id)
+    }
+
+    fn launch_adopted_session(
+        &self,
+        launch: &SessionLaunch,
+        _writer: Option<crate::maintenance_gate::WriterLease>,
+        ownership_established: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        ownership_established()?;
+        self.end(&launch.id)
+    }
+
+    fn send_input(&self, _session_id: &str, _payload: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    fn kill_session(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn only_stored_call(home: &Path) -> Result<crate::coven_calls::CovenCallRecord> {
+    let mut calls = crate::coven_calls::load_calls(home)?;
+    anyhow::ensure!(calls.len() == 1, "one call recorded: {calls:?}");
+    Ok(calls.remove(0))
+}
+
+#[test]
+fn a_launch_whose_session_already_ended_records_its_call_closed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    seed_familiars_toml(temp.path())?;
+    let project_root = temp.path().join("repo");
+    std::fs::create_dir_all(&project_root)?;
+    let runtime = EndsDuringLaunch {
+        home: temp.path().to_path_buf(),
+    };
+    let body = json!({
+        "projectRoot": project_root,
+        "harness": "codex",
+        "launchMode": "nonInteractive",
+        "prompt": "hello coven",
+        "familiarId": "sage",
+        "callerFamiliarId": "cody",
+    })
+    .to_string();
+
+    let response = handle_request_with_runtime(
+        "POST",
+        "/sessions",
+        temp.path(),
+        None,
+        Some(&body),
+        &runtime,
+    )?;
+
+    assert_eq!(response.status, 201, "{}", response.body);
+    let call = only_stored_call(temp.path())?;
+    assert_eq!(call.status, "completed");
+    assert_eq!(call.ended_at.as_deref(), Some("2026-12-06T10:05:00.000Z"));
+    Ok(())
+}
+
+#[test]
+fn an_adopted_launch_whose_session_already_ended_records_its_call_closed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    seed_familiars_toml(temp.path())?;
+    let project_root = temp.path().join("repo");
+    std::fs::create_dir_all(&project_root)?;
+    let parent_binding = crate::execution_binding::parse(&root_binding("cody"))
+        .expect("fixture root binding should parse");
+    insert_bound_session(temp.path(), "parent-1", "cody", Some(parent_binding))?;
+    let runtime = EndsDuringLaunch {
+        home: temp.path().to_path_buf(),
+    };
+    let body = json!({
+        "projectRoot": project_root,
+        "harness": "codex",
+        "prompt": "hello coven",
+        "familiarId": "sage",
+        "callerFamiliarId": "cody",
+        "executionBinding": child_binding("sage", "parent-1", "graph-1", "node-1", "attempt-1"),
+    })
+    .to_string();
+
+    let response = post_adopted_bound_body(temp.path(), &body, &runtime)?;
+
+    assert_eq!(response.status, 201, "{}", response.body);
+    let call = only_stored_call(temp.path())?;
+    assert_eq!(call.status, "completed");
+    assert_eq!(call.ended_at.as_deref(), Some("2026-12-06T10:05:00.000Z"));
     Ok(())
 }

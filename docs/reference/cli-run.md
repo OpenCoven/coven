@@ -31,6 +31,8 @@ coven run <harness> <prompt> [flags]
 | `--visibility <private\|workspace\|shared>` | Set session visibility metadata. |
 | `--archive` | Archive the session after the run completes. |
 | `--familiar <id>` | Inject familiar identity context. |
+| `--caller-familiar <id>` | Record the run in the Coven Calls ledger as a call from this familiar to `--familiar`, and close it when the run ends. With `--stream-json`, one `coven_call` event carries the call id; otherwise it is printed as `call:` beside the session. Coven records the call and does not decide who may call whom. Requires `--familiar`; cannot be combined with `--detach`. Refusals and their codes are listed in the [API contract](/API-CONTRACT#recording-a-call-from-coven-run). |
+| `--parent-session <id>` | With `--caller-familiar`, record the caller's own Coven session on the call. The session must exist and must not belong to another familiar. |
 | `--stream-json` | Emit Coven JSONL events on stdout. Every top-level `session_id` identifies the current Coven ledger row, including native harness frames during continuation; native conversation identity is retained separately as `harness_session_id` when supplied. Malformed native JSONL fails the run. Codex runs as `codex exec --json` over ordinary pipes and is normalized into `assistant` / `result` events; on Windows its npm `.cmd` shim receives the prompt on stdin rather than through ConPTY. Other external non-stream adapters have raw PTY output wrapped in `output` events. See `docs/STREAM-JSON.md`. |
 | `--stream-json-input` | With `--stream-json`, read JSONL user messages from stdin for Claude stream mode. |
 

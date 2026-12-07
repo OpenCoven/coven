@@ -1368,7 +1368,14 @@ fn handle_request_with_runtime_authority_and_automation_time(
                     familiar_id: familiar_id.as_deref(),
                 },
             )?;
-            json_response(200, &serde_json::json!({ "ok": true, "calls": calls }))
+            json_response(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "lifecycle": crate::coven_calls::LIFECYCLE_CONTRACT,
+                    "calls": calls,
+                }),
+            )
         }
         ("GET", path) if path.starts_with("/coven-calls/") => {
             let call_id = path.trim_start_matches("/coven-calls/");
@@ -1379,7 +1386,14 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 crate::coven_calls::CallFilter::default(),
             )?;
             match calls.into_iter().find(|c| c.id == call_id) {
-                Some(call) => json_response(200, &serde_json::json!({ "ok": true, "call": call })),
+                Some(call) => json_response(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "lifecycle": crate::coven_calls::LIFECYCLE_CONTRACT,
+                        "call": call,
+                    }),
+                ),
                 None => api_error(
                     404,
                     "call_not_found",
@@ -2950,6 +2964,9 @@ pub(crate) fn launch_session_with_executor(
         ) {
             eprintln!("[coven-calls] warn: failed to record delegation: {_err}");
         }
+        // A harness can be done before this point, and its exit then found
+        // no call to close.
+        crate::coven_calls::settle_session_or_warn(coven_home, &conn, &record.id, None);
     }
     json_response(201, &record)
 }
@@ -3394,6 +3411,8 @@ fn launch_adopted_session(
         ) {
             eprintln!("[coven-calls] warn: failed to record adopted delegation");
         }
+        // As for a plain launch: the session may already have ended.
+        crate::coven_calls::settle_session_or_warn(coven_home, &conn, &record.id, None);
     }
 
     let persisted = match store::get_session(&conn, &record.id) {
