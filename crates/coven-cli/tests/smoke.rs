@@ -987,7 +987,7 @@ fn daemon_launched_coven_call_closes_on_exit_and_on_kill() -> anyhow::Result<()>
     fs::write(
         &codex,
         format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then\n  printf 'holding\\n'\n  exec sleep 300\nfi\n\
+            "#!/bin/sh\ncat >/dev/null || exit 1\nif [ -e '{}' ]; then\n  printf 'holding\\n'\n  exec sleep 300\nfi\n\
              printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Research is done.\"}}]}}}}'\n",
             hold.display()
         ),
