@@ -6,9 +6,10 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use coven_threads_core::{
-    AuditEventType, Channel, ProposalApprovalAuditDetail, ProposalId,
-    ProposalWindowCloseAuditDetail, SurfaceId, ThreadId, WardAuditRecord, WindowCloseReason,
-    WriterId, WARD_AUDIT_SCHEMA_STATE_CURRENT_V020, WARD_AUDIT_SCHEMA_STATE_SQL,
+    AuditEventType, Channel, OwnerAttestedCloseAuditDetail, ProposalApprovalAuditDetail,
+    ProposalId, ProposalWindowCloseAuditDetail, SurfaceId, ThreadId, WardAuditRecord,
+    WindowCloseReason, WriterId, WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+    WARD_AUDIT_SCHEMA_STATE_CURRENT_V030, WARD_AUDIT_SCHEMA_STATE_SQL,
 };
 use rusqlite::{types::ValueRef, Connection, Row};
 use serde::Serialize;
@@ -71,11 +72,11 @@ enum Issue {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct Artifacts {
-    pending: usize,
-    claims: usize,
-    quarantine: usize,
-    untrusted: usize,
+pub(crate) struct Artifacts {
+    pub(crate) pending: usize,
+    pub(crate) claims: usize,
+    pub(crate) quarantine: usize,
+    pub(crate) untrusted: usize,
 }
 
 #[derive(Default)]
@@ -140,25 +141,28 @@ pub(crate) fn load(home: &Path, max_rows: u32) -> Result<Census> {
 
 fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
     let schema: String = conn.query_row(WARD_AUDIT_SCHEMA_STATE_SQL, [], |row| row.get(0))?;
+    // Read-only: a store last opened by a 0.2.x daemon is still exact v0.2.0.
     ensure!(
-        schema == WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
-        "audit census requires current_v020 ward_audit; found {schema}; no migration performed"
+        schema == WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 || schema == WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        "audit census requires current_v030 or current_v020 ward_audit; found {schema}; no migration performed"
     );
     let through_audit_id = conn.query_row(
         "SELECT COALESCE(MAX(id), 0) FROM main.ward_audit",
         [],
         |row| row.get(0),
     )?;
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare(&format!(
         "SELECT id, event_type, proposal_id, familiar_id, ward_version, ward_hash,
                 CAST(tier AS TEXT), decision, approver, diff_hash, detail,
                 files_touched, channel, thread_id, submitted_at, decided_at
          FROM main.ward_audit
          WHERE event_type IN ('proposal_window_opened', 'proposal_approved',
-                              'proposal_rejected', 'proposal_vetoed', 'proposal_expired')
+                              'proposal_rejected', 'proposal_vetoed', 'proposal_expired',
+                              '{outcome_unresolved}')
             OR decision = 'proposal-apply-intent'
          ORDER BY id LIMIT ?1",
-    )?;
+        outcome_unresolved = AuditEventType::ProposalOutcomeUnresolved.tag(),
+    ))?;
     let mut rows = statement.query([i64::from(max_rows) + 1])?;
     let mut histories = BTreeMap::<(Option<Uuid>, Option<i64>), History>::new();
     let mut scanned_history_rows = 0;
@@ -255,7 +259,7 @@ fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
     })
 }
 
-fn decode_record(row: &Row<'_>) -> Result<WardAuditRecord> {
+pub(crate) fn decode_record(row: &Row<'_>) -> Result<WardAuditRecord> {
     let channel = row
         .get::<_, Option<String>>(12)?
         .map(|value| match value.as_str() {
@@ -304,6 +308,13 @@ fn window_close(record: &WardAuditRecord) -> Result<Option<WindowCloseReason>> {
         AuditEventType::ProposalRejected | AuditEventType::ProposalVetoed => Some(
             serde_json::from_str::<ProposalWindowCloseAuditDetail>(detail)?,
         ),
+        // The owner-attested close (coven-threads#144): outcome unknown, the
+        // target may have been written. It is typed, but never an approval.
+        AuditEventType::ProposalOutcomeUnresolved => {
+            return Ok(Some(
+                serde_json::from_str::<OwnerAttestedCloseAuditDetail>(detail)?.reason,
+            ))
+        }
         _ => None,
     };
     Ok(close.map(|close| close.reason))
@@ -411,6 +422,13 @@ pub(crate) fn exclude_observed_artifacts(
     Ok(())
 }
 
+/// The bounded filename inventory for one proposal, or `None` when an
+/// unattributed entry means the inventory cannot establish absence.
+pub(crate) fn observe_window_artifacts(home: &Path, proposal: Uuid) -> Result<Option<Artifacts>> {
+    let (mut observed, unattributed) = observe_artifacts(home)?;
+    Ok((unattributed == 0).then(|| observed.remove(&proposal).unwrap_or_default()))
+}
+
 fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> {
     let mut artifacts = BTreeMap::<Uuid, Artifacts>::new();
     let mut entries = 0;
@@ -470,7 +488,7 @@ fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> 
     Ok((artifacts, unattributed))
 }
 
-fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
+pub(crate) fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
     let (stem, suffix) = name.rsplit_once(".json")?;
     let start = stem.len().checked_sub(36)?;
     let prefix = stem.get(..start)?;
@@ -644,7 +662,12 @@ pub(crate) mod tests {
 
     #[test]
     fn duplicate_uuid_spellings_scope_and_order_are_inconsistent() -> Result<()> {
-        let (home, conn) = store()?;
+        // The 0.3.0 store refuses a second terminal under another spelling of
+        // the same id (coven-threads#144), so this history can only come from
+        // an exact v0.2.0 store, which the census still reads.
+        let home = tempfile::tempdir()?;
+        let conn = Connection::open(home.path().join(crate::STORE_FILE_NAME))?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_V020_SQL)?;
         let (event, detail) = close(WindowCloseReason::Superseded)?;
         let id = Uuid::from_u128(0xabcdef).to_string();
         append(
@@ -1121,8 +1144,16 @@ pub(crate) mod tests {
             )?;
             Ok(())
         };
-        insert(AuditEventType::ProposalSubmitted.tag(), "staged:scheduled", None)?;
-        insert(AuditEventType::ProposalWindowOpened.tag(), "window-opened", Some(opening))?;
+        insert(
+            AuditEventType::ProposalSubmitted.tag(),
+            "staged:scheduled",
+            None,
+        )?;
+        insert(
+            AuditEventType::ProposalWindowOpened.tag(),
+            "window-opened",
+            Some(opening),
+        )?;
         if intent {
             insert(
                 AuditEventType::ValidationVerdict.tag(),
@@ -1204,7 +1235,10 @@ pub(crate) mod tests {
             "{report:?}"
         );
         assert_eq!(window.terminal_rows, vec![close]);
-        assert_eq!(window.close_reason, Some(WindowCloseReason::RecoveryUnresolved));
+        assert_eq!(
+            window.close_reason,
+            Some(WindowCloseReason::RecoveryUnresolved)
+        );
         assert_eq!(report.unresolved_histories, 0);
         Ok(())
     }
@@ -1216,13 +1250,22 @@ pub(crate) mod tests {
         let conn = Connection::open(home.path().join(crate::STORE_FILE_NAME))?;
         conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_V020_SQL)?;
         let id = Uuid::new_v4().to_string();
-        append(&conn, &id, "proposal_window_opened", Some(&opening()?), "sage")?;
+        append(
+            &conn,
+            &id,
+            "proposal_window_opened",
+            Some(&opening()?),
+            "sage",
+        )?;
 
         let report = load(home.path(), 100)?;
 
         assert_eq!(report.windows.len(), 1, "{report:?}");
         let state: String = conn.query_row(WARD_AUDIT_SCHEMA_STATE_SQL, [], |row| row.get(0))?;
-        assert_eq!(state, coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020);
+        assert_eq!(
+            state,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020
+        );
         Ok(())
     }
 

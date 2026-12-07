@@ -6009,7 +6009,10 @@ END;
 
             schema::apply_ward_audit_schema_state(&conn, stale)?;
 
-            assert!(conn.is_autocommit(), "a failed migration left a transaction open");
+            assert!(
+                conn.is_autocommit(),
+                "a failed migration left a transaction open"
+            );
             assert_legacy_ward_audit_row(&conn, None)?;
             assert_ward_audit_schema_state(
                 &conn,

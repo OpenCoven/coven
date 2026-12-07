@@ -36,13 +36,52 @@ fn execute_guarded_ward_audit_batch(conn: &Connection, sql: &str, operation: &st
     Ok(())
 }
 
+/// Run one guarded Threads migration. Each migration re-checks its exact
+/// source state under `BEGIN IMMEDIATE` and fails without mutation otherwise,
+/// so an error is success only if reclassification shows that a concurrent
+/// migrator already reached one of `reached`.
+fn migrate_ward_audit_step(
+    conn: &Connection,
+    sql: &str,
+    operation: &str,
+    reached: &[&str],
+) -> Result<()> {
+    match execute_guarded_ward_audit_batch(conn, sql, operation) {
+        Ok(()) => Ok(()),
+        Err(migration_error) => match load_ward_audit_schema_state(conn) {
+            Ok(state) if reached.contains(&state.as_str()) => Ok(()),
+            Ok(_) => Err(migration_error),
+            Err(reclassification_error) => Err(migration_error).with_context(|| {
+                format!(
+                    "failed to reclassify ward_audit after migration error: \
+                     {reclassification_error}"
+                )
+            }),
+        },
+    }
+}
+
+/// Bring `ward_audit` to the coven-threads-core 0.3.0 shape (`current_v030`,
+/// coven-threads#144): create it when missing, migrate exact v0.2.0 forward,
+/// and migrate exact legacy v0.1.3 through v0.2.0. Every other shape fails
+/// closed. There is no automatic rollback: Threads' explicit
+/// `WARD_AUDIT_ROLLBACK_V030_SQL` refuses once an outcome-unknown close exists.
 pub(super) fn apply_ward_audit_schema_state(conn: &Connection, schema_state: &str) -> Result<()> {
     use coven_threads_core::{
-        WARD_AUDIT_MIGRATION_V020_SQL, WARD_AUDIT_SCHEMA_SQL, WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        WARD_AUDIT_MIGRATION_V020_SQL, WARD_AUDIT_MIGRATION_V030_SQL, WARD_AUDIT_SCHEMA_SQL,
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020, WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         WARD_AUDIT_SCHEMA_STATE_LEGACY_V013, WARD_AUDIT_SCHEMA_STATE_MISSING,
         WARD_AUDIT_SCHEMA_STATE_UNKNOWN,
     };
 
+    let migrate_v020_to_v030 = || {
+        migrate_ward_audit_step(
+            conn,
+            WARD_AUDIT_MIGRATION_V030_SQL,
+            "failed to migrate v0.2.0 ward_audit schema to v0.3.0",
+            &[WARD_AUDIT_SCHEMA_STATE_CURRENT_V030],
+        )
+    };
     match schema_state {
         WARD_AUDIT_SCHEMA_STATE_MISSING => execute_guarded_ward_audit_batch(
             conn,
@@ -50,25 +89,26 @@ pub(super) fn apply_ward_audit_schema_state(conn: &Connection, schema_state: &st
             "failed to initialize ward_audit schema",
         ),
         WARD_AUDIT_SCHEMA_STATE_LEGACY_V013 => {
-            match execute_guarded_ward_audit_batch(
+            migrate_ward_audit_step(
                 conn,
                 WARD_AUDIT_MIGRATION_V020_SQL,
                 "failed to migrate legacy ward_audit schema",
-            ) {
-                Ok(()) => Ok(()),
-                Err(migration_error) => match load_ward_audit_schema_state(conn) {
-                    Ok(state) if state == WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => Ok(()),
-                    Ok(_) => Err(migration_error),
-                    Err(reclassification_error) => Err(migration_error).with_context(|| {
-                        format!(
-                            "failed to reclassify ward_audit after migration error: \
-                             {reclassification_error}"
-                        )
-                    }),
-                },
+                &[
+                    WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+                    WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+                ],
+            )?;
+            let state = load_ward_audit_schema_state(conn)?;
+            match state.as_str() {
+                WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 => Ok(()),
+                WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => migrate_v020_to_v030(),
+                _ => anyhow::bail!(
+                    "unsupported ward_audit schema fingerprint state after legacy migration: {state}"
+                ),
             }
         }
-        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => Ok(()),
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => migrate_v020_to_v030(),
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 => Ok(()),
         WARD_AUDIT_SCHEMA_STATE_UNKNOWN => {
             anyhow::bail!("unsupported ward_audit schema fingerprint")
         }

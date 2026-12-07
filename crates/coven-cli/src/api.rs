@@ -1,3 +1,4 @@
+mod owner_outcome_unknown;
 mod proposal_apply_intent;
 mod proposal_decision_origin;
 mod proposal_document;
@@ -1233,6 +1234,26 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 )
             } else {
                 threads_proposals_response(coven_home, Some(id), None)
+            }
+        }
+        // Owner-only: the sole writer of the outcome-unknown close
+        // (coven-threads#144 option B). The prefix gate above already refuses
+        // every other transport; the owner is taken from the transport alone.
+        ("POST", path)
+            if path.starts_with("/threads/proposals/")
+                && path.ends_with("/close-outcome-unknown") =>
+        {
+            let id = path
+                .trim_start_matches("/threads/proposals/")
+                .trim_end_matches("/close-outcome-unknown");
+            match owner_outcome_unknown::AuthenticatedOwner::from_transport(authority) {
+                Some(owner) => owner_outcome_unknown::close(coven_home, id, body, owner),
+                None => api_error(
+                    403,
+                    "transport_forbidden",
+                    "Closing a veto window as outcome unknown requires the owner-gated local IPC transport.",
+                    Some(json!({ "requiredAuthority": "owner_local_ipc", "writeApplied": false })),
+                ),
             }
         }
         ("POST", path) if path.starts_with("/threads/proposals/") && path.ends_with("/approve") => {
@@ -7239,7 +7260,8 @@ pub(crate) fn validate_ward_audit_event_tag(event: &str) -> Result<()> {
         "Query parameter `event` must be a lowercase ASCII event tag containing only lowercase letters, digits, and `_`."
     );
     anyhow::ensure!(
-        WARD_AUDIT_EVENT_TAGS.contains(&event),
+        WARD_AUDIT_EVENT_TAGS.contains(&event)
+            || event == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
         "Query parameter `event` must be a known ward_audit event tag."
     );
     Ok(())
@@ -14527,7 +14549,12 @@ mod owner_close_outcome_unknown_route_tests {
         format!("/api/v1/threads/proposals/{id}/close-outcome-unknown")
     }
 
-    fn close_as(home: &Path, id: &str, body: &Value, authority: RequestAuthority) -> Result<(u16, Value)> {
+    fn close_as(
+        home: &Path,
+        id: &str,
+        body: &Value,
+        authority: RequestAuthority,
+    ) -> Result<(u16, Value)> {
         let response = handle_request_with_runtime_and_authority(
             "POST",
             &route(id),
@@ -14541,7 +14568,12 @@ mod owner_close_outcome_unknown_route_tests {
     }
 
     fn close(home: &Path, id: &str, rationale: &str) -> Result<(u16, Value)> {
-        close_as(home, id, &json!({ "rationale": rationale }), RequestAuthority::OwnerLocalIpc)
+        close_as(
+            home,
+            id,
+            &json!({ "rationale": rationale }),
+            RequestAuthority::OwnerLocalIpc,
+        )
     }
 
     fn rows(home: &Path, id: &str) -> Result<Vec<(i64, String, Option<String>, Option<String>)>> {
@@ -14550,7 +14582,9 @@ mod owner_close_outcome_unknown_route_tests {
             "SELECT id, event_type, approver, detail FROM ward_audit WHERE proposal_id=?1 ORDER BY id",
         )?;
         let rows = statement
-            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+            .query_map([id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -14570,12 +14604,22 @@ mod owner_close_outcome_unknown_route_tests {
         let (status, body) = close(home.path(), &id, RATIONALE)?;
 
         assert_eq!(status, 200, "{body}");
-        assert_eq!(body["decision"], WindowCloseReason::RecoveryUnresolved.tag());
-        assert_eq!(body["eventType"], AuditEventType::ProposalOutcomeUnresolved.tag());
+        assert_eq!(
+            body["decision"],
+            WindowCloseReason::RecoveryUnresolved.tag()
+        );
+        assert_eq!(
+            body["eventType"],
+            AuditEventType::ProposalOutcomeUnresolved.tag()
+        );
         assert_eq!(body["idempotent"], false);
         let after = rows(home.path(), &id)?;
         assert_eq!(after.len(), before.len() + 1);
-        assert_eq!(&after[..before.len()], &before[..], "earlier rows, including the intent, changed");
+        assert_eq!(
+            &after[..before.len()],
+            &before[..],
+            "earlier rows, including the intent, changed"
+        );
         let close_row = after.last().context("the close row")?;
         assert_eq!(close_row.2.as_deref(), Some(OWNER_LOCAL_DECISION_ACTOR));
         let detail: Value = serde_json::from_str(close_row.3.as_deref().context("detail")?)?;
@@ -14588,7 +14632,10 @@ mod owner_close_outcome_unknown_route_tests {
         assert_eq!((status, &body["idempotent"]), (200, &json!(true)), "{body}");
         assert_eq!(body["auditId"], close_row.0);
         let (status, body) = close(home.path(), &id, "a different owner request")?;
-        assert_eq!((status, &body["why"]), (409, &json!("proposal-already-decided")));
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("proposal-already-decided"))
+        );
         assert_eq!(closes(home.path(), &id)?, 1);
         Ok(())
     }
@@ -14610,8 +14657,14 @@ mod owner_close_outcome_unknown_route_tests {
             .map(|handle| handle.join().expect("owner command thread panicked"))
             .collect::<Result<Vec<_>>>()?;
 
-        assert!(results.iter().all(|(status, _)| *status == 200), "{results:?}");
-        let fresh = results.iter().filter(|(_, body)| body["idempotent"] == false).count();
+        assert!(
+            results.iter().all(|(status, _)| *status == 200),
+            "{results:?}"
+        );
+        let fresh = results
+            .iter()
+            .filter(|(_, body)| body["idempotent"] == false)
+            .count();
         assert_eq!(fresh, 1, "{results:?}");
         assert_eq!(closes(home.path(), &id)?, 1);
         Ok(())
@@ -14678,21 +14731,40 @@ mod owner_close_outcome_unknown_route_tests {
         // Before the deadline the window is still live.
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
-        let live = seed_held_window(&conn, true, time::OffsetDateTime::now_utc() + time::Duration::hours(1))?;
+        let live = seed_held_window(
+            &conn,
+            true,
+            time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+        )?;
         let (status, body) = close(home.path(), &live, RATIONALE)?;
-        assert_eq!((status, &body["why"]), (409, &json!("proposal-veto-window-open")), "{body}");
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("proposal-veto-window-open")),
+            "{body}"
+        );
 
         // A pending proposal is still the ordinary path's.
         let (home, pending) = home_with_window(true)?;
         fs::create_dir_all(home.path().join("pending"))?;
-        fs::write(home.path().join("pending").join(format!("{pending}.json")), b"{}")?;
+        fs::write(
+            home.path().join("pending").join(format!("{pending}.json")),
+            b"{}",
+        )?;
         let (status, body) = close(home.path(), &pending, RATIONALE)?;
-        assert_eq!((status, &body["why"]), (409, &json!("close-outcome-unknown-window-not-held")), "{body}");
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-window-not-held")),
+            "{body}"
+        );
 
         // A post-marker window without an intent is option A's to settle.
         let (home, orphan) = home_with_window(false)?;
         let (status, body) = close(home.path(), &orphan, RATIONALE)?;
-        assert_eq!((status, &body["why"]), (409, &json!("close-outcome-unknown-not-eligible")), "{body}");
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-not-eligible")),
+            "{body}"
+        );
 
         // A window with no opening at all.
         let (status, _) = close(home.path(), &Uuid::new_v4().to_string(), RATIONALE)?;
@@ -14720,7 +14792,11 @@ mod owner_close_outcome_unknown_route_tests {
 
         assert_eq!(status, 200, "{body}");
         let detail: Value = serde_json::from_str(
-            rows(home.path(), &id)?.last().and_then(|row| row.3.clone()).as_deref().context("detail")?,
+            rows(home.path(), &id)?
+                .last()
+                .and_then(|row| row.3.clone())
+                .as_deref()
+                .context("detail")?,
         )?;
         assert_eq!(detail["attestation"]["eligibility"], "pre_marker_history");
         assert_eq!(detail["attestation"]["apply_intent_present"], false);
@@ -14733,7 +14809,8 @@ mod outcome_unresolved_terminal_tests {
     use super::*;
     use coven_threads_core::{AuditEventType, WindowCloseReason};
 
-    fn store_with_outcome_unresolved_close() -> Result<(tempfile::TempDir, rusqlite::Connection, String)> {
+    fn store_with_outcome_unresolved_close(
+    ) -> Result<(tempfile::TempDir, rusqlite::Connection, String)> {
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
         let (id, _) = crate::ward_audit_census::tests::seed_owner_outcome_unresolved(&conn)?;
@@ -14752,11 +14829,17 @@ mod outcome_unresolved_terminal_tests {
             AuditEventType::ProposalOutcomeUnresolved.tag()
         );
         assert_eq!(
-            terminal.window_close.as_ref().map(|close| close.reason.clone()),
+            terminal
+                .window_close
+                .as_ref()
+                .map(|close| close.reason.clone()),
             Some(WindowCloseReason::RecoveryUnresolved)
         );
         let label = terminal_decision_label(&terminal);
-        assert_ne!(label, "rejected", "outcome unknown must never read as rejected");
+        assert_ne!(
+            label, "rejected",
+            "outcome unknown must never read as rejected"
+        );
         assert_eq!(label, WindowCloseReason::RecoveryUnresolved.tag());
         Ok(())
     }
@@ -14821,13 +14904,21 @@ mod outcome_unresolved_terminal_tests {
 
         let missing = window_recovery::missing_windows(home.path(), &conn, Some(&id))?;
 
-        assert!(missing.is_empty(), "a closed window was offered for restore: {missing:?}");
+        assert!(
+            missing.is_empty(),
+            "a closed window was offered for restore: {missing:?}"
+        );
         Ok(())
     }
 }
 
 fn terminal_decision_label(terminal: &ProposalTerminalAudit) -> &'static str {
     match terminal.event_type.as_str() {
+        // Outcome unknown, may have been written: never "approved" or
+        // "rejected" (coven-threads#144). Its label is the Threads close reason.
+        event if event == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag() => {
+            coven_threads_core::WindowCloseReason::RecoveryUnresolved.tag()
+        }
         "proposal_approved" => "approved",
         "proposal_vetoed" => "vetoed",
         "proposal_rejected"
@@ -14849,12 +14940,16 @@ fn proposal_terminal_event(
 
     let row: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT event_type, files_touched, detail
+            &format!(
+                "SELECT event_type, files_touched, detail
          FROM ward_audit
          WHERE proposal_id = ?1
-           AND event_type IN ('proposal_approved', 'proposal_rejected', 'proposal_vetoed')
+           AND event_type IN ('proposal_approved', 'proposal_rejected', 'proposal_vetoed',
+                              '{}')
          ORDER BY id DESC
          LIMIT 1",
+                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
+            ),
             [proposal_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -14890,6 +14985,19 @@ fn proposal_terminal_event(
                             .context("terminal audit close detail is invalid")
                     })
                     .transpose()?
+            } else if event_type
+                == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
+            {
+                // Outcome unknown: no replay, the owner's rationale is kept.
+                let detail = detail.context("outcome-unresolved close has no detail")?;
+                let close: coven_threads_core::OwnerAttestedCloseAuditDetail =
+                    serde_json::from_str(&detail)
+                        .context("outcome-unresolved close detail is invalid")?;
+                Some(coven_threads_core::ProposalWindowCloseAuditDetail {
+                    reason: close.reason,
+                    replay_hash_matched: close.replay_hash_matched,
+                    rationale: Some(close.rationale),
+                })
             } else {
                 None
             },
@@ -15487,6 +15595,10 @@ fn append_proposal_decision_audit_with_evidence(
     replacement: Option<&ProposalReplacementIntent>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
+    anyhow::ensure!(
+        audit.event_type != coven_threads_core::AuditEventType::ProposalOutcomeUnresolved,
+        "only the owner command writes an outcome-unknown close"
+    );
     let terminal = matches!(
         audit.event_type,
         coven_threads_core::AuditEventType::ProposalApproved

@@ -1,0 +1,475 @@
+//! The owner's close for a held veto window whose outcome cannot be determined
+//! (coven-threads#144 option B, coven#1949).
+//!
+//! It appends `proposal_outcome_unresolved` with reason `recovery_unresolved`:
+//! "closed, outcome unknown, the target may have been written". It is neither
+//! an approval nor a rejection, and it never touches the target or the apply
+//! intent.
+//!
+//! This module is the only writer of that event, and only the owner-gated
+//! local IPC route reaches it: the scheduler, recovery and the reconciler never
+//! call it (`only_the_owner_ipc_route_reaches_the_outcome_unknown_close`).
+//! Threads cannot tell the owner from a daemon that fills the owner fields in,
+//! so "never automatic" is Coven's guarantee (coven-threads design record
+//! §3.3).
+//!
+//! The close is offered only for a window Coven holds: its deadline has
+//! passed, it has no terminal and no applied-write evidence, no decision is in
+//! flight, no pending proposal or claim remains for the ordinary path, and
+//! either
+//! - an apply intent row or a retained applying sidecar shows a write may have
+//!   started (option A holds these forever), or
+//! - its submission receipt is at or before the store's durability marker and
+//!   nothing at all remains of it on disk (option A only settles post-marker
+//!   orphans; quarantined windows are left to option A and the owner restore
+//!   path).
+use super::*;
+use coven_threads_core::{
+    check_owner_attested_close, AttestationMethod, AuditEventType, CommittedAuditRow,
+    OwnerAttestation, ProposalWindowAuditDetail, UnresolvedEligibility, WardAuditRecord,
+    WindowCloseReason, WriterId,
+};
+use rusqlite::OptionalExtension;
+
+const MAX_RATIONALE_BYTES: usize = 4096;
+const EVIDENCE_DOMAIN: &str = "coven:owner-close-outcome-unknown:v1";
+
+/// The owner authenticated by the request's transport. Only the owner-gated
+/// local IPC transport can produce one.
+pub(super) struct AuthenticatedOwner(WriterId);
+
+impl AuthenticatedOwner {
+    pub(super) fn from_transport(authority: RequestAuthority) -> Option<Self> {
+        authority
+            .allows_ward_proposal_access()
+            .then(|| Self(WriterId::new(OWNER_LOCAL_DECISION_ACTOR)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CloseOutcomeUnknownRequest {
+    rationale: String,
+}
+
+fn blocked(status: u16, why: &str) -> Result<ApiResponse> {
+    json_response(status, &json!({ "blocked": true, "why": why }))
+}
+
+/// Matches Threads' blank rule: ASCII whitespace only.
+fn is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r'))
+}
+
+/// `POST /threads/proposals/{id}/close-outcome-unknown`, owner IPC only.
+pub(super) fn close(
+    coven_home: &Path,
+    proposal_id: &str,
+    body: Option<&str>,
+    owner: AuthenticatedOwner,
+) -> Result<ApiResponse> {
+    let Ok(proposal) = Uuid::parse_str(proposal_id) else {
+        return api_error(
+            400,
+            "invalid_request",
+            "Proposal id must be a UUID.",
+            Some(json!({ "id": proposal_id })),
+        );
+    };
+    let proposal_id = proposal.to_string();
+    let Some(Ok(request)) = body.map(serde_json::from_str::<CloseOutcomeUnknownRequest>) else {
+        return blocked(400, "invalid-close-outcome-unknown-request");
+    };
+    if request.rationale.len() > MAX_RATIONALE_BYTES || is_blank(&request.rationale) {
+        return blocked(400, "close-outcome-unknown-rationale-required");
+    }
+    let evidence_sha256 = crate::threads_gate::sha256_hex(&serde_json::to_vec(&(
+        EVIDENCE_DOMAIN,
+        &proposal_id,
+        owner.0.as_str(),
+        &request.rationale,
+    ))?);
+    let _guard = ward_write_audit_lock()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
+    let conn = store::open_store(&store_path(coven_home))?;
+    store::durable_transaction(&conn, || {
+        decide(
+            coven_home,
+            &conn,
+            &proposal_id,
+            &request.rationale,
+            &evidence_sha256,
+            &owner,
+        )
+    })
+}
+
+/// One committed row of this proposal: raw columns for the insert binding
+/// (the store compares text), plus the decoded record for the Threads check.
+struct StoredRow {
+    id: i64,
+    familiar: String,
+    files_touched: String,
+    channel: Option<String>,
+    approver: Option<String>,
+    detail: Option<String>,
+    record: WardAuditRecord,
+}
+
+fn committed_rows(
+    conn: &rusqlite::Connection,
+    proposal_id: &str,
+) -> Result<Option<Vec<StoredRow>>> {
+    let mut statement = conn.prepare(
+        "SELECT id, event_type, proposal_id, familiar_id, ward_version, ward_hash,
+                CAST(tier AS TEXT), decision, approver, diff_hash, detail,
+                files_touched, channel, thread_id, submitted_at, decided_at
+         FROM main.ward_audit WHERE lower(proposal_id) = lower(?1) ORDER BY id",
+    )?;
+    let mut rows = statement.query([proposal_id])?;
+    let mut stored = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(record) = crate::ward_audit_census::decode_record(row) else {
+            return Ok(None);
+        };
+        stored.push(StoredRow {
+            id: row.get(0)?,
+            familiar: row.get(3)?,
+            files_touched: row.get(11)?,
+            channel: row.get(12)?,
+            approver: row.get(8)?,
+            detail: row.get(10)?,
+            record,
+        });
+    }
+    Ok(Some(stored))
+}
+
+fn store_marker_audit_id(conn: &rusqlite::Connection) -> Result<Option<i64>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM store_meta WHERE key = 'threads_window_durability_v1'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|value| {
+        value
+            .parse::<i64>()
+            .ok()
+            .filter(|marker| *marker >= 0 && marker.to_string() == value)
+    }))
+}
+
+/// A quarantined claim that still carries its applying state: the daemon was
+/// interrupted after it began writing. Read under the Ward write lock.
+fn applying_sidecar_retained(coven_home: &Path, proposal: Uuid) -> Result<bool> {
+    let quarantine = coven_home.join("pending").join("quarantine");
+    let entries = match fs::read_dir(&quarantine) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some((id, suffix)) = crate::ward_audit_census::artifact_id(&name) else {
+            continue;
+        };
+        if id != proposal
+            || !suffix.starts_with(".approve.deciding.")
+            || !entry.file_type()?.is_file()
+            || entry.metadata()?.len() > crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES as u64
+        {
+            continue;
+        }
+        let Ok(document) = serde_json::from_slice::<Value>(&fs::read(entry.path())?) else {
+            continue;
+        };
+        if document.get("decisionState").is_some_and(Value::is_object) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn decide(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    proposal_id: &str,
+    rationale: &str,
+    evidence_sha256: &str,
+    owner: &AuthenticatedOwner,
+) -> Result<ApiResponse> {
+    let outcome_unknown = AuditEventType::ProposalOutcomeUnresolved;
+    let Some(rows) = committed_rows(conn, proposal_id)? else {
+        return blocked(409, "close-outcome-unknown-history-invalid");
+    };
+    // A repeated or concurrent owner command finds the committed close.
+    if let Some(existing) = rows
+        .iter()
+        .find(|row| row.record.event_type == outcome_unknown)
+    {
+        let same_request = existing.approver.as_deref() == Some(owner.0.as_str())
+            && existing
+                .detail
+                .as_deref()
+                .and_then(|detail| {
+                    serde_json::from_str::<coven_threads_core::OwnerAttestedCloseAuditDetail>(
+                        detail,
+                    )
+                    .ok()
+                })
+                .is_some_and(|detail| {
+                    detail.rationale == rationale
+                        && detail.attestation.evidence_sha256 == evidence_sha256
+                });
+        if !same_request {
+            return blocked(409, "proposal-already-decided");
+        }
+        return closed_response(proposal_id, existing.id, true);
+    }
+    if rows.iter().any(|row| {
+        matches!(
+            row.record.event_type,
+            AuditEventType::ProposalApproved
+                | AuditEventType::ProposalRejected
+                | AuditEventType::ProposalVetoed
+        )
+    }) {
+        return blocked(409, "proposal-already-decided");
+    }
+    if rows
+        .iter()
+        .any(|row| row.record.event_type == AuditEventType::ApplyAudit)
+    {
+        return blocked(409, "close-outcome-unknown-write-recorded");
+    }
+    let openings: Vec<&StoredRow> = rows
+        .iter()
+        .filter(|row| row.record.event_type == AuditEventType::ProposalWindowOpened)
+        .collect();
+    let submissions: Vec<&StoredRow> = rows
+        .iter()
+        .filter(|row| row.record.event_type == AuditEventType::ProposalSubmitted)
+        .collect();
+    let ([opening], [submission]) = (openings.as_slice(), submissions.as_slice()) else {
+        return blocked(409, "close-outcome-unknown-window-not-held");
+    };
+    let Some(Ok(window)) = opening
+        .detail
+        .as_deref()
+        .map(serde_json::from_str::<ProposalWindowAuditDetail>)
+    else {
+        return blocked(409, "close-outcome-unknown-history-invalid");
+    };
+    let now = crate::threads_clock::now(coven_home)?;
+    if now < window.deadline {
+        return blocked(409, "proposal-veto-window-open");
+    }
+    let in_flight: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM coven_ward_audit_reservations WHERE instr(lower(token), lower(?1)) > 0)",
+        [proposal_id],
+        |row| row.get(0),
+    )?;
+    if in_flight {
+        return blocked(409, "proposal-decision-in-progress");
+    }
+    let proposal = Uuid::parse_str(proposal_id)?;
+    let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(coven_home, proposal)?
+    else {
+        return blocked(409, "close-outcome-unknown-artifacts-ambiguous");
+    };
+    // A pending proposal or a live claim is still the ordinary path's.
+    if artifacts.pending + artifacts.claims > 0 {
+        return blocked(409, "close-outcome-unknown-window-not-held");
+    }
+    if artifacts.untrusted > 0 {
+        return blocked(409, "close-outcome-unknown-artifacts-ambiguous");
+    }
+    let intent_present = rows
+        .iter()
+        .any(|row| row.record.decision == "proposal-apply-intent");
+    let sidecar = applying_sidecar_retained(coven_home, proposal)?;
+    let marker = store_marker_audit_id(conn)?;
+    let replay_copy: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM coven_window_replay WHERE lower(proposal_id) = lower(?1))",
+        [proposal_id],
+        |row| row.get(0),
+    )?;
+    let eligibility = if intent_present || sidecar {
+        UnresolvedEligibility::InterruptedApply
+    } else if marker.is_some_and(|marker| submission.id <= marker)
+        && artifacts.quarantine == 0
+        && !replay_copy
+    {
+        UnresolvedEligibility::PreMarkerHistory
+    } else {
+        // Post-marker windows without an intent are option A's to settle, and
+        // quarantined or restorable ones belong to recovery or owner restore.
+        return blocked(409, "close-outcome-unknown-not-eligible");
+    };
+    let attestation = OwnerAttestation::new(
+        coven_threads_core::ProposalId(proposal),
+        owner.0.clone(),
+        AttestationMethod::OwnerCommand,
+        evidence_sha256.to_owned(),
+        window.evidence_replay_hash_hex.clone(),
+        eligibility,
+        intent_present,
+        sidecar,
+        submission.record.submitted_at,
+        marker,
+    );
+    let record = match WardAuditRecord::for_owner_attested_close(
+        opening.record.familiar_id.clone(),
+        &opening.record.ward_hash,
+        opening.record.files_touched.clone(),
+        opening.record.channel,
+        attestation,
+        rationale.to_owned(),
+        now,
+        now,
+    ) {
+        Ok(record) => record,
+        Err(_) => return blocked(409, "close-outcome-unknown-attestation-invalid"),
+    };
+    let history: Vec<CommittedAuditRow> = rows
+        .iter()
+        .map(|row| CommittedAuditRow::new(row.id, row.record.clone()))
+        .collect();
+    if let Err(refusal) = check_owner_attested_close(&record, &history, &owner.0) {
+        return json_response(
+            409,
+            &json!({
+                "blocked": true,
+                "why": "close-outcome-unknown-attestation-refused",
+                "rule": refusal.rule(),
+            }),
+        );
+    }
+    let decided_at = now.format(&time::format_description::well_known::Rfc3339)?;
+    conn.execute(
+        "INSERT INTO ward_audit (
+            event_type, proposal_id, familiar_id, ward_version, ward_hash,
+            tier, decision, approver, diff_hash, detail, files_touched,
+            channel, thread_id, submitted_at, decided_at
+        ) VALUES (?1, ?2, ?3, NULL, ?4, NULL, ?5, ?6, NULL, ?7, ?8, ?9, NULL, ?10, ?10)",
+        rusqlite::params![
+            record.event_type.tag(),
+            proposal_id,
+            opening.familiar,
+            record.ward_hash,
+            record.decision,
+            owner.0.as_str(),
+            record.detail,
+            opening.files_touched,
+            opening.channel,
+            decided_at,
+        ],
+    )
+    .context("appending the owner's outcome-unknown close to ward_audit")?;
+    let audit_id = conn.last_insert_rowid();
+    conn.execute(
+        "DELETE FROM coven_window_replay WHERE lower(proposal_id) = lower(?1)",
+        [proposal_id],
+    )?;
+    closed_response(proposal_id, audit_id, false)
+}
+
+fn closed_response(proposal_id: &str, audit_id: i64, idempotent: bool) -> Result<ApiResponse> {
+    json_response(
+        200,
+        &json!({
+            "ok": true,
+            "proposalId": proposal_id,
+            "decision": WindowCloseReason::RecoveryUnresolved.tag(),
+            "eventType": AuditEventType::ProposalOutcomeUnresolved.tag(),
+            "outcome": "unknown_may_have_been_written",
+            "auditId": audit_id,
+            "idempotent": idempotent,
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_owner_local_ipc_authenticates_the_owner() {
+        assert!(AuthenticatedOwner::from_transport(RequestAuthority::Tcp).is_none());
+        let owner = AuthenticatedOwner::from_transport(RequestAuthority::OwnerLocalIpc)
+            .expect("owner IPC authenticates the owner");
+        assert_eq!(owner.0.as_str(), OWNER_LOCAL_DECISION_ACTOR);
+    }
+
+    /// Fails if anything but the owner-gated IPC route reaches this module:
+    /// the scheduler, recovery, the reconciler or a new caller.
+    #[test]
+    fn only_the_owner_ipc_route_reaches_the_outcome_unknown_close() -> Result<()> {
+        fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    visit(&path, files)?;
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+            Ok(())
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let this = src.join("api").join("owner_outcome_unknown.rs");
+        let mut files = Vec::new();
+        visit(&src, &mut files)?;
+        let mut references = Vec::new();
+        let mut builders = Vec::new();
+        for file in files.iter().filter(|file| **file != this) {
+            let text = fs::read_to_string(file)?;
+            for (index, line) in text.lines().enumerate() {
+                if line.contains("owner_outcome_unknown::") {
+                    references.push((file.clone(), index, line.trim().to_owned()));
+                }
+                if line.contains("for_owner_attested_close") {
+                    builders.push((file.clone(), index, line.trim().to_owned()));
+                }
+            }
+        }
+        assert!(
+            builders.is_empty(),
+            "only this module may build an owner-attested close: {builders:?}"
+        );
+        let api = src.join("api.rs");
+        let lines: Vec<&str> = references
+            .iter()
+            .map(|(_, _, line)| line.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "match owner_outcome_unknown::AuthenticatedOwner::from_transport(authority) {",
+                "Some(owner) => owner_outcome_unknown::close(coven_home, id, body, owner),",
+            ],
+            "unexpected callers: {references:?}"
+        );
+        assert!(references.iter().all(|(file, _, _)| *file == api));
+        // Both references sit in the owner-only close route's arm.
+        let text = fs::read_to_string(&api)?;
+        let arm = text
+            .find("path.ends_with(\"/close-outcome-unknown\")")
+            .context("the owner close route")?;
+        let first = text
+            .find("owner_outcome_unknown::AuthenticatedOwner")
+            .context("route reference")?;
+        assert!(
+            first > arm && first - arm < 400,
+            "the owner close is reached outside its route"
+        );
+        Ok(())
+    }
+}
