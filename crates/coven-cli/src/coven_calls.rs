@@ -199,6 +199,10 @@ pub fn emit_running_from(
     parent_session_id: Option<&str>,
 ) -> Result<String> {
     let path = calls_path(coven_home);
+    // Redacted like stored session output, and before the cut: a secret cut
+    // in half is too short to recognize.
+    let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
+    let request = crate::privacy::redact_text_with_config(request, &privacy);
     let _writing = lock_ledger(coven_home)?;
     let mut file = load_file(&path)?;
 
@@ -207,7 +211,7 @@ pub fn emit_running_from(
         id: id.clone(),
         caller_familiar_id: caller_id.to_string(),
         callee_familiar_id: callee_id.to_string(),
-        request: truncate(request, MAX_REQUEST_CHARS),
+        request: truncate(&request, MAX_REQUEST_CHARS),
         status: CovenCallStatus::Running.as_str().to_string(),
         created_at: now_iso(),
         ended_at: None,
@@ -960,6 +964,46 @@ mod tests {
         );
         assert!(req.ends_with('…'));
     }
+    /// The request excerpt is shown wherever the ledger is, so it passes the
+    /// same redaction as the result and as stored session output. The key is
+    /// built here so no key-shaped literal sits in the source.
+    #[test]
+    fn a_recorded_request_is_redacted_like_stored_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = format!("sk-ant-{}", "c".repeat(40));
+
+        emit_running(
+            dir.path(),
+            "a",
+            "b",
+            &format!("Upload with {secret} and report back."),
+            None,
+        )
+        .unwrap();
+
+        let request = &load_calls(dir.path()).unwrap()[0].request;
+        assert!(!request.contains(&secret), "{request}");
+        assert!(request.starts_with("Upload with "), "{request}");
+        assert!(request.ends_with(" and report back."), "{request}");
+    }
+
+    /// Cutting first would leave the start of a secret that the cut made too
+    /// short to recognize.
+    #[test]
+    fn a_secret_that_crosses_the_request_limit_leaves_no_part_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = format!("sk-ant-{}", "c".repeat(40));
+        let prompt = format!(
+            "{} {secret} trailing words",
+            "x".repeat(MAX_REQUEST_CHARS - 12)
+        );
+
+        emit_running(dir.path(), "a", "b", &prompt, None).unwrap();
+
+        let request = &load_calls(dir.path()).unwrap()[0].request;
+        assert!(!request.contains("sk-ant-"), "{request}");
+    }
+
     // ── Lifecycle (#1914) ────────────────────────────────────────────────────
 
     const STARTED: &str = "2026-12-06T10:00:00.000Z";

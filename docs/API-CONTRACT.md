@@ -1625,7 +1625,7 @@ query parameters were ignored.
 | `id` | string | Call id. |
 | `callerFamiliarId` | string | The familiar that handed the work over. |
 | `calleeFamiliarId` | string | The familiar that received it. |
-| `request` | string | The prompt, cut to 300 characters and then ended with `…`. |
+| `request` | string | The prompt after the same privacy redaction as stored session output, cut to 300 characters and then ended with `…`. |
 | `status` | string | `running`, `completed`, `failed`, `cancelled`, or `unknown`. `unknown` is only ever reported, never stored. |
 | `createdAt` | string | When the call was recorded. |
 | `endedAt` | string, optional | When the callee session ended. Absent while `running` or `unknown`, and when a read cannot tell (see [What a read reports](#what-a-read-reports)). |
