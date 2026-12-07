@@ -3,6 +3,7 @@ summary: "Experimental Antigravity CLI adapter recipe for running Google's `agy`
 read_when:
   - Installing the Antigravity CLI adapter
   - Reviewing Antigravity CLI launch, permission, and session behavior
+  - Choosing a model or reasoning effort for an Antigravity CLI run
 title: "Antigravity CLI (experimental)"
 description: "Install and use Coven's experimental opt-in adapter recipe for Google's Antigravity CLI (`agy`) without promoting it to a bundled default harness."
 source_adjacent_reason: "Tracks the experimental Antigravity CLI adapter recipe and its argv contract implemented in harness.rs."
@@ -14,9 +15,10 @@ experimental until the checklist under [Current maturity](#current-maturity) is
 complete. It has no `coven-runtimes` registry entry yet.
 
 Coven does not embed or fork the Antigravity CLI. It launches the installed,
-unmodified `agy` binary in its documented headless mode and reads the plain-text
-response, the same way it runs any other one-shot coding-agent CLI. Coven never
-reads, stores, or forwards Google credentials.
+unmodified `agy` binary in its documented headless mode. A plain `coven run agy`
+reads the text response. A stream session reads `agy`'s documented event stream,
+so tool calls and token usage are visible. Coven never reads, stores, or
+forwards Google credentials.
 
 The Coven harness id is `agy`; the executable is `agy`.
 
@@ -82,10 +84,14 @@ for authentication, prints a login URL on stderr, and exits with status 1.
 |---|---|
 | One-shot prompt | `--output-format text --print=<prompt>` |
 | Interactive prompt | `--prompt-interactive=<prompt>` |
+| Stream turn (`coven run agy --stream-json`) | `--output-format stream-json --print=<prompt>` |
+| Stream session (chat, daemon) | `--output-format stream-json --input-format stream-json`, prompts on stdin |
 | Model selection | `--model <slug>`, with any provider prefix removed (`google/gemini-3.1-pro-high` becomes `gemini-3.1-pro-high`) |
+| `--think` | `--effort high` |
+| `--speed fast`, `balanced`, `thorough` | `--effort low`, `medium`, `high` |
 | Additional directory | `--add-dir <dir>`, repeated per directory |
-| Familiar identity | No flag. Coven prepends the identity line to the prompt. |
-| Session continuity | None. Every turn is a new conversation. |
+| Familiar identity | No flag. Coven prepends the identity line to a one-shot prompt. A stream session does not carry it yet. |
+| Session continuity | Within one stream session only. Nothing resumes across launches. |
 
 The prompt is bound to `--print` with `=` and is the final argv entry.
 `agy` rejects a stray positional argument, so a prompt cannot follow `--`. The
@@ -93,8 +99,70 @@ The prompt is bound to `--print` with `=` and is the final argv entry.
 executable directly and never builds a shell command string.
 
 In text output mode `agy` prints the response on stdout and sends errors,
-progress, and permission notices to stderr. Coven does no JSON parsing and no
-event translation. List model slugs with `agy models`.
+progress, and permission notices to stderr.
+
+## Tool calls and reasoning
+
+In stream mode `agy` prints its own `stream-json`: one `init` event, a
+`step_update` per step, and one `result` per turn. Coven translates those
+lines into the stream frames its chat, daemon, and `--stream-json` consumers
+already read, so nothing downstream is specific to `agy`:
+
+| `agy` event | Coven stream frame |
+|---|---|
+| `init` | `system` / `init`, with `agy`'s conversation id, tools, and permission mode |
+| `step_update`, `tool` step | `assistant` frame with a `tool_use` block (tool name and parameters), then a `tool_result` frame with the output, marked as an error when `agy` reports one |
+| `step_update`, `agent_response` step | one `assistant` text frame when the step finishes |
+| `result` | `result`, with the response, `is_error`, the turn count, and token usage |
+
+Chat shows each tool call as it is reported and surfaces a failed one. In
+`coven run agy --stream-json`, `harness_session_id` is `agy`'s conversation
+id.
+
+**Reasoning text is not available.** `agy` does not put the model's reasoning
+in its stream. It reports a thinking-token count, which Coven carries as
+`usage.thinking_tokens` on `assistant` and `result` frames. No flag makes
+`agy` print the reasoning itself.
+
+Response text arrives per finished step, not as it is typed. Steps Coven does
+not recognize are dropped, not guessed at. `coven run agy --stream-json-input`
+is refused: Coven does not forward stdin turns to `agy` from the command line
+yet.
+
+This translation follows Google's
+[headless documentation](https://antigravity.google/docs/cli/headless). Only
+the failure `result` line has been observed from the real binary; see
+[Current maturity](#current-maturity).
+
+## Models
+
+```bash
+coven adapter models agy
+coven adapter models agy --json
+coven run agy --model gemini-4-neon-high "what is in this project?"
+```
+
+`coven adapter models agy` runs `agy models` and prints the slugs your
+signed-in account can use. Coven asks `agy` every time and keeps no list of its
+own, so new and retired models appear as soon as `agy` reports them. If you are
+not signed in, `agy`'s own message is shown and the command exits non-zero.
+
+`agy` refuses an unknown `--model` with a non-zero exit; it does not fall back
+to another model.
+
+## Thinking and speed
+
+`coven run agy --think` and `--speed` set `agy`'s reasoning effort through
+`--effort`. `agy` accepts `low`, `medium`, `high`, `xhigh`, and `max`,
+depending on the model. Coven's flags reach `low`, `medium`, and `high`. For
+`xhigh`, pick a model slug that names it, such as `gemini-4-neon-xhigh`.
+
+`agy` has no speed or service-tier setting. `--speed` changes effort, not
+priority; for a faster model, choose a Flash slug. Google documents that
+`--effort` does not apply to the Orchestrator models.
+
+These flags apply to `coven run`. Sessions started from chat or the API carry
+the model but not an effort level, as for every other harness.
 
 ## Permissions
 
@@ -133,9 +201,12 @@ ran.
 
 ## Sessions
 
-`agy` cannot be given a conversation id up front. It reports the id only in its
-JSON output, and Coven does not read that output. The recipe therefore declares
-no continuity, and `coven run agy --continue <id>` is unsupported.
+A chat keeps one `agy` stream process alive and sends each turn to it on stdin,
+so turns in the same chat run share one `agy` conversation.
+
+Nothing resumes across launches. `agy` cannot be given a conversation id up
+front; it reports one in its stream, and Coven does not yet store that id for a
+later `--conversation` resume. `coven run agy --continue <id>` is unsupported.
 
 `agy` scopes its own conversations to the working directory. Coven does not
 pass `--continue`, so it never resumes one of your own `agy` conversations by
@@ -152,18 +223,28 @@ This recipe covers:
   (unit-tested);
 - a plain `coven run agy` turn against a fake `agy` that records its argv
   (smoke-tested);
+- stream translation in both directions, tested against the examples in
+  Google's documentation, and a two-turn daemon stream session against a fake
+  `agy`;
+- `--think`, `--speed`, and `coven adapter models agy` (unit- and
+  smoke-tested against a fake `agy`);
 - flag parsing checked against the real `agy` 1.5.25 binary on macOS without a
   sign-in: every flag in the tables above parses, a stray positional is
   rejected, and an unauthenticated headless run exits with status 1 after its
-  60-second wait.
+  60-second wait. An unauthenticated stream run prints the failure `result`
+  that Coven translates, and `agy models` prints its sign-in message.
 
 Not yet done, and required before this graduates past experimental:
 
 - an authenticated smoke test: one turn, `full`, `read-only`, and a write
   attempt under `read-only`;
+- an authenticated stream turn that uses a tool, to confirm the real event
+  stream matches the documented one, and an authenticated `agy models`;
 - the same on Linux and Windows;
-- a continuity design, either by reading `conversation_id` from
-  `--output-format json` or by driving `agy acp`;
+- continuity across launches, by storing the conversation id `agy` reports and
+  resuming with `--conversation`;
+- familiar identity in stream sessions, and stdin turns for
+  `--stream-json-input`;
 - a `coven-runtimes` registry entry with these recipe bytes.
 
 ## Upstream references

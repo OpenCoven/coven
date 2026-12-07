@@ -2437,6 +2437,227 @@ fn agy_adapter_runs_a_plain_read_only_turn() -> anyhow::Result<()> {
     Ok(())
 }
 
+struct AgyFixture {
+    _temp_dir: tempfile::TempDir,
+    coven_home: PathBuf,
+    path: std::ffi::OsString,
+    repo: PathBuf,
+    arg_log: PathBuf,
+}
+
+fn installed_fake_agy() -> anyhow::Result<AgyFixture> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let fake_bin = temp_dir.path().join("bin");
+    let repo = temp_dir.path().join("repo");
+    let arg_log = temp_dir.path().join("agy-args.log");
+    fs::create_dir_all(&fake_bin)?;
+    fs::create_dir_all(&repo)?;
+    init_git_repo(&repo)?;
+    write_fake_agy(&fake_bin)?;
+    let path = prepend_path(&fake_bin);
+    let install = run_coven(
+        &coven_bin(),
+        &coven_home,
+        &path,
+        &["adapter", "install", "agy"],
+    )?;
+    assert_success("adapter install agy", &install);
+    Ok(AgyFixture {
+        _temp_dir: temp_dir,
+        coven_home,
+        path,
+        repo,
+        arg_log,
+    })
+}
+
+/// `coven run agy --stream-json` reads agy's own event stream and prints
+/// the frames Coven's stream consumers read: the tool call, its result, the
+/// response, and a result carrying agy's conversation id and token usage.
+#[test]
+fn agy_stream_json_run_shows_the_tool_call_and_thinking_usage() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let arg_log_value = fixture.arg_log.to_string_lossy().into_owned();
+    let turn = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--stream-json",
+            "--think",
+            "explain this repo",
+        ],
+    )?;
+    assert_success("agy stream turn", &turn);
+
+    let frames: Vec<serde_json::Value> = String::from_utf8(turn.stdout.clone())?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let of_type = |kind: &str| -> Vec<&serde_json::Value> {
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == kind)
+            .collect()
+    };
+    let conversation = "edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3";
+
+    let assistant = of_type("assistant");
+    let tool_use = assistant
+        .iter()
+        .map(|frame| &frame["message"]["content"][0])
+        .find(|block| block["type"] == "tool_use")
+        .expect("the tool call must be visible in the stream");
+    assert_eq!(tool_use["name"], "run_command");
+    assert_eq!(tool_use["input"]["CommandLine"], "echo hello_headless_demo");
+
+    let tool_results = of_type("tool_result");
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0]["tool_use_id"], tool_use["id"]);
+    assert_eq!(tool_results[0]["is_error"], false);
+    assert_eq!(
+        tool_results[0]["content"][0]["text"],
+        "hello_headless_demo\r\n"
+    );
+
+    let text = assistant
+        .iter()
+        .map(|frame| &frame["message"]["content"][0])
+        .find(|block| block["type"] == "text")
+        .expect("the response text must be in the stream");
+    assert_eq!(text["text"], "It printed hello.");
+
+    let native_result = of_type("result")
+        .into_iter()
+        .find(|frame| frame["harness_session_id"] == conversation)
+        .expect("agy's own result must reach the stream with its conversation id");
+    assert_eq!(native_result["is_error"], false);
+    assert_eq!(native_result["usage"]["thinking_tokens"], 551);
+    assert_ne!(
+        native_result["session_id"], conversation,
+        "session_id is the Coven ledger id, not agy's conversation id"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.get("event").is_none()),
+        "no untranslated agy event may reach stdout"
+    );
+
+    let invocations = fs::read_to_string(&fixture.arg_log)?;
+    let args: Vec<&str> = invocations.lines().collect();
+    assert!(invocations.contains("--output-format\nstream-json\n"));
+    assert!(invocations.contains("--effort\nhigh\n"));
+    assert!(
+        !invocations.contains("--input-format"),
+        "a one-shot stream run must not ask agy to read prompts from stdin"
+    );
+    assert_eq!(args.last(), Some(&"--print=explain this repo"));
+    Ok(())
+}
+
+#[test]
+fn agy_stream_json_input_is_refused_before_launch() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let arg_log_value = fixture.arg_log.to_string_lossy().into_owned();
+    let turn = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--stream-json",
+            "--stream-json-input",
+            "explain this repo",
+        ],
+    )?;
+    assert!(!turn.status.success(), "the run must be refused");
+    let stderr = String::from_utf8_lossy(&turn.stderr);
+    assert!(
+        stderr.contains("--stream-json-input") && stderr.contains("agy"),
+        "the refusal must name the flag and the harness: {stderr}"
+    );
+    assert!(!fixture.arg_log.exists(), "agy must not have been launched");
+    Ok(())
+}
+
+#[test]
+fn adapter_models_lists_what_the_harness_reports() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let listing = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "models", "agy", "--json"],
+    )?;
+    assert_success("adapter models agy", &listing);
+    let report: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
+    assert_eq!(report["harness"], "agy");
+    assert_eq!(
+        report["models"],
+        serde_json::json!([
+            {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"},
+            {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+            {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+        ])
+    );
+
+    let table = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "models", "agy"],
+    )?;
+    assert_success("adapter models agy table", &table);
+    assert_stdout_contains("adapter models agy table", &table, "gemini-4-neon-high");
+    assert_stdout_contains("adapter models agy table", &table, "Gemini 4 Neon (High)");
+    Ok(())
+}
+
+#[test]
+fn adapter_models_reports_the_harness_sign_in_message() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let listing = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_SIGNED_OUT", "1")],
+        &["adapter", "models", "agy"],
+    )?;
+    assert!(!listing.status.success());
+    let stderr = String::from_utf8_lossy(&listing.stderr);
+    assert!(
+        stderr.contains("Please sign in to view available models"),
+        "the harness's own reason must be shown: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn adapter_models_says_when_an_adapter_has_no_model_listing() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let listing = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "models", "codex"],
+    )?;
+    assert!(!listing.status.success());
+    let stderr = String::from_utf8_lossy(&listing.stderr);
+    assert!(
+        stderr.contains("codex") && stderr.contains("does not declare a model listing"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
 #[test]
 fn adapter_install_hermes_replaces_existing_manifest() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
@@ -3160,6 +3381,31 @@ if [ -n "$FAKE_AGY_ARG_LOG" ]; then
     printf '%s\n' "$arg" >> "$FAKE_AGY_ARG_LOG"
   done
 fi
+
+if [ "$1" = "models" ]; then
+  if [ -n "$FAKE_AGY_SIGNED_OUT" ]; then
+    printf 'Fetching available models...\n' >&2
+    printf 'Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n' >&2
+    exit 1
+  fi
+  printf 'gemini-4-neon-xhigh           Gemini 4 Neon (XHigh)\n'
+  printf 'gemini-4-neon-high            Gemini 4 Neon (High)\n'
+  printf 'gemini-pro-orchestrator       Orchestrator (Carbon)\n'
+  printf '...\n'
+  exit 0
+fi
+
+case " $* " in
+  *" stream-json "*)
+    printf '%s\n' '{"event":"init","conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","init":{"cwd":"/workspace/project","tools":["ask_permission","run_command","write_to_file"],"permission_mode":"request-review"}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":0,"state":"DONE","step_type":"user_input"}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.07,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hello_headless_demo"},"output":"hello_headless_demo\r\n"}}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"It printed "}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"hello.","duration_seconds":6.28,"usage":{"input_tokens":10302,"output_tokens":582,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":10884}}}'
+    printf '%s\n' '{"event":"result","result":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","status":"SUCCESS","response":"It printed hello.","duration_seconds":6.88,"num_turns":1,"usage":{"input_tokens":10418,"output_tokens":589,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":11007}}}'
+    exit 0
+    ;;
+esac
 
 printf 'fake agy reply\n'
 "#,

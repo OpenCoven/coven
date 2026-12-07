@@ -196,6 +196,65 @@ fn declared_capabilities_in(specs: &[HarnessCommandSpec], harness_id: &str) -> C
         .unwrap_or(Capabilities::BASELINE)
 }
 
+/// The stream-mode wire format the configured harness declares. Unknown ids
+/// get the Claude-shaped default, which is a pass-through.
+pub fn declared_stream_protocol(harness_id: &str) -> StreamProtocol {
+    declared_stream_protocol_in(
+        &configured_harness_specs().unwrap_or_else(|_| built_in_harness_specs()),
+        harness_id,
+    )
+}
+
+fn declared_stream_protocol_in(specs: &[HarnessCommandSpec], harness_id: &str) -> StreamProtocol {
+    specs
+        .iter()
+        .find(|spec| spec.id == harness_id)
+        .map(|spec| spec.stream_protocol)
+        .unwrap_or_default()
+}
+
+/// The argv tail that carries a one-shot prompt on a stream-mode launch: the
+/// declared prompt flag bound with `=` for a harness that rejects a positional
+/// prompt, and the `-- <prompt>` options-terminator form otherwise.
+pub fn stream_prompt_args(harness_id: &str, prompt: &str) -> Vec<String> {
+    stream_prompt_args_in(
+        &configured_harness_specs().unwrap_or_else(|_| built_in_harness_specs()),
+        harness_id,
+        prompt,
+    )
+}
+
+fn stream_prompt_args_in(
+    specs: &[HarnessCommandSpec],
+    harness_id: &str,
+    prompt: &str,
+) -> Vec<String> {
+    match specs
+        .iter()
+        .find(|spec| spec.id == harness_id)
+        .and_then(|spec| spec.prompt_flag.as_deref())
+    {
+        Some(flag) => vec![format!("{flag}={prompt}")],
+        None => vec!["--".to_string(), prompt.to_string()],
+    }
+}
+
+/// The program and arguments that list the harness's available models, when
+/// the adapter declares a model listing.
+pub fn models_command(harness_id: &str) -> Result<Option<(String, Vec<String>)>> {
+    Ok(models_command_in(&configured_harness_specs()?, harness_id)
+        .map(|(executable, args)| (spawn_executable_for_platform(&executable), args)))
+}
+
+fn models_command_in(
+    specs: &[HarnessCommandSpec],
+    harness_id: &str,
+) -> Option<(String, Vec<String>)> {
+    let spec = specs.iter().find(|spec| spec.id == harness_id)?;
+    let args = spec.models_command.clone()?;
+    Some((spec.executable.clone(), args))
+}
+
 /// Whether the harness CLI has a long-lived JSON-streaming mode the daemon
 /// can keep alive across chat turns. Claude does (`stream-json`); codex
 /// doesn't (only one-shot `codex exec`). Unix kills the stream process tree
@@ -352,6 +411,33 @@ pub struct HarnessCommandSpec {
     /// `stream_args` for cold-started turns: adapters declare how to initialize
     /// or resume an upstream conversation without Coven hardcoding ids.
     pub continuity_args: Option<ContinuityArgs>,
+    /// The wire format this harness speaks in stream mode. Everything that
+    /// reads a stream session reads Claude-shaped frames; a harness with its
+    /// own protocol is translated at the process boundary.
+    pub stream_protocol: StreamProtocol,
+    /// CLI flag that takes a reasoning-effort level (`low`, `medium`, `high`).
+    /// When set, `coven run --think` and `--speed` forward `[flag, <level>]`.
+    /// `None` means the harness declares no effort mechanism, so both are
+    /// warned no-ops for it.
+    pub effort_flag: Option<String>,
+    /// Arguments that make the harness print the models the signed-in account
+    /// can use, one `<id>  <label>` per line (e.g. `["models"]`). `None` means
+    /// the harness declares no model listing.
+    pub models_command: Option<Vec<String>>,
+}
+
+/// The wire format a stream-mode harness speaks on stdin and stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum StreamProtocol {
+    /// Claude Code's `stream-json`: `type`-keyed frames out, `type: "user"`
+    /// envelopes in. The default, and the shape every consumer reads.
+    #[default]
+    #[serde(rename = "claude-stream-json")]
+    ClaudeStreamJson,
+    /// The Antigravity CLI's `stream-json`: `event`-keyed frames out,
+    /// `event: "user"` envelopes in. Translated by `crate::agy_stream`.
+    #[serde(rename = "agy-stream-json")]
+    AgyStreamJson,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,6 +760,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
             // no think/speed toggles.
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: Vec::new(),
                 resume_prefix_args: vec![
@@ -741,6 +830,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
                 session_id_flag: Some("--session-id".to_string()),
                 resume_flag: Some("--resume".to_string()),
             }),
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: Some("--effort".to_string()),
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: vec!["--print".to_string()],
                 resume_prefix_args: vec!["--print".to_string()],
@@ -791,6 +883,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
                 session_id_flag: Some("--session-id".to_string()),
                 resume_flag: Some("--resume".to_string()),
             }),
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: Some("--effort".to_string()),
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: vec!["--print".to_string()],
                 resume_prefix_args: vec!["--print".to_string()],
@@ -858,6 +953,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
                 speed: true,
             },
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: Some("--effort".to_string()),
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: vec!["--no-color".to_string()],
                 resume_prefix_args: vec!["--no-color".to_string()],
@@ -1174,6 +1272,18 @@ fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -> bo
 //   default cannot turn stdout into JSON.
 // - agy has no system-prompt flag, so familiar identity is prepended to the
 //   prompt, and no flag assigns a session id, so no continuity is declared.
+// - Stream mode is agy's own `stream-json` (`event`-keyed lines, not
+//   Claude's `type`-keyed frames), declared as `stream_protocol` and
+//   translated by `crate::agy_stream`. A stream session takes prompts on
+//   stdin; agy drops a `--print` prompt when `--input-format stream-json` is
+//   set, so stream launches carry no prompt argument. The translation follows
+//   Google's documented examples: only the failure `result` line has been
+//   seen from a real binary.
+// - agy puts no reasoning text in its stream, only a thinking-token count.
+// - `--effort` takes `low` through `max` depending on the model; Coven's
+//   `--think` and `--speed` reach `low`, `medium`, and `high`.
+// - `agy models` lists the model slugs the signed-in account can use, and
+//   fails with a sign-in message otherwise.
 //
 // Permission caveats, for whoever edits the mapping:
 //
@@ -1207,11 +1317,24 @@ const AGY_ADAPTER_MANIFEST: &str = r#"{
       "model_flag": "--model",
       "add_dir_flag": "--add-dir",
       "capabilities": {
-        "stream": false,
+        "stream": true,
         "preassigned_session_id": false,
-        "think": false,
-        "speed": false
+        "think": true,
+        "speed": true
       },
+      "stream_args": {
+        "prefix_args": [
+          "--output-format",
+          "stream-json",
+          "--input-format",
+          "stream-json"
+        ]
+      },
+      "stream_protocol": "agy-stream-json",
+      "effort_flag": "--effort",
+      "models_command": [
+        "models"
+      ],
       "sandbox": {
         "full_args": [
           "--dangerously-skip-permissions"
@@ -1222,7 +1345,7 @@ const AGY_ADAPTER_MANIFEST: &str = r#"{
       },
       "version": "0.1.0",
       "homepage": "https://antigravity.google/docs/cli/headless",
-      "description": "Google Antigravity CLI adapter. Finite one-shot headless runs via `--print=<prompt>` in text output mode: stdout carries the response and diagnostics go to stderr, so there is no event protocol or translation layer. Full permission maps to `--dangerously-skip-permissions`; read-only maps to session-only `--settings` that deny file writes and commands. No stream mode and no session continuity: every turn is a fresh process."
+      "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort`; `agy models` lists the available models. Full permission maps to `--dangerously-skip-permissions`; read-only maps to session-only `--settings` that deny file writes and commands. No continuity across launches."
     }
   ]
 }
@@ -1700,6 +1823,16 @@ struct ExternalHarnessAdapterSpec {
     /// One-shot non-interactive continuity args.
     #[serde(default, alias = "continuityArgs")]
     continuity_args: Option<ContinuityArgs>,
+    /// Stream-mode wire format. Omit for Claude-shaped `stream-json`.
+    #[serde(default, alias = "streamProtocol")]
+    stream_protocol: StreamProtocol,
+    /// CLI flag that takes a reasoning-effort level. Requires
+    /// `capabilities.think` or `capabilities.speed`.
+    #[serde(default, alias = "effortFlag")]
+    effort_flag: Option<String>,
+    /// Arguments that make the executable list its available models.
+    #[serde(default, alias = "modelsCommand")]
+    models_command: Option<Vec<String>>,
 }
 
 impl ExternalHarnessAdapterSpec {
@@ -1831,6 +1964,35 @@ impl ExternalHarnessAdapterSpec {
             }
             _ => {}
         }
+        if self.stream_protocol != StreamProtocol::default() && !self.capabilities.stream {
+            anyhow::bail!(
+                "external harness adapter `{id}` in {} declares `stream_protocol` but \
+                 `capabilities.stream` is false (dead config)",
+                manifest_path.display()
+            );
+        }
+        let effort_flag = match self.effort_flag.as_deref().map(str::trim) {
+            None => None,
+            Some("") => anyhow::bail!(
+                "external harness adapter `{id}` in {} declares an empty `effort_flag`",
+                manifest_path.display()
+            ),
+            Some(_) if !self.capabilities.think && !self.capabilities.speed => anyhow::bail!(
+                "external harness adapter `{id}` in {} provides `effort_flag` but declares \
+                 neither `capabilities.think` nor `capabilities.speed` (dead config)",
+                manifest_path.display()
+            ),
+            Some(flag) => Some(flag.to_string()),
+        };
+        if let Some(args) = &self.models_command {
+            if args.is_empty() || args.iter().any(|arg| arg.trim().is_empty()) {
+                anyhow::bail!(
+                    "external harness adapter `{id}` in {} declares a `models_command` with \
+                     no arguments or a blank argument",
+                    manifest_path.display()
+                );
+            }
+        }
         if let Some(args) = &self.continuity_args {
             if !args.has_init_launch() && !args.has_resume_launch() {
                 anyhow::bail!(
@@ -1934,6 +2096,9 @@ impl ExternalHarnessAdapterSpec {
                 .filter(|flag| !flag.is_empty()),
             capabilities: self.capabilities,
             stream_args: self.stream_args,
+            stream_protocol: self.stream_protocol,
+            effort_flag,
+            models_command: self.models_command,
             continuity_args: self.continuity_args,
         }))
     }
@@ -2202,7 +2367,7 @@ fn command_parts_with_specs(
     // that declare no add-dir mechanism yield no args (the run layer warns).
     let add_dir_args: Vec<String> = spec.add_dir_args(options.add_dirs);
     let launch_policy_args = launch_policy_args(harness_id, mode, options)?;
-    let mut launch_option_args = launch_option_args(harness_id, options);
+    let mut launch_option_args = launch_option_args(&spec, options);
     if let Some(limit) = options.max_turns {
         let declared = spec
             .run_budget()
@@ -2371,19 +2536,15 @@ fn add_codex_exec_json_flag(spec: &HarnessCommandSpec, args: &mut Vec<String>) -
     Ok(())
 }
 
-fn launch_option_args(harness_id: &str, options: HarnessLaunchOptions<'_>) -> Vec<String> {
-    // Claude, the engine, and Copilot share the same `--effort <level>` flag,
-    // and Copilot accepts every level `claude_effort` emits (verified against
-    // the installed copilot CLI).
-    if harness_id != "claude"
-        && harness_id != crate::engine::ENGINE_HARNESS_ID
-        && harness_id != "copilot"
-    {
+/// `--think` and `--speed` as the harness's declared effort flag. A harness
+/// that declares none (codex) gets no argument; the run layer warns.
+fn launch_option_args(spec: &HarnessCommandSpec, options: HarnessLaunchOptions<'_>) -> Vec<String> {
+    let Some(flag) = spec.effort_flag.as_deref() else {
         return Vec::new();
-    }
+    };
     options
         .claude_effort()
-        .map(|effort| vec!["--effort".to_string(), effort.to_string()])
+        .map(|effort| vec![flag.to_string(), effort.to_string()])
         .unwrap_or_default()
 }
 
@@ -3110,6 +3271,9 @@ mod tests {
             add_dir_flag: None,
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: None,
         };
 
@@ -3639,7 +3803,6 @@ mod tests {
             agy.sandbox_args(Permission::ReadOnly),
             [AGY_READ_ONLY_SETTINGS_ARG]
         );
-        assert!(!agy.capabilities.stream);
         assert!(!agy.capabilities.preassigned_session_id);
         Ok(())
     }
@@ -3686,6 +3849,261 @@ mod tests {
     /// agy cannot be handed a session id up front, and resuming needs an id
     /// only its own output reveals. Until Coven reads that id, every turn is
     /// a fresh conversation and no continuity flag may be invented.
+    #[test]
+    fn agy_recipe_declares_stream_effort_and_model_listing() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+
+        assert!(agy.capabilities.stream);
+        assert!(agy.capabilities.think);
+        assert!(agy.capabilities.speed);
+        assert_eq!(agy.stream_protocol, StreamProtocol::AgyStreamJson);
+        assert_eq!(
+            agy.stream_args,
+            Some(StreamArgs {
+                prefix_args: vec![
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--input-format".to_string(),
+                    "stream-json".to_string(),
+                ],
+                session_id_flag: None,
+                resume_flag: None,
+            })
+        );
+        assert_eq!(agy.effort_flag.as_deref(), Some("--effort"));
+        assert_eq!(agy.models_command, Some(vec!["models".to_string()]));
+        Ok(())
+    }
+
+    /// A stream session takes its prompts on stdin, so the launch carries no
+    /// prompt argument: `agy` drops a `--print` prompt in that mode.
+    #[test]
+    fn installed_agy_recipe_launches_a_stream_session_without_a_prompt_argument(
+    ) -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+
+        let parts = command_parts_in_specs(
+            &specs,
+            "agy",
+            "",
+            HarnessLaunchMode::Stream,
+            None,
+            None,
+            HarnessLaunchOptions {
+                model: Some("google/gemini-4-neon-high"),
+                think: true,
+                ..Default::default()
+            },
+        )?;
+
+        assert_eq!(
+            parts,
+            (
+                "agy".to_string(),
+                vec![
+                    "--model".to_string(),
+                    "gemini-4-neon-high".to_string(),
+                    "--effort".to_string(),
+                    "high".to_string(),
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--input-format".to_string(),
+                    "stream-json".to_string(),
+                ],
+            )
+        );
+        assert_eq!(
+            declared_stream_protocol_in(&specs, "agy"),
+            StreamProtocol::AgyStreamJson
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_agy_recipe_maps_think_and_speed_to_effort() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        let effort = |options: HarnessLaunchOptions<'_>| -> anyhow::Result<Option<String>> {
+            let (_, args) = command_parts_in_specs(
+                &specs,
+                "agy",
+                "hi",
+                HarnessLaunchMode::NonInteractive,
+                None,
+                None,
+                options,
+            )?;
+            Ok(args
+                .iter()
+                .position(|arg| arg == "--effort")
+                .map(|at| args[at + 1].clone()))
+        };
+
+        assert_eq!(effort(HarnessLaunchOptions::default())?, None);
+        assert_eq!(
+            effort(HarnessLaunchOptions {
+                think: true,
+                ..Default::default()
+            })?
+            .as_deref(),
+            Some("high")
+        );
+        for (speed, level) in [
+            (HarnessSpeed::Fast, "low"),
+            (HarnessSpeed::Balanced, "medium"),
+            (HarnessSpeed::Thorough, "high"),
+        ] {
+            assert_eq!(
+                effort(HarnessLaunchOptions {
+                    speed: Some(speed),
+                    ..Default::default()
+                })?
+                .as_deref(),
+                Some(level)
+            );
+        }
+        Ok(())
+    }
+
+    fn effort_test_manifest(extra: &str) -> String {
+        format!(
+            r#"{{"adapters":[{{"id":"custom","label":"Custom","executable":"custom",
+            "interactive_prompt_prefix_args":[],"non_interactive_prompt_prefix_args":[],
+            "install_hint":"Install custom."{extra}}}]}}"#
+        )
+    }
+
+    fn parse_custom(extra: &str) -> anyhow::Result<Vec<HarnessCommandSpec>> {
+        parse_external_harness_specs(
+            &effort_test_manifest(extra),
+            Path::new("custom.json"),
+            &built_in_harness_specs(),
+        )
+    }
+
+    /// The effort flag is the adapter's declaration: no harness id is special.
+    #[test]
+    fn effort_flag_is_declared_by_the_adapter_not_by_its_id() -> anyhow::Result<()> {
+        let mut specs = built_in_harness_specs();
+        specs.extend(parse_custom(
+            r#","capabilities":{"think":true},"effort_flag":"--reasoning-effort""#,
+        )?);
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "custom",
+            "hi",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions {
+                think: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(args[..2], ["--reasoning-effort", "high"]);
+
+        let mut legacy = built_in_harness_specs();
+        legacy.extend(parse_custom(r#","capabilities":{"think":true}"#)?);
+        let (_, args) = command_parts_in_specs(
+            &legacy,
+            "custom",
+            "hi",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions {
+                think: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            !args.iter().any(|arg| arg == "high"),
+            "an adapter that declares no effort flag gets no effort argument"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_effort_flags_match_the_harnesses_that_take_one() {
+        let specs = built_in_harness_specs();
+        let flag = |id: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.id == id)
+                .and_then(|spec| spec.effort_flag.clone())
+        };
+        assert_eq!(flag("claude").as_deref(), Some("--effort"));
+        assert_eq!(flag("copilot").as_deref(), Some("--effort"));
+        assert_eq!(
+            flag(crate::engine::ENGINE_HARNESS_ID).as_deref(),
+            Some("--effort")
+        );
+        assert_eq!(flag("codex"), None);
+    }
+
+    #[test]
+    fn manifest_rejects_effort_stream_protocol_and_model_listing_that_cannot_work() {
+        for (extra, expected) in [
+            (r#","effort_flag":"--effort""#, "effort_flag"),
+            (
+                r#","capabilities":{"think":true},"effort_flag":"  ""#,
+                "effort_flag",
+            ),
+            (r#","stream_protocol":"agy-stream-json""#, "stream_protocol"),
+            (r#","models_command":[]"#, "models_command"),
+            (r#","models_command":["models"," "]"#, "models_command"),
+        ] {
+            let Err(error) = parse_custom(extra) else {
+                panic!("a manifest with {extra} must be rejected");
+            };
+            assert!(
+                format!("{error:#}").contains(expected),
+                "the refusal for {extra} must name `{expected}`: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_shot_stream_prompt_uses_the_declared_prompt_flag() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        assert_eq!(
+            stream_prompt_args_in(&specs, "agy", "-x explain"),
+            ["--print=-x explain"]
+        );
+        assert_eq!(
+            stream_prompt_args_in(&specs, "claude", "-x explain"),
+            ["--", "-x explain"]
+        );
+        assert_eq!(
+            declared_stream_protocol_in(&specs, "claude"),
+            StreamProtocol::ClaudeStreamJson
+        );
+        assert_eq!(
+            declared_stream_protocol_in(&specs, "no-such-harness"),
+            StreamProtocol::ClaudeStreamJson
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_adapter_that_declares_a_model_listing_has_a_models_command() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        assert_eq!(
+            models_command_in(&specs, "agy"),
+            Some(("agy".to_string(), vec!["models".to_string()]))
+        );
+        assert_eq!(models_command_in(&specs, "claude"), None);
+        assert_eq!(models_command_in(&specs, "no-such-harness"), None);
+        Ok(())
+    }
+
+    /// The chat app resumes a conversation only when it can name it up front
+    /// or capture its id. `agy` offers neither outside the stream itself.
+    #[test]
+    fn agy_chat_sessions_do_not_claim_cross_launch_resume() -> anyhow::Result<()> {
+        assert!(!spec_supports_chat_resume(&agy_recipe_spec()?));
+        Ok(())
+    }
+
     #[test]
     fn agy_recipe_declares_no_session_continuity() -> anyhow::Result<()> {
         let agy = agy_recipe_spec()?;
@@ -5953,6 +6371,9 @@ mod tests {
             add_dir_flag: None,
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: None,
         };
         assert!(!spec.supports_permission());
@@ -5981,6 +6402,9 @@ mod tests {
             add_dir_flag: None,
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: None,
         };
         assert!(!spec.supports_add_dir());
