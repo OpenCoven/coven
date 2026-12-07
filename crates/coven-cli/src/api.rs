@@ -16006,7 +16006,10 @@ pub(crate) mod tests {
         }
 
         fn wait(self) -> Result<T> {
-            match self.completion.recv_timeout(TEST_SYNC_TIMEOUT) {
+            // Completion can contend with other tests for the process-wide Ward lock.
+            // This is a hang guard, not a latency assertion.
+            const WORKER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
+            match self.completion.recv_timeout(WORKER_HANG_GUARD) {
                 Ok(result) => {
                     self.handle.join().unwrap_or_else(|_| {
                         panic!("{} panicked after reporting completion", self.description)
@@ -16020,7 +16023,7 @@ pub(crate) mod tests {
                     anyhow::bail!("{} exited without reporting completion", self.description)
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => anyhow::bail!(
-                    "timed out after {TEST_SYNC_TIMEOUT:?} waiting for {}",
+                    "timed out after {WORKER_HANG_GUARD:?} waiting for {}",
                     self.description
                 ),
             }
