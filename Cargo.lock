@@ -1027,8 +1027,8 @@ dependencies = [
 
 [[package]]
 name = "coven-threads-core"
-version = "0.2.0"
-source = "git+https://github.com/OpenCoven/coven-threads?rev=7b5a9e688bff46bf9093e6065820921d119c4747#7b5a9e688bff46bf9093e6065820921d119c4747"
+version = "0.3.0"
+source = "git+https://github.com/OpenCoven/coven-threads?rev=c3b7debfc206d3b222e37ed40b6c62e4bca3667a#c3b7debfc206d3b222e37ed40b6c62e4bca3667a"
 dependencies = [
  "blake3",
  "serde",
@@ -5019,7 +5019,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
