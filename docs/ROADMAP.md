@@ -110,7 +110,7 @@ Shipped:
 - Provider-owned `coven setup` login for those three harnesses, with optional
   explicitly consented ephemeral verification and redacted certification
   reports.
-- Trusted opt-in recipes for Hermes 1.0.3 and OpenCode 0.1.1; experimental opt-in recipe for Grok Build 1.0.0.
+- Trusted opt-in recipes for Hermes 1.0.3 and OpenCode 0.1.1; experimental opt-in recipes for Grok Build 1.0.0 and Antigravity CLI 0.1.0.
 - PTY-backed `coven run codex|claude|copilot <prompt>` sessions.
 - SQLite-backed session metadata and event log.
 - Session browser and rituals: **Rejoin**, **View Log**, **Summon**, **Archive**, **Sacrifice**.

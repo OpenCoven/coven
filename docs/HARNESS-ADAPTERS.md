@@ -16,7 +16,7 @@ Coven should treat every harness as an adapter. The daemon ships a small bundled
 | --- | --- | --- |
 | Bundled compatibility default | Codex, Claude Code, GitHub Copilot CLI | Install the harness; no Coven recipe. |
 | Trusted opt-in recipe | Hermes 1.0.3, OpenCode 0.1.1 | Install the upstream CLI, then its named Coven recipe (for example, `coven adapter install hermes`). |
-| Experimental opt-in recipe | Grok Build 1.0.0 | Install the upstream CLI and recipe; the promotion checklist remains open. |
+| Experimental opt-in recipe | Grok Build 1.0.0, Antigravity CLI 0.1.0 | Install the upstream CLI and recipe; the promotion checklist remains open. |
 | Future adapter direction | Aider, Gemini, Cline, custom | No bundled or trusted-recipe claim. |
 
 The goal is a harness-neutral runtime:

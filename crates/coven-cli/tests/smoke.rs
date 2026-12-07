@@ -2330,6 +2330,114 @@ fn grok_adapter_runs_a_plain_turn() -> anyhow::Result<()> {
 }
 
 #[test]
+fn adapter_install_agy_writes_trusted_manifest() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let coven = coven_bin();
+
+    let install = run_coven(&coven, &coven_home, &path, &["adapter", "install", "agy"])?;
+
+    assert_success("adapter install agy", &install);
+    assert_stdout_contains("adapter install agy", &install, "Installed adapter `agy`");
+    // The generic first-run hint applies: with --permission omitted agy runs
+    // in its own headless default, which can read the project and answer.
+    assert_stdout_contains(
+        "adapter install agy",
+        &install,
+        "coven run agy \"what is in this project?\"",
+    );
+    let manifest_path = coven_home.join("adapters").join("agy.json");
+    let manifest = serde_json::from_str::<Value>(&fs::read_to_string(manifest_path)?)?;
+    let adapter = manifest
+        .get("adapters")
+        .and_then(Value::as_array)
+        .and_then(|adapters| adapters.first())
+        .expect("installed manifest should include one adapter");
+    assert_eq!(adapter.get("id").and_then(Value::as_str), Some("agy"));
+    assert_eq!(
+        adapter.get("executable").and_then(Value::as_str),
+        Some("agy")
+    );
+    assert_eq!(
+        adapter.get("prompt_flag").and_then(Value::as_str),
+        Some("--print")
+    );
+
+    // Keep diagnosis independent of whether agy is installed on the
+    // contributor's machine.
+    let doctor = run_coven(
+        &coven,
+        &coven_home,
+        &OsString::new(),
+        &["adapter", "doctor", "agy"],
+    )?;
+    assert_failure("adapter doctor agy", &doctor);
+    assert_stdout_contains("adapter doctor agy", &doctor, "Antigravity CLI");
+    assert_stdout_contains("adapter doctor agy", &doctor, "manifest:");
+    assert_stdout_contains(
+        "adapter doctor agy",
+        &doctor,
+        "Adapter doctor found unavailable adapters",
+    );
+    Ok(())
+}
+
+/// A plain `coven run agy --permission read-only <prompt>` turn against a
+/// fake `agy` that records its argv. agy rejects positional prompts, so the
+/// recorded argv must end with the prompt bound to `--print`.
+#[test]
+fn agy_adapter_runs_a_plain_read_only_turn() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let fake_bin = temp_dir.path().join("bin");
+    let repo = temp_dir.path().join("repo");
+    let arg_log = temp_dir.path().join("agy-args.log");
+    fs::create_dir_all(&fake_bin)?;
+    fs::create_dir_all(&repo)?;
+    init_git_repo(&repo)?;
+    write_fake_agy(&fake_bin)?;
+    let path = prepend_path(&fake_bin);
+    let coven = coven_bin();
+
+    let install = run_coven(&coven, &coven_home, &path, &["adapter", "install", "agy"])?;
+    assert_success("adapter install agy", &install);
+    let doctor = run_coven(&coven, &coven_home, &path, &["adapter", "doctor", "agy"])?;
+    assert_success("adapter doctor available agy", &doctor);
+
+    let arg_log_value = arg_log.to_string_lossy().into_owned();
+    let turn = run_coven_in(
+        &coven,
+        &coven_home,
+        &path,
+        &repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--permission",
+            "read-only",
+            "explain this repo",
+        ],
+    )?;
+    assert_success("agy turn", &turn);
+    assert_stdout_contains("agy turn", &turn, "fake agy reply");
+
+    let invocations = fs::read_to_string(&arg_log)?;
+    let args: Vec<&str> = invocations.lines().collect();
+    assert_eq!(args.first(), Some(&"BEGIN"));
+    assert!(invocations.contains("--output-format\ntext\n"));
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("--settings={") && arg.contains("\"deny\"")),
+        "read-only must reach agy as session settings: {invocations}"
+    );
+    assert!(!invocations.contains("--dangerously-skip-permissions"));
+    assert_eq!(args.last(), Some(&"--print=explain this repo"));
+    Ok(())
+}
+
+#[test]
 fn adapter_install_hermes_replaces_existing_manifest() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");
@@ -3038,6 +3146,27 @@ fn write_shutdown_fake_codex(fake_bin: &Path, pid_file: &Path) -> anyhow::Result
     let mut permissions = fs::metadata(&codex)?.permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&codex, permissions)?;
+    Ok(())
+}
+
+fn write_fake_agy(fake_bin: &Path) -> anyhow::Result<()> {
+    let agy = fake_bin.join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+if [ -n "$FAKE_AGY_ARG_LOG" ]; then
+  printf 'BEGIN\n' >> "$FAKE_AGY_ARG_LOG"
+  for arg in "$@"; do
+    printf '%s\n' "$arg" >> "$FAKE_AGY_ARG_LOG"
+  done
+fi
+
+printf 'fake agy reply\n'
+"#,
+    )?;
+    let mut permissions = fs::metadata(&agy)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&agy, permissions)?;
     Ok(())
 }
 

@@ -1131,6 +1131,7 @@ fn adapter_manifest_paths_in_dir(dir: &Path) -> Vec<PathBuf> {
 
 pub fn known_adapter_manifest(adapter_id: &str) -> Option<&'static str> {
     match adapter_id {
+        "agy" => Some(AGY_ADAPTER_MANIFEST),
         "grok" => Some(GROK_BUILD_ADAPTER_MANIFEST),
         "hermes" => Some(HERMES_ADAPTER_MANIFEST),
         "opencode" => Some(OPENCODE_ADAPTER_MANIFEST),
@@ -1160,6 +1161,72 @@ fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -> bo
         .chain(legacy_adapter_manifests(adapter_id).iter().copied())
         .any(|manifest| manifest.len() as u64 == size)
 }
+
+// Google's Antigravity CLI (`agy`) is documented at
+// https://antigravity.google/docs/cli/headless and
+// https://antigravity.google/docs/cli/reference. The flags below were also
+// checked against the `agy` 1.5.25 binary with no login (#1945):
+//
+// - The prompt is the VALUE of `--print` (`-p`, `--prompt`). agy exits 2 on a
+//   stray positional argument, so the `-- <prompt>` form cannot be used. The
+//   `=` form keeps a prompt that starts with `-` as the prompt.
+// - `--output-format text` is agy's default; it is pinned so a changed
+//   default cannot turn stdout into JSON.
+// - agy has no system-prompt flag, so familiar identity is prepended to the
+//   prompt, and no flag assigns a session id, so no continuity is declared.
+//
+// Permission caveats, for whoever edits the mapping:
+//
+// - Google documents no read-only switch. The read-only argument passes
+//   session-only settings: deny rules, which the docs say block an action in
+//   every mode, plus the default mode and `request-review`, under which an
+//   approval a headless run cannot obtain is soft-denied. agy 1.5.25 accepts
+//   this object (it rejects unknown keys and values before login), but what
+//   it enforces has NOT been verified against a signed-in account.
+// - With `--permission` omitted, a headless agy run uses its `auto` mode:
+//   workspace edits and sandboxed commands run. That is not `full`, and the
+//   omitted-means-full convention on `HarnessLaunchOptions::permission` does
+//   not describe agy. `docs/harnesses/antigravity-cli.md` says so.
+//
+// Keep this as an experimental opt-in recipe until the checklist on that page
+// is complete. It has no coven-runtimes registry entry yet.
+const AGY_ADAPTER_MANIFEST: &str = r#"{
+  "adapters": [
+    {
+      "id": "agy",
+      "label": "Antigravity CLI",
+      "executable": "agy",
+      "interactive_prompt_prefix_args": [],
+      "non_interactive_prompt_prefix_args": [
+        "--output-format",
+        "text"
+      ],
+      "prompt_flag": "--print",
+      "interactive_prompt_flag": "--prompt-interactive",
+      "install_hint": "Install Google's Antigravity CLI by following https://antigravity.google/docs/getting-started?tab=cli. Make sure `agy` is on PATH and sign in once by running `agy` interactively, then retry `coven adapter doctor agy`.",
+      "model_flag": "--model",
+      "add_dir_flag": "--add-dir",
+      "capabilities": {
+        "stream": false,
+        "preassigned_session_id": false,
+        "think": false,
+        "speed": false
+      },
+      "sandbox": {
+        "full_args": [
+          "--dangerously-skip-permissions"
+        ],
+        "read_only_args": [
+          "--settings={\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\"]}}"
+        ]
+      },
+      "version": "0.1.0",
+      "homepage": "https://antigravity.google/docs/cli/headless",
+      "description": "Google Antigravity CLI adapter. Finite one-shot headless runs via `--print=<prompt>` in text output mode: stdout carries the response and diagnostics go to stderr, so there is no event protocol or translation layer. Full permission maps to `--dangerously-skip-permissions`; read-only maps to session-only `--settings` that deny file writes and commands. No stream mode and no session continuity: every turn is a fresh process."
+    }
+  ]
+}
+"#;
 
 // Grok Build's CLI is documented at https://docs.x.ai/build/cli/reference.
 // Coven runs it through its `--output-format plain` headless mode (Grok's
@@ -1474,7 +1541,7 @@ const LEGACY_OPENCODE_ADAPTER_MANIFEST: &str = r#"{
 "#;
 
 pub fn known_adapter_recipe_names() -> &'static [&'static str] {
-    &["grok", "hermes", "opencode"]
+    &["agy", "grok", "hermes", "opencode"]
 }
 
 /// Executables that treat a following argument as a program to run.
@@ -3108,7 +3175,7 @@ mod tests {
     fn unsupported_message_for_an_unknown_harness_lists_every_recipe() {
         let message = unsupported_harness_message("not-a-real-harness", &["codex"]);
 
-        assert!(message.contains("Known installable adapter recipes: grok, hermes, opencode."));
+        assert!(message.contains("Known installable adapter recipes: agy, grok, hermes, opencode."));
     }
 
     #[test]
@@ -3164,7 +3231,7 @@ mod tests {
 
     #[test]
     fn trusted_recipe_size_candidates_cover_current_and_legacy_manifests() {
-        for id in ["grok", "hermes", "opencode"] {
+        for id in ["agy", "grok", "hermes", "opencode"] {
             let current = known_adapter_manifest(id).expect("current recipe");
             assert!(
                 trusted_adapter_manifest_size_is_candidate(id, current.len() as u64),
@@ -3483,6 +3550,261 @@ mod tests {
 
         assert!(!args.contains(&"--permission-mode".to_string()));
         assert!(!args.contains(&"--sandbox".to_string()));
+        Ok(())
+    }
+
+    /// The session settings `coven run agy --permission read-only` passes.
+    /// Kept as one constant so the argv tests and the JSON-shape test agree.
+    const AGY_READ_ONLY_SETTINGS_ARG: &str = r#"--settings={"agentMode":"","toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)"]}}"#;
+
+    fn agy_recipe_spec() -> anyhow::Result<HarnessCommandSpec> {
+        let specs = parse_external_harness_specs(
+            AGY_ADAPTER_MANIFEST,
+            Path::new("agy.json"),
+            &built_in_harness_specs(),
+        )?;
+        Ok(specs
+            .into_iter()
+            .find(|spec| spec.id == "agy")
+            .expect("Antigravity CLI recipe should parse"))
+    }
+
+    fn installed_agy_specs() -> anyhow::Result<(tempfile::TempDir, Vec<HarnessCommandSpec>)> {
+        let temp_dir = tempfile::tempdir()?;
+        let coven_home = temp_dir.path().join("coven-home");
+        fs::create_dir_all(trusted_adapter_dir(&coven_home))?;
+        fs::write(
+            trusted_adapter_manifest_path(&coven_home, "agy"),
+            known_adapter_manifest("agy").expect("agy is an installable recipe"),
+        )?;
+        let specs = configured_harness_specs_from(&AdapterEnv {
+            coven_home: Some(coven_home),
+            ..Default::default()
+        })?;
+        Ok((temp_dir, specs))
+    }
+
+    #[test]
+    fn agy_is_an_installable_recipe_and_not_a_bundled_default() {
+        assert_eq!(known_adapter_manifest("agy"), Some(AGY_ADAPTER_MANIFEST));
+        assert!(known_adapter_recipe_names().contains(&"agy"));
+        assert!(
+            built_in_harness_specs().iter().all(|spec| spec.id != "agy"),
+            "agy must stay an opt-in recipe"
+        );
+    }
+
+    #[test]
+    fn unsupported_agy_message_points_to_trusted_recipe() {
+        let message = unsupported_harness_message("agy", &["codex", "claude"]);
+
+        assert!(message.contains("coven adapter install agy"));
+        assert!(message.contains("coven adapter doctor agy"));
+    }
+
+    #[test]
+    fn agy_recipe_matches_headless_cli_contract() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+
+        assert_eq!(agy.label, "Antigravity CLI");
+        assert_eq!(agy.executable, "agy");
+        assert_eq!(agy.prompt_flag.as_deref(), Some("--print"));
+        assert_eq!(
+            agy.interactive_prompt_flag.as_deref(),
+            Some("--prompt-interactive")
+        );
+        // agy has no system-prompt flag: identity rides in the prompt.
+        assert_eq!(agy.system_prompt_flag, None);
+        assert_eq!(
+            agy.model_args("google/gemini-3.1-pro-high")?,
+            ["--model", "gemini-3.1-pro-high"]
+        );
+        assert_eq!(
+            agy.prompt_args("fix tests", HarnessLaunchMode::NonInteractive),
+            ["--output-format", "text", "--print=fix tests"]
+        );
+        assert_eq!(
+            agy.prompt_args("fix tests", HarnessLaunchMode::Interactive),
+            ["--prompt-interactive=fix tests"]
+        );
+        assert_eq!(
+            agy.add_dir_args(&["/tmp/a".to_string(), "/tmp/b".to_string()]),
+            ["--add-dir", "/tmp/a", "--add-dir", "/tmp/b"]
+        );
+        assert_eq!(
+            agy.sandbox_args(Permission::Full),
+            ["--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            agy.sandbox_args(Permission::ReadOnly),
+            [AGY_READ_ONLY_SETTINGS_ARG]
+        );
+        assert!(!agy.capabilities.stream);
+        assert!(!agy.capabilities.preassigned_session_id);
+        Ok(())
+    }
+
+    /// agy rejects a stray positional argument, so a prompt can only travel
+    /// as the value of `--print`. The `=` form keeps a prompt that looks like
+    /// a flag from being parsed as one.
+    #[test]
+    fn agy_prompt_that_looks_like_a_flag_stays_the_prompt() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+
+        for prompt in ["-x", "--dangerously-skip-permissions", "--print=other"] {
+            let args = agy.prompt_args(prompt, HarnessLaunchMode::NonInteractive);
+            assert_eq!(args.last(), Some(&format!("--print={prompt}")), "{prompt}");
+            assert_eq!(args.len(), 3, "{prompt}");
+        }
+        Ok(())
+    }
+
+    /// The read-only mapping is one argv entry holding a JSON object. Pin the
+    /// object's meaning, not only its bytes, so an edit that leaves valid
+    /// JSON but drops a deny rule fails here.
+    #[test]
+    fn agy_read_only_settings_deny_writes_and_commands() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+        let args = agy.sandbox_args(Permission::ReadOnly);
+        assert_eq!(args.len(), 1);
+        let json = args[0]
+            .strip_prefix("--settings=")
+            .expect("read-only must bind session settings with `=`");
+        let settings: serde_json::Value = serde_json::from_str(json)?;
+
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "agentMode": "",
+                "toolPermission": "request-review",
+                "permissions": { "deny": ["write_file(*)", "command(*)"] }
+            })
+        );
+        Ok(())
+    }
+
+    /// agy cannot be handed a session id up front, and resuming needs an id
+    /// only its own output reveals. Until Coven reads that id, every turn is
+    /// a fresh conversation and no continuity flag may be invented.
+    #[test]
+    fn agy_recipe_declares_no_session_continuity() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+        let id = "11111111-2222-4333-8444-555555555555".to_string();
+
+        assert_eq!(agy.continuity_args, None);
+        assert_eq!(
+            continuity_args(
+                &agy,
+                HarnessLaunchMode::NonInteractive,
+                &ConversationHint::Init { id: id.clone() },
+            ),
+            None
+        );
+        assert_eq!(
+            continuity_args(
+                &agy,
+                HarnessLaunchMode::NonInteractive,
+                &ConversationHint::Resume { id },
+            ),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_agy_recipe_constructs_complete_launch_argv() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        let familiar = FamiliarContext {
+            id: "charm".to_string(),
+            display_name: "Charm".to_string(),
+            role: None,
+        };
+        let add_dirs = ["/tmp/a".to_string(), "/tmp/b".to_string()];
+
+        let parts = command_parts_in_specs(
+            &specs,
+            "agy",
+            "-x fix tests",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            Some(&familiar),
+            HarnessLaunchOptions {
+                model: Some("google/gemini-3.1-pro-high"),
+                permission: Some(Permission::ReadOnly),
+                add_dirs: &add_dirs,
+                ..Default::default()
+            },
+        )?;
+
+        assert_eq!(
+            parts,
+            (
+                "agy".to_string(),
+                vec![
+                    "--model".to_string(),
+                    "gemini-3.1-pro-high".to_string(),
+                    AGY_READ_ONLY_SETTINGS_ARG.to_string(),
+                    "--add-dir".to_string(),
+                    "/tmp/a".to_string(),
+                    "--add-dir".to_string(),
+                    "/tmp/b".to_string(),
+                    "--output-format".to_string(),
+                    "text".to_string(),
+                    format!("--print={}\n\n-x fix tests", familiar.identity_preamble()),
+                ],
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_agy_recipe_maps_full_permission_to_skip_permissions() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "agy",
+            "fix tests",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions {
+                permission: Some(Permission::Full),
+                ..Default::default()
+            },
+        )?;
+
+        assert_eq!(
+            args,
+            [
+                "--dangerously-skip-permissions",
+                "--output-format",
+                "text",
+                "--print=fix tests"
+            ]
+        );
+        Ok(())
+    }
+
+    /// With `--permission` omitted Coven adds no permission argument, so agy
+    /// runs in its own headless default. That default is not `full`; the docs
+    /// page says so. This pins that Coven invents nothing.
+    #[test]
+    fn installed_agy_recipe_adds_no_permission_args_when_permission_is_unset() -> anyhow::Result<()>
+    {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "agy",
+            "fix tests",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions::default(),
+        )?;
+
+        assert_eq!(args, ["--output-format", "text", "--print=fix tests"]);
         Ok(())
     }
 
