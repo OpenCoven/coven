@@ -14777,6 +14777,39 @@ mod owner_close_outcome_unknown_route_tests {
     }
 
     #[test]
+    fn a_crashed_decisions_leftover_reservation_is_released_not_in_flight() -> Result<()> {
+        // A crash mid-apply leaves its persisted reservation. The decision
+        // path holds the Ward lock for its whole run and needs a pending file
+        // or live claim, so without either the reservation is only leftover
+        // capacity: it neither blocks the owner nor outlives the close.
+        let (home, id) = home_with_window(true)?;
+        let token = format!("proposal:{id}:approve");
+        {
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+            conn.execute(
+                "INSERT INTO coven_ward_audit_reservations (token, purpose, reserved_bytes)
+                 VALUES (?1, 'proposal-approval-automatic', 4096)",
+                [&token],
+            )?;
+        }
+
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+        assert_eq!(status, 200, "{body}");
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let left: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM coven_ward_audit_reservations WHERE token = ?1",
+            [&token],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            left, 0,
+            "the close must release the proposal's leftover reservation"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_pre_marker_orphan_may_be_closed_by_the_owner() -> Result<()> {
         let (home, id) = home_with_window(false)?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;

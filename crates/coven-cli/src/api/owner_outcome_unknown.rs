@@ -271,14 +271,11 @@ fn decide(
     if now < window.deadline {
         return blocked(409, "proposal-veto-window-open");
     }
-    let in_flight: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM coven_ward_audit_reservations WHERE instr(lower(token), lower(?1)) > 0)",
-        [proposal_id],
-        |row| row.get(0),
-    )?;
-    if in_flight {
-        return blocked(409, "proposal-decision-in-progress");
-    }
+    // A persisted audit reservation is not liveness: a crash leaves it behind.
+    // Every in-process decision holds the Ward lock held here for its whole
+    // run, and any decision needs the pending file or a live claim, which the
+    // artifact check below refuses. A leftover reservation is released with
+    // the close, as the ordinary terminals release theirs.
     let proposal = Uuid::parse_str(proposal_id)?;
     let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(coven_home, proposal)?
     else {
@@ -378,6 +375,7 @@ fn decide(
         "DELETE FROM coven_window_replay WHERE lower(proposal_id) = lower(?1)",
         [proposal_id],
     )?;
+    super::release_terminal_proposal_reservations(conn, proposal)?;
     closed_response(proposal_id, audit_id, false)
 }
 
