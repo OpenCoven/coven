@@ -14701,6 +14701,31 @@ mod owner_close_outcome_unknown_route_tests {
         Ok(())
     }
 
+    /// The in-process entry points default to `RequestAuthority::OwnerLocalIpc`
+    /// (the CLI's `ward decide`, `familiar_cli` and any future scheduler or
+    /// automation caller use them). None of them is the owner's IPC connection,
+    /// so none may mint the owner for this close (#1951 review I1).
+    #[test]
+    fn an_in_process_owner_local_caller_cannot_close() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let body = json!({ "rationale": RATIONALE }).to_string();
+        let defaulted =
+            handle_request_with_body("POST", &route(&id), home.path(), None, Some(&body))?;
+        assert_eq!(defaulted.status, 403, "{}", defaulted.body);
+        let explicit = handle_request_with_runtime_and_authority(
+            "POST",
+            &route(&id),
+            home.path(),
+            None,
+            Some(&body),
+            &NoopSessionRuntime,
+            RequestAuthority::OwnerLocalIpc,
+        )?;
+        assert_eq!(explicit.status, 403, "{}", explicit.body);
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
     #[test]
     fn a_daemon_self_attestation_never_reaches_the_ledger() -> Result<()> {
         let (home, id) = home_with_window(true)?;

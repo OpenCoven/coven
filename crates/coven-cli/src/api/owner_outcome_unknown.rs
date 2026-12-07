@@ -429,7 +429,11 @@ mod tests {
     }
 
     /// Fails if anything but the owner-gated IPC route reaches this module:
-    /// the scheduler, recovery, the reconciler or a new caller.
+    /// the scheduler, recovery, the reconciler or a new caller (#1951 review
+    /// I1). Any way to call this module names it, as a path, a `use … as`
+    /// alias or a glob-reached call, so every mention outside the route arm
+    /// fails. An in-process request to the route is the other way in, so the
+    /// route literal is held to the same rule.
     #[test]
     fn only_the_owner_ipc_route_reaches_the_outcome_unknown_close() -> Result<()> {
         fn visit(dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
@@ -443,53 +447,100 @@ mod tests {
             }
             Ok(())
         }
+        fn is_ident(byte: u8) -> bool {
+            byte.is_ascii_alphanumeric() || byte == b'_'
+        }
+        /// `word` as a whole identifier, not as part of a longer one.
+        fn names(line: &str, word: &str, continues: fn(u8) -> bool) -> bool {
+            line.match_indices(word).any(|(at, _)| {
+                let before = line.as_bytes()[..at].last().copied();
+                let after = line.as_bytes().get(at + word.len()).copied();
+                !before.is_some_and(is_ident) && !after.is_some_and(continues)
+            })
+        }
+        fn names_module(line: &str) -> bool {
+            names(line, "owner_outcome_unknown", is_ident)
+        }
+        /// The route segment, not a `close-outcome-unknown-<why>` refusal tag.
+        fn names_route(line: &str) -> bool {
+            names(line, "close-outcome-unknown", |byte| {
+                is_ident(byte) || byte == b'-'
+            })
+        }
+
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let this = src.join("api").join("owner_outcome_unknown.rs");
+        let api = src.join("api.rs");
+        let api_text = fs::read_to_string(&api)?;
+        let api_lines: Vec<&str> = api_text.lines().collect();
+        // The route arm: from its `("POST", path)` pattern to the next arm.
+        let guards: Vec<usize> = api_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("path.ends_with(\"/close-outcome-unknown\")"))
+            .map(|(index, _)| index)
+            .collect();
+        let [guard] = guards.as_slice() else {
+            panic!("expected exactly one owner close route arm, found {guards:?}");
+        };
+        let arm_start = (0..*guard)
+            .rev()
+            .find(|index| api_lines[*index].trim_start().starts_with("(\"POST\", path)"))
+            .context("the owner close route pattern")?;
+        anyhow::ensure!(guard - arm_start <= 3, "the route guard is detached from its arm");
+        let arm_end = (guard + 1..api_lines.len())
+            .find(|index| api_lines[*index].trim_start().starts_with("(\""))
+            .context("the arm after the owner close route")?;
+        let arm = arm_start..arm_end;
+        // The route tests may build the route; they live in one test module.
+        let tests_start = api_lines
+            .iter()
+            .position(|line| line.starts_with("mod owner_close_outcome_unknown_route_tests"))
+            .context("the owner close route tests")?;
+        let tests_end = (tests_start..api_lines.len())
+            .find(|index| api_lines[*index] == "}")
+            .context("the end of the owner close route tests")?;
+        let route_tests = tests_start..tests_end;
+
         let mut files = Vec::new();
         visit(&src, &mut files)?;
-        let mut references = Vec::new();
+        let mut outside = Vec::new();
         let mut builders = Vec::new();
+        let mut in_arm = 0;
         for file in files.iter().filter(|file| **file != this) {
             let text = fs::read_to_string(file)?;
             for (index, line) in text.lines().enumerate() {
-                if line.contains("owner_outcome_unknown::") {
-                    references.push((file.clone(), index, line.trim().to_owned()));
-                }
                 if line.contains("for_owner_attested_close") {
-                    builders.push((file.clone(), index, line.trim().to_owned()));
+                    builders.push((file.clone(), index + 1, line.trim().to_owned()));
                 }
+                let module = names_module(line);
+                let route = names_route(line);
+                if !module && !route {
+                    continue;
+                }
+                let is_api = *file == api;
+                if is_api && arm.contains(&index) {
+                    in_arm += usize::from(module);
+                    continue;
+                }
+                if is_api && line == "mod owner_outcome_unknown;" {
+                    continue;
+                }
+                if is_api && route && !module && route_tests.contains(&index) {
+                    continue;
+                }
+                outside.push((file.clone(), index + 1, line.trim().to_owned()));
             }
         }
         assert!(
             builders.is_empty(),
             "only this module may build an owner-attested close: {builders:?}"
         );
-        let api = src.join("api.rs");
-        let lines: Vec<&str> = references
-            .iter()
-            .map(|(_, _, line)| line.as_str())
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "match owner_outcome_unknown::AuthenticatedOwner::from_transport(authority) {",
-                "Some(owner) => owner_outcome_unknown::close(coven_home, id, body, owner),",
-            ],
-            "unexpected callers: {references:?}"
-        );
-        assert!(references.iter().all(|(file, _, _)| *file == api));
-        // Both references sit in the owner-only close route's arm.
-        let text = fs::read_to_string(&api)?;
-        let arm = text
-            .find("path.ends_with(\"/close-outcome-unknown\")")
-            .context("the owner close route")?;
-        let first = text
-            .find("owner_outcome_unknown::AuthenticatedOwner")
-            .context("route reference")?;
         assert!(
-            first > arm && first - arm < 400,
-            "the owner close is reached outside its route"
+            outside.is_empty(),
+            "the owner close is reached outside its owner-only route: {outside:?}"
         );
+        assert!(in_arm > 0, "the owner close route no longer reaches this module");
         Ok(())
     }
 }
