@@ -189,7 +189,7 @@ fn applying_sidecar_retained(coven_home: &Path, proposal: Uuid) -> Result<bool> 
         if id != proposal
             || !suffix.starts_with(".approve.deciding.")
             || !entry.file_type()?.is_file()
-            || entry.metadata()?.len() > crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES as u64
+            || entry.metadata()?.len() > crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
         {
             continue;
         }
@@ -345,7 +345,7 @@ fn decide(
         Some(marker),
     );
     let record = match WardAuditRecord::for_owner_attested_close(
-        opening.record.familiar_id.clone(),
+        opening.record.familiar_id,
         &opening.record.ward_hash,
         opening.record.files_touched.clone(),
         opening.record.channel,

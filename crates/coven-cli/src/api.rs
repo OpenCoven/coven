@@ -14576,7 +14576,10 @@ mod owner_close_outcome_unknown_route_tests {
         )
     }
 
-    fn rows(home: &Path, id: &str) -> Result<Vec<(i64, String, Option<String>, Option<String>)>> {
+    /// `(id, event_type, approver, detail)` for one proposal, in append order.
+    type AuditRow = (i64, String, Option<String>, Option<String>);
+
+    fn rows(home: &Path, id: &str) -> Result<Vec<AuditRow>> {
         let conn = store::open_store(&home.join(crate::STORE_FILE_NAME))?;
         let mut statement = conn.prepare(
             "SELECT id, event_type, approver, detail FROM ward_audit WHERE proposal_id=?1 ORDER BY id",
