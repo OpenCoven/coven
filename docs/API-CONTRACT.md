@@ -1608,7 +1608,8 @@ The detail route returns `{ ok, lifecycle, call }` with the same record, or
 | `familiarId` | Only calls this familiar made or received. |
 
 Both may be given; a call must match both. Values are URL-decoded. A filter
-that matches nothing returns an empty `calls` array.
+that matches nothing, including one given with an empty value, returns an
+empty `calls` array.
 
 `lifecycle` names this contract. A response that carries it checked every
 `running` record against its session and applied the filters. A response
@@ -1623,7 +1624,7 @@ query parameters were ignored.
 | `request` | string | The prompt, cut to 300 characters and then ended with `…`. |
 | `status` | string | `running`, `completed`, `failed`, `cancelled`, or `unknown`. `unknown` is only ever reported, never stored. |
 | `createdAt` | string | When the call was recorded. |
-| `endedAt` | string, optional | When the callee session ended. Absent while `running` or `unknown`. |
+| `endedAt` | string, optional | When the callee session ended. Absent while `running` or `unknown`, and when a read cannot tell (see [What a read reports](#what-a-read-reports)). |
 | `sessionId` | string, optional | The callee session. |
 | `parentSessionId` | string, optional | The caller's own session, when the launcher named one. |
 | `artifact` | string, optional | The callee's final assistant text. Absent means no result was reported. |
@@ -1660,13 +1661,19 @@ that outcome.
 
 ### `artifact`
 
-`artifact` is the text the harness last reported as its reply: the newest
-`result` frame's `result`, or else the text of the newest top-level
-`assistant` frame (a frame with `parent_tool_use_id` set belongs to a
-subagent and is skipped). For a daemon-hosted session it is read from the
-newest stored output, at most 256 events and 2 MiB; `coven run` takes it from
-the frames it relays. A harness that prints plain text reports no assistant
-text, so its call closes without an `artifact`.
+`artifact` is the text the harness last reported as its reply. A `result`
+frame ends a turn: that turn's reply is the frame's `result`, or else the
+text of the turn's newest top-level `assistant` frame (a frame with
+`parent_tool_use_id` set belongs to a subagent and is skipped). The artifact
+is the reply of the last turn, or the assistant text of a turn that was still
+in progress. A last turn that reported no text leaves the call without an
+`artifact`; an earlier turn's reply is never used for it. A harness that
+prints plain text reports no assistant text either.
+
+For a daemon-hosted session the reply is read from the newest stored output,
+at most 256 events and 2 MiB; `coven run` takes it from the frames it relays.
+Either way it passes the same privacy redaction as stored session output
+before it is written.
 
 `artifact` holds at most 16,384 UTF-8 bytes. Longer text is cut on a character
 boundary and `artifactTruncated` is `true`. The full reply stays in the
@@ -1677,8 +1684,11 @@ session's events.
 Reading never writes. A record the ledger still says is `running` is checked
 against its callee session on every read:
 
-- the session ended: the call reports that outcome and `endedAt`, with
-  `statusSource: "session"`;
+- the session ended: the call reports that outcome, with
+  `statusSource: "session"`. `endedAt` is the time of the session's exit
+  event when that is its newest event, and otherwise the session's
+  `updated_at`. For an archived session with no exit event `endedAt` is
+  absent, because archiving rewrites `updated_at`;
 - the session is `orphaned` or is not in the store: the call reports
   `unknown`, with `statusSource: "session"` and no `endedAt`. It never
   reports success;
@@ -1707,8 +1717,9 @@ Without `--stream-json`, the id is printed as `  call:    <id>` beside the
 session. A client can detect support by `coven run --help` listing
 `--caller-familiar`.
 
-Each refusal exits non-zero before a session exists, writes nothing to stdout,
-and ends its stderr message with the code in parentheses:
+Each refusal exits non-zero and ends its stderr message with the code in
+parentheses. All but the last are decided before a session exists and write
+nothing to stdout:
 
 | Code | Refused because |
 |---|---|
@@ -1718,10 +1729,13 @@ and ends its stderr message with the code in parentheses:
 | `unknown_familiar` | The callee is not declared in `familiars.toml`. |
 | `unknown_parent_session` | `--parent-session` names no session in the local store. |
 | `parent_session_familiar_mismatch` | The parent session belongs to a familiar other than the caller. |
-| `call_record_failed` | The ledger could not be written or the call could not be announced. The session is marked `failed` and the harness is not started. |
+| `call_record_failed` | The ledger could not be written or the call could not be announced. The session already exists: it is marked `failed`, the harness is not started, and a stream that has begun ends with an error `result` event. |
 
 `--parent-session` without `--caller-familiar`, and `--caller-familiar` with
 `--detach`, are usage errors.
+
+A run that stops on an error after its call was recorded, for example
+because its stdout was closed, ends its session and its call as `failed`.
 
 ## Main session (`v1`)
 

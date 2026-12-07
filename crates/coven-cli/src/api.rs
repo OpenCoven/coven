@@ -1366,6 +1366,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 crate::coven_calls::CallFilter {
                     session_id: session_id.as_deref(),
                     familiar_id: familiar_id.as_deref(),
+                    ..Default::default()
                 },
             )?;
             json_response(
@@ -1383,9 +1384,12 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let calls = crate::coven_calls::report_calls(
                 coven_home,
                 &conn,
-                crate::coven_calls::CallFilter::default(),
+                crate::coven_calls::CallFilter {
+                    call_id: Some(call_id),
+                    ..Default::default()
+                },
             )?;
-            match calls.into_iter().find(|c| c.id == call_id) {
+            match calls.into_iter().next() {
                 Some(call) => json_response(
                     200,
                     &serde_json::json!({

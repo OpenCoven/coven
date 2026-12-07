@@ -6362,20 +6362,36 @@ fn run_session(
                     &current_timestamp(),
                 )?;
                 coven_calls::settle_session_or_warn(&coven_home, &conn, &record.id, None);
-                return Err(coven_calls::rejection::error(
+                let error = coven_calls::rejection::error(
                     coven_calls::rejection::RECORD_FAILED,
                     format!("the Coven Call could not be recorded; the harness was not started: {error:#}"),
-                ));
+                );
+                // The stream has begun, so it ends like every failed run.
+                if stream_json {
+                    emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
+                        subtype: "error_during_execution".into(),
+                        duration_ms: stream_started.elapsed().as_millis() as u64,
+                        is_error: true,
+                        num_turns: 1,
+                        session_id: record.id.clone(),
+                        harness_session_id: None,
+                        error: Some(format!("{error:#}")),
+                        usage: None,
+                    }))?;
+                }
+                return Err(error);
             }
             true
         }
     };
-    // Close the call once the session has its final status. `reply` is the
-    // result when this process holds it; otherwise it is read from the
-    // session's stored output.
+    // From here the run owns an open call. Each place that gives the session
+    // its final status closes it; an error return that reaches none of them
+    // ends the session and the call as failed when this is dropped.
+    let open_call =
+        recorded_call.then(|| coven_calls::OpenRunCall::new(&coven_home, &conn, &record.id));
     let settle_call = |reply: Option<&str>| {
-        if recorded_call {
-            coven_calls::settle_session_or_warn(&coven_home, &conn, &record.id, reply);
+        if let Some(call) = &open_call {
+            call.settle(reply);
         }
     };
 

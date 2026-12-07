@@ -10,9 +10,10 @@ use serialized_spawn::SerializedSpawn;
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
@@ -143,6 +144,15 @@ impl Fixture {
             .expect("sessions array")
             .clone()
     }
+}
+
+/// The ledger file itself, so a status a reader derives from the session
+/// cannot pass for a closed call.
+fn stored_calls(fixture: &Fixture) -> Vec<Value> {
+    let raw = fs::read_to_string(fixture.coven_home.join("cave-coven-calls.json"))
+        .expect("the ledger file");
+    let ledger: Value = serde_json::from_str(&raw).expect("ledger JSON");
+    ledger["calls"].as_array().expect("calls array").clone()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -546,4 +556,102 @@ fn a_parent_session_needs_a_caller_and_a_call_needs_a_launch() {
         assert!(fixture.calls().is_empty());
         assert!(fixture.sessions().is_empty());
     }
+}
+
+/// A run that stops with an error after its call was recorded still ends
+/// both the session and the call. Here the reader goes away while the run is
+/// writing a frame too large for the pipe to hold, so that write fails.
+#[test]
+fn a_run_that_stops_with_an_error_after_recording_its_call_closes_it_as_failed() {
+    let fixture = Fixture::new();
+    // Larger than a pipe's capacity: the `user` frame that echoes the prompt
+    // cannot be written until a reader drains it.
+    let prompt = "x".repeat(100_000);
+    let mut child = fixture
+        .coven(&[
+            "run",
+            "codex",
+            "--stream-json",
+            "--familiar",
+            "sage",
+            "--caller-familiar",
+            "cody",
+            "--",
+            &prompt,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_serialized()
+        .expect("spawn coven");
+
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = stdout.read_line(&mut line).expect("read a frame");
+        assert_ne!(read, 0, "the run announced no call before its stdout ended");
+        if line.contains(r#""type":"coven_call""#) {
+            break;
+        }
+    }
+    drop(stdout);
+    let out = child.wait_with_output().expect("wait for coven");
+
+    assert!(!out.status.success(), "{}", text(&out.stderr));
+    let calls = stored_calls(&fixture);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["status"], "failed", "{}", calls[0]);
+    assert!(calls[0]["endedAt"].is_string(), "{}", calls[0]);
+    let sessions = fixture.sessions();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["status"], "failed", "{}", sessions[0]);
+}
+
+/// The ledger cannot be written, so the call cannot be recorded. The session
+/// already exists and the stream has begun: both are ended properly, and the
+/// harness is never started.
+#[test]
+fn a_call_that_cannot_be_recorded_ends_the_stream_and_the_session() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.coven_home.join("cave-coven-calls.json"),
+        "{ not json",
+    )
+    .expect("ledger");
+
+    let out = fixture.run(&[
+        "run",
+        "claude",
+        "--stream-json",
+        "--familiar",
+        "sage",
+        "--caller-familiar",
+        "cody",
+        "--",
+        "try it",
+    ]);
+
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("(call_record_failed)"),
+        "{}",
+        text(&out.stderr)
+    );
+    let frames = frames(&out);
+    assert!(of_type(&frames, "coven_call").is_empty(), "{frames:?}");
+    assert!(
+        of_type(&frames, "assistant").is_empty(),
+        "the harness ran: {frames:?}"
+    );
+    let results = of_type(&frames, "result");
+    assert_eq!(
+        results.len(),
+        1,
+        "a begun stream ends with a result: {frames:?}"
+    );
+    assert_eq!(results[0]["is_error"], true, "{}", results[0]);
+    assert_eq!(frames.last().expect("frames")["type"], "result");
+    let sessions = fixture.sessions();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["status"], "failed", "{}", sessions[0]);
 }

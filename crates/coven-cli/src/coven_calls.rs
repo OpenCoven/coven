@@ -41,7 +41,7 @@
 
 use crate::timestamp::Rfc3339;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -279,18 +279,35 @@ pub fn settle_session(
     };
     let is_open_call_of_session =
         |call: &CovenCallRecord| call.session_id.as_deref() == Some(session_id) && is_running(call);
-    if !load_file(&path)?.calls.iter().any(is_open_call_of_session) {
-        return Ok(false);
-    }
-    // Read the result before taking the lock, so no writer waits on it.
-    let read;
-    let artifact = match artifact {
-        Some(artifact) => Some(artifact),
-        None => {
-            read = final_assistant_text(conn, session_id)?;
-            read.as_deref()
+    // The daemon's event writer asks this for every session that exits, so a
+    // session the ledger does not mention costs one read and no parse.
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to read {}", path.display()))
         }
     };
+    if !raw.contains(session_id)
+        || !parse_file(&path, &raw)?
+            .calls
+            .iter()
+            .any(is_open_call_of_session)
+    {
+        return Ok(false);
+    }
+    drop(raw);
+    // Prepare the result before taking the lock, so no writer waits on it.
+    // Stored output was redacted when it was stored; a result the launcher
+    // hands over is still as the harness wrote it.
+    let artifact = match artifact {
+        Some(artifact) => {
+            let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
+            Some(crate::privacy::redact_text_with_config(artifact, &privacy))
+        }
+        None => final_assistant_text(conn, session_id)?,
+    };
+    let artifact = artifact.as_deref();
 
     let _writing = lock_ledger(coven_home)?;
     let mut file = load_file(&path)?;
@@ -317,7 +334,10 @@ pub fn settle_session_or_warn(
     artifact: Option<&str>,
 ) {
     if let Err(error) = settle_session(coven_home, conn, session_id, artifact) {
-        eprintln!(
+        // Not `eprintln!`: it panics when stderr is closed, and this runs on
+        // the daemon's event-writer thread.
+        let _ = writeln!(
+            io::stderr(),
             "[coven-calls] warn: failed to close the call of session {session_id}: {error:#}"
         );
     }
@@ -354,10 +374,39 @@ pub fn report_calls(
             .unwrap_or(CovenCallStatus::Unknown)
             .as_str()
             .to_string();
-        call.ended_at = derived.and(session).map(|session| session.updated_at);
+        call.ended_at = match (derived, session) {
+            (Some(_), Some(session)) => session_ended_at(conn, &session)?,
+            _ => None,
+        };
         call.status_source = Some(STATUS_SOURCE_SESSION.to_string());
     }
     Ok(calls)
+}
+
+/// When an ended session ended, for a call that was not closed at the time.
+///
+/// The session's exit event says so when there is one. Otherwise it is the
+/// session's last update, unless the session was archived since: archiving
+/// rewrites that time, and then nothing says when the session ended.
+fn session_ended_at(
+    conn: &rusqlite::Connection,
+    session: &crate::store::SessionRecord,
+) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    let newest_event = conn
+        .query_row(
+            "SELECT kind, created_at FROM events WHERE session_id = ?1
+             ORDER BY created_at DESC LIMIT 1",
+            [&session.id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()
+        .context("failed to read the session's newest event")?;
+    Ok(match newest_event {
+        Some((kind, exited_at)) if kind == "exit" => Some(exited_at),
+        _ if session.archived_at.is_none() => Some(session.updated_at.clone()),
+        _ => None,
+    })
 }
 
 /// Cut `text` to at most [`MAX_ARTIFACT_BYTES`] bytes on a character
@@ -475,12 +524,58 @@ pub struct CallFilter<'a> {
     pub session_id: Option<&'a str>,
     /// Only calls this familiar made or received.
     pub familiar_id: Option<&'a str>,
+    /// Only the call with this id.
+    pub call_id: Option<&'a str>,
+}
+
+/// A call `coven run` recorded for its own session, until the run has given
+/// that session a final status.
+pub struct OpenRunCall<'a> {
+    coven_home: &'a Path,
+    conn: &'a rusqlite::Connection,
+    session_id: &'a str,
+}
+
+impl<'a> OpenRunCall<'a> {
+    pub fn new(coven_home: &'a Path, conn: &'a rusqlite::Connection, session_id: &'a str) -> Self {
+        Self {
+            coven_home,
+            conn,
+            session_id,
+        }
+    }
+
+    /// Close the call now that the session has its final status. `reply` is
+    /// the result when the run holds it; otherwise it is read from the
+    /// session's stored output.
+    pub fn settle(&self, reply: Option<&str>) {
+        settle_session_or_warn(self.coven_home, self.conn, self.session_id, reply);
+    }
+}
+
+/// A run that returns without giving its session a final status has stopped
+/// on an error, and nothing else will end that session: it would stay
+/// `running`, and its call with it. A session that already has its final
+/// status, and a call that is already closed, are left as they are.
+impl Drop for OpenRunCall<'_> {
+    fn drop(&mut self) {
+        let _ = crate::store::update_session_terminal_if_active(
+            self.conn,
+            self.session_id,
+            "failed",
+            None,
+            &now_iso(),
+        );
+        self.settle(None);
+    }
 }
 
 impl CallFilter<'_> {
     fn matches(&self, call: &CovenCallRecord) -> bool {
-        self.session_id
-            .is_none_or(|id| call.session_id.as_deref() == Some(id))
+        self.call_id.is_none_or(|id| call.id == id)
+            && self
+                .session_id
+                .is_none_or(|id| call.session_id.as_deref() == Some(id))
             && self
                 .familiar_id
                 .is_none_or(|id| call.caller_familiar_id == id || call.callee_familiar_id == id)
@@ -597,25 +692,26 @@ fn final_assistant_text(conn: &rusqlite::Connection, session_id: &str) -> Result
 /// Follows a harness's JSONL frames and keeps the reply it last reported.
 #[derive(Default)]
 struct ReplyScan {
-    result: Option<String>,
-    assistant: Option<String>,
+    /// What the last finished turn reported.
+    finished: Option<String>,
+    /// The assistant text of the turn in progress.
+    current: Option<String>,
 }
 
 impl ReplyScan {
     fn line(&mut self, line: &str) {
         match reply(line) {
-            Some(Reply::Result(text)) => self.result = Some(text),
-            Some(Reply::Assistant(text)) => {
-                // A reply after the last result belongs to a later turn.
-                self.result = None;
-                self.assistant = Some(text);
-            }
+            Some(Reply::Assistant(text)) => self.current = Some(text),
+            // A result frame ends a turn. Its own text is that turn's reply,
+            // or else the assistant text of the same turn. A turn that
+            // reported neither has no reply: an earlier turn's is not its.
+            Some(Reply::Result(text)) => self.finished = text.or(self.current.take()),
             None => {}
         }
     }
 
     fn reply(self) -> Option<String> {
-        self.result.or(self.assistant)
+        self.current.or(self.finished)
     }
 }
 
@@ -681,14 +777,22 @@ impl<W: io::Write> io::Write for ReplyTap<W> {
 }
 
 enum Reply {
-    Result(String),
+    /// The end of a turn, with the reply the frame carries, if any.
+    Result(Option<String>),
+    /// Assistant text, never empty.
     Assistant(String),
 }
 
 fn reply(line: &str) -> Option<Reply> {
     let frame: serde_json::Value = serde_json::from_str(line).ok()?;
-    let text = match frame.get("type")?.as_str()? {
-        "result" => Reply::Result(frame.get("result")?.as_str()?.to_string()),
+    let said = |text: &str| (!text.trim().is_empty()).then(|| text.to_string());
+    match frame.get("type")?.as_str()? {
+        "result" => Some(Reply::Result(
+            frame
+                .get("result")
+                .and_then(serde_json::Value::as_str)
+                .and_then(said),
+        )),
         // A subagent's frame describes another conversation.
         "assistant"
             if frame
@@ -701,20 +805,19 @@ fn reply(line: &str) -> Option<Reply> {
                 .filter(|block| block.get("type").and_then(|kind| kind.as_str()) == Some("text"))
                 .filter_map(|block| block.get("text")?.as_str())
                 .collect();
-            Reply::Assistant(text.join(""))
+            said(&text.join("")).map(Reply::Assistant)
         }
-        _ => return None,
-    };
-    match &text {
-        Reply::Result(text) | Reply::Assistant(text) if text.trim().is_empty() => None,
-        _ => Some(text),
+        _ => None,
     }
+}
+
+fn parse_file(path: &Path, raw: &str) -> Result<CovenCallsFile> {
+    serde_json::from_str(raw).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 fn load_file(path: &Path) -> Result<CovenCallsFile> {
     match fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse {}", path.display())),
+        Ok(raw) => parse_file(path, &raw),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(CovenCallsFile::default()),
         Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
     }
@@ -732,7 +835,15 @@ fn save_file(path: &Path, file: &CovenCallsFile) -> Result<()> {
     // Atomic write: tmp in same dir → rename.
     let tmp = path.with_file_name(CALLS_TMP_FILE);
     let json = serde_json::to_string_pretty(file).context("serialise calls file")?;
-    fs::write(&tmp, &json).with_context(|| format!("failed to write tmp {}", tmp.display()))?;
+    // Synced before it replaces the ledger: every reader and writer fails on
+    // a ledger that a crash left half written.
+    let mut staged =
+        fs::File::create(&tmp).with_context(|| format!("failed to create {}", tmp.display()))?;
+    staged
+        .write_all(json.as_bytes())
+        .and_then(|()| staged.sync_all())
+        .with_context(|| format!("failed to write tmp {}", tmp.display()))?;
+    drop(staged);
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to rename {} → {}", tmp.display(), path.display()))?;
     Ok(())
@@ -1280,14 +1391,16 @@ mod tests {
         assert_eq!(
             ids(CallFilter {
                 session_id: Some("s2"),
-                familiar_id: None
+                familiar_id: None,
+                ..Default::default()
             }),
             vec![sage_cody.clone()]
         );
         assert_eq!(
             ids(CallFilter {
                 session_id: None,
-                familiar_id: Some("sage")
+                familiar_id: Some("sage"),
+                ..Default::default()
             }),
             vec![nova_sage.clone(), sage_cody.clone()],
             "a familiar's calls are the ones it made and the ones it received"
@@ -1295,13 +1408,15 @@ mod tests {
         assert_eq!(
             ids(CallFilter {
                 session_id: Some("s3"),
-                familiar_id: Some("nova")
+                familiar_id: Some("nova"),
+                ..Default::default()
             }),
             vec![nova_cody.clone()]
         );
         assert!(ids(CallFilter {
             session_id: Some("s3"),
-            familiar_id: Some("sage")
+            familiar_id: Some("sage"),
+            ..Default::default()
         })
         .is_empty());
         assert_eq!(
@@ -1416,5 +1531,185 @@ mod tests {
         assert_eq!(call.status, "completed");
         assert_eq!(call.ended_at.as_deref(), Some("2026-12-06T10:09:00.000Z"));
         assert_eq!(call.artifact.as_deref(), Some("Done after all."));
+    }
+    /// A launcher that holds the reply hands it over as the harness wrote
+    /// it. Stored output is redacted when it is stored; this must be too.
+    #[test]
+    fn a_result_the_launcher_hands_over_is_redacted_like_stored_output() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        // Built here so no key-shaped literal sits in the source.
+        let secret = format!("sk-ant-{}", "c".repeat(40));
+
+        settle_session(
+            home.path(),
+            &home.conn,
+            "sess-1",
+            Some(&format!("Use the key {secret} for the upload.")),
+        )
+        .unwrap();
+
+        let artifact = home.stored(&call_id).artifact.expect("artifact");
+        assert!(!artifact.contains(&secret), "{artifact}");
+        assert!(artifact.starts_with("Use the key "), "{artifact}");
+        assert!(artifact.ends_with(" for the upload."), "{artifact}");
+    }
+
+    fn result_frame(result: Option<&str>) -> String {
+        let mut frame = serde_json::json!({ "type": "result", "subtype": "success" });
+        if let Some(result) = result {
+            frame["result"] = serde_json::json!(result);
+        }
+        frame.to_string() + "\n"
+    }
+
+    fn tool_only_assistant_frame() -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1" }] },
+        })
+        .to_string()
+            + "\n"
+    }
+
+    /// The reply of an earlier turn is not the result of a later turn that
+    /// reported none.
+    #[test]
+    fn a_later_turn_that_reported_no_reply_does_not_inherit_an_earlier_result() {
+        let home = Home::new();
+        home.session("sess-1", "failed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &result_frame(Some("First turn answer.")));
+        home.output("sess-1", &tool_only_assistant_frame());
+        home.output("sess-1", &result_frame(None));
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(home.stored(&call_id).artifact, None);
+    }
+
+    /// A turn whose result frame carries no text still has the assistant
+    /// text it reported.
+    #[test]
+    fn a_turn_whose_result_frame_has_no_text_keeps_its_own_assistant_text() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &result_frame(Some("First turn answer.")));
+        home.output("sess-1", &assistant_frame("Second turn answer."));
+        home.output("sess-1", &result_frame(None));
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("Second turn answer.")
+        );
+    }
+
+    fn event(home: &Home, session: &str, kind: &str, at: &str) {
+        crate::store::insert_event_with_privacy(
+            &home.conn,
+            home.path(),
+            &crate::store::EventRecord {
+                seq: 0,
+                id: Uuid::new_v4().to_string(),
+                session_id: session.to_string(),
+                kind: kind.to_string(),
+                payload_json: "{}".to_string(),
+                created_at: at.to_string(),
+            },
+        )
+        .unwrap();
+    }
+
+    /// Archiving rewrites the session's last-update time, so that time is
+    /// not when an archived session ended.
+    #[test]
+    fn a_stale_record_of_an_archived_session_reports_when_it_exited() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        event(&home, "sess-1", "exit", ENDED);
+        crate::store::archive_session(&home.conn, "sess-1", "2026-12-07T09:00:00.000Z").unwrap();
+
+        let call = home.reported_one(&call_id);
+
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.ended_at.as_deref(), Some(ENDED));
+    }
+
+    #[test]
+    fn a_stale_record_of_an_archived_session_with_no_exit_event_reports_no_end_time() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        crate::store::archive_session(&home.conn, "sess-1", "2026-12-07T09:00:00.000Z").unwrap();
+
+        let call = home.reported_one(&call_id);
+
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.ended_at, None);
+    }
+
+    fn session_status(home: &Home, id: &str) -> String {
+        crate::store::get_session(&home.conn, id)
+            .unwrap()
+            .expect("session")
+            .status
+    }
+
+    /// A launcher that returns without giving its session a final status has
+    /// stopped: the session and its call end as failed.
+    #[test]
+    fn a_run_call_dropped_while_its_session_is_live_ends_both_as_failed() {
+        let home = Home::new();
+        home.session("sess-1", "running");
+        let call_id = home.call("sess-1");
+
+        drop(OpenRunCall::new(home.path(), &home.conn, "sess-1"));
+
+        assert_eq!(session_status(&home, "sess-1"), "failed");
+        let call = home.stored(&call_id);
+        assert_eq!(call.status, "failed");
+        assert!(call.ended_at.is_some());
+    }
+
+    #[test]
+    fn a_run_call_dropped_after_its_session_ended_changes_nothing() {
+        for ended in ["completed", "idle", "killed"] {
+            let home = Home::new();
+            home.session("sess-1", ended);
+            let call_id = home.call("sess-1");
+            settle_session(home.path(), &home.conn, "sess-1", Some("Done.")).unwrap();
+            let closed = home.stored(&call_id);
+
+            drop(OpenRunCall::new(home.path(), &home.conn, "sess-1"));
+
+            assert_eq!(session_status(&home, "sess-1"), ended);
+            let call = home.stored(&call_id);
+            assert_eq!(call.status, closed.status, "session `{ended}`");
+            assert_eq!(call.ended_at, closed.ended_at);
+            assert_eq!(call.artifact.as_deref(), Some("Done."));
+        }
+    }
+
+    /// The detail route asks for one record; the others are not looked up.
+    #[test]
+    fn calls_filter_by_call_id() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let first = home.call("sess-1");
+        home.call("sess-2");
+
+        let calls = home.reported(CallFilter {
+            call_id: Some(&first),
+            ..CallFilter::default()
+        });
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, first);
+        assert_eq!(calls[0].status, "completed");
     }
 }
