@@ -22,7 +22,23 @@ pub enum Event {
     Assistant(AssistantMessage),
     ToolResult(ToolResult),
     Output(HarnessOutput),
+    CovenCall(CovenCall),
     Result(RunResult),
+}
+
+/// The Coven Call recorded for a run launched with `--caller-familiar`.
+/// Emitted exactly once, after the session is live and before the harness
+/// produces anything, so a client can follow the call in the ledger
+/// (`coven calls <call_id>`, `GET /api/v1/coven-calls/<call_id>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CovenCall {
+    pub call_id: String,
+    /// The callee session: this run.
+    pub session_id: String,
+    pub caller_familiar_id: String,
+    pub callee_familiar_id: String,
+    /// The caller's own session, when `--parent-session` named one.
+    pub parent_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

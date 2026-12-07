@@ -62,6 +62,9 @@ const STATUS_SOURCE_SESSION: &str = "session";
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
 
+/// Longest JSONL frame a [`ReplyTap`] holds while looking for a reply.
+const TAP_LINE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 /// Newest output events read when looking for a session's final reply.
 const ARTIFACT_SCAN_MAX_EVENTS: usize = 256;
 /// Stored payload bytes read when looking for a session's final reply.
@@ -371,6 +374,95 @@ pub fn load_calls(coven_home: &Path) -> Result<Vec<CovenCallRecord>> {
     Ok(load_file(&path)?.calls)
 }
 
+/// Stable codes of the refusals of `coven run --caller-familiar`. Each one
+/// ends the error message in parentheses, and none of them starts a session.
+pub mod rejection {
+    /// `--caller-familiar` without `--familiar`: a call needs a callee.
+    pub const REQUIRES_FAMILIAR: &str = "caller_familiar_requires_familiar";
+    /// The caller and the callee are the same familiar.
+    pub const IS_CALLEE: &str = "caller_familiar_is_callee";
+    /// The caller is not declared in familiars.toml.
+    pub const UNKNOWN_CALLER: &str = "unknown_caller_familiar";
+    /// The callee is not declared in familiars.toml.
+    pub const UNKNOWN_FAMILIAR: &str = "unknown_familiar";
+    /// `--parent-session` names no session in the store.
+    pub const UNKNOWN_PARENT: &str = "unknown_parent_session";
+    /// `--parent-session` names a session of a familiar other than the caller.
+    pub const PARENT_MISMATCH: &str = "parent_session_familiar_mismatch";
+    /// The ledger could not be written, so the harness was not started.
+    pub const RECORD_FAILED: &str = "call_record_failed";
+
+    pub fn error(code: &str, message: impl std::fmt::Display) -> anyhow::Error {
+        anyhow::anyhow!("{message} ({code})")
+    }
+}
+
+/// A call `coven run --caller-familiar` has checked and may record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCall {
+    pub caller_familiar_id: String,
+    pub callee_familiar_id: String,
+    pub parent_session_id: Option<String>,
+}
+
+/// Check the call a `coven run` asks to record. `callee` is the familiar the
+/// run was resolved for, if any. `Ok(None)` means no call was asked for.
+///
+/// Coven records who called whom; it does not decide who may. This checks
+/// only that the record would be well formed.
+pub fn check_run_call(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    callee: Option<&str>,
+    caller: Option<&str>,
+    parent_session: Option<&str>,
+) -> Result<Option<RunCall>> {
+    let Some(caller) = caller.map(str::trim) else {
+        return Ok(None);
+    };
+    let Some(callee) = callee else {
+        return Err(rejection::error(
+            rejection::REQUIRES_FAMILIAR,
+            "--caller-familiar records a call to a familiar; pass the callee with --familiar <ID>",
+        ));
+    };
+    if caller == callee {
+        return Err(rejection::error(
+            rejection::IS_CALLEE,
+            format!("familiar `{caller}` cannot call itself"),
+        ));
+    }
+    if caller.is_empty() || crate::familiar_identity::resolve(coven_home, caller)?.is_none() {
+        return Err(rejection::error(
+            rejection::UNKNOWN_CALLER,
+            format!("caller familiar `{caller}` is not declared in familiars.toml"),
+        ));
+    }
+    if let Some(parent) = parent_session {
+        let Some(session) = crate::store::get_session(conn, parent)? else {
+            return Err(rejection::error(
+                rejection::UNKNOWN_PARENT,
+                format!("parent session `{parent}` is not in the local store"),
+            ));
+        };
+        if session
+            .familiar_id
+            .as_deref()
+            .is_some_and(|owner| owner != caller)
+        {
+            return Err(rejection::error(
+                rejection::PARENT_MISMATCH,
+                format!("parent session `{parent}` does not belong to caller familiar `{caller}`"),
+            ));
+        }
+    }
+    Ok(Some(RunCall {
+        caller_familiar_id: caller.to_string(),
+        callee_familiar_id: callee.to_string(),
+        parent_session_id: parent_session.map(str::to_string),
+    }))
+}
+
 /// Which calls a read returns. Empty means all of them.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CallFilter<'a> {
@@ -487,23 +579,100 @@ fn final_assistant_text(conn: &rusqlite::Connection, session_id: &str) -> Result
     drop(rows);
 
     let mut lines = crate::main_session_transcript::OutputLines::default();
-    let mut result = None;
-    let mut assistant = None;
+    let mut scan = ReplyScan::default();
     for seq in window.into_iter().rev() {
         let payload = crate::main_session_transcript::event_payload(conn, seq)?;
         for line in lines.feed(&payload) {
-            match reply(&line) {
-                Some(Reply::Result(text)) => result = Some(text),
-                Some(Reply::Assistant(text)) => {
-                    // A reply after the last result belongs to a later turn.
-                    result = None;
-                    assistant = Some(text);
-                }
-                None => {}
-            }
+            scan.line(&line);
         }
     }
-    Ok(result.or(assistant))
+    Ok(scan.reply())
+}
+
+/// Follows a harness's JSONL frames and keeps the reply it last reported.
+#[derive(Default)]
+struct ReplyScan {
+    result: Option<String>,
+    assistant: Option<String>,
+}
+
+impl ReplyScan {
+    fn line(&mut self, line: &str) {
+        match reply(line) {
+            Some(Reply::Result(text)) => self.result = Some(text),
+            Some(Reply::Assistant(text)) => {
+                // A reply after the last result belongs to a later turn.
+                self.result = None;
+                self.assistant = Some(text);
+            }
+            None => {}
+        }
+    }
+
+    fn reply(self) -> Option<String> {
+        self.result.or(self.assistant)
+    }
+}
+
+/// A writer that passes a run's JSONL frames through unchanged and keeps the
+/// reply the harness last reported in them. For a launcher whose run stores
+/// no output events, so [`settle_session`] has nothing to read.
+pub struct ReplyTap<W> {
+    inner: W,
+    line: Vec<u8>,
+    /// The current line outgrew [`TAP_LINE_MAX_BYTES`] and is being skipped.
+    oversized: bool,
+    scan: std::rc::Rc<std::cell::RefCell<ReplyScan>>,
+}
+
+/// The reply a [`ReplyTap`] has seen, readable after the tap is dropped.
+#[derive(Clone, Default)]
+pub struct TappedReply(std::rc::Rc<std::cell::RefCell<ReplyScan>>);
+
+impl TappedReply {
+    pub fn tap<W: io::Write>(&self, inner: W) -> ReplyTap<W> {
+        ReplyTap {
+            inner,
+            line: Vec::new(),
+            oversized: false,
+            scan: std::rc::Rc::clone(&self.0),
+        }
+    }
+
+    pub fn take(&self) -> Option<String> {
+        self.0.take().reply()
+    }
+}
+
+impl<W: io::Write> io::Write for ReplyTap<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        for byte in &bytes[..written] {
+            if *byte == b'\n' {
+                if self.oversized {
+                    // The skipped frame may have been the reply, so whatever
+                    // was kept before it is no longer known to be the last.
+                    *self.scan.borrow_mut() = ReplyScan::default();
+                } else if let Ok(line) = std::str::from_utf8(&self.line) {
+                    self.scan.borrow_mut().line(line);
+                }
+                self.line.clear();
+                self.oversized = false;
+            } else if !self.oversized {
+                if self.line.len() == TAP_LINE_MAX_BYTES {
+                    self.oversized = true;
+                    self.line = Vec::new();
+                } else {
+                    self.line.push(*byte);
+                }
+            }
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 enum Reply {
@@ -1170,5 +1339,57 @@ mod tests {
         for id in ids {
             assert!(stored.iter().any(|call| call.id == id), "lost call {id}");
         }
+    }
+    #[test]
+    fn a_reply_tap_passes_frames_through_and_keeps_the_last_reply() {
+        use std::io::Write as _;
+        let reply = TappedReply::default();
+        let mut passed = Vec::new();
+        let frames = assistant_frame("First.") + "not a frame\n" + &assistant_frame("Last.");
+        {
+            let mut tap = reply.tap(&mut passed);
+            // A frame can arrive in pieces.
+            let (head, tail) = frames.as_bytes().split_at(frames.len() - 9);
+            tap.write_all(head).unwrap();
+            tap.write_all(tail).unwrap();
+            tap.flush().unwrap();
+        }
+
+        assert_eq!(
+            passed,
+            frames.as_bytes(),
+            "the tap must not change the stream"
+        );
+        assert_eq!(reply.take().as_deref(), Some("Last."));
+    }
+
+    #[test]
+    fn a_reply_tap_that_saw_no_reply_holds_none() {
+        use std::io::Write as _;
+        let reply = TappedReply::default();
+        reply.tap(Vec::new()).write_all(b"plain text\n").unwrap();
+
+        assert_eq!(reply.take(), None);
+    }
+    #[test]
+    fn a_reply_tap_never_keeps_a_reply_older_than_a_frame_it_could_not_read() {
+        use std::io::Write as _;
+        let reply = TappedReply::default();
+        let mut tap = reply.tap(std::io::sink());
+        tap.write_all(assistant_frame("An early reply.").as_bytes())
+            .unwrap();
+        // One frame larger than the tap will hold. It may be the real reply.
+        tap.write_all(assistant_frame(&"x".repeat(TAP_LINE_MAX_BYTES)).as_bytes())
+            .unwrap();
+        assert!(
+            tap.line.capacity() <= TAP_LINE_MAX_BYTES + 1,
+            "the tap held {} bytes of one line",
+            tap.line.capacity()
+        );
+        assert_eq!(reply.take(), None, "absent, not stale");
+
+        tap.write_all(assistant_frame("A later reply.").as_bytes())
+            .unwrap();
+        assert_eq!(reply.take().as_deref(), Some("A later reply."));
     }
 }

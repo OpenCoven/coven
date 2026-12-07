@@ -964,6 +964,125 @@ fn daemon_stop_terminates_live_piped_session_descendants() -> anyhow::Result<()>
     Ok(())
 }
 
+/// #1914: a call the daemon records is closed by the daemon. The session's
+/// exit gives `completed`, when it ended and its final assistant text; a kill
+/// gives `cancelled`. Both are in the ledger file itself, not derived on read.
+#[test]
+fn daemon_launched_coven_call_closes_on_exit_and_on_kill() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let project_root = temp_dir.path().join("project");
+    let fake_bin = temp_dir.path().join("bin");
+    let hold = temp_dir.path().join("hold");
+    fs::create_dir_all(&coven_home)?;
+    fs::create_dir_all(&project_root)?;
+    fs::create_dir_all(&fake_bin)?;
+    fs::write(
+        coven_home.join("familiars.toml"),
+        "[[familiar]]\nid = \"cody\"\ndisplay_name = \"Cody\"\nrole = \"Code\"\ndescription = \"Builds.\"\n\n\
+         [[familiar]]\nid = \"sage\"\ndisplay_name = \"Sage\"\nrole = \"Research\"\ndescription = \"Reads.\"\n",
+    )?;
+    // Replies and exits, or holds until killed once the `hold` file exists.
+    let codex = fake_bin.join("codex");
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then\n  printf 'holding\\n'\n  exec sleep 300\nfi\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Research is done.\"}}]}}}}'\n",
+            hold.display()
+        ),
+    )?;
+    let mut permissions = fs::metadata(&codex)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&codex, permissions)?;
+    let path = prepend_path(&fake_bin);
+    let coven = coven_bin();
+    let _daemon_guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: coven_home.clone(),
+        path: path.clone(),
+    };
+    let start = run_coven(&coven, &coven_home, &path, &["daemon", "start"])?;
+    assert_success("daemon start for coven calls", &start);
+    wait_for_daemon_health(&coven_home)?;
+
+    let launch = |prompt: &str| -> anyhow::Result<String> {
+        let body = json!({
+            "projectRoot": project_root,
+            "harness": "codex",
+            "launchMode": "nonInteractive",
+            "prompt": prompt,
+            "title": "Delegated work",
+            "familiarId": "sage",
+            "callerFamiliarId": "cody",
+        })
+        .to_string();
+        let (status, response) = unix_http_request(&coven_home, "POST", "/sessions", Some(&body))?;
+        anyhow::ensure!(status == 201, "unexpected launch response: {response}");
+        let session: serde_json::Value = serde_json::from_str(&response)?;
+        Ok(session["id"].as_str().context("session id")?.to_string())
+    };
+    // The record as the ledger file holds it, so a status the API derived
+    // from the session on read cannot pass for a closed call.
+    let stored_call = |session_id: &str| -> anyhow::Result<serde_json::Value> {
+        let ledger: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+            coven_home.join("cave-coven-calls.json"),
+        )?)?;
+        ledger["calls"]
+            .as_array()
+            .context("calls array")?
+            .iter()
+            .find(|call| call["sessionId"] == session_id)
+            .cloned()
+            .context("the launch recorded a call")
+    };
+
+    let finished = launch("summarize the notes")?;
+    wait_until("the exited session's call to close", || {
+        Ok(stored_call(&finished)?["status"] != "running")
+    })?;
+    let call = stored_call(&finished)?;
+    assert_eq!(call["status"], "completed", "{call}");
+    assert_eq!(call["callerFamiliarId"], "cody", "{call}");
+    assert_eq!(call["calleeFamiliarId"], "sage", "{call}");
+    assert_eq!(call["artifact"], "Research is done.", "{call}");
+    let (status, session) =
+        unix_http_request(&coven_home, "GET", &format!("/sessions/{finished}"), None)?;
+    assert_eq!(status, 200, "{session}");
+    let session: serde_json::Value = serde_json::from_str(&session)?;
+    assert_eq!(
+        call["endedAt"], session["updated_at"],
+        "the call ends when its session did: {call} {session}"
+    );
+
+    fs::write(&hold, "")?;
+    let held = launch("hold until told to stop")?;
+    assert_eq!(stored_call(&held)?["status"], "running");
+    let (status, response) =
+        unix_http_request(&coven_home, "POST", &format!("/sessions/{held}/kill"), None)?;
+    assert_eq!(status, 202, "unexpected kill response: {response}");
+    let call = stored_call(&held)?;
+    assert_eq!(call["status"], "cancelled", "{call}");
+    assert!(call["endedAt"].is_string(), "{call}");
+
+    // A reader sees the same two outcomes, and the filter finds each call.
+    for (session_id, expected) in [(&finished, "completed"), (&held, "cancelled")] {
+        let (status, body) = unix_http_request(
+            &coven_home,
+            "GET",
+            &format!("/api/v1/coven-calls?sessionId={session_id}"),
+            None,
+        )?;
+        assert_eq!(status, 200, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body)?;
+        let calls = body["calls"].as_array().context("calls array")?;
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0]["status"], expected, "{body}");
+        assert!(calls[0].get("statusSource").is_none(), "{body}");
+    }
+    Ok(())
+}
+
 #[test]
 fn daemon_stop_kills_piped_tree_stalled_before_runtime_publication() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;

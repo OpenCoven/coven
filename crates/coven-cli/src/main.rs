@@ -532,6 +532,20 @@ enum Command {
         familiar: Option<String>,
         #[arg(
             long,
+            value_name = "ID",
+            conflicts_with = "detach",
+            help = "Record this run in the Coven Calls ledger as a call from this familiar to --familiar. Coven records the call and closes it when the run ends; it does not decide who may call whom. With --stream-json, one `coven_call` event carries the call id."
+        )]
+        caller_familiar: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            requires = "caller_familiar",
+            help = "The caller's own Coven session, recorded on the call (requires --caller-familiar)"
+        )]
+        parent_session: Option<String>,
+        #[arg(
+            long,
             value_name = "FILE",
             help = "Explicit ordinary-chat context intent JSON (fails closed until trusted authority and adapter qualification are available)"
         )]
@@ -2393,6 +2407,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             visibility,
             archive,
             familiar,
+            caller_familiar,
+            parent_session,
             context_admission,
             model,
             think,
@@ -2415,6 +2431,8 @@ fn run_cli(cli: Cli) -> Result<()> {
             visibility.as_deref(),
             archive,
             familiar.as_deref(),
+            caller_familiar.as_deref(),
+            parent_session.as_deref(),
             model.as_deref(),
             think,
             speed.as_deref(),
@@ -5888,6 +5906,8 @@ fn run_session(
     visibility: Option<&str>,
     archive: bool,
     familiar_id: Option<&str>,
+    caller_familiar: Option<&str>,
+    parent_session: Option<&str>,
     model: Option<&str>,
     think: bool,
     speed: Option<&str>,
@@ -6002,8 +6022,26 @@ fn run_session(
     // via that flag in build_harness_command_with_conversation; the prompt stays
     // clean. For harnesses without one (Codex), we prepend a bracketed identity
     // preamble to the prompt here so the integration layer remains harness-agnostic.
-    let familiar_ctx = session_launch::resolve_familiar(&coven_home, familiar_id)
-        .map_err(session_launch::FamiliarError::into_error)?;
+    let familiar_ctx = session_launch::resolve_familiar(&coven_home, familiar_id).map_err(
+        |error| match error {
+            // A recorded call names its refusals by stable code.
+            session_launch::FamiliarError::Unknown { error, .. } if caller_familiar.is_some() => {
+                coven_calls::rejection::error(
+                    coven_calls::rejection::UNKNOWN_FAMILIAR,
+                    format!("{error:#}"),
+                )
+            }
+            error => error.into_error(),
+        },
+    )?;
+    // Checked before the session row exists: a refused call starts nothing.
+    let run_call = coven_calls::check_run_call(
+        &coven_home,
+        &conn,
+        familiar_ctx.as_ref().map(|familiar| familiar.id.as_str()),
+        caller_familiar,
+        parent_session,
+    )?;
     let spec = Some(&selected_harness);
 
     // Resolve the requested model. Cave sends a provider-qualified id; the
@@ -6280,6 +6318,60 @@ fn run_session(
 
     activate_direct_launch_with_runner(&conn, &record.id, || Ok(()))?;
 
+    // Record the call once the session is live, and before the harness can
+    // produce anything. A call that cannot be recorded or announced does not
+    // run: the caller asked for a record it can follow.
+    let recorded_call = match &run_call {
+        None => false,
+        Some(call) => {
+            let announced = coven_calls::emit_running_from(
+                &coven_home,
+                &call.caller_familiar_id,
+                &call.callee_familiar_id,
+                &prompt,
+                Some(record.id.as_str()),
+                call.parent_session_id.as_deref(),
+            )
+            .and_then(|call_id| {
+                if stream_json {
+                    emit_stream_event(&stream_json::Event::CovenCall(stream_json::CovenCall {
+                        call_id,
+                        session_id: record.id.clone(),
+                        caller_familiar_id: call.caller_familiar_id.clone(),
+                        callee_familiar_id: call.callee_familiar_id.clone(),
+                        parent_session_id: call.parent_session_id.clone(),
+                    }))
+                } else {
+                    println!("  call:    {call_id}");
+                    Ok(())
+                }
+            });
+            if let Err(error) = announced {
+                store::update_session_status(
+                    &conn,
+                    &record.id,
+                    FAILED_SESSION_STATUS,
+                    None,
+                    &current_timestamp(),
+                )?;
+                coven_calls::settle_session_or_warn(&coven_home, &conn, &record.id, None);
+                return Err(coven_calls::rejection::error(
+                    coven_calls::rejection::RECORD_FAILED,
+                    format!("the Coven Call could not be recorded; the harness was not started: {error:#}"),
+                ));
+            }
+            true
+        }
+    };
+    // Close the call once the session has its final status. `reply` is the
+    // result when this process holds it; otherwise it is read from the
+    // session's stored output.
+    let settle_call = |reply: Option<&str>| {
+        if recorded_call {
+            coven_calls::settle_session_or_warn(&coven_home, &conn, &record.id, reply);
+        }
+    };
+
     // Native stream-json harnesses pipe their JSONL events through ours between
     // the init/result frames we already emit. Codex's declared non-stream
     // JSONL protocol is one-shot and is bridged below after command
@@ -6293,6 +6385,12 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
+        // This path stores no output events, so a recorded call takes its
+        // result from the frames as they pass.
+        let reply = coven_calls::TappedReply::default();
+        if recorded_call {
+            handle = Box::new(reply.tap(handle));
+        }
         let stream_conversation_hint =
             if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
                 harness::ConversationHint::Init {
@@ -6385,6 +6483,9 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                // Before the terminal event: recording it closes a call that
+                // is still open, and it has no reply to give.
+                settle_call(reply.take().as_deref());
                 let failure =
                     pty_runner::native_failure_text(&format!("{error:#}"), &privacy_config);
                 let persistence =
@@ -6480,6 +6581,9 @@ fn run_session(
         )?;
         // Persist independently of stdout delivery. A disconnected client
         // must not erase terminal evidence from the session ledger.
+        // Before the terminal event: recording it closes a call that is
+        // still open, and it has no reply to give.
+        settle_call(reply.take().as_deref());
         let persistence = persist_terminal(status, Some(exit_code), failure.clone());
         let terminal = stream_json::RunResult {
             subtype: if is_error {
@@ -6593,6 +6697,7 @@ fn run_session(
                 None,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             if stream_json {
                 emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
                     subtype: "error_during_execution".into(),
@@ -6611,7 +6716,12 @@ fn run_session(
     apply_maintenance_participant(&mut command, maintenance_writer.as_ref())?;
     if stream_json && selected_harness.id == "codex" {
         let output_session_id = record.id.clone();
+        // This bridge stores no output events, so the call's result is the
+        // last message handed to it here.
+        let reply = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let last_reply = std::rc::Rc::clone(&reply);
         let outcome = pty_runner::stream_codex_json(&command, move |text| {
+            *last_reply.borrow_mut() = Some(text.to_string());
             emit_stream_event(&stream_json::Event::Assistant(
                 stream_json::AssistantMessage {
                     message: stream_json::MessageBody {
@@ -6635,6 +6745,7 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                settle_call(reply.borrow().as_deref());
                 emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
                     subtype: "error_during_execution".into(),
                     duration_ms: stream_started.elapsed().as_millis() as u64,
@@ -6671,6 +6782,7 @@ fn run_session(
             outcome.process.exit_code,
             &current_timestamp(),
         )?;
+        settle_call(reply.borrow().as_deref());
         emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
             subtype: if is_error {
                 "error_during_execution".into()
@@ -6715,6 +6827,7 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                settle_call(None);
                 return Err(error).context("failed to start attached session event writer");
             }
         })
@@ -6789,6 +6902,7 @@ fn run_session(
                 result.exit_code,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             exit_event?;
             if stream_json {
                 let is_error = result.exit_code.is_some_and(|c| c != 0);
@@ -6839,6 +6953,7 @@ fn run_session(
                 None,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             if let Err(persistence_error) = exit_event {
                 return Err(persistence_error).context(format!(
                     "failed to persist terminal event after attached run error: {error:#}"
