@@ -928,3 +928,174 @@ fn assert_stderr_contains(label: &str, output: &Output, needle: &str) {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn maintenance_evidence_is_discoverable_by_the_lifecycle_consumer() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    let output = repo.coven(["maintenance", "--help"])?;
+    assert_success("maintenance help", &output);
+    let help = String::from_utf8(output.stdout)?;
+    assert!(
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some("evidence")),
+        "maintenance help must advertise the scoped evidence producer: {help}"
+    );
+    Ok(())
+}
+
+#[test]
+fn maintenance_evidence_rejects_foreign_repository_before_reading_sessions() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    repo.git_in(
+        &repo.path,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/actual.git",
+        ],
+    )?;
+    let head = repo.git_in(&repo.path, ["rev-parse", "HEAD"])?;
+    let branch = repo.git_in(&repo.path, ["branch", "--show-current"])?;
+    let output = repo.coven([
+        "maintenance",
+        "evidence",
+        "--repository",
+        "example/foreign",
+        "--worktree",
+        repo.path.to_str().unwrap(),
+        "--branch",
+        branch.trim(),
+        "--head",
+        head.trim(),
+        "--json",
+    ])?;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("repository does not match"));
+    Ok(())
+}
+
+#[test]
+fn maintenance_evidence_projects_only_the_requested_worktrees_sessions() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    repo.git_in(
+        &repo.path,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/actual.git",
+        ],
+    )?;
+    let root = repo.path.canonicalize()?;
+    let sibling = root.with_file_name("project-other");
+    repo.git_in(
+        &root,
+        ["worktree", "add", "-b", "other", sibling.to_str().unwrap()],
+    )?;
+    let nested = root.join("nested");
+    fs::create_dir(&nested)?;
+    repo.git_in(&nested, ["init"])?;
+    let sub = root.join("src");
+    fs::create_dir(&sub)?;
+    let home = root.join(".coven-home");
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    let db_path = home.join("coven.sqlite3");
+    let db = rusqlite::Connection::open(&db_path)?;
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600))?;
+    db.execute_batch("CREATE TABLE sessions(id TEXT, project_root TEXT, status TEXT, title TEXT)")?;
+    for (path, id) in [
+        (&root, "local"),
+        (&sub, "child"),
+        (&sibling, "foreign-sibling"),
+        (&nested, "foreign-repo"),
+    ] {
+        db.execute(
+            "INSERT INTO sessions VALUES (?1, ?2, 'running', 'private-title')",
+            [id, path.to_str().unwrap()],
+        )?;
+    }
+    drop(db);
+    let acquired = repo.coven(["claim", "acquire", "main"])?;
+    assert_success("claim candidate branch", &acquired);
+    fs::create_dir(root.join(".claude"))?;
+    fs::write(
+        root.join(".claude/claims.json"),
+        r#"{"private-surface-owner":{"surfaces":["private-surface-name"]}}"#,
+    )?;
+    let head = repo.git_in(&root, ["rev-parse", "HEAD"])?;
+    let bin = repo._temp.path().join("fixture-bin");
+    fs::create_dir(&bin)?;
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+    *"GET user") echo '{"id":100}' ;;
+    *search/issues*) echo '{"incomplete_results":false,"total_count":1,"items":[{"number":7,"pull_request":{},"repository_url":"https://api.github.com/repos/example/foreign-base"}]}' ;;
+    *repos/example/foreign-base/pulls/7*) printf '{"number":7,"state":"closed","draft":true,"head":{"sha":"%s","ref":"main","repo":{"full_name":"example/actual"}},"base":{"sha":"%s","ref":"main","repo":{"full_name":"example/foreign-base"}},"merged_at":null}\n' "$FIXTURE_HEAD" "$FIXTURE_HEAD" ;;
+    *commits/*/pulls*) echo '[]' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
+    let lsof = bin.join("lsof");
+    fs::write(
+        &lsof,
+        r#"#!/bin/sh
+printf 'p42\000\nfcwd\000n%s\000\n' "$FIXTURE_ROOT"
+"#,
+    )?;
+    fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755))?;
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    let result = repo.coven_with_env(
+        [
+            "maintenance",
+            "evidence",
+            "--repository",
+            "example/actual",
+            "--worktree",
+            root.to_str().unwrap(),
+            "--branch",
+            "main",
+            "--head",
+            head.trim(),
+            "--json",
+        ],
+        [
+            ("PATH", path.as_str()),
+            ("FIXTURE_HEAD", head.trim()),
+            ("FIXTURE_ROOT", root.to_str().unwrap()),
+        ],
+    )?;
+    assert_success("scoped maintenance evidence", &result);
+    let json: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    assert_eq!(json["headSearch"]["total_count"], 1);
+    assert_eq!(json["headSearch"]["pullRequests"][0]["draft"], true);
+    assert_eq!(
+        json["headSearch"]["pullRequests"][0]["base"]["repo"]["full_name"],
+        "example/foreign-base"
+    );
+    assert_eq!(json["associations"][0]["complete"], true);
+    assert!(json["runtime"]["processRecordsObserved"].as_u64().unwrap() > 0);
+    assert!(!json["runtime"]["processes"].as_array().unwrap().is_empty());
+    let claims = json["runtime"]["claims"].as_array().unwrap();
+    assert_eq!(json["runtime"]["surfaceClaims"]["occupied"], true);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["branch"], "main");
+    assert_eq!(claims[0]["state"], "active");
+    let sessions = json["runtime"]["sessions"].as_array().unwrap();
+    let ids: Vec<_> = sessions.iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["local", "child"]);
+    let stdout = String::from_utf8(result.stdout)?;
+    assert!(
+        !stdout.contains("foreign-sibling")
+            && !stdout.contains("foreign-repo")
+            && !stdout.contains("private-title")
+            && !stdout.contains("private-surface")
+    );
+    Ok(())
+}
