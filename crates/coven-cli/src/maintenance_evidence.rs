@@ -12,6 +12,8 @@ pub(super) struct Scope {
     path: PathBuf,
     branch: String,
     heads: Vec<String>,
+    #[serde(skip)]
+    identity: WorktreeIdentity,
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<String> {
@@ -27,28 +29,23 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
-impl Scope {
-    pub(super) fn verify(
-        caller: &Path,
-        repository: String,
-        path: PathBuf,
-        branch: String,
-        mut heads: Vec<String>,
-    ) -> Result<Self> {
-        ensure!(pulls::repo_name(&repository), "invalid repository");
-        ensure!(path.is_absolute(), "worktree must be absolute");
-        let root = PathBuf::from(git(&path, &["rev-parse", "--show-toplevel"])?);
+#[derive(PartialEq)]
+struct WorktreeIdentity {
+    root: PathBuf,
+    common_dir: PathBuf,
+    head: String,
+}
+
+impl WorktreeIdentity {
+    fn read(path: &Path, repository: &str, branch: &str) -> Result<Self> {
+        let root = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?);
         ensure!(
             path.canonicalize()? == root.canonicalize()?,
             "expected the worktree root"
         );
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-        ensure!(
-            Path::new(&git(caller, &common)?).canonicalize()?
-                == Path::new(&git(&path, &common)?).canonicalize()?,
-            "worktree belongs to another repository"
-        );
-        let remote = git(&path, &["config", "--get", "remote.origin.url"])?;
+        let common_dir = Path::new(&git(path, &common)?).canonicalize()?;
+        let remote = git(path, &["config", "--get", "remote.origin.url"])?;
         let slug = [
             "https://github.com/",
             "git@github.com:",
@@ -59,17 +56,45 @@ impl Scope {
         .context("unrecognized repository origin")?;
         let slug = slug.strip_suffix(".git").unwrap_or(slug);
         ensure!(
-            slug.eq_ignore_ascii_case(&repository),
+            slug.eq_ignore_ascii_case(repository),
             "repository does not match the worktree origin"
         );
         ensure!(
-            git(&path, &["symbolic-ref", "--short", "HEAD"])? == branch,
+            git(path, &["symbolic-ref", "--short", "HEAD"])? == branch,
             "branch does not match the worktree"
         );
-        let head = git(&path, &["rev-parse", "--verify", "HEAD"])?;
+        let head = git(path, &["rev-parse", "--verify", "HEAD"])?;
+        Ok(Self {
+            root: root.canonicalize()?,
+            common_dir,
+            head,
+        })
+    }
+}
+
+impl Scope {
+    pub(super) fn verify(
+        caller: &Path,
+        repository: String,
+        path: PathBuf,
+        branch: String,
+        mut heads: Vec<String>,
+    ) -> Result<Self> {
+        ensure!(pulls::repo_name(&repository), "invalid repository");
+        ensure!(path.is_absolute(), "worktree must be absolute");
+        let identity = WorktreeIdentity::read(&path, &repository, &branch)?;
+        let caller_common = git(
+            caller,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        ensure!(
+            Path::new(&caller_common).canonicalize()? == identity.common_dir,
+            "worktree belongs to another repository"
+        );
+        let head = &identity.head;
         heads.sort_unstable();
         heads.dedup();
-        ensure!(heads.contains(&head), "current worktree head is missing");
+        ensure!(heads.contains(head), "current worktree head is missing");
         for oid in &heads {
             ensure!(
                 oid.len() == head.len() && oid.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -85,6 +110,7 @@ impl Scope {
             path,
             branch,
             heads,
+            identity,
         })
     }
 }
@@ -156,6 +182,10 @@ impl Scope {
             Vec::new()
         });
         let (associations, head_search) = pulls::evidence(self);
+        ensure!(
+            WorktreeIdentity::read(&self.path, &self.repository, &self.branch)? == self.identity,
+            "worktree changed during evidence collection"
+        );
         let report = serde_json::json!({
             "schemaVersion": 1, "scope": self,
             "producer": {"id":"coven", "version":env!("CARGO_PKG_VERSION")},

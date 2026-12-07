@@ -1099,3 +1099,56 @@ printf 'p42\000\nfcwd\000n%s\000\n' "$FIXTURE_ROOT"
     );
     Ok(())
 }
+
+#[test]
+fn maintenance_evidence_refuses_a_head_change_during_collection() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    let root = repo.path.canonicalize()?;
+    repo.git_in(
+        &root,
+        [
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example/actual.git",
+        ],
+    )?;
+    let head = repo.git_in(&root, ["rev-parse", "HEAD"])?;
+    let bin = repo._temp.path().join("fixture-bin");
+    fs::create_dir(&bin)?;
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+    *"GET user") git -c commit.gpgsign=false commit --allow-empty -qm advanced && echo '{"id":100}' ;;
+    *search/issues*) echo '{"total_count":0,"incomplete_results":false,"items":[]}' ;;
+    *) echo '[]' ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    let result = repo.coven_with_env(
+        [
+            "maintenance",
+            "evidence",
+            "--repository",
+            "example/actual",
+            "--worktree",
+            root.to_str().unwrap(),
+            "--branch",
+            "main",
+            "--head",
+            head.trim(),
+            "--json",
+        ],
+        [("PATH", path.as_str())],
+    )?;
+    assert_ne!(repo.git_in(&root, ["rev-parse", "HEAD"])?, head);
+    assert!(String::from_utf8_lossy(&result.stderr)
+        .contains("worktree changed during evidence collection"));
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    Ok(())
+}
