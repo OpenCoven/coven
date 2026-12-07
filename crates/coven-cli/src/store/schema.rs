@@ -36,6 +36,43 @@ fn execute_guarded_ward_audit_batch(conn: &Connection, sql: &str, operation: &st
     Ok(())
 }
 
+/// The Threads migrations rebuild `ward_audit`: create the new table, copy
+/// every row with its id, drop the old table, rename. Coven's
+/// `coven_window_replay.submission_id` references `ward_audit(id)`, so with
+/// foreign keys on, the drop's implicit delete refuses while any veto window
+/// is open and the store cannot open. SQLite's documented rebuild procedure
+/// turns foreign keys off around the rebuild's own transaction (the pragma is
+/// a no-op inside one), turns them back on whatever happened, and then
+/// requires that no reference into `ward_audit` dangles. (Found by the
+/// parallel threads-030-adoption session, #1949 comment 7477237984.)
+fn rebuild_ward_audit_with_foreign_keys_off(
+    conn: &Connection,
+    rebuild: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(
+        conn.is_autocommit(),
+        "a ward_audit rebuild must own its transaction"
+    );
+    conn.execute_batch("PRAGMA foreign_keys = OFF")
+        .context("failed to disable foreign keys for the ward_audit rebuild")?;
+    let rebuilt = rebuild();
+    conn.execute_batch("PRAGMA foreign_keys = ON")
+        .context("failed to re-enable foreign keys after the ward_audit rebuild")?;
+    rebuilt?;
+    let dangling: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_foreign_key_check WHERE parent = 'ward_audit'",
+            [],
+            |row| row.get(0),
+        )
+        .context("failed to check references into ward_audit after its rebuild")?;
+    anyhow::ensure!(
+        dangling == 0,
+        "ward_audit rebuild left {dangling} dangling references into ward_audit"
+    );
+    Ok(())
+}
+
 /// Run one guarded Threads migration. Each migration re-checks its exact
 /// source state under `BEGIN IMMEDIATE` and fails without mutation otherwise,
 /// so an error is success only if reclassification shows that a concurrent
@@ -46,7 +83,10 @@ fn migrate_ward_audit_step(
     operation: &str,
     reached: &[&str],
 ) -> Result<()> {
-    match execute_guarded_ward_audit_batch(conn, sql, operation) {
+    let migrated = rebuild_ward_audit_with_foreign_keys_off(conn, || {
+        execute_guarded_ward_audit_batch(conn, sql, operation)
+    });
+    match migrated {
         Ok(()) => Ok(()),
         Err(migration_error) => match load_ward_audit_schema_state(conn) {
             Ok(state) if reached.contains(&state.as_str()) => Ok(()),

@@ -5925,6 +5925,77 @@ END;
         Ok(())
     }
 
+    /// `coven_window_replay.submission_id` references `ward_audit(id)`, and
+    /// both Threads migrations rebuild `ward_audit`. A store upgraded while a
+    /// veto window is open must open, keep the reference, and keep foreign
+    /// keys on. (Found by the parallel threads-030-adoption session, #1949
+    /// comment 7477237984.)
+    fn assert_open_window_survives_migration(path: &Path) -> Result<()> {
+        let setup = Connection::open(path)?;
+        let submission: i64 =
+            setup.query_row("SELECT MAX(id) FROM ward_audit", [], |row| row.get(0))?;
+        setup.execute_batch(
+            "CREATE TABLE coven_window_replay (
+                proposal_id TEXT PRIMARY KEY NOT NULL,
+                submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+                envelope BLOB NOT NULL,
+                visibility_interrupted INTEGER NOT NULL DEFAULT 0
+                    CHECK (visibility_interrupted IN (0,1))
+             );",
+        )?;
+        setup.execute(
+            "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+             VALUES ('open-window', ?1, x'00')",
+            [submission],
+        )?;
+        drop(setup);
+
+        let conn = open_store(path)?;
+
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        let kept: i64 = conn.query_row(
+            "SELECT submission_id FROM coven_window_replay WHERE proposal_id = 'open-window'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(kept, submission);
+        let violations: i64 =
+            conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(violations, 0);
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        assert_eq!(
+            foreign_keys, 1,
+            "foreign keys must stay on after the migration"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_v030_migration_keeps_open_window_replay_references() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        assert_open_window_survives_migration(&path)
+    }
+
+    #[test]
+    fn ward_audit_legacy_migration_keeps_open_window_replay_references() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(LEGACY_WARD_AUDIT_V013_SQL)?;
+            insert_legacy_ward_audit_row(&conn, None)?;
+        }
+        assert_open_window_survives_migration(&path)
+    }
+
     #[test]
     fn ward_audit_exact_v020_store_migrates_to_v030_without_losing_history() -> Result<()> {
         let temp = tempfile::tempdir()?;

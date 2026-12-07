@@ -14810,6 +14810,67 @@ mod owner_close_outcome_unknown_route_tests {
     }
 
     #[test]
+    fn concurrent_commands_with_different_requests_close_once() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results = ["first owner request", "second owner request"]
+            .into_iter()
+            .map(|rationale| {
+                let (home, id, barrier) = (home.path().to_owned(), id.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    close(&home, &id, rationale)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("owner command thread panicked"))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut statuses = results
+            .iter()
+            .map(|(status, _)| *status)
+            .collect::<Vec<_>>();
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 409], "{results:?}");
+        assert!(results
+            .iter()
+            .any(|(_, body)| body["why"] == json!("proposal-already-decided")));
+        assert_eq!(closes(home.path(), &id)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_or_malformed_store_marker_refuses_the_close() -> Result<()> {
+        // The marker is set when the store is created. Without a canonical
+        // one the attestation cannot be built; it never defaults.
+        for marker in [None, Some("-1"), Some("07"), Some("not-a-number")] {
+            let (home, id) = home_with_window(true)?;
+            {
+                let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+                match marker {
+                    None => conn.execute(
+                        "DELETE FROM store_meta WHERE key = 'threads_window_durability_v1'",
+                        [],
+                    )?,
+                    Some(value) => conn.execute(
+                        "UPDATE store_meta SET value = ?1 WHERE key = 'threads_window_durability_v1'",
+                        [value],
+                    )?,
+                };
+            }
+            let (status, body) = close(home.path(), &id, RATIONALE)?;
+            assert_eq!(
+                (status, &body["why"]),
+                (409, &json!("close-outcome-unknown-marker-invalid")),
+                "{marker:?}: {body}"
+            );
+            assert_eq!(closes(home.path(), &id)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_pre_marker_orphan_may_be_closed_by_the_owner() -> Result<()> {
         let (home, id) = home_with_window(false)?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;

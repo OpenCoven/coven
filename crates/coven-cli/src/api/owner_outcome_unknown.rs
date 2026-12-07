@@ -147,6 +147,9 @@ fn committed_rows(
     Ok(Some(stored))
 }
 
+/// The store's durability marker, set when the store is created. `None` when
+/// it is absent or not a canonical non-negative integer: the close then
+/// refuses rather than attest without it.
 fn store_marker_audit_id(conn: &rusqlite::Connection) -> Result<Option<i64>> {
     let value: Option<String> = conn
         .query_row(
@@ -292,7 +295,9 @@ fn decide(
         .iter()
         .any(|row| row.record.decision == "proposal-apply-intent");
     let sidecar = applying_sidecar_retained(coven_home, proposal)?;
-    let marker = store_marker_audit_id(conn)?;
+    let Some(marker) = store_marker_audit_id(conn)? else {
+        return blocked(409, "close-outcome-unknown-marker-invalid");
+    };
     let replay_copy: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM coven_window_replay WHERE lower(proposal_id) = lower(?1))",
         [proposal_id],
@@ -300,10 +305,7 @@ fn decide(
     )?;
     let eligibility = if intent_present || sidecar {
         UnresolvedEligibility::InterruptedApply
-    } else if marker.is_some_and(|marker| submission.id <= marker)
-        && artifacts.quarantine == 0
-        && !replay_copy
-    {
+    } else if submission.id <= marker && artifacts.quarantine == 0 && !replay_copy {
         UnresolvedEligibility::PreMarkerHistory
     } else {
         // Post-marker windows without an intent are option A's to settle, and
@@ -320,7 +322,7 @@ fn decide(
         intent_present,
         sidecar,
         submission.record.submitted_at,
-        marker,
+        Some(marker),
     );
     let record = match WardAuditRecord::for_owner_attested_close(
         opening.record.familiar_id.clone(),
