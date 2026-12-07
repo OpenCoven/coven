@@ -186,8 +186,9 @@ This offline-capable command reads the selected `COVEN_HOME/coven.sqlite3`
 without starting a daemon, initializing a profile, installing/migrating a schema,
 or consulting the current familiar registry. Deleted familiars and openings
 without retained proposals therefore remain visible. Only the exact canonical
-`current_v020` audit schema is accepted; missing, legacy, or unknown schemas
-produce an explicit error, not a successful empty report.
+`current_v030` audit schema, or an exact `current_v020` store not yet opened by
+a 0.3.0 daemon, is accepted; missing, legacy, or unknown schemas produce an
+explicit error, not a successful empty report.
 
 The JSON format is `coven.ward-window-census.v1`. `complete: true` and exit status
 zero mean the **bounded audit inventory completed**, not that every window is
@@ -202,7 +203,7 @@ target contents, approval rationale, or proposal bodies.
 | `open_unverified` | No terminal; a pending/claim filename was observed. Its contents, eligibility, and authority were not validated. Use existing daemon recovery only under its own receipt and revalidation gates. |
 | `quarantined_opening` / `untrusted_artifacts` | The census found retained artifacts. Preserve them for investigation. Automatic orphan settlement excludes these proposals. The adopted design calls for separate replay qualification and an owner restore path for replayable quarantines. Those paths require their own daemon evidence. |
 | `orphaned_opening` | The census observed no terminal or matching artifact name. Preserve its snapshot. Only the daemon can establish post-marker eligibility, recheck the original deadline and receipts, and append the typed rejection. Legacy and ambiguous histories remain held. |
-| `unprovable_apply` | Apply intent exists without a terminal. Neither current bytes nor an absent claim proves that no write occurred. Preserve intent and before-image evidence for explicit recovery. |
+| `unprovable_apply` | Apply intent exists without a terminal. Neither current bytes nor an absent claim proves that no write occurred. Preserve intent and before-image evidence for explicit recovery. Recovery never closes it; only the owner can, as outcome unknown (see [Owner close: outcome unknown](#owner-close-outcome-unknown)). |
 | `inconsistent_history` | Invalid records, missing typed closes, duplicate openings/terminals, reverse append order, apply intent outside its opening/terminal interval, or contradictory scope. Preserve the original rows; do not manufacture an approval or balancing rejection. |
 
 Audit reads and the canonical schema fingerprint share one SQLite read
@@ -237,3 +238,55 @@ diagnostic; it installs no schema or persistent state to undo.
 For deterministic scheduler deadlines, use the opt-in
 [Threads test clock](threads-test-clock.md). Neither the clock nor seeded
 historical recovery fixtures grant protected-write authority.
+
+## Owner close: outcome unknown
+
+coven-threads 0.3.0 (coven-threads#144, option B) adds one typed close that is
+neither an approval nor a rejection: `proposal_outcome_unresolved` with reason
+`recovery_unresolved`, meaning **closed, outcome unknown, the target may have
+been written**. Opening a store migrates `ward_audit` to `current_v030` (exact
+v0.2.0 forward, legacy through v0.2.0). There is no automatic rollback; Threads'
+explicit rollback refuses once such a close exists.
+
+Upgrade every process that opens the store together. The first 0.3.0
+process to open it (the daemon or a CLI command) migrates it, and an older
+daemon still running then fails closed on its next store open
+("unsupported ward_audit schema fingerprint state: current_v030") until it
+is restarted on 0.3.0. A store with an open veto window migrates in place:
+the rebuild keeps every `coven_window_replay` reference.
+
+Only the owner writes it, through
+`POST /api/v1/threads/proposals/:id/close-outcome-unknown` on owner-local IPC.
+Threads cannot tell the owner from a daemon that fills the owner fields in, so
+"never automatic" is Coven's guarantee: the owner comes from the transport, the
+ordinary decision writer refuses the event, and a source test fails if anything
+but that route reaches the writer. Recovery, the scheduler and the reconciler
+never call it.
+
+The close is offered only for a window Coven holds:
+
+- the original deadline has passed;
+- there is no terminal, no `apply_audit` row, and no pending proposal or live
+  claim (those remain the ordinary path's). A persisted audit reservation left
+  by a crash is not a decision in flight: the close releases it, as the
+  ordinary terminals do;
+- and either an apply intent row or a retained applying sidecar shows a write
+  may have started (`interrupted_apply`), or the submission receipt is at or
+  before `store_meta.threads_window_durability_v1` and nothing at all remains of
+  the proposal on disk (`pre_marker_history`).
+
+Post-marker windows without an intent stay with automatic orphan settlement, and
+quarantined or restorable windows stay with recovery and the owner restore path.
+
+Under the Ward write/audit lock and one durable `IMMEDIATE` transaction, Coven
+reads the proposal's committed rows with their ids, observes the proposal's
+pending, claim and quarantine names under the proposal store lock (which every
+rename between them takes, so a decision in another process cannot be missed
+mid-rename), refuses a missing or non-canonical durability marker, builds the attestation
+(the marker's audit id, a SHA-256 of the owner request, the opening's replay
+hash), calls `check_owner_attested_close` with the authenticated owner, and
+appends the row bound to the opening's stored familiar, hash, targets and
+channel. It never touches the target bytes or the intent row. Repeating the same
+request returns the committed close; a different request is refused, and the
+store's single-terminal trigger keeps concurrent writers to one close.
+
