@@ -258,10 +258,15 @@ the rebuild keeps every `coven_window_replay` reference.
 Only the owner writes it, through
 `POST /api/v1/threads/proposals/:id/close-outcome-unknown` on owner-local IPC.
 Threads cannot tell the owner from a daemon that fills the owner fields in, so
-"never automatic" is Coven's guarantee: the owner comes from the transport, the
-ordinary decision writer refuses the event, and a source test fails if anything
-but that route reaches the writer. Recovery, the scheduler and the reconciler
-never call it.
+"never automatic" is Coven's guarantee. The compiler enforces it: the writer
+needs an authenticated owner, which can be made only from proof that the daemon
+accepted the request on its owner IPC socket (`daemon::OwnerIpcConnection`, a
+type with a private field that only the socket dispatch constructs). The
+`RequestAuthority::OwnerLocalIpc` value that in-process callers pass by default
+is not enough, so an in-process request to the route gets `403`. The ordinary
+decision writer refuses the event, and a source test fails if anything outside
+the route names the writer's module, aliases included, or the route itself.
+Recovery, the scheduler and the reconciler never call it.
 
 The close is offered only for a window Coven holds:
 

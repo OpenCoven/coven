@@ -8,7 +8,10 @@
 //!
 //! This module is the only writer of that event, and only the owner-gated
 //! local IPC route reaches it: the scheduler, recovery and the reconciler never
-//! call it (`only_the_owner_ipc_route_reaches_the_outcome_unknown_close`).
+//! call it. The compiler enforces this: `close` needs an `AuthenticatedOwner`,
+//! which only a `daemon::OwnerIpcConnection` can produce, and only the daemon's
+//! owner-socket dispatch can make one of those. A source guard backs it up
+//! (`only_the_owner_ipc_route_reaches_the_outcome_unknown_close`).
 //! Threads cannot tell the owner from a daemon that fills the owner fields in,
 //! so "never automatic" is Coven's guarantee (coven-threads design record
 //! §3.3).
@@ -34,15 +37,14 @@ use rusqlite::OptionalExtension;
 const MAX_RATIONALE_BYTES: usize = 4096;
 const EVIDENCE_DOMAIN: &str = "coven:owner-close-outcome-unknown:v1";
 
-/// The owner authenticated by the request's transport. Only the owner-gated
-/// local IPC transport can produce one.
+/// The owner, authenticated by the daemon having accepted the request on its
+/// owner-gated local IPC socket. It cannot be made from a `RequestAuthority`,
+/// which is a `Copy` value any code can write (coven#1951 review I1).
 pub(super) struct AuthenticatedOwner(WriterId);
 
 impl AuthenticatedOwner {
-    pub(super) fn from_transport(authority: RequestAuthority) -> Option<Self> {
-        authority
-            .allows_ward_proposal_access()
-            .then(|| Self(WriterId::new(OWNER_LOCAL_DECISION_ACTOR)))
+    pub(super) fn from_owner_ipc(_accepted: &crate::daemon::OwnerIpcConnection) -> Self {
+        Self(WriterId::new(OWNER_LOCAL_DECISION_ACTOR))
     }
 }
 
@@ -421,10 +423,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_owner_local_ipc_authenticates_the_owner() {
-        assert!(AuthenticatedOwner::from_transport(RequestAuthority::Tcp).is_none());
-        let owner = AuthenticatedOwner::from_transport(RequestAuthority::OwnerLocalIpc)
-            .expect("owner IPC authenticates the owner");
+    fn the_owner_socket_proof_authenticates_the_owner() {
+        let owner =
+            AuthenticatedOwner::from_owner_ipc(&crate::daemon::OwnerIpcConnection::for_tests());
         assert_eq!(owner.0.as_str(), OWNER_LOCAL_DECISION_ACTOR);
     }
 
@@ -485,9 +486,16 @@ mod tests {
         };
         let arm_start = (0..*guard)
             .rev()
-            .find(|index| api_lines[*index].trim_start().starts_with("(\"POST\", path)"))
+            .find(|index| {
+                api_lines[*index]
+                    .trim_start()
+                    .starts_with("(\"POST\", path)")
+            })
             .context("the owner close route pattern")?;
-        anyhow::ensure!(guard - arm_start <= 3, "the route guard is detached from its arm");
+        anyhow::ensure!(
+            guard - arm_start <= 3,
+            "the route guard is detached from its arm"
+        );
         let arm_end = (guard + 1..api_lines.len())
             .find(|index| api_lines[*index].trim_start().starts_with("(\""))
             .context("the arm after the owner close route")?;
@@ -540,7 +548,37 @@ mod tests {
             outside.is_empty(),
             "the owner close is reached outside its owner-only route: {outside:?}"
         );
-        assert!(in_arm > 0, "the owner close route no longer reaches this module");
+        assert!(
+            in_arm > 0,
+            "the owner close route no longer reaches this module"
+        );
+
+        // The proof's private field is named only where the type is declared
+        // and at its two constructions: the owner-socket dispatch and the
+        // test-only stand-in. The compiler keeps every other module out; this
+        // keeps a third construction out of `daemon.rs` too.
+        let daemon = src.join("daemon.rs");
+        let mut fields = Vec::new();
+        let mut accepts = Vec::new();
+        for file in files.iter().filter(|file| **file != this) {
+            let text = fs::read_to_string(file)?;
+            for (index, line) in text.lines().enumerate() {
+                if line.contains("_accepted_on_owner_socket") {
+                    fields.push((file.clone(), index + 1));
+                }
+                if line.contains("OwnerIpcConnection::accepted(") {
+                    accepts.push((file.clone(), index + 1));
+                }
+            }
+        }
+        assert!(
+            fields.len() == 3 && fields.iter().all(|(file, _)| *file == daemon),
+            "the owner IPC proof is made outside its declaration and two sites: {fields:?}"
+        );
+        assert!(
+            accepts.len() == 1 && accepts.iter().all(|(file, _)| *file == daemon),
+            "the owner IPC proof is accepted outside the socket dispatch: {accepts:?}"
+        );
         Ok(())
     }
 }

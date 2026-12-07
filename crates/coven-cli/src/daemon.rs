@@ -6885,6 +6885,36 @@ enum HostGuard<'a> {
     Loopback { allowed_hosts: &'a [String] },
 }
 
+/// Proof that a request was accepted on the daemon's owner-gated local IPC
+/// socket (`HostGuard::Disabled`, which the filesystem gates).
+///
+/// `RequestAuthority::OwnerLocalIpc` is a `Copy` value that any code can
+/// write, and the in-process API entry points default to it. A route that acts
+/// as the owner, such as the outcome-unknown close, requires this proof
+/// instead. Its field is private to this module and it is neither `Clone` nor
+/// `Copy`, so only the socket dispatch below can make one. The scheduler, the
+/// reconciler and every in-process caller cannot (coven#1951 review I1).
+pub(crate) struct OwnerIpcConnection {
+    _accepted_on_owner_socket: (),
+}
+
+impl OwnerIpcConnection {
+    fn accepted(guard: HostGuard<'_>) -> Option<Self> {
+        matches!(guard, HostGuard::Disabled).then_some(Self {
+            _accepted_on_owner_socket: (),
+        })
+    }
+
+    /// A stand-in for a request accepted on the owner socket, for unit tests
+    /// of owner-only routes. Not compiled outside tests.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self {
+            _accepted_on_owner_socket: (),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleControl {
     Disabled,
@@ -7108,8 +7138,9 @@ where
             }
             _ => None,
         };
+        let owner_ipc = OwnerIpcConnection::accepted(guard);
         let response = match local_control.unwrap_or_else(|| {
-            crate::api::handle_request_with_runtime_and_authority(
+            crate::api::handle_daemon_request(
                 method,
                 path,
                 coven_home,
@@ -7117,6 +7148,7 @@ where
                 body.as_deref(),
                 runtime,
                 authority,
+                owner_ipc.as_ref(),
             )
         }) {
             Ok(response) => response,

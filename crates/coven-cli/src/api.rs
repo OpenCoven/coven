@@ -916,6 +916,7 @@ pub(crate) fn handle_request_with_body_at(
         RequestExecutionContext {
             authority: RequestAuthority::OwnerLocalIpc,
             automation_recorded_at: Some(automation_recorded_at),
+            owner_ipc: None,
         },
     )
 }
@@ -958,6 +959,37 @@ pub(crate) fn handle_request_with_runtime_and_authority(
         RequestExecutionContext {
             authority,
             automation_recorded_at: None,
+            owner_ipc: None,
+        },
+    )
+}
+
+/// The daemon's entry point. `owner_ipc` is present only for a request the
+/// daemon accepted on its owner-gated local IPC socket. Routes that act as the
+/// owner require it, not merely `RequestAuthority::OwnerLocalIpc`, which every
+/// in-process entry point above assumes by default (coven#1951 review I1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_daemon_request(
+    method: &str,
+    path: &str,
+    coven_home: &Path,
+    daemon: Option<DaemonStatus>,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+    owner_ipc: Option<&crate::daemon::OwnerIpcConnection>,
+) -> Result<ApiResponse> {
+    handle_request_with_runtime_authority_and_automation_time(
+        method,
+        path,
+        coven_home,
+        daemon,
+        body,
+        runtime,
+        RequestExecutionContext {
+            authority,
+            automation_recorded_at: None,
+            owner_ipc,
         },
     )
 }
@@ -965,6 +997,8 @@ pub(crate) fn handle_request_with_runtime_and_authority(
 struct RequestExecutionContext<'a> {
     authority: RequestAuthority,
     automation_recorded_at: Option<&'a str>,
+    /// Present only for a request accepted on the owner IPC socket.
+    owner_ipc: Option<&'a crate::daemon::OwnerIpcConnection>,
 }
 
 fn handle_request_with_runtime_authority_and_automation_time(
@@ -979,6 +1013,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
     let RequestExecutionContext {
         authority,
         automation_recorded_at,
+        owner_ipc,
     } = context;
     let (route, query) = split_path_query(path);
     let route = match normalize_api_route(route) {
@@ -1238,7 +1273,9 @@ fn handle_request_with_runtime_authority_and_automation_time(
         }
         // Owner-only: the sole writer of the outcome-unknown close
         // (coven-threads#144 option B). The prefix gate above already refuses
-        // every other transport; the owner is taken from the transport alone.
+        // every other transport. The owner is taken only from a request the
+        // daemon accepted on its owner IPC socket, never from the request and
+        // never from an in-process `OwnerLocalIpc` default (coven#1951 I1).
         ("POST", path)
             if path.starts_with("/threads/proposals/")
                 && path.ends_with("/close-outcome-unknown") =>
@@ -1246,7 +1283,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let id = path
                 .trim_start_matches("/threads/proposals/")
                 .trim_end_matches("/close-outcome-unknown");
-            match owner_outcome_unknown::AuthenticatedOwner::from_transport(authority) {
+            match owner_ipc.map(owner_outcome_unknown::AuthenticatedOwner::from_owner_ipc) {
                 Some(owner) => owner_outcome_unknown::close(coven_home, id, body, owner),
                 None => api_error(
                     403,
@@ -14549,13 +14586,17 @@ mod owner_close_outcome_unknown_route_tests {
         format!("/api/v1/threads/proposals/{id}/close-outcome-unknown")
     }
 
+    /// As the daemon dispatches it: `OwnerLocalIpc` arrives with the owner
+    /// socket's proof, `Tcp` without.
     fn close_as(
         home: &Path,
         id: &str,
         body: &Value,
         authority: RequestAuthority,
     ) -> Result<(u16, Value)> {
-        let response = handle_request_with_runtime_and_authority(
+        let connection = crate::daemon::OwnerIpcConnection::for_tests();
+        let owner_ipc = (authority == RequestAuthority::OwnerLocalIpc).then_some(&connection);
+        let response = handle_daemon_request(
             "POST",
             &route(id),
             home,
@@ -14563,6 +14604,7 @@ mod owner_close_outcome_unknown_route_tests {
             Some(&body.to_string()),
             &NoopSessionRuntime,
             authority,
+            owner_ipc,
         )?;
         Ok((response.status, serde_json::from_str(&response.body)?))
     }
