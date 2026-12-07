@@ -1124,6 +1124,16 @@ pub(crate) mod tests {
         intent: bool,
         deadline: OffsetDateTime,
     ) -> Result<String> {
+        seed_held_window_at(conn, intent, deadline, "2026-09-13T00:00:00Z")
+    }
+
+    /// As above, with the receipt and opening stored as `submitted_text`.
+    pub(crate) fn seed_held_window_at(
+        conn: &Connection,
+        intent: bool,
+        deadline: OffsetDateTime,
+        submitted_text: &str,
+    ) -> Result<String> {
         let id = Uuid::new_v4().to_string();
         let staged = OffsetDateTime::parse("2026-09-13T00:00:00Z", &Rfc3339)?;
         let opening = serde_json::to_string(&ProposalWindowAuditDetail {
@@ -1139,8 +1149,8 @@ pub(crate) mod tests {
                     event_type, proposal_id, familiar_id, ward_hash, decision,
                     detail, files_touched, channel, submitted_at, decided_at
                  ) VALUES (?1, ?2, 'sage', ?3, ?4, ?5, '[\"reviewed/skill.md\"]',
-                           'mutation', '2026-09-13T00:00:00Z', '2026-09-13T00:00:00Z')",
-                params![event, id, vec![0_u8; 32], decision, detail],
+                           'mutation', ?6, ?6)",
+                params![event, id, vec![0_u8; 32], decision, detail, submitted_text],
             )?;
             Ok(())
         };

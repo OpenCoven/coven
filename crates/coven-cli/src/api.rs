@@ -14742,6 +14742,7 @@ mod owner_close_outcome_unknown_route_tests {
             (409, &json!("proposal-veto-window-open")),
             "{body}"
         );
+        assert_eq!(closes(home.path(), &live)?, 0);
 
         // A pending proposal is still the ordinary path's.
         let (home, pending) = home_with_window(true)?;
@@ -14756,6 +14757,7 @@ mod owner_close_outcome_unknown_route_tests {
             (409, &json!("close-outcome-unknown-window-not-held")),
             "{body}"
         );
+        assert_eq!(closes(home.path(), &pending)?, 0);
 
         // A post-marker window without an intent is option A's to settle.
         let (home, orphan) = home_with_window(false)?;
@@ -14769,9 +14771,6 @@ mod owner_close_outcome_unknown_route_tests {
         // A window with no opening at all.
         let (status, _) = close(home.path(), &Uuid::new_v4().to_string(), RATIONALE)?;
         assert_eq!(status, 409);
-        for id in [&live] {
-            assert_eq!(closes(home.path(), id)?, 0);
-        }
         assert_eq!(closes(home.path(), &orphan)?, 0);
         Ok(())
     }
@@ -14864,6 +14863,158 @@ mod owner_close_outcome_unknown_route_tests {
                 (status, &body["why"]),
                 (409, &json!("close-outcome-unknown-marker-invalid")),
                 "{marker:?}: {body}"
+            );
+            assert_eq!(closes(home.path(), &id)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_close_observes_artifacts_under_the_proposal_store_lock() -> Result<()> {
+        // `ward_write_audit_lock` is per process, and `coven ward approve`
+        // decides in its own process. Every pending-store rename takes the
+        // store lock, so a close that observes artifacts under it cannot miss
+        // a proposal mid-rename from pending to claim.
+        let (home, id) = home_with_window(true)?;
+        fs::create_dir_all(home.path().join("pending"))?;
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_home = home.path().to_owned();
+        let holder = std::thread::spawn(move || {
+            crate::proposal_store::with_store_lock(&holder_home, || {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+                Ok(())
+            })
+        });
+        held_rx.recv()?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (closer_home, closer_id) = (home.path().to_owned(), id.clone());
+        let closer = std::thread::spawn(move || {
+            let result = close(&closer_home, &closer_id, RATIONALE);
+            done_tx.send(()).ok();
+            result
+        });
+
+        let finished_while_locked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+        release_tx.send(())?;
+        holder.join().expect("store lock holder panicked")?;
+        let (status, body) = closer.join().expect("owner command thread panicked")?;
+
+        assert!(
+            !finished_while_locked,
+            "the close observed the proposal store without its lock"
+        );
+        assert_eq!(status, 200, "{body}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_receipt_time_that_does_not_round_trip_is_refused_not_a_server_error() -> Result<()> {
+        // The store binds staged_at to the receipt's stored text; Threads
+        // compares parsed times. A receipt stored in another RFC 3339
+        // spelling must be a typed refusal, not a failed insert.
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let id = crate::ward_audit_census::tests::seed_held_window_at(
+            &conn,
+            true,
+            past_deadline()?,
+            "2026-09-13T00:00:00+00:00",
+        )?;
+
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-history-invalid")),
+            "{body}"
+        );
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_claim_keeps_the_window_with_the_ordinary_path() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        fs::create_dir_all(home.path().join("pending"))?;
+        fs::write(
+            home.path()
+                .join("pending")
+                .join(format!("{id}.json.approve.deciding")),
+            b"{}",
+        )?;
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-window-not-held")),
+            "{body}"
+        );
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retained_applying_sidecar_alone_is_an_interrupted_apply() -> Result<()> {
+        let (home, id) = home_with_window(false)?;
+        let quarantine = home.path().join("pending").join("quarantine");
+        fs::create_dir_all(&quarantine)?;
+        fs::write(
+            quarantine.join(format!(
+                "{id}.json.approve.deciding.interrupted.{}",
+                Uuid::new_v4()
+            )),
+            br#"{"decisionState":{"phase":"applying"}}"#,
+        )?;
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!(status, 200, "{body}");
+        let detail: Value = serde_json::from_str(
+            rows(home.path(), &id)?
+                .last()
+                .and_then(|row| row.3.clone())
+                .as_deref()
+                .context("detail")?,
+        )?;
+        assert_eq!(detail["attestation"]["eligibility"], "interrupted_apply");
+        assert_eq!(detail["attestation"]["apply_intent_present"], false);
+        assert_eq!(detail["attestation"]["applying_sidecar_retained"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_evidence_keeps_a_pre_marker_window_with_recovery() -> Result<()> {
+        // Quarantined (non-applying) evidence or a replay copy means recovery
+        // or owner restore may still act: not a pre-marker orphan.
+        for retained in ["quarantine", "replay"] {
+            let (home, id) = home_with_window(false)?;
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+            conn.execute(
+                "UPDATE store_meta SET value = (SELECT CAST(MAX(id) AS TEXT) FROM ward_audit)
+                 WHERE key = 'threads_window_durability_v1'",
+                [],
+            )?;
+            if retained == "quarantine" {
+                let quarantine = home.path().join("pending").join("quarantine");
+                fs::create_dir_all(&quarantine)?;
+                fs::write(
+                    quarantine.join(format!("{id}.json.invalid.{}", Uuid::new_v4())),
+                    b"{}",
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+                     SELECT proposal_id, id, x'00' FROM ward_audit
+                     WHERE proposal_id = ?1 AND event_type = 'proposal_submitted'",
+                    [&id],
+                )?;
+            }
+            let (status, body) = close(home.path(), &id, RATIONALE)?;
+            assert_eq!(
+                (status, &body["why"]),
+                (409, &json!("close-outcome-unknown-not-eligible")),
+                "{retained}: {body}"
             );
             assert_eq!(closes(home.path(), &id)?, 0);
         }

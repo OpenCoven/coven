@@ -115,6 +115,8 @@ struct StoredRow {
     channel: Option<String>,
     approver: Option<String>,
     detail: Option<String>,
+    /// The stored text, which the store's owner trigger compares as text.
+    submitted_at: String,
     record: WardAuditRecord,
 }
 
@@ -141,6 +143,7 @@ fn committed_rows(
             channel: row.get(12)?,
             approver: row.get(8)?,
             detail: row.get(10)?,
+            submitted_at: row.get(14)?,
             record,
         });
     }
@@ -275,13 +278,21 @@ fn decide(
         return blocked(409, "proposal-veto-window-open");
     }
     // A persisted audit reservation is not liveness: a crash leaves it behind.
-    // Every in-process decision holds the Ward lock held here for its whole
-    // run, and any decision needs the pending file or a live claim, which the
-    // artifact check below refuses. A leftover reservation is released with
-    // the close, as the ordinary terminals release theirs.
+    // Any decision, in this process or another (`coven ward approve` decides
+    // in its own), needs the pending file or a live claim. Every rename
+    // between pending, claim and quarantine takes the proposal store lock, so
+    // the observation below, taken under that lock, cannot miss a proposal
+    // mid-rename, and with neither present no decision can begin. A leftover
+    // reservation is released with the close, as the ordinary terminals
+    // release theirs.
     let proposal = Uuid::parse_str(proposal_id)?;
-    let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(coven_home, proposal)?
-    else {
+    let (artifacts, sidecar) = crate::proposal_store::with_store_lock(coven_home, || {
+        Ok((
+            crate::ward_audit_census::observe_window_artifacts(coven_home, proposal)?,
+            applying_sidecar_retained(coven_home, proposal)?,
+        ))
+    })?;
+    let Some(artifacts) = artifacts else {
         return blocked(409, "close-outcome-unknown-artifacts-ambiguous");
     };
     // A pending proposal or a live claim is still the ordinary path's.
@@ -294,7 +305,16 @@ fn decide(
     let intent_present = rows
         .iter()
         .any(|row| row.record.decision == "proposal-apply-intent");
-    let sidecar = applying_sidecar_retained(coven_home, proposal)?;
+    // The store binds staged_at to the receipt's stored text, and the opening
+    // to the receipt's. Threads compares parsed times, so a receipt stored in
+    // another RFC 3339 spelling is refused here rather than failing the insert.
+    let staged_text = submission
+        .record
+        .submitted_at
+        .format(&time::format_description::well_known::Rfc3339)?;
+    if submission.submitted_at != staged_text || opening.submitted_at != submission.submitted_at {
+        return blocked(409, "close-outcome-unknown-history-invalid");
+    }
     let Some(marker) = store_marker_audit_id(conn)? else {
         return blocked(409, "close-outcome-unknown-marker-invalid");
     };
