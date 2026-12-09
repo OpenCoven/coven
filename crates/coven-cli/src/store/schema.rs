@@ -148,8 +148,11 @@ fn migrate_ward_audit_step(
 /// `WARD_AUDIT_ROLLBACK_V030_SQL` refuses once an outcome-unknown close exists.
 ///
 /// Whatever the starting shape, the store opens only if no reference into
-/// `ward_audit` dangles afterwards (review M1 on #1951).
+/// `ward_audit` dangles, before the schema step and after it (review M1 on
+/// #1951). The check before covers a store with no ledger at all, where
+/// creating an empty one would hide that it was lost.
 pub(super) fn apply_ward_audit_schema_state(conn: &Connection, schema_state: &str) -> Result<()> {
+    ensure_no_dangling_ward_audit_references(conn, "ward_audit schema check")?;
     bring_ward_audit_to_current_schema(conn, schema_state)?;
     ensure_no_dangling_ward_audit_references(conn, "ward_audit schema check")
 }
