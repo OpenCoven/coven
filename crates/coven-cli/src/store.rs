@@ -3837,6 +3837,16 @@ fn insert_event_raw(
         ],
     )
     .with_context(|| format!("failed to insert event {}", record.id))?;
+    // Same connection and transaction as the event: the evidence commits or
+    // rolls back with the row it describes (coven#1962).
+    crate::reply_attribution::record_event_attribution(
+        conn,
+        &record.id,
+        &record.session_id,
+        &record.kind,
+        payload_json,
+        &record.created_at,
+    )?;
 
     Ok(())
 }

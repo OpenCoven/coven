@@ -47,13 +47,14 @@ mod host_cli;
 mod host_sync;
 mod install_conflict;
 #[rustfmt::skip]
-mod request_adoption;
+mod reply_attribution;
 mod adoption_gate;
 mod automations;
 mod executor_node;
 mod familiar_cli;
 mod familiar_create;
 mod familiar_identity;
+mod request_adoption;
 // Familiar Contract binding issuer; no production caller until the trusted
 // Runtime Authority adapter (coven#857 slice 6).
 mod durable_fs;
