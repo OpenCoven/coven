@@ -79,6 +79,7 @@ availability, where any missing adapter is a `fail`.
 | `Harnesses` | Supported harness executables that are visible on this shell's `PATH`. |
 | `Engine` | Whether the Coven engine is installed and meets the minimum supported version. An advisory `[--]` line (JSON check `engine:path`) names a `coven-code` that is first on `PATH` but is not the engine `coven` runs. |
 | `Familiars` | Configured familiar identities from `familiars.toml`, if present. |
+| `Remote screens` | Shown only when a familiar has a [remote screen](cli-familiar-screen.md). One line per familiar (JSON check `remote-screen:<familiar>`): whether its host resolves only to Tailscale addresses, and a warning when its keychain password is missing. Doctor looks the name up and reads the keychain item to see that it exists, discarding the value; it never connects to the Mac. These checks only warn. The JSON message names neither host nor account. |
 | `Credentials` | Advisory local engine auth configuration and explicit `authentication not verified` rows for external harnesses. Doctor calls only the engine's contractually offline `auth status --json`; it launches no provider CLI process, performs no provider network request, does not inspect provider tokens or credential stores, and does not verify authentication. |
 | `Next steps` | The safest next command based on the detected state. |
 

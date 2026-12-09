@@ -427,11 +427,14 @@ pub fn build_envelope_harness_command(
         familiar,
         model,
     )?;
-    let (program, env_overrides) = prepare_harness_program(
+    let (program, mut env_overrides) = prepare_harness_program(
         harness_id,
         crate::harness::HarnessLaunchMode::NonInteractive,
         program,
     )?;
+    // An envelope never gains a familiar's remote screen, and a screen named
+    // in the daemon's own environment does not leak into it either.
+    env_overrides.extend(crate::remote_screen::engine_environment(harness_id, None));
     Ok(HarnessCommand {
         program,
         args,
@@ -589,6 +592,10 @@ fn build_harness_command_with_conversation_inner(
     let args = policy.prepend_args(harness_id, mode, &program, args);
     let (program, mut env_overrides) = prepare_harness_program(harness_id, mode, program)?;
     env_overrides.extend(policy.env);
+    env_overrides.extend(crate::remote_screen::engine_environment(
+        harness_id,
+        options.remote_screen,
+    ));
 
     Ok(HarnessCommand {
         program,
@@ -3886,6 +3893,10 @@ pub fn build_stream_harness_command_with_conversation(
     let args = policy.prepend_args(harness_id, mode, &program, args);
     let (program, mut env_overrides) = prepare_harness_program(harness_id, mode, program)?;
     env_overrides.extend(policy.env);
+    env_overrides.extend(crate::remote_screen::engine_environment(
+        harness_id,
+        options.remote_screen,
+    ));
     Ok(HarnessCommand {
         program,
         args,
@@ -11887,6 +11898,115 @@ exit 0
             "fixture exceeds ordinary argv safety margins"
         );
         assert_eq!(command.args.last().map(String::as_str), Some("-"));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_engine_gets_a_familiars_remote_screen_and_never_inherits_one() -> anyhow::Result<()>
+    {
+        use crate::remote_screen::{ENV_NAMES, KEYCHAIN_SERVICE_ENV, URL_ENV, USER_ENV};
+        let engine = crate::engine::ENGINE_HARNESS_ID;
+        let cwd = Path::new("/project");
+        let mode = crate::harness::HarnessLaunchMode::NonInteractive;
+        let screen = crate::remote_screen::LaunchScreen {
+            url: "vnc://100.100.1.1:5901".to_string(),
+            user: "owner".to_string(),
+            keychain_service: "ai.opencoven.coven.remote-screen.sage".to_string(),
+        };
+        let with_screen = crate::harness::HarnessLaunchOptions {
+            remote_screen: Some(&screen),
+            ..Default::default()
+        };
+        let without_screen = crate::harness::HarnessLaunchOptions::default();
+        let screen_variables = |command: &HarnessCommand| {
+            command
+                .env_overrides
+                .iter()
+                .filter(|(name, _)| ENV_NAMES.contains(&name.as_str()))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let removals: Vec<(String, Option<String>)> = ENV_NAMES
+            .iter()
+            .map(|name| ((*name).to_string(), None))
+            .collect();
+
+        // Headless and streamed (Chat) engine launches for a familiar with a
+        // screen carry exactly the three variables, and never a password.
+        for command in [
+            build_harness_command_with_conversation(
+                engine,
+                "hi",
+                cwd,
+                mode,
+                None,
+                None,
+                with_screen,
+            )?,
+            build_stream_harness_command_with_conversation(
+                engine,
+                "hi",
+                cwd,
+                false,
+                None,
+                None,
+                with_screen,
+            )?,
+        ] {
+            assert_eq!(
+                command.environment_override_for_test(URL_ENV),
+                Some("vnc://100.100.1.1:5901")
+            );
+            assert_eq!(
+                command.environment_override_for_test(USER_ENV),
+                Some("owner")
+            );
+            assert_eq!(
+                command.environment_override_for_test(KEYCHAIN_SERVICE_ENV),
+                Some("ai.opencoven.coven.remote-screen.sage")
+            );
+            assert_eq!(screen_variables(&command).len(), 3);
+        }
+
+        // Every other engine launch removes them, so a screen named in the
+        // owner's shell reaches no familiar that was not given one.
+        for command in [
+            build_harness_command_with_conversation(
+                engine,
+                "hi",
+                cwd,
+                mode,
+                None,
+                None,
+                without_screen,
+            )?,
+            build_stream_harness_command_with_conversation(
+                engine,
+                "hi",
+                cwd,
+                false,
+                None,
+                None,
+                without_screen,
+            )?,
+            build_envelope_harness_command(engine, &[], "hi", cwd, None, None)?,
+        ] {
+            assert_eq!(screen_variables(&command), removals);
+        }
+
+        // Other harnesses are left alone.
+        for harness in ["codex", "claude"] {
+            let command = build_harness_command_with_conversation(
+                harness,
+                "hi",
+                cwd,
+                mode,
+                None,
+                None,
+                with_screen,
+            )?;
+            assert!(screen_variables(&command).is_empty(), "{harness}");
+        }
         Ok(())
     }
 

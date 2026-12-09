@@ -161,6 +161,10 @@ pub struct HarnessLaunchOptions<'a> {
     /// Codex approval-never plus workspace-write, and is rejected for every
     /// other harness or launch mode.
     pub launch_policy: Option<&'a LaunchPolicy>,
+    /// The launching familiar's remote screen (`coven familiar screen`).
+    /// Only the engine receives it; every other engine launch has the
+    /// screen variables removed ([`crate::remote_screen::engine_environment`]).
+    pub remote_screen: Option<&'a crate::remote_screen::LaunchScreen>,
 }
 
 impl<'a> HarnessLaunchOptions<'a> {
