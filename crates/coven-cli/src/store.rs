@@ -6105,6 +6105,53 @@ END;
         )
     }
 
+    /// Delta review of #1949, Minor 2. With no `ward_audit` table at all,
+    /// every replay row dangles. Creating an empty ledger first would hide
+    /// that the ledger was lost: the store must be refused as it is.
+    #[test]
+    fn a_store_without_a_ledger_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        {
+            let setup = Connection::open(&path)?;
+            setup.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE coven_window_replay (
+                    proposal_id TEXT PRIMARY KEY NOT NULL,
+                    submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+                    envelope BLOB NOT NULL,
+                    visibility_interrupted INTEGER NOT NULL DEFAULT 0
+                        CHECK (visibility_interrupted IN (0,1))
+                 );
+                 INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+                 VALUES ('dangling-window', 1000, x'00');",
+            )?;
+        }
+        for attempt in 1..=2 {
+            let error = initialize_store(&path)
+                .err()
+                .with_context(|| format!("open {attempt} accepted a dangling reference"))?;
+            assert!(
+                format!("{error:#}").contains("dangling"),
+                "open {attempt} failed for another reason: {error:#}"
+            );
+            let conn = Connection::open(&path)?;
+            assert_ward_audit_schema_state(
+                &conn,
+                coven_threads_core::WARD_AUDIT_SCHEMA_STATE_MISSING,
+            )
+            .with_context(|| format!("open {attempt} created a ledger before refusing"))?;
+            let kept: i64 = conn.query_row(
+                "SELECT submission_id FROM coven_window_replay
+                 WHERE proposal_id = 'dangling-window'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, 1000, "the refusal must not repair or drop the row");
+        }
+        Ok(())
+    }
+
     #[test]
     fn ward_audit_exact_v020_store_migrates_to_v030_without_losing_history() -> Result<()> {
         let temp = tempfile::tempdir()?;
