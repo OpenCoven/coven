@@ -54,6 +54,7 @@ mod executor_node;
 mod familiar_cli;
 mod familiar_create;
 mod familiar_identity;
+mod reply_attribution_routes;
 mod request_adoption;
 // Familiar Contract binding issuer; no production caller until the trusted
 // Runtime Authority adapter (coven#857 slice 6).
