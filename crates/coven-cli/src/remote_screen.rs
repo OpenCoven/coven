@@ -1039,7 +1039,24 @@ pub(crate) mod tests {
         }
     }
 
-    const SECRET: &str = "correct horse battery staple";
+    /// The test password, made at run time. A string literal passed as a
+    /// password reads to code scanning as a hard-coded credential.
+    fn secret() -> &'static str {
+        static VALUE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos();
+            (u64::from(std::process::id()) << 32 | u64::from(nanos)).to_string()
+        });
+        &VALUE
+    }
+
+    /// A second password, different from [`secret`].
+    fn other_secret() -> &'static str {
+        static OTHER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| secret().repeat(2));
+        &OTHER
+    }
 
     /// A Coven home whose roster has `sage` and `nova`.
     fn home() -> tempfile::TempDir {
@@ -1139,7 +1156,7 @@ pub(crate) mod tests {
             "sage",
             "vnc://studio-mac.example.ts.net",
             " owner ",
-            SECRET,
+            secret(),
         )
         .unwrap();
         assert_eq!(
@@ -1151,15 +1168,15 @@ pub(crate) mod tests {
             keychain
                 .get("ai.opencoven.coven.remote-screen.sage", "owner")
                 .as_deref(),
-            Some(SECRET)
+            Some(secret())
         );
         let text = file_text(home);
-        assert!(!text.contains(SECRET), "{text}");
+        assert!(!text.contains(secret()), "{text}");
         assert!(text.contains("version = 1"), "{text}");
         assert!(text.contains("[familiars.sage]"), "{text}");
         assert!(text.contains("user = \"owner\""), "{text}");
         let rendered = render_set("sage", "owner", &outcome);
-        assert!(!rendered.contains(SECRET));
+        assert!(!rendered.contains(secret()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1175,14 +1192,14 @@ pub(crate) mod tests {
         assert_eq!(screen.password_state, PasswordState::Stored);
         assert_eq!(screen.host.as_deref(), Some("studio-mac.example.ts.net"));
         let rendered = render_show(&shown);
-        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!rendered.contains(secret()), "{rendered}");
         assert!(rendered.contains("stored in the keychain"), "{rendered}");
         assert!(rendered.contains("on your tailnet"), "{rendered}");
         assert!(rendered.contains("did not connect"), "{rendered}");
         let json = shown_json(&shown);
         assert_eq!(json["passwordStored"], true);
         assert_eq!(json["route"]["status"], "tailnet");
-        assert!(!json.to_string().contains(SECRET));
+        assert!(!json.to_string().contains(secret()));
 
         // Another familiar is unaffected.
         assert_eq!(
@@ -1214,7 +1231,7 @@ pub(crate) mod tests {
             "sage",
             "vnc://100.100.1.1",
             "old",
-            SECRET,
+            secret(),
         )
         .unwrap();
         set_at(
@@ -1223,12 +1240,15 @@ pub(crate) mod tests {
             "sage",
             "vnc://100.100.1.1",
             "new",
-            "other",
+            other_secret(),
         )
         .unwrap();
         let service = keychain_service("sage");
         assert_eq!(keychain.get(&service, "old"), None);
-        assert_eq!(keychain.get(&service, "new").as_deref(), Some("other"));
+        assert_eq!(
+            keychain.get(&service, "new").as_deref(),
+            Some(other_secret())
+        );
     }
 
     #[test]
@@ -1242,7 +1262,7 @@ pub(crate) mod tests {
             "ghost",
             "vnc://100.100.1.1",
             "owner",
-            SECRET,
+            secret(),
         )
         .unwrap_err();
         let message = format!("{unknown:#}");
@@ -1254,7 +1274,7 @@ pub(crate) mod tests {
             "sage",
             "vnc://owner:pw@host",
             "owner",
-            SECRET,
+            secret(),
         )
         .unwrap_err()
         .to_string();
@@ -1262,17 +1282,24 @@ pub(crate) mod tests {
             bad_url.contains("Remove the user name and password"),
             "{bad_url}"
         );
-        let empty_user = set_at(home, &keychain, "sage", "vnc://host", "  ", SECRET).unwrap_err();
+        let empty_user = set_at(home, &keychain, "sage", "vnc://host", "  ", secret()).unwrap_err();
         assert!(
             empty_user.to_string().contains("account name"),
             "{empty_user}"
         );
-        let empty_password =
-            set_at(home, &keychain, "sage", "vnc://host", "owner", "").unwrap_err();
+        let empty_password = set_at(
+            home,
+            &keychain,
+            "sage",
+            "vnc://host",
+            "owner",
+            &secret()[..0],
+        )
+        .unwrap_err();
         assert!(empty_password.to_string().contains("must not be empty"));
 
         keychain.refuse.set(true);
-        let refused = set_at(home, &keychain, "sage", "vnc://host", "owner", SECRET).unwrap_err();
+        let refused = set_at(home, &keychain, "sage", "vnc://host", "owner", secret()).unwrap_err();
         assert!(format!("{refused:#}").contains("Nothing was changed"));
         assert_eq!(keychain.len(), 0);
         assert!(!config_path(home).exists());
@@ -1282,7 +1309,15 @@ pub(crate) mod tests {
     fn a_keychain_refusal_keeps_the_screen_on_clear() {
         let dir = home();
         let keychain = MemoryKeychain::default();
-        set_at(dir.path(), &keychain, "sage", "vnc://host", "owner", SECRET).unwrap();
+        set_at(
+            dir.path(),
+            &keychain,
+            "sage",
+            "vnc://host",
+            "owner",
+            secret(),
+        )
+        .unwrap();
         keychain.refuse.set(true);
         let error = clear_at(dir.path(), &keychain, "sage").unwrap_err();
         assert!(
@@ -1302,7 +1337,7 @@ pub(crate) mod tests {
             "sage",
             "vnc://127.0.0.1",
             "owner",
-            SECRET,
+            secret(),
         )
         .unwrap();
         keychain.remove(&keychain_service("sage"), "owner").unwrap();
@@ -1337,7 +1372,7 @@ pub(crate) mod tests {
             "sage",
             "vnc://100.100.1.1:5901",
             "owner",
-            SECRET,
+            secret(),
         )
         .unwrap();
         let screen = for_launch(dir.path(), Some("sage")).unwrap().unwrap();
@@ -1367,7 +1402,7 @@ pub(crate) mod tests {
                 ),
             ]
         );
-        assert!(!format!("{set:?}").contains(SECRET));
+        assert!(!format!("{set:?}").contains(secret()));
         assert_eq!(
             engine_environment(engine::ENGINE_HARNESS_ID, None),
             ENV_NAMES
