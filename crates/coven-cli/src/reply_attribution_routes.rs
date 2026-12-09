@@ -129,7 +129,19 @@ impl State {
 struct StoredEvent {
     seq: i64,
     session_id: String,
+    kind: String,
     payload_json: String,
+}
+
+impl StoredEvent {
+    /// An event the daemon would attribute if it wrote it today. Only such
+    /// an event can be old text that predates attribution; any other kind
+    /// plays no part in an exchange and is not citable at all.
+    fn legacy(self) -> Option<Resolution> {
+        EventRole::for_kind(&self.kind)
+            .is_some()
+            .then(|| Resolution::legacy(self))
+    }
 }
 
 /// What the daemon can say about one reference.
@@ -154,6 +166,20 @@ impl Resolution {
             session_id: event.session_id.clone(),
             evidence: None,
             event: Some(event),
+            represented_role: None,
+            continuation_refusal: Some("not_verified"),
+        }
+    }
+
+    /// The reply has a record and the request it answers does not: half of
+    /// the exchange predates attribution. Readable, never verified.
+    fn request_unattributed(session_id: String, event: Option<StoredEvent>) -> Self {
+        Self {
+            state: State::Legacy,
+            reasons: vec!["request_unattributed"],
+            session_id,
+            evidence: None,
+            event,
             represented_role: None,
             continuation_refusal: Some("not_verified"),
         }
@@ -208,7 +234,7 @@ struct Evidence {
     request: RequestRef,
 }
 
-fn not_found() -> Result<ApiResponse> {
+pub(crate) fn not_found() -> Result<ApiResponse> {
     // One body for a refused caller and for a reference that matches
     // nothing. It must never echo an id from the request.
     api_error(
@@ -241,13 +267,14 @@ pub(crate) fn author_binding(session: &SessionRecord) -> Result<AuthorBinding> {
 /// pass through any read-time redaction.
 fn load_event(conn: &Connection, event_id: &str) -> Result<Option<StoredEvent>> {
     conn.query_row(
-        "SELECT rowid, session_id, payload_json FROM events WHERE id = ?1",
+        "SELECT rowid, session_id, kind, payload_json FROM events WHERE id = ?1",
         params![event_id],
         |row| {
             Ok(StoredEvent {
                 seq: row.get(0)?,
                 session_id: row.get(1)?,
-                payload_json: row.get(2)?,
+                kind: row.get(2)?,
+                payload_json: row.get(3)?,
             })
         },
     )
@@ -255,31 +282,41 @@ fn load_event(conn: &Connection, event_id: &str) -> Result<Option<StoredEvent>> 
     .with_context(|| format!("failed to read event {event_id}"))
 }
 
-fn daemon_request(conn: &Connection, attribution: &EventAttribution) -> Result<RequestRef> {
+/// The request a reply answers, from the daemon's own records. `None` when
+/// the reply answers an input that has no attribution record: an older
+/// daemon wrote the question, so the parent cannot be evidenced.
+fn daemon_request(conn: &Connection, attribution: &EventAttribution) -> Result<Option<RequestRef>> {
     let Some(event_id) = attribution.request_event_id.as_deref() else {
-        return Ok(RequestRef::Launch);
+        return Ok(Some(RequestRef::Launch));
     };
-    let request = reply_attribution::get_event_attribution(conn, event_id)?
-        .with_context(|| format!("request event {event_id} has no attribution record"))?;
-    Ok(RequestRef::Input {
-        event_id: event_id.to_string(),
-        digest: request.content_digest,
-    })
+    Ok(
+        reply_attribution::get_event_attribution(conn, event_id)?.map(|request| {
+            RequestRef::Input {
+                event_id: event_id.to_string(),
+                digest: request.content_digest,
+            }
+        }),
+    )
 }
 
+/// `None` when the daemon holds no evidence for the request the event
+/// answers; see [`daemon_request`].
 fn evidence_for(
     conn: &Connection,
     attribution: &EventAttribution,
-) -> Result<(SessionRecord, Evidence)> {
+) -> Result<Option<(SessionRecord, Evidence)>> {
+    let Some(request) = daemon_request(conn, attribution)? else {
+        return Ok(None);
+    };
     let session = store::get_session(conn, &attribution.session_id)?
         .context("attribution record outlived its session")?;
     let evidence = Evidence {
         role: attribution.role,
         conversation_id: session.conversation_id.clone(),
         author: author_binding(&session)?,
-        request: daemon_request(conn, attribution)?,
+        request,
     };
-    Ok((session, evidence))
+    Ok(Some((session, evidence)))
 }
 
 /// Compare a reference with the daemon's evidence. `None` means nothing in
@@ -290,9 +327,14 @@ fn resolve_reference(conn: &Connection, reference: &Reference) -> Result<Option<
     let Some(attribution) = attribution else {
         // An older daemon wrote this event. It stays readable and nothing
         // about it is verified, whatever the reference claims.
-        return Ok(event.map(Resolution::legacy));
+        return Ok(event.and_then(StoredEvent::legacy));
     };
-    let (session, evidence) = evidence_for(conn, &attribution)?;
+    let Some((session, evidence)) = evidence_for(conn, &attribution)? else {
+        return Ok(Some(Resolution::request_unattributed(
+            attribution.session_id,
+            event,
+        )));
+    };
 
     let mut reasons = Vec::new();
     if reference.profile != CONTRACT {
@@ -312,6 +354,15 @@ fn resolve_reference(conn: &Connection, reference: &Reference) -> Result<Option<
     }
     if reference.request != evidence.request {
         reasons.push("request_mismatch");
+    }
+    if let RequestRef::Input { event_id, digest } = &evidence.request {
+        // The question is half of the exchange: if its stored text no longer
+        // matches what was recorded, the reply no longer answers it.
+        if let Some(request) = load_event(conn, event_id)? {
+            if &reply_attribution::content_digest(&request.payload_json) != digest {
+                reasons.push("stored_request_changed");
+            }
+        }
     }
     if reference.content_digest != attribution.content_digest {
         reasons.push("content_mismatch");
@@ -347,12 +398,20 @@ fn mint_reference(
     event_id: &str,
 ) -> Result<Option<(Option<Reference>, Resolution)>> {
     let Some(attribution) = reply_attribution::get_event_attribution(conn, event_id)? else {
-        return Ok(load_event(conn, event_id)?.map(|event| (None, Resolution::legacy(event))));
+        return Ok(load_event(conn, event_id)?
+            .and_then(StoredEvent::legacy)
+            .map(|resolution| (None, resolution)));
     };
     if !matches!(attribution.role, EventRole::Reply | EventRole::Summary) {
         return Ok(None);
     }
-    let (_session, evidence) = evidence_for(conn, &attribution)?;
+    let Some((_session, evidence)) = evidence_for(conn, &attribution)? else {
+        let event = load_event(conn, event_id)?;
+        return Ok(Some((
+            None,
+            Resolution::request_unattributed(attribution.session_id, event),
+        )));
+    };
     let reference = Reference {
         profile: CONTRACT.to_string(),
         conversation_id: evidence.conversation_id,
@@ -480,9 +539,12 @@ fn resolve_action(
     };
     let observed = serde_json::from_str::<Value>(&stored.payload_json)
         .unwrap_or(Value::String(stored.payload_json));
+    // A run that failed or was stopped substantiates no claim that something
+    // was done. The client is still told who ran and what was observed.
+    let succeeded = stored.kind == "exit" && observed["status"] == "completed";
     Ok(json!({
-        "state": "verified",
-        "reasons": [],
+        "state": if succeeded { "verified" } else { "unverified" },
+        "reasons": if succeeded { json!([]) } else { json!(["execution_not_successful"]) },
         "executor": evidence.author,
         "observedResult": observed,
         "receipt": {
@@ -607,6 +669,17 @@ fn continue_reply(
             },
         )?,
         None => {
+            // No pointer holds this conversation. A reset rotates the pointer
+            // and archives its session in one transaction, so reading the
+            // session again after the lookup sees the archive whenever a
+            // reset is the reason the lookup found nothing.
+            let conn = store::open_store(&store_path(coven_home))?;
+            let archived = store::get_session(&conn, &session.id)?
+                .is_none_or(|current| current.archived_at.is_some());
+            drop(conn);
+            if archived {
+                return continuation_unavailable("session_archived", None);
+            }
             let input = json!({ "data": prompt }).to_string();
             let response =
                 crate::api::record_input(coven_home, &session.id, Some(&input), runtime)?;
@@ -877,6 +950,15 @@ mod tests {
             "/api/v1/attribution/resolve",
             Some(&json!({ "anything": true })),
         );
+        // A body another request screen would answer first still gets the
+        // one refusal.
+        let refused_screened = call(
+            &home,
+            TCP,
+            "POST",
+            "/api/v1/attribution/resolve",
+            Some(&json!({ "contextAdmission": 1 })),
+        );
 
         assert_eq!(refused_mint.0, 404);
         assert_eq!(refused_mint.1["error"]["code"], "attribution_not_found");
@@ -885,6 +967,7 @@ mod tests {
             &refused_resolve,
             &unknown_resolve,
             &refused_garbage,
+            &refused_screened,
         ] {
             assert_eq!(other, &refused_mint);
         }
@@ -1086,6 +1169,113 @@ mod tests {
             body["error"]["details"]["supportedApiVersions"],
             json!(["v1"])
         );
+
+        // The unversioned legacy namespace never served these routes.
+        for (method, path) in [
+            ("GET", "/attribution/replies/reply-1"),
+            ("POST", "/attribution/resolve"),
+            ("POST", "/attribution/continue"),
+        ] {
+            let (status, body) = call(&home, OWNER, method, path, None);
+            assert_eq!(status, 404, "{method} {path}: {body}");
+            assert_eq!(body["error"]["code"], "not_found", "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_reply_to_a_request_written_before_attribution_is_readable_and_not_verified() {
+        let home = home();
+        store::insert_session(&home.conn, &session("span", Some("conv-span"), "nova")).unwrap();
+        // An older daemon wrote the question: an event with no attribution
+        // record. This daemon wrote the answer.
+        home.conn
+            .execute(
+                "INSERT INTO events (id, session_id, kind, payload_json, created_at)
+                 VALUES ('old-ask', 'span', 'input', '{\"data\":\"old question\"}', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        add(
+            &home,
+            "new-reply",
+            "span",
+            "output",
+            r#"{"data":"new answer"}"#,
+        );
+
+        let body = minted(&home, "new-reply");
+        assert_eq!(body["state"], "legacy", "{body}");
+        assert_eq!(body["reasons"], json!(["request_unattributed"]));
+        assert_eq!(body["reference"], Value::Null);
+        assert_eq!(body["label"], "unverified_historical_text");
+        assert_eq!(body["reply"]["payload"]["data"], "new answer");
+        assert_eq!(
+            body["continuation"],
+            json!({ "eligible": false, "reason": "not_verified" })
+        );
+
+        // A hand-built reference that calls the reply an answer to the launch
+        // gains nothing.
+        let mut built = minted(&home, "reply-1")["reference"].clone();
+        built["conversationId"] = json!("conv-span");
+        built["sessionId"] = json!("span");
+        built["replyEventId"] = json!("new-reply");
+        built["request"] = json!({ "kind": "launch" });
+        let body = resolved(&home, &built);
+        assert_eq!(body["state"], "legacy", "{body}");
+        assert_eq!(body["reasons"], json!(["request_unattributed"]));
+    }
+
+    #[test]
+    fn an_event_that_is_no_part_of_an_exchange_is_not_citable() {
+        let home = home();
+        // Written by this daemon, with no role in an exchange. It is not old
+        // text, so it must not be offered as unverified historical text.
+        add(&home, "err-1", "s-1", "error", r#"{"message":"boom"}"#);
+        let unknown = call(
+            &home,
+            OWNER,
+            "GET",
+            "/api/v1/attribution/replies/nope",
+            None,
+        );
+
+        let mint = call(
+            &home,
+            OWNER,
+            "GET",
+            "/api/v1/attribution/replies/err-1",
+            None,
+        );
+        assert_eq!(mint, unknown);
+        let mut reference = minted(&home, "reply-1")["reference"].clone();
+        reference["replyEventId"] = json!("err-1");
+        let resolve = call(
+            &home,
+            OWNER,
+            "POST",
+            "/api/v1/attribution/resolve",
+            Some(&json!({ "reference": reference })),
+        );
+        assert_eq!(resolve, unknown);
+    }
+
+    #[test]
+    fn a_request_rewritten_after_it_was_recorded_is_not_verified() {
+        let home = home();
+        let reference = minted(&home, "reply-2")["reference"].clone();
+        home.conn
+            .execute(
+                "UPDATE events SET payload_json = '{\"data\":\"a different question\"}'
+                 WHERE id = 'ask-2'",
+                [],
+            )
+            .unwrap();
+
+        let body = resolved(&home, &reference);
+        assert_eq!(body["state"], "unverified", "{body}");
+        assert_eq!(body["reasons"], json!(["stored_request_changed"]));
+        assert_eq!(minted(&home, "reply-2")["state"], "unverified");
     }
 
     // --- labels ------------------------------------------------------------
@@ -1343,6 +1533,32 @@ mod tests {
             reasons("exit-1", &reference),
             json!(["receipt_content_changed"])
         );
+    }
+
+    #[test]
+    fn an_execution_that_failed_or_was_killed_verifies_no_action() {
+        let home = home();
+        add(
+            &home,
+            "exit-bad",
+            "s-1",
+            "exit",
+            r#"{"status":"failed","exitCode":1}"#,
+        );
+        add(&home, "kill-1", "s-1", "kill", r#"{"status":"killed"}"#);
+        let reference = minted(&home, "reply-2")["reference"].clone();
+
+        for (receipt, kind) in [("exit-bad", "exit"), ("kill-1", "kill")] {
+            let body = resolved_action(&home, &reference, json!({ "receiptEventId": receipt }));
+            let action = &body["action"];
+            assert_eq!(body["state"], "verified", "{receipt}: {body}");
+            assert_eq!(action["state"], "unverified", "{receipt}: {body}");
+            assert_eq!(action["reasons"], json!(["execution_not_successful"]));
+            // The client is still told what the daemon observed and who ran.
+            assert_eq!(action["receipt"]["kind"], kind);
+            assert_eq!(action["executor"], body["author"]);
+            assert!(action["observedResult"]["status"].is_string(), "{body}");
+        }
     }
 
     #[test]

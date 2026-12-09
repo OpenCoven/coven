@@ -296,7 +296,8 @@ pub(crate) struct BoundContinuation<'a> {
 
 /// Deliver `prompt` to the Home conversation held by `scope`, only if it is
 /// still the conversation `bound` names. Every refusal is a
-/// `409 continuation_unavailable` and leaves the pointer as it was.
+/// `409 continuation_unavailable` and leaves the pointer on the conversation
+/// it held. A resume the harness rejects leaves one `failed` session row.
 pub(crate) fn continue_bound_turn(
     coven_home: &Path,
     scope: &str,

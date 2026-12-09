@@ -35,11 +35,11 @@ The daemon records attribution evidence for every `input`, `output`, `cast.summa
 { "error": { "code": "attribution_not_found", "message": "No attributable reply matches this request." } }
 ```
 
-with HTTP `404`. The body never contains an identifier from the request. The author binding is execution evidence recorded at launch; it does not authenticate a principal.
+with HTTP `404`. The body never contains an identifier from the request. The routes exist only under `/api/v1`; the unversioned namespace answers `404 not_found`. The author binding is execution evidence recorded at launch; it does not authenticate a principal.
 
 #### `GET /api/v1/attribution/replies/{eventId}`
 
-Mints a reference for one event and resolves it. The response is the resolve response plus `reference`. An event with no attribution record returns `state: "legacy"` and `reference: null`.
+Mints a reference for one event and resolves it. Only `output` and `cast.summary` events are citable; any other event answers `attribution_not_found`. The response is the resolve response plus `reference`. A `legacy` event returns `reference: null`.
 
 ```json
 {
@@ -86,11 +86,11 @@ Request: `{ "reference": <reference>, "action": { "receiptEventId": "<event id>"
 | `state` | Meaning |
 |---|---|
 | `verified` | The record, the stored text, the author, the request and the conversation all match. |
-| `unverified` | At least one does not. `reasons` lists each of `unsupported_profile`, `not_a_reply`, `session_mismatch`, `conversation_mismatch`, `author_mismatch`, `request_mismatch`, `content_mismatch`, `stored_content_changed`. |
-| `legacy` | The event has no attribution record. `reply` is returned; `author`, `request` and `conversationId` are not. Reason `no_attribution_record`. |
+| `unverified` | At least one does not. `reasons` lists each of `unsupported_profile`, `not_a_reply`, `session_mismatch`, `conversation_mismatch`, `author_mismatch`, `request_mismatch`, `content_mismatch`, `stored_content_changed`, `stored_request_changed`. |
+| `legacy` | The event has no attribution record (reason `no_attribution_record`), or it answers a request that has none (reason `request_unattributed`). `reply` is returned; `author`, `request` and `conversationId` are not. |
 | `unavailable` | The record exists and the event was pruned. `reply` is absent. Reason `history_unavailable`. |
 
-`author`, `request` and `conversationId` are always the daemon's own record, not the values in the reference. `reply.payload` is the ordinary event read, with read-time redaction.
+`author`, `request` and `conversationId` are always the daemon's own record, not the values in the reference. `reply.payload` is the ordinary event read, with read-time redaction. It is the harness output as the daemon stored it and is not parsed: one event can hold several records, and some of them may not be the familiar's own words (a terminal session echoes typed input; a stream can carry the prompt back). A client must present only the part the payload marks as the familiar's output.
 
 `label` says how to present the event: `direct_quotation`, `attributed_summary`, `represented_role` (present `representedRole` beside `author`, never in its place), `isolated_session_output` or `unverified_historical_text`. The label describes what the daemon holds. Only `state` says whether the reference was verified.
 
@@ -108,7 +108,9 @@ When the request has `action`, the response has `action`:
 }
 ```
 
-An action is `verified` only when the reply is verified and `receiptEventId` names an `exit` or `kill` event of the same session whose stored payload matches its recorded digest. Otherwise `state` is `unverified`, `executor`, `observedResult` and `receipt` are absent, and `reasons` holds one of `reply_not_verified`, `receipt_required`, `receipt_not_found`, `receipt_unverifiable`, `not_an_execution_record`, `receipt_session_mismatch`, `receipt_unavailable` or `receipt_content_changed`. The reply keeps its own `state`.
+An action is `verified` only when the reply is verified and `receiptEventId` names an `exit` event of the same session whose stored payload matches its recorded digest and whose `status` is `completed`. It means the execution that produced the reply completed as the daemon observed it. It does not verify any particular deed the text describes.
+
+Otherwise `state` is `unverified` and `reasons` holds one of `reply_not_verified`, `receipt_required`, `receipt_not_found`, `receipt_unverifiable`, `not_an_execution_record`, `receipt_session_mismatch`, `receipt_unavailable`, `receipt_content_changed` or `execution_not_successful`. `execution_not_successful` is a failed exit or a `kill`; it still returns `executor`, `observedResult` and `receipt` so a client can show what happened. Every other reason returns none of the three. The reply keeps its own `state`.
 
 #### `POST /api/v1/attribution/continue`
 
@@ -128,7 +130,7 @@ The daemon resolves the reference and delivers the prompt to the same familiar i
 }
 ```
 
-`session` is the full session record. When the exchange cannot be continued the daemon delivers nothing, starts nothing and answers `409`:
+`session` is the full session record. When the exchange cannot be continued the daemon delivers nothing, starts no new exchange and answers `409`:
 
 ```json
 {
@@ -140,7 +142,9 @@ The daemon resolves the reference and delivers the prompt to the same familiar i
 }
 ```
 
-`details.reason` is one of the `continuation` reasons above, `session_not_live`, `conversation_superseded` (Home has moved to another conversation), `familiar_changed` or `conversation_not_resumable` (the harness no longer holds the history). `details.state` carries the resolve state when the reason is `not_verified`. The client must show that the exchange is unavailable and must start a new one only on an explicit user choice, through the existing launch or main-session routes. `POST /api/v1/main-session/turn` keeps its existing behavior.
+`details.reason` is one of the `continuation` reasons above, `session_not_live`, `conversation_superseded` (Home has moved to another conversation), `familiar_changed` or `conversation_not_resumable` (the harness no longer holds the history; the rejected resume attempt leaves one `failed` session record and the Home conversation is not rotated). `details.state` carries the resolve state when the reason is `not_verified`. The delivery path's own errors, such as `409 main_session_busy`, pass through unchanged. `conversationId` in a success is the conversation the prompt reached; it differs from the reference only if the harness reported a new native id while resuming, and a client must compare the two.
+
+The client must show that the exchange is unavailable and must start a new one only on an explicit user choice, through the existing launch or main-session routes. `POST /api/v1/main-session/turn` keeps its existing behavior.
 
 ## Current stable version
 

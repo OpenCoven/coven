@@ -109,15 +109,15 @@ export function presentReply(resolution: unknown): ReplyPresentation {
     return unverified("unverified", ["unknown_label"]);
   }
   const author = resolution.author;
-  if (!isRecord(author)) {
+  // The daemon always names the harness it launched. Without it there is no
+  // recorded author to show, whatever else the answer says.
+  if (!isRecord(author) || typeof author.harness !== "string" || author.harness === "") {
     return unverified("unverified", ["missing_author"]);
   }
   const speaker =
-    typeof author.familiarId === "string"
+    typeof author.familiarId === "string" && author.familiarId !== ""
       ? author.familiarId
-      : typeof author.harness === "string"
-        ? author.harness
-        : null;
+      : author.harness;
   const continuation = isRecord(resolution.continuation) ? resolution.continuation : {};
   const canContinue = continuation.eligible === true;
   if (!canContinue && typeof continuation.reason === "string") {

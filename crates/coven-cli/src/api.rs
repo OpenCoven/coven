@@ -1003,6 +1003,17 @@ fn handle_request_with_runtime_authority_and_automation_time(
             return api_error(404, "not_found", "Route not found.", None);
         }
     };
+    if route.starts_with("/attribution/") {
+        // Reply attribution (coven#1962) is served under a versioned path
+        // only, and a caller without access gets its one refusal before any
+        // other request screen can answer differently.
+        if !path.starts_with("/api/") {
+            return api_error(404, "not_found", "Route not found.", None);
+        }
+        if !authority.allows_reply_attribution() {
+            return crate::reply_attribution_routes::not_found();
+        }
+    }
     if let Some(rejection) =
         crate::chat_context_admission::reject_api_intent(method, route.as_ref(), body, authority)?
     {

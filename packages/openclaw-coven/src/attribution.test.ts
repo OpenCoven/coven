@@ -95,6 +95,11 @@ describe("presentReply", () => {
     ["another contract", verified("direct_quotation", { contract: "coven.reply_attribution.v2" })],
     ["an unknown label", verified("hologram")],
     ["no author", { ...verified("direct_quotation"), author: undefined }],
+    ["an empty author", verified("direct_quotation", { author: {} })],
+    [
+      "an author with no harness",
+      verified("direct_quotation", { author: { familiarId: "nova", harness: "" } }),
+    ],
     ["an unknown state", verified("direct_quotation", { state: "probably" })],
     ["a truthy non-boolean state", verified("direct_quotation", { state: true })],
     ["an empty object", {}],

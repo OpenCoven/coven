@@ -134,16 +134,24 @@ pub fn present_reply(resolution: &Value) -> ReplyPresentation {
             )
         }
     };
-    let Some(author) = resolution.get("author").filter(|author| author.is_object()) else {
+    // The daemon always names the harness it launched. Without it there is
+    // no recorded author to show, whatever else the answer says.
+    let harness = resolution
+        .get("author")
+        .and_then(|author| author.get("harness"))
+        .and_then(Value::as_str)
+        .filter(|harness| !harness.is_empty());
+    let Some(harness) = harness else {
         return ReplyPresentation::unverified(
             PresentationLabel::Unverified,
             vec!["missing_author".to_owned()],
         );
     };
-    let speaker = author
+    let speaker = resolution["author"]
         .get("familiarId")
         .and_then(Value::as_str)
-        .or_else(|| author.get("harness").and_then(Value::as_str))
+        .filter(|familiar| !familiar.is_empty())
+        .or(Some(harness))
         .map(str::to_owned);
     let continuation = resolution.get("continuation");
     let can_continue = continuation
@@ -276,11 +284,17 @@ mod tests {
         no_author.as_object_mut().unwrap().remove("author");
         let mut new_state = verified("direct_quotation");
         new_state["state"] = json!("probably");
+        let mut empty_author = verified("direct_quotation");
+        empty_author["author"] = json!({});
+        let mut nameless_author = verified("direct_quotation");
+        nameless_author["author"] = json!({ "familiarId": "nova", "harness": "" });
 
         for answer in [
             other_contract,
             new_label,
             no_author,
+            empty_author,
+            nameless_author,
             new_state,
             json!({}),
             json!("x"),
