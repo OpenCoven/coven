@@ -75,6 +75,24 @@ pub(crate) struct Reference {
     request: RequestRef,
     author: AuthorBinding,
     content_digest: String,
+    /// A role the client says the speaker was playing. Never evidence: the
+    /// daemon echoes it next to the author it recorded and nothing more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    represented_role: Option<String>,
+}
+
+const MAX_REPRESENTED_ROLE_CHARS: usize = 128;
+
+fn validate_reference(reference: &Reference) -> std::result::Result<(), String> {
+    match reference.represented_role.as_deref() {
+        Some(role) if role.trim().is_empty() => {
+            Err("representedRole must not be empty when present".to_string())
+        }
+        Some(role) if role.chars().count() > MAX_REPRESENTED_ROLE_CHARS => Err(format!(
+            "representedRole exceeds {MAX_REPRESENTED_ROLE_CHARS} characters"
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn required_nullable<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
@@ -123,6 +141,64 @@ struct Resolution {
     /// attribution claim at all.
     evidence: Option<Evidence>,
     event: Option<StoredEvent>,
+    represented_role: Option<String>,
+    /// Why this exchange cannot be continued by reference, if it cannot.
+    continuation_refusal: Option<&'static str>,
+}
+
+impl Resolution {
+    fn legacy(event: StoredEvent) -> Self {
+        Self {
+            state: State::Legacy,
+            reasons: vec!["no_attribution_record"],
+            session_id: event.session_id.clone(),
+            evidence: None,
+            event: Some(event),
+            represented_role: None,
+            continuation_refusal: Some("not_verified"),
+        }
+    }
+
+    /// How a client must present this event. It describes what the daemon
+    /// holds, whatever the reference claimed; only `state` says whether the
+    /// claim was verified.
+    fn label(&self) -> Option<&'static str> {
+        let Some(evidence) = self.evidence.as_ref() else {
+            return Some("unverified_historical_text");
+        };
+        match evidence.role {
+            EventRole::Summary => Some("attributed_summary"),
+            EventRole::Reply if evidence.conversation_id.is_none() => {
+                Some("isolated_session_output")
+            }
+            EventRole::Reply if self.represented_role.is_some() => Some("represented_role"),
+            EventRole::Reply => Some("direct_quotation"),
+            EventRole::Request | EventRole::Receipt => None,
+        }
+    }
+}
+
+fn continuation_refusal(
+    state: State,
+    evidence: &Evidence,
+    session: &SessionRecord,
+) -> Option<&'static str> {
+    if state != State::Verified {
+        Some("not_verified")
+    } else if evidence.role != EventRole::Reply {
+        Some("not_a_reply")
+    } else if evidence.conversation_id.is_none() {
+        Some("isolated_session")
+    } else if session.archived_at.is_some() {
+        // Archived by the owner or by a Home reset: that exchange is closed,
+        // even if its process has not been reaped yet.
+        Some("session_archived")
+    } else if session.execution_binding.is_some() {
+        // A bound session takes input only through its adopted-input route.
+        Some("adopted_session")
+    } else {
+        None
+    }
 }
 
 struct Evidence {
@@ -214,15 +290,9 @@ fn resolve_reference(conn: &Connection, reference: &Reference) -> Result<Option<
     let Some(attribution) = attribution else {
         // An older daemon wrote this event. It stays readable and nothing
         // about it is verified, whatever the reference claims.
-        return Ok(event.map(|event| Resolution {
-            state: State::Legacy,
-            reasons: vec!["no_attribution_record"],
-            session_id: event.session_id.clone(),
-            evidence: None,
-            event: Some(event),
-        }));
+        return Ok(event.map(Resolution::legacy));
     };
-    let (_session, evidence) = evidence_for(conn, &attribution)?;
+    let (session, evidence) = evidence_for(conn, &attribution)?;
 
     let mut reasons = Vec::new();
     if reference.profile != CONTRACT {
@@ -263,8 +333,10 @@ fn resolve_reference(conn: &Connection, reference: &Reference) -> Result<Option<
         state,
         reasons,
         session_id: attribution.session_id,
+        continuation_refusal: continuation_refusal(state, &evidence, &session),
         evidence: Some(evidence),
         event,
+        represented_role: reference.represented_role.clone(),
     }))
 }
 
@@ -275,18 +347,7 @@ fn mint_reference(
     event_id: &str,
 ) -> Result<Option<(Option<Reference>, Resolution)>> {
     let Some(attribution) = reply_attribution::get_event_attribution(conn, event_id)? else {
-        return Ok(load_event(conn, event_id)?.map(|event| {
-            (
-                None,
-                Resolution {
-                    state: State::Legacy,
-                    reasons: vec!["no_attribution_record"],
-                    session_id: event.session_id.clone(),
-                    evidence: None,
-                    event: Some(event),
-                },
-            )
-        }));
+        return Ok(load_event(conn, event_id)?.map(|event| (None, Resolution::legacy(event))));
     };
     if !matches!(attribution.role, EventRole::Reply | EventRole::Summary) {
         return Ok(None);
@@ -300,6 +361,7 @@ fn mint_reference(
         request: evidence.request,
         author: evidence.author,
         content_digest: attribution.content_digest,
+        represented_role: None,
     };
     let resolution = resolve_reference(conn, &reference)?
         .context("a reference minted from an attribution record did not resolve")?;
@@ -312,7 +374,17 @@ fn resolution_json(conn: &Connection, resolution: &Resolution) -> Result<Value> 
         "state": resolution.state.as_str(),
         "reasons": resolution.reasons,
         "sessionId": resolution.session_id,
+        "continuation": match resolution.continuation_refusal {
+            Some(reason) => json!({ "eligible": false, "reason": reason }),
+            None => json!({ "eligible": true }),
+        },
     });
+    if let Some(label) = resolution.label() {
+        body["label"] = json!(label);
+    }
+    if let Some(role) = resolution.represented_role.as_deref() {
+        body["representedRole"] = json!(role);
+    }
     if let Some(evidence) = resolution.evidence.as_ref() {
         body["conversationId"] = json!(evidence.conversation_id);
         body["author"] = serde_json::to_value(&evidence.author)?;
@@ -368,6 +440,9 @@ fn resolve(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
         Ok(request) => request,
         Err(message) => return invalid_request(&message),
     };
+    if let Err(message) = validate_reference(&request.reference) {
+        return invalid_request(&message);
+    }
     let conn = store::open_store(&store_path(coven_home))?;
     let Some(resolution) = resolve_reference(&conn, &request.reference)? else {
         return not_found();
@@ -421,31 +496,27 @@ fn continue_reply(
     if prompt.is_empty() {
         return invalid_request("continue requires a non-empty string field `prompt`");
     }
+    if let Err(message) = validate_reference(&request.reference) {
+        return invalid_request(&message);
+    }
     let conn = store::open_store(&store_path(coven_home))?;
     let Some(resolution) = resolve_reference(&conn, &request.reference)? else {
         return not_found();
     };
-    let evidence = match (resolution.state, resolution.evidence.as_ref()) {
-        (State::Verified, Some(evidence)) => evidence,
-        (state, _) => return continuation_unavailable("not_verified", Some(state.as_str())),
-    };
-    if evidence.role != EventRole::Reply {
-        return continuation_unavailable("not_a_reply", None);
+    if let Some(reason) = resolution.continuation_refusal {
+        let state = (reason == "not_verified").then(|| resolution.state.as_str());
+        return continuation_unavailable(reason, state);
     }
+    let (Some(evidence), session) = (
+        resolution.evidence.as_ref(),
+        store::get_session(&conn, &resolution.session_id)?
+            .context("a verified reference lost its session")?,
+    ) else {
+        return continuation_unavailable("not_verified", Some(resolution.state.as_str()));
+    };
     let Some(conversation_id) = evidence.conversation_id.as_deref() else {
         return continuation_unavailable("isolated_session", None);
     };
-    let session = store::get_session(&conn, &resolution.session_id)?
-        .context("a verified reference lost its session")?;
-    if session.archived_at.is_some() {
-        // Archived by the owner or by a Home reset: that exchange is closed,
-        // even if its process has not been reaped yet.
-        return continuation_unavailable("session_archived", None);
-    }
-    if session.execution_binding.is_some() {
-        // A bound session takes input only through its adopted-input route.
-        return continuation_unavailable("adopted_session", None);
-    }
     let scope = crate::main_session::find_scope_by_conversation(&conn, conversation_id)?;
     drop(conn);
 
@@ -941,6 +1012,125 @@ mod tests {
         assert_eq!(
             body["error"]["details"]["supportedApiVersions"],
             json!(["v1"])
+        );
+    }
+
+    // --- labels ------------------------------------------------------------
+
+    #[test]
+    fn a_reply_in_a_durable_conversation_is_a_direct_quotation_that_can_continue() {
+        let home = home();
+        let body = minted(&home, "reply-1");
+        assert_eq!(body["label"], "direct_quotation");
+        assert_eq!(body["continuation"], json!({ "eligible": true }));
+        let body = resolved(&home, &body["reference"]);
+        assert_eq!(body["label"], "direct_quotation");
+    }
+
+    #[test]
+    fn a_summary_is_labelled_as_a_summary_never_as_the_reply() {
+        let home = home();
+        add(
+            &home,
+            "sum-1",
+            "s-1",
+            "cast.summary",
+            r#"{"text":"they agreed to ship"}"#,
+        );
+
+        let body = minted(&home, "sum-1");
+        assert_eq!(body["state"], "verified");
+        assert_eq!(body["label"], "attributed_summary");
+        assert_eq!(
+            body["continuation"],
+            json!({ "eligible": false, "reason": "not_a_reply" })
+        );
+        assert_eq!(
+            resolved(&home, &body["reference"])["label"],
+            "attributed_summary"
+        );
+    }
+
+    #[test]
+    fn a_represented_role_names_the_actual_speaker() {
+        let home = home();
+        let mut reference = minted(&home, "reply-1")["reference"].clone();
+        reference["representedRole"] = json!("The Captain");
+
+        let body = resolved(&home, &reference);
+        assert_eq!(body["state"], "verified");
+        assert_eq!(body["label"], "represented_role");
+        assert_eq!(body["representedRole"], "The Captain");
+        assert_eq!(body["author"]["familiarId"], "nova");
+
+        // A role is not an author: naming the role as the speaker fails.
+        reference["author"]["familiarId"] = json!("the-captain");
+        let body = resolved(&home, &reference);
+        assert_eq!(body["state"], "unverified");
+        assert_eq!(body["reasons"], json!(["author_mismatch"]));
+        assert_eq!(body["author"]["familiarId"], "nova");
+
+        let mut too_long = minted(&home, "reply-1")["reference"].clone();
+        too_long["representedRole"] = json!("r".repeat(129));
+        let (status, _) = call(
+            &home,
+            OWNER,
+            "POST",
+            "/api/v1/attribution/resolve",
+            Some(&json!({ "reference": too_long })),
+        );
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn isolated_output_presented_as_a_continuing_conversation_is_not_verified() {
+        let home = home();
+        store::insert_session(&home.conn, &session("lone", None, "nova")).unwrap();
+        add(
+            &home,
+            "lone-reply",
+            "lone",
+            "output",
+            r#"{"data":"one-off"}"#,
+        );
+
+        // Presented honestly it is verified, and labelled for what it is.
+        let honest = minted(&home, "lone-reply");
+        assert_eq!(honest["state"], "verified");
+        assert_eq!(honest["label"], "isolated_session_output");
+        assert_eq!(
+            honest["continuation"],
+            json!({ "eligible": false, "reason": "isolated_session" })
+        );
+
+        // Presented as part of the Home conversation it is not.
+        let mut dressed_up = honest["reference"].clone();
+        dressed_up["conversationId"] = json!("conv-1");
+        let body = resolved(&home, &dressed_up);
+        assert_eq!(body["state"], "unverified");
+        assert_eq!(body["reasons"], json!(["conversation_mismatch"]));
+        assert_eq!(body["label"], "isolated_session_output");
+        assert_eq!(
+            body["continuation"],
+            json!({ "eligible": false, "reason": "not_verified" })
+        );
+    }
+
+    #[test]
+    fn legacy_text_is_labelled_unverified_historical_text() {
+        let home = home();
+        home.conn
+            .execute(
+                "INSERT INTO events (id, session_id, kind, payload_json, created_at)
+                 VALUES ('old-1', 's-1', 'output', '{\"data\":\"old\"}', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let body = minted(&home, "old-1");
+        assert_eq!(body["label"], "unverified_historical_text");
+        assert_eq!(
+            body["continuation"],
+            json!({ "eligible": false, "reason": "not_verified" })
         );
     }
 
