@@ -576,17 +576,22 @@ mod tests {
             "the owner IPC proof is made outside its declaration and two sites: {fields:?}"
         );
         assert!(
-            accepts.len() == 1 && accepts.iter().all(|(file, _)| *file == daemon),
-            "the owner IPC proof is accepted outside the socket dispatch: {accepts:?}"
+            accepts.len() == 3 && accepts.iter().all(|(file, _)| *file == daemon),
+            "the owner IPC proof is accepted outside the socket dispatch and its test: {accepts:?}"
         );
 
         // Inside `daemon` the compiler does not help: any function there can
         // call the private constructor, and unsafe code anywhere can conjure a
-        // zero-sized proof. So every code line that names the proof type, the
-        // field that carries it or the daemon entry point is pinned, as a whole
-        // identifier, to the lines below. An alias, a second construction, a
-        // second caller of the entry point or a new carrier is a new line and
-        // fails here (delta review of #1949, Minor 1).
+        // zero-sized proof. So the spelling of every code line under `src/`
+        // that names the proof type, the field that carries it or the daemon
+        // entry point is pinned, as a whole identifier, to the lines below. An
+        // alias, a second construction or a second caller spelled with one of
+        // those names is a new line and fails here (delta review of #1949).
+        //
+        // This is a tripwire for ordinary edits, not a proof. It does not see
+        // code outside `src/` pulled in by `#[path]` or `include!`, code
+        // hidden behind a line that starts with `//`, this file, or a new
+        // caller of the dispatch function that passes the owner guard itself.
         const PROOF_WORDS: [&str; 3] = ["OwnerIpcConnection", "handle_daemon_request", "owner_ipc"];
         let expected_daemon = [
             "pub(crate) struct OwnerIpcConnection {",
@@ -594,6 +599,8 @@ mod tests {
             "let owner_ipc = OwnerIpcConnection::accepted(guard);",
             "crate::api::handle_daemon_request(",
             "owner_ipc.as_ref(),",
+            "assert!(OwnerIpcConnection::accepted(HostGuard::Disabled).is_some());",
+            "assert!(OwnerIpcConnection::accepted(HostGuard::Loopback { allowed_hosts: &[] }).is_none());",
         ];
         let expected_api = [
             "owner_ipc: None,",
@@ -609,39 +616,74 @@ mod tests {
             "let response = handle_daemon_request(",
             "owner_ipc,",
         ];
-        let mut named: Vec<(PathBuf, String)> = Vec::new();
-        for file in files.iter().filter(|file| **file != this) {
-            let text = fs::read_to_string(file)?;
-            for line in text.lines().map(str::trim) {
-                if line.starts_with("//") {
-                    continue;
-                }
-                if PROOF_WORDS.iter().any(|word| names(line, word, is_ident)) {
-                    named.push((file.clone(), line.to_owned()));
-                }
-            }
-        }
-        let expected: Vec<(PathBuf, String)> = expected_daemon
+        let relative = |file: &Path| {
+            file.strip_prefix(&src)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        // Lines not yet matched to a source line, per file.
+        let mut missing: Vec<(String, String)> = expected_daemon
             .iter()
-            .map(|line| (daemon.clone(), (*line).to_owned()))
+            .map(|line| ("daemon.rs".to_owned(), (*line).to_owned()))
             .chain(
                 expected_api
                     .iter()
-                    .map(|line| (api.clone(), (*line).to_owned())),
+                    .map(|line| ("api.rs".to_owned(), (*line).to_owned())),
             )
             .collect();
-        let mut named_sorted = named.clone();
-        named_sorted.sort();
-        let mut expected_sorted = expected;
-        expected_sorted.sort();
-        assert_eq!(
-            named_sorted, expected_sorted,
-            "the owner IPC proof, its carrier or the daemon entry point is named somewhere new"
+        let mut unexpected = Vec::new();
+        for file in files.iter().filter(|file| **file != this) {
+            let text = fs::read_to_string(file)?;
+            for (index, line) in text.lines().map(str::trim).enumerate() {
+                if line.starts_with("//") {
+                    continue;
+                }
+                if !PROOF_WORDS.iter().any(|word| names(line, word, is_ident)) {
+                    continue;
+                }
+                let entry = (relative(file), line.to_owned());
+                match missing.iter().position(|expected| *expected == entry) {
+                    Some(found) => {
+                        missing.swap_remove(found);
+                    }
+                    None => unexpected.push(format!("{}:{}: {line}", entry.0, index + 1)),
+                }
+            }
+        }
+        assert!(
+            unexpected.is_empty() && missing.is_empty(),
+            "the owner IPC proof, its carrier or the daemon entry point is named on a line this \
+             test does not know.\n  unexpected:\n    {}\n  no longer present:\n    {}\n\
+             If the new use is legitimate, add its line to `expected_daemon` or `expected_api` in \
+             the same change, so it is reviewed. Do not respell the code to avoid this test.",
+            unexpected.join("\n    "),
+            missing
+                .iter()
+                .map(|(file, line)| format!("{file}: {line}"))
+                .collect::<Vec<_>>()
+                .join("\n    "),
+        );
+
+        // The one construction outside tests sits in the socket dispatch.
+        let daemon_text = fs::read_to_string(&daemon)?;
+        let daemon_lines: Vec<&str> = daemon_text.lines().map(str::trim).collect();
+        let construction = daemon_lines
+            .iter()
+            .position(|line| *line == "let owner_ipc = OwnerIpcConnection::accepted(guard);")
+            .context("the owner IPC proof's construction")?;
+        let enclosing = daemon_lines[..construction]
+            .iter()
+            .rev()
+            .find(|line| line.starts_with("fn ") || line.contains(" fn "))
+            .copied()
+            .unwrap_or_default();
+        assert!(
+            enclosing.starts_with("fn handle_http_stream_with_lifecycle<"),
+            "the owner IPC proof is constructed outside the socket dispatch, in: {enclosing}"
         );
 
         // The stand-in must stay out of non-test builds.
-        let daemon_text = fs::read_to_string(&daemon)?;
-        let daemon_lines: Vec<&str> = daemon_text.lines().map(str::trim).collect();
         let stand_ins: Vec<usize> = daemon_lines
             .iter()
             .enumerate()
@@ -652,7 +694,12 @@ mod tests {
             stand_ins.len() == 1
                 && daemon_lines[stand_ins[0]] == "pub(crate) fn for_tests() -> Self {"
                 && daemon_lines[stand_ins[0] - 1] == "#[cfg(test)]",
-            "the owner IPC proof's test stand-in is not test-only: {stand_ins:?}"
+            "the line directly above the owner IPC proof's `for_tests` must be `#[cfg(test)]`; \
+             found {:?}",
+            stand_ins
+                .iter()
+                .map(|index| daemon_lines[index.saturating_sub(1)])
+                .collect::<Vec<_>>()
         );
         Ok(())
     }

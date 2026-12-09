@@ -268,16 +268,23 @@ Threads cannot tell the owner from a daemon that fills the owner fields in, so
 "never automatic" is Coven's guarantee. The writer needs an authenticated
 owner, which can be made only from proof that the daemon accepted the request
 on its owner IPC socket (`daemon::OwnerIpcConnection`, a type with a private
-field). Outside the `daemon` module the compiler enforces that: no other module
-can make the proof. Inside `daemon`, and against unsafe code, a source test
-does: it pins every line that names the proof type, the field that carries it
-or the daemon's API entry point, so a second construction, an alias or a second
-caller fails the test. The `RequestAuthority::OwnerLocalIpc` value that
-in-process callers pass by default is not enough, so an in-process request to
-the route gets `403`. The ordinary decision writer refuses the event, and the
-same source test fails if anything outside the route names the writer's module,
-aliases included, or the route itself. Recovery, the scheduler and the
-reconciler never call it.
+field). Outside the `daemon` module the compiler enforces that for safe code:
+no other module can make the proof. The `RequestAuthority::OwnerLocalIpc` value
+that in-process callers pass by default is not enough, so a request through the
+in-process API entry points gets `403`. The ordinary decision writer refuses
+the event. Recovery, the scheduler and the reconciler do not call it.
+
+Inside `daemon`, and against unsafe code, nothing but review stands in the way,
+helped by a source test. The test pins the spelling of every code line under
+`src/` that names the proof type, the field that carries it or the daemon's API
+entry point, requires the one construction to sit in the socket dispatch, and
+fails if anything outside the route names the writer's module, aliases
+included, or the route itself. It catches the ordinary ways of adding a second
+construction, an alias or a second caller. It is a tripwire, not a proof: it
+does not see code pulled in from outside `src/`, code hidden behind a comment
+marker, or a new caller inside `daemon` that hands the dispatch function the
+owner guard itself. Closing that last gap means minting the proof where the
+listener accepts the connection, which is not done here.
 
 The close is offered only for a window Coven holds:
 

@@ -6892,10 +6892,11 @@ enum HostGuard<'a> {
 /// write, and the in-process API entry points default to it. A route that acts
 /// as the owner, such as the outcome-unknown close, requires this proof
 /// instead. Its field is private to this module and it is neither `Clone` nor
-/// `Copy`, so no code outside this module can make one: not the reconciler,
-/// not an in-process caller (coven#1951 review I1). Inside this module the
-/// compiler allows it, so a source test beside the owner close pins every
-/// line that names this type to the socket dispatch below.
+/// `Copy`, so safe code outside this module cannot make one: not the
+/// reconciler, not an in-process caller (coven#1951 review I1). Code inside
+/// this module can, and so can unsafe code anywhere. A source test beside the
+/// owner close pins the spelling of every line under `src/` that names this
+/// type; it is a tripwire for ordinary edits, not a proof.
 pub(crate) struct OwnerIpcConnection {
     _accepted_on_owner_socket: (),
 }
@@ -6914,6 +6915,17 @@ impl OwnerIpcConnection {
         Self {
             _accepted_on_owner_socket: (),
         }
+    }
+}
+
+#[cfg(test)]
+mod owner_ipc_proof_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_gated_socket_yields_the_proof() {
+        assert!(OwnerIpcConnection::accepted(HostGuard::Disabled).is_some());
+        assert!(OwnerIpcConnection::accepted(HostGuard::Loopback { allowed_hosts: &[] }).is_none());
     }
 }
 
