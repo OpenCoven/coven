@@ -6038,14 +6038,24 @@ END;
             );
             let conn = Connection::open(path)?;
             assert_ward_audit_schema_state(&conn, expected_state)?;
-            assert_legacy_ward_audit_row(&conn, None)?;
+            // The legacy shape has no `detail` column, so count the seeded
+            // row (id 7) instead of reading it through the current columns.
+            let ledger: (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(id = 7), 0) FROM ward_audit",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(ledger, (1, 1), "the ledger must be left as it was");
             let kept: i64 = conn.query_row(
                 "SELECT submission_id FROM coven_window_replay
                  WHERE proposal_id = 'dangling-window'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(kept, dangling, "the refusal must not repair or drop the row");
+            assert_eq!(
+                kept, dangling,
+                "the refusal must not repair or drop the row"
+            );
         }
         Ok(())
     }

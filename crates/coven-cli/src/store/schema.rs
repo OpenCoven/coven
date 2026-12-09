@@ -36,15 +36,60 @@ fn execute_guarded_ward_audit_batch(conn: &Connection, sql: &str, operation: &st
     Ok(())
 }
 
+/// Refuse a store in which a row references a `ward_audit` id that does not
+/// exist. Every Coven connection keeps foreign keys on and `ward_audit` is
+/// append-only, so only a rebuild that lost a row, or damage, can leave one.
+/// Such a store is not repaired and not migrated: it does not open.
+///
+/// Only the tables that declare a reference to `ward_audit` are checked, so
+/// the cost does not grow with the rest of the store.
+fn ensure_no_dangling_ward_audit_references(conn: &Connection, when: &str) -> Result<()> {
+    let referencing_tables = {
+        let mut statement = conn
+            .prepare(
+                "SELECT DISTINCT m.name
+                 FROM sqlite_master AS m
+                 JOIN pragma_foreign_key_list(m.name) AS f
+                 WHERE m.type = 'table' AND lower(f.\"table\") = 'ward_audit'
+                 ORDER BY m.name",
+            )
+            .context("failed to list the tables that reference ward_audit")?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .context("failed to list the tables that reference ward_audit")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to list the tables that reference ward_audit")?;
+        names
+    };
+    let mut dangling = 0_i64;
+    for table in &referencing_tables {
+        dangling += conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check(?1)
+                 WHERE lower(parent) = 'ward_audit'",
+                [table],
+                |row| row.get::<_, i64>(0),
+            )
+            .context("failed to check references into ward_audit")?;
+    }
+    anyhow::ensure!(
+        dangling == 0,
+        "{when}: {dangling} dangling references into ward_audit; the store is not opened"
+    );
+    Ok(())
+}
+
 /// The Threads migrations rebuild `ward_audit`: create the new table, copy
 /// every row with its id, drop the old table, rename. Coven's
 /// `coven_window_replay.submission_id` references `ward_audit(id)`, so with
 /// foreign keys on, the drop's implicit delete refuses while any veto window
 /// is open and the store cannot open. SQLite's documented rebuild procedure
 /// turns foreign keys off around the rebuild's own transaction (the pragma is
-/// a no-op inside one), turns them back on whatever happened, and then
-/// requires that no reference into `ward_audit` dangles. (Found by the
+/// a no-op inside one) and turns them back on whatever happened. (Found by the
 /// parallel threads-030-adoption session, #1949 comment 7477237984.)
+///
+/// The caller checks for dangling references before and after: with foreign
+/// keys off the rebuild itself enforces nothing.
 fn rebuild_ward_audit_with_foreign_keys_off(
     conn: &Connection,
     rebuild: impl FnOnce() -> Result<()>,
@@ -58,33 +103,28 @@ fn rebuild_ward_audit_with_foreign_keys_off(
     let rebuilt = rebuild();
     conn.execute_batch("PRAGMA foreign_keys = ON")
         .context("failed to re-enable foreign keys after the ward_audit rebuild")?;
-    rebuilt?;
-    let dangling: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM pragma_foreign_key_check WHERE parent = 'ward_audit'",
-            [],
-            |row| row.get(0),
-        )
-        .context("failed to check references into ward_audit after its rebuild")?;
-    anyhow::ensure!(
-        dangling == 0,
-        "ward_audit rebuild left {dangling} dangling references into ward_audit"
-    );
-    Ok(())
+    rebuilt
 }
 
 /// Run one guarded Threads migration. Each migration re-checks its exact
 /// source state under `BEGIN IMMEDIATE` and fails without mutation otherwise,
 /// so an error is success only if reclassification shows that a concurrent
 /// migrator already reached one of `reached`.
+///
+/// A store with a dangling reference into `ward_audit` is refused before the
+/// rebuild, so it is left exactly as it was. That refusal is never read as
+/// "already reached": `apply_ward_audit_schema_state` repeats the check once
+/// the schema step is over, whichever way it ended.
 fn migrate_ward_audit_step(
     conn: &Connection,
     sql: &str,
     operation: &str,
     reached: &[&str],
 ) -> Result<()> {
-    let migrated = rebuild_ward_audit_with_foreign_keys_off(conn, || {
-        execute_guarded_ward_audit_batch(conn, sql, operation)
+    let migrated = ensure_no_dangling_ward_audit_references(conn, operation).and_then(|()| {
+        rebuild_ward_audit_with_foreign_keys_off(conn, || {
+            execute_guarded_ward_audit_batch(conn, sql, operation)
+        })
     });
     match migrated {
         Ok(()) => Ok(()),
@@ -106,7 +146,15 @@ fn migrate_ward_audit_step(
 /// and migrate exact legacy v0.1.3 through v0.2.0. Every other shape fails
 /// closed. There is no automatic rollback: Threads' explicit
 /// `WARD_AUDIT_ROLLBACK_V030_SQL` refuses once an outcome-unknown close exists.
+///
+/// Whatever the starting shape, the store opens only if no reference into
+/// `ward_audit` dangles afterwards (review M1 on #1951).
 pub(super) fn apply_ward_audit_schema_state(conn: &Connection, schema_state: &str) -> Result<()> {
+    bring_ward_audit_to_current_schema(conn, schema_state)?;
+    ensure_no_dangling_ward_audit_references(conn, "ward_audit schema check")
+}
+
+fn bring_ward_audit_to_current_schema(conn: &Connection, schema_state: &str) -> Result<()> {
     use coven_threads_core::{
         WARD_AUDIT_MIGRATION_V020_SQL, WARD_AUDIT_MIGRATION_V030_SQL, WARD_AUDIT_SCHEMA_SQL,
         WARD_AUDIT_SCHEMA_STATE_CURRENT_V020, WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
