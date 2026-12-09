@@ -255,6 +255,12 @@ daemon still running then fails closed on its next store open
 is restarted on 0.3.0. A store with an open veto window migrates in place:
 the rebuild keeps every `coven_window_replay` reference.
 
+A store in which a row references a `ward_audit` id that does not exist does
+not open. The check runs before any rebuild, so such a store is left unmigrated
+and unrepaired, and again once the schema step is over, whatever shape the
+store started in. `ward_audit` is append-only and every connection keeps
+foreign keys on, so a dangling reference means a lost row or damage.
+
 Only the owner writes it, through
 `POST /api/v1/threads/proposals/:id/close-outcome-unknown` on owner-local IPC.
 Threads cannot tell the owner from a daemon that fills the owner fields in, so
@@ -289,9 +295,30 @@ pending, claim and quarantine names under the proposal store lock (which every
 rename between them takes, so a decision in another process cannot be missed
 mid-rename), refuses a missing or non-canonical durability marker, builds the attestation
 (the marker's audit id, a SHA-256 of the owner request, the opening's replay
-hash), calls `check_owner_attested_close` with the authenticated owner, and
-appends the row bound to the opening's stored familiar, hash, targets and
-channel. It never touches the target bytes or the intent row. Repeating the same
-request returns the committed close; a different request is refused, and the
-store's single-terminal trigger keeps concurrent writers to one close.
+hash). The request digest is taken over a domain tag, the proposal id, the
+authenticated owner and the rationale, not over the request bytes, so the same
+request in another JSON spelling is the same request. Coven then calls
+`check_owner_attested_close` with the authenticated owner, and appends the row
+bound to the opening's stored familiar, hash, targets and channel. It never
+touches the target bytes, the intent row or any retained artifact. Repeating
+the same request returns the committed close; a different request is refused,
+and the store's single-terminal trigger keeps concurrent writers to one close.
+
+Three limits are known and left as they are. Each fails closed.
+
+- **The durability marker is written whenever it is absent.** Store
+  initialization sets it to the highest audit id whenever the row is missing,
+  which is how a store from before the marker gets one. A marker lost from a
+  populated store is therefore replaced at the next process start with a
+  later boundary. Automatic orphan settlement then holds the windows before
+  it, and the owner could close them as `pre_marker_history`. Nothing deletes
+  the row, and within one process a missing marker refuses the close. The
+  marker is shared with orphan settlement, so a change belongs with that work.
+- **One artifact name that cannot be attributed makes the inventory ambiguous
+  for every window.** Orphan settlement then settles nothing and every owner
+  close is refused with `close-outcome-unknown-artifacts-ambiguous`, until the
+  entry is dealt with. More than 4096 entries is an error. The rule is shared
+  with orphan settlement: a partial inventory cannot establish absence.
+- **A full ledger refuses the close with a generic error,** not
+  `507 ward_audit_capacity_exceeded`. No row is written.
 
