@@ -891,7 +891,7 @@ dependencies = [
  "icu_properties",
  "interprocess",
  "json5",
- "jsonschema 0.60.2",
+ "jsonschema",
  "libc",
  "log",
  "mio",
@@ -1624,9 +1624,9 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 [[package]]
 name = "familiar-contract"
 version = "0.7.0"
-source = "git+https://github.com/OpenCoven/familiar-contract?rev=93f486cf9e7b66f7f3a49131fbcfd003dd9da8ac#93f486cf9e7b66f7f3a49131fbcfd003dd9da8ac"
+source = "git+https://github.com/OpenCoven/familiar-contract?rev=6198e167bf7097e8f380368a0ce3bb3a99041a1c#6198e167bf7097e8f380368a0ce3bb3a99041a1c"
 dependencies = [
- "jsonschema 0.58.6",
+ "jsonschema",
  "ring",
  "ryu-js",
  "serde",
@@ -1645,9 +1645,9 @@ dependencies = [
 
 [[package]]
 name = "fancy-regex"
-version = "0.19.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52e0387578e845beb7a1acff126228499f26cb18edf12919cc513bb863266464"
+checksum = "0a2e16b9a584b602f1e0e5e22c30ca0906786088c27500653e432d086def8b53"
 dependencies = [
  "bit-set 0.8.0",
  "regex-automata",
@@ -2534,26 +2534,27 @@ dependencies = [
 
 [[package]]
 name = "jsonschema"
-version = "0.58.6"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f622c574a29fb3034a0a90645afee194dfedc75fc124228801b6e77041075bd1"
+checksum = "d9bcaf4377b58ea1100d926fb8eb86426bd6ec2e2dba8fe6fd2ffcbebdbf4049"
 dependencies = [
  "ahash",
  "bytecount",
  "data-encoding",
  "email_address",
- "fancy-regex 0.19.1",
+ "fancy-regex 0.20.2",
  "fraction",
  "getrandom 0.3.4",
  "itoa",
- "jsonschema-macros 0.58.6",
- "jsonschema-regex 0.58.6",
- "jsonschema-value 0.58.6",
+ "jsonschema-graph",
+ "jsonschema-macros",
+ "jsonschema-regex",
+ "jsonschema-value",
  "num-bigint",
- "num-cmp",
+ "num-integer",
  "num-traits",
  "percent-encoding",
- "referencing 0.58.6",
+ "referencing",
  "regex",
  "serde",
  "serde_json",
@@ -2563,133 +2564,61 @@ dependencies = [
 ]
 
 [[package]]
-name = "jsonschema"
-version = "0.60.2"
+name = "jsonschema-graph"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a42a11b47492e6a2cc76e9c7bcc8077776cb31dac444e0795d7f61bcc6441c08"
+checksum = "1b933a381d46fa64864c0f9ed8655bb9d57def0cd41345002e03364fca17f731"
 dependencies = [
  "ahash",
- "bytecount",
- "data-encoding",
- "email_address",
- "fancy-regex 0.19.1",
- "fraction",
- "getrandom 0.3.4",
- "itoa",
- "jsonschema-macros 0.60.2",
- "jsonschema-regex 0.60.2",
- "jsonschema-value 0.60.2",
- "num-bigint",
- "num-cmp",
- "num-traits",
- "percent-encoding",
- "referencing 0.60.2",
- "regex",
- "serde",
+ "jsonschema-value",
+ "referencing",
  "serde_json",
- "strum",
- "unicode-general-category",
- "uuid-simd",
 ]
 
 [[package]]
 name = "jsonschema-macros"
-version = "0.58.6"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5553b59276ad81f2f49c80cd381a6d6d873e74139cdeb2bef0f9eb28a2ded2b6"
+checksum = "48efc26c9e22ea794554748a4a5efa73fc2c8c6f2b63bb13348ec5d5a4d3556d"
 dependencies = [
- "jsonschema-macros-core 0.58.6",
- "proc-macro2",
-]
-
-[[package]]
-name = "jsonschema-macros"
-version = "0.60.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b70c94dc0ea54d4a8f4b42becc5356a33dc203a421f99fdc551f72b6b8b8457"
-dependencies = [
- "jsonschema-macros-core 0.60.2",
+ "jsonschema-macros-core",
  "proc-macro2",
 ]
 
 [[package]]
 name = "jsonschema-macros-core"
-version = "0.58.6"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf3ebe067f2c25a981a7d1b2f696fc213e10dbf80ba5fe997f7dc2e4fe261f26"
+checksum = "bb6ed3484db3d731c53e92a99318b8f32ac5680843f9f4e087f70e929dd72fd8"
 dependencies = [
- "fancy-regex 0.19.1",
+ "fancy-regex 0.20.2",
  "indexmap",
- "jsonschema-regex 0.58.6",
+ "jsonschema-graph",
+ "jsonschema-regex",
  "percent-encoding",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "referencing 0.58.6",
+ "referencing",
  "regex",
  "serde_json",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "jsonschema-macros-core"
-version = "0.60.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20fd89a50cb8da14c3a7be6bb6ba6b79e439723381008dece905b72412176b52"
-dependencies = [
- "fancy-regex 0.19.1",
- "indexmap",
- "jsonschema-regex 0.60.2",
- "percent-encoding",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "referencing 0.60.2",
- "regex",
- "serde_json",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "jsonschema-regex"
-version = "0.58.6"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a968fffd387b2ab005bf00c1851f5d26e90df05b6f7ad609ed0d620033cca5e7"
-dependencies = [
- "regex-syntax",
-]
-
-[[package]]
-name = "jsonschema-regex"
-version = "0.60.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "107aeb6ff14b8deb5610096a8ce5c554ec89806b521147eaeb3cae05b07edb7a"
+checksum = "723d58cb08051f479662f756ae2ed535afd0314bcc0381631f5a863c7d4268ed"
 dependencies = [
  "regex-syntax",
 ]
 
 [[package]]
 name = "jsonschema-value"
-version = "0.58.6"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39b7670345e5ce87371339d13705dbb9276b7e3e934bbe1efa2c6734a1f65a96"
-dependencies = [
- "ahash",
- "bytecount",
- "fraction",
- "getrandom 0.3.4",
- "num-bigint",
- "num-cmp",
- "num-traits",
- "serde_json",
- "zmij",
-]
-
-[[package]]
-name = "jsonschema-value"
-version = "0.60.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e281d6b177bb4834f2ffd6f92aa0443cffe29c996b251c8d94eb6f456186feba"
+checksum = "3bf0874ee12e88106e6ff7e09563af209e45a16deca387eac7cd54e30345cbe5"
 dependencies = [
  "ahash",
  "bytecount",
@@ -2697,7 +2626,6 @@ dependencies = [
  "getrandom 0.3.4",
  "memchr",
  "num-bigint",
- "num-cmp",
  "num-traits",
  "serde_json",
  "zmij",
@@ -3120,12 +3048,6 @@ dependencies = [
  "num-integer",
  "num-traits",
 ]
-
-[[package]]
-name = "num-cmp"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63335b2e2c34fae2fb0aa2cecfd9f0832a1e24b3b32ecec612c3426d46dc8aaa"
 
 [[package]]
 name = "num-complex"
@@ -4149,26 +4071,9 @@ dependencies = [
 
 [[package]]
 name = "referencing"
-version = "0.58.6"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "558f3855529c0a7e78a48e409fa653456e55f1b167eab4109c16a255b7727e3f"
-dependencies = [
- "ahash",
- "fluent-uri",
- "getrandom 0.3.4",
- "hashbrown 0.17.0",
- "itoa",
- "micromap",
- "parking_lot",
- "percent-encoding",
- "serde_json",
-]
-
-[[package]]
-name = "referencing"
-version = "0.60.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f42818036d3b37cda6bd4c494543158a36e431cb717015ef7c93acc6ba214d3b"
+checksum = "78ac21c72f1472ef75c8e9dda4102edc47b74103543e22244bacd186f1e117a2"
 dependencies = [
  "ahash",
  "fluent-uri",
@@ -4513,9 +4418,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -4537,18 +4442,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4568,9 +4473,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
