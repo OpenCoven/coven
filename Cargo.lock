@@ -950,7 +950,7 @@ dependencies = [
 [[package]]
 name = "coven-host"
 version = "0.1.0"
-source = "git+https://github.com/OpenCoven/coven-host?rev=d031b333498c06250fd9410f702401851caa330f#d031b333498c06250fd9410f702401851caa330f"
+source = "git+https://github.com/OpenCoven/coven-host?rev=e455ee4e41d4add8baf0da12488c4817ccd65a8f#e455ee4e41d4add8baf0da12488c4817ccd65a8f"
 dependencies = [
  "anyhow",
  "axum",
