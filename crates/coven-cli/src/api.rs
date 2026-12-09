@@ -71,8 +71,14 @@ fn threads_scheduler_pass_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Hang guard for test handshakes: it only turns a wedged worker into a
+/// readable failure, and every wait on it is for a signal that must arrive.
+/// A worker reaches its pause through the process-wide Ward write/audit lock,
+/// which other tests in this binary hold while they are paused themselves. A
+/// loaded suite has shown waits of 5 seconds, nearly all of it on that lock
+/// (#1811), so the guard sits far above that.
 #[cfg(test)]
-const TEST_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const TEST_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 #[derive(Default)]

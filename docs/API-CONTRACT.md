@@ -19,6 +19,10 @@ selected by `COVEN_HOME` on Windows. Health and `coven daemon status` report
 the active endpoint; clients must not construct a Windows pipe name from the
 Unix convention.
 
+## Familiar reply attribution
+
+All consumers presenting verified familiar statements or actions must follow the [attribution and continuation requirements](../specs/coven-session-artifacts/TECH.md#familiar-reply-attribution-and-continuation). Treat an attribution as unverified whenever the authority cannot supply the required evidence. This requirement confers no new wire capability or access grant.
+
 ## Current stable version
 
 Clients negotiate compatibility with `GET /api/v1/health`. Its `apiVersion`
