@@ -5996,6 +5996,105 @@ END;
         assert_open_window_survives_migration(&path)
     }
 
+    /// A `coven_window_replay` row whose submission is not in `ward_audit`.
+    /// Foreign keys are on for every Coven connection, so only a rebuild that
+    /// loses a row, or damage, can leave one. Seeded here with them off.
+    fn seed_dangling_window_replay_reference(path: &Path) -> Result<i64> {
+        let setup = Connection::open(path)?;
+        let dangling: i64 = setup.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1000 FROM ward_audit",
+            [],
+            |row| row.get(0),
+        )?;
+        setup.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE IF NOT EXISTS coven_window_replay (
+                proposal_id TEXT PRIMARY KEY NOT NULL,
+                submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+                envelope BLOB NOT NULL,
+                visibility_interrupted INTEGER NOT NULL DEFAULT 0
+                    CHECK (visibility_interrupted IN (0,1))
+             );",
+        )?;
+        setup.execute(
+            "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+             VALUES ('dangling-window', ?1, x'00')",
+            [dangling],
+        )?;
+        Ok(dangling)
+    }
+
+    fn assert_dangling_reference_refuses_open(path: &Path, expected_state: &str) -> Result<()> {
+        let dangling = seed_dangling_window_replay_reference(path)?;
+        // Twice: the refusal must not depend on which process saw the store
+        // first.
+        for attempt in 1..=2 {
+            let error = initialize_store(path)
+                .err()
+                .with_context(|| format!("open {attempt} accepted a dangling reference"))?;
+            assert!(
+                format!("{error:#}").contains("dangling"),
+                "open {attempt} failed for another reason: {error:#}"
+            );
+            let conn = Connection::open(path)?;
+            assert_ward_audit_schema_state(&conn, expected_state)?;
+            assert_legacy_ward_audit_row(&conn, None)?;
+            let kept: i64 = conn.query_row(
+                "SELECT submission_id FROM coven_window_replay
+                 WHERE proposal_id = 'dangling-window'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, dangling, "the refusal must not repair or drop the row");
+        }
+        Ok(())
+    }
+
+    /// Review M1 on #1951. The check for references that dangle after a
+    /// rebuild ran after the migration had committed, and its error was then
+    /// read as "a concurrent migrator already got there". A store with a
+    /// dangling reference into `ward_audit` must refuse to open, and must not
+    /// be migrated first.
+    #[test]
+    fn ward_audit_v030_migration_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        assert_dangling_reference_refuses_open(
+            &path,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        )
+    }
+
+    #[test]
+    fn ward_audit_legacy_migration_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(LEGACY_WARD_AUDIT_V013_SQL)?;
+            insert_legacy_ward_audit_row(&conn, None)?;
+        }
+        assert_dangling_reference_refuses_open(
+            &path,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_LEGACY_V013,
+        )
+    }
+
+    /// The same refusal once the store is already `current_v030`: no rebuild
+    /// runs, so nothing but an explicit check would notice.
+    #[test]
+    fn a_current_v030_store_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        initialize_store(&path)?;
+        assert_dangling_reference_refuses_open(
+            &path,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )
+    }
+
     #[test]
     fn ward_audit_exact_v020_store_migrates_to_v030_without_losing_history() -> Result<()> {
         let temp = tempfile::tempdir()?;
