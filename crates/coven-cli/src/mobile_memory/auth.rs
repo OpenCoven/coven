@@ -6,6 +6,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
+use rand::{rngs::OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -647,7 +648,13 @@ mod tests {
     fn replay_cache_never_evicts_live_operations_to_admit_more() {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
-        auth.insert_nonce(id, [7; 32], 100, 100).unwrap();
+
+        let mut nonce_a = [0u8; 32];
+        let mut nonce_b = [0u8; 32];
+        OsRng.try_fill_bytes(&mut nonce_a).unwrap();
+        OsRng.try_fill_bytes(&mut nonce_b).unwrap();
+
+        auth.insert_nonce(id, nonce_a, 100, 100).unwrap();
         {
             let mut cache = auth.replay.lock().unwrap();
             cache
@@ -660,17 +667,17 @@ mod tests {
             assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
         }
         assert_eq!(
-            auth.insert_nonce(id, [255; 32], 100, 100),
+            auth.insert_nonce(id, nonce_b, 100, 100),
             Err(MobileAuthError::RateLimited)
         );
         assert_eq!(
-            auth.insert_nonce(id, [7; 32], 100, 100),
+            auth.insert_nonce(id, nonce_a, 100, 100),
             Err(MobileAuthError::RequestReplayed)
         );
-        auth.insert_nonce(id, [255; 32], 401, 401).unwrap();
+        auth.insert_nonce(id, nonce_b, 401, 401).unwrap();
         assert_eq!(auth.replay.lock().unwrap().entries.len(), 1);
         assert_eq!(
-            auth.insert_nonce(id, [7; 32], 100, 100),
+            auth.insert_nonce(id, nonce_a, 100, 100),
             Err(MobileAuthError::RequestExpired)
         );
     }
