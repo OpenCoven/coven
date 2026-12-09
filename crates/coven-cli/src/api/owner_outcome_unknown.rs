@@ -579,6 +579,81 @@ mod tests {
             accepts.len() == 1 && accepts.iter().all(|(file, _)| *file == daemon),
             "the owner IPC proof is accepted outside the socket dispatch: {accepts:?}"
         );
+
+        // Inside `daemon` the compiler does not help: any function there can
+        // call the private constructor, and unsafe code anywhere can conjure a
+        // zero-sized proof. So every code line that names the proof type, the
+        // field that carries it or the daemon entry point is pinned, as a whole
+        // identifier, to the lines below. An alias, a second construction, a
+        // second caller of the entry point or a new carrier is a new line and
+        // fails here (delta review of #1949, Minor 1).
+        const PROOF_WORDS: [&str; 3] = ["OwnerIpcConnection", "handle_daemon_request", "owner_ipc"];
+        let expected_daemon = [
+            "pub(crate) struct OwnerIpcConnection {",
+            "impl OwnerIpcConnection {",
+            "let owner_ipc = OwnerIpcConnection::accepted(guard);",
+            "crate::api::handle_daemon_request(",
+            "owner_ipc.as_ref(),",
+        ];
+        let expected_api = [
+            "owner_ipc: None,",
+            "owner_ipc: None,",
+            "pub(crate) fn handle_daemon_request(",
+            "owner_ipc: Option<&crate::daemon::OwnerIpcConnection>,",
+            "owner_ipc,",
+            "owner_ipc: Option<&'a crate::daemon::OwnerIpcConnection>,",
+            "owner_ipc,",
+            "match owner_ipc.map(owner_outcome_unknown::AuthenticatedOwner::from_owner_ipc) {",
+            "let connection = crate::daemon::OwnerIpcConnection::for_tests();",
+            "let owner_ipc = (authority == RequestAuthority::OwnerLocalIpc).then_some(&connection);",
+            "let response = handle_daemon_request(",
+            "owner_ipc,",
+        ];
+        let mut named: Vec<(PathBuf, String)> = Vec::new();
+        for file in files.iter().filter(|file| **file != this) {
+            let text = fs::read_to_string(file)?;
+            for line in text.lines().map(str::trim) {
+                if line.starts_with("//") {
+                    continue;
+                }
+                if PROOF_WORDS.iter().any(|word| names(line, word, is_ident)) {
+                    named.push((file.clone(), line.to_owned()));
+                }
+            }
+        }
+        let expected: Vec<(PathBuf, String)> = expected_daemon
+            .iter()
+            .map(|line| (daemon.clone(), (*line).to_owned()))
+            .chain(
+                expected_api
+                    .iter()
+                    .map(|line| (api.clone(), (*line).to_owned())),
+            )
+            .collect();
+        let mut named_sorted = named.clone();
+        named_sorted.sort();
+        let mut expected_sorted = expected;
+        expected_sorted.sort();
+        assert_eq!(
+            named_sorted, expected_sorted,
+            "the owner IPC proof, its carrier or the daemon entry point is named somewhere new"
+        );
+
+        // The stand-in must stay out of non-test builds.
+        let daemon_text = fs::read_to_string(&daemon)?;
+        let daemon_lines: Vec<&str> = daemon_text.lines().map(str::trim).collect();
+        let stand_ins: Vec<usize> = daemon_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| names(line, "for_tests", is_ident))
+            .map(|(index, _)| index)
+            .collect();
+        assert!(
+            stand_ins.len() == 1
+                && daemon_lines[stand_ins[0]] == "pub(crate) fn for_tests() -> Self {"
+                && daemon_lines[stand_ins[0] - 1] == "#[cfg(test)]",
+            "the owner IPC proof's test stand-in is not test-only: {stand_ins:?}"
+        );
         Ok(())
     }
 }

@@ -859,6 +859,15 @@ fn audit_lifecycle_owner_closes_a_held_window_after_a_v020_store_upgrade() -> Re
             let intents_before = intent_rows(fixture, &id)?;
             let target_before = fs::read(fixture.workspace.join(FORMAT_PATH))?;
             anyhow::ensure!(intents_before.len() == 1);
+            // The comparisons below must have something to lose.
+            anyhow::ensure!(
+                replay_before.as_array().is_some_and(|copies| !copies.is_empty()),
+                "no replay copy to carry through the upgrade: {replay_before}"
+            );
+            anyhow::ensure!(
+                !artifacts_before.is_empty(),
+                "no retained artifact to carry through the upgrade"
+            );
 
             fixture.stop_daemon()?;
             let schema_state = |fixture: &ThreadsFixture| -> Result<String> {

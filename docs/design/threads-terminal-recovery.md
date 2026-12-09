@@ -256,23 +256,28 @@ is restarted on 0.3.0. A store with an open veto window migrates in place:
 the rebuild keeps every `coven_window_replay` reference.
 
 A store in which a row references a `ward_audit` id that does not exist does
-not open. The check runs before any rebuild, so such a store is left unmigrated
-and unrepaired, and again once the schema step is over, whatever shape the
-store started in. `ward_audit` is append-only and every connection keeps
+not open. The check runs before the ledger is created or rebuilt, so such a
+store is left as it was (unmigrated, unrepaired, and without a ledger if it had
+none), and again once the schema step is over, whatever shape the store started
+in. `ward_audit` is append-only and every connection keeps
 foreign keys on, so a dangling reference means a lost row or damage.
 
 Only the owner writes it, through
 `POST /api/v1/threads/proposals/:id/close-outcome-unknown` on owner-local IPC.
 Threads cannot tell the owner from a daemon that fills the owner fields in, so
-"never automatic" is Coven's guarantee. The compiler enforces it: the writer
-needs an authenticated owner, which can be made only from proof that the daemon
-accepted the request on its owner IPC socket (`daemon::OwnerIpcConnection`, a
-type with a private field that only the socket dispatch constructs). The
-`RequestAuthority::OwnerLocalIpc` value that in-process callers pass by default
-is not enough, so an in-process request to the route gets `403`. The ordinary
-decision writer refuses the event, and a source test fails if anything outside
-the route names the writer's module, aliases included, or the route itself.
-Recovery, the scheduler and the reconciler never call it.
+"never automatic" is Coven's guarantee. The writer needs an authenticated
+owner, which can be made only from proof that the daemon accepted the request
+on its owner IPC socket (`daemon::OwnerIpcConnection`, a type with a private
+field). Outside the `daemon` module the compiler enforces that: no other module
+can make the proof. Inside `daemon`, and against unsafe code, a source test
+does: it pins every line that names the proof type, the field that carries it
+or the daemon's API entry point, so a second construction, an alias or a second
+caller fails the test. The `RequestAuthority::OwnerLocalIpc` value that
+in-process callers pass by default is not enough, so an in-process request to
+the route gets `403`. The ordinary decision writer refuses the event, and the
+same source test fails if anything outside the route names the writer's module,
+aliases included, or the route itself. Recovery, the scheduler and the
+reconciler never call it.
 
 The close is offered only for a window Coven holds:
 
@@ -304,16 +309,19 @@ touches the target bytes, the intent row or any retained artifact. Repeating
 the same request returns the committed close; a different request is refused,
 and the store's single-terminal trigger keeps concurrent writers to one close.
 
-Three limits are known and left as they are. Each fails closed.
+Three limits are known and left as they are. None lets anything but an
+explicit owner command write the close.
 
 - **The durability marker is written whenever it is absent.** Store
   initialization sets it to the highest audit id whenever the row is missing,
   which is how a store from before the marker gets one. A marker lost from a
   populated store is therefore replaced at the next process start with a
   later boundary. Automatic orphan settlement then holds the windows before
-  it, and the owner could close them as `pre_marker_history`. Nothing deletes
-  the row, and within one process a missing marker refuses the close. The
-  marker is shared with orphan settlement, so a change belongs with that work.
+  it, which fails closed. The owner close does not: it becomes available for
+  those windows as `pre_marker_history`, so the owner's eligibility widens,
+  still by explicit owner command only. Nothing deletes the row, and within
+  one process a missing marker refuses the close. The marker is shared with
+  orphan settlement, so a change belongs with that work.
 - **One artifact name that cannot be attributed makes the inventory ambiguous
   for every window.** Orphan settlement then settles nothing and every owner
   close is refused with `close-outcome-unknown-artifacts-ambiguous`, until the
