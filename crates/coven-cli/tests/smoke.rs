@@ -555,6 +555,405 @@ fi
     Ok(())
 }
 
+/// A home with one familiar and a fake `claude` that answers every launch
+/// with the same native conversation id and one line of reply text.
+fn reply_attribution_fixture(root: &Path, native: &str) -> anyhow::Result<(PathBuf, OsString)> {
+    let home = root.join("home");
+    let project = root.join("project");
+    let bin = root.join("bin");
+    for dir in [&home, &project, &bin] {
+        fs::create_dir(dir)?;
+    }
+    fs::write(
+        home.join("familiars.toml"),
+        r#"[[familiar]]
+id = "nova"
+display_name = "Nova"
+role = "Lead"
+description = "Reply attribution fixture"
+"#,
+    )?;
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fixture 1.0.0'; exit 0; fi
+printf '%s\n' "$@" > "$(dirname "$0")/../argv"
+IFS= read -r prompt || exit 1
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{native}"}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"the tide turns at nine"}}]}}}}'
+while IFS= read -r prompt; do :; done
+"#
+    );
+    let executable = bin.join("claude");
+    fs::write(&executable, script)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    let path = std::env::join_paths([bin, PathBuf::from("/usr/bin"), PathBuf::from("/bin")])?;
+    Ok((home, path))
+}
+
+/// The id of the newest event of `kind` the daemon holds for a session.
+fn wait_for_session_event(
+    coven_home: &Path,
+    session_id: &str,
+    kind: &str,
+) -> anyhow::Result<String> {
+    let mut found = None;
+    wait_until(&format!("a {kind} event in session {session_id}"), || {
+        let (status, body) = unix_http_request(
+            coven_home,
+            "GET",
+            &format!("/api/v1/events?sessionId={session_id}"),
+            None,
+        )?;
+        if status != 200 {
+            return Ok(false);
+        }
+        let body: Value = serde_json::from_str(&body)?;
+        let events = body.get("events").unwrap_or(&body);
+        found = events
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["kind"] == kind)
+            .filter_map(|event| event["id"].as_str())
+            .next_back()
+            .map(str::to_owned);
+        Ok(found.is_some())
+    })?;
+    found.ok_or_else(|| anyhow::anyhow!("no {kind} event was captured"))
+}
+
+fn json_request(
+    coven_home: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> anyhow::Result<(u16, Value)> {
+    let body = body.map(Value::to_string);
+    let (status, body) = unix_http_request_with_read_timeout(
+        coven_home,
+        method,
+        path,
+        body.as_deref(),
+        Some(Duration::from_secs(120)), // Hang guard beyond the startup budget.
+    )?;
+    Ok((status, serde_json::from_str(&body)?))
+}
+
+/// Conformance for `coven.reply_attribution.v1` (specs/coven-session-artifacts
+/// TECH.md, "Familiar reply attribution and continuation"): an authorized
+/// open and reply across two clients and a daemon restart.
+///
+/// The first client speaks raw HTTP over the owner socket. The second is the
+/// published Rust client crate with its own negotiation and rendering layer.
+/// Neither shares state with the other: the reference is the only thing that
+/// crosses between them, and the daemon is restarted in between.
+#[test]
+fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> anyhow::Result<()> {
+    use coven_client::{
+        DaemonClient, DaemonEndpoint, PresentationLabel, REPLY_ATTRIBUTION_CONTRACT,
+    };
+
+    const NATIVE: &str = "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6";
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, NATIVE)?;
+    let coven = coven_bin();
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: path.clone(),
+    };
+    assert_success(
+        "attribution daemon start",
+        &run_coven(&coven, &home, &path, &["daemon", "start"])?,
+    );
+    let first_daemon = wait_for_daemon_identity(&home)?;
+
+    // Client one asks the familiar something and cites its reply.
+    let (status, first) = json_request(
+        &home,
+        "POST",
+        "/api/v1/main-session/turn",
+        Some(&json!({
+            "prompt": "when does the tide turn?",
+            "projectRoot": root.join("project"),
+            "harness": "claude",
+        })),
+    )?;
+    assert_eq!(status, 201, "{first}");
+    let first_session = first["session"]["id"].as_str().context("session id")?;
+    let reply = wait_for_session_event(&home, first_session, "output")?;
+    let (status, minted) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/attribution/replies/{reply}"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{minted}");
+    assert_eq!(minted["state"], "verified", "{minted}");
+    assert_eq!(minted["label"], "direct_quotation");
+    let reference = minted["reference"].clone();
+    assert_eq!(reference["conversationId"], NATIVE);
+    assert_eq!(reference["sessionId"], first_session);
+    assert_eq!(reference["replyEventId"], reply.as_str());
+    assert_eq!(reference["author"]["familiarId"], "nova");
+    assert_eq!(reference["author"]["harness"], "claude");
+
+    // The daemon restarts. Nothing a client holds survives but the reference.
+    assert_success(
+        "attribution daemon restart",
+        &run_coven(&coven, &home, &path, &["daemon", "restart"])?,
+    );
+    let second_daemon = wait_for_daemon_identity(&home)?;
+    assert_ne!(first_daemon["pid"], second_daemon["pid"]);
+
+    // Client two opens the citation through the authority that recorded it.
+    let mut second_client = DaemonClient::new(DaemonEndpoint::discover(&home)?);
+    let health = second_client.health()?;
+    assert!(health
+        .capabilities
+        .reply_attribution_contracts
+        .iter()
+        .any(|contract| contract == REPLY_ATTRIBUTION_CONTRACT));
+    let shown = second_client.resolve_reply_attribution(&json!({ "reference": reference }))?;
+    assert!(shown.verified, "{shown:?}");
+    assert_eq!(shown.label, PresentationLabel::DirectQuotation);
+    assert_eq!(shown.speaker.as_deref(), Some("nova"));
+    assert!(shown.can_continue, "{shown:?}");
+
+    // A copied citation pointing at different text, a mismatched author and a
+    // mismatched parent are each refused verified status.
+    let mut other_text = reference.clone();
+    other_text["contentDigest"] = json!("0".repeat(64));
+    let mut other_author = reference.clone();
+    other_author["author"]["familiarId"] = json!("sage");
+    let mut other_parent = reference.clone();
+    other_parent["request"] = if reference["request"]["kind"] == "launch" {
+        json!({ "kind": "input", "eventId": "no-such-request", "digest": "0".repeat(64) })
+    } else {
+        json!({ "kind": "launch" })
+    };
+    for (forged, reason) in [
+        (other_text, "content_mismatch"),
+        (other_author, "author_mismatch"),
+        (other_parent, "request_mismatch"),
+    ] {
+        let shown = second_client.resolve_reply_attribution(&json!({ "reference": forged }))?;
+        assert!(!shown.verified, "{reason}: {shown:?}");
+        assert_eq!(shown.speaker, None, "{reason}");
+        assert!(!shown.can_continue, "{reason}");
+        assert_eq!(shown.reasons, vec![reason.to_owned()]);
+    }
+
+    // An action the reply claims, supported only by the message, is not
+    // verified. The statement itself still is.
+    let shown = second_client
+        .resolve_reply_attribution(&json!({ "reference": reference, "action": {} }))?;
+    assert!(shown.verified);
+    assert_eq!(shown.action_verified, Some(false));
+    let shown = second_client.resolve_reply_attribution(
+        &json!({ "reference": reference, "action": { "receiptEventId": reply } }),
+    )?;
+    assert_eq!(shown.action_verified, Some(false));
+
+    // Client two replies. The same familiar answers in the same conversation.
+    let continued = second_client.request_json_until(
+        "POST",
+        "/api/v1/attribution/continue",
+        Some(&json!({ "reference": reference, "prompt": "and the next one?" })),
+        Instant::now() + Duration::from_secs(120),
+    )?;
+    let body: Value = serde_json::from_slice(&continued.body)?;
+    assert_eq!(continued.status, 201, "{body}");
+    assert_eq!(body["conversation"], "resume", "{body}");
+    assert_eq!(body["conversationId"], NATIVE);
+    assert_eq!(body["author"], reference["author"]);
+    let second_session = body["session"]["id"]
+        .as_str()
+        .context("continued session")?;
+    assert_ne!(second_session, first_session);
+    let argv = fs::read_to_string(root.join("argv"))?;
+    let argv: Vec<_> = argv.lines().collect();
+    assert!(
+        argv.windows(2).any(|pair| pair == ["--resume", NATIVE]),
+        "{argv:?}"
+    );
+
+    // Client one opens the new reply and finds the same conversation and
+    // author, with the cited exchange still available.
+    let next_reply = wait_for_session_event(&home, second_session, "output")?;
+    let (status, next) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/attribution/replies/{next_reply}"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["state"], "verified", "{next}");
+    assert_eq!(next["reference"]["conversationId"], NATIVE);
+    assert_eq!(next["reference"]["author"], reference["author"]);
+    let (status, original) = json_request(
+        &home,
+        "POST",
+        "/api/v1/attribution/resolve",
+        Some(&json!({ "reference": reference })),
+    )?;
+    assert_eq!(status, 200, "{original}");
+    assert_eq!(original["state"], "verified", "{original}");
+    assert!(
+        original["reply"]["payload"]["data"]
+            .as_str()
+            .is_some_and(|text| text.contains("the tide turns at nine")),
+        "{original}"
+    );
+
+    assert_success(
+        "attribution daemon stop",
+        &run_coven(&coven, &home, &path, &["daemon", "stop"])?,
+    );
+    Ok(())
+}
+
+fn tcp_http_request(
+    address: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> anyhow::Result<(u16, String)> {
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.write_all(request.as_bytes())?;
+    match stream.shutdown(Shutdown::Write) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotConnected => return Err(error.into()),
+        _ => {}
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid HTTP response: {response}"))?;
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+/// Conformance for `coven.reply_attribution.v1`: revoked access. The only
+/// access basis the daemon has is the owner-local transport, so a caller
+/// that no longer holds it is the revoked case. A reference that resolved a
+/// moment ago must then be indistinguishable from one that never existed,
+/// for open and for reply, and nothing may be delivered or started.
+#[test]
+fn reply_attribution_conformance_access_that_no_longer_holds_reveals_nothing() -> anyhow::Result<()>
+{
+    const NATIVE: &str = "0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, NATIVE)?;
+    let coven = coven_bin();
+    let reservation = TcpListener::bind("127.0.0.1:0")?;
+    let address = reservation.local_addr()?.to_string();
+    drop(reservation);
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: path.clone(),
+    };
+    let mut daemon = ChildGuard::spawn(
+        Command::new(&coven)
+            .args(["daemon", "serve", "--tcp", &address])
+            .env("COVEN_HOME", &home)
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )?;
+    wait_for_daemon_health(&home)?;
+
+    // With access: the owner asks, cites and opens the reply.
+    let (status, turn) = json_request(
+        &home,
+        "POST",
+        "/api/v1/main-session/turn",
+        Some(&json!({
+            "prompt": "when does the tide turn?",
+            "projectRoot": root.join("project"),
+            "harness": "claude",
+        })),
+    )?;
+    assert_eq!(status, 201, "{turn}");
+    let session = turn["session"]["id"].as_str().context("session id")?;
+    let reply = wait_for_session_event(&home, session, "output")?;
+    let mint_path = format!("/api/v1/attribution/replies/{reply}");
+    let (status, minted) = json_request(&home, "GET", &mint_path, None)?;
+    assert_eq!(status, 200, "{minted}");
+    let reference = minted["reference"].clone();
+    let held = json!({ "reference": reference });
+    let (status, opened) = json_request(&home, "POST", "/api/v1/attribution/resolve", Some(&held))?;
+    assert_eq!((status, &opened["state"]), (200, &json!("verified")));
+
+    // What the daemon says about a reference that never existed.
+    let mut never = reference.clone();
+    never["replyEventId"] = json!("00000000-0000-4000-8000-000000000000");
+    let never = json!({ "reference": never });
+    let (status, unknown) = unix_http_request(
+        &home,
+        "POST",
+        "/api/v1/attribution/resolve",
+        Some(&never.to_string()),
+    )?;
+    assert_eq!(status, 404);
+    assert!(unknown.contains("attribution_not_found"), "{unknown}");
+
+    // Without access: the same caller-held reference, on a transport the
+    // daemon does not treat as the owner. Every route gives that same answer.
+    let (status, health) = tcp_http_request(&address, "GET", "/api/v1/health", None)?;
+    assert_eq!(status, 200, "{health}");
+    let health: Value = serde_json::from_str(&health)?;
+    assert_eq!(
+        health["capabilities"]["replyAttributionContracts"],
+        json!([]),
+        "{health}"
+    );
+    let continuing = json!({ "reference": reference, "prompt": "and the next one?" });
+    for (method, route, body) in [
+        ("POST", "/api/v1/attribution/resolve", Some(&held)),
+        ("POST", "/api/v1/attribution/resolve", Some(&never)),
+        ("GET", mint_path.as_str(), None),
+        ("POST", "/api/v1/attribution/continue", Some(&continuing)),
+    ] {
+        let (status, refused) = tcp_http_request(&address, method, route, body)?;
+        assert_eq!(status, 404, "{method} {route}: {refused}");
+        assert_eq!(refused, unknown, "{method} {route}");
+        assert!(!refused.contains(NATIVE) && !refused.contains(session));
+    }
+
+    // The refused reply delivered nothing: the conversation still has the
+    // one session it started with, and no input reached it.
+    let (status, sessions) = json_request(&home, "GET", "/api/v1/sessions", None)?;
+    assert_eq!(status, 200, "{sessions}");
+    assert_eq!(sessions.as_array().map(Vec::len), Some(1), "{sessions}");
+    let (_, events) = unix_http_request(
+        &home,
+        "GET",
+        &format!("/api/v1/events?sessionId={session}"),
+        None,
+    )?;
+    assert!(!events.contains("and the next one?"), "{events}");
+
+    daemon.terminate()?;
+    Ok(())
+}
+
 #[test]
 fn daemon_start_names_a_coven_home_too_long_for_its_socket() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
