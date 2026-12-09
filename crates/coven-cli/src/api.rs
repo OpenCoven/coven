@@ -7280,6 +7280,9 @@ fn familiar_audit_response(
     )
 }
 
+// `proposal_outcome_unresolved` is accepted too, in
+// `validate_ward_audit_event_tag`: its name comes from coven-threads-core,
+// whose `tag()` is not a const fn, so it cannot be listed here.
 pub(crate) const WARD_AUDIT_EVENT_TAGS: &[&str] = &[
     "proposal_submitted",
     "proposal_window_opened",
@@ -14775,10 +14778,13 @@ mod owner_close_outcome_unknown_route_tests {
     }
 
     #[test]
-    fn a_daemon_self_attestation_never_reaches_the_ledger() -> Result<()> {
+    fn the_ordinary_decision_writer_refuses_a_daemon_self_attestation() -> Result<()> {
         let (home, id) = home_with_window(true)?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
-        // The ordinary decision writer cannot write this event at all.
+        // The ordinary decision writer cannot write this event at all. This
+        // is Coven's refusal only: the store itself would accept a row whose
+        // owner fields a daemon filled in (Threads design record, section
+        // 3.3), so "never automatic" rests on the owner-socket proof.
         let error = append_proposal_decision_audit(
             &conn,
             ProposalDecisionAudit {
@@ -15037,15 +15043,20 @@ mod owner_close_outcome_unknown_route_tests {
         let (home, id) = home_with_window(false)?;
         let quarantine = home.path().join("pending").join("quarantine");
         fs::create_dir_all(&quarantine)?;
-        fs::write(
-            quarantine.join(format!(
-                "{id}.json.approve.deciding.interrupted.{}",
-                Uuid::new_v4()
-            )),
-            br#"{"decisionState":{"phase":"applying"}}"#,
-        )?;
+        let sidecar = quarantine.join(format!(
+            "{id}.json.approve.deciding.interrupted.{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_bytes: &[u8] = br#"{"decisionState":{"phase":"applying"}}"#;
+        fs::write(&sidecar, sidecar_bytes)?;
         let (status, body) = close(home.path(), &id, RATIONALE)?;
         assert_eq!(status, 200, "{body}");
+        // The close attests; it preserves the evidence it attests about
+        // (#1951 review M4), on the first command and on a repeat.
+        let (repeat, repeat_body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!(repeat, 200, "{repeat_body}");
+        assert_eq!(fs::read(&sidecar)?, sidecar_bytes);
+        assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
         let detail: Value = serde_json::from_str(
             rows(home.path(), &id)?
                 .last()
@@ -15121,6 +15132,38 @@ mod owner_close_outcome_unknown_route_tests {
         )?;
         assert_eq!(detail["attestation"]["eligibility"], "pre_marker_history");
         assert_eq!(detail["attestation"]["apply_intent_present"], false);
+        Ok(())
+    }
+
+    /// The boundary itself (#1951 review nit 7). The marker is the highest
+    /// audit id the store held when it was written, so a receipt with exactly
+    /// that id is pre-marker history, and the next id is option A's.
+    #[test]
+    fn the_marker_boundary_is_inclusive_for_the_owner_close() -> Result<()> {
+        for (offset, expected) in [(0_i64, 200_u16), (-1, 409)] {
+            let (home, id) = home_with_window(false)?;
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+            let submission: i64 = conn.query_row(
+                "SELECT id FROM ward_audit
+                 WHERE proposal_id = ?1 AND event_type = 'proposal_submitted'",
+                [&id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE store_meta SET value = ?1 WHERE key = 'threads_window_durability_v1'",
+                [(submission + offset).to_string()],
+            )?;
+
+            let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+            assert_eq!(status, expected, "marker = submission {offset:+}: {body}");
+            if expected == 200 {
+                assert_eq!(closes(home.path(), &id)?, 1);
+            } else {
+                assert_eq!(body["why"], "close-outcome-unknown-not-eligible", "{body}");
+                assert_eq!(closes(home.path(), &id)?, 0);
+            }
+        }
         Ok(())
     }
 }

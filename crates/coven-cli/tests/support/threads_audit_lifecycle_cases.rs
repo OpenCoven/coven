@@ -203,9 +203,9 @@ fn open(fixture: &mut ThreadsFixture, capability: &str) -> Result<(String, PathB
     tick_scheduler(fixture, capability)?;
     let (submitted, opened, terminals): (i64, i64, i64) = fixture.store()?.query_row(
         "SELECT SUM(event_type='proposal_submitted'), SUM(event_type='proposal_window_opened'),
-                SUM(event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed'))
+                SUM(event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed',?2))
          FROM ward_audit WHERE proposal_id=?1",
-        [&id],
+        [id.as_str(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     anyhow::ensure!(
@@ -598,6 +598,17 @@ fn intent_rows(fixture: &ThreadsFixture, id: &str) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// Every file kept for one proposal under `pending/`, quarantine included,
+/// by name, size and digest. The owner close attests about this evidence and
+/// must leave it where it is (#1951 review M4).
+fn retained_artifacts(fixture: &ThreadsFixture, id: &str) -> Result<Vec<String>> {
+    Ok(inventory(&fixture.coven_home.join("pending"))?
+        .lines()
+        .filter(|line| line.contains(id))
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Keep an inspectable copy of the ephemeral store next to the evidence.
 fn retain_store(fixture: &ThreadsFixture, label: &str) -> Result<PathBuf> {
     fs::create_dir_all(&fixture.artifact_dir)?;
@@ -727,6 +738,15 @@ fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<
                 write_evidence(fixture, "owner-close-non-owner", &json!({"transport": "tcp", "http_status": code}))?;
             }
             anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.is_empty(), "a refused request wrote");
+            let artifacts_before = retained_artifacts(fixture, &id)?;
+            if !partial {
+                // The interrupted claim was quarantined at restart, so the
+                // comparisons below have something to lose.
+                anyhow::ensure!(
+                    artifacts_before.iter().any(|line| line.starts_with("quarantine/")),
+                    "no quarantined artifact to preserve: {artifacts_before:?}"
+                );
+            }
 
             // Two concurrent owner commands: one close.
             let requests = (0..2)
@@ -758,6 +778,10 @@ fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<
                 fs::read(fixture.workspace.join(FORMAT_PATH))? == target_before,
                 "the owner close touched the target"
             );
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "the owner close moved or changed a retained artifact"
+            );
             let closed_state = state(fixture)?;
 
             // A repeat, a restart and further scheduler passes add nothing.
@@ -768,6 +792,10 @@ fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<
             );
             let other = owner_close_outcome_unknown(fixture, &id, &json!({"rationale": "another request"}))?;
             anyhow::ensure!(other.status == 409, "{other:?}");
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "a repeated owner close moved or changed a retained artifact"
+            );
             fixture.restart_daemon()?;
             tick_scheduler(fixture, capability)?;
             tick_scheduler(fixture, capability)?;
@@ -779,6 +807,10 @@ fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<
             anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.len() == 1);
             anyhow::ensure!(intent_rows(fixture, &id)? == intents_before);
             anyhow::ensure!(fs::read(fixture.workspace.join(FORMAT_PATH))? == target_before);
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "a restart after the owner close moved or changed a retained artifact"
+            );
             let census_after = census(fixture, &id, "owner-closed", "typed_terminal_recorded")?;
             anyhow::ensure!(
                 census_after["closeReason"]
@@ -808,6 +840,139 @@ fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<
         })?;
     }
     Ok(())
+}
+
+// #1951 review M6: every journey above starts from a store this daemon
+// created. Here the held interrupted apply is real, and the store is then put
+// back into the exact v0.2.0 shape with Threads' own rollback before the
+// daemon opens it again. That models a store left by the previous daemon; a
+// run against a separately built previous binary is the review's probe P1.
+#[test]
+fn audit_lifecycle_owner_closes_a_held_window_after_a_v020_store_upgrade() -> Result<()> {
+    run_lifecycle_journey(
+        "audit-lifecycle-owner-close-upgraded-store",
+        |fixture, capability| {
+            let id = held_interrupted_apply(fixture, capability, false)?;
+            let rows_before = all_audit_columns(fixture)?;
+            let replay_before = state(fixture)?["window_replay_copies"].clone();
+            let artifacts_before = retained_artifacts(fixture, &id)?;
+            let intents_before = intent_rows(fixture, &id)?;
+            let target_before = fs::read(fixture.workspace.join(FORMAT_PATH))?;
+            anyhow::ensure!(intents_before.len() == 1);
+
+            fixture.stop_daemon()?;
+            let schema_state = |fixture: &ThreadsFixture| -> Result<String> {
+                Ok(fixture.store()?.query_row(
+                    coven_threads_core::WARD_AUDIT_SCHEMA_STATE_SQL,
+                    [],
+                    |row| row.get(0),
+                )?)
+            };
+            anyhow::ensure!(
+                schema_state(fixture)? == coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030
+            );
+            {
+                // The rollback rebuilds ward_audit, which a replay copy may
+                // reference, so it runs as the migrations do: foreign keys
+                // off around its own transaction.
+                let conn = fixture.store()?;
+                conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+                conn.execute_batch(coven_threads_core::WARD_AUDIT_ROLLBACK_V030_SQL)?;
+                conn.execute_batch("PRAGMA foreign_keys = ON")?;
+            }
+            anyhow::ensure!(
+                schema_state(fixture)? == coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+                "the rollback did not leave an exact v0.2.0 store"
+            );
+            let rolled_back: i64 =
+                fixture
+                    .store()?
+                    .query_row("SELECT COUNT(*) FROM ward_audit", [], |row| row.get(0))?;
+            anyhow::ensure!(usize::try_from(rolled_back)? == rows_before.len());
+            let v020_store = retain_store(fixture, "owner-close-upgrade-v020")?;
+
+            // The daemon opens the v0.2.0 store and upgrades it in place.
+            fixture.start_daemon()?;
+            anyhow::ensure!(
+                schema_state(fixture)? == coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+                "the daemon did not upgrade the store"
+            );
+            anyhow::ensure!(
+                all_audit_columns(fixture)? == rows_before,
+                "the upgrade changed a ledger row"
+            );
+            anyhow::ensure!(
+                state(fixture)?["window_replay_copies"] == replay_before,
+                "the upgrade changed a replay copy"
+            );
+            let violations: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(violations == 0, "{violations} foreign-key violations after upgrade");
+
+            // Still held, and still only the owner can end it.
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(
+                outcome_unknown_rows(fixture, &id)?.is_empty(),
+                "an outcome-unknown close appeared without the owner command"
+            );
+            census(fixture, &id, "owner-close-upgraded-held", "unprovable_apply")?;
+
+            let closed =
+                owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+            anyhow::ensure!(
+                closed.status == 200 && closed.body["idempotent"] == false,
+                "{closed:?}"
+            );
+            let repeat =
+                owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+            anyhow::ensure!(
+                repeat.status == 200
+                    && repeat.body["idempotent"] == true
+                    && repeat.body["auditId"] == closed.body["auditId"],
+                "{repeat:?}"
+            );
+            fixture.restart_daemon()?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.len() == 1);
+            let rows_after = all_audit_columns(fixture)?;
+            anyhow::ensure!(
+                rows_after.len() == rows_before.len() + 1
+                    && rows_after[..rows_before.len()] == rows_before[..],
+                "the close changed an earlier ledger row"
+            );
+            anyhow::ensure!(intent_rows(fixture, &id)? == intents_before);
+            anyhow::ensure!(fs::read(fixture.workspace.join(FORMAT_PATH))? == target_before);
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "the upgrade or the close moved or changed a retained artifact"
+            );
+            let census_after =
+                census(fixture, &id, "owner-close-upgraded-closed", "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                census_after["closeReason"]
+                    == json!(coven_threads_core::WindowCloseReason::RecoveryUnresolved.tag()),
+                "{census_after}"
+            );
+            write_evidence(
+                fixture,
+                "owner-close-upgraded-store",
+                &json!({
+                    "provenance": "real_interrupted_apply_then_threads_rollback_to_exact_v020_then_daemon_upgrade",
+                    "v020_store": v020_store.file_name().map(|name| name.to_string_lossy().into_owned()),
+                    "rows_before_rollback": rows_before.len(),
+                    "close": closed.body,
+                    "repeat": repeat.body,
+                    "close_rows": outcome_unknown_rows(fixture, &id)?,
+                    "state": state(fixture)?,
+                }),
+            )?;
+            Ok(())
+        },
+    )
 }
 
 #[test]

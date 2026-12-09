@@ -47,8 +47,8 @@ fn retired_corpus_recovery_workers_contend_without_duplicate_apply() -> Result<(
                     assert_corpus_bytes(fixture, case, "before")?;
                     let terminals: i64 = fixture.store()?.query_row(
                         "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
-                         AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
-                        [id],
+                         AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
+                        [id, coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
                         |row| row.get(0),
                     )?;
                     anyhow::ensure!(terminals == 0, "paused recovery already terminalized");
