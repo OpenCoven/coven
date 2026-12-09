@@ -741,9 +741,12 @@ fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<
             let artifacts_before = retained_artifacts(fixture, &id)?;
             if !partial {
                 // The interrupted claim was quarantined at restart, so the
-                // comparisons below have something to lose.
+                // comparisons below have something to lose. The inventory
+                // prints native separators, so compare path components.
                 anyhow::ensure!(
-                    artifacts_before.iter().any(|line| line.starts_with("quarantine/")),
+                    artifacts_before
+                        .iter()
+                        .any(|line| Path::new(line).starts_with("quarantine")),
                     "no quarantined artifact to preserve: {artifacts_before:?}"
                 );
             }
