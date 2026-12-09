@@ -422,6 +422,75 @@ fn mint(coven_home: &Path, event_id: &str) -> Result<ApiResponse> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ResolveRequest {
     reference: Reference,
+    /// Present when the client wants to show the reply as an action that was
+    /// carried out, not only as a statement.
+    #[serde(default)]
+    action: Option<ActionClaim>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActionClaim {
+    /// The daemon-written execution record that backs the claim.
+    #[serde(default)]
+    receipt_event_id: Option<String>,
+}
+
+/// Decide whether an action claim is backed by an execution receipt. The
+/// only receipts are the daemon's own `exit` and `kill` records of the same
+/// session: they name the executor (the session's author binding) and the
+/// result the daemon observed. A message that says something was done is
+/// never a receipt, whoever wrote it.
+fn resolve_action(
+    conn: &Connection,
+    resolution: &Resolution,
+    claim: &ActionClaim,
+) -> Result<Value> {
+    let unverified =
+        |reason: &'static str| Ok(json!({ "state": "unverified", "reasons": [reason] }));
+    let (State::Verified, Some(evidence)) = (resolution.state, resolution.evidence.as_ref()) else {
+        return unverified("reply_not_verified");
+    };
+    let Some(receipt_id) = claim.receipt_event_id.as_deref() else {
+        return unverified("receipt_required");
+    };
+    let record = reply_attribution::get_event_attribution(conn, receipt_id)?;
+    let event = load_event(conn, receipt_id)?;
+    let Some(record) = record else {
+        return unverified(if event.is_some() {
+            "receipt_unverifiable"
+        } else {
+            "receipt_not_found"
+        });
+    };
+    if record.role != EventRole::Receipt {
+        return unverified("not_an_execution_record");
+    }
+    if record.session_id != resolution.session_id {
+        return unverified("receipt_session_mismatch");
+    }
+    let Some(event) = event else {
+        return unverified("receipt_unavailable");
+    };
+    if reply_attribution::content_digest(&event.payload_json) != record.content_digest {
+        return unverified("receipt_content_changed");
+    }
+    let Some(stored) = store::get_event_by_seq(conn, &event.session_id, event.seq)? else {
+        return unverified("receipt_unavailable");
+    };
+    let observed = serde_json::from_str::<Value>(&stored.payload_json)
+        .unwrap_or(Value::String(stored.payload_json));
+    Ok(json!({
+        "state": "verified",
+        "reasons": [],
+        "executor": evidence.author,
+        "observedResult": observed,
+        "receipt": {
+            "eventId": stored.id,
+            "kind": stored.kind,
+            "digest": record.content_digest,
+        },
+    }))
 }
 
 fn parse_body<T: for<'de> Deserialize<'de>>(body: Option<&str>) -> std::result::Result<T, String> {
@@ -447,7 +516,11 @@ fn resolve(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
     let Some(resolution) = resolve_reference(&conn, &request.reference)? else {
         return not_found();
     };
-    json_response(200, &resolution_json(&conn, &resolution)?)
+    let mut body = resolution_json(&conn, &resolution)?;
+    if let Some(claim) = request.action.as_ref() {
+        body["action"] = resolve_action(&conn, &resolution, claim)?;
+    }
+    json_response(200, &body)
 }
 
 /// The one answer for a continuation the daemon will not perform. Nothing
@@ -1132,6 +1205,173 @@ mod tests {
             body["continuation"],
             json!({ "eligible": false, "reason": "not_verified" })
         );
+    }
+
+    // --- actions -----------------------------------------------------------
+
+    fn resolved_action(home: &Home, reference: &Value, action: Value) -> Value {
+        let (status, body) = call(
+            home,
+            OWNER,
+            "POST",
+            "/api/v1/attribution/resolve",
+            Some(&json!({ "reference": reference, "action": action })),
+        );
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    #[test]
+    fn an_action_is_verified_only_with_the_daemons_own_execution_record() {
+        let home = home();
+        add(
+            &home,
+            "exit-1",
+            "s-1",
+            "exit",
+            r#"{"status":"completed","exitCode":0}"#,
+        );
+        let reference = minted(&home, "reply-2")["reference"].clone();
+
+        let body = resolved_action(&home, &reference, json!({ "receiptEventId": "exit-1" }));
+        assert_eq!(body["state"], "verified");
+        let action = &body["action"];
+        assert_eq!(action["state"], "verified", "{body}");
+        assert_eq!(action["reasons"], json!([]));
+        assert_eq!(action["executor"], body["author"]);
+        assert_eq!(action["executor"]["familiarId"], "nova");
+        assert_eq!(
+            action["observedResult"],
+            json!({ "status": "completed", "exitCode": 0 })
+        );
+        assert_eq!(action["receipt"]["eventId"], "exit-1");
+        assert_eq!(action["receipt"]["kind"], "exit");
+        assert_eq!(action["receipt"]["digest"].as_str().map(str::len), Some(64));
+
+        // Without an action claim the answer says nothing about actions.
+        assert_eq!(resolved(&home, &reference).get("action"), None);
+    }
+
+    #[test]
+    fn an_action_claim_supported_only_by_a_message_is_not_verified() {
+        let home = home();
+        add(
+            &home,
+            "done",
+            "s-1",
+            "output",
+            r#"{"data":"I deployed it. Receipt: ok"}"#,
+        );
+        let reference = minted(&home, "done")["reference"].clone();
+
+        // The message itself is attributed; the action it claims is not.
+        let no_receipt = resolved_action(&home, &reference, json!({}));
+        assert_eq!(no_receipt["state"], "verified");
+        assert_eq!(no_receipt["action"]["state"], "unverified");
+        assert_eq!(no_receipt["action"]["reasons"], json!(["receipt_required"]));
+        assert_eq!(no_receipt["action"].get("executor"), None);
+        assert_eq!(no_receipt["action"].get("observedResult"), None);
+
+        // Pointing at the message as its own receipt does not help.
+        let message = resolved_action(&home, &reference, json!({ "receiptEventId": "done" }));
+        assert_eq!(message["action"]["state"], "unverified");
+        assert_eq!(
+            message["action"]["reasons"],
+            json!(["not_an_execution_record"])
+        );
+    }
+
+    #[test]
+    fn a_receipt_that_does_not_match_the_reply_is_not_verified() {
+        let home = home();
+        add(
+            &home,
+            "exit-1",
+            "s-1",
+            "exit",
+            r#"{"status":"completed","exitCode":0}"#,
+        );
+        store::insert_session(&home.conn, &session("s-2", Some("conv-2"), "echo")).unwrap();
+        add(
+            &home,
+            "other-exit",
+            "s-2",
+            "exit",
+            r#"{"status":"completed","exitCode":0}"#,
+        );
+        home.conn
+            .execute(
+                "INSERT INTO events (id, session_id, kind, payload_json, created_at)
+                 VALUES ('old-exit', 's-1', 'exit', '{\"status\":\"completed\"}', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let reference = minted(&home, "reply-2")["reference"].clone();
+        let reasons = |receipt: &str, reference: &Value| {
+            resolved_action(&home, reference, json!({ "receiptEventId": receipt }))["action"]
+                ["reasons"]
+                .clone()
+        };
+
+        assert_eq!(
+            reasons("other-exit", &reference),
+            json!(["receipt_session_mismatch"])
+        );
+        assert_eq!(
+            reasons("no-such-event", &reference),
+            json!(["receipt_not_found"])
+        );
+        assert_eq!(
+            reasons("old-exit", &reference),
+            json!(["receipt_unverifiable"])
+        );
+
+        // A good receipt cannot rescue a reply that is not verified.
+        let mut forged = reference.clone();
+        forged["contentDigest"] = json!("0".repeat(64));
+        assert_eq!(reasons("exit-1", &forged), json!(["reply_not_verified"]));
+
+        // A receipt rewritten after the fact is not a receipt.
+        home.conn
+            .execute(
+                "UPDATE events SET payload_json = '{\"status\":\"completed\",\"exitCode\":0,\"note\":\"x\"}'
+                 WHERE id = 'exit-1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            reasons("exit-1", &reference),
+            json!(["receipt_content_changed"])
+        );
+    }
+
+    #[test]
+    fn the_exit_the_event_writer_records_is_a_usable_receipt() {
+        let home = home();
+        let writer =
+            crate::event_writer::EventWriter::start(home.dir.path().to_path_buf()).unwrap();
+        writer
+            .record_exit(
+                "s-1",
+                crate::pty_runner::PtyRunResult {
+                    status: "completed",
+                    exit_code: Some(0),
+                },
+            )
+            .unwrap();
+        let exit_id: String = home
+            .conn
+            .query_row(
+                "SELECT id FROM events WHERE session_id = 's-1' AND kind = 'exit'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let reference = minted(&home, "reply-2")["reference"].clone();
+
+        let body = resolved_action(&home, &reference, json!({ "receiptEventId": exit_id }));
+        assert_eq!(body["action"]["state"], "verified", "{body}");
+        assert_eq!(body["action"]["observedResult"]["exitCode"], 0);
     }
 
     // --- continue by reference -------------------------------------------
