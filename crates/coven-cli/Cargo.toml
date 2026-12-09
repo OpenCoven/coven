@@ -73,7 +73,7 @@ coven-runtime-spec = { git = "https://github.com/OpenCoven/coven-runtimes", tag 
 # owner-attested outcome-unknown close and ward_audit `current_v030`
 # (coven-threads#144). It is not a release. Before this branch can merge, it
 # must move to the reviewed, tagged 0.3.0 revision (Val's release decision).
-coven-threads-core = { git = "https://github.com/OpenCoven/coven-threads", rev = "c3b7debfc206d3b222e37ed40b6c62e4bca3667a", version = "0.3.0" }
+coven-threads-core = { git = "https://github.com/OpenCoven/coven-threads", rev = "9484d5b65e1fbac695c293858e10635521fe819f", version = "0.3.0" }
 # The Familiar Contract's own `familiar.embodiment_binding.v1` verifier, owned
 # and vector-tested in the contract repository (Runtime Authority Decision 2).
 # Pinned by revision: the crate embeds the contract's schemas and is never
