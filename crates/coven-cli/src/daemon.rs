@@ -9518,6 +9518,84 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn contended_start_waiter_rechecks_identity_after_holder_releases_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = canonical_lifecycle_home(temp.path())?;
+        let holder = acquire_daemon_lifecycle_lock(&home)?;
+        let stop = FakeStopController {
+            pid_alive: true,
+            exited_after_signal: false,
+            signal_error: None,
+            verified_daemon: true,
+            signaled: std::sync::Arc::default(),
+        };
+        let start = FakeStartController {
+            started: std::sync::Arc::default(),
+            running_after_start: true,
+        };
+        let ensure = |deadline| {
+            ensure_background_server_with_controllers_until(
+                &home,
+                Path::new("/unused/coven"),
+                "fixture".to_owned(),
+                &stop,
+                &start,
+                deadline,
+            )
+        };
+        let first = ensure(LifecycleOperation::Start.deadline()?)?;
+        let second = std::thread::scope(|scope| -> Result<DaemonStatus> {
+            let (attempted, received) = std::sync::mpsc::channel();
+            let home = &home;
+            let waiter = scope.spawn(move || -> Result<DaemonStatus> {
+                // Independent open; prove contention before the holder may release.
+                let deadline = LifecycleOperation::Start.deadline()?;
+                let file = crate::state_lock::open_lock_file(&daemon_lifecycle_lock_path(home))?;
+                let err = file.try_lock_exclusive().expect_err("holder must own lock");
+                assert!(crate::state_lock::is_lock_contended(&err));
+                drop(file);
+                attempted.send(())?;
+                let _lock = acquire_daemon_lifecycle_lock_until(home, deadline)?;
+                ensure(deadline)
+            });
+            received.recv()?;
+            drop(holder);
+            waiter.join().expect("waiter panicked")
+        })?;
+        assert_eq!(first, second);
+        assert_eq!(*start.started.lock().unwrap(), 1);
+        assert_eq!(*stop.signaled.lock().unwrap(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_waiter_on_one_profile_does_not_block_another_profile() -> Result<()> {
+        let busy = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let _holder = acquire_daemon_lifecycle_lock(busy.path())?;
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| -> Result<()> {
+                    let expired = LifecycleDeadline::from_instant(Instant::now());
+                    let result = acquire_daemon_lifecycle_lock_until(busy.path(), expired);
+                    let err = result.err().expect("busy lock at expired deadline");
+                    assert!(err
+                        .to_string()
+                        .contains("waiting for Coven daemon lifecycle lock"));
+                    let _independent = acquire_daemon_lifecycle_lock_until(
+                        other.path(),
+                        LifecycleOperation::Status.deadline()?,
+                    )?;
+                    Ok(())
+                })
+                .join()
+                .expect("waiter panicked")
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn duplicate_daemon_candidate_rejects_threads_but_accepts_processes() {
         use std::ffi::OsString;
         use sysinfo::ThreadKind;
