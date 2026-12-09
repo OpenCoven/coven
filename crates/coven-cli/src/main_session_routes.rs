@@ -281,6 +281,41 @@ pub(crate) fn turn(
     runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
 ) -> Result<ApiResponse> {
+    turn_inner(coven_home, body, runtime, authority, None)
+}
+
+/// What a continuation by reply reference is bound to (coven#1962). A bound
+/// turn reaches the cited conversation and its familiar or reaches nothing:
+/// it never creates a pointer, never starts a conversation without history,
+/// and never rotates a stale conversation into a fresh one.
+pub(crate) struct BoundContinuation<'a> {
+    pub(crate) conversation_id: &'a str,
+    pub(crate) familiar_id: Option<&'a str>,
+    pub(crate) harness: &'a str,
+}
+
+/// Deliver `prompt` to the Home conversation held by `scope`, only if it is
+/// still the conversation `bound` names. Every refusal is a
+/// `409 continuation_unavailable` and leaves the pointer as it was.
+pub(crate) fn continue_bound_turn(
+    coven_home: &Path,
+    scope: &str,
+    prompt: &str,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+    bound: &BoundContinuation<'_>,
+) -> Result<ApiResponse> {
+    let body = json!({ "scope": scope, "prompt": prompt }).to_string();
+    turn_inner(coven_home, Some(&body), runtime, authority, Some(bound))
+}
+
+fn turn_inner(
+    coven_home: &Path,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+    bound: Option<&BoundContinuation<'_>>,
+) -> Result<ApiResponse> {
     let payload = match parse_optional_body(body) {
         Ok(payload) => payload,
         Err(error) => return invalid_request(error),
@@ -317,6 +352,26 @@ pub(crate) fn turn(
     let _scope_gate = ScopeGate::acquire(coven_home, &scope)?;
     let mut conn = store::open_store(&store_path(coven_home))?;
     let existing = main_session::get_main_session(&conn, &scope)?;
+    if let Some(bound) = bound {
+        // Checked under the scope gate, so a reset cannot slip in between
+        // this comparison and the delivery below.
+        let reason = match existing.as_ref() {
+            Some(record) if record.conversation_id != bound.conversation_id => {
+                Some("conversation_superseded")
+            }
+            Some(record)
+                if record.familiar_id.as_deref() != bound.familiar_id
+                    || record.harness != bound.harness =>
+            {
+                Some("familiar_changed")
+            }
+            Some(_) => None,
+            None => Some("conversation_superseded"),
+        };
+        if let Some(reason) = reason {
+            return crate::reply_attribution_routes::continuation_unavailable(reason, None);
+        }
+    }
     // Validate before pointer creation or input delivery. Existing settings own
     // the scope; a request cannot redirect attachment resolution to another root.
     let attachment_root = existing
@@ -456,6 +511,12 @@ pub(crate) fn turn(
     } else {
         "init"
     };
+    if bound.is_some() && conversation_mode != "resume" {
+        return crate::reply_attribution_routes::continuation_unavailable(
+            "conversation_not_resumable",
+            None,
+        );
+    }
     let launch_mode = if harness_supports_stream_mode(&record.harness) {
         "stream"
     } else {
@@ -580,6 +641,16 @@ pub(crate) fn turn(
                 None,
                 &current_timestamp(),
             )?;
+            if bound.is_some() {
+                // The harness no longer knows the cited conversation. Say so
+                // and stop: an unbound turn would rotate to a fresh
+                // conversation here, which is exactly the silent new exchange
+                // a continuation by reference must not start.
+                return crate::reply_attribution_routes::continuation_unavailable(
+                    "conversation_not_resumable",
+                    None,
+                );
+            }
             if conversation_mode != "resume" {
                 return api_error(502, "main_session_start_failed",
                 "The harness rejected a fresh main-session conversation; no further retry was attempted.",

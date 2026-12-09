@@ -126,6 +126,7 @@ struct Resolution {
 }
 
 struct Evidence {
+    role: EventRole,
     conversation_id: Option<String>,
     author: AuthorBinding,
     request: RequestRef,
@@ -197,6 +198,7 @@ fn evidence_for(
     let session = store::get_session(conn, &attribution.session_id)?
         .context("attribution record outlived its session")?;
     let evidence = Evidence {
+        role: attribution.role,
         conversation_id: session.conversation_id.clone(),
         author: author_binding(&session)?,
         request: daemon_request(conn, attribution)?,
@@ -373,6 +375,129 @@ fn resolve(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
     json_response(200, &resolution_json(&conn, &resolution)?)
 }
 
+/// The one answer for a continuation the daemon will not perform. Nothing
+/// was delivered and nothing was started. Starting a new exchange is a
+/// separate request the client must choose to make.
+pub(crate) fn continuation_unavailable(
+    reason: &'static str,
+    state: Option<&'static str>,
+) -> Result<ApiResponse> {
+    let mut details = json!({
+        "reason": reason,
+        "startNew": { "requiresExplicitChoice": true },
+    });
+    if let Some(state) = state {
+        details["state"] = json!(state);
+    }
+    api_error(
+        409,
+        "continuation_unavailable",
+        "This exchange cannot be continued. Nothing was delivered and no new exchange was started.",
+        Some(details),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContinueRequest {
+    reference: Reference,
+    prompt: String,
+}
+
+/// Deliver a follow-up to the familiar and conversation a verified reference
+/// names: as input while the session is live, or by a resume launch of the
+/// Home conversation when it is not.
+fn continue_reply(
+    coven_home: &Path,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+) -> Result<ApiResponse> {
+    let request: ContinueRequest = match parse_body(body) {
+        Ok(request) => request,
+        Err(message) => return invalid_request(&message),
+    };
+    let prompt = request.prompt.trim();
+    if prompt.is_empty() {
+        return invalid_request("continue requires a non-empty string field `prompt`");
+    }
+    let conn = store::open_store(&store_path(coven_home))?;
+    let Some(resolution) = resolve_reference(&conn, &request.reference)? else {
+        return not_found();
+    };
+    let evidence = match (resolution.state, resolution.evidence.as_ref()) {
+        (State::Verified, Some(evidence)) => evidence,
+        (state, _) => return continuation_unavailable("not_verified", Some(state.as_str())),
+    };
+    if evidence.role != EventRole::Reply {
+        return continuation_unavailable("not_a_reply", None);
+    }
+    let Some(conversation_id) = evidence.conversation_id.as_deref() else {
+        return continuation_unavailable("isolated_session", None);
+    };
+    let session = store::get_session(&conn, &resolution.session_id)?
+        .context("a verified reference lost its session")?;
+    if session.archived_at.is_some() {
+        // Archived by the owner or by a Home reset: that exchange is closed,
+        // even if its process has not been reaped yet.
+        return continuation_unavailable("session_archived", None);
+    }
+    if session.execution_binding.is_some() {
+        // A bound session takes input only through its adopted-input route.
+        return continuation_unavailable("adopted_session", None);
+    }
+    let scope = crate::main_session::find_scope_by_conversation(&conn, conversation_id)?;
+    drop(conn);
+
+    let response = match scope {
+        Some(scope) => crate::main_session_routes::continue_bound_turn(
+            coven_home,
+            &scope,
+            prompt,
+            runtime,
+            authority,
+            &crate::main_session_routes::BoundContinuation {
+                conversation_id,
+                familiar_id: evidence.author.familiar_id.as_deref(),
+                harness: &evidence.author.harness,
+            },
+        )?,
+        None => {
+            let input = json!({ "data": prompt }).to_string();
+            let response =
+                crate::api::record_input(coven_home, &session.id, Some(&input), runtime)?;
+            if response.status == 409 && response.body.contains("session_not_live") {
+                return continuation_unavailable("session_not_live", None);
+            }
+            response
+        }
+    };
+    if !matches!(response.status, 201 | 202) {
+        return Ok(response);
+    }
+    let delivered: Value =
+        serde_json::from_str(&response.body).context("continuation returned a non-JSON body")?;
+    let session_id = delivered["session"]["id"]
+        .as_str()
+        .unwrap_or(session.id.as_str())
+        .to_string();
+    let conn = store::open_store(&store_path(coven_home))?;
+    let target =
+        store::get_session(&conn, &session_id)?.context("the continued session disappeared")?;
+    let mut body = json!({
+        "ok": true,
+        "contract": CONTRACT,
+        "mode": delivered.get("mode").cloned().unwrap_or(json!("input")),
+        "session": target,
+        "conversationId": target.conversation_id,
+        "author": author_binding(&target)?,
+    });
+    if let Some(conversation) = delivered.get("conversation") {
+        body["conversation"] = conversation.clone();
+    }
+    json_response(response.status, &body)
+}
+
 /// Entry for every `/attribution/*` request, already behind the API version
 /// gate. The access check comes first, before the body is parsed or the
 /// store is opened.
@@ -381,7 +506,7 @@ pub(crate) fn route(
     method: &str,
     path: &str,
     body: Option<&str>,
-    _runtime: &dyn SessionRuntime,
+    runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
 ) -> Result<ApiResponse> {
     if !authority.allows_reply_attribution() {
@@ -392,6 +517,7 @@ pub(crate) fn route(
             mint(coven_home, path.trim_start_matches(REPLIES_PREFIX))
         }
         ("POST", "/attribution/resolve") => resolve(coven_home, body),
+        ("POST", "/attribution/continue") => continue_reply(coven_home, body, runtime, authority),
         _ => api_error(404, "not_found", "Route not found.", None),
     }
 }
@@ -816,6 +942,368 @@ mod tests {
             body["error"]["details"]["supportedApiVersions"],
             json!(["v1"])
         );
+    }
+
+    // --- continue by reference -------------------------------------------
+
+    use crate::api::SessionLaunch;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    /// Stands in for the daemon's process table. A fresh one is a daemon that
+    /// just restarted: no session is live.
+    #[derive(Default)]
+    struct Runtime {
+        launches: RefCell<Vec<SessionLaunch>>,
+        inputs: RefCell<Vec<(String, String)>>,
+        startup_outcomes: RefCell<VecDeque<crate::main_session_start::StartupOutcome>>,
+    }
+
+    impl SessionRuntime for Runtime {
+        fn launch_session(&self, launch: &SessionLaunch) -> Result<()> {
+            self.launches.borrow_mut().push(launch.clone());
+            Ok(())
+        }
+
+        fn launch_main_session(
+            &self,
+            launch: &SessionLaunch,
+            _writer: Option<crate::maintenance_gate::WriterLease>,
+        ) -> Result<crate::main_session_start::StartupOutcome> {
+            self.launch_session(launch)?;
+            Ok(self
+                .startup_outcomes
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    crate::main_session_start::StartupOutcome::Ready(
+                        launch.conversation_id.clone().unwrap(),
+                    )
+                }))
+        }
+
+        fn live_session_accepts_turn(&self, session_id: &str) -> Result<Option<bool>> {
+            Ok(self
+                .launches
+                .borrow()
+                .iter()
+                .any(|launch| launch.id == session_id)
+                .then_some(true))
+        }
+
+        fn send_input(&self, session_id: &str, payload: &Value) -> Result<()> {
+            let data = payload["data"].as_str().unwrap_or_default().to_string();
+            self.inputs
+                .borrow_mut()
+                .push((session_id.to_string(), data));
+            Ok(())
+        }
+
+        fn kill_session(&self, _session_id: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Daemon {
+        home: Home,
+        root: String,
+    }
+
+    fn call_with(
+        daemon: &Daemon,
+        runtime: &Runtime,
+        authority: RequestAuthority,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let response = crate::api::handle_request_with_runtime_and_authority(
+            method,
+            path,
+            daemon.home.dir.path(),
+            None,
+            Some(&body.to_string()),
+            runtime,
+            authority,
+        )
+        .unwrap();
+        (
+            response.status,
+            serde_json::from_str(&response.body).unwrap(),
+        )
+    }
+
+    /// A Home conversation with one exchange, and the reference to its reply.
+    fn home_conversation(runtime: &Runtime) -> (Daemon, Value, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("project");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let root = root_dir
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(
+            dir.path().join("familiars.toml"),
+            "[[familiar]]\nid = \"nova\"\ndisplay_name = \"Nova\"\nrole = \"Lead\"\ndescription = \"Fronts Home.\"\n",
+        )
+        .unwrap();
+        let conn = store::open_store(&store_path(dir.path())).unwrap();
+        let daemon = Daemon {
+            home: Home { dir, conn },
+            root,
+        };
+        let (status, first) = call_with(
+            &daemon,
+            runtime,
+            OWNER,
+            "POST",
+            "/api/v1/main-session/turn",
+            json!({ "prompt": "what is the plan?", "projectRoot": daemon.root }),
+        );
+        assert_eq!(status, 201, "{first}");
+        let session_id = first["session"]["id"].as_str().unwrap().to_string();
+        add(
+            &daemon.home,
+            "home-reply",
+            &session_id,
+            "output",
+            r#"{"data":"ship on Friday"}"#,
+        );
+        let reference = minted(&daemon.home, "home-reply")["reference"].clone();
+        (daemon, first, reference)
+    }
+
+    fn continue_with(
+        daemon: &Daemon,
+        runtime: &Runtime,
+        authority: RequestAuthority,
+        reference: &Value,
+    ) -> (u16, Value) {
+        call_with(
+            daemon,
+            runtime,
+            authority,
+            "POST",
+            "/api/v1/attribution/continue",
+            json!({ "reference": reference, "prompt": "and after that?" }),
+        )
+    }
+
+    fn pointer(daemon: &Daemon) -> crate::main_session::MainSessionRecord {
+        crate::main_session::get_main_session(
+            &daemon.home.conn,
+            crate::main_session::INSTANCE_MAIN_SCOPE_KEY,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn assert_unavailable(response: &(u16, Value), reason: &str) {
+        let (status, body) = response;
+        assert_eq!(*status, 409, "{body}");
+        assert_eq!(body["error"]["code"], "continuation_unavailable", "{body}");
+        assert_eq!(body["error"]["details"]["reason"], reason, "{body}");
+        assert_eq!(
+            body["error"]["details"]["startNew"]["requiresExplicitChoice"], true,
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn continuing_a_live_conversation_pipes_the_prompt_to_the_same_session() {
+        let runtime = Runtime::default();
+        let (daemon, first, reference) = home_conversation(&runtime);
+
+        let (status, body) = continue_with(&daemon, &runtime, OWNER, &reference);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["mode"], "input");
+        assert_eq!(body["session"]["id"], first["session"]["id"]);
+        assert_eq!(body["conversationId"], reference["conversationId"]);
+        assert_eq!(body["author"], reference["author"]);
+        let inputs = runtime.inputs.borrow();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].0, first["session"]["id"].as_str().unwrap());
+        assert!(inputs[0].1.ends_with("and after that?"), "{inputs:?}");
+    }
+
+    #[test]
+    fn after_a_restart_the_same_conversation_resumes_with_the_same_familiar() {
+        let before = Runtime::default();
+        let (daemon, first, reference) = home_conversation(&before);
+        let after_restart = Runtime::default();
+
+        let (status, body) = continue_with(&daemon, &after_restart, OWNER, &reference);
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["mode"], "launched");
+        assert_eq!(body["conversation"], "resume");
+        assert_ne!(body["session"]["id"], first["session"]["id"]);
+        assert_eq!(
+            body["session"]["conversation_id"],
+            reference["conversationId"]
+        );
+        assert_eq!(body["session"]["familiar_id"], "nova");
+        assert_eq!(body["conversationId"], reference["conversationId"]);
+        assert_eq!(body["author"], reference["author"]);
+        assert_eq!(after_restart.launches.borrow().len(), 1);
+
+        // The cited exchange is still there, and still verified.
+        let cited = resolved(&daemon.home, &reference);
+        assert_eq!(cited["state"], "verified");
+        assert_eq!(cited["reply"]["payload"]["data"], "ship on Friday");
+    }
+
+    #[test]
+    fn a_stale_resume_is_reported_and_starts_no_new_exchange() {
+        let before = Runtime::default();
+        let (daemon, _first, reference) = home_conversation(&before);
+        let conversation = pointer(&daemon).conversation_id;
+        let after_restart = Runtime::default();
+        after_restart
+            .startup_outcomes
+            .borrow_mut()
+            .push_back(crate::main_session_start::StartupOutcome::Stale);
+
+        let response = continue_with(&daemon, &after_restart, OWNER, &reference);
+        assert_unavailable(&response, "conversation_not_resumable");
+        // One resume attempt, no silent retry as a fresh conversation, and
+        // the pointer still names the conversation that was cited.
+        assert_eq!(after_restart.launches.borrow().len(), 1);
+        assert_eq!(pointer(&daemon).conversation_id, conversation);
+
+        // Starting over is a separate request the client has to choose.
+        let (status, fresh) = call_with(
+            &daemon,
+            &after_restart,
+            OWNER,
+            "POST",
+            "/api/v1/main-session/reset",
+            json!({}),
+        );
+        assert_eq!(status, 200, "{fresh}");
+        assert_ne!(pointer(&daemon).conversation_id, conversation);
+    }
+
+    #[test]
+    fn a_conversation_that_was_reset_cannot_be_continued_by_an_old_reference() {
+        let runtime = Runtime::default();
+        let (daemon, _first, reference) = home_conversation(&runtime);
+        let (status, _) = call_with(
+            &daemon,
+            &runtime,
+            OWNER,
+            "POST",
+            "/api/v1/main-session/reset",
+            json!({}),
+        );
+        assert_eq!(status, 200);
+        let launches = runtime.launches.borrow().len();
+
+        let response = continue_with(&daemon, &runtime, OWNER, &reference);
+        assert_unavailable(&response, "session_archived");
+        assert_eq!(runtime.launches.borrow().len(), launches);
+        assert!(runtime.inputs.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_reference_that_is_not_verified_delivers_nothing() {
+        let runtime = Runtime::default();
+        let (daemon, _first, reference) = home_conversation(&runtime);
+        let mut forged = reference.clone();
+        forged["contentDigest"] = json!("0".repeat(64));
+
+        let response = continue_with(&daemon, &runtime, OWNER, &forged);
+        assert_unavailable(&response, "not_verified");
+        assert_eq!(response.1["error"]["details"]["state"], "unverified");
+        assert!(runtime.inputs.borrow().is_empty());
+        assert_eq!(
+            runtime.launches.borrow().len(),
+            1,
+            "only the first turn launched"
+        );
+    }
+
+    #[test]
+    fn a_refused_caller_cannot_continue_and_learns_nothing() {
+        let runtime = Runtime::default();
+        let (daemon, _first, reference) = home_conversation(&runtime);
+        let mut unknown = reference.clone();
+        unknown["replyEventId"] = json!("no-such-event");
+
+        let refused = continue_with(&daemon, &runtime, TCP, &reference);
+        let not_found = continue_with(&daemon, &runtime, OWNER, &unknown);
+        assert_eq!(refused.0, 404);
+        assert_eq!(refused.1["error"]["code"], "attribution_not_found");
+        assert_eq!(refused, not_found);
+        assert!(runtime.inputs.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_session_outside_home_continues_only_while_it_is_live() {
+        let runtime = Runtime::default();
+        let home = home();
+        let daemon = Daemon {
+            home,
+            root: String::new(),
+        };
+        let reference = minted(&daemon.home, "reply-2")["reference"].clone();
+
+        let (status, body) = continue_with(&daemon, &runtime, OWNER, &reference);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["session"]["id"], "s-1");
+        assert_eq!(runtime.inputs.borrow().len(), 1);
+
+        // After a restart nothing owns that process and nothing can resume it.
+        store::update_session_status(
+            &daemon.home.conn,
+            "s-1",
+            "failed",
+            None,
+            "2026-12-09T00:10:00Z",
+        )
+        .unwrap();
+        let response = continue_with(&daemon, &Runtime::default(), OWNER, &reference);
+        assert_unavailable(&response, "session_not_live");
+    }
+
+    #[test]
+    fn isolated_output_cannot_be_continued_as_a_conversation() {
+        let runtime = Runtime::default();
+        let home = home();
+        store::insert_session(&home.conn, &session("lone", None, "nova")).unwrap();
+        add(
+            &home,
+            "lone-reply",
+            "lone",
+            "output",
+            r#"{"data":"one-off"}"#,
+        );
+        let daemon = Daemon {
+            home,
+            root: String::new(),
+        };
+        let reference = minted(&daemon.home, "lone-reply")["reference"].clone();
+        assert_eq!(reference["conversationId"], Value::Null);
+
+        let response = continue_with(&daemon, &runtime, OWNER, &reference);
+        assert_unavailable(&response, "isolated_session");
+        assert!(runtime.inputs.borrow().is_empty());
+    }
+
+    #[test]
+    fn continue_requires_a_prompt() {
+        let runtime = Runtime::default();
+        let (daemon, _first, reference) = home_conversation(&runtime);
+        let (status, body) = call_with(
+            &daemon,
+            &runtime,
+            OWNER,
+            "POST",
+            "/api/v1/attribution/continue",
+            json!({ "reference": reference, "prompt": "  " }),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert!(runtime.inputs.borrow().is_empty());
     }
 
     #[test]
