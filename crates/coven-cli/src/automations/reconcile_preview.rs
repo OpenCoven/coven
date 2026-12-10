@@ -62,18 +62,32 @@ pub(crate) fn run_id_field(payload: &Value) -> Result<String, String> {
     }
 }
 
-/// Previews `run_id` at `now`, verifying any Runtime Authority evidence with
-/// the store's trusted terminal-observer keys, as settlement does.
+/// Previews `run_id` at `now`, verifying a Runtime Authority run's evidence
+/// with the store's trusted terminal-observer keys, as settlement does. Like
+/// settlement, it reads the keys only for such a run: a run's authority
+/// profile never changes, and a plain run's preview does not depend on them.
 pub(crate) fn preview(
     conn: &Connection,
     run_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Lookup, String> {
-    let keys = super::authority_keys::trusted_keys(
-        conn,
-        super::authority_keys::AuthorityKeyRole::TerminalObserver,
-    )
-    .map_err(|error| format!("failed to read the terminal-observer keys: {error:#}"))?;
+    let authority_bound: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM automation_runs
+                            WHERE id = ?1 AND authority_profile IS NOT NULL)",
+            [run_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("failed to read the run's authority profile: {error}"))?;
+    let keys = if authority_bound {
+        super::authority_keys::trusted_keys(
+            conn,
+            super::authority_keys::AuthorityKeyRole::TerminalObserver,
+        )
+        .map_err(|error| format!("failed to read the terminal-observer keys: {error:#}"))?
+    } else {
+        super::ed25519_trust::TrustedKeys::default()
+    };
     preview_with(
         conn,
         run_id,

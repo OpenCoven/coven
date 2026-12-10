@@ -581,3 +581,18 @@ fn the_action_validates_its_request_and_types_an_unknown_run() {
 
     assert_eq!(store_snapshot(&conn), before);
 }
+
+#[test]
+fn a_plain_run_is_previewed_without_reading_authority_keys() {
+    // Settlement reads the terminal-observer keys only for a Runtime
+    // Authority run, so an unreadable key table never stops a plain one.
+    let (_temp, conn, run_id, at) = fixture(Shape::UnconfirmedStop);
+    conn.execute_batch("CREATE TABLE automation_authority_keys (unreadable TEXT);")
+        .unwrap();
+    assert!(crate::automations::authority_keys::trusted_keys(
+        &conn,
+        crate::automations::authority_keys::AuthorityKeyRole::TerminalObserver
+    )
+    .is_err());
+    assert_eq!(previewed(&conn, &run_id, at)["held"], true);
+}

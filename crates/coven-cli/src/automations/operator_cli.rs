@@ -211,7 +211,7 @@ fn project(view: View<'_>, response: &Value) -> Result<Value> {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ReconcilePreview {
     run_id: String,
     occurrence_id: Option<String>,
@@ -228,14 +228,14 @@ struct ReconcilePreview {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ReconcileAttempt {
     number: i64,
     state: String,
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ReconcileDetermination {
     determination: String,
     accepted: bool,
@@ -875,8 +875,18 @@ mod tests {
         assert_eq!(output["schemaVersion"], "coven.automations.inspection.v1");
         assert_eq!(output["reconcile"], reconcile_fixture());
 
+        // Fields the contract does not name are dropped, never shown: a later
+        // daemon may add one, and a forged one may carry private text.
+        let mut extended = reconcile_fixture();
+        extended["sessionId"] = json!("private sentinel");
+        extended["failureReason"] = json!("private sentinel");
+        extended["attempt"]["adoptionKey"] = json!("private sentinel");
+        extended["determinations"][1]["message"] = json!("private sentinel");
+        let output = project(view, &response(view, json!({"reconcile": extended}))).unwrap();
+        assert_eq!(output["reconcile"], reconcile_fixture());
+
         type Forgery = fn(&mut Value);
-        let forgeries: [(&str, Forgery); 7] = [
+        let forgeries: [(&str, Forgery); 5] = [
             ("another run", |preview| preview["runId"] = json!("run-2")),
             ("held without an undetermined effect", |preview| {
                 preview["externalEffect"] = Value::Null;
@@ -896,12 +906,6 @@ mod tests {
                     .as_object_mut()
                     .unwrap()
                     .remove("refusalCode");
-            }),
-            ("a private field", |preview| {
-                preview["failureReason"] = json!("private sentinel");
-            }),
-            ("a session id", |preview| {
-                preview["sessionId"] = json!("private sentinel");
             }),
         ];
         for (forgery, edit) in forgeries {
