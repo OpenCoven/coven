@@ -1974,7 +1974,8 @@ mod tests {
 
     /// Serialises the tests that start a mobile gateway, which share the
     /// process-wide `ACTIVE_GATEWAY` slot. Take it with
-    /// [`TestGatewayLock::lock`]; the type has no other way in.
+    /// [`TestGatewayLock::lock`]. Outside this module the inner mutex is not
+    /// reachable, so `.lock().unwrap()` cannot come back there.
     pub(super) static TEST_GATEWAY_LOCK: TestGatewayLock = TestGatewayLock::new();
 
     pub(super) struct TestGatewayLock(Mutex<()>);
@@ -2008,8 +2009,12 @@ mod tests {
         })
         .join();
         let payload = first.expect_err("the test that panicked must still fail");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied());
         assert_eq!(
-            payload.downcast_ref::<String>().map(String::as_str),
+            message,
             Some(FIRST_FAILURE),
             "the first failure must keep its own message"
         );
