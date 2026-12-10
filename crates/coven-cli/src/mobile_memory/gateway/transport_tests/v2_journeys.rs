@@ -1156,7 +1156,7 @@ fn tightened_grant_gates(host: &Host, phone: &Phone, transport: Transport, mut l
 /// One continuous journey on one profile, from an enrolled pairing with no
 /// transport material to revocation.
 fn journey(transport: Transport) {
-    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock();
     let mut host = Host::new();
     let phone = host.enroll(42);
     let bystander = host.enroll(52);
@@ -1439,7 +1439,7 @@ fn control_refused(phone: &Phone, host: &Host, body: serde_json::Value) {
 /// generation-0 device image and the generation-0 acknowledgment are authentic;
 /// only their generation is stale.
 fn stale_generation(transport: Transport) {
-    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock();
     let mut host = Host::new();
     let phone = host.enroll(42);
     let bystander = host.enroll(52);
@@ -1508,7 +1508,7 @@ fn stale_generation_is_refused_on_both_profiles() {
 /// A pending generation the device received and adopted, burned by a grant
 /// reissue before its acknowledgment arrived.
 fn burned_pending_generation(transport: Transport) {
-    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock();
     let mut host = Host::new();
     let phone = host.enroll(42);
     let bystander = host.enroll(52);
@@ -1595,7 +1595,7 @@ fn burned_pending_generation_is_refused_on_both_profiles() {
 /// own signed handover. Its v1 room, credential and binding are authentic.
 #[test]
 fn v1_material_is_refused_after_the_v2_floor_on_both_ingress_paths() {
-    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::super::tests::TEST_GATEWAY_LOCK.lock();
     let mut host = Host::new();
     let phone = host.enroll(42);
     let bystander = host.enroll(52);

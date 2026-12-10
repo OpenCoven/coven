@@ -637,7 +637,7 @@ fn relay_shutdown_cancels_contended_registry_lock_without_mutating_authority() {
 /// device's relay attempt (#1614).
 #[test]
 fn direct_only_bootstrap_omits_relay_endpoints_and_relay_still_refuses() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::grant::{AssuranceLevel, DeviceGrantRestrictions, GrantTransportConstraint};
     use super::super::transport::{self, test_support::Relay, websocket};
     let fixture = Fixture::new();
@@ -889,7 +889,7 @@ fn authenticated_bootstrap_reuses_identity_and_persists_routing_without_qr() {
 
 #[test]
 fn relay_only_runtime_reconnects_without_identity_change_and_stops_idle_workers() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::transport::{self, test_support::Relay, websocket};
     let fixture = Fixture::new();
     let relay = Relay::start();
@@ -1035,7 +1035,7 @@ fn relay_only_runtime_reconnects_without_identity_change_and_stops_idle_workers(
 /// (#1609).
 #[test]
 fn relay_worker_holds_an_idle_authenticated_channel_and_serves_a_later_signed_request() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::transport::{self, test_support::Relay, websocket};
     let fixture = Fixture::new();
     let relay = Relay::start();
@@ -1184,7 +1184,7 @@ fn relay_worker_holds_an_idle_authenticated_channel_and_serves_a_later_signed_re
 /// relay's TLS-terminated capture holds no plaintext or stable identifier.
 #[test]
 fn relay_runtime_recovers_a_missed_slot_and_closes_rotated_or_revoked_sessions() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::grant::{AssuranceLevel, DeviceGrantRestrictions};
     use super::super::transport::test_support::{assert_bytes_exclude, stable_identifier_markers};
     use super::super::transport::{self, test_support::Relay, websocket};
@@ -1623,7 +1623,7 @@ fn generation_change_after_initial_admission_cannot_delete_device() {
 
 #[test]
 fn counter_runtime_advertises_four_rooms_per_endpoint_and_serves_durable_device() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::transport::{routing::Transport, test_support::Relay, websocket};
     let fixture = Fixture::new();
     let relays = [Relay::start(), Relay::start()];
@@ -2709,7 +2709,7 @@ fn direct_wss_rejects_invalid_routing_before_upgrade() {
 
 #[test]
 fn connection_observation_query_refuses_ambiguous_or_private_fields() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     for body in [
         "{\"transport\":null}",
         "{\"transport\":\"unknown\"}",
@@ -2743,7 +2743,7 @@ mod v2_journeys;
 #[test]
 fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
     for lock_name in [
         ".devices.lock",
@@ -2829,7 +2829,7 @@ fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
 fn relay_shutdown_cancels_contended_authority_stores_without_mutating_bytes() {
     use super::super::transport::{self, test_support::Relay, websocket};
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
     for lock_name in [
         ".authorization-keys.lock",
@@ -2966,7 +2966,7 @@ fn relay_shutdown_cancels_contended_authority_stores_without_mutating_bytes() {
 #[test]
 fn relay_startup_contention_preserves_legacy_registry_until_all_stores_admit() {
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
     for lock_name in [".authorization-keys.lock", ".assurance-challenges.lock"] {
         let fixture = Fixture::new();
@@ -3130,7 +3130,7 @@ fn runtime_scope_cancels_policy_passkey_and_legacy_provisioning_waits() {
 #[test]
 fn relay_shutdown_contains_an_inflight_challenge_write_before_sync() {
     use super::super::transport::{self, test_support::Relay, websocket};
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = process::RetainedOwnerGuard;
     let home = fixture.state.coven_home.clone();
@@ -3274,7 +3274,7 @@ fn relay_shutdown_contains_an_inflight_challenge_write_before_sync() {
 
 #[test]
 fn oversized_owner_control_header_does_not_terminate_mobile_authority() {
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = process::RetainedOwnerGuard;
     let home = &fixture.state.coven_home;
@@ -3325,7 +3325,7 @@ fn oversized_owner_control_header_does_not_terminate_mobile_authority() {
 #[test]
 fn process_startup_store_waits_exit_without_changing_authority() {
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     for lock_name in [
         ".devices.lock",
         ".authorization-keys.lock",
@@ -3430,7 +3430,7 @@ fn process_startup_store_waits_exit_without_changing_authority() {
 
 #[test]
 fn native_shutdown_recovers_initial_enrollment_between_key_and_device_commit() {
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = process::RetainedOwnerGuard;
     let home = &fixture.state.coven_home;
@@ -3543,7 +3543,7 @@ fn native_shutdown_recovers_initial_enrollment_between_key_and_device_commit() {
 fn native_initial_enrollment_journal_cut_matrix_recovers_exact_images() {
     use super::super::config::MobileWritePhase;
     use process::native_fixture::{self, EnrollmentCut};
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     for (
         label,
         target_name,
