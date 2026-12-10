@@ -463,10 +463,9 @@ pub(crate) fn set_at(
     }
     let service = keychain_service(familiar_id);
     let _lock = lock(coven_home)?;
-    let mut screens = load(coven_home)?;
-    keychain
-        .store(&service, user, password)
-        .context("Nothing was changed.")?;
+    let before = load(coven_home)?;
+    let existed = config_path(coven_home).exists();
+    let mut screens = before.clone();
     let previous = screens.insert(
         familiar_id.to_owned(),
         Screen {
@@ -474,7 +473,20 @@ pub(crate) fn set_at(
             user: user.to_owned(),
         },
     );
-    save(coven_home, &screens)?;
+    // The file is written before the keychain, and put back if the keychain
+    // refuses: a failed write then leaves the keychain untouched, and no
+    // failure leaves a password that no screen names (#1976 review).
+    save(coven_home, &screens).context("Nothing was changed.")?;
+    if let Err(error) = keychain.store(&service, user, password) {
+        return Err(match restore(coven_home, &before, existed) {
+            Ok(()) => error.context("Nothing was changed."),
+            Err(restore_error) => error.context(format!(
+                "The screen was saved but its password was not, and putting the previous \
+                 settings back failed too ({restore_error:#}). Run `coven familiar screen set` \
+                 again, or `coven familiar screen clear {familiar_id}`."
+            )),
+        });
+    }
     let mut stale_item = None;
     if let Some(previous) = previous.filter(|previous| previous.user != user) {
         if keychain.remove(&service, &previous.user).is_err() {
@@ -589,28 +601,38 @@ pub(crate) enum Cleared {
     Removed { keychain_item: bool },
 }
 
-/// Removes `familiar_id`'s keychain item, then its entry. The item goes first
-/// so a keychain refusal leaves everything as it was.
+/// Removes `familiar_id`'s entry, then its keychain item. The entry goes
+/// first and comes back if the keychain refuses, so no failure leaves a
+/// screen that engines are given without its password (#1976 review).
 pub(crate) fn clear_at(
     coven_home: &Path,
     keychain: &dyn Keychain,
     familiar_id: &str,
 ) -> Result<Cleared> {
     let _lock = lock(coven_home)?;
-    let mut screens = load(coven_home)?;
-    let Some(screen) = screens.get(familiar_id) else {
+    let before = load(coven_home)?;
+    let mut screens = before.clone();
+    let Some(screen) = screens.remove(familiar_id) else {
         return Ok(Cleared::NotSet);
     };
     let service = keychain_service(familiar_id);
-    let keychain_item = keychain.remove(&service, &screen.user).with_context(|| {
-        format!(
-            "Nothing was changed. Remove the item by hand (service {service}, account {}) or retry.",
-            screen.user
-        )
-    })?;
-    screens.remove(familiar_id);
-    save(coven_home, &screens)?;
-    Ok(Cleared::Removed { keychain_item })
+    save(coven_home, &screens).context("Nothing was changed.")?;
+    match keychain.remove(&service, &screen.user) {
+        Ok(keychain_item) => Ok(Cleared::Removed { keychain_item }),
+        Err(error) => Err(match restore(coven_home, &before, true) {
+            Ok(()) => error.context(format!(
+                "Nothing was changed. Retry, or remove the item by hand (service {service}, \
+                 account {}).",
+                screen.user
+            )),
+            Err(restore_error) => error.context(format!(
+                "The screen was removed but its password was not, and putting the screen back \
+                 failed too ({restore_error:#}). Remove the item by hand (service {service}, \
+                 account {}).",
+                screen.user
+            )),
+        }),
+    }
 }
 
 /// One `coven doctor` line's worth of facts about a configured screen.
@@ -947,6 +969,20 @@ fn lock(coven_home: &Path) -> Result<ScreensLock> {
     fs2::FileExt::lock_exclusive(&file)
         .with_context(|| format!("failed to lock {}", path.display()))?;
     Ok(ScreensLock(file))
+}
+
+/// Puts the file back as it was before a change: `screens` if it existed,
+/// otherwise no file at all.
+fn restore(coven_home: &Path, screens: &BTreeMap<String, Screen>, existed: bool) -> Result<()> {
+    if existed {
+        return save(coven_home, screens);
+    }
+    let path = config_path(coven_home);
+    match std::fs::remove_file(&path) {
+        Ok(()) => durable_fs::sync_parent(&path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("failed to remove {}", path.display())),
+    }
 }
 
 /// Replaces the file atomically: a private staged sibling, synced, renamed
@@ -1325,6 +1361,100 @@ pub(crate) mod tests {
             "{error:#}"
         );
         assert!(load(dir.path()).unwrap().contains_key("sage"));
+    }
+
+    #[test]
+    fn a_keychain_refusal_puts_the_previous_screen_back_on_set() {
+        let dir = home();
+        let keychain = MemoryKeychain::default();
+        set_at(
+            dir.path(),
+            &keychain,
+            "sage",
+            "vnc://host",
+            "owner",
+            secret(),
+        )
+        .unwrap();
+        let before = load(dir.path()).unwrap();
+
+        keychain.refuse.set(true);
+        let error = set_at(
+            dir.path(),
+            &keychain,
+            "sage",
+            "vnc://other-host",
+            "someone",
+            other_secret(),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Nothing was changed"),
+            "{error:#}"
+        );
+        keychain.refuse.set(false);
+        assert_eq!(load(dir.path()).unwrap(), before);
+        assert_eq!(keychain.len(), 1);
+        assert_eq!(
+            keychain.get(&keychain_service("sage"), "owner").as_deref(),
+            Some(secret())
+        );
+    }
+
+    /// A file that cannot be written leaves the keychain as it was: no new
+    /// password that no screen names, and no screen whose password is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_file_write_leaves_the_keychain_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = home();
+        let keychain = MemoryKeychain::default();
+        set_at(
+            dir.path(),
+            &keychain,
+            "sage",
+            "vnc://host",
+            "owner",
+            secret(),
+        )
+        .unwrap();
+        let before = load(dir.path()).unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // A superuser writes anyway; the check below only means something
+        // when the directory really refuses a new file.
+        let writable = tempfile::tempfile_in(dir.path()).is_ok();
+
+        let set = set_at(
+            dir.path(),
+            &keychain,
+            "sage",
+            "vnc://other-host",
+            "someone",
+            other_secret(),
+        );
+        let cleared = clear_at(dir.path(), &keychain, "sage");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        if writable {
+            return;
+        }
+
+        let set = set.unwrap_err();
+        assert!(
+            format!("{set:#}").contains("Nothing was changed"),
+            "{set:#}"
+        );
+        let cleared = cleared.unwrap_err();
+        assert!(
+            format!("{cleared:#}").contains("Nothing was changed"),
+            "{cleared:#}"
+        );
+        assert_eq!(load(dir.path()).unwrap(), before);
+        assert_eq!(keychain.len(), 1);
+        assert_eq!(
+            keychain.get(&keychain_service("sage"), "owner").as_deref(),
+            Some(secret())
+        );
     }
 
     #[test]

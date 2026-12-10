@@ -54,9 +54,12 @@ printf '%s' "$MAC_PASSWORD" | coven familiar screen set sage \
 ```
 
 `set` checks the address, the account and the familiar before asking for the
-password. It then stores the password in the OS keychain and the address and
-account in `<COVEN_HOME>/remote-screens.toml`. Setting a different account
-for the same familiar removes the old account's keychain item. After saving,
+password. It then saves the address and account in
+`<COVEN_HOME>/remote-screens.toml` and stores the password in the OS keychain.
+If the file can't be written, the keychain is not touched; if the keychain
+refuses, the file is put back as it was. Either way nothing changes, so a
+failure never leaves a password that no screen names. Setting a different
+account for the same familiar removes the old account's keychain item. After saving,
 `set` looks the host up once and warns on stderr when it does not resolve
 only to Tailscale addresses. It never connects.
 
@@ -109,8 +112,9 @@ familiar without a screen prints `{"familiar": "sage", "configured": false}`.
 coven familiar screen clear <familiar>
 ```
 
-Removes the keychain item first, then the entry. If the keychain refuses,
-nothing changes. A familiar with no screen is reported and nothing changes.
+Removes the entry, then the keychain item. If the file can't be written, or
+the keychain refuses and the entry is put back, nothing changes, so a failure
+never leaves a screen that engines are given without its password. A familiar with no screen is reported and nothing changes.
 `clear` also works for a familiar that is no longer in `familiars.toml`.
 
 ## Where the parts are kept
