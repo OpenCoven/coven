@@ -667,11 +667,11 @@ pub(super) fn retained_mission_report(
     })
 }
 
+const HOST_PLATFORM_UNSUPPORTED: &str =
+    "This platform does not support owner-local Psyche host admission.";
+
 fn unsupported_host_platform() -> anyhow::Error {
-    refused(
-        ErrorCode::CapabilityUnsupported,
-        "This platform does not support owner-local Psyche host admission.",
-    )
+    refused(ErrorCode::CapabilityUnsupported, HOST_PLATFORM_UNSUPPORTED)
 }
 
 #[cfg(not(unix))]

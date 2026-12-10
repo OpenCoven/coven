@@ -98,9 +98,6 @@ fn submit_unenrolled(home: &Home, def: Value) {
     assert!(r.accepted, "{:?}", r.reason);
 }
 
-// A platform without owner-local host admission refuses every fresh dispatch
-// before it reads a grant (`unavailable_platform_refuses_fresh_host_before_keys_or_reservation`).
-#[cfg(unix)]
 #[test]
 fn a_routine_whose_folder_was_never_enrolled_is_refused_with_the_instruction() {
     let home = Home::new();
@@ -113,7 +110,14 @@ fn a_routine_whose_folder_was_never_enrolled_is_refused_with_the_instruction() {
         let refused = error.downcast_ref::<Refused>().expect("a typed refusal");
         (refused.0, refused.1)
     };
-    let expected = (ErrorCode::AuthorityRequired, DISPATCH_REFUSED_FOR_PROJECT);
+    // Where owner-local host admission exists, the refusal names the Project
+    // and how to recover. A platform without it refuses every fresh dispatch
+    // before it reads a grant. On both, nothing below may launch or reserve.
+    let expected = if cfg!(unix) {
+        (ErrorCode::AuthorityRequired, DISPATCH_REFUSED_FOR_PROJECT)
+    } else {
+        (ErrorCode::CapabilityUnsupported, HOST_PLATFORM_UNSUPPORTED)
+    };
     assert_eq!(refusal("dispatch:unenrolled:1"), expected);
     // Enrolling the folder afterwards does not turn the earlier activation
     // into a grant for the new enrollment.
