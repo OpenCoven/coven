@@ -3650,6 +3650,20 @@ A new `CANCEL_PENDING` on this bridge records the owner stop in the same durable
 
 Reconciliation reports `stop: null` when the store has no exact stop evidence. `requested` means future admission is fenced and the outcome remains pending. `confirmed_no_entry` requires the retained no-delivery confirmation and all three correlated terminal states. `effect_observed` records the independent host result or a verified original receipt. Preserve and settle that original result. Once a receipt exists the cancel route returns `ILLEGAL_TRANSITION`. `evidence_conflict` and `evidence_unavailable` require preserving the original producer and host stores. A missing dispatcher, an old backup or a missing host result cannot confirm cancellation. The producer installs the stop table and its immutable constraints with the first owner stop. An older binary can inspect a pre-upgrade backup in isolation. Retain the upgraded store and its exact-stop history for recovery.
 
+#### One admission per worker assignment
+
+A pair host can advertise `"workerAdmission":"coven.psyche.worker-admission.v1"` in its `pair-host-count` report. Coven then holds the writer lock only while each permit crosses the pipe, so an owner stop can commit while a worker runs. The host permit admits the reservation and enters no worker. Before each worker the child prints one frame and waits for one answer.
+
+```json
+{"status":"worker_admission_challenge","nonce":"<64 lowercase hex>","executionId":"psyche-execution:…","role":"digest","assignmentDigest":"sha256:…","dependency":null}
+```
+
+The digest lane comes first with a `null` dependency. The verifier lane names the retained digest outcome it consumes. Coven recomputes the assignment digest from its own signed invocation and enrollment and refuses any other value. Under the writer lock it rechecks the exact stop, the current grant, the authorization window and the original signer, signs the permit and writes it to the child. The permit is a signed `coven.psyche.worker-admission.v1` object covering the host permit's correlation fields plus `executionId`, `role`, `assignmentDigest`, `dependency`, `nonce` and `issuedAt`, signed in the domain `opencoven:coven-psyche-worker-admission:v1`. The consumer accepts it for ten seconds. The dispatching process decides each lane once and in order, and a refused lane ends the exchange. No other process can ask.
+
+A stop or a withdrawn grant that commits before a lane is decided refuses that lane, and the dispatch returns the same refusal (`CANCEL_PENDING` or `AUTHORITY_REQUIRED`). A replayed dispatch only reads. A lane admitted before the stop may still complete. Its outcome stays pending until the original result is retained or the attempt is otherwise reconciled. Refusing a lane after the host permit was delivered does not confirm `confirmed_no_entry`. Read the host's own entry counts to see which worker entered.
+
+A host that advertises nothing uses the earlier exchange, in which one host permit covers both workers and the writer lock spans the exchange. An unknown `workerAdmission` value is refused with `CAPABILITY_UNSUPPORTED` before reservation. Worker admission stores nothing, so it changes no schema and an earlier producer can still open the store.
+
 | Reconciliation disposition | Interpretation and next action |
 | --- | --- |
 | `permit_withheld` | The original fresh dispatcher recorded its definite refusal before committing a permit. Keep the fenced original attempt and inspect its grant. |

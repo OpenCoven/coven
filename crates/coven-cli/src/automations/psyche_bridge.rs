@@ -34,6 +34,7 @@ mod protected;
 mod recovery;
 mod schema;
 pub(super) mod stop;
+mod worker;
 pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
@@ -249,9 +250,19 @@ enum HostOperation<'a> {
     ProtectedClose,
     ProtectedReserve,
     Events(&'a Value),
-    Adopt(&'a Connection, &'a std::cell::Cell<bool>),
+    Adopt(&'a Connection, &'a Delivery),
     Lookup,
     Inspect,
+}
+
+/// What only the process delivering a fresh permit knows.
+#[derive(Default)]
+struct Delivery {
+    /// The host permit may have reached the child.
+    started: std::cell::Cell<bool>,
+    /// Set when the host advertised one admission per worker assignment. Each lane is
+    /// then decided on its own and the host permit enters no worker.
+    lanes: Option<worker::Sequence>,
 }
 
 fn run(
@@ -399,6 +410,17 @@ fn run(
                     )
                 })?;
                 if pair_profile(&profile) {
+                    // An earlier host advertises nothing and runs both lanes under the host
+                    // permit. A version this producer does not know is never guessed at.
+                    negotiated.worker_admission =
+                        match advertised.get("workerAdmission") {
+                            None => false,
+                            Some(known) if known == WORKER_ADMISSION => true,
+                            Some(_) => return Err(refused(
+                                ErrorCode::CapabilityUnsupported,
+                                "Installed Psyche advertises an unknown worker admission profile.",
+                            )),
+                        };
                     negotiated.workers = Some(
                         Workers::parse(&advertised["workerEnrollment"]).map_err(|_| {
                             refused(
@@ -449,16 +471,21 @@ fn run(
             })?;
             crate::store::durable_barrier(conn)?;
             // Only the process that just created this exact new packet can request a challenge.
-            let delivery_started = std::cell::Cell::new(false);
+            let delivery = Delivery {
+                started: std::cell::Cell::new(false),
+                lanes: negotiated
+                    .worker_admission
+                    .then(worker::Sequence::negotiated),
+            };
             let operation = if fresh {
-                HostOperation::Adopt(conn, &delivery_started)
+                HostOperation::Adopt(conn, &delivery)
             } else {
                 HostOperation::Lookup
             };
             let result = match exchange(home, &packet, operation) {
                 Ok(result) => result,
                 Err(error) => {
-                    if fresh && !delivery_started.get() {
+                    if fresh && !delivery.started.get() {
                         recovery::record_withholding(conn, &packet)?;
                     }
                     if error.downcast_ref::<Refused>().is_some() {
@@ -920,6 +947,7 @@ fn profile_request<'a>(
 struct HostNegotiation {
     workers: Option<Workers>,
     retention_supported: bool,
+    worker_admission: bool,
 }
 
 fn reserve(

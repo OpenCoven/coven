@@ -893,7 +893,7 @@ mod recovery_cases {
         );
         assert_eq!(code, 409);
         assert_eq!(response.error.unwrap()["code"], "CANCEL_PENDING");
-        let sent = std::cell::Cell::new(false);
+        let sent = Delivery::default();
         let reopened = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
         assert_code(
             recovery::deliver_issued(
@@ -907,7 +907,7 @@ mod recovery_cases {
             .unwrap_err(),
             ErrorCode::CancelPending,
         );
-        assert!(!sent.get());
+        assert!(!sent.started.get());
         let r = reconcile(&reopened, home.path());
         assert_eq!(r["stop"]["state"], "requested");
         assert_eq!(r["admission"], "issuance_committed");
@@ -2408,5 +2408,515 @@ mod pair_outcomes {
             json!({"disposition": "succeeded", "recoveryDisposition": "not_required"})
         );
         assert_eq!(durable(&home), settled("succeeded"));
+    }
+
+    // One admission per worker assignment (#1882).
+
+    use std::cell::RefCell;
+
+    const ROLES: [&str; 2] = ["digest", "verifier"];
+
+    /// The request an installed Psyche writes before it enters lane `index`. The assignment
+    /// digest is derived here from the signed packet, independently of the producer's reader.
+    fn lane_frame(packet: &Value, index: usize) -> Value {
+        let honest = aggregate(packet);
+        let dependency = (index == 1).then(|| digest(&honest["workers"][0]).unwrap());
+        json!({
+            "status": "worker_admission_challenge", "nonce": fresh_host_nonce(),
+            "executionId": EXECUTION, "role": ROLES[index],
+            "assignmentDigest": honest["workers"][index]["assignmentDigest"],
+            "dependency": dependency
+        })
+    }
+
+    /// Asks for the next lane as the verified child does. A released permit marks lane
+    /// `index` entered.
+    fn ask(
+        conn: &Connection,
+        home: &Path,
+        packet: &Value,
+        lanes: &worker::Sequence,
+        index: usize,
+        frame: &Value,
+    ) -> Result<Value> {
+        let mut released = None;
+        worker::admit(conn, home, packet, lanes, frame, |permit| {
+            assert!(
+                !conn.is_autocommit(),
+                "a lane permit left outside the writer gate"
+            );
+            assert_eq!(permit["role"], ROLES[index]);
+            std::fs::File::create_new(home.join(format!("entered-{}", ROLES[index])))?;
+            released = Some(permit.clone());
+            Ok(())
+        })?;
+        Ok(released.expect("an admitted lane releases its permit"))
+    }
+
+    fn entered(home: &Path) -> [bool; 2] {
+        ROLES.map(|role| home.join(format!("entered-{role}")).exists())
+    }
+
+    /// An installed pair that advertises worker admission. It takes the host permit, then
+    /// asks before each lane. `before` runs just before lane `index` is requested, and with
+    /// 2 after both lanes ran and before the aggregate is retained.
+    fn lane_host<'a>(
+        permits: &'a RefCell<Vec<Value>>,
+        before: &'a dyn Fn(usize, &Value),
+    ) -> impl Fn(&Path, &Value, HostOperation) -> Result<Value> + 'a {
+        move |home, packet, mode| {
+            let file = home.join("observed");
+            match mode {
+                HostOperation::NegotiatePair(_) => {
+                    return Ok(json!({
+                        "workerEnrollment": enrollment(), "workerAdmission": WORKER_ADMISSION
+                    }));
+                }
+                HostOperation::Adopt(conn, delivery) => {
+                    let lanes = delivery
+                        .lanes
+                        .as_ref()
+                        .expect("negotiated worker admission");
+                    let permit =
+                        recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                    recovery::deliver_issued(conn, home, packet, &permit, delivery, || Ok(()))?;
+                    for index in 0..2 {
+                        before(index, packet);
+                        let frame = lane_frame(packet, index);
+                        permits
+                            .borrow_mut()
+                            .push(ask(conn, home, packet, lanes, index, &frame)?);
+                    }
+                    before(2, packet);
+                    std::fs::write(&file, serde_json::to_vec(&aggregate(packet))?)?;
+                }
+                HostOperation::Lookup | HostOperation::Inspect => {}
+                _ => panic!("a pair dispatch reached another host operation"),
+            }
+            let result: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            if matches!(mode, HostOperation::Inspect) {
+                return Ok(json!({"result": result, "receiptId": null}));
+            }
+            Ok(result)
+        }
+    }
+
+    fn reopen(home: &Home) -> Connection {
+        crate::store::open_store(&crate::api::store_path(home.path())).unwrap()
+    }
+
+    /// An owner stop of the exact attempt, sent on its own connection as the daemon would.
+    fn stop(home: &Home, packet: &Value, key: &str) -> (u16, Value) {
+        let (code, body) = route_action_with_authority(
+            json!({
+                "action": "coven.automations.attempt.cancel.v1",
+                "attemptId": packet["invocation"]["attemptId"], "adoptionKey": key
+            }),
+            &reopen(home),
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        (
+            code,
+            body.error
+                .map_or(Value::Null, |error| error["code"].clone()),
+        )
+    }
+
+    fn reconcile(conn: &Connection, home: &Path, profile: &str) -> Value {
+        run(
+            command(json!({
+                "action": "coven.automations.psyche.reconcile.v1", "profile": profile,
+                "adoptionKey": KEY
+            })),
+            conn,
+            home,
+            |home, packet, mode| {
+                assert!(matches!(mode, HostOperation::Inspect));
+                pair_host(home, packet, mode)
+            },
+        )
+        .unwrap()
+    }
+
+    fn outcome_request() -> Value {
+        pair_request(OUTCOME, Some(&sha("public")))
+    }
+
+    #[test]
+    fn a_host_that_asks_gets_one_exact_permit_for_each_assignment() {
+        for profile in [ORIGINAL, OUTCOME] {
+            let request = if profile == OUTCOME {
+                outcome_request()
+            } else {
+                pair_request(ORIGINAL, None)
+            };
+            let (home, _project) = setup(request);
+            let permits = RefCell::new(Vec::new());
+            let initial = run(
+                dispatch(profile),
+                &home.conn,
+                home.path(),
+                lane_host(&permits, &|_, _| {}),
+            )
+            .unwrap();
+            let (packet, permits) = (&initial["packet"], permits.into_inner());
+            let (invocation, honest) = (&packet["invocation"], aggregate(packet));
+            assert_eq!(initial["result"], honest);
+            assert_eq!(permits.len(), 2);
+            for (index, permit) in permits.iter().enumerate() {
+                let dependency = (index == 1).then(|| digest(&honest["workers"][0]).unwrap());
+                assert_eq!(
+                    *permit,
+                    json!({
+                        "profile": "coven.psyche.worker-admission.v1",
+                        "audience": "psyche.automation.v1",
+                        "producerInstance": invocation["producerInstance"],
+                        "invocationKey": invocation["invocationKey"],
+                        "attemptId": invocation["attemptId"],
+                        "requestDigest": invocation["requestDigest"],
+                        "bindingDigest": invocation["bindingDigest"],
+                        "invocationDigest": format!("sha256:{}", invocation["integrity"]["value"].as_str().unwrap()),
+                        "executionId": EXECUTION, "role": ROLES[index],
+                        "assignmentDigest": honest["workers"][index]["assignmentDigest"],
+                        "dependency": dependency,
+                        "nonce": permit["nonce"], "issuedAt": permit["issuedAt"],
+                        "integrity": permit["integrity"], "authentication": permit["authentication"]
+                    })
+                );
+                assert_eq!(
+                    permit["authentication"]["keyId"],
+                    invocation["authentication"]["keyId"]
+                );
+                // The lane permit is no host permit, in name or in signature domain.
+                let mut retagged = permit.clone();
+                TrustedAuthority::new(&home.conn, home.path(), Utc::now())
+                    .seal(&mut retagged, b"opencoven:coven-psyche-host-admission:v1")
+                    .unwrap();
+                assert_ne!(retagged["integrity"], permit["integrity"]);
+            }
+            assert_ne!(permits[0]["nonce"], permits[1]["nonce"]);
+            assert_eq!(entered(home.path()), [true, true]);
+            // Nothing new is stored, so an earlier producer still opens this store.
+            assert!(!schema::has(&home.conn, schema::Adjunct::Stop).unwrap());
+            assert!(matches!(
+                schema::generation(&home.conn).unwrap(),
+                schema::Generation::Recovery
+            ));
+            let report = reconcile(&reopen(&home), home.path(), profile);
+            assert_eq!(report["disposition"], "result_available");
+            assert!(report["stop"].is_null());
+            run(settle(profile, &honest), &home.conn, home.path(), pair_host).unwrap();
+            assert_eq!(durable(&home), settled("succeeded"));
+        }
+    }
+
+    #[test]
+    fn a_stop_that_commits_while_the_first_worker_runs_withholds_the_verifier() {
+        let (home, _project) = setup(outcome_request());
+        let permits = RefCell::new(Vec::new());
+        let stopped = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            lane_host(&permits, &|index, packet| {
+                if index == 1 {
+                    // The digest worker entered. No writer gate is held while it runs, so
+                    // the stop commits here on another connection.
+                    assert_eq!(entered(home.path()), [true, false]);
+                    let (code, error) = stop(&home, packet, "stop:between-lanes");
+                    assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                    assert_eq!(
+                        reconcile(&reopen(&home), home.path(), OUTCOME)["stop"]["state"],
+                        "requested"
+                    );
+                }
+            }),
+        );
+        assert_code(stopped.unwrap_err(), ErrorCode::CancelPending);
+        assert_eq!(permits.borrow().len(), 1);
+        assert_eq!(entered(home.path()), [true, false]);
+        assert!(!home.path().join("observed").exists());
+        assert_eq!(durable(&home), live());
+        no_receipt(&home);
+
+        // After restart the stop still stands, and no process can ask for a lane again.
+        let reopened = reopen(&home);
+        let packet = required_packet(&reopened, KEY).unwrap();
+        let report = reconcile(&reopened, home.path(), OUTCOME);
+        assert_eq!(report["stop"]["state"], "requested");
+        assert_eq!(report["admission"], "issuance_committed");
+        assert_eq!(report["disposition"], "indeterminate");
+        assert!(report["receiptId"].is_null());
+        // The same delivery reopens the mapping. It is never a fresh dispatch again.
+        let replay = run(
+            dispatch(OUTCOME),
+            &reopened,
+            home.path(),
+            |home, packet, mode| {
+                assert!(matches!(mode, HostOperation::Lookup));
+                pair_host(home, packet, mode)
+            },
+        );
+        assert_code(replay.unwrap_err(), ErrorCode::IllegalTransition);
+        // Even a process that could ask is refused while the stop stands.
+        let frame = lane_frame(&packet, 1);
+        let lanes = worker::Sequence::at(worker::Role::Verifier);
+        let asked = ask(&reopened, home.path(), &packet, &lanes, 1, &frame);
+        assert_code(asked.unwrap_err(), ErrorCode::CancelPending);
+        assert_eq!(entered(home.path()), [true, false]);
+        // The digest worker entered, so the stop cannot be confirmed as no entry.
+        let (code, error) = stop(&home, &packet, "stop:between-lanes");
+        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+        assert_eq!(durable(&home), live());
+        no_receipt(&home);
+    }
+
+    #[test]
+    fn a_stop_before_the_first_assignment_withholds_both_lanes() {
+        let (home, _project) = setup(outcome_request());
+        let permits = RefCell::new(Vec::new());
+        let stopped = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            lane_host(&permits, &|index, packet| {
+                if index == 0 {
+                    let (code, error) = stop(&home, packet, "stop:before-lanes");
+                    assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                }
+            }),
+        );
+        assert_code(stopped.unwrap_err(), ErrorCode::CancelPending);
+        assert!(permits.borrow().is_empty());
+        assert_eq!(entered(home.path()), [false, false]);
+        let reopened = reopen(&home);
+        let packet = required_packet(&reopened, KEY).unwrap();
+        let report = reconcile(&reopened, home.path(), OUTCOME);
+        assert_eq!(report["admission"], "issuance_committed");
+        assert_eq!(report["stop"]["state"], "requested");
+        // The host permit was delivered. Only host-level withholding confirms no entry.
+        let (code, error) = stop(&home, &packet, "stop:before-lanes");
+        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+        assert_eq!(entered(home.path()), [false, false]);
+        assert_eq!(durable(&home), live());
+        no_receipt(&home);
+    }
+
+    #[test]
+    fn a_completion_that_races_the_stop_keeps_the_one_original_outcome() {
+        let (home, _project) = setup(outcome_request());
+        let permits = RefCell::new(Vec::new());
+        let stop_key = "stop:after-lanes";
+        let completed = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            lane_host(&permits, &|index, packet| {
+                if index == 2 {
+                    // Both lanes were admitted before the stop committed.
+                    let (code, error) = stop(&home, packet, stop_key);
+                    assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(permits.borrow().len(), 2);
+        assert_eq!(entered(home.path()), [true, true]);
+        let reopened = reopen(&home);
+        let packet = required_packet(&reopened, KEY).unwrap();
+        assert_eq!(completed["result"], aggregate(&packet));
+        let report = reconcile(&reopened, home.path(), OUTCOME);
+        assert_eq!(report["stop"]["state"], "effect_observed");
+        assert_eq!(report["disposition"], "result_available");
+        // Exact replay returns the same outcome, and it settles once on the original attempt.
+        assert_eq!(
+            run(dispatch(OUTCOME), &reopened, home.path(), pair_host).unwrap(),
+            completed
+        );
+        let receipt = run(
+            settle(OUTCOME, &completed["result"]),
+            &reopened,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+        let report = reconcile(&reopened, home.path(), OUTCOME);
+        assert_eq!(report["receipt"], receipt);
+        assert_eq!(report["stop"]["state"], "effect_observed");
+        let (_, late) = stop(&home, &packet, stop_key);
+        assert_eq!(late, "ILLEGAL_TRANSITION");
+    }
+
+    #[test]
+    fn a_lane_is_admitted_only_for_the_exact_signed_assignment() {
+        let (home, _project) = setup(outcome_request());
+        let refused = RefCell::new(0);
+        let outcome = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            |home, packet, mode| {
+                let HostOperation::Adopt(conn, delivery) = mode else {
+                    return lane_host(&RefCell::new(Vec::new()), &|_, _| {})(home, packet, mode);
+                };
+                let honest = [lane_frame(packet, 0), lane_frame(packet, 1)];
+                // Each probe gets its own sequence already at that lane, so only the frame decides.
+                let refuse = |index: usize, frame: Value| {
+                    let lanes = worker::Sequence::at(worker::Role::ORDER[index]);
+                    let asked = ask(conn, home, packet, &lanes, index, &frame);
+                    assert!(asked.is_err(), "{frame}");
+                    assert!(asked.unwrap_err().downcast_ref::<Refused>().is_none());
+                    // A refused lane cannot be asked for again, even honestly.
+                    assert!(ask(conn, home, packet, &lanes, index, &honest[index]).is_err());
+                    *refused.borrow_mut() += 1;
+                };
+                // No lane is decided before the host permit is durably issued.
+                refuse(0, honest[0].clone());
+                let permit = recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                recovery::deliver_issued(conn, home, packet, &permit, delivery, || Ok(()))?;
+                let with = |index: usize, field: &str, value: Value| {
+                    let mut frame = honest[index].clone();
+                    frame[field] = value;
+                    frame
+                };
+                let other = format!("sha256:{}", "c".repeat(64));
+                for (index, frame) in [
+                    (0, honest[1].clone()),
+                    (0, with(1, "role", json!("digest"))),
+                    (
+                        0,
+                        with(0, "assignmentDigest", honest[1]["assignmentDigest"].clone()),
+                    ),
+                    (0, with(0, "assignmentDigest", json!(other))),
+                    (
+                        0,
+                        with(
+                            0,
+                            "executionId",
+                            json!("psyche-execution:01K6METTTA1HY0JWWPMAT8BPF9"),
+                        ),
+                    ),
+                    (0, with(0, "executionId", json!("execution:1"))),
+                    (0, with(0, "dependency", json!(other))),
+                    (0, with(0, "nonce", json!("A".repeat(64)))),
+                    (0, with(0, "nonce", json!("a".repeat(63)))),
+                    (0, with(0, "status", json!("admission_challenge"))),
+                    (0, with(0, "role", json!("reviewer"))),
+                    (0, with(0, "grant", json!("analysis.write"))),
+                    (1, honest[0].clone()),
+                    (1, with(1, "dependency", Value::Null)),
+                    (1, with(1, "dependency", json!(other))),
+                    (
+                        1,
+                        with(1, "assignmentDigest", honest[0]["assignmentDigest"].clone()),
+                    ),
+                    (1, with(1, "role", json!("digest"))),
+                ] {
+                    refuse(index, frame);
+                }
+                assert_eq!(entered(home), [false, false]);
+
+                // The dispatching process decides each lane once and in order.
+                let none = worker::Sequence::default();
+                assert!(ask(conn, home, packet, &none, 0, &honest[0]).is_err());
+                let early = worker::Sequence::negotiated();
+                assert!(ask(conn, home, packet, &early, 1, &honest[1]).is_err());
+                assert!(ask(conn, home, packet, &early, 0, &honest[0]).is_err());
+                assert_eq!(entered(home), [false, false]);
+                let lanes = delivery
+                    .lanes
+                    .as_ref()
+                    .expect("negotiated worker admission");
+                ask(conn, home, packet, lanes, 0, &honest[0])?;
+                assert!(ask(conn, home, packet, lanes, 0, &lane_frame(packet, 0)).is_err());
+                // Asking for the digest lane twice ended the sequence before the verifier.
+                assert!(ask(conn, home, packet, lanes, 1, &honest[1]).is_err());
+                assert_eq!(entered(home), [true, false]);
+                Err(anyhow!("the host asked out of order"))
+            },
+        );
+        assert_code(outcome.unwrap_err(), ErrorCode::IllegalTransition);
+        assert_eq!(*refused.borrow(), 18);
+        assert_eq!(entered(home.path()), [true, false]);
+        assert_eq!(durable(&home), live());
+        no_receipt(&home);
+    }
+
+    #[test]
+    fn withdrawn_authority_between_assignments_withholds_the_verifier() {
+        for revoke in [true, false] {
+            let (home, _project) = setup(outcome_request());
+            let permits = RefCell::new(Vec::new());
+            let refused = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                lane_host(&permits, &|index, packet| {
+                    if index != 1 {
+                        return;
+                    }
+                    let conn = reopen(&home);
+                    let id = packet["invocation"]["authentication"]["keyId"]
+                        .as_str()
+                        .unwrap();
+                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    if revoke {
+                        authority_keys::revoke_key(&conn, home.path(), id, "incident", at).unwrap();
+                    } else {
+                        authority_keys::rotate_signing_key(
+                            &conn,
+                            home.path(),
+                            AuthorityKeyRole::DispatchAuthority,
+                            at,
+                        )
+                        .unwrap();
+                    }
+                }),
+            );
+            assert_code(refused.unwrap_err(), ErrorCode::AuthorityRequired);
+            assert_eq!(permits.borrow().len(), 1);
+            assert_eq!(entered(home.path()), [true, false]);
+            let report = reconcile(&reopen(&home), home.path(), OUTCOME);
+            assert_eq!(report["disposition"], "indeterminate");
+            assert!(report["stop"].is_null());
+            no_receipt(&home);
+        }
+    }
+
+    #[test]
+    fn worker_admission_is_negotiated_exactly_and_an_earlier_host_is_unchanged() {
+        // An unknown version is refused before anything is reserved.
+        let (home, _project) = setup(outcome_request());
+        let unknown = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            |home, packet, mode| match mode {
+                HostOperation::NegotiatePair(_) => Ok(json!({
+                    "workerEnrollment": enrollment(),
+                    "workerAdmission": "coven.psyche.worker-admission.v2"
+                })),
+                _ => pair_host(home, packet, mode),
+            },
+        );
+        assert_code(unknown.unwrap_err(), ErrorCode::CapabilityUnsupported);
+        assert!(packet(&home.conn, KEY).unwrap().is_none());
+
+        // A host that advertises nothing runs the earlier single-permit exchange.
+        let earlier = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            |home, packet, mode| {
+                if let HostOperation::Adopt(_, delivery) = mode {
+                    assert!(delivery.lanes.is_none());
+                }
+                pair_host(home, packet, mode)
+            },
+        )
+        .unwrap();
+        assert_eq!(earlier["result"], aggregate(&earlier["packet"]));
     }
 }

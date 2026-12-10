@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 pub(crate) const RUNTIME: &str = "psyche";
 pub(crate) const PROFILE: &str = "coven.psyche.invocation.v1";
 pub(crate) const HOST_ADMISSION: &str = "coven.psyche.host-admission.v1";
+/// Capability of a host that asks for one admission per worker assignment.
+pub(crate) const WORKER_ADMISSION: &str = "coven.psyche.worker-admission.v1";
 pub(crate) const INPUT: &str = "psyche-input.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -387,6 +389,27 @@ impl Workers {
         sha256_hex(
             &canonicalize(&self.descriptor(profile))
                 .expect("validated worker descriptor is canonical"),
+        )
+    }
+
+    /// The assignment digest of one lane of `execution`, recomputed from the signed
+    /// invocation and enrollment. A host presents this value to ask for that lane's admission.
+    pub(crate) fn lane_assignment(
+        &self,
+        profile: &str,
+        invocation: &Value,
+        execution: &str,
+        lane: usize,
+        dependency: Option<&str>,
+    ) -> Result<String> {
+        let descriptor = self.descriptor(profile);
+        anyhow::ensure!(lane < 2, "unknown worker lane");
+        Self::assignment(
+            profile,
+            invocation,
+            &json!({"executionId": execution}),
+            &descriptor["workers"][lane],
+            dependency,
         )
     }
 

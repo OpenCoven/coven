@@ -98,6 +98,11 @@ fn admission(conn: &Connection, packet: &Value) -> Result<Admission> {
     }
 }
 
+/// Whether the host permit was durably issued. No worker is admitted before it.
+pub(super) fn is_issued(conn: &Connection, packet: &Value) -> Result<bool> {
+    Ok(matches!(admission(conn, packet)?, Admission::Issued(_)))
+}
+
 pub(super) fn is_withheld(conn: &Connection, packet: &Value) -> Result<bool> {
     Ok(matches!(admission(conn, packet)?, Admission::Withheld))
 }
@@ -140,7 +145,7 @@ pub(super) fn deliver_issued<T>(
     home: &Path,
     packet: &Value,
     permit: &Value,
-    delivery_started: &std::cell::Cell<bool>,
+    delivery: &Delivery,
     deliver: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let gate = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -165,7 +170,7 @@ pub(super) fn deliver_issued<T>(
         "admission expired"
     );
     // Keep process-local knowledge across a lost response or externally restored image.
-    delivery_started.set(true);
+    delivery.started.set(true);
     let response = deliver()?;
     gate.commit()?;
     Ok(response)
