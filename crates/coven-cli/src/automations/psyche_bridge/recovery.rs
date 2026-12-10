@@ -74,7 +74,9 @@ enum Admission {
 fn admission(conn: &Connection, packet: &Value) -> Result<Admission> {
     if !matches!(
         schema::generation(conn)?,
-        schema::Generation::Recovery | schema::Generation::Stop
+        schema::Generation::Recovery
+            | schema::Generation::Protected
+            | schema::Generation::Recoverable
     ) {
         return Ok(Admission::Unknown);
     }

@@ -79,9 +79,48 @@ impl Installed {
             .arg("--config")
             .arg(config)
             .arg("automation");
+        let mut event_query;
         match operation {
+            HostOperation::ProtectedStep
+            | HostOperation::ProtectedLookup
+            | HostOperation::ProtectedClose
+            | HostOperation::ProtectedReserve => {
+                command
+                    .arg(match operation {
+                        HostOperation::ProtectedStep => "protected-step",
+                        HostOperation::ProtectedClose => "protected-close",
+                        HostOperation::ProtectedReserve => "protected-reserve-approval",
+                        _ => "protected-lookup",
+                    })
+                    .arg("--packet")
+                    .arg(input.path());
+            }
+            HostOperation::Events(query) => {
+                event_query = tempfile::NamedTempFile::new_in(root)?;
+                let bytes = serde_json::to_vec(query)?;
+                ensure!(bytes.len() <= 4096, "event query too large");
+                event_query.write_all(&bytes)?;
+                event_query.flush()?;
+                command
+                    .arg("events")
+                    .arg("--packet")
+                    .arg(input.path())
+                    .arg("--query")
+                    .arg(event_query.path());
+            }
+            HostOperation::NegotiateProtected => {
+                command.arg("protected-count");
+            }
             HostOperation::Negotiate => {
                 command.arg("host-count");
+            }
+            HostOperation::NegotiatePair(profile) => {
+                command.arg("pair-host-count");
+                // The original pair is advertised without a selector, so an earlier
+                // host still negotiates it. Any other pair profile is named exactly.
+                if profile != super::PAIR_PROFILE {
+                    command.arg("--profile").arg(profile);
+                }
             }
             HostOperation::Adopt(..) => {
                 command
@@ -187,6 +226,7 @@ fn frames(
     let deadline = Instant::now() + Duration::from_secs(10);
     let stdout = child.stdout.take().context("missing consumer stdout")?;
     let (send, recv) = mpsc::sync_channel(2);
+    let event_page = matches!(operation, HostOperation::Events(_));
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout.take(32769));
         for _ in 0..3 {
@@ -199,7 +239,11 @@ fn frames(
                 let _ = send.send(Err("unbounded frame"));
                 break;
             }
-            let frame = serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid frame");
+            let frame = if event_page {
+                super::events::decode_frame(&bytes[..bytes.len() - 1])
+            } else {
+                serde_json::from_slice::<Value>(&bytes).map_err(|_| "invalid frame")
+            };
             if send.send(frame).is_err() {
                 break;
             }
@@ -298,6 +342,35 @@ fn finish(
         ),
         "extra consumer output"
     );
+    if matches!(
+        operation,
+        HostOperation::ProtectedStep
+            | HostOperation::ProtectedLookup
+            | HostOperation::ProtectedClose
+            | HostOperation::ProtectedReserve
+    ) {
+        ensure!(status.success(), "protected operation refused");
+        return Ok(response);
+    }
+    if matches!(operation, HostOperation::NegotiateProtected) {
+        ensure!(
+            status.success()
+                && response["profile"] == super::PROTECTED_PROFILE
+                && response["status"] == "observed"
+                && response["count"].as_u64().is_some()
+                && response["freshAdmission"] == true,
+            "fresh protected admission unavailable"
+        );
+        return Ok(response);
+    }
+    if matches!(operation, HostOperation::Events(_)) {
+        if status.success() {
+            ensure!(response["profile"].is_string(), "expected event page");
+            return Ok(response);
+        }
+        ensure!(status.code() == Some(5), "unexpected event reader exit");
+        return Err(super::events::host_error(&response));
+    }
     if !status.success() {
         if matches!(operation, HostOperation::Lookup | HostOperation::Inspect) {
             if status.code() == Some(5) && response == serde_json::json!({"status":"not_found"}) {
@@ -313,13 +386,28 @@ fn finish(
         }
         anyhow::bail!("consumer refused");
     }
-    if let HostOperation::Negotiate = operation {
+    if matches!(
+        operation,
+        HostOperation::Negotiate | HostOperation::NegotiatePair(_)
+    ) {
+        let recognized = match operation {
+            HostOperation::Negotiate => {
+                response["profile"] == super::PROFILE && response["count"].as_u64().is_some()
+            }
+            HostOperation::NegotiatePair(profile) => {
+                response["profile"] == profile
+                    && response["counts"].as_array().is_some_and(|counts| {
+                        counts.len() == 2 && counts.iter().all(|v| v.as_u64().is_some())
+                    })
+                    && super::Workers::parse(&response["workerEnrollment"]).is_ok()
+            }
+            _ => false,
+        };
         ensure!(
-            response["status"] == "observed"
-                && response["profile"] == super::PROFILE
+            recognized
+                && response["status"] == "observed"
                 && response["audience"] == "psyche.automation.v1"
-                && response["freshAdmission"] == super::HOST_ADMISSION
-                && response["count"].as_u64().is_some(),
+                && response["freshAdmission"] == super::HOST_ADMISSION,
             "unsupported consumer profile"
         );
         return Ok(response);
@@ -352,7 +440,20 @@ fn finish(
                 None
             }
         };
-        return Ok(serde_json::json!({"result":response["result"],"receiptId":receipt}));
+        let mut inspected = serde_json::json!({"result":response["result"],"receiptId":receipt});
+        if let Some(commitment) = response.get("protectedStepDigest") {
+            ensure!(
+                commitment
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("sha256:"))
+                    .is_some_and(|v| v.len() == 64
+                        && v.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                "invalid protected parent commitment"
+            );
+            inspected["protectedStepDigest"] = commitment.clone();
+        }
+        return Ok(inspected);
     }
     Ok(response["result"].clone())
 }

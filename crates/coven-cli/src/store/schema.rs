@@ -313,12 +313,25 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
             value TEXT NOT NULL
         );
 
+        -- Bound eligibility to the committed submission id. Reopening an
+        -- upgraded store must never move the boundary past newer submissions.
+        INSERT INTO store_meta(key, value)
+            SELECT 'threads_window_durability_v1', CAST((SELECT COALESCE(MAX(id), 0) FROM ward_audit) AS TEXT)
+            WHERE NOT EXISTS (SELECT 1 FROM store_meta WHERE key = 'threads_window_durability_v1');
+
         CREATE TABLE IF NOT EXISTS coven_ward_audit_capacity (
             singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
             limit_bytes        INTEGER NOT NULL CHECK (limit_bytes > 0),
             used_bytes         INTEGER NOT NULL CHECK (used_bytes >= 0),
             row_overhead_bytes INTEGER NOT NULL CHECK (row_overhead_bytes > 0),
             wal_limit_bytes    INTEGER NOT NULL CHECK (wal_limit_bytes > 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS coven_window_replay (
+            proposal_id TEXT PRIMARY KEY NOT NULL,
+            submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+            envelope BLOB NOT NULL,
+            visibility_interrupted INTEGER NOT NULL DEFAULT 0 CHECK (visibility_interrupted IN (0,1))
         );
 
         CREATE TABLE IF NOT EXISTS coven_ward_audit_reservations (

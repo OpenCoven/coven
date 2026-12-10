@@ -57,12 +57,9 @@ pub(crate) fn route(
     };
     if let Some(extra) = object
         .keys()
-        .find(|key| key.as_str() != "action" && key.as_str() != "envelope")
+        .find(|key| !matches!(key.as_str(), "action" | "envelope" | "expectedPrincipalId"))
     {
-        return validation_rejection(
-            ACTION,
-            format!("{ACTION} accepts only `action` and `envelope`, not `{extra}`"),
-        );
+        return validation_rejection(ACTION, format!("{ACTION} does not accept `{extra}`"));
     }
     let Some(envelope) = object.get("envelope") else {
         return validation_rejection(ACTION, format!("{ACTION} requires field `envelope`"));
@@ -90,6 +87,24 @@ pub(crate) fn route(
             typed_rejection(ACTION, automation_error(code, message)),
         )
     };
+
+    if let Some(expected) = object.get("expectedPrincipalId") {
+        if !matches!(
+            command,
+            CommandName::MissionSubmit | CommandName::MissionCancel
+        ) {
+            return refuse(
+                ErrorCode::ValidationFailed,
+                "Owner fence applies only to mission commands.".to_owned(),
+            );
+        }
+        if let Err(error) = super::missions::checked_owner(conn, authority, Some(expected)) {
+            return rejected_response(&command_name, &adoption_key, typed_rejection(ACTION, error));
+        }
+    }
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(envelope) {
+        return rejected_response(&command_name, &adoption_key, typed_rejection(ACTION, error));
+    }
 
     if matches!(
         command,
@@ -296,14 +311,19 @@ fn stable_run_control(
             )
         }
         CommandName::MissionSubmit => (
-            super::missions::execute_mission_submit(conn, authority, body, chrono::Utc::now()).map(
-                |answer| match answer {
-                    super::missions::MissionExecution::Success { payload, replayed } => {
-                        Ok((payload, replayed, None))
-                    }
-                    super::missions::MissionExecution::Rejected(error) => Err(error),
-                },
-            ),
+            super::missions::execute_mission_submit(
+                conn,
+                runtime,
+                authority,
+                body,
+                chrono::Utc::now(),
+            )
+            .map(|answer| match answer {
+                super::missions::MissionExecution::Success { payload, replayed } => {
+                    Ok((payload, replayed, None))
+                }
+                super::missions::MissionExecution::Rejected(error) => Err(error),
+            }),
             "automations.mission.submit",
         ),
         CommandName::MissionCancel => (
@@ -1031,6 +1051,39 @@ pub(crate) mod tests {
         let typed: crate::automations::contract::types::AutomationDefinition =
             serde_json::from_value(definition.clone()).unwrap();
         typed.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn rich_commands_cannot_consume_internal_mission_cancellation_keys() {
+        let validator = response_validator();
+        let (_temp, conn) = store();
+        for key in [
+            "mc:reserved-for-mission",
+            "mr:reserved-for-revocation",
+            "rc:reserved-for-delegation",
+        ] {
+            let (status, response) = send(
+                &conn,
+                rich_command("definition.create.v1", key, None, rich(1, "draft", |_| {})),
+            );
+            assert_eq!(status, 400, "{response:?}");
+            let body = response.result.unwrap();
+            assert!(validator.is_valid(&body), "{body}");
+            assert_eq!(body["error"]["code"], "VALIDATION_FAILED");
+            let occupied: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_command_adoptions WHERE adoption_key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(occupied, 0);
+        }
+        assert!(
+            crate::automations::store::get_definition(&conn, "rich-notes")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

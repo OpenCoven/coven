@@ -19,36 +19,135 @@ pub(super) enum Generation {
     Empty,
     Base,
     Recovery,
+    Protected,
+    Recoverable,
+}
+
+/// A table installed on its first use, beside any recovery-capable generation.
+/// Each one is fingerprinted on its own, so the generations stay a single chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Adjunct {
+    /// Owner stop fences for exact sessionless attempts.
     Stop,
 }
 
-pub(super) fn generation(conn: &Connection) -> Result<Generation> {
-    static FORMS: OnceLock<[Vec<Form>; 3]> = OnceLock::new();
-    let actual = forms(conn)?;
+impl Adjunct {
+    const ALL: [Self; 1] = [Self::Stop];
+
+    /// The exact table every object of this adjunct belongs to.
+    fn table(self) -> &'static str {
+        match self {
+            Self::Stop => "automation_psyche_stops_v1",
+        }
+    }
+
+    fn ddl(self) -> &'static str {
+        match self {
+            Self::Stop => super::stop::SCHEMA,
+        }
+    }
+}
+
+struct Canonical {
+    chain: [Vec<Form>; 4],
+    adjuncts: [Vec<Form>; Adjunct::ALL.len()],
+}
+
+struct Layout {
+    generation: Generation,
+    adjuncts: [bool; Adjunct::ALL.len()],
+}
+
+/// Objects of an adjunct table leave `all`. A case alias never matches the exact name,
+/// so it stays behind and fails the generation fingerprint.
+fn take(all: &mut Vec<Form>, adjunct: Adjunct) -> Vec<Form> {
+    let (own, rest) = std::mem::take(all)
+        .into_iter()
+        .partition(|form| form.2 == adjunct.table());
+    *all = rest;
+    own
+}
+
+fn canonical() -> Result<&'static Canonical> {
+    static FORMS: OnceLock<Canonical> = OnceLock::new();
+    if let Some(known) = FORMS.get() {
+        return Ok(known);
+    }
+    let reference = Connection::open_in_memory()?;
+    reference.execute_batch(super::SCHEMA)?;
+    let base = forms(&reference)?;
+    reference.execute_batch(super::recovery::SCHEMA)?;
+    let recovery = forms(&reference)?;
+    reference.execute_batch(super::protected::DDL)?;
+    let protected = forms(&reference)?;
+    reference.execute_batch(super::protected::closure::DDL)?;
+    let recoverable = forms(&reference)?;
+    let mut adjuncts: [Vec<Form>; Adjunct::ALL.len()] = Default::default();
+    for (index, adjunct) in Adjunct::ALL.into_iter().enumerate() {
+        reference.execute_batch(adjunct.ddl())?;
+        adjuncts[index] = take(&mut forms(&reference)?, adjunct);
+        ensure!(!adjuncts[index].is_empty(), "adjunct declares no table");
+    }
+    Ok(FORMS.get_or_init(|| Canonical {
+        chain: [base, recovery, protected, recoverable],
+        adjuncts,
+    }))
+}
+
+fn layout(conn: &Connection) -> Result<Layout> {
+    let mut actual = forms(conn)?;
     if actual.is_empty() {
-        return Ok(Generation::Empty);
+        return Ok(Layout {
+            generation: Generation::Empty,
+            adjuncts: [false; Adjunct::ALL.len()],
+        });
     }
-    if FORMS.get().is_none() {
-        let reference = Connection::open_in_memory()?;
-        reference.execute_batch(super::SCHEMA)?;
-        let base = forms(&reference)?;
-        reference.execute_batch(super::recovery::SCHEMA)?;
-        let recovery = forms(&reference)?;
-        reference.execute_batch(super::stop::SCHEMA)?;
-        let _ = FORMS.set([base, recovery, forms(&reference)?]);
+    let known = canonical()?;
+    let mut adjuncts = [false; Adjunct::ALL.len()];
+    for (index, adjunct) in Adjunct::ALL.into_iter().enumerate() {
+        let own = take(&mut actual, adjunct);
+        ensure!(
+            own.is_empty() || own == known.adjuncts[index],
+            "unsupported Psyche bridge schema fingerprint"
+        );
+        adjuncts[index] = !own.is_empty();
     }
-    let [base, recovery, stop] = FORMS.get().expect("canonical forms initialized");
-    if &actual == stop {
-        return Ok(Generation::Stop);
-    }
-    if &actual == recovery {
-        return Ok(Generation::Recovery);
-    }
+    let [base, recovery, protected, recoverable] = &known.chain;
+    let generation = if &actual == recoverable {
+        Generation::Recoverable
+    } else if &actual == protected {
+        Generation::Protected
+    } else if &actual == recovery {
+        Generation::Recovery
+    } else {
+        ensure!(
+            &actual == base,
+            "unsupported Psyche bridge schema fingerprint"
+        );
+        Generation::Base
+    };
+    // An adjunct is only ever installed after the recovery tables it relies on.
     ensure!(
-        &actual == base,
+        generation != Generation::Base || adjuncts == [false; Adjunct::ALL.len()],
         "unsupported Psyche bridge schema fingerprint"
     );
-    Ok(Generation::Base)
+    Ok(Layout {
+        generation,
+        adjuncts,
+    })
+}
+
+pub(super) fn generation(conn: &Connection) -> Result<Generation> {
+    Ok(layout(conn)?.generation)
+}
+
+/// Whether this adjunct's table exists, in its exact canonical form.
+pub(super) fn has(conn: &Connection, adjunct: Adjunct) -> Result<bool> {
+    let index = Adjunct::ALL
+        .iter()
+        .position(|known| *known == adjunct)
+        .expect("listed adjunct");
+    Ok(layout(conn)?.adjuncts[index])
 }
 
 pub(super) fn installed(conn: &Connection) -> Result<bool> {
@@ -64,7 +163,10 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
         "Psyche schema creation requires the reservation transaction"
     );
     let before = generation(conn)?;
-    if matches!(before, Generation::Recovery | Generation::Stop) {
+    if matches!(
+        before,
+        Generation::Recovery | Generation::Protected | Generation::Recoverable
+    ) {
         return Ok(());
     }
     if before == Generation::Empty {
@@ -78,15 +180,17 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn ensure_stop_schema(conn: &Connection) -> Result<()> {
-    if generation(conn)? == Generation::Stop {
+/// Installs one adjunct in the caller's transaction, leaving the generation as it was.
+pub(super) fn ensure_adjunct(conn: &Connection, adjunct: Adjunct) -> Result<()> {
+    if has(conn, adjunct)? {
         return Ok(());
     }
     ensure_schema(conn)?;
-    conn.execute_batch(super::stop::SCHEMA)?;
+    let before = generation(conn)?;
+    conn.execute_batch(adjunct.ddl())?;
     ensure!(
-        generation(conn)? == Generation::Stop,
-        "missing exact-attempt stop schema"
+        has(conn, adjunct)? && generation(conn)? == before,
+        "missing Psyche bridge adjunct schema"
     );
     Ok(())
 }

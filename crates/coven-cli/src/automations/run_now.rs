@@ -79,6 +79,9 @@ fn execute(
     now: DateTime<Utc>,
     immutable: bool,
 ) -> Result<RunNowExecution, String> {
+    if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
+        return Ok(RunNowExecution::Rejected(error));
+    }
     let mut canonical = canonicalize(&body)
         .map_err(|error| format!("failed to canonicalize runNow request: {error:#}"))?;
     if immutable {

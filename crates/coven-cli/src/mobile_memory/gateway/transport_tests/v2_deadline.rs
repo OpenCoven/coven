@@ -232,6 +232,8 @@ impl Journey {
             .env_clear()
             .args(["--exact", CHILD_TEST, "--nocapture"])
             .env(CHILD_ENV, "1")
+            // Each room worker names its steps on stderr (#1855).
+            .env("COVEN_TEST_COUNTER_ROOM_TRACE", "1")
             .env("COVEN_HOME", &home)
             .env("HOME", &user)
             .env("TMPDIR", &home)

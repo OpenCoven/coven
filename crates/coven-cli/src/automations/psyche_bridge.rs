@@ -2,7 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::{TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::Path;
 use uuid::Uuid;
@@ -28,7 +28,9 @@ use super::scoped_read::{
 use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
+mod events;
 mod host;
+mod protected;
 mod recovery;
 mod schema;
 pub(super) mod stop;
@@ -36,6 +38,14 @@ pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.protected.prepare.v1",
+    "coven.automations.psyche.protected.approve.v1",
+    "coven.automations.psyche.protected.expire.v1",
+    "coven.automations.psyche.protected.withdraw.v1",
+    "coven.automations.psyche.protected.lookup.v1",
+    "coven.automations.psyche.protected.reconcile.v1",
+    "coven.automations.psyche.inspectMissionAttempt.v1",
+    "coven.automations.psyche.events.v1",
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
     "coven.automations.psyche.lookup.v1",
@@ -66,6 +76,13 @@ BEGIN SELECT RAISE(ABORT,'retained Psyche result'); END;
 #[derive(Deserialize)]
 #[serde(tag = "action", deny_unknown_fields, rename_all_fields = "camelCase")]
 enum Command {
+    #[serde(rename = "coven.automations.psyche.inspectMissionAttempt.v1")]
+    InspectMissionAttempt {
+        profile: String,
+        expected_principal_id: String,
+        mission_id: String,
+        attempt_id: String,
+    },
     #[serde(rename = "coven.automations.psyche.pin.v1")]
     Pin {
         profile: String,
@@ -82,6 +99,14 @@ enum Command {
         automation_id: String,
         expected_revision: u64,
     },
+    #[serde(rename = "coven.automations.psyche.events.v1")]
+    Events {
+        profile: String,
+        adoption_key: AdoptionKey,
+        execution_id: String,
+        limit: u8,
+        reset: bool,
+    },
     #[serde(rename = "coven.automations.psyche.lookup.v1")]
     Lookup {
         profile: String,
@@ -96,11 +121,11 @@ enum Command {
     Settle {
         profile: String,
         adoption_key: AdoptionKey,
-        result: HostResult,
+        result: Value,
     },
 }
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HostResult {
     profile: String,
@@ -110,6 +135,28 @@ struct HostResult {
     execution_id: String,
     request_digest: String,
     output_digest: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    report: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    workers: Option<Vec<Value>>,
+    /// Aggregate outcome of the outcome pair profile. No other profile carries it.
+    #[serde(
+        default,
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    outcome: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    failed_dependency: Option<Value>,
 }
 
 fn rejection(code: ErrorCode, reason: &str) -> ErrorEnvelope {
@@ -127,7 +174,16 @@ pub(crate) fn execute(
             "Psyche bridge requires owner-local IPC.",
         ));
     }
-    if payload["profile"] != PROFILE {
+    if payload["profile"] == PROTECTED_PROFILE || payload["profile"] == RECOVERABLE_PROFILE {
+        return protected::execute(payload, conn).map_err(|e| {
+            let (code, msg) = e
+                .downcast_ref::<Refused>()
+                .map(|v| (v.0, v.1))
+                .unwrap_or((ErrorCode::Internal, "Protected step evidence unavailable."));
+            rejection(code, msg)
+        });
+    }
+    if !payload["profile"].as_str().is_some_and(bridge_profile) {
         return Err(rejection(
             ErrorCode::CapabilityUnsupported,
             "Psyche bridge profile is unsupported.",
@@ -173,9 +229,26 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
+/// The digest profile and the two separately enrolled pair profiles.
+fn bridge_profile(profile: &str) -> bool {
+    profile == PROFILE || pair_profile(profile)
+}
+
+fn pair_profile(profile: &str) -> bool {
+    profile == PAIR_PROFILE || profile == OUTCOME_PAIR_PROFILE
+}
+
 #[derive(Clone, Copy)]
 enum HostOperation<'a> {
     Negotiate,
+    /// Names the exact pair profile the host must advertise with its enrollment.
+    NegotiatePair(&'a str),
+    NegotiateProtected,
+    ProtectedStep,
+    ProtectedLookup,
+    ProtectedClose,
+    ProtectedReserve,
+    Events(&'a Value),
     Adopt(&'a Connection, &'a std::cell::Cell<bool>),
     Lookup,
     Inspect,
@@ -188,10 +261,82 @@ fn run(
     mut exchange: impl FnMut(&Path, &Value, HostOperation<'_>) -> Result<Value>,
 ) -> Result<Value> {
     let check = |p: String| {
-        ensure!(p == PROFILE, "profile mismatch");
+        ensure!(bridge_profile(&p), "profile mismatch");
         Ok::<_, anyhow::Error>(())
     };
     match command {
+        Command::InspectMissionAttempt {
+            profile,
+            expected_principal_id,
+            mission_id,
+            attempt_id,
+        } => {
+            if profile != PROFILE {
+                return Err(refused(
+                    ErrorCode::CapabilityUnsupported,
+                    "Mission inspection requires the single-operation Psyche profile.",
+                ));
+            }
+            let inaccessible = || refused(ErrorCode::NotFound, "Mission attempt unavailable.");
+            let tx = conn.unchecked_transaction()?;
+            let principal = super::missions::checked_owner(
+                &tx,
+                CommandAuthority::OwnerLocal,
+                Some(&json!(expected_principal_id)),
+            )
+            .map_err(|_| inaccessible())?;
+            let attempt = bound_mission_attempt(&tx, &mission_id, &principal, Some(&attempt_id))?
+                .ok_or_else(inaccessible)?;
+            let packet = attempt.checked_packet(&tx, &mission_id, &principal)?;
+            let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
+            if let Some(receipt) = read_receipt(&tx, home, &packet, &attempt.key)? {
+                let checked = exchange(home, &packet, HostOperation::Inspect)?;
+                ensure!(
+                    checked["receiptId"].is_string()
+                        && checked["receiptId"] == receipt["baseReceipt"]["receiptId"]
+                        && checked["receiptId"].as_str() == attempt.receipt_id.as_deref()
+                        && checked["result"] == receipt["result"],
+                    "receipt not verified by pinned host"
+                );
+                result["verdict"] = json!("verified");
+                result["receiptId"] = checked["receiptId"].clone();
+                result["report"] = receipt["result"]["report"].clone();
+                result["receiptDigest"] = json!(format!(
+                    "sha256:{}",
+                    receipt["baseReceipt"]["integrity"]["value"]
+                        .as_str()
+                        .context("missing receipt digest")?
+                ));
+            }
+            tx.commit()?;
+            Ok(result)
+        }
+        Command::Events {
+            profile,
+            adoption_key,
+            execution_id,
+            limit,
+            reset,
+        } => {
+            check(profile)?;
+            events::poll(
+                conn,
+                adoption_key.as_str(),
+                &execution_id,
+                limit,
+                reset,
+                |packet, query| {
+                    let capabilities = exchange(home, &Value::Null, HostOperation::Negotiate)?;
+                    if capabilities["eventProfile"] != events::PAGE_PROFILE {
+                        return Err(refused(
+                            ErrorCode::CapabilityUnsupported,
+                            "The installed Psyche does not advertise event pages v1.",
+                        ));
+                    }
+                    exchange(home, packet, HostOperation::Events(query))
+                },
+            )
+        }
         Command::Pin { profile, key_id } => {
             check(profile)?;
             let record = match key_id {
@@ -211,7 +356,9 @@ fn run(
             profile,
             adoption_key,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
+            let packet = required_packet(conn, adoption_key.as_str())?;
+            check_packet_profile(&packet, &profile)?;
             recovery::reconcile(conn, home, adoption_key.as_str(), exchange)
         }
         Command::Dispatch {
@@ -220,7 +367,7 @@ fn run(
             automation_id,
             expected_revision,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
             let key = adoption_key.as_str();
             // Key creation takes its own transaction. Historical reads never provision
             // a replacement key, even if a signing role has since been revoked.
@@ -230,23 +377,51 @@ fn run(
             let missing = packet(&preflight, key)?.is_none();
             if missing {
                 check_unclaimed_key(&preflight, key)?;
-            }
-            preflight.commit()?;
-            if missing {
                 if !cfg!(unix) {
                     return Err(unsupported_host_platform());
                 }
-                exchange(home, &Value::Null, HostOperation::Negotiate).map_err(|_| {
+                let (definition, _) =
+                    definition_at_revision(&preflight, &automation_id, expected_revision)?;
+                profile_request(&definition, &profile)?;
+            }
+            preflight.commit()?;
+            let mut negotiated = HostNegotiation::default();
+            if missing {
+                let negotiation = if pair_profile(&profile) {
+                    HostOperation::NegotiatePair(&profile)
+                } else {
+                    HostOperation::Negotiate
+                };
+                let advertised = exchange(home, &Value::Null, negotiation).map_err(|_| {
                     refused(
                         ErrorCode::CapabilityUnsupported,
                         "Installed Psyche does not support the negotiated profile.",
                     )
                 })?;
+                if pair_profile(&profile) {
+                    negotiated.workers = Some(
+                        Workers::parse(&advertised["workerEnrollment"]).map_err(|_| {
+                            refused(
+                                ErrorCode::CapabilityUnsupported,
+                                "Installed Psyche has no valid two-worker enrollment.",
+                            )
+                        })?,
+                    );
+                } else {
+                    negotiated.retention_supported = advertised["operationDescriptors"]
+                        .as_array()
+                        .is_some_and(|operations| {
+                            operations
+                                .iter()
+                                .any(|operation| operation == Operation::RetentionReport.version())
+                        });
+                }
                 authority_keys::ensure_role_keys(conn, home, Utc::now())?;
             }
             let (packet, fresh) = crate::store::durable_transaction(conn, || {
                 let found = match packet(conn, key)? {
                     Some(packet) => {
+                        check_packet_profile(&packet, &profile)?;
                         if packet["invocation"]["automationId"] != automation_id
                             || packet["invocation"]["automationRevision"] != expected_revision
                         {
@@ -258,7 +433,15 @@ fn run(
                         (packet, false)
                     }
                     None => (
-                        reserve(conn, home, key, &automation_id, expected_revision)?,
+                        reserve(
+                            conn,
+                            home,
+                            key,
+                            &automation_id,
+                            expected_revision,
+                            &profile,
+                            &negotiated,
+                        )?,
                         true,
                     ),
                 };
@@ -295,9 +478,10 @@ fn run(
             profile,
             adoption_key,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
             let tx = conn.unchecked_transaction()?;
             let packet = required_packet(&tx, adoption_key.as_str())?;
+            check_packet_profile(&packet, &profile)?;
             let receipt = read_receipt(&tx, home, &packet, adoption_key.as_str())?;
             tx.commit()?;
             crate::store::durable_barrier(conn)?;
@@ -308,10 +492,10 @@ fn run(
             adoption_key,
             result,
         } => {
-            check(profile)?;
+            check(profile.clone())?;
             let key = adoption_key.as_str();
             let packet = required_packet(conn, key)?;
-            let result = serde_json::to_value(result)?;
+            check_packet_profile(&packet, &profile)?;
             validate_result(&packet, &result)?;
             if let Some(existing) = read_receipt(conn, home, &packet, key)? {
                 ensure_same(&existing["result"], &result)?;
@@ -344,13 +528,128 @@ fn run(
                         "Host retains a receipt absent from this producer. Preserve the original.",
                     ));
                 }
-                settle(conn, home, &packet, &result, key)?;
+                settle(
+                    conn,
+                    home,
+                    &packet,
+                    &result,
+                    key,
+                    observed.get("protectedStepDigest"),
+                )?;
                 read_receipt(conn, home, &packet, key)?.context("receipt not committed")
             })?;
             crate::store::durable_barrier(conn)?;
             Ok(evidence)
         }
     }
+}
+
+/// Select the owner's exact attempt, or the sole settlement of the one-shot retention mission.
+struct BoundMissionAttempt {
+    key: String,
+    id: String,
+    occurrence_id: String,
+    run_id: String,
+    receipt_id: Option<String>,
+}
+
+impl BoundMissionAttempt {
+    fn checked_packet(
+        &self,
+        conn: &Connection,
+        mission_id: &str,
+        principal: &str,
+    ) -> Result<Value> {
+        let packet = required_packet(conn, &self.key)?;
+        let binding = &packet["executionBinding"];
+        ensure!(
+            binding["base"]["automationId"] == mission_id
+                && binding["base"]["attemptId"] == self.id
+                && binding["base"]["adoptionKey"] == self.key
+                && binding["base"]["occurrenceId"] == self.occurrence_id
+                && binding["base"]["runId"] == self.run_id
+                && binding["principal"]["principalId"] == principal,
+            "mission binding differs"
+        );
+        Ok(packet)
+    }
+}
+
+fn bound_mission_attempt(
+    conn: &Connection,
+    mission_id: &str,
+    principal: &str,
+    attempt_id: Option<&str>,
+) -> Result<Option<BoundMissionAttempt>> {
+    Ok(conn
+        .query_row(
+            "SELECT a.adoption_key, a.id, m.occurrence_id, r.id, r.receipt_id
+             FROM automation_missions m
+             JOIN automation_attempts a ON a.occurrence_id = m.occurrence_id
+             JOIN automation_runs r ON r.id = a.run_id AND r.occurrence_id = m.occurrence_id
+                                                   AND r.automation_id = m.automation_id
+             WHERE m.mission_id = ?1 AND m.principal_id = ?2 AND m.envelope_id = ?3
+               AND (a.id = ?4 OR (?4 IS NULL AND a.attempt_number = 1 AND a.state = 'succeeded'))",
+            params![
+                mission_id,
+                principal,
+                Operation::RetentionReport.version(),
+                attempt_id
+            ],
+            |row| {
+                Ok(BoundMissionAttempt {
+                    key: row.get(0)?,
+                    id: row.get(1)?,
+                    occurrence_id: row.get(2)?,
+                    run_id: row.get(3)?,
+                    receipt_id: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub(super) enum RetainedMissionReport {
+    Missing,
+    Withheld,
+    Verified { receipt_id: String, content: String },
+}
+
+/// Reuse the producer's signed receipt and deterministic report check. This opens
+/// no host process and is safe inside the caller's existing SQLite snapshot.
+pub(super) fn retained_mission_report(
+    conn: &Connection,
+    mission_id: &str,
+    principal: &str,
+) -> Result<RetainedMissionReport> {
+    let Some(attempt) = bound_mission_attempt(conn, mission_id, principal, None)? else {
+        return Ok(RetainedMissionReport::Missing);
+    };
+    let Some(receipt_id) = attempt.receipt_id.as_deref() else {
+        return Ok(RetainedMissionReport::Missing);
+    };
+    let verified = (|| {
+        let home = authority_keys::store_home(conn).context("no persistent controller home")?;
+        let packet = attempt.checked_packet(conn, mission_id, principal)?;
+        read_receipt(conn, &home, &packet, &attempt.key)
+    })();
+    let receipt = match verified {
+        Ok(Some(receipt)) => receipt,
+        Err(error) if error.is::<rusqlite::Error>() => return Err(error),
+        // The successful attempt and its receipt were committed together. Later
+        // trust loss withholds the artifact without changing that settlement.
+        _ => return Ok(RetainedMissionReport::Withheld),
+    };
+    let content = receipt["result"]["report"].as_str();
+    Ok(match content {
+        Some(content) if receipt["baseReceipt"]["receiptId"] == receipt_id => {
+            RetainedMissionReport::Verified {
+                receipt_id: receipt_id.to_owned(),
+                content: content.to_owned(),
+            }
+        }
+        _ => RetainedMissionReport::Withheld,
+    })
 }
 
 fn unsupported_host_platform() -> anyhow::Error {
@@ -459,24 +758,50 @@ fn required_packet(conn: &Connection, key: &str) -> Result<Value> {
 fn validate_result(packet: &Value, result: &Value) -> Result<()> {
     let r: HostResult = serde_json::from_value(result.clone())?;
     let invocation = &packet["invocation"];
+    let request: PsycheRequest = serde_json::from_value(packet["request"].clone())?;
+    let text = request
+        .text()
+        .context("worker result requires a read-only request")?;
+    let expected_report = request
+        .is_retention()
+        .then(|| retention_report(text))
+        .transpose()?;
+    let output = expected_report.as_deref().unwrap_or(text);
     let expected = format!(
         "sha256:{}",
-        super::contract::canonical_json::sha256_hex(
-            packet["request"]["text"]
-                .as_str()
-                .context("missing text")?
-                .as_bytes()
-        )
+        super::contract::canonical_json::sha256_hex(output.as_bytes())
     );
     let id = r
         .execution_id
         .strip_prefix("psyche-execution:")
         .unwrap_or_default();
-    if r.profile != "psyche.automation.result.v1"
+    let versioned = r.outcome.is_some() || r.failed_dependency.is_some();
+    let correct_profile = match (&request, invocation["profile"].as_str()) {
+        (PsycheRequest::Pair(pair), Some(PAIR_PROFILE)) if pair.profile() == PAIR_PROFILE => {
+            let workers = Workers::parse(&invocation["workerEnrollment"])?;
+            !versioned
+                && r.workers.is_some()
+                && workers.validates_result(invocation, result, &expected)?
+        }
+        (PsycheRequest::Pair(pair), Some(OUTCOME_PAIR_PROFILE))
+            if pair.profile() == OUTCOME_PAIR_PROFILE =>
+        {
+            // The whole aggregate, including which lane failed, is recomputed from the
+            // signed request. The presented result only contributes its entry digests.
+            Workers::parse(&invocation["workerEnrollment"])?
+                .validates_outcome(invocation, pair, result)?
+        }
+        (PsycheRequest::Digest(_), Some(PROFILE)) => {
+            !versioned && r.profile == "psyche.automation.result.v1" && r.workers.is_none()
+        }
+        _ => false,
+    };
+    if !correct_profile
         || invocation["producerInstance"] != r.producer_instance
         || invocation["invocationKey"] != r.invocation_key
         || invocation["attemptId"] != r.attempt_id
         || invocation["requestDigest"] != r.request_digest
+        || expected_report != r.report
         || expected != r.output_digest
         || id.len() != 26
         || !id
@@ -500,7 +825,8 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
         [key],
         |row| row.get(0),
     )?;
-    if taken {
+    let protected = matches!(schema::generation(conn)?,schema::Generation::Protected|schema::Generation::Recoverable) && conn.query_row("SELECT EXISTS (SELECT 1 FROM automation_psyche_protected_requests_v1 WHERE adoption_key=?1)", [key], |r| r.get::<_,bool>(0))?;
+    if taken || protected {
         return Err(refused(
             ErrorCode::AdoptionReplayMismatch,
             "Adoption key already belongs to another automation command or attempt.",
@@ -509,9 +835,38 @@ fn check_unclaimed_key(conn: &Connection, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -> Result<Value> {
-    // Repeat under the durable writer lock in case another command won after negotiation.
-    check_unclaimed_key(conn, key)?;
+pub(super) fn read_operation_input(
+    home: &Path,
+    project: &Path,
+    scopes: &[Value],
+    path: &str,
+) -> Result<String> {
+    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
+    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
+    let mut reader = ScopedReader::new(
+        scopes,
+        &[(RootKind::Project, project)],
+        &protected,
+        scoped_read::ReadPolicy {
+            file_bytes: 4096,
+            ..R0_READ_POLICY
+        },
+    )
+    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
+    let input = reader
+        .serve(&json!({"operation":"read_file","root":"project","path":path}))
+        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
+    match input.body {
+        Body::File { content } => Ok(content),
+        _ => bail!("Psyche requires a complete authorized file"),
+    }
+}
+
+fn definition_at_revision(
+    conn: &Connection,
+    id: &str,
+    revision: u64,
+) -> Result<(RoutineDefinition, String)> {
     let (raw, current, definition_digest): (String, i64, String) = conn
         .query_row(
             "SELECT definition_json,revision,definition_digest FROM automation_definitions
@@ -531,26 +886,92 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     definition
         .validate_durable()
         .map_err(|_| refused(ErrorCode::ValidationFailed, "Invalid stored definition."))?;
+    Ok((definition, definition_digest))
+}
+
+fn check_packet_profile(packet: &Value, profile: &str) -> Result<()> {
+    if packet["invocation"]["profile"] != profile {
+        return Err(refused(
+            ErrorCode::AdoptionReplayMismatch,
+            "Psyche invocation has a different retained profile.",
+        ));
+    }
+    Ok(())
+}
+
+fn profile_request<'a>(
+    definition: &'a RoutineDefinition,
+    profile: &str,
+) -> Result<&'a PsycheRequest> {
+    let request = definition
+        .authority
+        .as_ref()
+        .and_then(|a| a.psyche_request.as_ref());
+    match request {
+        Some(request) if request.dispatch_profile() == Some(profile) => Ok(request),
+        _ => Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Definition does not support the exact requested Psyche profile.",
+        )),
+    }
+}
+
+#[derive(Default)]
+struct HostNegotiation {
+    workers: Option<Workers>,
+    retention_supported: bool,
+}
+
+fn reserve(
+    conn: &Connection,
+    home: &Path,
+    key: &str,
+    id: &str,
+    revision: u64,
+    profile: &str,
+    negotiated: &HostNegotiation,
+) -> Result<Value> {
+    // Repeat under the durable writer lock in case another command won after negotiation.
+    check_unclaimed_key(conn, key)?;
+    let (definition, definition_digest) = definition_at_revision(conn, id, revision)?;
+    let request = profile_request(&definition, profile)?;
     let authority = definition
         .authority
         .as_ref()
-        .filter(|_| definition.declares_psyche_action())
-        .ok_or_else(|| {
-            refused(
-                ErrorCode::CapabilityUnsupported,
-                "Definition has no Psyche digest action.",
-            )
-        })?;
-    let request = authority
-        .psyche_request
-        .as_ref()
-        .context("no digest action")?;
+        .context("no Psyche authority")?;
+    if request.is_retention() && !negotiated.retention_supported {
+        return Err(refused(
+            ErrorCode::CapabilityUnsupported,
+            "Host did not advertise retention-report.1.",
+        ));
+    }
     let now = Utc::now();
-    let occurrence = format!("occurrence-{}", Uuid::new_v4().simple());
+    let mission: Option<(String, String)> = conn
+        .query_row(
+            "SELECT occurrence_id,envelope_id FROM automation_missions WHERE automation_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let occurrence = match &mission {
+        Some((occurrence, envelope)) => {
+            ensure!(
+                request.is_retention()
+                    && envelope == Operation::RetentionReport.version()
+                    && key == format!("psyche:{id}"),
+                "mission binding differs"
+            );
+            let available: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM automation_occurrences o WHERE o.id=?1 AND o.automation_id=?2 AND o.state='claimed' AND NOT EXISTS(SELECT 1 FROM automation_runs r WHERE r.occurrence_id=o.id))",params![occurrence,id],|r|r.get(0))?;
+            ensure!(available, "mission occurrence unavailable");
+            occurrence.clone()
+        }
+        None => format!("occurrence-{}", Uuid::new_v4().simple()),
+    };
     let run = format!("run-{}", Uuid::new_v4().simple());
     let attempt = format!("attempt-{run}-1");
-    if !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
-        .map_err(|e| anyhow!(e))?
+    if mission.is_none()
+        && !occurrences::insert_claimed_occurrence(conn, &occurrence, id, "psyche", 5, now)
+            .map_err(|e| anyhow!(e))?
     {
         return Err(refused(
             ErrorCode::OverlapForbidden,
@@ -583,7 +1004,8 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
          VALUES (?1,?2,?3,1,?4,?5,'adopted','initial',?6,?6)",
         params![attempt, run, occurrence, key, fence, now.millis_z()],
     )?;
-    let adapter = TrustedAuthority::new(conn, home, now);
+    let adapter =
+        TrustedAuthority::new(conn, home, now).with_psyche_workers(negotiated.workers.as_ref());
     let extensions = adapter
         .resolve(&AutomationAuthorityRequest {
             automation_id: id.to_owned(),
@@ -617,22 +1039,13 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     };
     let binding = serde_json::to_value(&extension.execution_binding)?;
     let project = Path::new(definition.cwd.as_deref().context("no project")?);
-    let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
-    let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
-    let mut reader = ScopedReader::new(
-        &authority.scopes,
-        &[(RootKind::Project, project)],
-        &protected,
-        scoped_read::ReadPolicy {
-            file_bytes: 4096,
-            ..R0_READ_POLICY
-        },
-    )
-    .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
-    let input = reader
-        .serve(&json!({"operation":"read_file","root":"project","path":INPUT}))
-        .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
-    if !matches!(input.body,Body::File {content} if content==request.text) {
+    let path = request
+        .input_path()
+        .context("worker input requires a read-only request")?;
+    let expected = request
+        .text()
+        .context("worker input requires a read-only request")?;
+    if read_operation_input(home, project, &authority.scopes, path)? != expected {
         return Err(refused(
             ErrorCode::ValidationFailed,
             "Psyche input differs from the authorized definition.",
@@ -661,7 +1074,25 @@ fn reserve(conn: &Connection, home: &Path, key: &str, id: &str, revision: u64) -
     Ok(packet)
 }
 
-fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &str) -> Result<()> {
+/// Whether this packet's validated result is the outcome profile's terminal failure.
+fn settles_failed(packet: &Value) -> Result<bool> {
+    Ok(
+        match serde_json::from_value::<PsycheRequest>(packet["request"].clone())? {
+            PsycheRequest::Pair(pair) => pair.implies_failure(),
+            _ => false,
+        },
+    )
+}
+
+fn settle(
+    conn: &Connection,
+    home: &Path,
+    packet: &Value,
+    result: &Value,
+    key: &str,
+    protected_digest: Option<&Value>,
+) -> Result<()> {
+    let closure = protected::allow_settlement(conn, home, key, protected_digest)?;
     recovery::require_original_signer(conn, home, packet)?;
     let binding: AutomationExecutionBinding =
         serde_json::from_value(packet["executionBinding"].clone())?;
@@ -670,10 +1101,21 @@ fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &
     let occurrence = binding.base.occurrence_id.as_str();
     let now = Utc::now();
     let familiar:String=conn.query_row("SELECT familiar_id FROM automation_runs WHERE id=?1 AND status='running' AND runtime='psyche'",[run],|r|r.get(0))?;
-    ensure!(conn.execute("UPDATE automation_attempts SET state='succeeded',settled_at=?2 WHERE id=?1 AND state='started' AND adoption_key=?3",params![attempt,now.millis_z(),key])?==1,"attempt not live");
+    // The caller validated the result against the signed packet, so the terminal state
+    // follows from the signed request alone. A failed attempt is never retried: every
+    // Psyche definition is limited to one attempt, and this settlement is terminal.
+    let failed = settles_failed(packet)?;
+    let terminal = if failed { "failed" } else { "succeeded" };
+    ensure!(conn.execute("UPDATE automation_attempts SET state=?4,settled_at=?2 WHERE id=?1 AND state='started' AND adoption_key=?3",params![attempt,now.millis_z(),key,terminal])?==1,"attempt not live");
     ensure!(
-        occurrences::settle_occurrence(conn, occurrence, "succeeded", None, now)
-            .map_err(|e| anyhow!(e))?,
+        occurrences::settle_occurrence(
+            conn,
+            occurrence,
+            terminal,
+            failed.then_some("authenticated worker outcome reports failure"),
+            now
+        )
+        .map_err(|e| anyhow!(e))?,
         "occurrence not live"
     );
     ensure!(
@@ -681,7 +1123,7 @@ fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &
             conn,
             run,
             runs::RunFinish {
-                status: "succeeded",
+                status: terminal,
                 exit_code: None,
                 session_id: None,
                 log_json: None,
@@ -692,7 +1134,7 @@ fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &
         "run not live"
     );
     let id = format!("receipt-{}", Uuid::new_v4().simple());
-    let receipt = receipts::build_psyche_receipt(&id, &binding, &familiar, now, result)?;
+    let receipt = receipts::build_psyche_receipt(&id, &binding, &familiar, now, result, failed)?;
     let adapter = TrustedAuthority::new(conn, home, now);
     let sidecar = adapter.produce_terminal_evidence(&AutomationTerminalAuthorityRequest {
         execution_binding: &binding,
@@ -709,9 +1151,18 @@ fn settle(conn: &Connection, home: &Path, packet: &Value, result: &Value, key: &
         sequence,
     )?;
     receipts::commit_authorized_receipt(conn, &receipt, &event, &sidecar, &adapter)?;
+    let stored_result = if let Some(closure) = closure {
+        let retained = receipts::read_authorized_receipt(conn, &id, &adapter)?
+            .context("authorized receipt missing")?;
+        let base = json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence});
+        protected::closure::attach(conn, home, key, &base, &closure, now)?;
+        json!({"result":result,"protectedClosureDigest":digest(&closure)?})
+    } else {
+        result.clone()
+    };
     conn.execute(
         "INSERT INTO automation_psyche_results_v1(adoption_key,receipt_id,result) VALUES(?1,?2,?3)",
-        params![key, id, serde_json::to_string(result)?],
+        params![key, id, serde_json::to_string(&stored_result)?],
     )?;
     Ok(())
 }
@@ -759,9 +1210,19 @@ fn read_receipt(
     if produced < record.valid_from || record.valid_until.is_some_and(|end| produced >= end) {
         return Err(unavailable());
     }
-    let result: Value = serde_json::from_str(&result)?;
-    validate_result(packet, &result)?;
-    let result_digest = super::contract::canonical_json::sha256_digest(&result)?;
+    let stored: Value = serde_json::from_str(&result)?;
+    let commitment = stored.get("protectedClosureDigest");
+    let result = if commitment.is_some() {
+        ensure!(
+            stored.as_object().is_some_and(|o| o.len() == 2),
+            "invalid protected result"
+        );
+        &stored["result"]
+    } else {
+        &stored
+    };
+    validate_result(packet, result)?;
+    let result_digest = super::contract::canonical_json::sha256_digest(result)?;
     ensure!(
         serde_json::to_value(&retained.authority.execution_binding)? == packet["executionBinding"]
             && retained
@@ -771,9 +1232,13 @@ fn read_receipt(
                 .is_some_and(|d| d.value.as_str() == result_digest),
         "receipt binding mismatch"
     );
-    Ok(Some(
-        json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence}),
-    ))
+    let mut base = json!({"packet":packet,"result":result,"baseReceipt":retained.receipt,"receiptEvidence":retained.authority.receipt_evidence});
+    protected::closure::restore_receipt(conn, home, key, &mut base)?;
+    ensure!(
+        base.get("protectedClosure").map(|e| &e["closureDigest"]) == commitment,
+        "incomplete protected terminal evidence"
+    );
+    Ok(Some(base))
 }
 
 #[cfg(test)]

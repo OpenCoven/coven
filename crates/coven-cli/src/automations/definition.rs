@@ -201,7 +201,7 @@ pub struct RoutineAuthority {
     pub proposal_safe: bool,
     /// An owner-pinned, read-only request for the negotiated Psyche exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psyche_request: Option<super::contract::psyche::DigestRequest>,
+    pub psyche_request: Option<super::contract::psyche::PsycheRequest>,
 }
 
 /// The #857 risk classes.

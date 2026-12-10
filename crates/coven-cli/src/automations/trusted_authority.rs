@@ -1,11 +1,14 @@
 //! The trusted Runtime Authority adapter (coven#857, slice 6).
 //!
 //! It composes slices 1–5 into the `AutomationDispatchAuthority` the runner
-//! consults for a routine that declares authority. For one attempt, inside the
-//! runner's launch transaction, it:
+//! consults for a routine that declares authority, or for a mission. For one
+//! attempt, inside the runner's launch transaction, it:
 //!
-//! 1. checks the owner grant: the owner activation of the current revision
-//!    (slice 2), with a fresh nonce and validity window;
+//! 1. checks the owner grant, with a fresh nonce and validity window: the
+//!    owner activation of the current revision (slice 2), or a mission's
+//!    submit, its one-run grant, which also bounds the window by the
+//!    mission's `validUntil`. A mission is an R0 `analysis.read` of the
+//!    scopes its submit named, and runs only the familiar revision it named;
 //! 2. picks the runtime envelope that enforces the declared grant, refusing a
 //!    grant no envelope enforces;
 //! 3. issues a familiar embodiment binding from the ledger (slice 3);
@@ -42,6 +45,7 @@ use super::contract::canonical_json::{canonicalize, sha256_hex};
 use super::contract::types::ExtensionBag;
 use super::definition::{RoutineAuthority, RoutineDefinition, RoutineRiskClass};
 use super::ed25519_trust::authenticate_authority_extension;
+use super::missions;
 use super::owner_grants::{self, OwnerAuthorization, OwnerAuthorizationRefusal};
 use super::runner::{
     AutomationAuthorityRequest, AutomationDispatchAuthority, AutomationTerminalAuthorityRequest,
@@ -85,6 +89,7 @@ pub(crate) struct TrustedAuthority<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
     now: DateTime<Utc>,
+    psyche_workers: Option<&'a super::contract::psyche::Workers>,
 }
 
 impl<'a> TrustedAuthority<'a> {
@@ -96,7 +101,16 @@ impl<'a> TrustedAuthority<'a> {
             conn,
             coven_home,
             now,
+            psyche_workers: None,
         }
+    }
+
+    pub(super) fn with_psyche_workers(
+        mut self,
+        workers: Option<&'a super::contract::psyche::Workers>,
+    ) -> Self {
+        self.psyche_workers = workers;
+        self
     }
 
     fn compose(
@@ -111,7 +125,12 @@ impl<'a> TrustedAuthority<'a> {
                 format!("no routine `{}`", request.automation_id),
             );
         };
-        let Some(authority) = definition.authority.as_ref() else {
+        // A mission's internal definition declares nothing: its submit is
+        // the one-run owner grant, and its scopes come from the mission row
+        // the submit's request digest binds, never from a stored definition.
+        let mission = missions::dispatch_grant(self.conn, &request.automation_id)?;
+        let mission_authority = mission.as_ref().map(missions::DispatchGrant::authority);
+        let Some(authority) = mission_authority.as_ref().or(definition.authority.as_ref()) else {
             return refuse(
                 AuthorityProfileErrorCode::DefinitionMismatch,
                 format!("routine `{}` declares no authority", definition.id),
@@ -130,14 +149,47 @@ impl<'a> TrustedAuthority<'a> {
             );
         };
 
-        // 1. The owner grant, fresh for this attempt.
-        let owner = match owner_grants::authorize_scheduled_dispatch(
-            self.conn,
-            &request.automation_id,
-            request.automation_revision,
-            self.now,
-            VALIDITY,
-        )? {
+        // 1. The owner grant, fresh for this attempt. A mission's lasts only
+        // until its `validUntil`, and only while its definition is the one the
+        // submit recorded.
+        let scheduled = match &mission {
+            Some(mission) => {
+                if missions::grant_stands_if_mission(
+                    self.conn,
+                    &request.automation_id,
+                    request.automation_revision,
+                )? != Some(true)
+                {
+                    return refuse(
+                        AuthorityProfileErrorCode::DefinitionMismatch,
+                        "the mission's definition is not the one its submit recorded".to_owned(),
+                    );
+                }
+                match owner_grants::one_run_authorization(
+                    mission.owner_grant(&request.automation_id, request.automation_revision),
+                    missions::MISSION_DISPATCH_OPERATION,
+                    self.now,
+                    VALIDITY,
+                    mission.valid_until,
+                )? {
+                    Some(owner) => Ok(owner),
+                    None => {
+                        return refuse(
+                            AuthorityProfileErrorCode::Stale,
+                            "the mission's validUntil has passed".to_owned(),
+                        )
+                    }
+                }
+            }
+            None => owner_grants::authorize_scheduled_dispatch(
+                self.conn,
+                &request.automation_id,
+                request.automation_revision,
+                self.now,
+                VALIDITY,
+            )?,
+        };
+        let owner = match scheduled {
             Ok(owner) => owner,
             Err(OwnerAuthorizationRefusal::NoGrant { .. }) => {
                 return refuse(
@@ -156,10 +208,11 @@ impl<'a> TrustedAuthority<'a> {
         // 2. The envelope that enforces the declared grant: the scoped read
         // envelope, whose only file tools are the daemon's scoped read
         // service, and only for scopes that service can enforce as written.
-        let envelope = match AuthorityEnvelope::for_definition(&definition, authority) {
-            Ok(envelope) => envelope,
-            Err(reason) => return refuse(AuthorityProfileErrorCode::RuntimeDowngrade, reason),
-        };
+        let envelope =
+            match AuthorityEnvelope::for_definition(&definition, authority, self.psyche_workers) {
+                Ok(envelope) => envelope,
+                Err(reason) => return refuse(AuthorityProfileErrorCode::RuntimeDowngrade, reason),
+            };
 
         // 3. The familiar embodiment binding. The contract's opaque ids carry a
         // namespace, which Coven's attempt ids do not.
@@ -196,6 +249,19 @@ impl<'a> TrustedAuthority<'a> {
                 )
             }
         };
+        // A mission runs the exact revision its submit named, never a
+        // successor the ledger has since made current.
+        if let Some(mission) = &mission {
+            if issued.authority.familiar_root_id.as_str() != mission.familiar_root_id
+                || issued.authority.identity_revision_id.as_str() != mission.familiar_revision_id
+            {
+                return refuse(
+                    AuthorityProfileErrorCode::FamiliarStale,
+                    "the mission's familiar revision is no longer the root's active head"
+                        .to_owned(),
+                );
+            }
+        }
 
         // 4. The Threads decision, its dispatch verification and consumption.
         let inputs = RequestInputs {
@@ -208,6 +274,7 @@ impl<'a> TrustedAuthority<'a> {
             definition_digest: &format!("sha256:{}", request.definition_digest),
             project_id: &opaque_id("project", cwd),
             workspace_id: &opaque_id("workspace", cwd),
+            one_run: mission.is_some(),
         };
         let draft = inputs.request_draft(&self.timestamp(owner.issued_at));
         let policy = inputs.policy_snapshot(self.conn, &self.timestamp(self.now))?;
@@ -363,19 +430,127 @@ impl<'a> TrustedAuthority<'a> {
         Ok(Ok(binding))
     }
 
+    /// Prepare a separately scoped owner request. It produces no execution binding.
+    pub(super) fn protected_decision(
+        &self,
+        definition: &RoutineDefinition,
+        request: &AutomationAuthorityRequest,
+        parent: Option<&Value>,
+    ) -> Result<ThreadsDecision> {
+        use super::contract::psyche::{marker_scope, PsycheRequest};
+        let authority = definition
+            .authority
+            .as_ref()
+            .context("missing marker authority")?;
+        let Some(PsycheRequest::Protected(marker)) = authority.psyche_request.as_ref() else {
+            anyhow::bail!("missing protected request");
+        };
+        let profile = marker.profile();
+        let owner = owner_grants::authorize_scheduled_dispatch(
+            self.conn,
+            &definition.id,
+            request.automation_revision,
+            self.now,
+            VALIDITY,
+        )?
+        .map_err(|_| anyhow::anyhow!("no current owner activation"))?;
+        anyhow::ensure!(
+            parent.is_none_or(|b| b["principal"]["principalId"] == owner.principal_id)
+                && authority.scopes == [marker_scope(&owner.principal_id, &definition.id)],
+            "marker scope differs from owner"
+        );
+        let familiar = definition
+            .familiar_id
+            .as_deref()
+            .context("missing familiar")?;
+        let (root_id, embodiment_digest) = if let Some(binding) = parent {
+            let familiar = &binding["familiar"];
+            (
+                familiar["familiarRootId"]
+                    .as_str()
+                    .context("missing original familiar")?
+                    .to_owned(),
+                familiar["embodimentDigest"]["value"]
+                    .as_str()
+                    .context("missing original embodiment")?
+                    .to_owned(),
+            )
+        } else {
+            let evidence = familiar_issuer::issue_in(
+                self.conn,
+                self.coven_home,
+                &BindingRequest {
+                    familiar_id: familiar,
+                    purpose: BindingPurpose::HistoricalVerification,
+                    target_type: TargetType::AutomationAttempt,
+                    target_id: &format!("proposal:{}", request.adoption_key),
+                    principal_id: &owner.principal_id,
+                },
+                self.now,
+            )?
+            .map_err(|_| anyhow::anyhow!("no current historical identity"))?;
+            (
+                evidence.authority.familiar_root_id.as_str().to_owned(),
+                evidence.binding_digest,
+            )
+        };
+        let cwd = definition.cwd.as_deref().context("missing project")?;
+        let envelope = AuthorityEnvelope {
+            descriptor_version: profile,
+            digest: descriptor_digest(
+                &json!({"profile":profile,"operation":"record-fixture-marker","capability":"state.mutate"}),
+            ),
+            capabilities: &["state.mutate"],
+            side_effect: json!("fixture_evidence"),
+        };
+        let inputs = RequestInputs {
+            // A protected request uses its registered routine activation. The
+            // operator's marker consent is single-use independently of that grant.
+            one_run: false,
+            request,
+            authority,
+            owner: &owner,
+            envelope: &envelope,
+            familiar_root_id: &root_id,
+            embodiment_digest: &format!("sha256:{embodiment_digest}"),
+            definition_digest: &format!("sha256:{}", request.definition_digest),
+            project_id: &opaque_id("project", cwd),
+            workspace_id: &opaque_id("workspace", cwd),
+        };
+        let mut draft = inputs.request_draft(&self.timestamp(owner.issued_at));
+        // Distinct requests may target the same original pair attempt.
+        draft["request_id"] = json!(format!("protected-request:{}", request.adoption_key));
+        let mut policy = inputs.policy_snapshot(self.conn, &self.timestamp(self.now))?;
+        let manifest = descriptor_digest(
+            &json!({"profile":profile,"writableSurfaces":["owner_fixture_evidence_marker"]}),
+        );
+        for object in [&mut draft["versions"], &mut policy] {
+            object["manifest"] = json!(profile);
+            object["manifest_digest"] = json!(format!("sha256:{manifest}"));
+        }
+        threads_decisions::decide_in(self.conn, self.coven_home, &draft, &policy, self.now)?
+            .map_err(|err| anyhow::anyhow!("protected request refused: {err:?}"))
+    }
+
     /// Only caller is the bridge after its transaction pins this binding and definition request.
     pub(super) fn psyche_invocation(
         &self,
         binding: &Value,
-        request: &super::contract::psyche::DigestRequest,
+        request: &super::contract::psyche::PsycheRequest,
     ) -> Result<Value> {
         let base = &binding["base"];
+        let profile = request
+            .dispatch_profile()
+            .context("protected steps require their own owner approval protocol")?;
         let mut invocation = json!({
-            "profile": super::contract::psyche::PROFILE, "audience":"psyche.automation.v1",
+            "profile": profile, "audience":"psyche.automation.v1",
             "producerInstance":binding["producer"]["instanceId"], "invocationKey":base["adoptionKey"],
             "bindingDigest":format!("sha256:{}", binding["integrity"]["value"].as_str().context("binding digest")?),
             "requestDigest":super::contract::psyche::digest(&serde_json::to_value(request)?)?,
         });
+        if let Some(workers) = self.psyche_workers {
+            invocation["workerEnrollment"] = json!(workers);
+        }
         for field in [
             "automationId",
             "automationRevision",
@@ -411,7 +586,7 @@ impl<'a> TrustedAuthority<'a> {
 
     /// Signs `value` in place with the `dispatch-authority` key under
     /// `domain`, as the contract's integrity rule reads it.
-    fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
+    pub(super) fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
         let key = authority_keys::existing_signing_key(
             self.conn,
             self.coven_home,
@@ -592,12 +767,34 @@ impl AuthorityEnvelope {
     fn for_definition(
         definition: &RoutineDefinition,
         authority: &RoutineAuthority,
+        workers: Option<&super::contract::psyche::Workers>,
     ) -> std::result::Result<Self, String> {
-        if definition.declares_psyche_action() {
-            super::contract::psyche::validate_definition(definition)?;
+        if let Some(request) = definition
+            .authority
+            .as_ref()
+            .and_then(|definition| definition.psyche_request.as_ref())
+        {
+            use super::contract::psyche::{self, PsycheRequest};
+
+            psyche::validate_definition(definition)?;
+            let (descriptor_version, digest) =
+                match (request, workers) {
+                    (PsycheRequest::Digest(digest), None) => (
+                        digest.operation.version(),
+                        digest.operation.descriptor_digest(),
+                    ),
+                    (PsycheRequest::Pair(pair), Some(workers)) => (
+                        pair.descriptor_version(),
+                        workers.descriptor_digest(pair.profile()),
+                    ),
+                    _ => return Err(
+                        "Psyche pair execution requires a negotiated two-lane authority envelope"
+                            .to_owned(),
+                    ),
+                };
             return Ok(Self {
-                descriptor_version: super::contract::psyche::DESCRIPTOR_VERSION,
-                digest: super::contract::psyche::descriptor_digest(),
+                descriptor_version,
+                digest,
                 capabilities: &["analysis.read"],
                 side_effect: json!("local_read"),
             });
@@ -631,6 +828,8 @@ struct RequestInputs<'a> {
     definition_digest: &'a str,
     project_id: &'a str,
     workspace_id: &'a str,
+    /// The grant authorizes one use in all, as a mission's submit does.
+    one_run: bool,
 }
 
 impl RequestInputs<'_> {
@@ -749,7 +948,7 @@ impl RequestInputs<'_> {
                 "capabilities": self.authority.capabilities,
                 "scopes": self.authority.scopes,
                 "expires_at": self.owner.valid_until.millis_z(),
-                "max_uses": uses + 1,
+                "max_uses": if self.one_run { 1 } else { uses + 1 },
                 "uses": uses,
             }));
         }
@@ -986,6 +1185,43 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_pair_never_selects_the_legacy_digest_authority() {
+        let project = tempfile::tempdir().unwrap();
+        let mut definition = json!({
+            "schemaVersion": 1, "id": "digest", "name": "digest", "status": "ACTIVE",
+            "rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "utc", "misfire": "latest",
+            "overlap": "forbid", "timeoutMinutes": 5, "runtime": "psyche",
+            "familiarId": "sage", "cwd": project.path(), "prompt": "Hash bounded input.",
+            "authority": {
+                "actionType": "analysis.read", "riskClass": "R0",
+                "capabilities": ["analysis.read"], "proposalSafe": false,
+                "scopes": [{"kind": "filesystem", "root": "project", "path": "psyche-input.txt",
+                            "access": "read", "recursive": false}],
+                "psycheRequest": {"operation": "sha256", "text": "public"}
+            }
+        });
+        let legacy = RoutineDefinition::from_json(&definition).unwrap();
+        let authority = legacy.authority.as_ref().unwrap();
+        let envelope = AuthorityEnvelope::for_definition(&legacy, authority, None).unwrap();
+        assert_eq!(envelope.descriptor_version, "sha256-text.1");
+        assert_eq!(
+            envelope.digest,
+            super::super::contract::psyche::descriptor_digest()
+        );
+
+        definition["authority"]["psycheRequest"] = json!({
+            "profile": "coven.psyche.two-lane-digest.v1",
+            "operation": "sha256-then-verify",
+            "text": "é".repeat(2048)
+        });
+        let pair = RoutineDefinition::from_json(&definition).unwrap();
+        assert!(
+            AuthorityEnvelope::for_definition(&pair, pair.authority.as_ref().unwrap(), None)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn an_r0_routine_resolves_to_a_binding_the_contract_accepts() {
         let home = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
@@ -1143,20 +1379,27 @@ mod tests {
 
     #[test]
     fn runtime_authority_stays_unadvertised() {
+        let missions = crate::automations::missions::advertised_envelopes();
         let advertised = [
             serde_json::to_string(&crate::api_health::health_response(None)).unwrap(),
             serde_json::to_string(crate::automations::capability_negotiation::capability_profile())
                 .unwrap(),
-            crate::automations::missions::advertised_envelopes().to_string(),
+            missions.to_string(),
         ];
         for text in advertised {
             assert!(!text.contains(RUNTIME_AUTHORITY_CAPABILITY), "{text}");
-            assert!(!text.contains("r0-read.2"), "{text}");
         }
-        // Missions keep launching r0-read.1; only the adapter pins r0-read.2.
+        // Missions name the scoped read envelope and only it, which says
+        // what a mission may launch and certifies no containment.
+        let ids: Vec<&str> = missions
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|envelope| envelope["id"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            runtime_envelope::for_grant("claude", &["analysis.read"]),
-            Some(&runtime_envelope::CLAUDE_R0_READ)
+            ids,
+            [runtime_envelope::CLAUDE_R0_SCOPED_READ.descriptor_version]
         );
     }
 

@@ -9,7 +9,7 @@ description: "The OpenCoven public roadmap for CastCodes as the primary public w
 
 # OpenCoven public roadmap
 
-_Last updated: 2026-11-25 (Coven shipped and active work). Product snapshot: 2026-05-26. Threads checkpoint: 2026-10-01._
+_Last updated: 2026-12-06 (Coven shipped and active work). Product snapshot: 2026-05-26. Threads checkpoint: 2026-10-01._
 
 The [open-work ledger](plans/open-work.md) maps every open plan and epic to
 its open issues, what is already on `main`, the next unblocked step, and who
@@ -142,7 +142,7 @@ Shipped in the v0.4.5–v0.5.0 releases (v0.5.0 published 2026-11-10):
 - A repository cloud-maintainer skill with a checkpoint validator, and a read-only publication preflight with a blocked handoff (#1573, #1575).
 - Coven Code pinned through a verified engine lock (#1713).
 
-On `main` since v0.5.0, not yet in a release:
+Shipped in v0.5.1 and v0.5.2 (published 2026-11-28 and 2026-11-29):
 
 - One permission policy for headless Claude Code launches (#1742).
 - Pinned identity preserved across mobile transport migration, and relay messages queued before a disconnect delivered ahead of its close (#1718, #1787).
@@ -152,6 +152,15 @@ On `main` since v0.5.0, not yet in a release:
 - Castle folder sync owned by the daemon profile, with recoverable offline deletions and named Castles in the Host CLI (#1809, #1815, #1830).
 - Atomic Ward direct-evidence persistence (#1652).
 - Coven Code engine pin 0.9.3 (#1816).
+- In v0.5.2: a stopped run's engine history can continue (#1859), the relay manager never cancels a pairing worker past the host proof (#1840), the optional duplicate-daemon scan is bounded under the lifecycle lock (#1851), and stored RFC 3339 timestamps are written through one facade (#1841).
+
+On `main` since v0.5.2, not yet in a release:
+
+- An owner-only grants file that extends the Claude scoped-write sandbox (#1853).
+- The audited Noise mobile transport dependency graph, restored after two advisories (#1880).
+- Owner-local authenticated Psyche execution bound to one recoverable attempt, with event-stream resume and missions bound to their original attempt (#1881, #1884, #1889, #1891, #1893).
+- Recovery of veto windows from committed replay inputs, and settlement of proven orphaned windows after their deadline (#1876, #1894).
+- Archival search keeps each document with its score (#1898).
 
 Now:
 
@@ -163,7 +172,8 @@ Now:
   discovery with relay fallback, multi-Coven unlinkability, and
   push-assisted approval are the open steps.
 - **Castle folder sync** (#1805): the daemon-owned sync and named Castles
-  are on `main`; the remaining acceptance stays open on the issue.
+  shipped in v0.5.1; the remaining acceptance stays open on the issue, and
+  #1901 adds refusal of roots that overlap a familiar workspace.
 - **Psyche** (#1238): a Coven-native Rust agent with Telegram support. The
   Coven side owes the real-daemon authority conformance in #1230; the
   Telegram work belongs to OpenCoven/psyche.
@@ -178,8 +188,9 @@ Next:
 - Work the next unblocked step of each plan in the
   [open-work ledger](plans/open-work.md), which replaces the earlier goal of
   turning the MVP checklist into issues.
-- **Delivery preflight:** review the [allocator-aware handoff PR](https://github.com/OpenCoven/coven/pull/1819). Track live managed Cloud publication and blocked-handoff acceptance in [#1452](https://github.com/OpenCoven/coven/issues/1452).
-- **Runtime reliability:** investigate the [macOS capability-probe fixture flake](https://github.com/OpenCoven/coven/issues/1814) and the [familiar-edit audit synchronization flake](https://github.com/OpenCoven/coven/issues/1811). Preserve the production probe deadline and capture the worker stage before changing test synchronization.
+- **Delivery preflight:** the [allocator-aware handoff](https://github.com/OpenCoven/coven/pull/1819) is on `main`. Live managed Cloud publication and blocked-handoff acceptance stay on [#1452](https://github.com/OpenCoven/coven/issues/1452).
+- **Runtime reliability:** the [macOS capability-probe fixture flake](https://github.com/OpenCoven/coven/issues/1814) failed two of the last three pushes to `main`; its fix is in review. Phase markers for the [familiar-edit audit synchronization flake](https://github.com/OpenCoven/coven/issues/1811) are on `main`. The same macOS spawn race was reproduced in the daemon and awaits an owner choice ([#1844](https://github.com/OpenCoven/coven/issues/1844)). Preserve the production probe deadline and capture the worker stage before changing test synchronization.
+- **Dependencies:** continue the owner-approved move from `chrono` to `jiff` at its second slice ([#1798](https://github.com/OpenCoven/coven/issues/1798)), and clear the remaining Dependabot alerts in the OpenClaw bridge package ([#1912](https://github.com/OpenCoven/coven/issues/1912)).
 - **Claude scope admission:** the [denied-hardlink repair](https://github.com/OpenCoven/coven/pull/1813) has landed in source. The original installed Cave and Claude journey still needs separately authorized qualification under [#1792](https://github.com/OpenCoven/coven/issues/1792).
 
 Later:

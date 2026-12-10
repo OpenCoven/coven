@@ -137,8 +137,16 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.command.v1",
                     "coven.automations.psyche.pin.v1",
                     "coven.automations.psyche.dispatch.v1",
+                    "coven.automations.psyche.inspectMissionAttempt.v1",
                     "coven.automations.psyche.lookup.v1",
                     "coven.automations.psyche.reconcile.v1",
+                    "coven.automations.psyche.events.v1",
+                    "coven.automations.psyche.protected.prepare.v1",
+                    "coven.automations.psyche.protected.approve.v1",
+                    "coven.automations.psyche.protected.expire.v1",
+                    "coven.automations.psyche.protected.withdraw.v1",
+                    "coven.automations.psyche.protected.lookup.v1",
+                    "coven.automations.psyche.protected.reconcile.v1",
                     "coven.automations.psyche.settle.v1",
                     "coven.automations.definition.create.v1",
                     "coven.automations.definition.revise.v1",
@@ -151,6 +159,8 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.occurrence.runNow.v1",
                     "coven.automations.mission.submit.v1",
                     "coven.automations.mission.get.v1",
+                    crate::automations::missions::OWNER_ACTION,
+                    crate::automations::missions::REPORT_ACTION,
                     "coven.automations.mission.cancel.v1",
                     "coven.automations.occurrence.cancel.v1",
                     "coven.automations.attempt.cancel.v1",
@@ -361,6 +371,14 @@ pub(crate) fn route_action_at(
             rejected_action("", "request body requires string field `action`"),
         );
     };
+
+    if action.starts_with("coven.automations.") {
+        if let Some(error) =
+            crate::automations::command_adoption::reserved_request_adoption_key_error(&payload)
+        {
+            return typed_rejection(action, error);
+        }
+    }
 
     let origin = payload
         .get("origin")
@@ -945,12 +963,15 @@ pub(crate) fn route_action_at(
             }
         }
         crate::automations::missions::SUBMIT_ACTION
+        | crate::automations::missions::OWNER_ACTION
+        | crate::automations::missions::REPORT_ACTION
         | crate::automations::missions::GET_ACTION
         | crate::automations::missions::CANCEL_ACTION => {
             let (executed, event_kind) = match action {
                 crate::automations::missions::SUBMIT_ACTION => (
                     crate::automations::missions::execute_mission_submit(
                         conn,
+                        runtime,
                         authority,
                         payload.clone(),
                         chrono::Utc::now(),
@@ -966,6 +987,14 @@ pub(crate) fn route_action_at(
                         chrono::Utc::now(),
                     ),
                     Some("automations.mission.cancel"),
+                ),
+                crate::automations::missions::OWNER_ACTION => (
+                    crate::automations::missions::execute_mission_owner(conn, authority),
+                    None,
+                ),
+                crate::automations::missions::REPORT_ACTION => (
+                    crate::automations::missions::execute_mission_report(conn, authority, &payload),
+                    None,
                 ),
                 _ => (
                     crate::automations::missions::execute_mission_get(conn, authority, &payload),
@@ -2683,7 +2712,7 @@ mod tests {
 
     #[test]
     fn the_catalog_advertises_the_mission_envelopes_the_submit_check_enforces() {
-        use crate::automations::runtime_envelope::CLAUDE_R0_READ;
+        use crate::automations::runtime_envelope::CLAUDE_R0_SCOPED_READ;
 
         let catalog = serde_json::to_value(capabilities()).unwrap();
         let capabilities = catalog["capabilities"].as_array().unwrap();
@@ -2694,11 +2723,11 @@ mod tests {
         assert_eq!(
             automations["missionEnvelopes"],
             json!([{
-                "id": "r0-read.1",
+                "id": "r0-read.2",
                 "descriptorDigest": {
                     "algorithm": "sha256",
                     "canonicalization": "jcs-rfc8785",
-                    "value": CLAUDE_R0_READ.descriptor_digest(),
+                    "value": CLAUDE_R0_SCOPED_READ.descriptor_digest(),
                 },
             }])
         );

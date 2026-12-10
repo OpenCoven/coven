@@ -60,7 +60,7 @@ fn adopted_request(conn: &Connection, packet: &Value, key: Option<&str>) -> Resu
 }
 
 fn fence(conn: &Connection, packet: &Value) -> Result<Option<Fence>> {
-    if schema::generation(conn)? != schema::Generation::Stop {
+    if !schema::has(conn, schema::Adjunct::Stop)? {
         return Ok(None);
     }
     let inv = &packet["invocation"];
@@ -136,7 +136,7 @@ pub(in crate::automations) fn request(
                 "Retained stop request has missing fence evidence. Reconcile the attempt.",
             ));
         }
-        schema::ensure_stop_schema(conn)?;
+        schema::ensure_adjunct(conn, schema::Adjunct::Stop)?;
         let inv = &packet["invocation"];
         let at = now.millis_z();
         let principal = crate::automations::owner_grants::owner_principal_id(conn, &at)?;
