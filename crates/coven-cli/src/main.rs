@@ -8133,7 +8133,14 @@ mod tests {
         for (args, dry_run) in [
             (&["coven", "automations", "reconcile", "run-1"][..], false),
             (
-                &["coven", "automations", "reconcile", "run-1", "--dry-run", "--json"][..],
+                &[
+                    "coven",
+                    "automations",
+                    "reconcile",
+                    "run-1",
+                    "--dry-run",
+                    "--json",
+                ][..],
                 true,
             ),
         ] {
