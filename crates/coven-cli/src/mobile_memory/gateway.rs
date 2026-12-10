@@ -1984,8 +1984,13 @@ mod tests {
             Self(Mutex::new(()))
         }
 
+        /// Poisoning only records that an earlier holder panicked. The lock
+        /// guards no data, so the next test takes it and runs on its own
+        /// merits; the test that panicked still fails with its own message.
         pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-            self.0.lock().unwrap()
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
         }
     }
 
