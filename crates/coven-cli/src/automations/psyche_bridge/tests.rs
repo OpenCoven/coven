@@ -98,6 +98,9 @@ fn submit_unenrolled(home: &Home, def: Value) {
     assert!(r.accepted, "{:?}", r.reason);
 }
 
+// A platform without owner-local host admission refuses every fresh dispatch
+// before it reads a grant (`unavailable_platform_refuses_fresh_host_before_keys_or_reservation`).
+#[cfg(unix)]
 #[test]
 fn a_routine_whose_folder_was_never_enrolled_is_refused_with_the_instruction() {
     let home = Home::new();
