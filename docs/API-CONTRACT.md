@@ -1195,6 +1195,70 @@ still shows its work. Leases are read with
 `coven.automations.occurrence.leases.v1` and runs with
 `coven.automations.run.get.v1`.
 
+### Automations schedule preview
+
+`coven.automations.schedule.preview.v1` is an owner-local read of the slots
+planning would consider inside a window, for one routine or for every routine.
+Over TCP it returns `403 AUTHORITY_REQUIRED` before store access. Its answer is
+`{ "preview": … }` as the response's event payload. It is read from one
+snapshot, and nothing is published or written.
+
+```json
+{
+  "action": "coven.automations.schedule.preview.v1",
+  "from": "2027-01-04T00:00:00Z",
+  "to": "2027-01-11T00:00:00Z",
+  "id": "daily-report",
+  "observedAt": "2027-01-04T00:00:00Z",
+  "limit": 100
+}
+```
+
+`from` and `to` are required RFC 3339 times; a slot is listed when
+`from <= slot < to`. `to` must be after `from` and at most 15 days later, the
+planner's search window. `id` is optional; without it every routine that is
+neither tombstoned nor a mission is previewed. `limit` is optional, `1` to
+`500`, default `100`, and counts rows. `observedAt` is optional and defaults to
+the daemon's clock. A value earlier than the daemon's clock is refused, because
+the stored fences describe the present. Any other field, a malformed time, a
+reversed or longer window, a limit outside the range and a malformed `id` each
+return `400 VALIDATION_FAILED`. An unknown id or a mission returns
+`404 NOT_FOUND`; a tombstoned routine returns `410 GONE_TOMBSTONED`.
+
+The preview models one planning pass at `observedAt`, no pass between the
+daemon's clock and `observedAt`, and a pass at every slot after `observedAt`.
+With `observedAt` at `from` it lists what planning creates when every slot's
+pass runs. With `observedAt` at `to` it lists what one late pass creates.
+Planning plans only the latest slot due at a pass, from the cursor its
+revision keeps, and fences a slot by the id `<automationId>-<slotMillis>`; the
+preview reads the same cursor and fences with the planner's own functions.
+
+The answer carries `observedAt`, `from`, `to`, the `rows` and `truncated`,
+which is `true` when more rows exist than `limit`. Rows are ordered by
+`automationId`, then `slot`. Each row has `automationId`, `revision` and a
+`disposition`. A row that describes a slot also has `slot`, in canonical
+millisecond form, and `localSlot`, the same instant in the routine's timezone
+with its offset. An `already_planned` row also has `occurrenceId` and the
+`occurrenceRevision` that planned it.
+
+| `disposition` | Holds when |
+| --- | --- |
+| `would_plan` | the slot is after the planning cursor, no occurrence holds its fence id, and it is after `observedAt` or is the latest slot due at `observedAt` |
+| `already_planned` | an occurrence already holds the slot's fence id, whatever revision planned it; planning creates nothing for the slot |
+| `misfire_latest_only` | the slot is due at or before `observedAt` and after the cursor, but a later slot is due too, so misfire-latest collapses it |
+| `skipped_not_active` | one row, no slot: the stored status, or the definition's own status, is not `ACTIVE` |
+| `skipped_quarantined` | one row, no slot: retry exhaustion quarantined the routine |
+| `skipped_definition_unavailable` | one row, no slot: the definition is unreadable or invalid, or planning cannot verify its revision, creation time or schedule history (`definition_unavailable` and `schedule_history_unreadable` in the explanation) |
+| `skipped_not_scheduled` | one row, no slot: the routine declares a Psyche action, which planning does not schedule |
+
+The skip rows follow planning's own order: stored status, quarantine, the
+definition, its own status and action, then its revision and history. A slot
+at or before the cursor that no occurrence fences is not listed, because no
+pass considers it again. The preview says nothing about overlap, admission or
+runtime availability when a slot arrives, nor whether claiming later skips an
+older planned misfire. Prompts, digests, adoption keys, lease owners and failure
+text are never returned.
+
 Other unknown action ids return `400` and fail closed:
 
 ```json

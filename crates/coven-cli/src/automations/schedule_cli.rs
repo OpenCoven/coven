@@ -1,7 +1,6 @@
 //! `coven automations schedule --dry-run`: an owner-local, read-only view of
 //! the daemon's `schedule.preview.v1` (coven#1908). Never opens the store or
 //! starts a daemon, and never prints daemon error text.
-#![allow(dead_code, unused_imports)] // Red stub: the tests land before the implementation.
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
@@ -24,30 +23,101 @@ pub(crate) struct Args<'a> {
 }
 
 pub(crate) fn run(args: &Args<'_>, as_json: bool) -> Result<()> {
-    let _ = (args.from, as_json);
-    bail!("the schedule preview is not implemented yet")
+    let request = request(args, Utc::now())?;
+    let home = crate::paths::coven_home_dir()
+        .map_err(|_| anyhow!("cannot resolve Coven home for the schedule preview"))?;
+    let endpoint = DaemonEndpoint::discover(home).map_err(|_| {
+        anyhow!("owner-local Coven daemon unavailable; check `coven daemon status`")
+    })?;
+    if !endpoint.is_owner_local() {
+        bail!("the schedule preview requires owner-local daemon IPC");
+    }
+    let unreachable = || {
+        anyhow!(
+            "the schedule preview could not reach a compatible owner-local daemon; check `coven \
+             daemon status`"
+        )
+    };
+    let mut client = DaemonClient::new(endpoint);
+    let capabilities = client
+        .request_json("GET", "/api/v1/capabilities", None)
+        .map_err(|_| unreachable())?;
+    if !advertises_preview(capabilities.status, &capabilities.body) {
+        bail!(NOT_OFFERED);
+    }
+    let response = client
+        .request_json("POST", "/api/v1/actions", Some(&request))
+        .map_err(|_| unreachable())?;
+    // Never propagate daemon error text: it can include database paths or logs.
+    if response.status != 200 {
+        if let Some(message) = known_refusal(response.status, &response.body) {
+            bail!(message);
+        }
+        bail!(
+            "the schedule preview was refused by the daemon (HTTP {})",
+            response.status
+        );
+    }
+    let response: Value = serde_json::from_slice(&response.body)
+        .map_err(|_| anyhow!("the schedule preview response is invalid"))?;
+    let preview = project(&response, &request)?;
+    print!("{}", render(&preview, as_json)?);
+    Ok(())
 }
 
 /// The request, checked with the daemon's own rules against this machine's
 /// clock before anything is sent. The messages are this command's, not the
 /// daemon's.
 fn request(args: &Args<'_>, now: DateTime<Utc>) -> Result<Value> {
-    let _ = (args, now);
-    Ok(json!({}))
+    let mut request = json!({"action": ACTION, "from": args.from, "to": args.to});
+    if let Some(id) = args.automation {
+        request["id"] = json!(id);
+    }
+    if let Some(observed_at) = args.observed_at {
+        request["observedAt"] = json!(observed_at);
+    }
+    if let Some(limit) = args.limit {
+        request["limit"] = json!(limit);
+    }
+    parse_request(&request, now).map_err(|reason| anyhow!("schedule preview: {reason}"))?;
+    Ok(request)
 }
 
 /// Whether the daemon's capability catalog lists the preview action under
 /// `coven.automations`. An older daemon does not, and is never asked.
 fn advertises_preview(status: u16, body: &[u8]) -> bool {
-    let _ = (status, body);
-    false
+    if status != 200 {
+        return false;
+    }
+    let Ok(catalog) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    catalog["capabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|capability| capability["id"] == "coven.automations")
+        .filter_map(|capability| capability["actions"].as_array())
+        .flatten()
+        .any(|action| action == ACTION)
 }
 
 /// A typed refusal an operator can act on, recognized by status, code and
 /// action together. Its message is still never shown.
 fn known_refusal(status: u16, body: &[u8]) -> Option<&'static str> {
-    let _ = (status, body);
-    None
+    let body: Value = serde_json::from_slice(body).ok()?;
+    if body["action"] != ACTION {
+        return None;
+    }
+    match (status, body["error"]["code"].as_str()?) {
+        (404, "NOT_FOUND") => Some("automation routine was not found"),
+        (410, "GONE_TOMBSTONED") => Some("automation routine is tombstoned"),
+        (400, "VALIDATION_FAILED") => Some(
+            "the daemon refused the preview window; check --from, --to, --observed-at and \
+             --limit against the daemon's clock",
+        ),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -86,15 +156,94 @@ fn instant(text: &str) -> Option<DateTime<Utc>> {
 /// contract names: ids without controls, parseable times inside the window,
 /// and slot fields exactly where a disposition describes a slot.
 fn project(response: &Value, request: &Value) -> Result<PreviewDto> {
-    let _ = (response, request);
-    Err(anyhow!("the schedule preview response is invalid"))
+    let invalid = || anyhow!("the schedule preview response is invalid");
+    if response["ok"] != true
+        || response["accepted"] != true
+        || response["status"] != "completed"
+        || response["action"] != ACTION
+        || response["event"]["action"] != ACTION
+    {
+        return Err(invalid());
+    }
+    let preview: PreviewDto =
+        serde_json::from_value(response["event"]["payload"]["preview"].clone())
+            .map_err(|_| invalid())?;
+    let asked = |field: &str| request[field].as_str().and_then(instant);
+    let (from, to) = (
+        asked("from").ok_or_else(invalid)?,
+        asked("to").ok_or_else(invalid)?,
+    );
+    if instant(&preview.from) != Some(from)
+        || instant(&preview.to) != Some(to)
+        || instant(&preview.observed_at).is_none()
+    {
+        return Err(invalid());
+    }
+    let only = request["id"].as_str();
+    for row in &preview.rows {
+        let slotted = !matches!(
+            row.disposition,
+            Disposition::SkippedNotActive
+                | Disposition::SkippedQuarantined
+                | Disposition::SkippedDefinitionUnavailable
+                | Disposition::SkippedNotScheduled
+        );
+        let slot = row.slot.as_deref().map(instant);
+        let in_window = matches!(slot, Some(Some(slot)) if slot >= from && slot < to);
+        let local = row.local_slot.as_deref().map(DateTime::parse_from_rfc3339);
+        let fenced = row.disposition == Disposition::AlreadyPlanned;
+        if !valid_id(&row.automation_id)
+            || only.is_some_and(|id| id != row.automation_id)
+            || slotted != in_window
+            || slotted != matches!(local, Some(Ok(_)))
+            || (!slotted && (slot.is_some() || local.is_some()))
+            || fenced != row.occurrence_id.as_deref().is_some_and(valid_id)
+            || fenced != row.occurrence_revision.is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(preview)
 }
 
 /// Serializes only the checked DTO. The text form lists rows in slot order,
 /// so routines that share a minute sit together.
 fn render(preview: &PreviewDto, as_json: bool) -> Result<String> {
-    let _ = (preview, as_json);
-    Ok(String::new())
+    if as_json {
+        let output = json!({
+            "schemaVersion": "coven.automations.inspection.v1",
+            "preview": preview,
+        });
+        return Ok(format!("{}\n", serde_json::to_string_pretty(&output)?));
+    }
+    let mut text = format!(
+        "Schedule preview (owner-local, read-only)\nWindow {} to {}, observed at {}.\n\
+         Overlap and admission are decided when each slot arrives.\n",
+        preview.from, preview.to, preview.observed_at
+    );
+    let mut rows: Vec<&RowDto> = preview.rows.iter().collect();
+    rows.sort_by(|left, right| {
+        (left.slot.as_deref(), &left.automation_id)
+            .cmp(&(right.slot.as_deref(), &right.automation_id))
+    });
+    if rows.is_empty() {
+        text.push_str("No slots in this window.\n");
+    }
+    for row in rows {
+        let disposition = serde_json::to_value(row.disposition)?;
+        let disposition = disposition.as_str().unwrap_or_default();
+        match (&row.slot, &row.local_slot) {
+            (Some(slot), Some(local)) => text.push_str(&format!(
+                "{slot}  {local}  {}  {disposition}\n",
+                row.automation_id
+            )),
+            _ => text.push_str(&format!("{}  {disposition}\n", row.automation_id)),
+        }
+    }
+    if preview.truncated {
+        text.push_str("More rows exist; raise --limit or narrow the window.\n");
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
