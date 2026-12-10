@@ -195,12 +195,20 @@ fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, DateTime<Utc
             (temp, conn, run_id, now())
         }
         Shape::AttemptsExhausted => {
-            let (temp, conn, run_id) = unconfirmed(now());
+            // A settled attempt is immutable, so the cap is set before the
+            // stop that leaves it ambiguous.
+            let (temp, conn, run_id) = dispatched(now());
             conn.execute(
-                "UPDATE automation_attempts SET attempt_number = 10 WHERE run_id = ?1",
+                "UPDATE automation_attempts
+                 SET attempt_number = 10, prior_attempt_number = 9,
+                     prior_disposition = 'ambiguous'
+                 WHERE run_id = ?1",
                 [&run_id],
             )
             .unwrap();
+            mark_unconfirmed_stop_for_recovery(&conn, &run_id, "PRIVATE-FAILURE-TEXT", now())
+                .unwrap();
+            session_status(&conn, &run_id, "orphaned");
             (temp, conn, run_id, now())
         }
         Shape::CancelPending => {
@@ -365,11 +373,11 @@ fn each_hold_cause_gets_its_finding() {
         ),
         (
             Shape::ExpiredStopFence,
+            // The fence's execution lease ends before the run's deadline.
             &[
                 "attempt_ambiguous",
                 "session_orphaned",
                 "stop_fence_expired",
-                "deadline_passed",
             ],
         ),
         (
