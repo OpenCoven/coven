@@ -212,6 +212,27 @@ pub(crate) fn reconcile_invalid_active_names(coven_home: &Path) -> Result<()> {
     reconcile_non_utf8_active_names_locked(&pending_dir)
 }
 
+/// Run `observe` under the pending proposal store lock, so that what it sees
+/// of pending, claim and quarantine names is consistent with every rename in
+/// the store (each of which takes this lock). Without a pending directory
+/// there is no entry to observe and nothing to lock.
+pub(crate) fn with_store_lock<T>(
+    coven_home: &Path,
+    observe: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let pending_dir = coven_home.join("pending");
+    match fs::symlink_metadata(&pending_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let _guard = ProposalStoreLock::acquire(&pending_dir)?;
+            observe()
+        }
+        Ok(_) => anyhow::bail!("pending proposal store is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => observe(),
+        Err(error) => Err(error)
+            .with_context(|| format!("reading pending proposal store {}", pending_dir.display())),
+    }
+}
+
 pub(crate) fn quarantine(coven_home: &Path, path: &Path, reason: &str) -> Result<Option<PathBuf>> {
     let pending_dir = coven_home.join("pending");
     anyhow::ensure!(
