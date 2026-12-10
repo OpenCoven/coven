@@ -639,8 +639,11 @@ fn assert_one_rejection(fixture: &ThreadsFixture, proposal_id: &str) -> Result<(
     let conn = fixture.store()?;
     let terminals: i64 = conn.query_row(
         "SELECT COUNT(*) FROM ward_audit WHERE proposal_id = ?1
-         AND event_type IN ('proposal_rejected', 'proposal_approved', 'proposal_vetoed')",
-        [proposal_id],
+         AND event_type IN ('proposal_rejected', 'proposal_approved', 'proposal_vetoed', ?2)",
+        [
+            proposal_id,
+            coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
+        ],
         |row| row.get(0),
     )?;
     assert_eq!(

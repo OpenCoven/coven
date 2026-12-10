@@ -75,6 +75,28 @@ failure string. `harness_session_id` is optional/additive. When present, it
 is the harness's own resumable conversation id (for example Codex's
 `thread_id`), distinct from Coven's stable ledger `session_id`.
 
+## Harnesses with their own stream protocol
+
+An adapter can declare a `stream_protocol` other than Claude's. Coven then
+translates the harness's events into the frames above before they reach
+stdout, so consumers read one shape. The Antigravity CLI recipe (`agy`) is the
+only such adapter today:
+
+- a tool step becomes an `assistant` frame with a `tool_use` block, followed
+  by a `tool_result` frame whose `tool_use_id` matches it;
+- response text is emitted as one `assistant` frame per finished step, not as
+  deltas;
+- `usage` on `assistant` and `result` frames carries `thinking_tokens`. `agy`
+  does not put reasoning text in its stream, so there is no reasoning content
+  to show;
+- `result` carries the turn's own `usage` (`agy` counts the whole
+  conversation; Coven reports the turn's share), `finished_reason` when `agy`
+  gives one (`interrupted`, `print_timeout`, `error`), and
+  `permission_denials` for the actions `agy` denied without asking;
+- `harness_session_id` is `agy`'s conversation id.
+
+`--stream-json-input` is refused for such a harness.
+
 ## Stdin protocol (`--stream-json-input`)
 
 Each line is one JSON object with the same shape as the `user` event's

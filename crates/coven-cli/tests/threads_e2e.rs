@@ -317,8 +317,11 @@ fn protected_rejection_has_durable_non_authorizing_audit() -> Result<()> {
         let conn = fixture.store()?;
         let terminals: i64 = conn.query_row(
             "SELECT COUNT(*) FROM ward_audit WHERE proposal_id = ?1
-             AND event_type IN ('proposal_rejected', 'proposal_approved', 'proposal_vetoed')",
-            [&rejection_id],
+             AND event_type IN ('proposal_rejected', 'proposal_approved', 'proposal_vetoed', ?2)",
+            [
+                rejection_id.as_str(),
+                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
+            ],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
@@ -2058,12 +2061,16 @@ fn assert_window_terminal(
     )?;
     let mut statement = conn.prepare(
         "SELECT event_type, detail FROM ward_audit WHERE proposal_id = ?1
-         AND event_type IN ('proposal_approved', 'proposal_vetoed', 'proposal_rejected')",
+         AND event_type IN ('proposal_approved', 'proposal_vetoed', 'proposal_rejected', ?2)",
     )?;
     let rows = statement
-        .query_map([id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
+        .query_map(
+            [
+                id,
+                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     anyhow::ensure!(
         opened == 1 && rows.len() == 1,

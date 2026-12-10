@@ -5,6 +5,7 @@ read_when:
 source_adjacent_reason: "Documents the coven run flags implemented in this repository, including the Coven Calls flags and the stream event they emit."
 title: "coven run"
 description: "Reference for coven run: one-shot harness execution that spawns a session, streams events, and records the result in the Coven ledger."
+source_adjacent_reason: "Mirrors the `coven run` flags and per-adapter mappings implemented in main.rs and harness.rs."
 ---
 
 ## Usage
@@ -24,8 +25,8 @@ coven run <harness> <prompt> [flags]
 | `--permission <full\|read-only>` | Set the harness sandbox policy. `full` is the default; `read-only` maps to the harness's native sandbox or permission-mode flag. Harnesses without a declared sandbox mechanism warn and continue. |
 | `--title <text>` | Store a readable session title. |
 | `--model <id>` | Forward a model override through the adapter's declared transform. `strip_provider` (the legacy default) removes the first non-empty provider segment when the remainder is non-empty and does not start with `/`; degenerate ids such as `openai//gpt` remain unchanged. `preserve` forwards the provider-qualified id unchanged. Values that are unsafe for process argv after transformation are rejected before launch. |
-| `--think` | Request deeper reasoning. Claude, Coven Code, and Copilot map this to `--effort high`; unsupported harnesses warn and continue. |
-| `--speed <level>` | Set a latency/reasoning hint: `fast`, `balanced`, or `thorough`. Claude, Coven Code, and Copilot map these to `--effort low`, `medium`, or `high`; unsupported harnesses warn and continue. |
+| `--think` | Request deeper reasoning. Adapters that declare an effort flag map this to `<flag> high`: Claude, Coven Code, Copilot, and the Antigravity CLI recipe use `--effort`. Other harnesses warn and continue. |
+| `--speed <level>` | Set a latency/reasoning hint: `fast`, `balanced`, or `thorough`. Adapters that declare an effort flag (Claude, Coven Code, Copilot, and the Antigravity CLI recipe) map these to `--effort low`, `medium`, or `high`. Other harnesses warn and continue. |
 | `--detach` | Create the session record without launching the harness. |
 | `--continue [id]` | Resume a specific session, or the latest non-archived session for this project and requested harness when `id` is omitted. An explicit id or conversation lookup from another harness is rejected. Continuation creates a fresh, unarchived sibling row in the same conversation group; the selected row and its terminal/archive evidence remain unchanged. |
 | `--labels <a,b>` | Attach comma-separated labels to a new session. |

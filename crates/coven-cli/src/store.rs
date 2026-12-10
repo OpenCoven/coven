@@ -5842,7 +5842,7 @@ END;
 
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -5861,7 +5861,7 @@ END;
         assert_legacy_ward_audit_row(&conn, None)?;
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -5903,6 +5903,377 @@ END;
             handle.join().expect("migrator thread panicked")?;
         }
         let conn = Connection::open(&path)?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        Ok(())
+    }
+
+    /// An exact v0.2.0 store holding the legacy row (id 7), as a daemon built
+    /// against coven-threads-core 0.2.0 leaves it.
+    fn exact_v020_store_with_legacy_row(path: &Path) -> Result<()> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(LEGACY_WARD_AUDIT_V013_SQL)?;
+        insert_legacy_ward_audit_row(&conn, None)?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_MIGRATION_V020_SQL)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        )?;
+        Ok(())
+    }
+
+    /// `coven_window_replay.submission_id` references `ward_audit(id)`, and
+    /// both Threads migrations rebuild `ward_audit`. A store upgraded while a
+    /// veto window is open must open, keep the reference, and keep foreign
+    /// keys on. (Found by the parallel threads-030-adoption session, #1949
+    /// comment 7477237984.)
+    fn assert_open_window_survives_migration(path: &Path) -> Result<()> {
+        let setup = Connection::open(path)?;
+        let submission: i64 =
+            setup.query_row("SELECT MAX(id) FROM ward_audit", [], |row| row.get(0))?;
+        setup.execute_batch(
+            "CREATE TABLE coven_window_replay (
+                proposal_id TEXT PRIMARY KEY NOT NULL,
+                submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+                envelope BLOB NOT NULL,
+                visibility_interrupted INTEGER NOT NULL DEFAULT 0
+                    CHECK (visibility_interrupted IN (0,1))
+             );",
+        )?;
+        setup.execute(
+            "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+             VALUES ('open-window', ?1, x'00')",
+            [submission],
+        )?;
+        drop(setup);
+
+        let conn = open_store(path)?;
+
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        let kept: i64 = conn.query_row(
+            "SELECT submission_id FROM coven_window_replay WHERE proposal_id = 'open-window'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(kept, submission);
+        let violations: i64 =
+            conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(violations, 0);
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        assert_eq!(
+            foreign_keys, 1,
+            "foreign keys must stay on after the migration"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_v030_migration_keeps_open_window_replay_references() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        assert_open_window_survives_migration(&path)
+    }
+
+    #[test]
+    fn ward_audit_legacy_migration_keeps_open_window_replay_references() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(LEGACY_WARD_AUDIT_V013_SQL)?;
+            insert_legacy_ward_audit_row(&conn, None)?;
+        }
+        assert_open_window_survives_migration(&path)
+    }
+
+    /// A `coven_window_replay` row whose submission is not in `ward_audit`.
+    /// Foreign keys are on for every Coven connection, so only a rebuild that
+    /// loses a row, or damage, can leave one. Seeded here with them off.
+    fn seed_dangling_window_replay_reference(path: &Path) -> Result<i64> {
+        let setup = Connection::open(path)?;
+        let dangling: i64 = setup.query_row(
+            "SELECT COALESCE(MAX(id), 0) + 1000 FROM ward_audit",
+            [],
+            |row| row.get(0),
+        )?;
+        setup.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE IF NOT EXISTS coven_window_replay (
+                proposal_id TEXT PRIMARY KEY NOT NULL,
+                submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+                envelope BLOB NOT NULL,
+                visibility_interrupted INTEGER NOT NULL DEFAULT 0
+                    CHECK (visibility_interrupted IN (0,1))
+             );",
+        )?;
+        setup.execute(
+            "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+             VALUES ('dangling-window', ?1, x'00')",
+            [dangling],
+        )?;
+        Ok(dangling)
+    }
+
+    fn assert_dangling_reference_refuses_open(path: &Path, expected_state: &str) -> Result<()> {
+        let dangling = seed_dangling_window_replay_reference(path)?;
+        // Twice: the refusal must not depend on which process saw the store
+        // first.
+        for attempt in 1..=2 {
+            let error = initialize_store(path)
+                .err()
+                .with_context(|| format!("open {attempt} accepted a dangling reference"))?;
+            assert!(
+                format!("{error:#}").contains("dangling"),
+                "open {attempt} failed for another reason: {error:#}"
+            );
+            let conn = Connection::open(path)?;
+            assert_ward_audit_schema_state(&conn, expected_state)?;
+            // The legacy shape has no `detail` column, so count the seeded
+            // row (id 7) instead of reading it through the current columns.
+            let ledger: (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(id = 7), 0) FROM ward_audit",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(ledger, (1, 1), "the ledger must be left as it was");
+            let kept: i64 = conn.query_row(
+                "SELECT submission_id FROM coven_window_replay
+                 WHERE proposal_id = 'dangling-window'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(
+                kept, dangling,
+                "the refusal must not repair or drop the row"
+            );
+        }
+        Ok(())
+    }
+
+    /// Review M1 on #1951. The check for references that dangle after a
+    /// rebuild ran after the migration had committed, and its error was then
+    /// read as "a concurrent migrator already got there". A store with a
+    /// dangling reference into `ward_audit` must refuse to open, and must not
+    /// be migrated first.
+    #[test]
+    fn ward_audit_v030_migration_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        assert_dangling_reference_refuses_open(
+            &path,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        )
+    }
+
+    #[test]
+    fn ward_audit_legacy_migration_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(LEGACY_WARD_AUDIT_V013_SQL)?;
+            insert_legacy_ward_audit_row(&conn, None)?;
+        }
+        assert_dangling_reference_refuses_open(
+            &path,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_LEGACY_V013,
+        )
+    }
+
+    /// The same refusal once the store is already `current_v030`: no rebuild
+    /// runs, so nothing but an explicit check would notice.
+    #[test]
+    fn a_current_v030_store_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        initialize_store(&path)?;
+        assert_dangling_reference_refuses_open(
+            &path,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )
+    }
+
+    /// Delta review of #1949, Minor 2. With no `ward_audit` table at all,
+    /// every replay row dangles. Creating an empty ledger first would hide
+    /// that the ledger was lost: the store must be refused as it is.
+    #[test]
+    fn a_store_without_a_ledger_refuses_a_dangling_window_replay_reference() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        {
+            let setup = Connection::open(&path)?;
+            setup.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE coven_window_replay (
+                    proposal_id TEXT PRIMARY KEY NOT NULL,
+                    submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+                    envelope BLOB NOT NULL,
+                    visibility_interrupted INTEGER NOT NULL DEFAULT 0
+                        CHECK (visibility_interrupted IN (0,1))
+                 );
+                 INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+                 VALUES ('dangling-window', 1000, x'00');",
+            )?;
+        }
+        for attempt in 1..=2 {
+            let error = initialize_store(&path)
+                .err()
+                .with_context(|| format!("open {attempt} accepted a dangling reference"))?;
+            assert!(
+                format!("{error:#}").contains("dangling"),
+                "open {attempt} failed for another reason: {error:#}"
+            );
+            let conn = Connection::open(&path)?;
+            assert_ward_audit_schema_state(
+                &conn,
+                coven_threads_core::WARD_AUDIT_SCHEMA_STATE_MISSING,
+            )
+            .with_context(|| format!("open {attempt} created a ledger before refusing"))?;
+            let kept: i64 = conn.query_row(
+                "SELECT submission_id FROM coven_window_replay
+                 WHERE proposal_id = 'dangling-window'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(kept, 1000, "the refusal must not repair or drop the row");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_exact_v020_store_migrates_to_v030_without_losing_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+
+        let conn = open_store(&path)?;
+
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        drop(conn);
+        // Reopening an exact v0.3.0 store is a no-op, not a second migration.
+        let conn = open_store(&path)?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_concurrent_v020_migrators_converge_on_v030() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+
+        let connections = (0..2)
+            .map(|_| {
+                let conn = Connection::open(&path)?;
+                schema::configure_initializing_connection(&conn)?;
+                let state = schema::load_ward_audit_schema_state(&conn)?;
+                assert_eq!(
+                    state,
+                    coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020
+                );
+                Ok((conn, state))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles = connections
+            .into_iter()
+            .map(|(conn, state)| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    schema::apply_ward_audit_schema_state(&conn, &state)
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().expect("migrator thread panicked")?;
+        }
+        let conn = Connection::open(&path)?;
+        assert_legacy_ward_audit_row(&conn, None)?;
+        assert_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_stale_classification_is_reclassified_after_migration_error() -> Result<()> {
+        // Another process finished every migration between this process's
+        // classification and its migration: the guarded migration fails before
+        // any mutation, and reclassification finds exact v0.3.0.
+        for stale in [
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_LEGACY_V013,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        ] {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("coven.db");
+            exact_v020_store_with_legacy_row(&path)?;
+            drop(open_store(&path)?);
+            let conn = Connection::open(&path)?;
+            schema::configure_initializing_connection(&conn)?;
+
+            schema::apply_ward_audit_schema_state(&conn, stale)?;
+
+            assert!(
+                conn.is_autocommit(),
+                "a failed migration left a transaction open"
+            );
+            assert_legacy_ward_audit_row(&conn, None)?;
+            assert_ward_audit_schema_state(
+                &conn,
+                coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ward_audit_v030_migration_error_on_a_v020_store_is_not_masked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.db");
+        exact_v020_store_with_legacy_row(&path)?;
+        let conn = Connection::open(&path)?;
+        schema::configure_initializing_connection(&conn)?;
+        conn.busy_timeout(std::time::Duration::ZERO)?;
+        // Another writer holds the store, so the migration cannot begin.
+        let holder = Connection::open(&path)?;
+        holder.execute_batch("BEGIN IMMEDIATE")?;
+
+        let error = schema::apply_ward_audit_schema_state(
+            &conn,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        )
+        .expect_err("a migration that did not run must not report success");
+
+        assert!(
+            format!("{error:#}").contains("ward_audit"),
+            "unexpected error: {error:#}"
+        );
+        holder.execute_batch("ROLLBACK")?;
+        drop(holder);
+        assert!(conn.is_autocommit());
         assert_legacy_ward_audit_row(&conn, None)?;
         assert_ward_audit_schema_state(
             &conn,
@@ -5954,7 +6325,7 @@ END;
 
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -5969,7 +6340,7 @@ END;
 
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -6774,7 +7145,7 @@ END;
         );
         assert_ward_audit_schema_state(
             &recovered,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
@@ -6814,7 +7185,7 @@ END;
         assert!(list_sessions(&conn)?.is_empty());
         assert_ward_audit_schema_state(
             &conn,
-            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         )?;
         Ok(())
     }
