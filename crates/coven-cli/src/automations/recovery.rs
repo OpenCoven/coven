@@ -41,12 +41,12 @@ use super::runs::{record_run_finish, RunFinish};
 pub const RECOVER_ACTION: &str = "coven.automations.occurrence.recover.v1";
 const COMMAND: &str = "occurrence.recover.v1";
 /// The attempts table's own bound on attempt numbers.
-const MAX_ATTEMPT_NUMBER: i64 = 10;
+pub(crate) const MAX_ATTEMPT_NUMBER: i64 = 10;
 const STATEMENT_MAX_CHARS: usize = 1_000;
 
 /// The occurrence's running run: its id, authority profile, session and
 /// deadline.
-type RunningRun = (String, Option<String>, Option<String>, Option<String>);
+pub(crate) type RunningRun = (String, Option<String>, Option<String>, Option<String>);
 
 /// The answer to one recovery command.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,13 +68,13 @@ struct RecoverRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum EvidenceDetermination {
+pub(crate) enum EvidenceDetermination {
     FailedDeterministic,
     RetryWithNewAttempt,
 }
 
 impl EvidenceDetermination {
-    fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::FailedDeterministic => "failed_deterministic",
             Self::RetryWithNewAttempt => "retry_with_new_attempt",
@@ -257,18 +257,40 @@ fn parse(body: &Value) -> Result<RecoverRequest, ErrorEnvelope> {
     Ok(request)
 }
 
-/// The determination inside the caller's transaction: the payload, or the
-/// typed refusal. An `Err` from the outer result is an internal failure.
-fn recover_in(
+/// What `occurrence.recover.v1` reads about one held occurrence before it
+/// decides: the occurrence's routine, its running run and that run's latest
+/// attempt. Reading it writes nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecoveryInputs {
+    pub(crate) occurrence_id: String,
+    pub(crate) automation_id: String,
+    pub(crate) run: Option<RunningRun>,
+    /// The latest attempt's number and state, and its session's status.
+    pub(crate) attempt: Option<(i64, String, Option<String>)>,
+}
+
+/// What a determination the command accepts would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecoveryDecision {
+    /// `failed_deterministic`: settle the occurrence, and its run if any,
+    /// `failed`.
+    Settle,
+    /// `retry_with_new_attempt`: open attempt `next_attempt` and plan the
+    /// occurrence again.
+    Retry { next_attempt: i64 },
+}
+
+/// Reads [`RecoveryInputs`] for `occurrence_id`, or the refusal the command
+/// gives an occurrence that is missing or not held. Writes nothing.
+pub(crate) fn recovery_inputs(
     conn: &Connection,
-    request: &RecoverRequest,
-    now: DateTime<Utc>,
-) -> Result<Result<Value, ErrorEnvelope>, String> {
+    occurrence_id: &str,
+) -> Result<Result<RecoveryInputs, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
     let occurrence: Option<(String, String)> = conn
         .query_row(
             "SELECT state, automation_id FROM automation_occurrences WHERE id = ?1",
-            [&request.occurrence_id],
+            [occurrence_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
@@ -276,7 +298,7 @@ fn recover_in(
     let Some((state, automation_id)) = occurrence else {
         return refuse(
             ErrorCode::NotFound,
-            format!("no occurrence `{}`", request.occurrence_id),
+            format!("no occurrence `{occurrence_id}`"),
         );
     };
     if state != "recovery_required" {
@@ -290,7 +312,7 @@ fn recover_in(
         .query_row(
             "SELECT id, authority_profile, session_id, timeout_at
              FROM automation_runs WHERE occurrence_id = ?1 AND status = 'running'",
-            [&request.occurrence_id],
+            [occurrence_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
@@ -310,6 +332,29 @@ fn recover_in(
             .map_err(|error| format!("failed to read the latest attempt: {error}"))?,
         None => None,
     };
+    Ok(Ok(RecoveryInputs {
+        occurrence_id: occurrence_id.to_owned(),
+        automation_id,
+        run,
+        attempt,
+    }))
+}
+
+/// Whether the command would accept `determination` for `inputs` at `now`,
+/// and what it would do; or the refusal it would give. Writes nothing.
+pub(crate) fn decide(
+    conn: &Connection,
+    inputs: &RecoveryInputs,
+    determination: EvidenceDetermination,
+    now: DateTime<Utc>,
+) -> Result<Result<RecoveryDecision, ErrorEnvelope>, String> {
+    let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
+    let RecoveryInputs {
+        automation_id,
+        run,
+        attempt,
+        ..
+    } = inputs;
     if run
         .as_ref()
         .is_some_and(|(_, profile, ..)| profile.is_some())
@@ -321,7 +366,7 @@ fn recover_in(
                 .to_owned(),
         );
     }
-    if let Some((run_id, ..)) = &run {
+    if let Some((run_id, ..)) = run {
         if super::cancellation::has_pending_cancellation(conn, run_id)? {
             return refuse(
                 ErrorCode::CancelPending,
@@ -330,7 +375,7 @@ fn recover_in(
             );
         }
     }
-    if let Some((_, attempt_state, session_status)) = &attempt {
+    if let Some((_, attempt_state, session_status)) = attempt {
         if matches!(
             attempt_state.as_str(),
             "dispatching" | "started" | "observing"
@@ -342,54 +387,11 @@ fn recover_in(
             );
         }
     }
-
-    let statement = request.statement.as_deref();
-    let reason = match statement {
-        Some(statement) => format!(
-            "operator recovery ({}): {statement}",
-            request.evidence_determination.as_str()
-        ),
-        None => format!(
-            "operator recovery ({})",
-            request.evidence_determination.as_str()
-        ),
-    };
-    let mut payload = json!({
-        "occurrenceId": request.occurrence_id,
-        "automationId": automation_id,
-        "evidenceDetermination": request.evidence_determination.as_str(),
-        "recoveredAt": iso(now),
-    });
-    if let Some(statement) = statement {
-        payload["statement"] = json!(statement);
-    }
-
-    match request.evidence_determination {
-        EvidenceDetermination::FailedDeterministic => {
-            if !settle_occurrence(conn, &request.occurrence_id, "failed", Some(&reason), now)? {
-                return Err("the occurrence changed during recovery".to_owned());
-            }
-            if let Some((run_id, _, session_id, _)) = &run {
-                record_run_finish(
-                    conn,
-                    run_id,
-                    RunFinish {
-                        status: "failed",
-                        exit_code: None,
-                        session_id: session_id.clone(),
-                        log_json: None,
-                        output_commit: None,
-                    },
-                    now,
-                )
-                .map_err(|error| format!("failed to settle the recovered run: {error:#}"))?;
-                payload["runId"] = json!(run_id);
-            }
-            payload["status"] = json!("failed");
-        }
+    match determination {
+        EvidenceDetermination::FailedDeterministic => Ok(Ok(RecoveryDecision::Settle)),
         EvidenceDetermination::RetryWithNewAttempt => {
             let (Some((run_id, _, _, timeout_at)), Some((attempt_number, attempt_state, _))) =
-                (&run, &attempt)
+                (run, attempt)
             else {
                 return refuse(
                     ErrorCode::IllegalTransition,
@@ -427,7 +429,7 @@ fn recover_in(
                 .query_row(
                     "SELECT lifecycle_state FROM automation_definitions
                      WHERE id = ?1 AND tombstoned_at IS NULL",
-                    [&automation_id],
+                    [automation_id],
                     |row| row.get(0),
                 )
                 .optional()
@@ -438,7 +440,91 @@ fn recover_in(
                     format!("routine `{automation_id}` is not active, so it cannot be retried"),
                 );
             }
-            let next = attempt_number + 1;
+            Ok(Ok(RecoveryDecision::Retry {
+                next_attempt: attempt_number + 1,
+            }))
+        }
+    }
+}
+
+/// The determination inside the caller's transaction: the payload, or the
+/// typed refusal. An `Err` from the outer result is an internal failure.
+fn recover_in(
+    conn: &Connection,
+    request: &RecoverRequest,
+    now: DateTime<Utc>,
+) -> Result<Result<Value, ErrorEnvelope>, String> {
+    let inputs = match recovery_inputs(conn, &request.occurrence_id)? {
+        Ok(inputs) => inputs,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let decision = match decide(conn, &inputs, request.evidence_determination, now)? {
+        Ok(decision) => decision,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    apply(conn, request, &inputs, decision, now).map(Ok)
+}
+
+/// Carries out a decision [`decide`] accepted.
+fn apply(
+    conn: &Connection,
+    request: &RecoverRequest,
+    inputs: &RecoveryInputs,
+    decision: RecoveryDecision,
+    now: DateTime<Utc>,
+) -> Result<Value, String> {
+    let RecoveryInputs {
+        automation_id, run, ..
+    } = inputs;
+    let statement = request.statement.as_deref();
+    let reason = match statement {
+        Some(statement) => format!(
+            "operator recovery ({}): {statement}",
+            request.evidence_determination.as_str()
+        ),
+        None => format!(
+            "operator recovery ({})",
+            request.evidence_determination.as_str()
+        ),
+    };
+    let mut payload = json!({
+        "occurrenceId": request.occurrence_id,
+        "automationId": automation_id,
+        "evidenceDetermination": request.evidence_determination.as_str(),
+        "recoveredAt": iso(now),
+    });
+    if let Some(statement) = statement {
+        payload["statement"] = json!(statement);
+    }
+
+    match decision {
+        RecoveryDecision::Settle => {
+            if !settle_occurrence(conn, &request.occurrence_id, "failed", Some(&reason), now)? {
+                return Err("the occurrence changed during recovery".to_owned());
+            }
+            if let Some((run_id, _, session_id, _)) = run {
+                record_run_finish(
+                    conn,
+                    run_id,
+                    RunFinish {
+                        status: "failed",
+                        exit_code: None,
+                        session_id: session_id.clone(),
+                        log_json: None,
+                        output_commit: None,
+                    },
+                    now,
+                )
+                .map_err(|error| format!("failed to settle the recovered run: {error:#}"))?;
+                payload["runId"] = json!(run_id);
+            }
+            payload["status"] = json!("failed");
+        }
+        RecoveryDecision::Retry { next_attempt: next } => {
+            let Some((run_id, ..)) = run else {
+                return Err("an accepted retry has no run".to_owned());
+            };
+            let attempt_number = next - 1;
             let attempt_id = format!("attempt-{run_id}-{next}");
             let opened = conn
                 .execute(
@@ -491,14 +577,14 @@ fn recover_in(
     // The determination settles the outcome of the stop that could not be
     // confirmed. Left in place, that stop's fence keeps owning the run, so a
     // retried attempt could never be settled, timed out or cancelled.
-    if let Some((run_id, _, Some(session_id), _)) = &run {
+    if let Some((run_id, _, Some(session_id), _)) = run {
         conn.execute(
             "DELETE FROM automation_stop_fences WHERE run_id = ?1 AND session_id = ?2",
             params![run_id, session_id],
         )
         .map_err(|error| format!("failed to release the recovered stop's fence: {error}"))?;
     }
-    Ok(Ok(payload))
+    Ok(payload)
 }
 
 fn replay_mismatch() -> ErrorEnvelope {
