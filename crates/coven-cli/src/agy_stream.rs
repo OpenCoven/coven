@@ -10,10 +10,24 @@
 //! `stream_protocol: "agy-stream-json"` needs no consumer changes.
 //!
 //! The mapping follows Google's published headless documentation
-//! (<https://antigravity.google/docs/cli/headless>). Only the failure
-//! `result` shape has been observed from a real binary; everything else is
-//! built from the documented examples. Unknown events, step types, and
-//! fields are dropped, never guessed at.
+//! (<https://antigravity.google/docs/cli/headless>) and was corrected
+//! against captures of the real `agy` 1.5.27 binary, which the tests replay
+//! from `tests/fixtures/agy/1.5.27/`. What the captures showed:
+//!
+//! - A step ends in `DONE` or `ERROR`. A tool that failed or was denied
+//!   ends in `ERROR` with `tool_info.error.{type, message}`.
+//! - A cancel (SIGINT or SIGTERM) ends the turn with `status: ERROR`,
+//!   `error: interrupted` and `finished_reason: interrupted`. A
+//!   `--print-timeout` ends it with `finished_reason: print_timeout` and an
+//!   all-zero `usage`, although the turn ran.
+//! - A permission a headless run cannot ask for is reported on a
+//!   `SUCCESS` result as `denied_actions`.
+//! - `result.usage` and `num_turns` count the whole conversation, across a
+//!   multi-turn session and a `--conversation` resume. Step usage is per
+//!   step, and a turn's steps add up to that turn's share.
+//! - `system_message` and `finish` steps carry no content.
+//!
+//! Unknown events, step types, and fields are dropped, never guessed at.
 //!
 //! `agy` does not put reasoning text in the stream. The only reasoning
 //! signal is `usage.thinking_tokens`, which is carried through on assistant
@@ -37,6 +51,10 @@ pub(crate) struct OutputTranslator {
     pending_text: BTreeMap<u64, String>,
     /// Tool steps whose `tool_use` frame has already been emitted.
     announced_tools: BTreeSet<u64>,
+    /// Usage reported by the finished steps of the current turn.
+    turn_usage: Option<Map<String, Value>>,
+    /// The conversation-wide usage of the last `result` this process saw.
+    conversation_usage: Option<Map<String, Value>>,
 }
 
 impl OutputTranslator {
@@ -111,12 +129,25 @@ impl OutputTranslator {
         let Some(index) = step.get("step_index").and_then(Value::as_u64) else {
             return Vec::new();
         };
-        let done = step.get("state").and_then(Value::as_str) == Some("DONE");
+        let state = step.get("state").and_then(Value::as_str);
+        let done = matches!(state, Some("DONE" | "ERROR"));
+        if done {
+            if let Some(usage) = step.get("usage").and_then(usage_counters) {
+                let turn = self.turn_usage.get_or_insert_with(Map::new);
+                for (name, count) in usage {
+                    let sum = turn.get(&name).and_then(Value::as_u64).unwrap_or(0)
+                        + count.as_u64().unwrap_or(0);
+                    turn.insert(name, sum.into());
+                }
+            }
+        }
+        let failed = state == Some("ERROR");
         match step.get("step_type").and_then(Value::as_str) {
             Some("agent_response") => self.agent_response(index, done, step),
-            Some("tool") => self.tool(index, done, step),
-            // `user_input` echoes what Coven sent, `checkpoint` carries no
-            // content, and any other step type is undocumented.
+            Some("tool") => self.tool(index, done, failed, step),
+            // `user_input` echoes what Coven sent; `checkpoint`,
+            // `system_message` and `finish` carry no content; any other step
+            // type is undocumented.
             _ => Vec::new(),
         }
     }
@@ -150,7 +181,13 @@ impl OutputTranslator {
         })))
     }
 
-    fn tool(&mut self, index: u64, done: bool, step: &Map<String, Value>) -> Vec<Value> {
+    fn tool(
+        &mut self,
+        index: u64,
+        done: bool,
+        failed: bool,
+        step: &Map<String, Value>,
+    ) -> Vec<Value> {
         let info = step.get("tool_info").and_then(Value::as_object);
         let subagents = step.get("subagent_info").and_then(Value::as_object);
         let name = step
@@ -192,13 +229,14 @@ impl OutputTranslator {
                 .unwrap_or_default();
             let text = match error {
                 Some(error) => tool_error_text(error, output),
+                None if failed => tool_error_text(&Value::Null, output),
                 None => output.to_string(),
             };
             frames.push(self.tagged(json!({
                 "type": "tool_result",
                 "tool_use_id": id,
                 "content": [{"type": "text", "text": text}],
-                "is_error": error.is_some(),
+                "is_error": failed || error.is_some(),
             })));
         }
         frames
@@ -253,8 +291,18 @@ impl OutputTranslator {
         if let Some(turns) = result.get("num_turns").and_then(Value::as_u64) {
             frame.insert("num_turns".into(), turns.into());
         }
-        if let Some(usage) = result.get("usage").and_then(translate_usage) {
+        if let Some(reason) = result
+            .get("finished_reason")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+        {
+            frame.insert("finished_reason".into(), reason.into());
+        }
+        if let Some(usage) = self.turn_usage_for(result) {
             frame.insert("usage".into(), usage);
+        }
+        if let Some(denials) = permission_denials(result.get("denied_actions")) {
+            frame.insert("permission_denials".into(), denials);
         }
         if let Some(structured) = result.get("structured_output") {
             frame.insert("structured_output".into(), structured.clone());
@@ -262,6 +310,76 @@ impl OutputTranslator {
         frames.push(self.tagged(Value::Object(frame)));
         frames
     }
+}
+
+impl OutputTranslator {
+    /// The usage of the turn a `result` ends, in Claude-shaped names.
+    ///
+    /// `agy` reports conversation totals on `result`, so the turn's share is
+    /// the sum of its finished steps. A turn cut short before any step
+    /// finished falls back to the change since this process's previous
+    /// result, or to the result itself on a conversation's first turn. A
+    /// resumed conversation's earlier turns cannot be told apart from this
+    /// one, so no usage is reported then. All-zero usage is not reported:
+    /// `agy` prints it for a timed-out turn that did run.
+    fn turn_usage_for(&mut self, result: &Map<String, Value>) -> Option<Value> {
+        let conversation = result.get("usage").and_then(usage_counters);
+        let steps = self.turn_usage.take();
+        let previous = std::mem::replace(&mut self.conversation_usage, conversation.clone());
+        let turn = match (steps, previous, conversation) {
+            (Some(steps), _, _) => steps,
+            (None, Some(previous), Some(conversation)) => conversation
+                .into_iter()
+                .map(|(name, count)| {
+                    let before = previous.get(&name).and_then(Value::as_u64).unwrap_or(0);
+                    let now = count.as_u64().unwrap_or(0);
+                    (name, now.saturating_sub(before).into())
+                })
+                .collect(),
+            (None, None, Some(conversation))
+                if result.get("num_turns").and_then(Value::as_u64).unwrap_or(0) <= 1 =>
+            {
+                conversation
+            }
+            _ => return None,
+        };
+        if turn.values().all(|count| count.as_u64() == Some(0)) {
+            return None;
+        }
+        translate_usage(&Value::Object(turn))
+    }
+}
+
+/// The numeric counters of an `agy` usage object, under `agy`'s names.
+fn usage_counters(usage: &Value) -> Option<Map<String, Value>> {
+    let counters: Map<String, Value> = usage
+        .as_object()?
+        .iter()
+        .filter(|(_, count)| count.as_u64().is_some())
+        .map(|(name, count)| (name.clone(), count.clone()))
+        .collect();
+    (!counters.is_empty()).then_some(counters)
+}
+
+/// `agy`'s `denied_actions` as Claude-shaped `permission_denials`: the
+/// permission `agy` names (`write_file`, `command`) and its display name.
+/// `agy` does not say which tool step a denial belongs to.
+fn permission_denials(denied: Option<&Value>) -> Option<Value> {
+    let denials: Vec<Value> = denied?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|denial| {
+            let action = denial.get("action").and_then(Value::as_str)?;
+            let mut entry = Map::new();
+            entry.insert("tool_name".into(), action.into());
+            if let Some(name) = denial.get("display_name").and_then(Value::as_str) {
+                entry.insert("display_name".into(), name.into());
+            }
+            Some(Value::Object(entry))
+        })
+        .collect();
+    (!denials.is_empty()).then_some(Value::Array(denials))
 }
 
 /// `agy` usage counters under the names Claude-shaped consumers read, with
@@ -773,6 +891,222 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
             assert!(sink.is_empty(), "nothing may reach agy for {line:?}");
+        }
+    }
+
+    // Captures of the real `agy` 1.5.27 binary (2026-12-10, signed in),
+    // scrubbed of ids, paths and account details. Their provenance and the
+    // exact command lines are recorded with the originals in OpenCoven
+    // coven-cave `src/lib/fixtures/agy/README.md`.
+    macro_rules! capture {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../tests/fixtures/agy/1.5.27/",
+                $name,
+                ".stream.jsonl"
+            ))
+        };
+    }
+
+    const CAPTURES: &[(&str, &str)] = &[
+        ("turn-tools", capture!("turn-tools")),
+        ("turn-resume", capture!("turn-resume")),
+        ("multi-turn", capture!("multi-turn")),
+        ("json-schema", capture!("json-schema")),
+        ("write-outside-denied", capture!("write-outside-denied")),
+        ("parallel-tools-denied", capture!("parallel-tools-denied")),
+        (
+            "accept-edits-command-denied",
+            capture!("accept-edits-command-denied"),
+        ),
+        ("deny-rule-write", capture!("deny-rule-write")),
+        ("deny-rule-command", capture!("deny-rule-command")),
+        ("sigint", capture!("sigint")),
+        ("sigterm", capture!("sigterm")),
+        ("print-timeout", capture!("print-timeout")),
+        ("signed-out", capture!("signed-out")),
+        ("bad-model", capture!("bad-model")),
+    ];
+
+    fn replay(capture: &str) -> Vec<Value> {
+        let mut translator = OutputTranslator::default();
+        capture
+            .lines()
+            .flat_map(|line| translate(&mut translator, line))
+            .collect()
+    }
+
+    fn capture_results(capture: &str) -> Vec<Map<String, Value>> {
+        capture
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|event| event.get("result").and_then(Value::as_object).cloned())
+            .collect()
+    }
+
+    fn result_frames(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == "result")
+            .collect()
+    }
+
+    fn texts_per_turn(frames: &[Value]) -> Vec<String> {
+        let mut turns = vec![String::new()];
+        for frame in frames {
+            if frame["type"] == "result" {
+                turns.push(String::new());
+                continue;
+            }
+            for block in frame["message"]["content"].as_array().into_iter().flatten() {
+                if block["type"] == "text" {
+                    turns
+                        .last_mut()
+                        .expect("one turn is open")
+                        .push_str(block["text"].as_str().expect("a text block carries text"));
+                }
+            }
+        }
+        turns.pop();
+        turns
+    }
+
+    #[test]
+    fn every_capture_replays_into_one_result_per_turn_and_a_result_for_every_call() {
+        for (name, capture) in CAPTURES {
+            let frames = replay(capture);
+            assert_eq!(
+                result_frames(&frames).len(),
+                capture_results(capture).len(),
+                "{name}: one result frame per agy result"
+            );
+            assert_eq!(
+                frames.last().map(|frame| frame["type"].clone()),
+                Some(json!("result")),
+                "{name}: the turn ends with its result"
+            );
+            let calls: Vec<&Value> = frames
+                .iter()
+                .flat_map(|frame| frame["message"]["content"].as_array().into_iter().flatten())
+                .filter(|block| block["type"] == "tool_use")
+                .map(|block| &block["id"])
+                .collect();
+            for id in calls {
+                let answers = frames
+                    .iter()
+                    .filter(|frame| frame["type"] == "tool_result" && &frame["tool_use_id"] == id)
+                    .count();
+                assert_eq!(answers, 1, "{name}: call {id} needs exactly one result");
+            }
+        }
+    }
+
+    #[test]
+    fn the_streamed_text_of_every_captured_turn_is_its_response() {
+        for (name, capture) in CAPTURES {
+            let frames = replay(capture);
+            let responses: Vec<String> = capture_results(capture)
+                .iter()
+                .map(|result| result["response"].as_str().unwrap_or_default().to_string())
+                .collect();
+            let texts = texts_per_turn(&frames);
+            for (turn, (text, response)) in texts.iter().zip(&responses).enumerate() {
+                // A failure before the model answered (sign-in, an unknown
+                // model) puts agy's own message in `response`; nothing streamed.
+                if text.is_empty() && frames.iter().all(|frame| frame["type"] != "assistant") {
+                    continue;
+                }
+                assert_eq!(text, response, "{name}: turn {turn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tool_step_that_ends_in_error_reports_an_error_result() {
+        let frames = replay(capture!("write-outside-denied"));
+        let result = frames
+            .iter()
+            .find(|frame| frame["type"] == "tool_result")
+            .expect("the denied write is answered");
+        assert_eq!(result["is_error"], true);
+        let text = result["content"][0]["text"].as_str().expect("error text");
+        assert!(
+            text.starts_with("TOOL_ERROR: permission check failed for write_file"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn denied_actions_are_reported_as_permission_denials() {
+        let frames = replay(capture!("write-outside-denied"));
+        let result = result_frames(&frames)[0];
+        assert_eq!(result["is_error"], false);
+        assert_eq!(
+            result["permission_denials"],
+            json!([{"tool_name": "write_file", "display_name": "Edit"}])
+        );
+        let frames = replay(capture!("turn-tools"));
+        assert!(result_frames(&frames)[0]
+            .get("permission_denials")
+            .is_none());
+    }
+
+    #[test]
+    fn an_interrupted_turn_is_an_error_with_its_finished_reason_and_its_text() {
+        for capture in [capture!("sigint"), capture!("sigterm")] {
+            let frames = replay(capture);
+            let result = result_frames(&frames)[0];
+            assert_eq!(result["is_error"], true);
+            assert_eq!(result["error"], "interrupted");
+            assert_eq!(result["finished_reason"], "interrupted");
+            // The first turn of a conversation: its usage is the turn's own.
+            assert!(result["usage"]["input_tokens"].as_u64() > Some(0));
+            assert_eq!(frames[frames.len() - 2]["type"], "assistant");
+        }
+    }
+
+    #[test]
+    fn a_print_timeout_reports_its_reason_and_no_usage_it_did_not_count() {
+        let frames = replay(capture!("print-timeout"));
+        let result = result_frames(&frames)[0];
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["finished_reason"], "print_timeout");
+        assert!(
+            result.get("usage").is_none(),
+            "agy reports zero usage for a turn that ran: {result}"
+        );
+    }
+
+    /// agy's `result.usage` and `num_turns` count the whole conversation.
+    /// Coven's consumers add result usage up per turn, so the frame carries
+    /// the turn's own usage.
+    #[test]
+    fn result_usage_is_the_turns_own_on_a_multi_turn_session() {
+        let frames = replay(capture!("multi-turn"));
+        let results = result_frames(&frames);
+        assert_eq!(results[0]["usage"]["input_tokens"], 2138);
+        assert_eq!(results[1]["usage"]["input_tokens"], 2156);
+        assert_eq!(results[1]["usage"]["output_tokens"], 22);
+        assert_eq!(results[1]["usage"]["cache_read_input_tokens"], 7877);
+    }
+
+    #[test]
+    fn result_usage_is_the_turns_own_on_a_resumed_conversation() {
+        let frames = replay(capture!("turn-resume"));
+        let result = result_frames(&frames)[0];
+        assert_eq!(result["usage"]["input_tokens"], 2444);
+        assert_eq!(result["usage"]["output_tokens"], 58);
+        assert_eq!(result["usage"]["thinking_tokens"], 54);
+    }
+
+    #[test]
+    fn system_message_and_finish_steps_produce_no_frames() {
+        let mut translator = OutputTranslator::default();
+        for step_type in ["system_message", "finish"] {
+            let line = format!(
+                r#"{{"event":"step_update","step_update":{{"conversation_id":"c1","step_index":7,"state":"DONE","step_type":"{step_type}","duration_seconds":0.000286}}}}"#
+            );
+            assert!(translate(&mut translator, &line).is_empty(), "{step_type}");
         }
     }
 }

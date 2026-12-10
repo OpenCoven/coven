@@ -76,6 +76,10 @@ only such adapter today:
 - `usage` on `assistant` and `result` frames carries `thinking_tokens`. `agy`
   does not put reasoning text in its stream, so there is no reasoning content
   to show;
+- `result` carries the turn's own `usage` (`agy` counts the whole
+  conversation; Coven reports the turn's share), `finished_reason` when `agy`
+  gives one (`interrupted`, `print_timeout`, `error`), and
+  `permission_denials` for the actions `agy` denied without asking;
 - `harness_session_id` is `agy`'s conversation id.
 
 `--stream-json-input` is refused for such a harness.

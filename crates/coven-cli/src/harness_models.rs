@@ -3,7 +3,7 @@
 //! An adapter declares the listing as `models_command` (for example
 //! `["models"]`). Coven runs the adapter's own executable with those
 //! arguments and reads stdout: one model per line, the id first and an
-//! optional label after two or more spaces. Nothing is cached, so the list
+//! optional label after a tab or two or more spaces. Nothing is cached, so the list
 //! is whatever the harness reports at that moment.
 //!
 //! Coven never reads the harness's credentials. A harness that is not signed
@@ -177,6 +177,27 @@ gemini-3.1-pro-high           Gemini 3.1 Pro (High)
         );
     }
 
+    /// The listing the real agy 1.5.27 printed for a signed-in account: one
+    /// tab between id and label, and its progress line on stderr.
+    #[test]
+    fn the_captured_agy_listing_parses_every_model() {
+        let models = parse_model_list(include_str!(
+            "../tests/fixtures/agy/1.5.27/models.stdout.txt"
+        ));
+        assert_eq!(models.len(), 20);
+        assert_eq!(
+            models[0],
+            entry("gemini-4-neon-high", Some("Gemini 4 Neon (High)"))
+        );
+        assert_eq!(
+            models[13],
+            entry(
+                "gemini-pro-orchestrator-argon",
+                Some("Orchestrator (Argon)")
+            )
+        );
+    }
+
     #[test]
     fn a_bare_id_is_a_model_without_a_label() {
         assert_eq!(
@@ -229,6 +250,27 @@ bad;id  Label
         };
         assert!(
             format!("{error:#}").contains("Error: Please sign in."),
+            "{error:#}"
+        );
+    }
+
+    /// What agy 1.5.27 printed to stderr, exiting 1 at once, when signed out.
+    #[cfg(unix)]
+    #[test]
+    fn the_captured_signed_out_listing_reports_the_sign_in_message() {
+        let capture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/agy/1.5.27/models-signed-out.stderr.txt"
+        );
+        let mut args = sh("cat \"$0\" >&2; exit 1");
+        args.push(capture.to_string());
+        let Err(error) = list_models("/bin/sh", &args, LIST_TIMEOUT) else {
+            panic!("a signed-out listing must fail");
+        };
+        assert!(
+            format!("{error:#}").ends_with(
+                "Error: Please sign in to view available models. Launch the CLI without arguments to sign in."
+            ),
             "{error:#}"
         );
     }

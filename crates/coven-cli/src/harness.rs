@@ -1262,8 +1262,9 @@ fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -> bo
 
 // Google's Antigravity CLI (`agy`) is documented at
 // https://antigravity.google/docs/cli/headless and
-// https://antigravity.google/docs/cli/reference. The flags below were also
-// checked against the `agy` 1.5.25 binary with no login (#1945):
+// https://antigravity.google/docs/cli/reference. The flags below were
+// checked against the `agy` 1.5.25 binary with no login, then against a
+// signed-in `agy` 1.5.27 (#1945; captures in tests/fixtures/agy/1.5.27):
 //
 // - The prompt is the VALUE of `--print` (`-p`, `--prompt`). agy exits 2 on a
 //   stray positional argument, so the `-- <prompt>` form cannot be used. The
@@ -1276,27 +1277,39 @@ fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -> bo
 //   Claude's `type`-keyed frames), declared as `stream_protocol` and
 //   translated by `crate::agy_stream`. A stream session takes prompts on
 //   stdin; agy drops a `--print` prompt when `--input-format stream-json` is
-//   set, so stream launches carry no prompt argument. The translation follows
-//   Google's documented examples: only the failure `result` line has been
-//   seen from a real binary.
+//   set, and `-p` would take the next flag as its prompt, so stream launches
+//   carry no prompt argument. The translation is tested against real
+//   captures.
 // - agy puts no reasoning text in its stream, only a thinking-token count.
 // - `--effort` takes `low` through `max` depending on the model; Coven's
-//   `--think` and `--speed` reach `low`, `medium`, and `high`.
+//   `--think` and `--speed` reach `low`, `medium`, and `high`. `--model`
+//   takes a family (`gemini-4-neon`) or an id with the effort in it
+//   (`gemini-4-neon-high`). agy exits 1 when `--effort` contradicts the
+//   id's effort, and the Orchestrator models refuse `--effort`, so pair
+//   `--think`/`--speed` with a family.
 // - `agy models` lists the model slugs the signed-in account can use, and
 //   fails with a sign-in message otherwise.
 //
 // Permission caveats, for whoever edits the mapping:
 //
-// - Google documents no read-only switch. The read-only argument passes
-//   session-only settings: deny rules, which the docs say block an action in
-//   every mode, plus the default mode and `request-review`, under which an
-//   approval a headless run cannot obtain is soft-denied. agy 1.5.25 accepts
-//   this object (it rejects unknown keys and values before login), but what
-//   it enforces has NOT been verified against a signed-in account.
-// - With `--permission` omitted, a headless agy run uses its `auto` mode:
-//   workspace edits and sandboxed commands run. That is not `full`, and the
-//   omitted-means-full convention on `HarnessLaunchOptions::permission` does
-//   not describe agy. `docs/harnesses/antigravity-cli.md` says so.
+// - Full is `--mode accept-edits`, the maintainer's choice
+//   (OpenCoven/coven-cave#6850). Signed in, 1.5.27 let file edits run in the
+//   working directory and each `--add-dir`, and denied edits elsewhere and
+//   every shell command. `--dangerously-skip-permissions` allowed all of
+//   them, and `--sandbox` let a denied command retry unsandboxed, so neither
+//   is used.
+// - Google documents no read-only switch. Read-only passes session-only
+//   deny rules. Signed in, 1.5.27 denied a file write and a shell command
+//   under them (and did not list either in `denied_actions`). Browser, MCP
+//   and other tools are not covered by a verified rule.
+// - With `--permission` omitted, agy runs its default mode, in which 1.5.27
+//   confined file edits to the workspace but let shell commands write
+//   anywhere: wider than `full`. The omitted-means-full convention on
+//   `HarnessLaunchOptions::permission` does not describe agy.
+//   `docs/harnesses/antigravity-cli.md` says so.
+// - Under any mapping, a headless agy stops a turn's other parallel tool
+//   calls after one is denied, and still reports them `DONE` without
+//   running them.
 //
 // Keep this as an experimental opt-in recipe until the checklist on that page
 // is complete. It has no coven-runtimes registry entry yet.
@@ -1337,15 +1350,16 @@ const AGY_ADAPTER_MANIFEST: &str = r#"{
       ],
       "sandbox": {
         "full_args": [
-          "--dangerously-skip-permissions"
+          "--mode",
+          "accept-edits"
         ],
         "read_only_args": [
-          "--settings={\"agentMode\":\"\",\"toolPermission\":\"request-review\",\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\"]}}"
+          "--settings={\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\"]}}"
         ]
       },
       "version": "0.1.0",
       "homepage": "https://antigravity.google/docs/cli/headless",
-      "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort`; `agy models` lists the available models. Full permission maps to `--dangerously-skip-permissions`; read-only maps to session-only `--settings` that deny file writes and commands. No continuity across launches."
+      "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort`; `agy models` lists the available models. Full permission maps to `--mode accept-edits`: file edits in the workspace run and shell commands are denied. Read-only maps to session-only `--settings` deny rules for file writes and commands. No continuity across launches."
     }
   ]
 }
@@ -3719,7 +3733,8 @@ mod tests {
 
     /// The session settings `coven run agy --permission read-only` passes.
     /// Kept as one constant so the argv tests and the JSON-shape test agree.
-    const AGY_READ_ONLY_SETTINGS_ARG: &str = r#"--settings={"agentMode":"","toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)"]}}"#;
+    const AGY_READ_ONLY_SETTINGS_ARG: &str =
+        r#"--settings={"permissions":{"deny":["write_file(*)","command(*)"]}}"#;
 
     fn agy_recipe_spec() -> anyhow::Result<HarnessCommandSpec> {
         let specs = parse_external_harness_specs(
@@ -3780,8 +3795,8 @@ mod tests {
         // agy has no system-prompt flag: identity rides in the prompt.
         assert_eq!(agy.system_prompt_flag, None);
         assert_eq!(
-            agy.model_args("google/gemini-3.1-pro-high")?,
-            ["--model", "gemini-3.1-pro-high"]
+            agy.model_args("google/gemini-4-neon")?,
+            ["--model", "gemini-4-neon"]
         );
         assert_eq!(
             agy.prompt_args("fix tests", HarnessLaunchMode::NonInteractive),
@@ -3797,7 +3812,7 @@ mod tests {
         );
         assert_eq!(
             agy.sandbox_args(Permission::Full),
-            ["--dangerously-skip-permissions"]
+            ["--mode", "accept-edits"]
         );
         assert_eq!(
             agy.sandbox_args(Permission::ReadOnly),
@@ -3838,8 +3853,6 @@ mod tests {
         assert_eq!(
             settings,
             serde_json::json!({
-                "agentMode": "",
-                "toolPermission": "request-review",
                 "permissions": { "deny": ["write_file(*)", "command(*)"] }
             })
         );
@@ -3890,7 +3903,7 @@ mod tests {
             None,
             None,
             HarnessLaunchOptions {
-                model: Some("google/gemini-4-neon-high"),
+                model: Some("google/gemini-4-neon"),
                 think: true,
                 ..Default::default()
             },
@@ -3902,7 +3915,7 @@ mod tests {
                 "agy".to_string(),
                 vec![
                     "--model".to_string(),
-                    "gemini-4-neon-high".to_string(),
+                    "gemini-4-neon".to_string(),
                     "--effort".to_string(),
                     "high".to_string(),
                     "--output-format".to_string(),
@@ -4147,7 +4160,7 @@ mod tests {
             None,
             Some(&familiar),
             HarnessLaunchOptions {
-                model: Some("google/gemini-3.1-pro-high"),
+                model: Some("google/gemini-4-carbon-high"),
                 permission: Some(Permission::ReadOnly),
                 add_dirs: &add_dirs,
                 ..Default::default()
@@ -4160,7 +4173,7 @@ mod tests {
                 "agy".to_string(),
                 vec![
                     "--model".to_string(),
-                    "gemini-3.1-pro-high".to_string(),
+                    "gemini-4-carbon-high".to_string(),
                     AGY_READ_ONLY_SETTINGS_ARG.to_string(),
                     "--add-dir".to_string(),
                     "/tmp/a".to_string(),
@@ -4175,8 +4188,13 @@ mod tests {
         Ok(())
     }
 
+    /// `full` is `--mode accept-edits`, the maintainer's choice recorded on
+    /// OpenCoven/coven-cave#6850. Against agy 1.5.27 it let file edits run in
+    /// the working directory and every `--add-dir`, and denied edits outside
+    /// them and every shell command. `--dangerously-skip-permissions` would
+    /// allow all of those, outside writes included.
     #[test]
-    fn installed_agy_recipe_maps_full_permission_to_skip_permissions() -> anyhow::Result<()> {
+    fn installed_agy_recipe_maps_full_permission_to_accept_edits() -> anyhow::Result<()> {
         let (_temp_dir, specs) = installed_agy_specs()?;
 
         let (_, args) = command_parts_in_specs(
@@ -4195,7 +4213,8 @@ mod tests {
         assert_eq!(
             args,
             [
-                "--dangerously-skip-permissions",
+                "--mode",
+                "accept-edits",
                 "--output-format",
                 "text",
                 "--print=fix tests"

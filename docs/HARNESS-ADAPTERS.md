@@ -162,7 +162,7 @@ adapters deserialize unchanged with everything off):
   declares no effort flag gets no argument and a warning.
 - `models_command` (alias `modelsCommand`) lists the arguments that make the
   executable print its available models, one `<id>` or `<id>  <label>` per
-  line (two or more spaces before the label). `coven adapter models <id>`
+  line (a tab, or two or more spaces, before the label). `coven adapter models <id>`
   runs it and prints the result; see [Adapter commands](#adapter-commands).
 - `coven adapter list --json` includes the declared `capabilities` block for
   every bundled or manifest adapter, using the same field names as manifests.

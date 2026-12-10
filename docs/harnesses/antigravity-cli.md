@@ -69,8 +69,9 @@ an API key or an enterprise plan as Google's FAQ describes.
     coven run agy "what is in this project?"
     ```
 
-    Without `--permission`, `agy` uses its own headless default, which is not
-    the same as `full`. See [Permissions](#permissions) before asking for edits.
+    Without `--permission`, `agy` uses its own default mode, which lets shell
+    commands run and is wider than `full`. See [Permissions](#permissions)
+    before asking for edits.
   </Step>
 </Steps>
 
@@ -86,7 +87,7 @@ for authentication, prints a login URL on stderr, and exits with status 1.
 | Interactive prompt | `--prompt-interactive=<prompt>` |
 | Stream turn (`coven run agy --stream-json`) | `--output-format stream-json --print=<prompt>` |
 | Stream session (chat, daemon) | `--output-format stream-json --input-format stream-json`, prompts on stdin |
-| Model selection | `--model <slug>`, with any provider prefix removed (`google/gemini-3.1-pro-high` becomes `gemini-3.1-pro-high`) |
+| Model selection | `--model <slug>`, with any provider prefix removed (`google/gemini-4-neon` becomes `gemini-4-neon`) |
 | `--think` | `--effort high` |
 | `--speed fast`, `balanced`, `thorough` | `--effort low`, `medium`, `high` |
 | Additional directory | `--add-dir <dir>`, repeated per directory |
@@ -111,9 +112,10 @@ already read, so nothing downstream is specific to `agy`:
 | `agy` event | Coven stream frame |
 |---|---|
 | `init` | `system` / `init`, with `agy`'s conversation id, tools, and permission mode |
-| `step_update`, `tool` step | `assistant` frame with a `tool_use` block (tool name and parameters), then a `tool_result` frame with the output, marked as an error when `agy` reports one |
+| `step_update`, `tool` step | `assistant` frame with a `tool_use` block (tool name and parameters), then a `tool_result` frame when the step ends. A step that ends in `ERROR` (a failed or denied call) is marked `is_error`, with `agy`'s error type and message |
 | `step_update`, `agent_response` step | one `assistant` text frame when the step finishes |
-| `result` | `result`, with the response, `is_error`, the turn count, and token usage |
+| `step_update`, `user_input`, `checkpoint`, `system_message` or `finish` step | nothing |
+| `result` | `result`, with the response, `is_error`, the error and `finished_reason` when `agy` gives them, the turn count, the turn's token usage, and `permission_denials` |
 
 Chat shows each tool call as it is reported and surfaces a failed one. In
 `coven run agy --stream-json`, `harness_session_id` is `agy`'s conversation
@@ -129,10 +131,27 @@ not recognize are dropped, not guessed at. `coven run agy --stream-json-input`
 is refused: Coven does not forward stdin turns to `agy` from the command line
 yet.
 
-This translation follows Google's
-[headless documentation](https://antigravity.google/docs/cli/headless). Only
-the failure `result` line has been observed from the real binary; see
-[Current maturity](#current-maturity).
+The translation follows Google's
+[headless documentation](https://antigravity.google/docs/cli/headless) and is
+tested against captures of a signed-in `agy` 1.5.27 in
+`crates/coven-cli/tests/fixtures/agy/1.5.27/`. Those captures show:
+
+- **Cancel.** On SIGINT or SIGTERM `agy` exits 1 within a second and ends the
+  turn with `error: interrupted` and `finished_reason: interrupted`. The text
+  streamed so far is shown before the `result` frame.
+- **Print timeout.** `--print-timeout` ends the turn with exit status 3,
+  `finished_reason: print_timeout` and a partial response. `agy` reports zero
+  token usage for that turn, so Coven reports none.
+- **Denied actions.** A permission a headless run cannot ask for fails the
+  tool step and leaves the turn `SUCCESS`. `agy`'s `denied_actions` become
+  `permission_denials`, each with the permission (`write_file`, `command`)
+  and its display name. A zero exit does not mean every step ran.
+- **Parallel calls.** When one of several tool calls in a turn is denied,
+  `agy` does not run the calls after it, yet reports them `DONE`. Their
+  `tool_result` frames are not proof that they ran.
+- **Usage.** `agy`'s `result` counts tokens for the whole conversation. The
+  `result` frame carries the turn's own usage: the sum of its finished steps,
+  so a chat's turns add up correctly.
 
 ## Models
 
@@ -147,8 +166,14 @@ signed-in account can use. Coven asks `agy` every time and keeps no list of its
 own, so new and retired models appear as soon as `agy` reports them. If you are
 not signed in, `agy`'s own message is shown and the command exits non-zero.
 
-`agy` refuses an unknown `--model` with a non-zero exit; it does not fall back
-to another model.
+`agy models` prints one model per line: the id, a tab, and a label. Its
+progress line goes to stderr. The list depends on the account and changes
+without an `agy` release. When signed out, `agy models` fails at once with a
+sign-in message, which makes it a faster sign-in check than a turn.
+
+`agy` refuses an unknown `--model` with exit status 1; it does not fall back
+to another model. `--model` also takes a model family, the id without its
+effort suffix (`gemini-4-neon`), or a label.
 
 ## Thinking and speed
 
@@ -157,9 +182,13 @@ to another model.
 depending on the model. Coven's flags reach `low`, `medium`, and `high`. For
 `xhigh`, pick a model slug that names it, such as `gemini-4-neon-xhigh`.
 
+Pair `--think` or `--speed` with a model family, such as
+`--model gemini-4-neon --think`. An id already names its effort, and `agy`
+exits 1 when `--effort` contradicts it (`gemini-4-neon-low` with
+`--effort high`). The Orchestrator models refuse `--effort` altogether.
+
 `agy` has no speed or service-tier setting. `--speed` changes effort, not
-priority; for a faster model, choose a Flash slug. Google documents that
-`--effort` does not apply to the Orchestrator models.
+priority.
 
 These flags apply to `coven run`. Sessions started from chat or the API carry
 the model but not an effort level, as for every other harness.
@@ -168,36 +197,36 @@ the model but not an effort level, as for every other harness.
 
 | Coven policy | Antigravity CLI mapping |
 |---|---|
-| `full` | `--dangerously-skip-permissions` |
-| `read-only` | `--settings={"agentMode":"","toolPermission":"request-review","permissions":{"deny":["write_file(*)","command(*)"]}}` |
-| omitted | No permission argument. `agy` uses its own headless default. |
+| `full` | `--mode accept-edits` |
+| `read-only` | `--settings={"permissions":{"deny":["write_file(*)","command(*)"]}}` |
+| omitted | No permission argument. `agy` uses its own default mode. |
 
-**`full`** auto-approves every tool call, including file writes and command
-execution, as Google documents for that flag.
+These were tested with a signed-in `agy` 1.5.27 on macOS, one action per turn:
 
-**`read-only` is not verified against a signed-in account.** Google documents no
-read-only switch, so the mapping passes session-only settings built from
-documented pieces:
+| Configuration | Edit in the workspace | Edit in an `--add-dir` | Edit elsewhere | Shell command |
+|---|---|---|---|---|
+| `full` (`--mode accept-edits`) | runs | runs | denied | denied |
+| `read-only` (deny rules) | denied | not tested | not tested | denied |
+| omitted | runs | runs | denied | runs, and can write anywhere |
 
-- Deny rules for every file write and every command. Google's docs say deny
-  rules block an action in every mode and that `*` matches every target.
-- The default agent mode with `request-review`, under which write, shell, web,
-  and MCP tools need approval. A headless run cannot give approval, so `agy`
-  soft-denies the call and tells the model.
+**`full` does not run shell commands.** `accept-edits` approves file edits in
+the workspace and every `--add-dir`, and denies everything else, including
+every command. Coven does not use `--dangerously-skip-permissions`, which also
+allowed edits outside the workspace, or `--sandbox`, under which a denied
+command was retried outside the sandbox and succeeded.
 
-`agy` 1.5.25 accepts this settings object; it rejects unknown keys and values
-before sign-in. What the settings enforce during a real turn has not been
-tested. Google does not document whether `write_file` covers every tool that
-can write a file. Treat `read-only` as a best-effort restriction, not a
-sandbox, until the live test under [Current maturity](#current-maturity) is
-done.
+**`read-only` denies file edits and shell commands.** Google documents no
+read-only switch, so the mapping passes session-only deny rules. They held in
+the test, and the denials did not appear in `denied_actions`. No verified rule
+covers the browser, MCP, or other tools, so treat `read-only` as a restriction
+on edits and commands, not a sandbox.
 
-**Omitting `--permission` does not mean `full`.** A headless `agy` run then
-uses its `auto` mode where that mode is available: edits inside the project and
-sandboxed commands run without asking. Writes outside the project and actions
-`agy` considers risky are soft-denied. A soft-denied run still exits with
-status 0 and prints a notice on stderr, so a zero exit does not mean every step
-ran.
+**Omitting `--permission` is wider than `full`.** `agy`'s default mode confines
+file edits to the workspace but lets shell commands run, and those commands can
+write anywhere the user can. Pass `--permission` explicitly.
+
+A denied action fails only that tool call: the run exits with status 0, and a
+turn that produced no text prints `jetski: no output produced` on stderr.
 
 ## Sessions
 
@@ -205,8 +234,9 @@ A chat keeps one `agy` stream process alive and sends each turn to it on stdin,
 so turns in the same chat run share one `agy` conversation.
 
 Nothing resumes across launches. `agy` cannot be given a conversation id up
-front; it reports one in its stream, and Coven does not yet store that id for a
-later `--conversation` resume. `coven run agy --continue <id>` is unsupported.
+front; it reports one in its stream. `agy --conversation <id>` resumes that
+conversation (tested with 1.5.27 in print mode), but Coven does not yet store
+the id for a later resume. `coven run agy --continue <id>` is unsupported.
 
 `agy` scopes its own conversations to the working directory. Coven does not
 pass `--continue`, so it never resumes one of your own `agy` conversations by
@@ -223,23 +253,18 @@ This recipe covers:
   (unit-tested);
 - a plain `coven run agy` turn against a fake `agy` that records its argv
   (smoke-tested);
-- stream translation in both directions, tested against the examples in
-  Google's documentation, and a two-turn daemon stream session against a fake
-  `agy`;
-- `--think`, `--speed`, and `coven adapter models agy` (unit- and
-  smoke-tested against a fake `agy`);
-- flag parsing checked against the real `agy` 1.5.25 binary on macOS without a
-  sign-in: every flag in the tables above parses, a stray positional is
-  rejected, and an unauthenticated headless run exits with status 1 after its
-  60-second wait. An unauthenticated stream run prints the failure `result`
-  that Coven translates, and `agy models` prints its sign-in message.
+- stream translation in both directions, replayed against captures of a
+  signed-in `agy` 1.5.27: tool calls, a failed and a denied call, parallel
+  calls, a two-turn stdin session, a resume, a structured-output turn, cancel,
+  print timeout, sign-in failure, and an unknown model;
+- a two-turn daemon stream session against a fake `agy`;
+- `--think`, `--speed`, and `coven adapter models agy`, with the real 1.5.27
+  model listing and its signed-out failure;
+- the `full`, `read-only` and omitted permission behavior in the table above,
+  tested by hand against a signed-in `agy` 1.5.27 on macOS.
 
 Not yet done, and required before this graduates past experimental:
 
-- an authenticated smoke test: one turn, `full`, `read-only`, and a write
-  attempt under `read-only`;
-- an authenticated stream turn that uses a tool, to confirm the real event
-  stream matches the documented one, and an authenticated `agy models`;
 - the same on Linux and Windows;
 - continuity across launches, by storing the conversation id `agy` reports and
   resuming with `--conversation`;
