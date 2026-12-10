@@ -114,8 +114,13 @@ impl Installed {
             HostOperation::Negotiate => {
                 command.arg("host-count");
             }
-            HostOperation::NegotiatePair => {
+            HostOperation::NegotiatePair(profile) => {
                 command.arg("pair-host-count");
+                // The original pair is advertised without a selector, so an earlier
+                // host still negotiates it. Any other pair profile is named exactly.
+                if profile != super::PAIR_PROFILE {
+                    command.arg("--profile").arg(profile);
+                }
             }
             HostOperation::Adopt(..) => {
                 command
@@ -383,14 +388,14 @@ fn finish(
     }
     if matches!(
         operation,
-        HostOperation::Negotiate | HostOperation::NegotiatePair
+        HostOperation::Negotiate | HostOperation::NegotiatePair(_)
     ) {
         let recognized = match operation {
             HostOperation::Negotiate => {
                 response["profile"] == super::PROFILE && response["count"].as_u64().is_some()
             }
-            HostOperation::NegotiatePair => {
-                response["profile"] == super::PAIR_PROFILE
+            HostOperation::NegotiatePair(profile) => {
+                response["profile"] == profile
                     && response["counts"].as_array().is_some_and(|counts| {
                         counts.len() == 2 && counts.iter().all(|v| v.as_u64().is_some())
                     })

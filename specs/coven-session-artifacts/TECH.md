@@ -255,3 +255,14 @@ Backfill ONLY rewrites the discriminator and adds `schema: "coven.artifact.v0-ba
 - Cryptographic harness attestation of artifact contents.
 - Cross-session artifact deduplication (each session owns its own snapshot rows).
 - Streaming manifest updates (CastCodes polls or re-fetches on `/events` cursor advance).
+
+
+## Familiar reply attribution and continuation
+
+Every client that presents a verified familiar statement MUST resolve its reference through the authority that recorded the reply. The reference MUST identify the durable conversation, exact reply event, originating request and effective author binding. The daemon MUST derive the author from authenticated execution evidence. A display name, caller-supplied author field, role prompt, copied quotation or receipt marker alone cannot establish authorship.
+
+The authority MUST verify the requesting principal's access before returning a reply or accepting a continuation. A successful continuation MUST address the same bound familiar in the same conversation with the cited exchange available after a process restart. When continuation is unavailable, the client MUST disclose that state and MUST require an explicit choice to start a new exchange. Access refusals MUST preserve the confidentiality of the referenced conversation.
+
+Clients MUST distinguish direct quotations, attributed summaries, represented roles, isolated-session output and unverified historical text. A role representation MUST identify the actual speaker. Legacy or unresolvable events MUST remain readable subject to existing access controls and MUST carry no verified-attribution claim. Verified actions additionally require a matching execution receipt identifying the executor and observed result.
+
+Conformance requires exercising an authorized open and reply across two clients and a daemon restart. It also requires refusal of verified status for a copied citation pointing to different text, a mismatched author or parent, and isolated output presented as a continuing conversation. Exercise revoked access, an older daemon, unavailable history and an action claim supported only by a message. A third-party client may emit arbitrary prose; the daemon MUST reserve its verified status for claims it can substantiate.
