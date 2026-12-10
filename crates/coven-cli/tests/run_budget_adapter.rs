@@ -134,6 +134,8 @@ if os.environ.get('TEST_RESULT_GATE'):
   if time.monotonic()>deadline:sys.exit(64)
   time.sleep(.01)
 normal = {'type':'result','subtype':'success','is_error':False,'session_id':sid,'run_budget_version':1,'num_turns':1,'turn_budget':{'max_turns':limit,'source':'explicit','consumed':1},'continuation':{'session_id':sid,'resumable':True}}
+if os.environ.get('TEST_LEGACY_RESULT'):
+ normal = {'type':'result','subtype':'success','is_error':False,'session_id':sid,'num_turns':1}
 print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))
 sys.exit(int(os.environ.get('TEST_ENGINE_EXIT','0')))
 "#).unwrap();
@@ -1048,5 +1050,108 @@ fn a_history_stopped_before_any_receipt_starts_again_under_its_own_id() {
             let receipt = frames(&next).pop().unwrap();
             assert_eq!(receipt["continuation"]["resumable"], true, "{receipt}");
         }
+    }
+}
+
+/// #1854: a history created before run-budget v1 has no continuation row. A
+/// budgeted resume of it cannot be replaying unfinished budgeted work, so it
+/// starts observing the history instead of refusing.
+#[test]
+fn a_budgeted_resume_starts_observing_a_history_created_before_run_budget_v1() {
+    let f = Fixture::new();
+    // The legacy run: no budget, and an engine that neither offers v1 nor
+    // returns a v1 receipt, so nothing records this history as observed. The
+    // engine keeps the id it was asked to use, which is the ledger id.
+    let legacy = f
+        .command()
+        .env("TEST_BUDGET_CAPS", "{}")
+        .env("TEST_ECHO_SESSION", "1")
+        .env("TEST_LEGACY_RESULT", "1")
+        .args(["run", "coven-code", "--stream-json", "--", "hello"])
+        .output_serialized()
+        .unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    let ledger = frames(&legacy)
+        .iter()
+        .find_map(|frame| frame["session_id"].as_str().map(str::to_owned))
+        .expect("legacy run reported its ledger id");
+
+    let resume = |prompt: &str| {
+        f.command()
+            .env("TEST_ECHO_SESSION", "1")
+            .args([
+                "run",
+                "coven-code",
+                "--max-turns",
+                "12",
+                "--stream-json",
+                "--continue",
+                &ledger,
+                "--",
+                prompt,
+            ])
+            .output_serialized()
+            .unwrap()
+    };
+    let resumed = resume("continue");
+    assert!(resumed.status.success(), "{resumed:?}");
+    let args = f.args();
+    let at = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[at + 1], ledger);
+    assert_eq!(
+        args[args.iter().position(|x| x == "--max-turns").unwrap() + 1],
+        "12"
+    );
+    // The history is observed from here on: its confirmed save continues.
+    let again = resume("continue again");
+    assert!(again.status.success(), "{again:?}");
+    let args = f.args();
+    let at = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[at + 1], ledger);
+}
+
+/// #1854: the engine already holds a save of a history v1 first met on a
+/// budgeted resume. If that resume is stopped before any receipt, the next
+/// one must still resume the save, not start the conversation again under
+/// the same id as it would for a fresh history that never saved.
+#[test]
+fn a_stopped_first_budgeted_resume_of_an_unobserved_history_still_resumes_it() {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let f = Fixture::new();
+        let legacy = f
+            .command()
+            .env("TEST_BUDGET_CAPS", "{}")
+            .env("TEST_ECHO_SESSION", "1")
+            .env("TEST_LEGACY_RESULT", "1")
+            .args(["run", "coven-code", "--stream-json", "--", "hello"])
+            .output_serialized()
+            .unwrap();
+        assert!(legacy.status.success(), "signal {signal}: {legacy:?}");
+        let ledger = frames(&legacy)
+            .iter()
+            .find_map(|frame| frame["session_id"].as_str().map(str::to_owned))
+            .expect("legacy run reported its ledger id");
+
+        end_a_run_without_a_receipt(&f, &["--continue", &ledger, "--", "stopped"], signal);
+        fs::remove_file(f.0.path().join("release")).unwrap();
+
+        let next = f
+            .command()
+            .env("TEST_ECHO_SESSION", "1")
+            .args(["run", "coven-code", "--continue", &ledger])
+            .args(["--max-turns", "12", "--stream-json", "--", "after the stop"])
+            .output_serialized()
+            .unwrap();
+        assert!(next.status.success(), "signal {signal}: {next:?}");
+        let args = f.args();
+        let at = args
+            .iter()
+            .position(|arg| arg == "--resume")
+            .unwrap_or_else(|| panic!("signal {signal}: the save was not resumed: {args:?}"));
+        assert_eq!(args[at + 1], ledger, "signal {signal}");
+        assert!(
+            !args.iter().any(|arg| arg == "--session-id"),
+            "signal {signal}: the conversation was started again: {args:?}"
+        );
     }
 }

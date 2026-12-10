@@ -79,17 +79,89 @@ pub enum PsycheRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "PairRequestWire")]
 pub struct PairRequest {
     profile: PairProfile,
     operation: PairOperation,
     text: String,
+    /// Signed expectation of the outcome profile. Opaque to Coven: only the verifier
+    /// worker compares it. It is absent from the original profile's signed bytes.
+    #[serde(rename = "expectedDigest", skip_serializing_if = "Option::is_none")]
+    expected_digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairRequestWire {
+    profile: PairProfile,
+    operation: PairOperation,
+    text: String,
+    #[serde(
+        rename = "expectedDigest",
+        default,
+        deserialize_with = "super::types::deserialize_non_null_option"
+    )]
+    expected_digest: Option<String>,
+}
+
+impl TryFrom<PairRequestWire> for PairRequest {
+    type Error = &'static str;
+
+    fn try_from(wire: PairRequestWire) -> Result<Self, Self::Error> {
+        // The expectation exists exactly under the outcome profile.
+        let well_formed = match (&wire.profile, wire.expected_digest.as_deref()) {
+            (PairProfile::TwoLaneDigestV1, None) => true,
+            (PairProfile::TwoLaneDigestV2, Some(expected)) => known_digest(expected),
+            _ => false,
+        };
+        if !well_formed {
+            return Err("pair request expectation does not match its profile");
+        }
+        Ok(Self {
+            profile: wire.profile,
+            operation: wire.operation,
+            text: wire.text,
+            expected_digest: wire.expected_digest,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 enum PairProfile {
     #[serde(rename = "coven.psyche.two-lane-digest.v1")]
     TwoLaneDigestV1,
+    #[serde(rename = "coven.psyche.two-lane-digest.v2")]
+    TwoLaneDigestV2,
+}
+
+impl PairRequest {
+    /// The exact profile this request was authored for.
+    pub(crate) fn profile(&self) -> &'static str {
+        match self.profile {
+            PairProfile::TwoLaneDigestV1 => PAIR_PROFILE,
+            PairProfile::TwoLaneDigestV2 => OUTCOME_PAIR_PROFILE,
+        }
+    }
+
+    /// Authority descriptor version of this request's profile.
+    pub(crate) fn descriptor_version(&self) -> &'static str {
+        match self.profile {
+            PairProfile::TwoLaneDigestV1 => PAIR_VERSION,
+            PairProfile::TwoLaneDigestV2 => OUTCOME_PAIR_VERSION,
+        }
+    }
+
+    /// Whether the signed request itself implies the verifier's terminal failure.
+    /// Coven never refuses a mismatch up front. It only settles what Psyche retained.
+    pub(crate) fn implies_failure(&self) -> bool {
+        self.expected_digest
+            .as_deref()
+            .is_some_and(|expected| expected != text_digest(&self.text))
+    }
+}
+
+fn text_digest(text: &str) -> String {
+    format!("sha256:{}", sha256_hex(text.as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -167,6 +239,15 @@ impl PsycheRequest {
             Self::Protected(_) => None,
         }
     }
+
+    /// The exact bridge profile this request is dispatched under.
+    pub(crate) fn dispatch_profile(&self) -> Option<&'static str> {
+        match self {
+            Self::Digest(_) => Some(PROFILE),
+            Self::Pair(request) => Some(request.profile()),
+            Self::Protected(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +310,12 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
 
 pub(crate) const PAIR_PROFILE: &str = "coven.psyche.two-lane-digest.v1";
 pub(crate) const PAIR_VERSION: &str = "sha256-then-verify.1";
+/// Separately enrolled opt-in profile whose verifier can fail against a signed expectation.
+pub(crate) const OUTCOME_PAIR_PROFILE: &str = "coven.psyche.two-lane-digest.v2";
+pub(crate) const OUTCOME_PAIR_VERSION: &str = "sha256-then-verify.2";
+const PAIR_RESULT: &str = "psyche.automation.two-lane-result.v1";
+const OUTCOME_PAIR_RESULT: &str = "psyche.automation.two-lane-result.v2";
+const WORKER_OUTCOME: &str = "psyche.automation.worker-outcome.v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -275,9 +362,10 @@ impl Workers {
         Ok(workers)
     }
 
-    pub(crate) fn descriptor(&self) -> Value {
+    /// Both pair profiles commit the same two grants. Neither widens a worker.
+    pub(crate) fn descriptor(&self, profile: &str) -> Value {
         json!({
-            "profile": PAIR_PROFILE,
+            "profile": profile,
             "runtime": RUNTIME,
             "operation": "sha256-then-verify",
             "maxTextBytes": 4096,
@@ -295,10 +383,112 @@ impl Workers {
         })
     }
 
-    pub(crate) fn descriptor_digest(&self) -> String {
+    pub(crate) fn descriptor_digest(&self, profile: &str) -> String {
         sha256_hex(
-            &canonicalize(&self.descriptor()).expect("validated worker descriptor is canonical"),
+            &canonicalize(&self.descriptor(profile))
+                .expect("validated worker descriptor is canonical"),
         )
+    }
+
+    /// The worker's correlation: execution, original attempt, signed request and binding,
+    /// its own enrolled grant, and the retained outcome it depends on.
+    fn assignment(
+        profile: &str,
+        invocation: &Value,
+        result: &Value,
+        worker: &Value,
+        dependency: Option<&str>,
+    ) -> Result<String> {
+        digest(&json!({
+            "profile": profile,
+            "executionId": result["executionId"],
+            "producerInstance": invocation["producerInstance"],
+            "attemptId": invocation["attemptId"],
+            "invocationKey": invocation["invocationKey"],
+            "requestDigest": invocation["requestDigest"],
+            "bindingDigest": invocation["bindingDigest"],
+            "invocationDigest": invocation["integrity"]["value"],
+            "worker": worker,
+            "dependency": dependency
+        }))
+    }
+
+    /// Recomputes the outcome profile's aggregate from the signed invocation, request
+    /// and enrollment. Only the two entry digests come from the presented result, so a
+    /// worker's claim can never make an outcome the signed request does not imply.
+    pub(crate) fn validates_outcome(
+        &self,
+        invocation: &Value,
+        request: &PairRequest,
+        result: &Value,
+    ) -> Result<bool> {
+        let Some(expectation) = request.expected_digest.as_deref() else {
+            return Ok(false);
+        };
+        let Some(legs) = result["workers"]
+            .as_array()
+            .filter(|values| values.len() == 2)
+        else {
+            return Ok(false);
+        };
+        let entries: Vec<&str> = legs
+            .iter()
+            .map(|leg| leg["entryDigest"].as_str().unwrap_or_default())
+            .collect();
+        if !entries.iter().all(|entry| known_digest(entry)) {
+            return Ok(false);
+        }
+        let descriptor = self.descriptor(OUTCOME_PAIR_PROFILE);
+        let observed = text_digest(&request.text);
+        let failed = request.implies_failure();
+        let digest_lane = json!({
+            "profile": WORKER_OUTCOME,
+            "outcome": "succeeded",
+            "role": "digest",
+            "assignmentDigest": Self::assignment(
+                OUTCOME_PAIR_PROFILE, invocation, result, &descriptor["workers"][0], None,
+            )?,
+            "outputDigest": observed,
+            "entryDigest": entries[0]
+        });
+        let dependency = digest(&digest_lane)?;
+        let lane = Self::assignment(
+            OUTCOME_PAIR_PROFILE,
+            invocation,
+            result,
+            &descriptor["workers"][1],
+            Some(&dependency),
+        )?;
+        let mut verifier_lane = json!({
+            "profile": WORKER_OUTCOME,
+            "outcome": if failed { "failed" } else { "succeeded" },
+            "role": "verifier",
+            "assignmentDigest": lane,
+            "predecessorDigest": observed,
+            "entryDigest": entries[1]
+        });
+        let mut expected = json!({
+            "profile": OUTCOME_PAIR_RESULT,
+            "producerInstance": invocation["producerInstance"],
+            "invocationKey": invocation["invocationKey"],
+            "attemptId": invocation["attemptId"],
+            "requestDigest": invocation["requestDigest"],
+            "executionId": result["executionId"],
+            "outputDigest": observed,
+            "outcome": verifier_lane["outcome"]
+        });
+        if failed {
+            verifier_lane["failure"] = json!({
+                "code": "expectation_mismatch",
+                "expectedDigest": expectation,
+                "observedDigest": observed
+            });
+            expected["failedDependency"] = json!({"role": "verifier", "assignmentDigest": lane});
+        } else {
+            verifier_lane["outputDigest"] = json!(observed);
+        }
+        expected["workers"] = json!([digest_lane, verifier_lane]);
+        Ok(&expected == result)
     }
 
     pub(crate) fn validates_result(
@@ -307,7 +497,7 @@ impl Workers {
         result: &Value,
         output_digest: &str,
     ) -> Result<bool> {
-        if result["profile"] != "psyche.automation.two-lane-result.v1" {
+        if result["profile"] != PAIR_RESULT {
             return Ok(false);
         }
         let Some(legs) = result["workers"]
@@ -316,7 +506,7 @@ impl Workers {
         else {
             return Ok(false);
         };
-        let descriptor = self.descriptor();
+        let descriptor = self.descriptor(PAIR_PROFILE);
         let dependency = digest(&legs[0])?;
         for (index, evidence) in legs.iter().enumerate() {
             let entry = evidence["entryDigest"].as_str().unwrap_or_default();
@@ -324,21 +514,11 @@ impl Workers {
                 return Ok(false);
             }
             let predecessor = (index == 1).then_some(dependency.as_str());
-            let assignment = json!({
-                "profile": PAIR_PROFILE,
-                "executionId": result["executionId"],
-                "producerInstance": invocation["producerInstance"],
-                "attemptId": invocation["attemptId"],
-                "invocationKey": invocation["invocationKey"],
-                "requestDigest": invocation["requestDigest"],
-                "bindingDigest": invocation["bindingDigest"],
-                "invocationDigest": invocation["integrity"]["value"],
-                "worker": descriptor["workers"][index],
-                "dependency": predecessor
-            });
             let mut expected = json!({
                 "role": descriptor["workers"][index]["role"],
-                "assignmentDigest": digest(&assignment)?,
+                "assignmentDigest": Self::assignment(
+                    PAIR_PROFILE, invocation, result, &descriptor["workers"][index], predecessor,
+                )?,
                 "outputDigest": output_digest,
                 "entryDigest": entry
             });
