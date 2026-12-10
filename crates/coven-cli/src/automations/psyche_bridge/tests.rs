@@ -1395,3 +1395,649 @@ fn event_frame_preserves_duplicate_detection_and_byte_bound() {
     bytes.push(b' ');
     assert!(events::decode_frame(&bytes).is_err());
 }
+
+#[cfg(unix)]
+mod pair_outcomes {
+    use super::*;
+    use crate::automations::contract::canonical_json::sha256_hex;
+
+    const ORIGINAL: &str = "coven.psyche.two-lane-digest.v1";
+    const OUTCOME: &str = "coven.psyche.two-lane-digest.v2";
+    const EXECUTION: &str = "psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8";
+    const KEY: &str = "dispatch:pair:1";
+
+    fn sha(text: &str) -> String {
+        format!("sha256:{}", sha256_hex(text.as_bytes()))
+    }
+
+    fn enrollment() -> Value {
+        json!({
+            "digest": {"id": "worker:digest", "executableDigest": format!("sha256:{}", "1".repeat(64))},
+            "verifier": {"id": "worker:verifier", "executableDigest": format!("sha256:{}", "2".repeat(64))}
+        })
+    }
+
+    fn pair_request(profile: &str, expected: Option<&str>) -> Value {
+        let mut request =
+            json!({"profile": profile, "operation": "sha256-then-verify", "text": "public"});
+        if let Some(expected) = expected {
+            request["expectedDigest"] = json!(expected);
+        }
+        request
+    }
+
+    fn setup(request: Value) -> (Home, tempfile::TempDir) {
+        let home = Home::new();
+        home.register("register:pair:1");
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(INPUT), "public").unwrap();
+        let mut definition = digest_definition(project.path(), "ACTIVE");
+        definition["authority"]["psycheRequest"] = request;
+        submit_definition(&home, definition);
+        (home, project)
+    }
+
+    fn grants(invocation: &Value) -> [Value; 2] {
+        [
+            json!({
+                "role": "digest", "enrollment": invocation["workerEnrollment"]["digest"],
+                "capabilities": ["analysis.read"],
+                "scopes": [{"kind": "filesystem", "root": "project", "path": INPUT, "access": "read", "recursive": false}]
+            }),
+            json!({
+                "role": "verifier", "enrollment": invocation["workerEnrollment"]["verifier"],
+                "capabilities": [], "scopes": []
+            }),
+        ]
+    }
+
+    /// What an honest installed pair retains for this packet. It is written out here
+    /// independently of the producer's reader, which these tests check.
+    fn aggregate(packet: &Value) -> Value {
+        let invocation = &packet["invocation"];
+        let profile = invocation["profile"].as_str().unwrap();
+        let observed = sha(packet["request"]["text"].as_str().unwrap());
+        let grants = grants(invocation);
+        let assignment = |index: usize, dependency: Option<&str>| {
+            digest(&json!({
+                "profile": profile,
+                "executionId": EXECUTION,
+                "producerInstance": invocation["producerInstance"],
+                "attemptId": invocation["attemptId"],
+                "invocationKey": invocation["invocationKey"],
+                "requestDigest": invocation["requestDigest"],
+                "bindingDigest": invocation["bindingDigest"],
+                "invocationDigest": invocation["integrity"]["value"],
+                "worker": grants[index],
+                "dependency": dependency
+            }))
+            .unwrap()
+        };
+        let entry = |fill: &str| format!("sha256:{}", fill.repeat(64));
+        let mut result = json!({
+            "producerInstance": invocation["producerInstance"],
+            "invocationKey": invocation["invocationKey"],
+            "attemptId": invocation["attemptId"],
+            "requestDigest": invocation["requestDigest"],
+            "executionId": EXECUTION,
+            "outputDigest": observed
+        });
+        if profile == ORIGINAL {
+            let first = json!({
+                "role": "digest", "assignmentDigest": assignment(0, None),
+                "outputDigest": observed, "entryDigest": entry("a")
+            });
+            let second = json!({
+                "role": "verifier",
+                "assignmentDigest": assignment(1, Some(&digest(&first).unwrap())),
+                "outputDigest": observed, "predecessorDigest": observed, "entryDigest": entry("b")
+            });
+            result["profile"] = json!("psyche.automation.two-lane-result.v1");
+            result["workers"] = json!([first, second]);
+            return result;
+        }
+        let expected = packet["request"]["expectedDigest"].as_str().unwrap();
+        let failed = expected != observed;
+        let first = json!({
+            "profile": "psyche.automation.worker-outcome.v1", "outcome": "succeeded",
+            "role": "digest", "assignmentDigest": assignment(0, None),
+            "outputDigest": observed, "entryDigest": entry("a")
+        });
+        let lane = assignment(1, Some(&digest(&first).unwrap()));
+        let mut second = json!({
+            "profile": "psyche.automation.worker-outcome.v1",
+            "outcome": if failed { "failed" } else { "succeeded" },
+            "role": "verifier", "assignmentDigest": lane,
+            "predecessorDigest": observed, "entryDigest": entry("b")
+        });
+        if failed {
+            second["failure"] = json!({
+                "code": "expectation_mismatch", "expectedDigest": expected, "observedDigest": observed
+            });
+            result["failedDependency"] = json!({"role": "verifier", "assignmentDigest": lane});
+        } else {
+            second["outputDigest"] = json!(observed);
+        }
+        result["profile"] = json!("psyche.automation.two-lane-result.v2");
+        result["outcome"] = second["outcome"].clone();
+        result["workers"] = json!([first, second]);
+        result
+    }
+
+    fn pair_host(home: &Path, packet: &Value, mode: HostOperation) -> Result<Value> {
+        let file = home.join("observed");
+        match mode {
+            HostOperation::NegotiatePair(_) => {
+                return Ok(json!({"workerEnrollment": enrollment()}));
+            }
+            HostOperation::Adopt(conn, delivery_started) => {
+                let permit = recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                recovery::deliver_issued(conn, home, packet, &permit, delivery_started, || {
+                    let _entry = std::fs::File::create_new(&file)?;
+                    std::fs::write(&file, serde_json::to_vec(&aggregate(packet))?)?;
+                    Ok(())
+                })?;
+            }
+            HostOperation::Lookup | HostOperation::Inspect => {}
+            _ => panic!("a pair dispatch reached another host operation"),
+        }
+        let result: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        if matches!(mode, HostOperation::Inspect) {
+            return Ok(json!({"result": result, "receiptId": null}));
+        }
+        Ok(result)
+    }
+
+    /// Rewrites a failed aggregate into the internally consistent success it would be
+    /// if the expectation had matched.
+    fn forge_success(result: &mut Value) {
+        let observed = result["outputDigest"].clone();
+        result["outcome"] = json!("succeeded");
+        result.as_object_mut().unwrap().remove("failedDependency");
+        let verifier = result["workers"][1].as_object_mut().unwrap();
+        verifier.remove("failure");
+        verifier.insert("outcome".into(), json!("succeeded"));
+        verifier.insert("outputDigest".into(), observed);
+    }
+
+    /// Rewrites a succeeded aggregate into a well-formed failure.
+    fn forge_failure(result: &mut Value) {
+        let observed = result["outputDigest"].clone();
+        result["outcome"] = json!("failed");
+        result["failedDependency"] = json!({
+            "role": "verifier", "assignmentDigest": result["workers"][1]["assignmentDigest"]
+        });
+        let verifier = result["workers"][1].as_object_mut().unwrap();
+        verifier.remove("outputDigest");
+        verifier.insert("outcome".into(), json!("failed"));
+        verifier.insert(
+            "failure".into(),
+            json!({"code": "expectation_mismatch", "expectedDigest": observed, "observedDigest": observed}),
+        );
+    }
+
+    fn forge_original_outcome(result: &mut Value) {
+        result["outcome"] = json!("succeeded");
+    }
+
+    fn forge_original_dependency(result: &mut Value) {
+        result["failedDependency"] = json!({
+            "role": "verifier", "assignmentDigest": result["workers"][1]["assignmentDigest"]
+        });
+    }
+
+    type Forge = fn(&mut Value);
+
+    /// A pair that retains and reports a changed aggregate, as a faulty one would. The
+    /// producer's own recomputation is then the only check left.
+    fn forging_host(change: Forge) -> impl Fn(&Path, &Value, HostOperation) -> Result<Value> {
+        move |home, packet, mode| {
+            let mut response = pair_host(home, packet, mode)?;
+            match mode {
+                HostOperation::Inspect => change(&mut response["result"]),
+                HostOperation::Adopt(..) | HostOperation::Lookup => change(&mut response),
+                _ => {}
+            }
+            Ok(response)
+        }
+    }
+
+    fn dispatch(profile: &str) -> Command {
+        command(json!({
+            "action": "coven.automations.psyche.dispatch.v1", "profile": profile,
+            "automationId": "digest", "expectedRevision": 1, "adoptionKey": KEY
+        }))
+    }
+
+    fn settle(profile: &str, result: &Value) -> Command {
+        command(json!({
+            "action": "coven.automations.psyche.settle.v1", "profile": profile,
+            "adoptionKey": KEY, "result": result
+        }))
+    }
+
+    fn assert_code(error: anyhow::Error, code: ErrorCode) {
+        assert_eq!(
+            error.downcast_ref::<Refused>().map(|refused| refused.0),
+            Some(code),
+            "{error:#}"
+        );
+    }
+
+    /// Attempt state and class, occurrence state, run status, and how many of each exist.
+    fn durable(home: &Home) -> (String, Option<String>, String, String, [i64; 3]) {
+        let one = |sql: &str| -> String { home.conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        let count = |table: &str| -> i64 {
+            home.conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        (
+            one("SELECT state FROM automation_attempts"),
+            home.conn
+                .query_row("SELECT failure_class FROM automation_attempts", [], |row| {
+                    row.get(0)
+                })
+                .unwrap(),
+            one("SELECT state FROM automation_occurrences"),
+            one("SELECT status FROM automation_runs"),
+            [
+                count("automation_attempts"),
+                count("automation_occurrences"),
+                count("automation_runs"),
+            ],
+        )
+    }
+
+    fn live() -> (String, Option<String>, String, String, [i64; 3]) {
+        (
+            "started".into(),
+            None,
+            "running".into(),
+            "running".into(),
+            [1, 1, 1],
+        )
+    }
+
+    fn settled(state: &str) -> (String, Option<String>, String, String, [i64; 3]) {
+        (state.into(), None, state.into(), state.into(), [1, 1, 1])
+    }
+
+    fn no_receipt(home: &Home) {
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        assert!(read_receipt(&home.conn, home.path(), &packet, KEY)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn authenticated_verifier_failure_settles_failed_on_the_original_attempt() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("another input"))));
+        let negotiated = std::cell::RefCell::new(Vec::new());
+        let run_command = |cmd| {
+            run(cmd, &home.conn, home.path(), |home, packet, mode| {
+                if let HostOperation::NegotiatePair(profile) = mode {
+                    negotiated.borrow_mut().push(profile.to_owned());
+                }
+                pair_host(home, packet, mode)
+            })
+        };
+        let initial = run_command(dispatch(OUTCOME)).unwrap();
+        let (packet, result) = (&initial["packet"], &initial["result"]);
+        assert_eq!(packet["invocation"]["profile"], OUTCOME);
+        assert_eq!(packet["invocation"]["workerEnrollment"], enrollment());
+        let runtime = &packet["executionBinding"]["runtime"];
+        assert_eq!(runtime["descriptorVersion"], "sha256-then-verify.2");
+        assert_eq!(
+            packet["executionBinding"]["capabilities"]["granted"],
+            json!(["analysis.read"])
+        );
+        // The retained successful sibling and the failed dependency are both present.
+        assert_eq!(result["outcome"], "failed");
+        assert_eq!(result["workers"][0]["outcome"], "succeeded");
+        assert_eq!(result["workers"][1]["outcome"], "failed");
+        assert_eq!(
+            result["failedDependency"],
+            json!({"role": "verifier", "assignmentDigest": result["workers"][1]["assignmentDigest"]})
+        );
+        assert_eq!(run_command(dispatch(OUTCOME)).unwrap(), initial);
+        assert_eq!(durable(&home), live());
+
+        // A result that is not the recomputed aggregate cannot settle the attempt.
+        let mut succeeded = result.clone();
+        forge_success(&mut succeeded);
+        let mut crossed_dependency = result.clone();
+        crossed_dependency["failedDependency"]["assignmentDigest"] =
+            result["workers"][0]["assignmentDigest"].clone();
+        let mut crossed_assignment = result.clone();
+        crossed_assignment["workers"][1]["assignmentDigest"] = json!(sha("another lane"));
+        crossed_assignment["failedDependency"]["assignmentDigest"] = json!(sha("another lane"));
+        let mut other_expectation = result.clone();
+        other_expectation["workers"][1]["failure"]["expectedDigest"] = json!(sha("public"));
+        let mut other_code = result.clone();
+        other_code["workers"][1]["failure"]["code"] = json!("worker_error");
+        let mut missing_sibling = result.clone();
+        missing_sibling["workers"] = json!([result["workers"][1]]);
+        let mut original_shape = result.clone();
+        original_shape["profile"] = json!("psyche.automation.two-lane-result.v1");
+        let mut unknown_member = result.clone();
+        unknown_member["retry"] = json!(true);
+        for (name, changed) in [
+            ("succeeded", succeeded),
+            ("crossed dependency", crossed_dependency),
+            ("crossed assignment", crossed_assignment),
+            ("other expectation", other_expectation),
+            ("other code", other_code),
+            ("missing sibling", missing_sibling),
+            ("original shape", original_shape),
+            ("unknown member", unknown_member),
+        ] {
+            assert!(run_command(settle(OUTCOME, &changed)).is_err(), "{name}");
+            assert_eq!(durable(&home), live(), "{name}");
+            no_receipt(&home);
+        }
+        // The retained result belongs to its own profile's command only.
+        assert_code(
+            run_command(settle(ORIGINAL, result)).unwrap_err(),
+            ErrorCode::AdoptionReplayMismatch,
+        );
+
+        let receipt = run_command(settle(OUTCOME, result)).unwrap();
+        assert_eq!(
+            receipt["baseReceipt"]["outcome"],
+            json!({
+                "disposition": "failed",
+                "partialFailures": [
+                    {"step": "verifier", "reason": "expectation_mismatch", "recovered": false}
+                ],
+                "recoveryDisposition": "not_required"
+            })
+        );
+        assert_eq!(receipt["result"], *result);
+        assert_eq!(
+            receipt["baseReceipt"]["resultDigest"]["value"],
+            digest(result).unwrap()[7..]
+        );
+        assert_eq!(
+            receipt["baseReceipt"]["attemptId"],
+            packet["invocation"]["attemptId"]
+        );
+        assert_eq!(durable(&home), settled("failed"));
+
+        // The failure is terminal. Replays return the same evidence and open nothing.
+        assert_eq!(run_command(settle(OUTCOME, result)).unwrap(), receipt);
+        assert_eq!(run_command(dispatch(OUTCOME)).unwrap(), initial);
+        let reopened = run_command(command(json!({
+            "action": "coven.automations.psyche.lookup.v1", "profile": OUTCOME, "adoptionKey": KEY
+        })))
+        .unwrap();
+        assert_eq!(reopened["receipt"], receipt);
+        assert_eq!(durable(&home), settled("failed"));
+        // The host was asked for exactly this profile, once, before the reservation.
+        assert_eq!(*negotiated.borrow(), [OUTCOME]);
+    }
+
+    #[test]
+    fn matching_expectation_settles_succeeded_and_refuses_a_failed_result() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let run_command = |cmd| run(cmd, &home.conn, home.path(), pair_host);
+        let initial = run_command(dispatch(OUTCOME)).unwrap();
+        let result = &initial["result"];
+        assert_eq!(result["outcome"], "succeeded");
+        assert!(result.get("failedDependency").is_none());
+
+        let mut failed = result.clone();
+        forge_failure(&mut failed);
+        assert!(run_command(settle(OUTCOME, &failed)).is_err());
+        assert_eq!(durable(&home), live());
+        no_receipt(&home);
+
+        let receipt = run_command(settle(OUTCOME, result)).unwrap();
+        assert_eq!(
+            receipt["baseReceipt"]["outcome"],
+            json!({"disposition": "succeeded", "recoveryDisposition": "not_required"})
+        );
+        assert_eq!(durable(&home), settled("succeeded"));
+    }
+
+    #[test]
+    fn a_pair_cannot_assert_an_outcome_the_signed_request_does_not_imply() {
+        let mismatch = sha("another input");
+        let matching = sha("public");
+        let cases: [(&str, Value, &str, Forge); 4] = [
+            (
+                "success for a mismatch",
+                pair_request(OUTCOME, Some(&mismatch)),
+                OUTCOME,
+                forge_success,
+            ),
+            (
+                "failure for a match",
+                pair_request(OUTCOME, Some(&matching)),
+                OUTCOME,
+                forge_failure,
+            ),
+            (
+                "outcome on the original pair",
+                pair_request(ORIGINAL, None),
+                ORIGINAL,
+                forge_original_outcome,
+            ),
+            (
+                "failed dependency on the original pair",
+                pair_request(ORIGINAL, None),
+                ORIGINAL,
+                forge_original_dependency,
+            ),
+        ];
+        for (name, request, profile, forge) in cases {
+            let (home, _project) = setup(request);
+            let host = forging_host(forge);
+            // The pair was entered and reports a result. The producer still refuses it,
+            // so the attempt stays open and unsettled rather than failed or succeeded.
+            for _ in 0..2 {
+                assert_code(
+                    run(dispatch(profile), &home.conn, home.path(), &host).unwrap_err(),
+                    ErrorCode::AdoptionReplayMismatch,
+                );
+            }
+            let packet = required_packet(&home.conn, KEY).unwrap();
+            let mut forged = aggregate(&packet);
+            forge(&mut forged);
+            assert_code(
+                run(settle(profile, &forged), &home.conn, home.path(), &host).unwrap_err(),
+                ErrorCode::AdoptionReplayMismatch,
+            );
+            assert_eq!(durable(&home), live(), "{name}");
+            no_receipt(&home);
+        }
+    }
+
+    #[test]
+    fn each_pair_profile_needs_its_own_definition_command_and_enrollment() {
+        fn untouched(_: &Path, _: &Value, _: HostOperation) -> Result<Value> {
+            panic!("a refused profile reached the host")
+        }
+        let none = |home: &Home| {
+            for table in [
+                "automation_attempts",
+                "automation_occurrences",
+                "automation_runs",
+            ] {
+                let count: i64 = home
+                    .conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "{table}");
+            }
+        };
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("another input"))));
+        for command in [dispatch(ORIGINAL), request(KEY)] {
+            assert_code(
+                run(command, &home.conn, home.path(), untouched).unwrap_err(),
+                ErrorCode::CapabilityUnsupported,
+            );
+        }
+        // A host with no enrollment for this profile admits nothing.
+        for advertised in [json!({}), json!({"workerEnrollment": null})] {
+            let outcome = run(dispatch(OUTCOME), &home.conn, home.path(), |_, _, mode| {
+                assert!(matches!(mode, HostOperation::NegotiatePair(OUTCOME)));
+                Ok(advertised.clone())
+            });
+            assert_code(outcome.unwrap_err(), ErrorCode::CapabilityUnsupported);
+        }
+        none(&home);
+
+        let (home, _project) = setup(pair_request(ORIGINAL, None));
+        assert_code(
+            run(dispatch(OUTCOME), &home.conn, home.path(), untouched).unwrap_err(),
+            ErrorCode::CapabilityUnsupported,
+        );
+        none(&home);
+    }
+
+    #[test]
+    fn a_definition_carries_an_expectation_only_under_the_outcome_profile() {
+        let home = Home::new();
+        home.register("register:pair:1");
+        let project = tempfile::tempdir().unwrap();
+        let uppercase = sha("public").to_uppercase();
+        for (index, invalid) in [
+            pair_request(OUTCOME, None),
+            pair_request(OUTCOME, Some("sha256:abc")),
+            pair_request(OUTCOME, Some(&uppercase)),
+            pair_request(ORIGINAL, Some(&sha("public"))),
+            json!({"profile": OUTCOME, "operation": "sha256-then-verify", "text": "public", "expectedDigest": null}),
+            json!({"profile": "coven.psyche.two-lane-digest.v3", "operation": "sha256-then-verify", "text": "public", "expectedDigest": sha("public")}),
+            json!({"operation": "sha256", "text": "public", "expectedDigest": sha("public")}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut definition = digest_definition(project.path(), "ACTIVE");
+            definition["authority"]["psycheRequest"] = invalid;
+            let (_, outcome) = route_action_with_authority(
+                json!({
+                    "action": "coven.automations.definition.create.v1",
+                    "definition": definition,
+                    "adoptionKey": format!("setup:rejected-outcome:{index}")
+                }),
+                &home.conn,
+                &NoopSessionRuntime,
+                CommandAuthority::OwnerLocal,
+            );
+            assert!(!outcome.accepted, "invalid outcome request {index} was stored");
+        }
+    }
+
+    #[test]
+    fn incomplete_pair_evidence_stays_unsettled_and_is_never_redispatched() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("another input"))));
+        let entries = std::cell::Cell::new(0_u32);
+        // The pair was entered once and no result was ever retained.
+        let lost = |home: &Path, packet: &Value, mode: HostOperation| -> Result<Value> {
+            match mode {
+                HostOperation::NegotiatePair(_) => Ok(json!({"workerEnrollment": enrollment()})),
+                HostOperation::Adopt(conn, delivery_started) => {
+                    let permit =
+                        recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                    recovery::deliver_issued(
+                        conn,
+                        home,
+                        packet,
+                        &permit,
+                        delivery_started,
+                        || {
+                            entries.set(entries.get() + 1);
+                            Ok(())
+                        },
+                    )?;
+                    anyhow::bail!("the worker exited without a valid outcome")
+                }
+                HostOperation::Lookup | HostOperation::Inspect => {
+                    Err(host::LookupFailure::Indeterminate.into())
+                }
+                _ => panic!("unexpected host operation"),
+            }
+        };
+        for _ in 0..2 {
+            assert_code(
+                run(dispatch(OUTCOME), &home.conn, home.path(), lost).unwrap_err(),
+                ErrorCode::IllegalTransition,
+            );
+            assert_eq!(entries.get(), 1);
+            assert_eq!(durable(&home), live());
+        }
+        // The caller cannot settle from a result the host never retained, even one that
+        // is exactly what an honest pair would have produced.
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        let claimed = aggregate(&packet);
+        assert_code(
+            run(settle(OUTCOME, &claimed), &home.conn, home.path(), lost).unwrap_err(),
+            ErrorCode::IllegalTransition,
+        );
+        // Nor from a retained result that differs from the one presented.
+        let crossed = |_: &Path, packet: &Value, mode: HostOperation| -> Result<Value> {
+            assert!(matches!(mode, HostOperation::Inspect));
+            let mut other = aggregate(packet);
+            other["workers"][0]["entryDigest"] = json!(sha("another entry"));
+            Ok(json!({"result": other, "receiptId": null}))
+        };
+        assert!(run(settle(OUTCOME, &claimed), &home.conn, home.path(), crossed).is_err());
+        assert_eq!(entries.get(), 1);
+        assert_eq!(durable(&home), live());
+        no_receipt(&home);
+    }
+
+    #[test]
+    fn original_pair_descriptor_result_and_settlement_are_unchanged() {
+        let (home, _project) = setup(pair_request(ORIGINAL, None));
+        let run_command = |cmd| {
+            run(cmd, &home.conn, home.path(), |home, packet, mode| {
+                if let HostOperation::NegotiatePair(profile) = mode {
+                    assert_eq!(profile, ORIGINAL);
+                }
+                pair_host(home, packet, mode)
+            })
+        };
+        let initial = run_command(dispatch(ORIGINAL)).unwrap();
+        let (packet, result) = (&initial["packet"], &initial["result"]);
+        let invocation = &packet["invocation"];
+        let [first, second] = grants(invocation);
+        let descriptor = json!({
+            "profile": ORIGINAL, "runtime": "psyche", "operation": "sha256-then-verify",
+            "maxTextBytes": 4096, "workers": [first, second]
+        });
+        let runtime = &packet["executionBinding"]["runtime"];
+        assert_eq!(runtime["descriptorVersion"], "sha256-then-verify.1");
+        assert_eq!(
+            runtime["descriptorDigest"]["value"],
+            digest(&descriptor).unwrap()[7..]
+        );
+        assert_eq!(invocation["profile"], ORIGINAL);
+        // The optional expectation is absent from the original signed request.
+        assert_eq!(packet["request"], pair_request(ORIGINAL, None));
+        assert_eq!(
+            invocation["requestDigest"],
+            digest(&pair_request(ORIGINAL, None)).unwrap()
+        );
+        assert_eq!(*result, aggregate(packet));
+        assert!(result.get("outcome").is_none());
+
+        let mut versioned = result.clone();
+        versioned["outcome"] = json!("succeeded");
+        assert!(run_command(settle(ORIGINAL, &versioned)).is_err());
+        assert_eq!(durable(&home), live());
+
+        let receipt = run_command(settle(ORIGINAL, result)).unwrap();
+        assert_eq!(
+            receipt["baseReceipt"]["outcome"],
+            json!({"disposition": "succeeded", "recoveryDisposition": "not_required"})
+        );
+        assert_eq!(durable(&home), settled("succeeded"));
+    }
+}
