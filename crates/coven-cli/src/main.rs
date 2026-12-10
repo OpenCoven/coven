@@ -74,6 +74,7 @@ mod main_session_notices;
 mod main_session_routes;
 mod main_session_start;
 mod main_session_transcript;
+mod maintenance_evidence;
 mod maintenance_gate;
 mod memory_dashboard;
 mod memory_import;
@@ -2084,6 +2085,19 @@ enum ClaimCommand {
 
 #[derive(Subcommand, Debug)]
 enum MaintenanceCommand {
+    #[command(about = "Read repository and worktree scoped maintenance evidence")]
+    Evidence {
+        #[arg(long)]
+        repository: String,
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(long)]
+        branch: String,
+        #[arg(long = "head", required = true)]
+        heads: Vec<String>,
+        #[arg(long, required = true)]
+        json: bool,
+    },
     #[command(about = "Fence new Coven writers and begin draining existing writers")]
     Acquire {
         #[arg(help = "Stable owner id, usually supplied by the coordinating client")]
@@ -2865,6 +2879,14 @@ fn run_maintenance_command(command: MaintenanceCommand) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
     let gate = maintenance_gate::MaintenanceGate::discover(&cwd)?;
     match command {
+        MaintenanceCommand::Evidence {
+            repository,
+            worktree,
+            branch,
+            heads,
+            json: _,
+        } => maintenance_evidence::Scope::verify(&cwd, repository, worktree, branch, heads)?
+            .print_report(),
         MaintenanceCommand::Status { json } => {
             let status = gate.status()?;
             render_maintenance_status(&status, json)
