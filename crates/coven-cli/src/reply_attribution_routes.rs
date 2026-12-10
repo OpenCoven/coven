@@ -138,9 +138,11 @@ impl StoredEvent {
     /// an event can be old text that predates attribution; any other kind
     /// plays no part in an exchange and is not citable at all.
     fn legacy(self) -> Option<Resolution> {
-        EventRole::for_kind(&self.kind)
-            .is_some()
-            .then(|| Resolution::legacy(self))
+        matches!(
+            EventRole::for_kind(&self.kind),
+            Some(EventRole::Reply | EventRole::Summary)
+        )
+        .then(|| Resolution::legacy(self))
     }
 }
 
@@ -1389,7 +1391,9 @@ mod tests {
         home.conn
             .execute(
                 "INSERT INTO events (id, session_id, kind, payload_json, created_at)
-                 VALUES ('old-1', 's-1', 'output', '{\"data\":\"old\"}', '2026-01-01T00:00:00Z')",
+                 VALUES
+                    ('old-1', 's-1', 'output', '{\"data\":\"old\"}', '2026-01-01T00:00:00Z'),
+                    ('old-summary', 's-1', 'cast.summary', '{\"text\":\"old summary\"}', '2026-01-01T00:00:00Z')",
                 [],
             )
             .unwrap();
@@ -1399,6 +1403,60 @@ mod tests {
             body["continuation"],
             json!({ "eligible": false, "reason": "not_verified" })
         );
+        assert_eq!(minted(&home, "old-summary")["state"], "legacy");
+    }
+
+    #[test]
+    fn legacy_requests_and_receipts_are_not_citable() {
+        let home = home();
+        home.conn
+            .execute(
+                "INSERT INTO events (id, session_id, kind, payload_json, created_at)
+                 VALUES
+                    ('old-input', 's-1', 'input', '{\"data\":\"old question\"}', '2026-01-01T00:00:00Z'),
+                    ('old-exit', 's-1', 'exit', '{\"status\":\"completed\"}', '2026-01-01T00:00:00Z'),
+                    ('old-kill', 's-1', 'kill', '{\"status\":\"killed\"}', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let unknown_mint = call(
+            &home,
+            OWNER,
+            "GET",
+            "/api/v1/attribution/replies/not-found",
+            None,
+        );
+        let mut reference = minted(&home, "reply-1")["reference"].clone();
+        let mut unknown_reference = reference.clone();
+        unknown_reference["replyEventId"] = json!("not-found");
+        let unknown_resolve = call(
+            &home,
+            OWNER,
+            "POST",
+            "/api/v1/attribution/resolve",
+            Some(&json!({ "reference": unknown_reference })),
+        );
+
+        for event_id in ["old-input", "old-exit", "old-kill"] {
+            let mint = call(
+                &home,
+                OWNER,
+                "GET",
+                &format!("/api/v1/attribution/replies/{event_id}"),
+                None,
+            );
+            assert_eq!(mint, unknown_mint, "{event_id}");
+
+            reference["replyEventId"] = json!(event_id);
+            let resolve = call(
+                &home,
+                OWNER,
+                "POST",
+                "/api/v1/attribution/resolve",
+                Some(&json!({ "reference": reference })),
+            );
+            assert_eq!(resolve, unknown_resolve, "{event_id}");
+        }
     }
 
     // --- actions -----------------------------------------------------------

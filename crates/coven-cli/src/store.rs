@@ -3814,41 +3814,51 @@ fn insert_event_raw(
     sensitive: bool,
     request_adoption_id: Option<&str>,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO events (
-            id,
-            session_id,
-            kind,
-            payload_json,
-            created_at,
-            redaction_status,
-            sensitive,
-            request_adoption_id
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
+    conn.execute_batch("SAVEPOINT insert_event_raw")
+        .context("failed to start event insertion savepoint")?;
+    let result = (|| {
+        conn.execute(
+            "INSERT INTO events (
+                id,
+                session_id,
+                kind,
+                payload_json,
+                created_at,
+                redaction_status,
+                sensitive,
+                request_adoption_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &record.id,
+                &record.session_id,
+                &record.kind,
+                payload_json,
+                &record.created_at,
+                redaction_status,
+                if sensitive { 1 } else { 0 },
+                request_adoption_id,
+            ],
+        )
+        .with_context(|| format!("failed to insert event {}", record.id))?;
+        // Same savepoint as the event: the evidence commits or rolls back with
+        // the row it describes, even when the caller has no outer transaction.
+        crate::reply_attribution::record_event_attribution(
+            conn,
             &record.id,
             &record.session_id,
             &record.kind,
             payload_json,
             &record.created_at,
-            redaction_status,
-            if sensitive { 1 } else { 0 },
-            request_adoption_id,
-        ],
-    )
-    .with_context(|| format!("failed to insert event {}", record.id))?;
-    // Same connection and transaction as the event: the evidence commits or
-    // rolls back with the row it describes (coven#1962).
-    crate::reply_attribution::record_event_attribution(
-        conn,
-        &record.id,
-        &record.session_id,
-        &record.kind,
-        payload_json,
-        &record.created_at,
-    )?;
+        )?;
+        conn.execute_batch("RELEASE insert_event_raw")
+            .context("failed to commit event and attribution")?;
+        Ok(())
+    })();
 
-    Ok(())
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO insert_event_raw; RELEASE insert_event_raw");
+    }
+    result
 }
 
 fn set_event_redaction_status(conn: &Connection, event_id: &str, status: &str) -> Result<()> {
@@ -9120,6 +9130,38 @@ END;
             external: false,
             transcript_path: None,
         }
+    }
+
+    #[test]
+    fn event_insert_rolls_back_when_attribution_insert_fails() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = open_store(&temp.path().join("test.sqlite3"))?;
+        insert_session(&conn, &session_record("session-1", "2026-04-27T06:01:00Z"))?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_event_attribution
+             BEFORE INSERT ON event_attributions
+             BEGIN
+                 SELECT RAISE(ABORT, 'test attribution failure');
+             END;",
+        )?;
+        let event = EventRecord {
+            seq: 0,
+            id: "event-1".to_string(),
+            session_id: "session-1".to_string(),
+            kind: "output".to_string(),
+            payload_json: r#"{"data":"reply"}"#.to_string(),
+            created_at: "2026-04-27T06:01:01Z".to_string(),
+        };
+
+        assert!(insert_event(&conn, &event).is_err());
+        let event_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE id = 'event-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(event_count, 0);
+
+        Ok(())
     }
 
     #[test]
