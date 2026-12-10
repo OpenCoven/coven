@@ -972,8 +972,12 @@ mod tests {
             assert_eq!(other, &refused_mint);
         }
         let text = refused_mint.1.to_string();
-        for secret in ["reply-1", "s-1", "conv-1", "nova"] {
-            assert!(!text.contains(secret), "refusal leaked {secret}: {text}");
+        // Fixture identifiers only: the refusal must not echo any of them.
+        for identifier in ["reply-1", "s-1", "conv-1", "nova"] {
+            assert!(
+                !text.contains(identifier),
+                "refusal leaked identifier {identifier}: {text}"
+            );
         }
     }
 
