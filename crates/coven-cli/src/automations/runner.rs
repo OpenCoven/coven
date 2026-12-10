@@ -9333,6 +9333,68 @@ mod tests {
         }
     }
 
+    /// The reconcile preview (#1909) names a held Runtime Authority run's
+    /// evidence with settlement's own verdict, refuses every determination as
+    /// the command does, and never claims the run's external effect.
+    #[test]
+    fn the_reconcile_preview_names_settlements_verdict_on_held_runtime_evidence() {
+        use crate::automations::reconcile_preview::{preview_with, Lookup};
+        let cases: [(&str, Option<EvidenceEdit>, &str); 4] = [
+            ("missing", None, "terminal_evidence_missing"),
+            (
+                "partial",
+                Some(|evidence| evidence["sideEffects"]["coverage"] = json!("partial")),
+                "terminal_evidence_partial",
+            ),
+            (
+                "unknown",
+                Some(|evidence| {
+                    evidence["result"] =
+                        json!({ "state": "unknown", "reasonCode": "runtime_result_unavailable" });
+                }),
+                "terminal_evidence_unknown",
+            ),
+            (
+                "violating",
+                Some(|evidence| {
+                    evidence["exercisedCapabilities"]["values"] =
+                        json!(["analysis.read", "artifact.write", "network.publish"]);
+                }),
+                "terminal_evidence_policy_violating",
+            ),
+        ];
+        for (name, edit, finding) in cases {
+            let (_temp, conn) = temp_store();
+            let run = launched_authority_run(&conn, &format!("authority-preview-{name}"));
+            if let Some(edit) = edit {
+                store_evidence(&conn, &run, edit);
+            }
+            let terminal_at = end_authority_session(&conn, &run);
+            settle_finished_runs_with(&conn, terminal_at, Some(VECTOR_SETTLEMENT)).unwrap();
+            assert_eq!(
+                authority_lifecycle(&conn, &run.run_id).0,
+                "recovery_required",
+                "{name}"
+            );
+            let Lookup::Found(preview) =
+                preview_with(&conn, &run.run_id, &VectorAuthority, terminal_at).unwrap()
+            else {
+                panic!("{name}: the run was not found");
+            };
+            assert_eq!(preview["held"], true, "{name}");
+            assert_eq!(preview["findings"][0], "authority_bound", "{name}");
+            assert_eq!(preview["findings"][1], finding, "{name}");
+            assert_eq!(preview["externalEffect"], "undetermined", "{name}");
+            for entry in preview["determinations"].as_array().unwrap() {
+                assert_eq!(entry["accepted"], false, "{name}: {entry}");
+                assert_eq!(
+                    entry["refusalCode"], "AUTHORITY_REQUIRED",
+                    "{name}: {entry}"
+                );
+            }
+        }
+    }
+
     type EvidenceEdit = fn(&mut serde_json::Value);
 
     #[test]

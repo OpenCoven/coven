@@ -1631,6 +1631,17 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        about = "Preview which recovery the stored evidence supports for one held run (--dry-run)"
+    )]
+    Reconcile {
+        run_id: String,
+        /// Required: only the read-only preview exists
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Retry a run held after a failure, before its deadline")]
     Retry {
         run_id: String,
@@ -2215,6 +2226,7 @@ fn main() -> Result<()> {
                 | AutomationsCommand::Run { .. }
                 | AutomationsCommand::Attempts { .. }
                 | AutomationsCommand::Explain { .. }
+                | AutomationsCommand::Reconcile { .. }
                 | AutomationsCommand::Retry { .. }
         })
     ) || matches!(
@@ -4954,6 +4966,11 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             automation_id,
             json,
         } => run(View::Explain(&automation_id), json),
+        AutomationsCommand::Reconcile {
+            run_id,
+            dry_run,
+            json,
+        } => automations::operator_cli::reconcile(&run_id, dry_run, json),
         AutomationsCommand::Retry {
             run_id,
             prior_attempt,
@@ -8050,6 +8067,37 @@ mod tests {
             .to_string();
         assert!(!automations.contains("api-key"), "{automations}");
         assert!(!automations.contains("scoped-read-relay"), "{automations}");
+    }
+
+    #[test]
+    fn automations_reconcile_parses_and_runs_only_as_a_dry_run() {
+        for (args, dry_run) in [
+            (&["coven", "automations", "reconcile", "run-1"][..], false),
+            (
+                &["coven", "automations", "reconcile", "run-1", "--dry-run", "--json"][..],
+                true,
+            ),
+        ] {
+            let Some(Command::Automations {
+                command:
+                    AutomationsCommand::Reconcile {
+                        run_id,
+                        dry_run: parsed,
+                        ..
+                    },
+            }) = Cli::parse_from(args).command
+            else {
+                panic!("{args:?} did not parse as reconcile");
+            };
+            assert_eq!((run_id.as_str(), parsed), ("run-1", dry_run));
+        }
+        let error = run_automations_command(AutomationsCommand::Reconcile {
+            run_id: "run-1".to_owned(),
+            dry_run: false,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("--dry-run"), "{error}");
     }
 
     #[test]

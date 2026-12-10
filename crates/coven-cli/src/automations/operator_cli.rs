@@ -13,6 +13,7 @@ pub(crate) enum View<'a> {
     Run(&'a str),
     Attempts(&'a str),
     Explain(&'a str),
+    Reconcile(&'a str),
 }
 
 impl View<'_> {
@@ -22,6 +23,7 @@ impl View<'_> {
             Self::Occurrence(_) => "coven.automations.occurrence.get.v1",
             Self::Run(_) | Self::Attempts(_) => "coven.automations.run.get.v1",
             Self::Explain(_) => super::explain::ACTION,
+            Self::Reconcile(_) => super::reconcile_preview::ACTION,
         }
     }
 
@@ -41,6 +43,14 @@ impl View<'_> {
         Ok(request)
     }
 }
+
+/// Previews what `occurrence.recover.v1` would decide for `run_id`.
+pub(crate) fn reconcile(_run_id: &str, _dry_run: bool, _as_json: bool) -> Result<()> {
+    bail!("not implemented")
+}
+
+#[cfg(test)]
+const RECONCILE_NEEDS_DRY_RUN: &str = "";
 
 pub(crate) fn run(view: View<'_>, as_json: bool) -> Result<()> {
     let request = view.request()?;
@@ -148,6 +158,7 @@ fn project(view: View<'_>, response: &Value) -> Result<Value> {
             }
             output["explanation"] = serde_json::to_value(explanation)?;
         }
+        View::Reconcile(_) => return Err(invalid()),
     }
     Ok(output)
 }
@@ -733,6 +744,130 @@ mod tests {
             ),
         ] {
             assert_eq!(known_refusal(view, status, &refusal), None, "{status}");
+        }
+    }
+
+    #[test]
+    fn reconcile_without_dry_run_is_refused_before_any_request() {
+        // The refusal comes before Coven home, endpoint discovery or a
+        // request: with --dry-run the same call would reach for the daemon.
+        let error = reconcile("run-1", false, true).unwrap_err();
+        assert_eq!(error.to_string(), RECONCILE_NEEDS_DRY_RUN);
+        assert!(RECONCILE_NEEDS_DRY_RUN.contains("--dry-run"));
+    }
+
+    #[test]
+    fn a_reconcile_preview_asks_for_one_run_by_id() {
+        assert_eq!(
+            View::Reconcile("run-1").request().unwrap(),
+            json!({"action": "coven.automations.run.reconcile.preview.v1", "runId": "run-1"})
+        );
+        for invalid in ["", " run-1", "run\u{7}1"] {
+            assert!(View::Reconcile(invalid).request().is_err(), "{invalid:?}");
+        }
+    }
+
+    fn reconcile_fixture() -> Value {
+        json!({"runId": "run-1", "occurrenceId": "occurrence-1", "automationId": "notes",
+        "observedAt": "2026-10-05T09:00:00.000Z", "runStatus": "running",
+        "occurrenceState": "recovery_required",
+        "attempt": {"number": 1, "state": "ambiguous"}, "sessionStatus": "orphaned",
+        "held": true, "externalEffect": "undetermined",
+        "findings": ["attempt_ambiguous", "session_orphaned"],
+        "determinations": [
+            {"determination": "failed_deterministic", "accepted": true,
+                "resultingState": "failed"},
+            {"determination": "retry_with_new_attempt", "accepted": false,
+                "refusalCode": "DEADLINE_EXCEEDED"}
+        ]})
+    }
+
+    #[test]
+    fn reconcile_projection_keeps_the_preview_and_rejects_forgeries() {
+        let view = View::Reconcile("run-1");
+        let output = project(
+            view,
+            &response(view, json!({"reconcile": reconcile_fixture()})),
+        )
+        .unwrap();
+        assert_eq!(output["schemaVersion"], "coven.automations.inspection.v1");
+        assert_eq!(output["reconcile"], reconcile_fixture());
+
+        type Forgery = fn(&mut Value);
+        let forgeries: [(&str, Forgery); 7] = [
+            ("another run", |preview| preview["runId"] = json!("run-2")),
+            ("held without an undetermined effect", |preview| {
+                preview["externalEffect"] = Value::Null;
+            }),
+            ("findings on a run that is not held", |preview| {
+                preview["held"] = json!(false);
+                preview["externalEffect"] = Value::Null;
+            }),
+            ("accepted without a resulting state", |preview| {
+                preview["determinations"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("resultingState");
+            }),
+            ("refused without a code", |preview| {
+                preview["determinations"][1]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("refusalCode");
+            }),
+            ("a private field", |preview| {
+                preview["failureReason"] = json!("private sentinel");
+            }),
+            ("a session id", |preview| {
+                preview["sessionId"] = json!("private sentinel");
+            }),
+        ];
+        for (forgery, edit) in forgeries {
+            let mut preview = reconcile_fixture();
+            edit(&mut preview);
+            assert!(
+                project(view, &response(view, json!({"reconcile": preview}))).is_err(),
+                "{forgery}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_typed_reconcile_refusals_get_their_own_message() {
+        let reconcile = View::Reconcile("run-1");
+        let action = reconcile.action();
+        let typed = |action: &str, code: &str| {
+            serde_json::to_vec(&json!({
+                "action": action,
+                "error": {"code": code, "message": "private sentinel"}
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            known_refusal(reconcile, 404, &typed(action, "NOT_FOUND")),
+            Some("automation run was not found")
+        );
+        assert_eq!(
+            known_refusal(reconcile, 403, &typed(action, "AUTHORITY_REQUIRED")),
+            Some("reconcile previews require the owner's local daemon connection")
+        );
+        // A daemon from before the preview does not know the action.
+        let unknown = serde_json::to_vec(&json!({
+            "ok": false, "accepted": false, "action": action, "status": "rejected",
+            "reason": format!("unknown action `{action}`")
+        }))
+        .unwrap();
+        assert_eq!(
+            known_refusal(reconcile, 400, &unknown),
+            Some("this Coven daemon does not offer reconcile previews; upgrade it")
+        );
+        for (status, refusal) in [
+            (404, typed("coven.automations.run.get.v1", "NOT_FOUND")),
+            (400, typed(action, "VALIDATION_FAILED")),
+            (500, typed(action, "INTERNAL")),
+            (404, b"private sentinel".to_vec()),
+        ] {
+            assert_eq!(known_refusal(reconcile, status, &refusal), None, "{status}");
         }
     }
 }
