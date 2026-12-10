@@ -1857,12 +1857,13 @@ impl LiveSessionRuntime {
                     launch.harness
                 );
             }
+            let stream_protocol = crate::harness::declared_stream_protocol(&launch.harness);
             let (piped, _provisional_killer) = launch_admission.spawn_owned(|publish| {
-                let piped = pty_runner::spawn_piped_with_status_observer(
+                let piped = pty_runner::spawn_piped_stream_session(
                     &command,
                     observer,
-                    true,
                     status_observer,
+                    stream_protocol,
                 )?;
                 let killer: Box<dyn RuntimeKiller> = Box::new(piped.cancellation_handle());
                 publish(killer)?;

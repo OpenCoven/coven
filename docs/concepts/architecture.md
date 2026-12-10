@@ -35,7 +35,7 @@ flowchart LR
   Boundary --> Adapter[Harness adapter router]
   Adapter --> Bundled[Bundled compatibility defaults: Codex / Claude Code / GitHub Copilot CLI]
   Adapter -. opt-in recipe .-> Trusted[Trusted recipes: Hermes 1.0.3 / OpenCode 0.1.1]
-  Adapter -. experimental recipe .-> Experimental[Experimental recipe: Grok Build 1.0.0]
+  Adapter -. experimental recipe .-> Experimental[Experimental recipes: Grok Build 1.0.0 / Antigravity CLI 0.1.0]
   Adapter -. future direction .-> Future[Aider / Gemini / Cline / custom]
 
   Daemon --> Store[(SQLite session ledger)]
