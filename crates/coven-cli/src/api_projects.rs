@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use coven_client::projects::ProjectRef;
 use rusqlite::Connection;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -38,9 +37,11 @@ pub(crate) enum ProjectMutation {
     },
     Associate {
         project_id: String,
-        reference: ProjectRef,
+        reference: Reference,
     },
 }
+
+const MANAGE: &str = "/internal/projects/manage";
 
 pub(crate) fn handle(
     method: &str,
@@ -50,7 +51,6 @@ pub(crate) fn handle(
     home: &Path,
 ) -> Result<ApiResponse> {
     let path = crate::api::store_path(home);
-    const MANAGE: &str = "/internal/projects/manage";
     match (method, route) {
         ("POST", MANAGE) if query.is_none() => {
             let change = match parse_body::<ProjectMutation>(body) {
@@ -67,7 +67,7 @@ pub(crate) fn handle(
             response(read(&path).and_then(|conn| projects::list(&conn, limit, cursor)))
         }
         ("POST", "/projects/lookup") if query.is_none() => {
-            let reference = match parse_body::<ProjectRef>(body) {
+            let reference = match parse_body::<Reference>(body) {
                 Ok(reference) => reference,
                 Err(message) => return api_error(400, "invalid_request", &message, None),
             };
@@ -75,28 +75,52 @@ pub(crate) fn handle(
                 projects::resolve_ref(&conn, &reference.source, &reference.reference)
             }))
         }
-        ("GET", route) if query.is_none() && route != "/projects/lookup" => {
-            match route.strip_prefix("/projects/") {
-                Some(id) if !id.is_empty() && !id.contains('/') => {
-                    response(read(&path).and_then(|conn| projects::get(&conn, id)))
-                }
-                _ => api_error(404, "not_found", "Unknown Project route.", None),
-            }
+        ("GET", route) if project_id(route).is_some() && query.is_none() => {
+            let id = project_id(route).unwrap_or_default();
+            response(read(&path).and_then(|conn| projects::get(&conn, id)))
         }
-        ("POST", MANAGE | "/projects/lookup") => api_error(
-            400,
-            "invalid_request",
-            "Unexpected query on Project operation.",
-            None,
-        ),
-        (_, MANAGE | "/projects" | "/projects/lookup") => api_error(
-            405,
-            "method_not_allowed",
-            "Unsupported method for this Project operation.",
-            None,
-        ),
+        ("POST", MANAGE | "/projects/lookup") => unexpected_query(),
+        ("GET", route) if project_id(route).is_some() => unexpected_query(),
+        (_, MANAGE | "/projects" | "/projects/lookup") => unsupported_method(),
+        (_, route) if project_id(route).is_some() => unsupported_method(),
         _ => api_error(404, "not_found", "Unknown Project route.", None),
     }
+}
+
+/// The identifier segment of `/projects/{id}`, for a route that names one
+/// Project. The fixed operations beside it are not identifiers.
+fn project_id(route: &str) -> Option<&str> {
+    route
+        .strip_prefix("/projects/")
+        .filter(|id| !id.is_empty() && !id.contains('/') && *id != "lookup")
+}
+
+fn unexpected_query() -> Result<ApiResponse> {
+    api_error(
+        400,
+        "invalid_request",
+        "Unexpected query on Project operation.",
+        None,
+    )
+}
+
+fn unsupported_method() -> Result<ApiResponse> {
+    api_error(
+        405,
+        "method_not_allowed",
+        "Unsupported method for this Project operation.",
+        None,
+    )
+}
+
+/// A reference as a request names it. A request is strict about its fields;
+/// the client's reading of a record is not, so a later daemon can add to one.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reference {
+    pub source: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
 }
 
 fn read(path: &Path) -> Result<Connection, ProjectError> {
@@ -234,6 +258,227 @@ mod tests {
         let response = lookup()?;
         assert_eq!(response.status, 200);
         assert_eq!(serde_json::from_str::<Value>(&response.body)?, Value::Null);
+        Ok(())
+    }
+
+    /// The status and error code of one owner-local request.
+    fn answer(
+        home: &Path,
+        method: &str,
+        route: &str,
+        query: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Value) {
+        let response = handle(method, route, query, body, home).unwrap();
+        let body: Value = serde_json::from_str(&response.body).unwrap();
+        (response.status, body["error"]["code"].clone())
+    }
+
+    #[test]
+    fn each_refusal_has_one_status_whatever_the_route_or_method() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let checkout = tempfile::tempdir()?;
+        let conn = crate::store::open_store(&crate::api::store_path(home.path()))?;
+        let project = projects::create(&conn, "Coven", checkout.path()).unwrap();
+        let one = format!("/projects/{}", project.project_id);
+        let unknown = "/projects/project:00000000-0000-4000-8000-000000000000";
+        let lookup = r#"{"source":"cave","ref":"pilot-id"}"#;
+        let bad = |code: &str| serde_json::json!(code);
+        for (method, route, query, body, expected) in [
+            // A route that exists, asked the wrong way.
+            ("GET", MANAGE, None, None, (405, bad("method_not_allowed"))),
+            (
+                "GET",
+                MANAGE,
+                Some("x=1"),
+                None,
+                (405, bad("method_not_allowed")),
+            ),
+            (
+                "GET",
+                "/projects/lookup",
+                None,
+                None,
+                (405, bad("method_not_allowed")),
+            ),
+            (
+                "PUT",
+                "/projects",
+                None,
+                None,
+                (405, bad("method_not_allowed")),
+            ),
+            (
+                "POST",
+                one.as_str(),
+                None,
+                None,
+                (405, bad("method_not_allowed")),
+            ),
+            (
+                "DELETE",
+                one.as_str(),
+                None,
+                None,
+                (405, bad("method_not_allowed")),
+            ),
+            // A query where none is defined.
+            (
+                "GET",
+                one.as_str(),
+                Some("x=1"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "POST",
+                "/projects/lookup",
+                Some("x=1"),
+                Some(lookup),
+                (400, bad("invalid_request")),
+            ),
+            (
+                "POST",
+                MANAGE,
+                Some("x=1"),
+                Some("{}"),
+                (400, bad("invalid_request")),
+            ),
+            // A malformed identifier is not an unknown Project.
+            (
+                "GET",
+                "/projects/unknown",
+                None,
+                None,
+                (400, bad("invalid_request")),
+            ),
+            ("GET", unknown, None, None, (404, bad("project_not_found"))),
+            // No such route.
+            ("GET", "/projects/a/b", None, None, (404, bad("not_found"))),
+            ("GET", "/projects/", None, None, (404, bad("not_found"))),
+            // List parameters.
+            (
+                "GET",
+                "/projects",
+                Some("limit=0"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "GET",
+                "/projects",
+                Some("limit=101"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "GET",
+                "/projects",
+                Some("limit=abc"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "GET",
+                "/projects",
+                Some("limit=1&limit=2"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "GET",
+                "/projects",
+                Some("cursor="),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "GET",
+                "/projects",
+                Some("cursor=unknown"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "GET",
+                "/projects",
+                Some("other=1"),
+                None,
+                (400, bad("invalid_request")),
+            ),
+            // Bodies.
+            (
+                "POST",
+                "/projects/lookup",
+                None,
+                None,
+                (400, bad("invalid_request")),
+            ),
+            (
+                "POST",
+                "/projects/lookup",
+                None,
+                Some(r#"{"source":"cave","ref":"x","more":1}"#),
+                (400, bad("invalid_request")),
+            ),
+            (
+                "POST",
+                MANAGE,
+                None,
+                Some(r#"{"action":"erase"}"#),
+                (400, bad("invalid_request")),
+            ),
+        ] {
+            assert_eq!(
+                answer(home.path(), method, route, query, body),
+                expected,
+                "{method} {route} {query:?}"
+            );
+        }
+        // The same folder again is a conflict, and none of the above changed anything.
+        let again = serde_json::json!({
+            "action": "create", "displayName": "Again", "root": checkout.path(),
+        })
+        .to_string();
+        assert_eq!(
+            answer(home.path(), "POST", MANAGE, None, Some(&again)),
+            (409, bad("project_conflict"))
+        );
+        let response = handle("GET", &one, None, None, home.path())?;
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            serde_json::from_str::<coven_client::projects::ProjectRecord>(&response.body)?,
+            project
+        );
+        let listed = handle("GET", "/projects", Some("limit=100"), None, home.path())?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&listed.body)?["projects"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    /// A refused root is described without repeating the path it was given.
+    #[test]
+    fn a_refused_root_is_not_echoed_in_the_error() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        crate::store::open_store(&crate::api::store_path(home.path()))?;
+        let missing = home.path().join("no-such-checkout");
+        for root in [missing.as_path(), home.path(), Path::new("/")] {
+            let body = serde_json::json!({
+                "action": "create", "displayName": "Refused", "root": root,
+            })
+            .to_string();
+            let response = handle("POST", MANAGE, None, Some(&body), home.path())?;
+            assert_eq!(response.status, 400, "{}", response.body);
+            assert!(
+                !response.body.contains(home.path().to_str().unwrap()),
+                "{}",
+                response.body
+            );
+        }
         Ok(())
     }
 }

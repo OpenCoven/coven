@@ -50,7 +50,11 @@ fn start(home: &Path, tcp: Option<SocketAddr>) -> Result<(Daemon, DaemonClient)>
             .stderr(fs::File::create(&log)?)
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Readiness is the daemon answering health. The bound only stops a
+    // daemon that never answers from hanging the test; an early exit fails
+    // at once, and either failure reports how long it waited.
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60);
     loop {
         if let Ok(endpoint) = DaemonEndpoint::discover(home) {
             let mut client = DaemonClient::new(endpoint);
@@ -61,7 +65,8 @@ fn start(home: &Path, tcp: Option<SocketAddr>) -> Result<(Daemon, DaemonClient)>
         }
         ensure!(
             daemon.0.try_wait()?.is_none() && Instant::now() < deadline,
-            "Project daemon failed to become ready: {}",
+            "Project daemon failed to become ready after {:?}: {}",
+            started.elapsed(),
             fs::read_to_string(&log)?
         );
         std::thread::sleep(Duration::from_millis(25));
@@ -173,6 +178,14 @@ fn a_move_and_restart_preserve_the_project_and_its_cave_reference() -> Result<()
     drop(daemon);
     let (_daemon, mut client) = start(&home, None)?;
     assert_eq!(client.get_project(id)?, renamed);
+    // Associating the same reference again after the restart is still the
+    // same Project, and still one reference.
+    let again = record(
+        cli(&home)
+            .args(["project", "associate", id, "cave", &cave.reference])
+            .output()?,
+    )?;
+    assert_eq!(again, renamed);
     assert_eq!(client.resolve_project(&cave)?, Some(renamed.clone()));
     assert_eq!(
         client.resolve_project(&ProjectRef {

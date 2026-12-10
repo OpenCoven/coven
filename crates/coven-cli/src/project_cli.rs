@@ -80,7 +80,7 @@ pub(crate) fn run(command: Command) -> Result<()> {
             reference,
         } => ProjectMutation::Associate {
             project_id,
-            reference: ProjectRef { source, reference },
+            reference: crate::api_projects::Reference { source, reference },
         },
     };
     if !client.health()?.capabilities.projects_v1 {
