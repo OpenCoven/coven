@@ -228,6 +228,22 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
+const DISPATCH_REFUSED: &str = "Current Psyche dispatch authority refused.";
+const DISPATCH_REFUSED_FOR_PROJECT: &str = "Current Psyche dispatch authority refused. ProjectMismatch: enroll the intended checkout, then revise or reactivate the routine as its owner to issue a fresh grant for this enrollment";
+const DISPATCH_REFUSED_FOR_MISSION_PROJECT: &str = "Current Psyche dispatch authority refused. ProjectMismatch: enroll the intended checkout, then submit the mission again to issue a fresh grant for this enrollment";
+const PROTECTED_REFUSED_FOR_PROJECT: &str = "Current protected authority refused. ProjectMismatch: enroll the intended checkout, then revise or reactivate the routine as its owner to issue a fresh grant for this enrollment";
+
+/// The message of a refused dispatch. A refusal for the checkout enrollment
+/// carries its fixed instruction; every other cause stays undifferentiated.
+fn dispatch_refusal(detail: &str) -> &'static str {
+    use super::trusted_authority::{MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY};
+    match detail {
+        PROJECT_RECOVERY => DISPATCH_REFUSED_FOR_PROJECT,
+        MISSION_PROJECT_RECOVERY => DISPATCH_REFUSED_FOR_MISSION_PROJECT,
+        _ => DISPATCH_REFUSED,
+    }
+}
+
 /// The digest profile and the two separately enrolled pair profiles.
 fn bridge_profile(profile: &str) -> bool {
     profile == PROFILE || pair_profile(profile)
@@ -1018,10 +1034,10 @@ fn reserve(
             adoption_key: key.to_owned(),
             runtime_id: RUNTIME.to_owned(),
         })
-        .map_err(|_| {
+        .map_err(|error| {
             refused(
                 ErrorCode::AuthorityRequired,
-                "Current Psyche dispatch authority refused.",
+                dispatch_refusal(error.message()),
             )
         })?;
     let disposition = validate_authority_profile(

@@ -59,6 +59,18 @@ use crate::familiar_issuer::{self, BindingPurpose, BindingRequest, IssueRefusal,
 const VALIDITY: TimeDelta = TimeDelta::minutes(5);
 pub(crate) const PROJECT_RECOVERY: &str = "ProjectMismatch: enroll the intended checkout, then revise or reactivate the routine as its owner to issue a fresh grant for this enrollment";
 pub(crate) const MISSION_PROJECT_RECOVERY: &str = "ProjectMismatch: enroll the intended checkout, then submit the mission again to issue a fresh grant for this enrollment";
+/// `detail`, when it is one of the fixed recovery instructions. They name
+/// no path, so they alone may be stored or returned with a refusal.
+pub(crate) fn project_recovery(detail: &str) -> Option<&'static str> {
+    [
+        PROJECT_RECOVERY,
+        MISSION_PROJECT_RECOVERY,
+        LEGACY_PROJECT_RECOVERY,
+    ]
+    .into_iter()
+    .find(|known| *known == detail)
+}
+
 pub(crate) const LEGACY_PROJECT_RECOVERY: &str = "ProjectMismatch: this legacy path-derived binding predates checkout enrollment; enroll the checkout and revise or reactivate the routine to issue a fresh grant";
 
 const POLICY_ID: &str = "coven-runtime-authority-policy:v1";

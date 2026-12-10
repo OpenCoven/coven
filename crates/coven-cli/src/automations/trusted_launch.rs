@@ -1209,6 +1209,34 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_replaced_at_the_same_path_is_refused_before_anything_is_signed() {
+        let fixture = Fixture::new();
+        fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
+        // The folder is deleted and made again where it was, same contents.
+        let text = std::fs::read(fixture.project.join("notes/today.md")).unwrap();
+        std::fs::remove_dir_all(&fixture.project).unwrap();
+        std::fs::create_dir_all(fixture.project.join("notes")).unwrap();
+        std::fs::write(fixture.project.join("notes/today.md"), text).unwrap();
+        let occurrence = fixture.schedule("notes");
+        let (report, runtime) = fixture.dispatch_pass();
+        assert!(report.dispatched.is_empty() && runtime.launched.lock().unwrap().is_empty());
+        assert_eq!(fixture.threads_rows(), (0, 0, 0));
+        let reason: String = fixture
+            .home
+            .conn
+            .query_row(
+                "SELECT failure_reason FROM automation_occurrences WHERE id = ?1",
+                [&occurrence],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            reason.ends_with(super::super::trusted_authority::PROJECT_RECOVERY),
+            "{reason}"
+        );
+    }
+
+    #[test]
     fn the_runner_records_recovery_without_signing_for_an_unenrolled_checkout() {
         let fixture = Fixture::new();
         fixture.create_in(

@@ -365,21 +365,26 @@ fn authority_refusal(error: &AuthorityProfileError) -> String {
 }
 
 fn recorded_authority_refusal(code: AuthorityProfileErrorCode, detail: &str) -> String {
-    use super::trusted_authority::{
-        LEGACY_PROJECT_RECOVERY, MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY,
-    };
     // Persist only known, path-free recovery instructions. Every other
     // diagnostic continues to expose just its profile code.
     let prefix = format!("{AUTHORITY_REFUSAL_PREFIX}{}", code.as_str());
-    if code == AuthorityProfileErrorCode::BindingMismatch
-        && matches!(
-            detail,
-            PROJECT_RECOVERY | MISSION_PROJECT_RECOVERY | LEGACY_PROJECT_RECOVERY
-        )
-    {
-        format!("{prefix}: {detail}")
+    match super::trusted_authority::project_recovery(detail) {
+        Some(recovery) if code == AuthorityProfileErrorCode::BindingMismatch => {
+            format!("{prefix}: {recovery}")
+        }
+        _ => prefix,
+    }
+}
+
+/// A launch refusal's detail, as recorded for `mission`. Launch admission
+/// words a retired enrollment for a routine; a mission cannot be revised or
+/// reactivated, so its instruction is to submit again.
+fn launch_refusal_detail(detail: &str, mission: bool) -> &str {
+    use super::trusted_authority::{MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY};
+    if mission && detail == PROJECT_RECOVERY {
+        MISSION_PROJECT_RECOVERY
     } else {
-        prefix
+        detail
     }
 }
 
@@ -1593,7 +1598,15 @@ fn dispatch_occurrence_with_clock(
             // consumed is recorded under its profile code, as a refusal
             // before launch is.
             let reason = match error.downcast_ref::<crate::api::RuntimeAuthorityLaunchRefused>() {
-                Some(refused) => recorded_authority_refusal(refused.code, &refused.detail),
+                Some(refused) => {
+                    // Wording only: a failed lookup keeps the routine's instruction.
+                    let mission = super::missions::dispatch_grant(conn, &definition.id)
+                        .is_ok_and(|grant| grant.is_some());
+                    recorded_authority_refusal(
+                        refused.code,
+                        launch_refusal_detail(&refused.detail, mission),
+                    )
+                }
                 None => format!("{error:#}"),
             };
             let failure_class = classify_preownership_failure(&error);
@@ -6666,6 +6679,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(settled_events, 0);
+    }
+
+    #[test]
+    fn only_the_fixed_recovery_instructions_are_recorded_with_a_refusal() {
+        use super::super::contract::authority::AuthorityProfileErrorCode as Code;
+        use super::super::trusted_authority::{
+            LEGACY_PROJECT_RECOVERY, MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY,
+        };
+        let bare = format!(
+            "{}{}",
+            super::AUTHORITY_REFUSAL_PREFIX,
+            Code::BindingMismatch.as_str()
+        );
+        for recovery in [
+            PROJECT_RECOVERY,
+            MISSION_PROJECT_RECOVERY,
+            LEGACY_PROJECT_RECOVERY,
+        ] {
+            assert_eq!(
+                super::recorded_authority_refusal(Code::BindingMismatch, recovery),
+                format!("{bare}: {recovery}")
+            );
+            // The instruction belongs to a binding mismatch and nothing else.
+            assert!(!super::recorded_authority_refusal(Code::Stale, recovery).contains(recovery));
+        }
+        // Any other detail, which may name a path, is never stored.
+        assert_eq!(
+            super::recorded_authority_refusal(Code::BindingMismatch, "/private/project differs"),
+            bare
+        );
+    }
+
+    #[test]
+    fn a_missions_launch_refusal_tells_its_owner_to_submit_again() {
+        use super::super::trusted_authority::{
+            LEGACY_PROJECT_RECOVERY, MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY,
+        };
+        assert_eq!(
+            super::launch_refusal_detail(PROJECT_RECOVERY, true),
+            MISSION_PROJECT_RECOVERY
+        );
+        assert_eq!(
+            super::launch_refusal_detail(PROJECT_RECOVERY, false),
+            PROJECT_RECOVERY
+        );
+        for other in [LEGACY_PROJECT_RECOVERY, "the run's time is up"] {
+            assert_eq!(super::launch_refusal_detail(other, true), other);
+        }
     }
 
     #[test]
