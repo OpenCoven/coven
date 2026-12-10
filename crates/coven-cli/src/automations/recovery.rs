@@ -977,6 +977,203 @@ mod tests {
         );
     }
 
+    /// The code and message of a refused recovery.
+    fn refusal(conn: &Connection, body: Value, at: DateTime<Utc>) -> (ErrorCode, String) {
+        match execute_occurrence_recovery(conn, body, at).unwrap() {
+            RecoveryExecution::Rejected(error) => {
+                let message = serde_json::to_value(&error).unwrap()["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                (error.code(), message)
+            }
+            success => panic!("expected a refusal, got {success:?}"),
+        }
+    }
+
+    /// A held store for one refusal case. A settled attempt is immutable, so
+    /// the cases about the latest attempt shape it before the hold.
+    fn held_as(case: &str) -> (tempfile::TempDir, Connection, String) {
+        match case {
+            // A daemon shutdown holds the occurrence with the attempt active.
+            "attempt active" => {
+                let (temp, conn, run_id) = dispatched_at(now());
+                crate::automations::runner::mark_active_attempts_for_restart_reconciliation(
+                    &conn,
+                    now(),
+                )
+                .unwrap();
+                (temp, conn, run_id)
+            }
+            "attempt not ambiguous" => {
+                let (temp, conn, run_id) = dispatched_at(now());
+                conn.execute_batch(
+                    "UPDATE automation_attempts SET state = 'failed';
+                     UPDATE automation_occurrences SET state = 'recovery_required';
+                     UPDATE sessions SET status = 'orphaned';",
+                )
+                .unwrap();
+                (temp, conn, run_id)
+            }
+            "attempts exhausted" => {
+                let (temp, conn, run_id) = dispatched_at(now());
+                conn.execute(
+                    "UPDATE automation_attempts
+                     SET attempt_number = 10, prior_attempt_number = 9,
+                         prior_disposition = 'ambiguous'
+                     WHERE run_id = ?1",
+                    [&run_id],
+                )
+                .unwrap();
+                mark_unconfirmed_stop_for_recovery(&conn, &run_id, "stop unconfirmed", now())
+                    .unwrap();
+                conn.execute("UPDATE sessions SET status = 'orphaned'", [])
+                    .unwrap();
+                (temp, conn, run_id)
+            }
+            _ => recovering(),
+        }
+    }
+
+    /// Pins every refusal `recover_in` can give, code and message, step by
+    /// step. The read-only reconcile preview (#1909) shares these decisions,
+    /// so splitting them out of the command must leave each one unchanged.
+    #[test]
+    fn every_recovery_refusal_keeps_its_code_and_message() {
+        type Mutation = fn(&Connection, &str);
+        let cases: [(&str, &str, Mutation, ErrorCode, &str); 9] = [
+            (
+                "not held",
+                "failed_deterministic",
+                |conn, _| {
+                    conn.execute(
+                        "UPDATE automation_occurrences SET state = 'claimed' WHERE id = ?1",
+                        [OCCURRENCE],
+                    )
+                    .unwrap();
+                },
+                ErrorCode::IllegalTransition,
+                "occurrence is `claimed`, not `recovery_required`",
+            ),
+            (
+                "cancellation pending",
+                "failed_deterministic",
+                |conn, run_id| {
+                    conn.execute(
+                        "INSERT INTO automation_cancellations (
+                            adoption_key, request_digest, automation_id, run_id, attempt_id,
+                            session_id, scope, requested_by_json, state, requested_at,
+                            execution_expires_at
+                         ) SELECT 'adopt:cancel:pending', 'digest', 'notes', run_id, id,
+                                  session_id, 'run', '{}', 'requested',
+                                  '2026-10-05T09:00:00.000Z', '2026-10-05T09:10:00.000Z'
+                           FROM automation_attempts WHERE run_id = ?1",
+                        [run_id],
+                    )
+                    .unwrap();
+                },
+                ErrorCode::CancelPending,
+                "the run's cancellation is still being reconciled; recover after it is answered",
+            ),
+            (
+                "session live",
+                "failed_deterministic",
+                |conn, run_id| {
+                    conn.execute(
+                        "UPDATE sessions SET status = 'running'
+                         WHERE id = (SELECT session_id FROM automation_runs WHERE id = ?1)",
+                        [run_id],
+                    )
+                    .unwrap();
+                },
+                ErrorCode::IllegalTransition,
+                "the latest attempt may still be running; cancel it before recovering",
+            ),
+            (
+                "attempt active",
+                "retry_with_new_attempt",
+                |_, _| {},
+                ErrorCode::IllegalTransition,
+                "the latest attempt may still be running; cancel it before recovering",
+            ),
+            (
+                "no running run",
+                "retry_with_new_attempt",
+                |conn, run_id| {
+                    conn.execute(
+                        "UPDATE automation_runs SET status = 'failed' WHERE id = ?1",
+                        [run_id],
+                    )
+                    .unwrap();
+                },
+                ErrorCode::IllegalTransition,
+                "the occurrence has no run to retry; settle it failed_deterministic",
+            ),
+            (
+                "attempt not ambiguous",
+                "retry_with_new_attempt",
+                |_, _| {},
+                ErrorCode::IllegalTransition,
+                "the latest attempt is `failed`, not `ambiguous`",
+            ),
+            (
+                "attempts exhausted",
+                "retry_with_new_attempt",
+                |_, _| {},
+                ErrorCode::IllegalTransition,
+                "the run has used all 10 attempts",
+            ),
+            (
+                "deadline passed",
+                "retry_with_new_attempt",
+                |conn, run_id| {
+                    conn.execute(
+                        "UPDATE automation_runs SET timeout_at = '2026-10-05T08:59:59.000Z'
+                         WHERE id = ?1",
+                        [run_id],
+                    )
+                    .unwrap();
+                },
+                ErrorCode::DeadlineExceeded,
+                "the run's deadline has passed; settle it failed_deterministic",
+            ),
+            (
+                "routine paused",
+                "retry_with_new_attempt",
+                |conn, _| {
+                    conn.execute(
+                        "UPDATE automation_definitions SET lifecycle_state = 'paused'
+                         WHERE id = 'notes'",
+                        [],
+                    )
+                    .unwrap();
+                },
+                ErrorCode::IllegalTransition,
+                "routine `notes` is not active, so it cannot be retried",
+            ),
+        ];
+        for (case, determination, mutate, code, message) in cases {
+            let (_temp, conn, run_id) = held_as(case);
+            mutate(&conn, &run_id);
+            let key = format!("adopt:recover:{}", case.replace(' ', "-"));
+            assert_eq!(
+                refusal(&conn, request(&key, determination), now()),
+                (code, message.to_owned()),
+                "{case}"
+            );
+        }
+        let (_temp, conn, _) = recovering();
+        let mut unknown = request("adopt:recover:unknown", "failed_deterministic");
+        unknown["occurrenceId"] = json!("occurrence.none");
+        assert_eq!(
+            refusal(&conn, unknown, now()),
+            (
+                ErrorCode::NotFound,
+                "no occurrence `occurrence.none`".to_owned()
+            )
+        );
+    }
+
     #[test]
     fn a_runtime_authority_run_needs_its_adapter() {
         let (_temp, conn) = store();
