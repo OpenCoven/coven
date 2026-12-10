@@ -178,6 +178,7 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.definition.health.v1",
                     "coven.automations.doctor.v1",
                     crate::automations::explain::ACTION,
+                    crate::automations::reconcile_preview::ACTION,
                     "coven.automations.scheduler.status.v1",
                     "coven.automations.occurrence.list.v1",
                     crate::automations::leases::ACTION,
@@ -269,6 +270,9 @@ pub(crate) fn automation_transport_rejection(
             "Automation lease inspection requires owner-local IPC."
         }
         crate::automations::explain::ACTION => "Automation explanations require owner-local IPC.",
+        crate::automations::reconcile_preview::ACTION => {
+            "Automation reconcile previews require owner-local IPC."
+        }
         _ if OWNER_AUTOMATION_READS.contains(&action) => {
             "Automation reads that return prompts or run logs require owner-local IPC."
         }
@@ -1192,6 +1196,14 @@ pub(crate) fn route_action_at(
             Ok(id) => automation_explain_result(conn, action, origin, intent_id, &id),
             Err(error) => validation_rejection(action, error),
         },
+        crate::automations::reconcile_preview::ACTION => {
+            match crate::automations::reconcile_preview::run_id_field(&payload) {
+                Ok(run_id) => {
+                    automation_reconcile_preview_result(conn, action, origin, intent_id, &run_id)
+                }
+                Err(error) => validation_rejection(action, error),
+            }
+        }
         "coven.automations.doctor.v1" => doctor_response(
             crate::automations::doctor::inspect_owner_store(conn, chrono::Utc::now()),
         ),
@@ -2105,6 +2117,32 @@ fn automation_explain_result(
         Err(_) => typed_rejection(
             action,
             automation_error(ErrorCode::Internal, "the routine could not be explained"),
+        ),
+    }
+}
+
+fn automation_reconcile_preview_result(
+    conn: &rusqlite::Connection,
+    action: &str,
+    origin: Option<String>,
+    intent_id: Option<String>,
+    run_id: &str,
+) -> (u16, ControlActionResponse) {
+    use crate::automations::contract::error::ErrorCode;
+    use crate::automations::reconcile_preview::{preview, Lookup};
+    match preview(conn, run_id, chrono::Utc::now()) {
+        Ok(Lookup::Found(reconcile)) => (
+            200,
+            automation_event(action, origin, intent_id, json!({ "reconcile": reconcile })),
+        ),
+        Ok(Lookup::NotFound) => typed_rejection(
+            action,
+            automation_error(ErrorCode::NotFound, format!("no run `{run_id}`")),
+        ),
+        // Store errors can name paths; the preview carries none.
+        Err(_) => typed_rejection(
+            action,
+            automation_error(ErrorCode::Internal, "the run could not be previewed"),
         ),
     }
 }

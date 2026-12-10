@@ -74,6 +74,9 @@ pub(crate) enum EvidenceDetermination {
 }
 
 impl EvidenceDetermination {
+    /// Every determination, in the contract's order.
+    pub(crate) const ALL: [Self; 2] = [Self::FailedDeterministic, Self::RetryWithNewAttempt];
+
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::FailedDeterministic => "failed_deterministic",
@@ -278,6 +281,16 @@ pub(crate) enum RecoveryDecision {
     /// `retry_with_new_attempt`: open attempt `next_attempt` and plan the
     /// occurrence again.
     Retry { next_attempt: i64 },
+}
+
+impl RecoveryDecision {
+    /// The occurrence state the determination leaves.
+    pub(crate) const fn resulting_state(self) -> &'static str {
+        match self {
+            Self::Settle => "failed",
+            Self::Retry { .. } => "planned",
+        }
+    }
 }
 
 /// Reads [`RecoveryInputs`] for `occurrence_id`, or the refusal the command

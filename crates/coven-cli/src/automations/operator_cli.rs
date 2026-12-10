@@ -29,7 +29,11 @@ impl View<'_> {
 
     fn request(self) -> Result<Value> {
         let mut request = json!({"action": self.action()});
-        if let Self::Occurrence(id) | Self::Run(id) | Self::Attempts(id) | Self::Explain(id) = self
+        if let Self::Occurrence(id)
+        | Self::Run(id)
+        | Self::Attempts(id)
+        | Self::Explain(id)
+        | Self::Reconcile(id) = self
         {
             if id.is_empty()
                 || id.len() > 512
@@ -38,19 +42,16 @@ impl View<'_> {
             {
                 bail!("automation inspection id is invalid");
             }
-            request["id"] = json!(id);
+            let field = if matches!(self, Self::Reconcile(_)) {
+                "runId"
+            } else {
+                "id"
+            };
+            request[field] = json!(id);
         }
         Ok(request)
     }
 }
-
-/// Previews what `occurrence.recover.v1` would decide for `run_id`.
-pub(crate) fn reconcile(_run_id: &str, _dry_run: bool, _as_json: bool) -> Result<()> {
-    bail!("not implemented")
-}
-
-#[cfg(test)]
-const RECONCILE_NEEDS_DRY_RUN: &str = "";
 
 pub(crate) fn run(view: View<'_>, as_json: bool) -> Result<()> {
     let request = view.request()?;
@@ -86,15 +87,47 @@ pub(crate) fn run(view: View<'_>, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Previews what `occurrence.recover.v1` would decide for `run_id`. Only the
+/// preview exists, so the command is refused without `--dry-run`, before any
+/// daemon or store is touched.
+pub(crate) fn reconcile(run_id: &str, dry_run: bool, as_json: bool) -> Result<()> {
+    if !dry_run {
+        bail!(RECONCILE_NEEDS_DRY_RUN);
+    }
+    run(View::Reconcile(run_id), as_json)
+}
+
+const RECONCILE_NEEDS_DRY_RUN: &str = "`coven automations reconcile` only previews; pass \
+     --dry-run. Recovery itself is the owner's `occurrence.recover.v1` determination";
+
 /// A typed refusal an operator can act on, recognized by status, code and
 /// action together. Its message is still never shown.
 fn known_refusal(view: View<'_>, status: u16, body: &[u8]) -> Option<&'static str> {
-    let View::Explain(_) = view else {
+    if !matches!(view, View::Explain(_) | View::Reconcile(_)) {
         return None;
-    };
+    }
     let body: Value = serde_json::from_slice(body).ok()?;
     if body["action"] != view.action() {
         return None;
+    }
+    if let View::Reconcile(_) = view {
+        // A daemon from before the preview answers it as an unknown action,
+        // untyped.
+        if status == 400
+            && body["error"].is_null()
+            && body["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("unknown action"))
+        {
+            return Some("this Coven daemon does not offer reconcile previews; upgrade it");
+        }
+        return match (status, body["error"]["code"].as_str()?) {
+            (404, "NOT_FOUND") => Some("automation run was not found"),
+            (403, "AUTHORITY_REQUIRED") => {
+                Some("reconcile previews require the owner's local daemon connection")
+            }
+            _ => None,
+        };
     }
     match (status, body["error"]["code"].as_str()?) {
         (404, "NOT_FOUND") => Some("automation routine was not found"),
@@ -158,9 +191,58 @@ fn project(view: View<'_>, response: &Value) -> Result<Value> {
             }
             output["explanation"] = serde_json::to_value(explanation)?;
         }
-        View::Reconcile(_) => return Err(invalid()),
+        View::Reconcile(id) => {
+            let preview: ReconcilePreview =
+                serde_json::from_value(payload["reconcile"].clone()).map_err(|_| invalid())?;
+            if preview.run_id != id
+                || (preview.held != preview.external_effect.is_some())
+                || (!preview.held && !preview.findings.is_empty())
+                || preview.determinations.iter().any(|entry| {
+                    entry.accepted != entry.resulting_state.is_some()
+                        || entry.accepted == entry.refusal_code.is_some()
+                })
+            {
+                return Err(invalid());
+            }
+            output["reconcile"] = serde_json::to_value(preview)?;
+        }
     }
     Ok(output)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcilePreview {
+    run_id: String,
+    occurrence_id: Option<String>,
+    automation_id: String,
+    observed_at: String,
+    run_status: String,
+    occurrence_state: Option<String>,
+    attempt: Option<ReconcileAttempt>,
+    session_status: Option<String>,
+    held: bool,
+    external_effect: Option<String>,
+    findings: Vec<String>,
+    determinations: Vec<ReconcileDetermination>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileAttempt {
+    number: i64,
+    state: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReconcileDetermination {
+    determination: String,
+    accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resulting_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal_code: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
