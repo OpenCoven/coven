@@ -538,15 +538,10 @@ impl<'a> TrustedAuthority<'a> {
         binding: &Value,
         request: &super::contract::psyche::PsycheRequest,
     ) -> Result<Value> {
-        use super::contract::psyche::{PsycheRequest, PAIR_PROFILE, PROFILE};
         let base = &binding["base"];
-        let profile = match request {
-            PsycheRequest::Digest(_) => PROFILE,
-            PsycheRequest::Pair(_) => PAIR_PROFILE,
-            PsycheRequest::Protected(_) => {
-                anyhow::bail!("protected steps require their own owner approval protocol")
-            }
-        };
+        let profile = request
+            .dispatch_profile()
+            .context("protected steps require their own owner approval protocol")?;
         let mut invocation = json!({
             "profile": profile, "audience":"psyche.automation.v1",
             "producerInstance":binding["producer"]["instanceId"], "invocationKey":base["adoptionKey"],
@@ -788,9 +783,10 @@ impl AuthorityEnvelope {
                         digest.operation.version(),
                         digest.operation.descriptor_digest(),
                     ),
-                    (PsycheRequest::Pair(_), Some(workers)) => {
-                        (psyche::PAIR_VERSION, workers.descriptor_digest())
-                    }
+                    (PsycheRequest::Pair(pair), Some(workers)) => (
+                        pair.descriptor_version(),
+                        workers.descriptor_digest(pair.profile()),
+                    ),
                     _ => return Err(
                         "Psyche pair execution requires a negotiated two-lane authority envelope"
                             .to_owned(),
