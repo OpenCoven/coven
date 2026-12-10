@@ -92,11 +92,11 @@ fn check_protected(conn: &Connection, root: &Path, directory: &File) -> Result<(
         .filter(|path| !path.is_empty())
         .and_then(|path| Path::new(path).parent())
     {
-        refuse_enclosing_home(&root_number, store_home)?;
+        refuse_enclosing_home(root, &root_number, store_home)?;
         protected.push(store_home.to_owned());
     }
     if let Some(home) = dirs_next::home_dir() {
-        refuse_enclosing_home(&root_number, &home)?;
+        refuse_enclosing_home(root, &root_number, &home)?;
         protected.extend(
             crate::project::OWNER_PROTECTED
                 .iter()
@@ -107,21 +107,73 @@ fn check_protected(conn: &Connection, root: &Path, directory: &File) -> Result<(
 }
 
 // A checkout may live under the owner's home, but it cannot be the home
-// itself or an ancestor that encloses the home or the daemon's state.
-fn refuse_enclosing_home(root_number: &[u8], home: &Path) -> Result<()> {
+// itself or a directory that encloses the home or the daemon's state.
+fn refuse_enclosing_home(root: &Path, root_number: &[u8], home: &Path) -> Result<()> {
     let unavailable =
         |_| ProjectError::Invalid("the protected home directory could not be verified");
-    let home = crate::project::canonical_project_root(home).map_err(unavailable)?;
-    for path in home.ancestors() {
+    let enclosing = || {
+        Err(ProjectError::Invalid(
+            "a Project checkout cannot enclose the owner or daemon home",
+        ))
+    };
+    let number_of = |path: &Path| {
         let metadata = fs::metadata(path)
             .map_err(|_| ProjectError::Invalid("a protected ancestor could not be verified"))?;
-        if directory_number(path, &metadata)? == root_number {
-            return Err(ProjectError::Invalid(
-                "a Project checkout cannot enclose the owner or daemon home",
-            ));
+        directory_number(path, &metadata)
+    };
+    let home = crate::project::canonical_project_root(home).map_err(unavailable)?;
+    for path in home.ancestors() {
+        if number_of(path)? == root_number {
+            return enclosing();
+        }
+    }
+    // The ancestors of the home's canonical path are not the only directories
+    // that hold it: a volume can be mounted at a second path. Probe for the
+    // home itself beneath the root, at every trailing part of its own path.
+    // A link to the home placed there is refused as well.
+    let home_number = number_of(&home)?;
+    let names: Vec<_> = home
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    for start in 0..names.len() {
+        let beneath = names[start..]
+            .iter()
+            .fold(root.to_owned(), |path, name| path.join(name));
+        if is_directory(&beneath, &home_number) {
+            return enclosing();
+        }
+    }
+    // macOS mounts the data volume, which holds every home, at this path as
+    // well as through `/`. Its ancestors hold the home too.
+    #[cfg(target_os = "macos")]
+    {
+        let alias = home
+            .strip_prefix("/")
+            .map(|relative| Path::new("/System/Volumes/Data").join(relative))
+            .map_err(|_| ProjectError::Invalid("the protected home directory is not absolute"))?;
+        if is_directory(&alias, &home_number) {
+            for path in alias.ancestors() {
+                if number_of(path)? == root_number {
+                    return enclosing();
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Whether `path` is the directory with this file number. A path that does
+/// not exist or cannot be read is not that directory.
+fn is_directory(path: &Path, number: &[u8]) -> bool {
+    fs::metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .and_then(|metadata| directory_number(path, &metadata).ok())
+        .is_some_and(|found| found == number)
 }
 
 fn guard_directory_ancestors(root: &Path, protected: Vec<PathBuf>) -> Result<()> {

@@ -389,6 +389,222 @@ fn a_project_cannot_enclose_an_owner_or_daemon_home() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The home's canonical ancestors are not the only directories that hold
+/// it. A root under which the home itself is found is refused as well.
+#[cfg(unix)]
+#[test]
+fn a_project_cannot_hold_the_daemon_home_at_the_homes_own_trailing_path() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.directory("another-way-in")?;
+    std::os::unix::fs::symlink(f.db.parent().unwrap(), root.join("home"))?;
+    assert!(matches!(
+        create(&f.conn, "Too broad", &root),
+        Err(ProjectError::Invalid(
+            "a Project checkout cannot enclose the owner or daemon home"
+        ))
+    ));
+    // A folder of the same name that is not the home is an ordinary checkout.
+    let plain = f.directory("plain")?;
+    fs::create_dir(plain.join("home"))?;
+    create(&f.conn, "Ordinary", &plain)?;
+    assert_eq!(list(&f.conn, 10, None)?.projects.len(), 1);
+    Ok(())
+}
+
+/// macOS mounts the data volume at `/System/Volumes/Data` as well as through
+/// `/`, so that path and its ancestors hold every home without being an
+/// ancestor of a home's canonical path.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_project_cannot_enclose_a_home_through_the_data_volume() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    for root in ["/System/Volumes/Data", "/System/Volumes", "/System"] {
+        assert!(
+            matches!(
+                create(&f.conn, "Too broad", Path::new(root)),
+                Err(ProjectError::Invalid(
+                    "a Project checkout cannot enclose the owner or daemon home"
+                ))
+            ),
+            "{root}"
+        );
+    }
+    assert!(list(&f.conn, 1, None)?.projects.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_legacy_shaped_identifier_is_never_a_project() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.directory("checkout")?;
+    let other = f.directory("other")?;
+    let project = create(&f.conn, "Coven", &root)?;
+    let workspace = &project.roots[0].workspace_id;
+    // The shape of a path-hash identifier, and near misses of a minted one.
+    let legacy = format!("project:{}", "a".repeat(32));
+    let upper = project.project_id.to_uppercase();
+    let unprefixed = project.project_id.trim_start_matches("project:").to_owned();
+    for id in [
+        legacy.as_str(),
+        upper.as_str(),
+        unprefixed.as_str(),
+        workspace,
+    ] {
+        assert!(
+            matches!(get(&f.conn, id), Err(ProjectError::Invalid(_))),
+            "get {id}"
+        );
+        assert!(
+            matches!(
+                resolve_ref(&f.conn, "coven", id),
+                Err(ProjectError::Invalid(_))
+            ),
+            "lookup {id}"
+        );
+        assert!(
+            matches!(bind(&f.conn, id, &other), Err(ProjectError::Invalid(_))),
+            "bind {id}"
+        );
+        assert!(
+            matches!(
+                relocate(&f.conn, id, workspace, &other),
+                Err(ProjectError::Invalid(_))
+            ),
+            "relocate {id}"
+        );
+        assert!(
+            matches!(
+                associate(&f.conn, id, "cave", "existing"),
+                Err(ProjectError::Invalid(_))
+            ),
+            "associate {id}"
+        );
+        assert!(
+            matches!(list(&f.conn, 10, Some(id)), Err(ProjectError::Invalid(_))),
+            "cursor {id}"
+        );
+    }
+    assert_eq!(get(&f.conn, &project.project_id)?, project);
+    assert!(resolve_root(&f.conn, &other)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn simultaneous_enrollments_of_one_folder_leave_one_project() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.directory("checkout")?;
+    let ready = Arc::new(Barrier::new(2));
+    let contenders = ["first", "second"].map(|name| {
+        let conn = crate::store::open_initialized_store(&f.db).unwrap();
+        let (root, ready) = (root.clone(), Arc::clone(&ready));
+        thread::spawn(move || {
+            ready.wait();
+            create(&conn, name, &root)
+        })
+    });
+    let results = contenders.map(|job| job.join().unwrap());
+    let won: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(won.len(), 1);
+    assert!(results
+        .iter()
+        .any(|r| matches!(r, Err(ProjectError::Conflict(_)))));
+    // The refused attempt left no Project behind without a root.
+    assert_eq!(list(&f.conn, 10, None)?.projects, [won[0].clone()]);
+    let rows: i64 = f
+        .conn
+        .query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))?;
+    assert_eq!(rows, 1);
+    Ok(())
+}
+
+#[test]
+fn an_enrollment_names_one_folder_and_every_spelling_of_it() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let outer = f.directory("outer")?;
+    let inner = outer.join("inner");
+    fs::create_dir(&inner)?;
+    fs::create_dir(inner.join("deeper"))?;
+    let parent = create(&f.conn, "Outer", &outer)?;
+    // A folder inside an enrolled checkout is not that checkout.
+    assert!(resolve_root(&f.conn, &inner)?.is_none());
+    let child = create(&f.conn, "Inner", &inner)?;
+    assert_ne!(parent.project_id, child.project_id);
+    assert!(resolve_root(&f.conn, &inner.join("deeper"))?.is_none());
+    assert_eq!(
+        resolve_root(&f.conn, &outer)?.unwrap().workspace_id,
+        parent.roots[0].workspace_id
+    );
+    // Another spelling of the folder is the same enrollment, not a new one.
+    let mut slash = inner.clone().into_os_string();
+    slash.push("/");
+    for spelling in [
+        PathBuf::from(slash),
+        inner.join("deeper").join(".."),
+        outer.join(".").join("inner"),
+    ] {
+        assert_eq!(
+            resolve_root(&f.conn, &spelling)?.unwrap().workspace_id,
+            child.roots[0].workspace_id,
+            "{}",
+            spelling.display()
+        );
+        assert!(
+            matches!(
+                create(&f.conn, "Again", &spelling),
+                Err(ProjectError::Conflict(_))
+            ),
+            "{}",
+            spelling.display()
+        );
+    }
+    assert_eq!(list(&f.conn, 10, None)?.projects.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn relocation_cannot_spend_another_projects_enrollment() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let (first, second, target) = (
+        f.directory("first")?,
+        f.directory("second")?,
+        f.directory("target")?,
+    );
+    let a = create(&f.conn, "A", &first)?;
+    let b = create(&f.conn, "B", &second)?;
+    assert!(matches!(
+        relocate(&f.conn, &a.project_id, &b.roots[0].workspace_id, &target),
+        Err(ProjectError::NotFound)
+    ));
+    assert_eq!(get(&f.conn, &a.project_id)?, a);
+    assert_eq!(get(&f.conn, &b.project_id)?, b);
+    assert!(resolve_root(&f.conn, &target)?.is_none());
+    Ok(())
+}
+
+/// A limit of the identity, recorded as it is: macOS moves a directory's
+/// creation time back when its modification time is set earlier, so the
+/// enrollment stops resolving. It fails closed and relocation recovers it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_backdated_directory_fails_closed_until_it_is_relocated() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.directory("checkout")?;
+    let project = create(&f.conn, "Coven", &root)?;
+    let old = project.roots[0].workspace_id.clone();
+    let earlier = std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_706_400);
+    fs::File::open(&root)?.set_modified(earlier)?;
+    assert!(resolve_root(&f.conn, &root)?.is_none());
+    assert!(matches!(
+        create(&f.conn, "Again", &root),
+        Err(ProjectError::Conflict(_))
+    ));
+    let relocated = relocate(&f.conn, &project.project_id, &old, &root)?;
+    assert_eq!(relocated.project_id, project.project_id);
+    let fresh = resolve_root(&f.conn, &root)?.unwrap();
+    assert_ne!(fresh.workspace_id, old);
+    Ok(())
+}
+
 #[test]
 fn simultaneous_relocations_can_consume_an_enrollment_only_once() -> anyhow::Result<()> {
     let f = Fixture::new()?;
