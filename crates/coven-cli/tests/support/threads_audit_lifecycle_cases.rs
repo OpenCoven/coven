@@ -1606,7 +1606,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
         if evidence == E::TransientRead {
             use std::os::unix::fs::PermissionsExt;
             let original = fs::metadata(&target)?.permissions();
-            fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
             let tick = (|| -> Result<()> {
                 anyhow::ensure!(
                     fs::read(&target).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied

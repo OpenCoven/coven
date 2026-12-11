@@ -411,7 +411,9 @@ fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> 
         }
         let pending = home.join("pending");
         let mut copies = Vec::new();
-        for (directory, quarantine) in [(pending.clone(), false), (pending.join("quarantine"), true)] {
+        for (directory, quarantine) in
+            [(pending.clone(), false), (pending.join("quarantine"), true)]
+        {
             let entries = match fs::read_dir(&directory) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -540,7 +542,7 @@ fn quarantine_close(
 
 enum BoundCopy {
     /// The staged body the receipt binds, with its authority proven.
-    Usable(ProposalEnvelopeDocument),
+    Usable(Box<ProposalEnvelopeDocument>),
     /// Bytes that are not the bound staged body.
     NotEvidence,
     /// The bound body, but its authority no longer proves out.
@@ -597,7 +599,7 @@ fn bound_replay_document(
         Err(e) if invalid_scheduled_submission_authority(&e) => return Ok(BoundCopy::Unprovable),
         Err(e) => return Err(e),
     }
-    Ok(BoundCopy::Usable(doc))
+    Ok(BoundCopy::Usable(Box::new(doc)))
 }
 
 fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()> {
