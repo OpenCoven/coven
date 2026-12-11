@@ -3688,6 +3688,8 @@ The digest lane comes first with a `null` dependency. The verifier lane names th
 
 A stop or a withdrawn grant that commits before a lane is decided refuses that lane, and the dispatch returns the same refusal (`CANCEL_PENDING` or `AUTHORITY_REQUIRED`). A replayed dispatch only reads. A lane admitted before the stop may still complete. Its outcome stays pending until the original result is retained or the attempt is otherwise reconciled. Refusing a lane after the host permit was delivered does not confirm `confirmed_no_entry`. Read the host's own entry counts to see which worker entered.
 
+The `coven.psyche.role-catalog.v1` profile runs the same two lanes and uses the same exchange. Its assignment digest also commits `catalogDigest` and `admittedDigest`, and Coven recomputes the admitted set from catalog v1, the signed enrollment and the binding's grant. An enrollment with any worker that is not `unrestricted` has no admitted set, so Coven admits no lane of it.
+
 A host that advertises nothing uses the earlier exchange, in which one host permit covers both workers and the writer lock spans the exchange. An unknown `workerAdmission` value is refused with `CAPABILITY_UNSUPPORTED` before reservation. Worker admission stores nothing, so it changes no schema and an earlier producer can still open the store.
 
 | Reconciliation disposition | Interpretation and next action |

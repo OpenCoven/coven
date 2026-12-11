@@ -3290,5 +3290,182 @@ mod pair_outcomes {
                 assert!(!refused.accepted, "{restrictions}");
             }
         }
+
+        // One admission per role-catalog assignment (#1882).
+
+        /// The request an installed Psyche writes before it enters role-catalog lane
+        /// `index`. Its assignment digest commits the catalog and the admitted set.
+        fn role_frame(packet: &Value, index: usize) -> Value {
+            let honest = role_aggregate(packet);
+            let dependency = (index == 1).then(|| digest(&honest["workers"][0]).unwrap());
+            json!({
+                "status": "worker_admission_challenge", "nonce": fresh_host_nonce(),
+                "executionId": EXECUTION, "role": ROLES[index],
+                "assignmentDigest": honest["workers"][index]["assignmentDigest"],
+                "dependency": dependency
+            })
+        }
+
+        /// An installed role-catalog host that advertises worker admission. It takes the
+        /// host permit, then asks before each lane with `frame`. `before` runs just before
+        /// lane `index` is requested.
+        fn asking_host<'a>(
+            permits: &'a RefCell<Vec<Value>>,
+            before: &'a dyn Fn(usize, &Value),
+            frame: &'a dyn Fn(&Value, usize) -> Value,
+        ) -> impl Fn(&Path, &Value, HostOperation) -> Result<Value> + 'a {
+            move |home, packet, mode| {
+                let file = home.join("observed");
+                match mode {
+                    HostOperation::NegotiatePair(profile) => {
+                        assert_eq!(profile, ROLE);
+                        return Ok(json!({
+                            "workerEnrollment": advertised("owner-advertised"),
+                            "supportedCatalogs": [CATALOG], "workerAdmission": WORKER_ADMISSION
+                        }));
+                    }
+                    HostOperation::Adopt(conn, delivery) => {
+                        let sequence = delivery
+                            .lanes
+                            .as_ref()
+                            .expect("negotiated worker admission");
+                        let permit =
+                            recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                        recovery::deliver_issued(conn, home, packet, &permit, delivery, || Ok(()))?;
+                        for index in 0..2 {
+                            before(index, packet);
+                            let request = frame(packet, index);
+                            permits
+                                .borrow_mut()
+                                .push(ask(conn, home, packet, sequence, index, &request)?);
+                        }
+                        std::fs::write(&file, serde_json::to_vec(&role_aggregate(packet))?)?;
+                    }
+                    HostOperation::Lookup | HostOperation::Inspect => {}
+                    _ => panic!("a role-catalog dispatch reached another host operation"),
+                }
+                let result: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+                if matches!(mode, HostOperation::Inspect) {
+                    return Ok(json!({"result": result, "receiptId": null}));
+                }
+                Ok(result)
+            }
+        }
+
+        #[test]
+        fn a_role_catalog_host_that_asks_gets_one_permit_for_each_committed_assignment() {
+            let (home, _project) = setup(declared());
+            let permits = RefCell::new(Vec::new());
+            let initial = run(
+                dispatch(ROLE),
+                &home.conn,
+                home.path(),
+                asking_host(&permits, &|_, _| {}, &role_frame),
+            )
+            .unwrap();
+            let (packet, permits) = (&initial["packet"], permits.into_inner());
+            let honest = role_aggregate(packet);
+            assert_eq!(initial["result"], honest);
+            assert_eq!(permits.len(), 2);
+            for (index, permit) in permits.iter().enumerate() {
+                let dependency = (index == 1).then(|| digest(&honest["workers"][0]).unwrap());
+                assert_eq!(permit["profile"], "coven.psyche.worker-admission.v1");
+                assert_eq!(permit["role"], ROLES[index]);
+                assert_eq!(permit["executionId"], EXECUTION);
+                assert_eq!(
+                    permit["assignmentDigest"],
+                    honest["workers"][index]["assignmentDigest"]
+                );
+                assert_eq!(permit["dependency"], json!(dependency));
+            }
+            assert_eq!(entered(home.path()), [true, true]);
+            run(settle(ROLE, &honest), &home.conn, home.path(), host).unwrap();
+            assert_eq!(durable(&home), settled("succeeded"));
+        }
+
+        #[test]
+        fn a_stop_between_role_catalog_lanes_withholds_the_verifier() {
+            let (home, _project) = setup(declared());
+            let permits = RefCell::new(Vec::new());
+            let stopped = run(
+                dispatch(ROLE),
+                &home.conn,
+                home.path(),
+                asking_host(
+                    &permits,
+                    &|index, packet| {
+                        if index == 1 {
+                            assert_eq!(entered(home.path()), [true, false]);
+                            let (code, error) = stop(&home, packet, "stop:between-role-lanes");
+                            assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        }
+                    },
+                    &role_frame,
+                ),
+            );
+            assert_code(stopped.unwrap_err(), ErrorCode::CancelPending);
+            assert_eq!(permits.borrow().len(), 1);
+            assert_eq!(entered(home.path()), [true, false]);
+            assert!(!home.path().join("observed").exists());
+            assert_eq!(durable(&home), live());
+            no_receipt(&home);
+        }
+
+        /// The two-lane preimage for the same lane, which omits the catalog and the
+        /// admitted set a role-catalog assignment commits.
+        fn uncommitted_frame(packet: &Value, index: usize) -> Value {
+            let invocation = &packet["invocation"];
+            let mut frame = role_frame(packet, index);
+            frame["assignmentDigest"] = json!(digest(&json!({
+                "profile": ROLE,
+                "executionId": EXECUTION,
+                "producerInstance": invocation["producerInstance"],
+                "attemptId": invocation["attemptId"],
+                "invocationKey": invocation["invocationKey"],
+                "requestDigest": invocation["requestDigest"],
+                "bindingDigest": invocation["bindingDigest"],
+                "invocationDigest": invocation["integrity"]["value"],
+                "worker": lanes(invocation)[index],
+                "dependency": frame["dependency"]
+            }))
+            .unwrap());
+            frame
+        }
+
+        #[test]
+        fn a_role_catalog_lane_is_admitted_only_for_its_committed_assignment() {
+            // An assignment that leaves out the catalog and the admitted set is another one.
+            let (home, _project) = setup(declared());
+            let permits = RefCell::new(Vec::new());
+            let outcome = run(
+                dispatch(ROLE),
+                &home.conn,
+                home.path(),
+                asking_host(&permits, &|_, _| {}, &uncommitted_frame),
+            );
+            assert!(outcome.is_err());
+            assert!(permits.borrow().is_empty());
+            assert_eq!(entered(home.path()), [false, false]);
+            assert_eq!(durable(&home), live());
+            no_receipt(&home);
+
+            // An enrollment Psyche has to deny admits no set, so no lane of it is admitted,
+            // even for the assignment an unrestricted enrollment would have had.
+            for restrictions in [None, Some(json!({"digest": "unrestricted"}))] {
+                let (home, _project) = setup(restrictions);
+                let permits = RefCell::new(Vec::new());
+                let outcome = run(
+                    dispatch(ROLE),
+                    &home.conn,
+                    home.path(),
+                    asking_host(&permits, &|_, _| {}, &role_frame),
+                );
+                assert!(outcome.is_err());
+                assert!(permits.borrow().is_empty());
+                assert_eq!(entered(home.path()), [false, false]);
+                assert_eq!(durable(&home), live());
+                no_receipt(&home);
+            }
+        }
     }
 }

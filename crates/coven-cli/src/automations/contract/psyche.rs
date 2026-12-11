@@ -844,6 +844,31 @@ impl RoleCatalog {
         }))
     }
 
+    /// The assignment digest of one lane of `execution` under this catalog. It commits
+    /// the catalog and the admitted set, as every assignment of a role-catalog result
+    /// does. An enrollment Psyche has to deny admits no set, so it has no assignment.
+    pub(crate) fn lane_assignment(
+        &self,
+        invocation: &Value,
+        execution: &str,
+        lane: usize,
+        dependency: Option<&str>,
+        granted: &[&str],
+    ) -> Result<String> {
+        anyhow::ensure!(lane < 2, "unknown worker lane");
+        let admitted = self
+            .admitted(granted)
+            .ok_or_else(|| anyhow::anyhow!("role-catalog enrollment admits no worker"))?;
+        Workers::assignment(
+            ROLE_CATALOG_PROFILE,
+            invocation,
+            &json!({"executionId": execution}),
+            &self.descriptor()["workers"][lane],
+            dependency,
+            Some(&json!({"catalogDigest": CATALOG_V1, "admittedDigest": digest(&admitted)?})),
+        )
+    }
+
     /// A role-catalog result: the original two-lane result under its own profile,
     /// committing the catalog and the admitted set Coven recomputed, which every
     /// assignment digest also commits.

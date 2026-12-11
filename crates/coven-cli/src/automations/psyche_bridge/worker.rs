@@ -1,4 +1,4 @@
-//! One admission per worker assignment of a two-lane execution.
+//! One admission per worker assignment of a two-lane or role-catalog execution.
 //!
 //! The host permit admits the reservation and enters no worker. A host that advertises
 //! `coven.psyche.worker-admission.v1` asks again before each worker, and each answer is
@@ -108,6 +108,17 @@ fn expected_assignment(packet: &Value, request: &Request<'_>) -> Result<String> 
         pair_profile(profile),
         "worker admission needs a two-lane profile"
     );
+    if profile == ROLE_CATALOG_PROFILE {
+        // The role catalog runs the same two lanes. Its assignments also commit the
+        // catalog and the admitted set this producer recomputes from the signed enrollment.
+        return RoleCatalog::parse(&invocation["workerEnrollment"])?.lane_assignment(
+            invocation,
+            request.execution,
+            request.role.lane(),
+            request.dependency,
+            PAIR_CAPABILITIES,
+        );
+    }
     Workers::parse(&invocation["workerEnrollment"])?.lane_assignment(
         profile,
         invocation,
