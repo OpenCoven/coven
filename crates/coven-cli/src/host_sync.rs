@@ -84,6 +84,49 @@ fn overlap(left: &Path, right: &Path) -> bool {
     left[..shared] == right[..shared]
 }
 
+/// Device and inode of each existing directory from `path` upward, and whether
+/// `path` itself exists (then it is first). A macOS firmlink such as
+/// `/System/Volumes/Data/Users/...`, a bind mount or a second mount of the
+/// same volume names one directory by two paths that `canonicalize` leaves
+/// apart, so the overlap check compares identities as well as paths.
+#[cfg(unix)]
+fn identities(path: &Path) -> Result<(bool, Vec<(u64, u64)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut chain = Vec::new();
+    let mut itself = false;
+    for (depth, ancestor) in path.ancestors().enumerate() {
+        match std::fs::metadata(ancestor) {
+            Ok(meta) => {
+                itself |= depth == 0;
+                chain.push((meta.dev(), meta.ino()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot read {}", ancestor.display()))
+            }
+        }
+    }
+    Ok((itself, chain))
+}
+
+/// Whether `left` and `right` are the same directory, or one lies inside the
+/// other, by filesystem identity rather than by path.
+#[cfg(unix)]
+fn same_place(left: &Path, right: &Path) -> Result<bool> {
+    let (left_exists, left_chain) = identities(left)?;
+    let (right_exists, right_chain) = identities(right)?;
+    Ok((right_exists && left_chain.contains(&right_chain[0]))
+        || (left_exists && right_chain.contains(&left_chain[0])))
+}
+
+/// The standard library has no stable file identity on Windows, so there the
+/// path comparison stands alone. A mapped drive and its UNC path can still
+/// name one folder twice.
+#[cfg(not(unix))]
+fn same_place(_left: &Path, _right: &Path) -> Result<bool> {
+    Ok(false)
+}
+
 /// Refuse `root` when it equals, contains or lies inside any familiar
 /// workspace in this daemon's roster. The roster is read on every call, so a
 /// workspace configured after a Castle was bound takes effect on the next run.
@@ -104,7 +147,10 @@ fn refuse_workspace_overlap(root: &Path, home: &Path) -> Result<()> {
         let physical = physical_path(&workspace)
             .with_context(|| format!("familiar workspace {}", workspace.display()))
             .map_err(unverified)?;
-        if overlap(&root, &physical) {
+        let same = same_place(&root, &physical)
+            .with_context(|| format!("familiar workspace {}", physical.display()))
+            .map_err(unverified)?;
+        if same || overlap(&root, &physical) {
             return Err(WorkspaceRefusal {
                 code: WORKSPACE_OVERLAP,
                 message: format!(
@@ -573,7 +619,7 @@ fn dispatch(worker: &Worker, method: &str, route: &str, body: Option<&str>) -> R
             let root = physical_path(&input.root)?;
             let home = physical_path(&worker.shared.home)?;
             ensure!(
-                !root.starts_with(&home) && !home.starts_with(&root),
+                !root.starts_with(&home) && !home.starts_with(&root) && !same_place(&root, &home)?,
                 "keep the daemon home and Castle folder separate"
             );
             refuse_workspace_overlap(&input.root, &worker.shared.home)?;
@@ -825,6 +871,61 @@ mod tests {
             std::fs::read(profile.workspace.join("SOUL.md")).unwrap(),
             b"owner soul"
         );
+    }
+
+    /// A firmlink names one directory by a second path that `canonicalize`
+    /// leaves unchanged, so only an identity comparison sees the overlap.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn init_refuses_a_root_that_reaches_a_workspace_or_the_home_through_a_firmlink() {
+        let profile = Profile::new();
+        profile.configure(&[&profile.workspace]);
+        let workers = profile.workers();
+        let alias =
+            |path: &Path| Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+        let workspace = alias(&profile.workspace);
+        assert!(
+            workspace.is_dir(),
+            "no firmlink alias at {}",
+            workspace.display()
+        );
+        assert_eq!(workspace.canonicalize().unwrap(), workspace);
+        let refused = [
+            ("equal", workspace.clone()),
+            ("inside", workspace.join("castle")),
+            ("containing", alias(&profile.base.join("familiars"))),
+        ];
+        let before = tree(&profile.base);
+        for (case, root) in &refused {
+            for route in ["/host/init", "/host/castles/research/init"] {
+                let response = profile.init(&workers, route, root);
+                assert_eq!(response.status, 409, "{case}: {}", response.body);
+                assert_eq!(
+                    code(&response),
+                    WORKSPACE_OVERLAP,
+                    "{case}: {}",
+                    response.body
+                );
+            }
+        }
+        let home = profile.init(&workers, "/host/init", &alias(&profile.home).join("castle"));
+        assert_eq!(home.status, 409, "{}", home.body);
+        assert!(
+            home.body
+                .contains("keep the daemon home and Castle folder separate"),
+            "{}",
+            home.body
+        );
+        assert_eq!(
+            tree(&profile.base),
+            before,
+            "a refused init wrote something"
+        );
+
+        // A separate folder reached through the firmlink still binds.
+        let root = alias(&profile.base.join("Coven"));
+        let response = profile.init(&workers, "/host/init", &root);
+        assert_eq!(response.status, 200, "{}", response.body);
     }
 
     #[test]
