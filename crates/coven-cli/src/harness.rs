@@ -1312,7 +1312,12 @@ fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -> bo
 //   running them.
 //
 // Keep this as an experimental opt-in recipe until the checklist on that page
-// is complete. It has no coven-runtimes registry entry yet.
+// is complete.
+//
+// The keys follow the order of the coven-runtimes registry entry
+// (OpenCoven/coven-runtimes#52), so the manifest Cave writes from that
+// registry into COVEN_HOME/adapters/agy.json is byte-identical to this
+// recipe and trusted without COVEN_HARNESS_ADAPTER_DIRS. Keep the order.
 const AGY_ADAPTER_MANIFEST: &str = r#"{
   "adapters": [
     {
@@ -1328,26 +1333,12 @@ const AGY_ADAPTER_MANIFEST: &str = r#"{
       "interactive_prompt_flag": "--prompt-interactive",
       "install_hint": "Install Google's Antigravity CLI by following https://antigravity.google/docs/getting-started?tab=cli. Make sure `agy` is on PATH and sign in once by running `agy` interactively, then retry `coven adapter doctor agy`.",
       "model_flag": "--model",
-      "add_dir_flag": "--add-dir",
       "capabilities": {
         "stream": true,
         "preassigned_session_id": false,
         "think": true,
         "speed": true
       },
-      "stream_args": {
-        "prefix_args": [
-          "--output-format",
-          "stream-json",
-          "--input-format",
-          "stream-json"
-        ]
-      },
-      "stream_protocol": "agy-stream-json",
-      "effort_flag": "--effort",
-      "models_command": [
-        "models"
-      ],
       "sandbox": {
         "full_args": [
           "--mode",
@@ -1357,6 +1348,20 @@ const AGY_ADAPTER_MANIFEST: &str = r#"{
           "--settings={\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\"]}}"
         ]
       },
+      "stream_args": {
+        "prefix_args": [
+          "--output-format",
+          "stream-json",
+          "--input-format",
+          "stream-json"
+        ]
+      },
+      "add_dir_flag": "--add-dir",
+      "stream_protocol": "agy-stream-json",
+      "effort_flag": "--effort",
+      "models_command": [
+        "models"
+      ],
       "version": "0.1.0",
       "homepage": "https://antigravity.google/docs/cli/headless",
       "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort`; `agy models` lists the available models. Full permission maps to `--mode accept-edits`: file edits in the workspace run and shell commands are denied. Read-only maps to session-only `--settings` deny rules for file writes and commands. No continuity across launches."
@@ -3761,6 +3766,21 @@ mod tests {
             ..Default::default()
         })?;
         Ok((temp_dir, specs))
+    }
+
+    /// Cave writes this manifest into COVEN_HOME/adapters/agy.json from the
+    /// coven-runtimes registry entry. A daemon started outside Cave has no
+    /// COVEN_HARNESS_ADAPTER_DIRS, so it trusts that file only when the bytes
+    /// equal this recipe.
+    #[test]
+    fn agy_recipe_bytes_match_the_manifest_cave_writes_from_the_registry() -> anyhow::Result<()> {
+        let cave = include_str!("../tests/fixtures/agy/cave-registry-manifest.json");
+        assert_eq!(AGY_ADAPTER_MANIFEST, cave);
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("agy.json");
+        fs::write(&path, cave)?;
+        assert!(trusted_adapter_manifest_matches_recipe(&path, "agy"));
+        Ok(())
     }
 
     #[test]
