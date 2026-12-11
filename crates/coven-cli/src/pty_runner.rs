@@ -2143,6 +2143,33 @@ fn configure_child_process_tree_command(command: &mut std::process::Command) {
     }
 }
 
+/// Keeps descriptors that another thread has created but not yet marked
+/// close-on-exec out of a plain child (#1844). Unlike
+/// [`configure_child_process_tree_command`] it leaves the child in the
+/// caller's session and process group.
+#[cfg(unix)]
+pub(crate) fn seal_inherited_descriptors(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // Prepared before fork: allocation is not async-signal-safe.
+    let mut inherited = InheritedDescriptorSweep::prepare();
+    // SAFETY: the hook runs in the forked child before exec and only marks
+    // descriptors close-on-exec, without allocating or taking locks.
+    unsafe {
+        command.pre_exec(move || inherited.mark_close_on_exec());
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn seal_inherited_descriptors(_command: &mut std::process::Command) {}
+
+/// A command that is already sealed with [`seal_inherited_descriptors`], for
+/// launches written as one builder chain.
+pub(crate) fn sealed_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    seal_inherited_descriptors(&mut command);
+    command
+}
+
 /// Marks every descriptor from 3 up close-on-exec in a child about to exec.
 ///
 /// A child forked from a multithreaded process inherits every descriptor that
@@ -9934,6 +9961,29 @@ exit 1
             !executed,
             "the supervisor target executed with an unmarked descriptor"
         );
+        Ok(())
+    }
+
+    /// The short helper launches (git, version probes) are built with
+    /// `sealed_command`; a descriptor that exists while it spawns must not
+    /// reach the child (#1844).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_sealed_command_child_does_not_inherit_an_unsealed_descriptor() -> Result<()> {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` is a valid two-element buffer for pipe().
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let script = format!(
+            "if [ -e /dev/fd/{} ] || [ -e /dev/fd/{} ]; then echo inherited; else echo closed; fi",
+            ends[0], ends[1]
+        );
+        let output = sealed_command("/bin/sh").args(["-c", &script]).output();
+        // SAFETY: both descriptors were returned by the pipe() call above.
+        unsafe {
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+        }
+        assert_eq!(String::from_utf8_lossy(&output?.stdout).trim(), "closed");
         Ok(())
     }
 

@@ -7,7 +7,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -73,7 +73,7 @@ impl Installed {
         let mut input = tempfile::NamedTempFile::new_in(launch.path())?;
         serde_json::to_writer(&mut input, packet)?;
         input.flush()?;
-        let mut command = Command::new(executable);
+        let mut command = crate::pty_runner::sealed_command(executable);
         command
             .env_clear()
             .arg("--config")
