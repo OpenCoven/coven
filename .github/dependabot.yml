@@ -1,3 +1,8 @@
+# Routine version updates arrive as one pull request per ecosystem and
+# directory each week. Every pull request costs a pull-request CI run, at least
+# one merge-queue run and a main run, so ungrouped bumps multiplied all three.
+# Security updates are not grouped: each stays its own pull request, which is
+# what `dependabot-auto-merge.yml` reads to decide whether it may auto-merge.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -5,31 +10,61 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      cargo-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: npm
     directory: /packages/openclaw-coven
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      openclaw-coven-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: npm
     directory: /packages/channels
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      channels-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: npm
     directory: /docs
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      docs-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: npm
     directory: /packages/cli
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      cli-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
   - package-ecosystem: npm
     directory: /npm/coven
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      npm-coven-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
     ignore:
       # @opencoven/cli-* are self-referenced platform binaries pinned to the
       # 0.0.0 placeholder that the release flow rewrites at publish time. They
@@ -40,3 +75,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      github-actions-version-updates:
+        applies-to: version-updates
+        patterns:
+          - "*"
