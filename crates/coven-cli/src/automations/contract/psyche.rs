@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 pub(crate) const RUNTIME: &str = "psyche";
 pub(crate) const PROFILE: &str = "coven.psyche.invocation.v1";
 pub(crate) const HOST_ADMISSION: &str = "coven.psyche.host-admission.v1";
+/// Capability of a host that asks for one admission per worker assignment.
+pub(crate) const WORKER_ADMISSION: &str = "coven.psyche.worker-admission.v1";
 pub(crate) const INPUT: &str = "psyche-input.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -488,6 +490,28 @@ impl Workers {
         )
     }
 
+    /// The assignment digest of one lane of `execution`, recomputed from the signed
+    /// invocation and enrollment. A host presents this value to ask for that lane's admission.
+    pub(crate) fn lane_assignment(
+        &self,
+        profile: &str,
+        invocation: &Value,
+        execution: &str,
+        lane: usize,
+        dependency: Option<&str>,
+    ) -> Result<String> {
+        let descriptor = self.descriptor(profile);
+        anyhow::ensure!(lane < 2, "unknown worker lane");
+        Self::assignment(
+            profile,
+            invocation,
+            &json!({"executionId": execution}),
+            &descriptor["workers"][lane],
+            dependency,
+            None,
+        )
+    }
+
     /// The worker's correlation: execution, original attempt, signed request and binding,
     /// its own enrolled grant, and the retained outcome it depends on. A profile that
     /// commits more, such as the role-catalog's catalog and admitted set, adds those
@@ -818,6 +842,31 @@ impl RoleCatalog {
             "catalog_digest": CATALOG_V1,
             "assignments": assignments
         }))
+    }
+
+    /// The assignment digest of one lane of `execution` under this catalog. It commits
+    /// the catalog and the admitted set, as every assignment of a role-catalog result
+    /// does. An enrollment Psyche has to deny admits no set, so it has no assignment.
+    pub(crate) fn lane_assignment(
+        &self,
+        invocation: &Value,
+        execution: &str,
+        lane: usize,
+        dependency: Option<&str>,
+        granted: &[&str],
+    ) -> Result<String> {
+        anyhow::ensure!(lane < 2, "unknown worker lane");
+        let admitted = self
+            .admitted(granted)
+            .ok_or_else(|| anyhow::anyhow!("role-catalog enrollment admits no worker"))?;
+        Workers::assignment(
+            ROLE_CATALOG_PROFILE,
+            invocation,
+            &json!({"executionId": execution}),
+            &self.descriptor()["workers"][lane],
+            dependency,
+            Some(&json!({"catalogDigest": CATALOG_V1, "admittedDigest": digest(&admitted)?})),
+        )
     }
 
     /// A role-catalog result: the original two-lane result under its own profile,
