@@ -147,11 +147,12 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('cargo test --workspace --locked --no-fail-fast', ci_job_block('rust-test-macos'))
 
     def test_ci_uses_expected_timeouts_and_cache_policy(self) -> None:
-        # The PR onboarding job gives Linux and Windows 20 minutes via its matrix.
-        pr = ci_job_block('npm-onboarding-pr')
-        self.assertIn('timeout-minutes: ${{ matrix.job-timeout }}', pr)
+        # The queue onboarding job gives Linux and Windows 20 minutes via its matrix.
+        queue = ci_job_block('npm-onboarding-queue')
+        self.assertIn('timeout-minutes: ${{ matrix.job-timeout }}', queue)
         for target in ('linux-x64', 'windows'):
-            self.assertRegex(pr, rf'npm-target: {target}\n[^\n]+\n            job-timeout: 20\n')
+            self.assertRegex(queue, rf'npm-target: {target}\n[^\n]+\n            job-timeout: 20\n')
+        self.assertIn('\n    timeout-minutes: 20\n', ci_job_block('npm-onboarding-pr'))
         self.assertGreaterEqual(CI_TEXT.count('timeout-minutes: 20') + 1, 10)
         self.assertIn(f"actions/cache@{CACHE_SHA}", CI_TEXT)
         self.assertNotIn('actions/cache@v', CI_TEXT)
@@ -240,6 +241,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
                     jobs = {name: {'result': 'success'} for name in always + linux + WINDOWS_RUST_JOBS}
                     jobs['changes']['outputs'] = {'rust': rust, 'npm_packaging': 'false'}
                     jobs['npm-onboarding-pr'] = {'result': 'skipped'}
+                    jobs['npm-onboarding-queue'] = {'result': 'skipped'}
                     jobs['npm-onboarding-main'] = {'result': 'success' if event == 'push' else 'skipped'}
                     if windows_result != 'success':
                         jobs[skipped_job] = {'result': windows_result}
@@ -466,13 +468,14 @@ class CheckCiWorkflowTests(unittest.TestCase):
         ]:
             self.assertIn(needle, CI_TEXT)
         self.assertIn("\n  npm-onboarding-pr:\n", CI_TEXT)
+        self.assertIn("\n  npm-onboarding-queue:\n", CI_TEXT)
         self.assertIn("\n  npm-onboarding-main:\n", CI_TEXT)
-        self.assertIn(
-            "if: ${{ (github.event_name == 'pull_request'"
-            " || github.event_name == 'merge_group')"
-            " && needs.changes.outputs.npm_packaging == 'true' }}",
-            CI_TEXT,
-        )
+        for event in ('pull_request', 'merge_group'):
+            self.assertIn(
+                f"if: ${{{{ github.event_name == '{event}'"
+                " && needs.changes.outputs.npm_packaging == 'true' }}",
+                CI_TEXT,
+            )
 
     def test_intel_onboarding_has_scoped_outer_build_capacity(self) -> None:
         job = ci_job_block('npm-onboarding-main')
@@ -502,12 +505,18 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan', job)
         self.assertNotIn('continue-on-error:', job)
 
-    def test_pr_intel_qualifies_exact_head_and_builds_the_packaged_helper(self) -> None:
-        job = ci_job_block('npm-onboarding-pr')
-        self.assertIn("needs.changes.outputs.npm_packaging == 'true'", job)
+    def test_queue_intel_qualifies_the_landing_commit_and_builds_the_packaged_helper(self) -> None:
+        job = ci_job_block('npm-onboarding-queue')
+        self.assertIn(
+            "\n    if: ${{ github.event_name == 'merge_group'"
+            " && needs.changes.outputs.npm_packaging == 'true' }}\n", job)
         self.assertIn("os: macos-15-intel\n            npm-target: macos-x64\n"
                       "            rust-target: x86_64-apple-darwin\n            job-timeout: 45", job)
-        self.assertIn("ref: ${{ matrix.npm-target == 'macos-x64' && github.event.pull_request.head.sha || github.sha }}", job)
+        self.assertIn("os: windows-latest\n            npm-target: windows\n", job)
+        self.assertIn("os: ubuntu-latest\n            npm-target: linux-x64\n", job)
+        # The queue commit is the commit that lands; no row may build another ref.
+        self.assertNotIn('ref:', job)
+        self.assertIn('EXPECTED_SHA: ${{ github.sha }}', job)
         self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', job)
         self.assertIn('test "$(uname -sm)" = "Darwin x86_64"', job)
         self.assertIn("if: matrix.npm-target != 'macos-x64'", job)
@@ -517,25 +526,62 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build', job)
         self.assertNotIn('continue-on-error:', job)
 
+    def test_pull_requests_smoke_linux_onboarding_only(self) -> None:
+        # Pull requests no longer spend Windows or Intel macOS runners on the
+        # onboarding smoke. That is safe only while the queue runs all three
+        # rows and the gate refuses a queue entry where they were skipped.
+        job = ci_job_block('npm-onboarding-pr')
+        self.assertIn(
+            "\n    if: ${{ github.event_name == 'pull_request'"
+            " && needs.changes.outputs.npm_packaging == 'true' }}\n", job)
+        self.assertEqual(re.findall(r'^          - os: (.+)$', job, re.MULTILINE), ['ubuntu-latest'])
+        self.assertNotIn('windows', job)
+        self.assertNotIn('macos', job)
+        self.assertIn('npm-target: linux-x64', job)
+        self.assertIn('node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan', job)
+        self.assertNotIn('continue-on-error:', job)
+        for name in ('npm-onboarding-pr', 'npm-onboarding-queue', 'npm-onboarding-main'):
+            self.assertIn(f'\n      - {name}\n', ci_job_block('pr-gate'))
+
+    def test_dissolved_merge_group_cleanup_cannot_decide_a_merge(self) -> None:
+        job = ci_job_block('dissolved-merge-groups')
+        self.assertIn("\n    if: ${{ github.event_name == 'merge_group' }}\n", job)
+        self.assertIn('\n    continue-on-error: true\n', job)
+        self.assertIn('\n    permissions:\n      actions: write\n      contents: read\n', job)
+        self.assertIn('persist-credentials: false', job)
+        self.assertIn('python3 scripts/cancel-dissolved-merge-groups.py --repository "$GITHUB_REPOSITORY" --current-run "$GITHUB_RUN_ID"', job)
+        self.assertNotIn('needs:', job)
+        self.assertNotIn('dissolved-merge-groups', ci_job_block('pr-gate'))
+        # No other job may hold the token that can cancel runs.
+        self.assertEqual(CI_TEXT.count('actions: write'), 1)
+        self.assertIn('      - run: python3 scripts/cancel-dissolved-merge-groups-test.py\n', ci_job_block('policy-guard'))
+
     def test_gate_requires_onboarding_when_scheduled(self) -> None:
         gate = ci_job_block('pr-gate')
         script = textwrap.dedent(gate.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        # (event, packaging changed, pull-request job, queue job, main job, accepted)
         cases = [
-            ('push', 'false', 'skipped', 'success', True),
-            ('push', 'false', 'skipped', 'skipped', False),
-            ('push', 'false', 'skipped', 'failure', False),
-            ('pull_request', 'true', 'success', 'skipped', True),
-            ('pull_request', 'true', 'skipped', 'skipped', False),
-            ('pull_request', 'false', 'skipped', 'skipped', True),
-            ('merge_group', 'true', 'failure', 'skipped', False),
+            ('push', 'false', 'skipped', 'skipped', 'success', True),
+            ('push', 'false', 'skipped', 'skipped', 'skipped', False),
+            ('push', 'false', 'skipped', 'skipped', 'failure', False),
+            ('pull_request', 'true', 'success', 'skipped', 'skipped', True),
+            ('pull_request', 'true', 'skipped', 'skipped', 'skipped', False),
+            ('pull_request', 'true', 'failure', 'skipped', 'skipped', False),
+            ('pull_request', 'false', 'skipped', 'skipped', 'skipped', True),
+            ('merge_group', 'true', 'skipped', 'success', 'skipped', True),
+            ('merge_group', 'true', 'skipped', 'skipped', 'skipped', False),
+            ('merge_group', 'true', 'skipped', 'failure', 'skipped', False),
+            ('merge_group', 'true', 'skipped', 'cancelled', 'skipped', False),
+            ('merge_group', 'false', 'skipped', 'skipped', 'skipped', True),
         ]
-        for event, packaging, pr_result, main_result, accepted in cases:
-            with self.subTest(event=event, packaging=packaging, pr=pr_result, main=main_result):
+        for event, packaging, pr_result, queue_result, main_result, accepted in cases:
+            with self.subTest(event=event, packaging=packaging, pr=pr_result, queue=queue_result, main=main_result):
                 jobs = {name: {'result': 'success'} for name in (
                     'changes', 'policy-guard', 'automations-protocol-bundle', 'automations-authority-profile-bundle'
                 )}
                 jobs['changes']['outputs'] = {'npm_packaging': packaging}
                 jobs['npm-onboarding-pr'] = {'result': pr_result}
+                jobs['npm-onboarding-queue'] = {'result': queue_result}
                 jobs['npm-onboarding-main'] = {'result': main_result}
                 result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,
                                         env={**os.environ, 'JOB_RESULTS': json.dumps(jobs), 'GITHUB_EVENT_NAME': event})
@@ -857,7 +903,8 @@ class CheckCiWorkflowTests(unittest.TestCase):
             )
 
         # The independent native audit owns its own native link prerequisites.
-        expected_invocations = 9 + 3 + 1
+        # The pull-request and queue onboarding jobs each install their own.
+        expected_invocations = 10 + 3 + 1
         actual_invocations = (
             CI_TEXT.count("bash scripts/install-native-link-dependencies.sh")
             + RELEASE_TEXT.count("bash scripts/install-native-link-dependencies.sh")
