@@ -403,10 +403,16 @@ jobs:
       - name: Exercise real-daemon Threads journeys
         run: cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock --test threads_identity_invariants --test threads_protected_intake --test threads_terminal_recovery --no-fail-fast
 
+  # The Windows Rust legs run in the merge queue and on main, not on pull
+  # requests. On 2026-12-06 they used about 1,000 runner minutes on pull
+  # requests alone while the organization sat at its concurrent-job ceiling,
+  # and every queue entry already reruns them on the exact commit that lands.
+  # `PR gate` requires all three whenever Rust changed outside a pull request,
+  # so a skipped Windows leg cannot admit a merge.
   rust-test-windows:
     name: Rust tests (Windows, ${{ matrix.shard }})
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     # Keep the two build profiles in separate required jobs so feature
     # evidence cannot be cancelled after the workspace consumes its budget.
@@ -464,7 +470,7 @@ jobs:
   relay-test-windows:
     name: Relay tests (Windows)
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     # Separate package coverage preserves the real idle-expiry contract without
     # competing with workspace compilation and CLI integrations for one budget.
@@ -488,7 +494,7 @@ jobs:
   threads-test-windows:
     name: Threads daemon tests (Windows)
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -1130,6 +1136,8 @@ jobs:
           required_jobs = ["changes", "policy-guard", "automations-protocol-bundle", "automations-authority-profile-bundle"]
           if jobs["changes"]["outputs"].get("rust") == "true":
               required_jobs.extend(["native-audit-linux", "rust-test-linux"])
+              if os.environ["GITHUB_EVENT_NAME"] != "pull_request":
+                  required_jobs.extend(["rust-test-windows", "relay-test-windows", "threads-test-windows"])
           if os.environ["GITHUB_EVENT_NAME"] == "push":
               required_jobs.append("npm-onboarding-main")
           elif jobs["changes"]["outputs"].get("npm_packaging") == "true":

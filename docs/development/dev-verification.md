@@ -122,8 +122,12 @@ suites require maintained Python 3.11+ as documented by the Cloud setup scripts.
 The following are explicitly reported as CI-only; local tier success does not
 prove their results:
 
-- Other OS runners: Linux/Windows workspace and Threads jobs, macOS feature
-  jobs, and the post-merge macOS workspace job. Full runs only its host suites.
+- Other OS runners: Linux workspace and Threads jobs, macOS feature jobs, the
+  Windows workspace, relay and Threads jobs, and the post-merge macOS workspace
+  job. Full runs only its host suites.
+- The Windows Rust jobs do not run on a pull request. They first run when the
+  merge queue builds the entry, so a green pull request does not prove Windows.
+  A Windows failure removes the entry from the queue; fix it and requeue.
 - Required exact-commit Automations protocol and authority bundle generation,
   digest verification, and artifact upload. Their unit tests are in Policy guard;
   unit tests do not prove artifact delivery.
