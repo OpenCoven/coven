@@ -2040,4 +2040,376 @@ mod pair_outcomes {
         );
         assert_eq!(durable(&home), settled("succeeded"));
     }
+
+    mod role_catalog {
+        use super::*;
+
+        const ROLE: &str = "coven.psyche.role-catalog.v1";
+        const RESULT: &str = "psyche.automation.role-catalog-result.v1";
+        const CATALOG: &str =
+            "sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e";
+
+        fn advertised(restriction: &str) -> Value {
+            json!({
+                "catalogDigest": CATALOG,
+                "workers": [
+                    {"role": "digest", "id": "worker:digest",
+                     "executableDigest": format!("sha256:{}", "1".repeat(64)),
+                     "familiarRestriction": restriction},
+                    {"role": "verifier", "id": "worker:verifier",
+                     "executableDigest": format!("sha256:{}", "2".repeat(64)),
+                     "familiarRestriction": restriction}
+                ]
+            })
+        }
+
+        fn request() -> Value {
+            json!({"profile": ROLE, "operation": "sha256-then-verify", "text": "public", "catalogDigest": CATALOG})
+        }
+
+        fn setup(restrictions: Option<Value>) -> (Home, tempfile::TempDir) {
+            let home = Home::new();
+            home.register("register:pair:1");
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(project.path().join(INPUT), "public").unwrap();
+            let mut definition = digest_definition(project.path(), "ACTIVE");
+            definition["authority"]["psycheRequest"] = request();
+            if let Some(restrictions) = restrictions {
+                definition["authority"]["psycheFamiliarRestrictions"] = restrictions;
+            }
+            submit_definition(&home, definition);
+            (home, project)
+        }
+
+        fn declared() -> Option<Value> {
+            Some(json!({"digest": "unrestricted", "verifier": "unrestricted"}))
+        }
+
+        /// The installed Psyche advertising its owner's enrollment, which names a
+        /// restriction Coven must not copy.
+        fn host(home: &Path, packet: &Value, mode: HostOperation) -> Result<Value> {
+            if let HostOperation::NegotiatePair(profile) = mode {
+                assert_eq!(profile, ROLE);
+                return Ok(json!({
+                    "workerEnrollment": advertised("owner-advertised"),
+                    "supportedCatalogs": [CATALOG]
+                }));
+            }
+            role_host(home, packet, mode)
+        }
+
+        fn role_host(home: &Path, packet: &Value, mode: HostOperation) -> Result<Value> {
+            let file = home.join("observed");
+            match mode {
+                HostOperation::Adopt(conn, delivery_started) => {
+                    let permit =
+                        recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                    recovery::deliver_issued(
+                        conn,
+                        home,
+                        packet,
+                        &permit,
+                        delivery_started,
+                        || {
+                            let _entry = std::fs::File::create_new(&file)?;
+                            std::fs::write(&file, serde_json::to_vec(&role_aggregate(packet))?)?;
+                            Ok(())
+                        },
+                    )?;
+                }
+                HostOperation::Lookup | HostOperation::Inspect => {}
+                _ => panic!("a role-catalog dispatch reached another host operation"),
+            }
+            let result: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            if matches!(mode, HostOperation::Inspect) {
+                return Ok(json!({"result": result, "receiptId": null}));
+            }
+            Ok(result)
+        }
+
+        /// Catalog v1's admitted set for the signed enrollment, written out from
+        /// Psyche's pins independently of the producer.
+        fn admitted(invocation: &Value) -> String {
+            let id = |index: usize| invocation["workerEnrollment"]["workers"][index]["id"].clone();
+            digest(&json!({
+                "schema_version": "psyche.experimental.role_assignment.v1",
+                "catalog_digest": CATALOG,
+                "assignments": [
+                    {"role": "digest", "role_version": 1,
+                     "role_digest": "sha256:6028e104728f4943b004dc188c2aedee94fceb7172549c15b9c752cfcb4bf14a",
+                     "enrollment": id(0),
+                     "effective_grant": {"capabilities": ["analysis.read"], "scope": "signed_input_read"}},
+                    {"role": "verifier", "role_version": 1,
+                     "role_digest": "sha256:0bfd6d8eb3745125129d2ef983a9eae9b025c3327802e5207cf6433017ebab32",
+                     "enrollment": id(1),
+                     "effective_grant": {"capabilities": [], "scope": "none"}}
+                ]
+            }))
+            .unwrap()
+        }
+
+        fn lanes(invocation: &Value) -> [Value; 2] {
+            let enrollment = |index: usize| {
+                let worker = &invocation["workerEnrollment"]["workers"][index];
+                json!({"id": worker["id"], "executableDigest": worker["executableDigest"]})
+            };
+            [
+                json!({
+                    "role": "digest", "enrollment": enrollment(0),
+                    "capabilities": ["analysis.read"],
+                    "scopes": [{"kind": "filesystem", "root": "project", "path": INPUT, "access": "read", "recursive": false}]
+                }),
+                json!({"role": "verifier", "enrollment": enrollment(1), "capabilities": [], "scopes": []}),
+            ]
+        }
+
+        /// What an honest installed Psyche retains for a role-catalog packet.
+        fn role_aggregate(packet: &Value) -> Value {
+            let invocation = &packet["invocation"];
+            let observed = sha(packet["request"]["text"].as_str().unwrap());
+            let lanes = lanes(invocation);
+            let admitted = admitted(invocation);
+            let assignment = |index: usize, dependency: Option<&str>| {
+                digest(&json!({
+                    "profile": ROLE,
+                    "executionId": EXECUTION,
+                    "producerInstance": invocation["producerInstance"],
+                    "attemptId": invocation["attemptId"],
+                    "invocationKey": invocation["invocationKey"],
+                    "requestDigest": invocation["requestDigest"],
+                    "bindingDigest": invocation["bindingDigest"],
+                    "invocationDigest": invocation["integrity"]["value"],
+                    "worker": lanes[index],
+                    "dependency": dependency,
+                    "catalogDigest": CATALOG,
+                    "admittedDigest": admitted
+                }))
+                .unwrap()
+            };
+            let entry = |fill: &str| format!("sha256:{}", fill.repeat(64));
+            let first = json!({
+                "role": "digest", "assignmentDigest": assignment(0, None),
+                "outputDigest": observed, "entryDigest": entry("a")
+            });
+            let second = json!({
+                "role": "verifier",
+                "assignmentDigest": assignment(1, Some(&digest(&first).unwrap())),
+                "outputDigest": observed, "predecessorDigest": observed, "entryDigest": entry("b")
+            });
+            json!({
+                "profile": RESULT,
+                "producerInstance": invocation["producerInstance"],
+                "invocationKey": invocation["invocationKey"],
+                "attemptId": invocation["attemptId"],
+                "requestDigest": invocation["requestDigest"],
+                "executionId": EXECUTION,
+                "outputDigest": observed,
+                "catalogDigest": CATALOG,
+                "admittedDigest": admitted,
+                "workers": [first, second]
+            })
+        }
+
+        #[test]
+        fn coven_signs_the_declared_enrollment_and_settles_a_recomputed_result() {
+            let (home, _project) = setup(declared());
+            let run_command = |cmd| run(cmd, &home.conn, home.path(), host);
+            let initial = run_command(dispatch(ROLE)).unwrap();
+            let (packet, result) = (&initial["packet"], &initial["result"]);
+            let invocation = &packet["invocation"];
+            assert_eq!(invocation["profile"], ROLE);
+            assert_eq!(packet["request"], request());
+            assert_eq!(invocation["requestDigest"], digest(&request()).unwrap());
+            // The owner's advertised workers, with the definition's restriction.
+            assert_eq!(invocation["workerEnrollment"], advertised("unrestricted"));
+            let [first, second] = lanes(invocation);
+            let descriptor = json!({
+                "profile": ROLE, "runtime": "psyche", "operation": "sha256-then-verify",
+                "maxTextBytes": 4096, "catalogDigest": CATALOG, "workers": [first, second]
+            });
+            let runtime = &packet["executionBinding"]["runtime"];
+            assert_eq!(runtime["descriptorVersion"], "role-catalog.1");
+            assert_eq!(
+                runtime["descriptorDigest"]["value"],
+                digest(&descriptor).unwrap()[7..]
+            );
+            assert_eq!(*result, role_aggregate(packet));
+
+            let receipt = run_command(settle(ROLE, result)).unwrap();
+            assert_eq!(
+                receipt["baseReceipt"]["outcome"],
+                json!({"disposition": "succeeded", "recoveryDisposition": "not_required"})
+            );
+            assert_eq!(durable(&home), settled("succeeded"));
+        }
+
+        fn forged(change: Forge) -> impl Fn(&Path, &Value, HostOperation) -> Result<Value> {
+            move |home, packet, mode| {
+                let mut response = host(home, packet, mode)?;
+                match mode {
+                    HostOperation::Inspect => change(&mut response["result"]),
+                    HostOperation::Adopt(..) | HostOperation::Lookup => change(&mut response),
+                    _ => {}
+                }
+                Ok(response)
+            }
+        }
+
+        #[test]
+        fn a_result_that_differs_from_coven_s_recomputation_never_settles() {
+            let cases: [(&str, Forge); 9] = [
+                ("another admitted set", |r| {
+                    r["admittedDigest"] = json!(format!("sha256:{}", "c".repeat(64)))
+                }),
+                ("another catalog", |r| {
+                    r["catalogDigest"] = json!(format!("sha256:{}", "c".repeat(64)))
+                }),
+                ("no admitted set", |r| {
+                    r.as_object_mut().unwrap().remove("admittedDigest");
+                }),
+                ("no catalog", |r| {
+                    r.as_object_mut().unwrap().remove("catalogDigest");
+                }),
+                ("the two-lane result profile", |r| {
+                    r["profile"] = json!("psyche.automation.two-lane-result.v1")
+                }),
+                ("an outcome", |r| r["outcome"] = json!("succeeded")),
+                ("a failed dependency", |r| {
+                    r["failedDependency"] = json!({"role": "verifier"})
+                }),
+                ("another digest assignment", |r| {
+                    r["workers"][0]["assignmentDigest"] =
+                        json!(format!("sha256:{}", "d".repeat(64)))
+                }),
+                ("a dropped verifier", |r| {
+                    r["workers"].as_array_mut().unwrap().pop();
+                }),
+            ];
+            for (name, change) in cases {
+                let (home, _project) = setup(declared());
+                let host = forged(change);
+                for _ in 0..2 {
+                    assert_code(
+                        run(dispatch(ROLE), &home.conn, home.path(), &host).unwrap_err(),
+                        ErrorCode::AdoptionReplayMismatch,
+                    );
+                }
+                let packet = required_packet(&home.conn, KEY).unwrap();
+                let mut result = role_aggregate(&packet);
+                change(&mut result);
+                assert_code(
+                    run(settle(ROLE, &result), &home.conn, home.path(), &host).unwrap_err(),
+                    ErrorCode::AdoptionReplayMismatch,
+                );
+                assert_eq!(durable(&home), live(), "{name}");
+                no_receipt(&home);
+            }
+        }
+
+        #[test]
+        fn an_undeclared_restriction_is_never_signed_and_no_result_settles() {
+            let (home, _project) = setup(None);
+            for _ in 0..2 {
+                assert_code(
+                    run(dispatch(ROLE), &home.conn, home.path(), host).unwrap_err(),
+                    ErrorCode::AdoptionReplayMismatch,
+                );
+            }
+            let packet = required_packet(&home.conn, KEY).unwrap();
+            for worker in packet["invocation"]["workerEnrollment"]["workers"]
+                .as_array()
+                .unwrap()
+            {
+                assert!(worker.get("familiarRestriction").is_none(), "{worker}");
+            }
+            // Even a result Psyche could only have made by admitting the enrollment
+            // anyway is refused: without the admitted restriction there is no admitted set.
+            assert_code(
+                run(
+                    settle(ROLE, &role_aggregate(&packet)),
+                    &home.conn,
+                    home.path(),
+                    host,
+                )
+                .unwrap_err(),
+                ErrorCode::AdoptionReplayMismatch,
+            );
+            assert_eq!(durable(&home), live());
+            no_receipt(&home);
+        }
+
+        #[test]
+        fn a_host_without_a_catalog_v1_role_enrollment_is_refused_before_any_attempt() {
+            let adverts = [
+                json!({"workerEnrollment": advertised("unrestricted")}),
+                json!({"workerEnrollment": advertised("unrestricted"), "supportedCatalogs": []}),
+                json!({"workerEnrollment": enrollment(), "supportedCatalogs": [CATALOG]}),
+                json!({"workerEnrollment": {"catalogDigest": format!("sha256:{}", "c".repeat(64)), "workers": advertised("unrestricted")["workers"]}, "supportedCatalogs": [CATALOG]}),
+            ];
+            for advert in adverts {
+                let (home, _project) = setup(declared());
+                let refusing = |_: &Path, _: &Value, mode: HostOperation| -> Result<Value> {
+                    match mode {
+                        HostOperation::NegotiatePair(_) => Ok(advert.clone()),
+                        _ => panic!("no attempt may reach the host"),
+                    }
+                };
+                assert_code(
+                    run(dispatch(ROLE), &home.conn, home.path(), refusing).unwrap_err(),
+                    ErrorCode::CapabilityUnsupported,
+                );
+                let attempts: i64 = home
+                    .conn
+                    .query_row("SELECT count(*) FROM automation_attempts", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(attempts, 0, "{advert}");
+            }
+        }
+
+        #[test]
+        fn a_two_lane_result_never_carries_the_role_catalog_commitments() {
+            fn catalogued(result: &mut Value) {
+                result["catalogDigest"] = json!(CATALOG);
+            }
+            fn admitted_only(result: &mut Value) {
+                result["admittedDigest"] = json!(format!("sha256:{}", "c".repeat(64)));
+            }
+            for change in [catalogued as Forge, admitted_only] {
+                let (home, _project) = super::setup(pair_request(ORIGINAL, None));
+                let host = forging_host(change);
+                assert_code(
+                    run(dispatch(ORIGINAL), &home.conn, home.path(), &host).unwrap_err(),
+                    ErrorCode::AdoptionReplayMismatch,
+                );
+                assert_eq!(durable(&home), live());
+                no_receipt(&home);
+            }
+        }
+
+        #[test]
+        fn only_a_role_catalog_definition_declares_catalog_v1_restrictions() {
+            for (request, restrictions) in [
+                (pair_request(ORIGINAL, None), declared().unwrap()),
+                (request(), json!({"reviewer": "unrestricted"})),
+                (request(), json!({})),
+                (request(), json!({"digest": ""})),
+                (request(), json!({"digest": "un restricted"})),
+            ] {
+                let home = Home::new();
+                let project = tempfile::tempdir().unwrap();
+                let mut definition = digest_definition(project.path(), "ACTIVE");
+                definition["authority"]["psycheRequest"] = request;
+                definition["authority"]["psycheFamiliarRestrictions"] = restrictions.clone();
+                let (_, refused) = route_action_with_authority(
+                    json!({"action": "coven.automations.definition.create.v1", "definition": definition, "adoptionKey": "setup:digest:1"}),
+                    &home.conn,
+                    &NoopSessionRuntime,
+                    CommandAuthority::OwnerLocal,
+                );
+                assert!(!refused.accepted, "{restrictions}");
+            }
+        }
+    }
 }
