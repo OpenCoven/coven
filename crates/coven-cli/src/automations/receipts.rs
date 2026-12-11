@@ -254,7 +254,17 @@ pub(super) fn build_psyche_receipt(
     familiar_id: &str,
     at: DateTime<Utc>,
     result: &serde_json::Value,
+    verifier_failed: bool,
 ) -> Result<AutomationReceipt> {
+    // The one terminal failure names no failure class, as for every authenticated
+    // runtime-reported failure. The verifier step carries the cause.
+    let partial_failures = verifier_failed
+        .then(|| {
+            serde_json::from_value(serde_json::json!([
+                {"step": "verifier", "reason": "expectation_mismatch", "recovered": false}
+            ]))
+        })
+        .transpose()?;
     build_authority_receipt(
         receipt_id,
         binding,
@@ -275,10 +285,14 @@ pub(super) fn build_psyche_receipt(
             }),
             delivery_digest: None,
             outcome: ReceiptOutcome {
-                disposition: TerminalOutcome::Succeeded,
+                disposition: if verifier_failed {
+                    TerminalOutcome::Failed
+                } else {
+                    TerminalOutcome::Succeeded
+                },
                 failure_class: None,
                 detail: None,
-                partial_failures: None,
+                partial_failures,
                 recovery_disposition: Some(ReceiptRecoveryDisposition::NotRequired),
             },
             privacy: ReceiptPrivacy {

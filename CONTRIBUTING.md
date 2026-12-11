@@ -31,8 +31,12 @@ for the claim registry and worktree workflow layered on top of this guide.
   does not come from rustup (Homebrew's, for example) ignores the pin, so put
   `~/.cargo/bin` ahead of it on `PATH`.
 - Git
-- Node.js 18+ and `pnpm` for package/plugin work (CI and releases run the
-  exact version in `.node-version`)
+- For package/plugin work: the exact Node.js version in `.node-version`, which
+  CI, releases and the verifier all use. `packages/channels` uses `npm`.
+  `packages/openclaw-coven` uses the exact `pnpm` version in its
+  `packageManager` field; CI activates it with
+  `corepack prepare pnpm@<version> --activate`. There is no root npm package,
+  so package commands run inside the package directory.
 - A supported harness CLI for manual smoke tests, usually Codex or Claude Code
 
 ## Contributor First 10 Minutes
@@ -132,7 +136,7 @@ Before allocating a task checkout, fetch current main, inspect `coven claim stat
 2. Use one feature branch/worktree per change.
 3. Keep Rust runtime changes separate from package/plugin documentation where possible.
 4. Re-run `cargo fmt`, `cargo clippy`, and `cargo test` before opening a PR.
-5. If you touch `packages/openclaw-coven`, also run that package's TypeScript tests/checks once a package manager workflow is present.
+5. If you touch `packages/channels` or `packages/openclaw-coven`, `bash scripts/dev-verify.sh --pr` selects that package from your changed paths and runs its install, build and tests; add `--plan` to see the commands first. The [verification contract](docs/development/dev-verification.md) is the source of those commands. To run them by hand, work inside the package directory: `npm ci`, `npm run build` and `npm test` in `packages/channels`; `pnpm install --frozen-lockfile --ignore-scripts`, `pnpm run build` and `pnpm test` in `packages/openclaw-coven`.
 
 ## Architecture Rules
 

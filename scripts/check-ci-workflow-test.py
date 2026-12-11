@@ -7,6 +7,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
 
@@ -14,11 +15,24 @@ CI_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflo
 RELEASE_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-npm.yml'
 RELEASE_GITHUB_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-github.yml'
 RELEASE_STRESS_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-stress.yml'
+DEPENDABOT_AUTO_MERGE_WORKFLOW = CI_WORKFLOW.parent / 'dependabot-auto-merge.yml'
 CACHE_SHA = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-SETUP_NODE_SHA = "949feb2413d6458794dcd2491c4babbbce0c15c1"
+SETUP_NODE_SHA = "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
 CI_TEXT = CI_WORKFLOW.read_text(encoding='utf-8')
 RELEASE_TEXT = RELEASE_WORKFLOW.read_text(encoding='utf-8')
 RELEASE_GITHUB_TEXT = RELEASE_GITHUB_WORKFLOW.read_text(encoding='utf-8')
+DEPENDABOT_AUTO_MERGE_TEXT = DEPENDABOT_AUTO_MERGE_WORKFLOW.read_text(encoding='utf-8')
+
+
+def workflow_code(text: str) -> str:
+    """Return workflow text without its whole-line comments.
+
+    A comment may name an event or command to explain why the workflow avoids
+    it. Only the remaining lines can configure a trigger or run anything.
+    """
+    return ''.join(
+        line for line in text.splitlines(keepends=True) if not line.lstrip().startswith('#')
+    )
 
 
 def ci_job_block(job: str) -> str:
@@ -999,6 +1013,115 @@ class CheckCiWorkflowTests(unittest.TestCase):
             "concurrency:\n  group: release-npm-${{ github.ref }}\n  cancel-in-progress: false",
             RELEASE_TEXT,
         )
+
+    def test_no_workflow_uses_the_blocked_pull_request_target_trigger(self) -> None:
+        # GitHub's default Actions policy blocks pull_request_target in public
+        # repositories. A workflow that names the event fails at startup on
+        # every pull request, before any job or `if:` is evaluated (#1911).
+        for path in sorted(CI_WORKFLOW.parent.glob('*.y*ml')):
+            with self.subTest(workflow=path.name):
+                self.assertNotIn('pull_request_target', workflow_code(path.read_text(encoding='utf-8')))
+        self.assertIn("\non: pull_request\n", DEPENDABOT_AUTO_MERGE_TEXT)
+
+    def test_dependabot_auto_merge_stays_limited_to_open_security_alerts(self) -> None:
+        code = workflow_code(DEPENDABOT_AUTO_MERGE_TEXT)
+        self.assertIn("\npermissions:\n  contents: write\n  pull-requests: write\n\njobs:\n", code)
+        self.assertEqual(code.count('permissions:'), 1)
+        self.assertIn(
+            "\n  auto-merge:\n    runs-on: ubuntu-latest\n    if: ${{ github.actor == 'dependabot[bot]' }}\n",
+            code,
+        )
+        self.assertIn(
+            "      - name: Enable auto-merge for security updates\n"
+            "        if: ${{ steps.meta.outputs.ghsa-id != '' && steps.meta.outputs.alert-state == 'OPEN' }}\n"
+            "        run: gh pr merge --auto --squash \"$PR_URL\"\n",
+            code,
+        )
+        self.assertEqual(code.count('gh pr merge'), 1)
+        self.assertIn("          alert-lookup: true\n", code)
+        # The job must never bring pull-request content into the workspace.
+        self.assertEqual(re.findall(r"(?m)^\s+uses: (\S+)", code), [
+            'dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98',
+        ])
+        self.assertNotRegex(code, r"git (fetch|clone|checkout)|gh pr checkout")
+
+    def test_dependabot_auto_merge_guard_gates_the_action(self) -> None:
+        # Under pull_request the workflow file comes from the pull request, so
+        # the guard has to run before the only third-party action, and the
+        # action has to require the guard's positive result.
+        code = workflow_code(DEPENDABOT_AUTO_MERGE_TEXT)
+        steps = re.findall(r"(?m)^      - name: (.+)$", code)
+        self.assertEqual(steps, [
+            'Stop if the pull request changes this workflow',
+            'Fetch Dependabot security metadata',
+            'Enable auto-merge for security updates',
+        ])
+        self.assertIn(
+            "      - name: Fetch Dependabot security metadata\n"
+            "        id: meta\n"
+            "        if: ${{ steps.guard.outputs.workflow-unchanged == 'true' }}\n"
+            "        uses: dependabot/fetch-metadata@",
+            code,
+        )
+        self.assertIn(
+            "          WORKFLOW_PATH: .github/workflows/dependabot-auto-merge.yml\n",
+            code,
+        )
+        self.assertTrue(DEPENDABOT_AUTO_MERGE_WORKFLOW.as_posix().endswith(
+            '.github/workflows/dependabot-auto-merge.yml'))
+
+    def test_dependabot_auto_merge_guard_fails_closed(self) -> None:
+        guard = DEPENDABOT_AUTO_MERGE_TEXT.split("        id: guard\n        run: |\n", 1)[1].split("        env:\n", 1)[0]
+        script = textwrap.dedent(guard)
+        workflow = '.github/workflows/dependabot-auto-merge.yml'
+        unchanged = 'workflow-unchanged=true\n'
+        many = [f'crates/file-{index}.rs' for index in range(2999)]
+        cases = [
+            ('ordinary update', ['Cargo.lock', 'Cargo.toml'], 0, unchanged),
+            ('another workflow', ['.github/workflows/ci.yml'], 0, unchanged),
+            ('near-miss paths', [f'docs/{workflow}', f'{workflow}.bak'], 0, unchanged),
+            ('largest complete list', many, 0, unchanged),
+            ('this workflow', ['.github/workflows/ci.yml', workflow], 0, ''),
+            ('this workflow last', many[:-1] + [workflow], 0, ''),
+            ('files request fails', None, 1, ''),
+            ('empty list', [], 1, ''),
+            ('truncated list', many + ['crates/file-2999.rs'], 1, ''),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            stub = root / 'bin' / 'gh'
+            stub.parent.mkdir()
+            stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf \'%s\\n\' "$*" > "$GH_CALL"\n'
+                '[ -f "$GH_FILES" ] || { echo "HTTP 500" >&2; exit 1; }\n'
+                'cat "$GH_FILES"\n',
+                encoding='utf-8',
+            )
+            stub.chmod(0o755)
+            for name, files, status, output in cases:
+                with self.subTest(case=name):
+                    listing = root / 'files'
+                    listing.unlink(missing_ok=True)
+                    if files is not None:
+                        listing.write_text(''.join(f'{path}\n' for path in files), encoding='utf-8')
+                    github_output = root / 'output'
+                    github_output.write_text('', encoding='utf-8')
+                    result = subprocess.run(
+                        ['bash', '-c', script], capture_output=True, text=True,
+                        env={
+                            'PATH': f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+                            'GH_FILES': str(listing), 'GH_CALL': str(root / 'call'),
+                            'GITHUB_OUTPUT': str(github_output), 'GH_TOKEN': 'unused',
+                            'REPO': 'OpenCoven/coven', 'PR_NUMBER': '1911', 'WORKFLOW_PATH': workflow,
+                        },
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual(github_output.read_text(encoding='utf-8'), output)
+                    self.assertIn(
+                        'repos/OpenCoven/coven/pulls/1911/files',
+                        (root / 'call').read_text(encoding='utf-8'),
+                    )
 
 
 if __name__ == '__main__':

@@ -158,6 +158,15 @@ const RESET_FEATURES: &[ResetFeature] = &[
             "Does not alter Grok Build configuration, login, XAI_API_KEY, or provider account.",
     },
     ResetFeature {
+        name: "antigravity-cli",
+        display_name: "Antigravity CLI integration",
+        description: "The Coven-installed Antigravity CLI (`agy`) runtime adapter manifest.",
+        paths: &["adapters/agy.json"],
+        sensitivity: Sensitivity::Sensitive,
+        warning:
+            "Does not alter Antigravity CLI configuration, login, conversations, or Google account state.",
+    },
+    ResetFeature {
         name: "gemini",
         display_name: "Gemini CLI integration",
         description: "A Coven-local Gemini CLI adapter record, when one was installed.",
@@ -1579,6 +1588,7 @@ mod tests {
                 "hermes",
                 "opencode",
                 "grok-build",
+                "antigravity-cli",
                 "gemini",
                 "secrets",
                 "caches",

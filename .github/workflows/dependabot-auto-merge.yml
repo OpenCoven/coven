@@ -9,18 +9,29 @@ name: Dependabot auto-merge
 # That lookup is intentionally configured with a repository/App/PAT secret rather
 # than the default GITHUB_TOKEN, because GitHub's default token cannot read
 # Dependabot alerts. If the secret is not configured, this workflow fails closed
-# instead of falling back to broad version-update auto-merge.
+# instead of falling back to broad version-update auto-merge. The secret must be
+# stored as a Dependabot secret: a run that Dependabot triggers reads Dependabot
+# secrets and never Actions secrets.
 #
-# `pull_request_target` runs in the base-repo context so the token can enable
-# auto-merge (Dependabot PRs get a read-only token under `pull_request`). This
-# workflow never checks out or executes PR code — it only reads metadata and
-# calls the merge API — so the elevated trigger is safe here.
+# The trigger is `pull_request`. GitHub's default Actions policy has blocked
+# `pull_request_target` in public repositories since 2026-12-02, which failed
+# every run of this workflow at startup (#1911). A `pull_request` run that
+# Dependabot triggers gets a read-only token unless `permissions` raises it, so
+# the block below is what lets the job enable auto-merge. A pull request from a
+# fork keeps a read-only token and no secrets whatever this file declares.
+#
+# Under `pull_request` GitHub reads this file from the pull request's merge
+# commit, not from `main`. The job never checks out or runs repository code, so
+# the only pull-request content it can execute is this file. The first step
+# therefore stops the job for any pull request that changes this file: a
+# Dependabot bump of the action pinned below reaches a human before it runs with
+# the write token.
 #
 # `main` is not branch-protected, so auto-merge is not a hard CI gate: it merges
 # once the CI checks that are pending at enable-time succeed. If a strict
 # "CI must pass" guarantee is wanted later, add a required status check on main.
 
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
@@ -31,8 +42,32 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ github.actor == 'dependabot[bot]' }}
     steps:
+      - name: Stop if the pull request changes this workflow
+        id: guard
+        run: |
+          set -euo pipefail
+          files="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" --jq '.[].filename')"
+          count="$(grep -c . <<<"$files" || true)"
+          # The files API lists at most 3000 files. An empty or truncated list
+          # cannot show that this workflow is untouched, so it fails the job.
+          if [ "$count" -eq 0 ] || [ "$count" -ge 3000 ]; then
+            echo "::error::Cannot establish the changed files of this pull request (${count} listed)."
+            exit 1
+          fi
+          if grep -Fxq -- "$WORKFLOW_PATH" <<<"$files"; then
+            echo "::notice::This pull request changes ${WORKFLOW_PATH}. Auto-merge is left to a maintainer."
+            exit 0
+          fi
+          echo "workflow-unchanged=true" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          WORKFLOW_PATH: .github/workflows/dependabot-auto-merge.yml
+
       - name: Fetch Dependabot security metadata
         id: meta
+        if: ${{ steps.guard.outputs.workflow-unchanged == 'true' }}
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
         with:
           alert-lookup: true

@@ -89,7 +89,7 @@ pub(crate) struct TrustedAuthority<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
     now: DateTime<Utc>,
-    psyche_workers: Option<&'a super::contract::psyche::Workers>,
+    psyche_workers: Option<&'a super::contract::psyche::PairEnrollment>,
 }
 
 impl<'a> TrustedAuthority<'a> {
@@ -107,7 +107,7 @@ impl<'a> TrustedAuthority<'a> {
 
     pub(super) fn with_psyche_workers(
         mut self,
-        workers: Option<&'a super::contract::psyche::Workers>,
+        workers: Option<&'a super::contract::psyche::PairEnrollment>,
     ) -> Self {
         self.psyche_workers = workers;
         self
@@ -538,15 +538,10 @@ impl<'a> TrustedAuthority<'a> {
         binding: &Value,
         request: &super::contract::psyche::PsycheRequest,
     ) -> Result<Value> {
-        use super::contract::psyche::{PsycheRequest, PAIR_PROFILE, PROFILE};
         let base = &binding["base"];
-        let profile = match request {
-            PsycheRequest::Digest(_) => PROFILE,
-            PsycheRequest::Pair(_) => PAIR_PROFILE,
-            PsycheRequest::Protected(_) => {
-                anyhow::bail!("protected steps require their own owner approval protocol")
-            }
-        };
+        let profile = request
+            .dispatch_profile()
+            .context("protected steps require their own owner approval protocol")?;
         let mut invocation = json!({
             "profile": profile, "audience":"psyche.automation.v1",
             "producerInstance":binding["producer"]["instanceId"], "invocationKey":base["adoptionKey"],
@@ -554,7 +549,7 @@ impl<'a> TrustedAuthority<'a> {
             "requestDigest":super::contract::psyche::digest(&serde_json::to_value(request)?)?,
         });
         if let Some(workers) = self.psyche_workers {
-            invocation["workerEnrollment"] = json!(workers);
+            invocation["workerEnrollment"] = workers.signed();
         }
         for field in [
             "automationId",
@@ -772,7 +767,7 @@ impl AuthorityEnvelope {
     fn for_definition(
         definition: &RoutineDefinition,
         authority: &RoutineAuthority,
-        workers: Option<&super::contract::psyche::Workers>,
+        workers: Option<&super::contract::psyche::PairEnrollment>,
     ) -> std::result::Result<Self, String> {
         if let Some(request) = definition
             .authority
@@ -788,9 +783,10 @@ impl AuthorityEnvelope {
                         digest.operation.version(),
                         digest.operation.descriptor_digest(),
                     ),
-                    (PsycheRequest::Pair(_), Some(workers)) => {
-                        (psyche::PAIR_VERSION, workers.descriptor_digest())
-                    }
+                    (PsycheRequest::Pair(pair), Some(workers)) if workers.fits(pair.profile()) => (
+                        pair.descriptor_version(),
+                        workers.descriptor_digest(pair.profile()),
+                    ),
                     _ => return Err(
                         "Psyche pair execution requires a negotiated two-lane authority envelope"
                             .to_owned(),
@@ -799,7 +795,7 @@ impl AuthorityEnvelope {
             return Ok(Self {
                 descriptor_version,
                 digest,
-                capabilities: &["analysis.read"],
+                capabilities: psyche::PAIR_CAPABILITIES,
                 side_effect: json!("local_read"),
             });
         }

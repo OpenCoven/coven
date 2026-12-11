@@ -32,6 +32,20 @@ pub(crate) fn spawn_serialized(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
+/// Run a launch that does not go through [`Command::spawn`] under the same
+/// test-build spawn lock. A PTY pair is opened first and marked close-on-exec
+/// in later calls, so a child spawned on another thread in between inherits
+/// both ends unless opening the pair and spawning into it hold the lock
+/// (#1843).
+#[cfg(test)]
+#[allow(dead_code)] // Used by tests/setup_cli.rs, which compiles this module.
+pub(crate) fn launch_serialized<T>(launch: impl FnOnce() -> T) -> T {
+    let _spawning = TEST_SPAWN_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    launch()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchRequest {
     pub executable: PathBuf,
