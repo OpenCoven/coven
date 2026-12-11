@@ -11753,7 +11753,7 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         (
             deferred,
             window_recovery::settle_due_orphans(coven_home, &conn)?
-                + window_recovery::settle_due_quarantined(coven_home, &conn)?,
+                + window_recovery::settle_due_quarantined(coven_home, &conn),
         )
     };
     checkpoint(Phase::SchedulerReconcileReady);

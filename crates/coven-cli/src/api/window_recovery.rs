@@ -76,7 +76,7 @@ pub(super) fn missing_windows(
 // Candidate discovery only. Settlement must also check filesystem evidence,
 // validate both typed receipts and repeat the checks in its write transaction.
 fn audit_only_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTreeSet<String>> {
-    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Absent)?;
+    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Absent, None, None)?;
     crate::ward_audit_census::exclude_observed_artifacts(home, &mut candidates)?;
     Ok(candidates)
 }
@@ -94,9 +94,16 @@ enum ReplayCopy {
 /// kind (an untyped legacy one included), no apply intent and no reservation.
 /// A missing intent proves that no write started only after the durability
 /// marker (#1899 work item 2).
+///
+/// `only` restricts the query to one proposal. `due_by` (RFC 3339) drops
+/// windows whose opening records a deadline after it. That is a cheap
+/// prefilter: an opening whose deadline cannot be read stays a candidate, and
+/// settlement checks the deadline it derives from the receipt.
 fn post_marker_receipt_pairs(
     conn: &rusqlite::Connection,
     replay: ReplayCopy,
+    only: Option<&str>,
+    due_by: Option<&str>,
 ) -> Result<BTreeSet<String>> {
     let replay = match replay {
         ReplayCopy::Absent => {
@@ -124,9 +131,13 @@ fn post_marker_receipt_pairs(
                            AND x.id NOT IN (o.id,s.id))
            {replay}
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations
-                           WHERE instr(token,o.proposal_id)>0)",
+                           WHERE instr(token,o.proposal_id)>0)
+           AND (?1 IS NULL OR o.proposal_id=?1)
+           AND (?2 IS NULL OR CASE WHEN json_valid(o.detail)
+                THEN coalesce(julianday(json_extract(o.detail,'$.deadline'))<=julianday(?2),1)
+                ELSE 1 END)",
     ))?;
-    let ids = statement.query_map([], |row| row.get(0))?;
+    let ids = statement.query_map(rusqlite::params![only, due_by], |row| row.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -312,26 +323,48 @@ fn proven_window(
 /// | re-derives, replay still matches | held, for the owner restore path (#1900) | held |
 /// | re-derives, replay diverged | `evidence_diverged` | held (never replayed) |
 /// | re-derives, replay undetermined | held, retried | held |
-pub(super) fn settle_due_quarantined(home: &Path, conn: &rusqlite::Connection) -> Result<usize> {
-    if quarantined_candidates(home, conn)?.is_empty() {
-        return Ok(0);
-    }
-    crate::store::durable_transaction(conn, || {
-        let now = crate::threads_clock::now(home)?;
-        let mut completed = 0;
-        for id in quarantined_candidates(home, conn)? {
-            if settle_one_quarantined(home, conn, &id, now)? {
-                completed += 1;
-            }
+/// | re-derives, authority no longer proves out | held | held |
+///
+/// It never fails the scheduler pass. A window that cannot be decided, for
+/// any reason including an error, is held and logged, and the other windows
+/// and the rest of the pass go on.
+pub(super) fn settle_due_quarantined(home: &Path, conn: &rusqlite::Connection) -> usize {
+    let log = |what: &str, error: &anyhow::Error| {
+        crate::daemon::append_daemon_recovery_log(
+            home,
+            &format!("threads recovery: {what} held: {error:#}"),
+        );
+    };
+    let candidates = match crate::threads_clock::now(home)
+        .and_then(|now| Ok((now, quarantined_candidates(home, conn, now)?)))
+    {
+        Ok(found) => found,
+        Err(error) => {
+            log("quarantined windows", &error);
+            return 0;
         }
-        Ok(completed)
-    })
+    };
+    let (now, candidates) = candidates;
+    let mut completed = 0;
+    for id in candidates {
+        match settle_one_quarantined(home, conn, &id, now) {
+            Ok(true) => completed += 1,
+            Ok(false) => {}
+            Err(error) => log(&format!("quarantined window {id}"), &error),
+        }
+    }
+    completed
 }
 
-// Candidate discovery only: one inventory for the pass. Settlement repeats
-// the per-proposal observation and the receipt checks in its transaction.
-fn quarantined_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTreeSet<String>> {
-    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Any)?;
+// Candidate discovery only: one inventory for the pass, of due windows.
+// Settlement repeats every check for each window.
+fn quarantined_candidates(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    now: time::OffsetDateTime,
+) -> Result<BTreeSet<String>> {
+    let due_by = now.format(&time::format_description::well_known::Rfc3339)?;
+    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Any, None, Some(&due_by))?;
     if candidates.is_empty() {
         return Ok(candidates);
     }
@@ -354,15 +387,14 @@ fn quarantined_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BT
 struct DamagedArtifacts {
     /// At least one quarantined pending item exists.
     quarantined: bool,
-    /// The bytes of each quarantined pending item small enough to be the
-    /// staged envelope. Untrusted names are never read.
-    copies: Vec<Vec<u8>>,
+    /// Each quarantined pending item small enough to be the staged envelope.
+    /// Untrusted names are never read.
+    copies: Vec<PathBuf>,
 }
 
 /// Observed under the proposal store lock. `None` holds the window: an
 /// unattributed name anywhere, a pending item, a claim name (live, untrusted
-/// or quarantined), no quarantined or untrusted entry at all, or a read that
-/// failed.
+/// or quarantined), or no quarantined or untrusted entry at all.
 fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> {
     let Ok(proposal) = Uuid::parse_str(id) else {
         return Ok(None);
@@ -401,15 +433,11 @@ fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> 
                 }
                 let path = entry.path();
                 let metadata = fs::symlink_metadata(&path)?;
-                if !quarantine
-                    || !metadata.is_file()
-                    || metadata.len() > crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
+                if quarantine
+                    && metadata.is_file()
+                    && metadata.len() <= crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
                 {
-                    continue;
-                }
-                match fs::read(&path) {
-                    Ok(bytes) => copies.push(bytes),
-                    Err(_) => return Ok(None),
+                    copies.push(path);
                 }
             }
         }
@@ -420,17 +448,47 @@ fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> 
     })
 }
 
+// Decide outside the write transaction, which a held window never opens.
+// Only a close decides again under the transaction before it appends.
 fn settle_one_quarantined(
     home: &Path,
     conn: &rusqlite::Connection,
     id: &str,
     now: time::OffsetDateTime,
 ) -> Result<bool> {
-    let Some(window) = proven_window(conn, id, now)? else {
+    let Some(reason) = quarantine_close(home, conn, id, now)? else {
         return Ok(false);
     };
+    crate::store::durable_transaction(conn, || {
+        let Some(window) = proven_window(conn, id, now)? else {
+            return Ok(false);
+        };
+        if quarantine_close(home, conn, id, now)?.as_ref() != Some(&reason) {
+            return Ok(false);
+        }
+        // Appending a terminal also releases the bound replay copy. The
+        // quarantined and untrusted files stay.
+        append_recovery_close(conn, id, &window, reason.clone(), now)?;
+        Ok(true)
+    })
+}
+
+/// The close option A allows for a damaged window now, if any.
+fn quarantine_close(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<Option<coven_threads_core::WindowCloseReason>> {
+    let due_by = now.format(&time::format_description::well_known::Rfc3339)?;
+    if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), Some(&due_by))?.contains(id) {
+        return Ok(None);
+    }
+    let Some(window) = proven_window(conn, id, now)? else {
+        return Ok(None);
+    };
     let Some(damaged) = damaged_artifacts(home, id)? else {
-        return Ok(false);
+        return Ok(None);
     };
     use rusqlite::OptionalExtension;
     let retained: Option<Vec<u8>> = conn
@@ -442,9 +500,22 @@ fn settle_one_quarantined(
             |row| row.get(0),
         )
         .optional()?;
+    // The bound copy first, then each quarantined item, read one at a time.
+    // A quarantined item proves out only while the bound record exists, so
+    // without it an intact item is unprovable and holds.
     let mut evidence = None;
-    for body in retained.iter().chain(damaged.copies.iter()) {
-        match bound_replay_document(conn, id, &window.replay_digest, body)? {
+    let mut bodies = retained.into_iter().map(Ok).chain(
+        damaged
+            .copies
+            .iter()
+            .map(|path| fs::read(path).map_err(anyhow::Error::from)),
+    );
+    for body in bodies.by_ref() {
+        // An unreadable quarantined item is not proof of absence.
+        let Ok(body) = body else {
+            return Ok(None);
+        };
+        match bound_replay_document(conn, id, &window.replay_digest, &body)? {
             BoundCopy::Usable(document) => {
                 evidence = Some(document);
                 break;
@@ -452,24 +523,19 @@ fn settle_one_quarantined(
             BoundCopy::NotEvidence => {}
             // The bytes are the staged body, but its authority no longer
             // proves out against the receipts. That is not a proven absence.
-            BoundCopy::Unprovable => return Ok(false),
+            BoundCopy::Unprovable => return Ok(None),
         }
     }
-    let reason = match evidence {
-        None => coven_threads_core::WindowCloseReason::RevalidationFailed,
+    Ok(match evidence {
+        None => Some(coven_threads_core::WindowCloseReason::RevalidationFailed),
         // Evidence exists for a window that kept only untrusted names: those
         // are never replayed, so nothing here may decide it.
-        Some(_) if !damaged.quarantined => return Ok(false),
+        Some(_) if !damaged.quarantined => None,
         Some(document) => match deadline_replay_matches(home, conn, &document, now)? {
-            Some(false) => coven_threads_core::WindowCloseReason::EvidenceDiverged,
-            Some(true) | None => return Ok(false),
+            Some(false) => Some(coven_threads_core::WindowCloseReason::EvidenceDiverged),
+            Some(true) | None => None,
         },
-    };
-    append_recovery_close(conn, id, &window, reason, now)?;
-    // The replay copy is budgeted retention for recovery, released with the
-    // terminal as every other close releases it. Damaged files stay.
-    conn.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [id])?;
-    Ok(true)
+    })
 }
 
 enum BoundCopy {
