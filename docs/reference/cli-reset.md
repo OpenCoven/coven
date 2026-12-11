@@ -5,6 +5,7 @@ read_when:
   - Recovering a familiar, project registry, GitHub integration, or session profile
 title: "coven reset"
 description: "Reference for coven reset: preview and recoverably reset selected COVEN_HOME state categories with explicit apply confirmation, local backups, JSON output, and no remote side effects."
+source_adjacent_reason: "Mirrors the reset feature registry implemented in reset.rs."
 ---
 
 # `coven reset`
@@ -52,6 +53,7 @@ coven reset --all --apply
 | `hermes` | Coven-local `adapters/hermes.json` | Sensitive | Does not alter Hermes Agent configuration, login, models, or provider credentials. |
 | `opencode` | Coven-local `adapters/opencode.json` | Sensitive | Does not alter OpenCode configuration, project files, login, or provider credentials. |
 | `grok-build` | Coven-local `adapters/grok.json` | Sensitive | Does not alter Grok Build configuration, login, `XAI_API_KEY`, or provider account. |
+| `antigravity-cli` | Coven-local `adapters/agy.json` | Sensitive | Does not alter Antigravity CLI configuration, login, conversations, or Google account state. |
 | `gemini` | Coven-local `adapters/gemini.json`, if present | Sensitive | Does not alter Gemini CLI configuration, login, MCP servers, or Google account state. |
 | `secrets` | Reserved `secrets/` references | Sensitive | Does not move the artifact key independently from encrypted session data. |
 | `caches` | `cache/`, `capabilities-cache.json` | Standard | Coven recreates local cache data only through normal use; reset performs no refresh. |
@@ -126,9 +128,9 @@ coven reset --feature projects --apply
 ### Runtime integration state
 
 Use these only for Coven-local adapter state. Each selector is independent, so
-debugging a Hermes, OpenCode, Grok Build, Gemini, Claude, or OpenClaw bridge
-record does not disturb the other runtime records. None of them changes the
-provider CLI, its login, or its configuration:
+debugging a Hermes, OpenCode, Grok Build, Antigravity CLI, Gemini, Claude, or
+OpenClaw bridge record does not disturb the other runtime records. None of them
+changes the provider CLI, its login, or its configuration:
 
 ```sh
 coven reset --feature github --apply

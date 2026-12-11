@@ -16,7 +16,7 @@ Coven should treat every harness as an adapter. The daemon ships a small bundled
 | --- | --- | --- |
 | Bundled compatibility default | Codex, Claude Code, GitHub Copilot CLI | Install the harness; no Coven recipe. |
 | Trusted opt-in recipe | Hermes 1.0.3, OpenCode 0.1.1 | Install the upstream CLI, then its named Coven recipe (for example, `coven adapter install hermes`). |
-| Experimental opt-in recipe | Grok Build 1.0.0 | Install the upstream CLI and recipe; the promotion checklist remains open. |
+| Experimental opt-in recipe | Grok Build 1.0.0, Antigravity CLI 0.1.0 | Install the upstream CLI and recipe; the promotion checklist remains open. |
 | Future adapter direction | Aider, Gemini, Cline, custom | No bundled or trusted-recipe claim. |
 
 The goal is a harness-neutral runtime:
@@ -147,6 +147,23 @@ adapters deserialize unchanged with everything off):
   native flags. Two forms: a single `--flag value` pair per policy (shown
   above), or an argv list per policy for boolean/multi-token permission flags:
   `{ "full_args": ["--allow-all"], "read_only_args": ["--deny-tool", "write"] }`.
+- `stream_protocol` (alias `streamProtocol`) names the wire format a stream
+  adapter speaks. Omit it for Claude-shaped `stream-json`. The only other
+  value is `agy-stream-json`, the Antigravity CLI's `event`-keyed protocol:
+  Coven translates it at the process pipes into the Claude-shaped frames every
+  stream consumer reads, and translates user turns the other way. It requires
+  `capabilities.stream`. A one-shot `coven run <id> --stream-json` passes the
+  prompt behind the adapter's `prompt_flag` when it declares one.
+- `effort_flag` (alias `effortFlag`) names the flag that takes a reasoning
+  effort level. `coven run --think` forwards `[flag, "high"]`, and
+  `--speed fast|balanced|thorough` forwards `low`, `medium`, or `high`. It
+  requires `capabilities.think` or `capabilities.speed`. The bundled Claude,
+  Copilot, and Coven Code adapters declare `--effort`; an adapter that
+  declares no effort flag gets no argument and a warning.
+- `models_command` (alias `modelsCommand`) lists the arguments that make the
+  executable print its available models, one `<id>` or `<id>  <label>` per
+  line (a tab, or two or more spaces, before the label). `coven adapter models <id>`
+  runs it and prints the result; see [Adapter commands](#adapter-commands).
 - `coven adapter list --json` includes the declared `capabilities` block for
   every bundled or manifest adapter, using the same field names as manifests.
 - `add_dir_flag` (alias `addDirFlag`) names the harness's native flag for
@@ -309,7 +326,18 @@ coven adapter list --json
 coven adapter doctor
 coven adapter doctor codex
 coven adapter doctor claude
+coven adapter models agy
+coven adapter models agy --json
 ```
+
+`coven adapter models <id>` asks the adapter's own CLI which models the
+signed-in account can use, each time it runs: nothing is cached or bundled, so
+the list is the harness's current answer. It works for an adapter that
+declares `models_command` (today the Antigravity CLI recipe). Other adapters
+report that they declare no model listing; pass a model id with
+`coven run <id> --model <model>` instead. If the CLI is not signed in, its own
+message is shown and the command exits non-zero. `--json` prints
+`{"harness": "<id>", "models": [{"id": "...", "label": "..."}]}`.
 
 `coven doctor` includes the same configured adapter set in its broader local runtime report.
 

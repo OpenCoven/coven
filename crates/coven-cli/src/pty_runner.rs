@@ -3873,7 +3873,7 @@ pub fn build_stream_harness_command_with_conversation(
         options,
     )?;
     let mut args = stream_passthrough_args(args, forward_stdin);
-    args.extend(["--".to_string(), prompt.to_string()]);
+    args.extend(crate::harness::stream_prompt_args(harness_id, prompt));
     let args = crate::harness::sanitize_argv_for_program(
         harness_id,
         crate::harness::HarnessLaunchMode::Stream,
@@ -4910,6 +4910,11 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     let mut harness_error: Option<String> = None;
     let mut budget_result = None;
     let mut completed_budget_queries = 0;
+    // A harness with its own stream protocol is translated line by line into
+    // the frames the rest of this function, and every consumer, reads.
+    let mut agy_translator = (crate::harness::declared_stream_protocol(harness_id)
+        == crate::harness::StreamProtocol::AgyStreamJson)
+        .then(crate::agy_stream::OutputTranslator::default);
     let mut post_exit_deadline = None;
     let mut post_exit_queued_messages = 0_usize;
     let post_exit_drain_timeout = native_post_exit_drain_timeout();
@@ -4984,18 +4989,28 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
 
             match message {
                 Ok(NativeStreamMessage::Line(line)) => {
-                    if normalize_native_stream_line(
-                        &line,
-                        harness_id,
-                        ledger_session_id,
-                        out,
-                        &mut harness_error,
-                        &mut budget_result,
-                        privacy,
-                        policy,
-                        &mut workspace_admitted,
-                    )? {
-                        completed_budget_queries += 1;
+                    let lines = match agy_translator.as_mut() {
+                        Some(translator) => translator
+                            .translate_line(&line)?
+                            .iter()
+                            .map(serde_json::Value::to_string)
+                            .collect(),
+                        None => vec![line],
+                    };
+                    for line in lines {
+                        if normalize_native_stream_line(
+                            &line,
+                            harness_id,
+                            ledger_session_id,
+                            out,
+                            &mut harness_error,
+                            &mut budget_result,
+                            privacy,
+                            policy,
+                            &mut workspace_admitted,
+                        )? {
+                            completed_budget_queries += 1;
+                        }
                     }
                 }
                 Ok(NativeStreamMessage::ReadError(error)) => {
@@ -5567,6 +5582,35 @@ pub(crate) fn spawn_piped_with_status_observer(
     wrap_stderr_as_stream_json: bool,
     status_observer: Option<PipedStatusObserver>,
 ) -> Result<PipedSession> {
+    spawn_piped_with_protocol(
+        command,
+        observer,
+        wrap_stderr_as_stream_json,
+        status_observer,
+        crate::harness::StreamProtocol::ClaudeStreamJson,
+    )
+}
+
+/// A long-lived stream session whose harness speaks `protocol`. Every caller
+/// reads and writes Claude-shaped stream-json; a harness with another
+/// protocol is translated here, at the pipes, so the observers and the input
+/// handle never see its native format.
+pub(crate) fn spawn_piped_stream_session(
+    command: &HarnessCommand,
+    observer: Option<DetachedPtyObserver>,
+    status_observer: Option<PipedStatusObserver>,
+    protocol: crate::harness::StreamProtocol,
+) -> Result<PipedSession> {
+    spawn_piped_with_protocol(command, observer, true, status_observer, protocol)
+}
+
+fn spawn_piped_with_protocol(
+    command: &HarnessCommand,
+    observer: Option<DetachedPtyObserver>,
+    wrap_stderr_as_stream_json: bool,
+    status_observer: Option<PipedStatusObserver>,
+    protocol: crate::harness::StreamProtocol,
+) -> Result<PipedSession> {
     use std::process::Command as StdCommand;
     use std::sync::{Arc, Mutex as StdMutex};
 
@@ -5667,7 +5711,13 @@ pub(crate) fn spawn_piped_with_status_observer(
                 }),
             )
         } else {
-            (Box::new(stdin), None)
+            let stdin: Box<dyn Write + Send> = match protocol {
+                crate::harness::StreamProtocol::ClaudeStreamJson => Box::new(stdin),
+                crate::harness::StreamProtocol::AgyStreamJson => {
+                    Box::new(crate::agy_stream::StdinTranslator::new(stdin))
+                }
+            };
+            (stdin, None)
         };
 
     // Share the on_output callback between the stdout and stderr drain
@@ -5766,7 +5816,21 @@ pub(crate) fn spawn_piped_with_status_observer(
     let stdout_callback = Arc::clone(&on_output_shared);
     let stdout_thread = thread::spawn(move || {
         let mut reader = stdout;
+        // Translate before either observer runs: turn tracking and the event
+        // log must agree on what the harness said.
+        let mut translator = (protocol == crate::harness::StreamProtocol::AgyStreamJson)
+            .then(crate::agy_stream::StdoutChunkTranslator::default);
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
+            let chunk = match translator.as_mut() {
+                Some(translator) => {
+                    let translated = translator.push(&chunk);
+                    if translated.is_empty() {
+                        return;
+                    }
+                    translated
+                }
+                None => chunk,
+            };
             if let Ok(mut status) = status_observer.lock() {
                 if let Some(callback) = status.as_mut() {
                     callback(PipedOutputSource::Stdout, &chunk);
@@ -11310,6 +11374,88 @@ exit 0
                 .collect();
             assert_eq!(bytes, expected);
         }
+        drop(process);
+        Ok(())
+    }
+
+    /// A stream session whose harness speaks agy's protocol: the caller
+    /// writes a Claude-shaped user line and reads Claude-shaped frames, while
+    /// the harness is given, and prints, its own event format.
+    #[cfg(unix)]
+    #[test]
+    fn piped_agy_stream_session_is_translated_in_both_directions() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let script = concat!(
+            "IFS= read -r line; printf '%s\\n' \"$line\" > stdin.txt; ",
+            "printf '%s\\n' ",
+            r#"'{"event":"init","conversation_id":"c1","init":{"cwd":"/p","tools":[],"permission_mode":"request-review"}}' "#,
+            r#"'{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}' "#,
+            r#"'{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"pong"}}' "#,
+            r#"'{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"pong","num_turns":1}}'"#,
+        );
+        let command = HarnessCommand::fixture(
+            "/bin/sh",
+            vec!["-c".to_string(), script.to_string()],
+            temp.path().to_path_buf(),
+        );
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_output = std::sync::Arc::clone(&output);
+        let status = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_status = std::sync::Arc::clone(&status);
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let observer = DetachedPtyObserver {
+            on_output: Box::new(move |chunk| observed_output.lock().unwrap().extend(chunk)),
+            on_exit: Box::new(move |result| {
+                let _ = exit_tx.send(result);
+            }),
+        };
+        let session = spawn_piped_stream_session(
+            &command,
+            Some(observer),
+            Some(Box::new(move |source, bytes| {
+                if source == PipedOutputSource::Stdout {
+                    observed_status.lock().unwrap().extend_from_slice(bytes);
+                }
+            })),
+            crate::harness::StreamProtocol::AgyStreamJson,
+        )?;
+        let process = session.activate(|mut input, process| {
+            input.write_all(
+                b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ping\"}]}}\n",
+            )?;
+            input.flush()?;
+            Ok(process)
+        })?;
+        // A hang guard only; the assertions below read what both drains joined.
+        let result = exit_rx.recv_timeout(Duration::from_secs(60))?;
+        assert_eq!(result.exit_code, Some(0));
+
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("stdin.txt"))?,
+            "{\"event\":\"user\",\"message\":{\"content\":\"ping\"}}\n",
+            "the harness must be given its own user envelope"
+        );
+        let types = |bytes: &[u8]| -> Vec<String> {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("each line is JSON")
+                        ["type"]
+                        .as_str()
+                        .unwrap_or("<no type>")
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            types(&output.lock().unwrap()),
+            ["system", "assistant", "result"]
+        );
+        assert_eq!(
+            types(&status.lock().unwrap()),
+            ["system", "assistant", "result"],
+            "turn tracking reads the same translated frames"
+        );
         drop(process);
         Ok(())
     }

@@ -441,7 +441,11 @@ fn finish(
                     && response["counts"].as_array().is_some_and(|counts| {
                         counts.len() == 2 && counts.iter().all(|v| v.as_u64().is_some())
                     })
-                    && super::Workers::parse(&response["workerEnrollment"]).is_ok()
+                    && if profile == super::ROLE_CATALOG_PROFILE {
+                        super::RoleCatalog::parse(&response["workerEnrollment"]).is_ok()
+                    } else {
+                        super::Workers::parse(&response["workerEnrollment"]).is_ok()
+                    }
             }
             _ => false,
         };

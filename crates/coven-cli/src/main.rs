@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod afs;
 mod afs_mount;
+mod agy_stream;
 mod api;
 mod api_health;
 mod api_response;
@@ -65,6 +66,7 @@ mod harness;
 /// Public at the crate root so every adapter entrypoint shares one contract
 /// vocabulary instead of re-declaring embedded runner details.
 pub mod harness_contract;
+mod harness_models;
 mod help;
 mod hub;
 mod main_session;
@@ -1779,6 +1781,15 @@ enum AdapterCommand {
         #[arg(help = "Adapter recipe to install")]
         adapter: String,
     },
+    #[command(
+        about = "List the models an adapter's CLI reports for the signed-in account (asks the CLI each time)"
+    )]
+    Models {
+        #[arg(help = "Adapter id to ask")]
+        adapter: String,
+        #[arg(long, help = "Print the model list as JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1899,7 +1910,7 @@ enum WardCommand {
         #[arg(
             long,
             value_name = "TYPE",
-            help = "Only rows with this event type (proposal_submitted, proposal_window_opened, proposal_approved, proposal_rejected, proposal_vetoed, ward_updated, memory_entry_admitted, principal_authorized_write, validation_verdict, compaction_ledger, apply_audit)"
+            help = "Only rows with this ward_audit event type (for example proposal_submitted, proposal_window_opened, proposal_approved or apply_audit; any coven-threads-core event tag)"
         )]
         event: Option<String>,
         #[arg(long, help = "Print the ledger as JSON (machine-readable)")]
@@ -4393,7 +4404,43 @@ fn run_adapter_command(command: AdapterCommand) -> Result<()> {
         AdapterCommand::List { json } => run_adapter_list(json),
         AdapterCommand::Doctor { adapter, json } => run_adapter_doctor(adapter.as_deref(), json),
         AdapterCommand::Install { adapter } => run_adapter_install(&adapter),
+        AdapterCommand::Models { adapter, json } => run_adapter_models(&adapter, json),
     }
+}
+
+fn run_adapter_models(adapter: &str, json: bool) -> Result<()> {
+    let Some((program, args)) = harness::models_command(adapter)? else {
+        if harness::configured_harnesses()?
+            .iter()
+            .any(|harness| harness.id == adapter)
+        {
+            anyhow::bail!(
+                "adapter `{adapter}` does not declare a model listing; pass a model id with \
+                 `coven run {adapter} --model <id>`"
+            );
+        }
+        anyhow::bail!("unknown adapter `{adapter}`; run `coven adapter list`");
+    };
+    let models = harness_models::list_models(&program, &args, harness_models::LIST_TIMEOUT)
+        .with_context(|| format!("listing models for adapter `{adapter}`"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "harness": adapter,
+                "models": models,
+            }))?
+        );
+        return Ok(());
+    }
+    let width = models.iter().map(|model| model.id.len()).max().unwrap_or(0);
+    for model in models {
+        match model.label {
+            Some(label) => println!("{:<width$}  {label}", model.id),
+            None => println!("{}", model.id),
+        }
+    }
+    Ok(())
 }
 
 fn run_adapter_list(json: bool) -> Result<()> {
@@ -6047,6 +6094,18 @@ fn run_session(
                 s.id, requested
             );
         }
+    }
+    if stream_json_input
+        && harness::declared_stream_protocol(&selected_harness.id)
+            != harness::StreamProtocol::ClaudeStreamJson
+    {
+        anyhow::bail!(
+            "harness `{}` cannot take --stream-json-input: its stream protocol is not Claude's \
+             stream-json, and Coven does not forward stdin turns to it yet. Run one prompt per \
+             `coven run {} --stream-json`.",
+            selected_harness.id,
+            selected_harness.id
+        );
     }
     if think && !harness::harness_supports_think(&selected_harness.id) {
         eprintln!(

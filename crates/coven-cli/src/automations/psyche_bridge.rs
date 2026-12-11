@@ -158,6 +158,17 @@ struct HostResult {
         deserialize_with = "super::contract::types::deserialize_non_null_option"
     )]
     failed_dependency: Option<Value>,
+    /// Commitments of the role-catalog profile. No other profile carries them.
+    #[serde(
+        default,
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    catalog_digest: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    admitted_digest: Option<String>,
 }
 
 fn rejection(code: ErrorCode, reason: &str) -> ErrorEnvelope {
@@ -230,13 +241,13 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
-/// The digest profile and the two separately enrolled pair profiles.
+/// The digest profile and the three separately enrolled pair profiles.
 fn bridge_profile(profile: &str) -> bool {
     profile == PROFILE || pair_profile(profile)
 }
 
 fn pair_profile(profile: &str) -> bool {
-    profile == PAIR_PROFILE || profile == OUTCOME_PAIR_PROFILE
+    profile == PAIR_PROFILE || profile == OUTCOME_PAIR_PROFILE || profile == ROLE_CATALOG_PROFILE
 }
 
 #[derive(Clone, Copy)]
@@ -386,6 +397,7 @@ fn run(
             // between two separate autocommit reads. Classify both in one snapshot.
             let preflight = conn.unchecked_transaction()?;
             let missing = packet(&preflight, key)?.is_none();
+            let mut restrictions = None;
             if missing {
                 check_unclaimed_key(&preflight, key)?;
                 if !cfg!(unix) {
@@ -394,6 +406,10 @@ fn run(
                 let (definition, _) =
                     definition_at_revision(&preflight, &automation_id, expected_revision)?;
                 profile_request(&definition, &profile)?;
+                restrictions = definition
+                    .authority
+                    .as_ref()
+                    .and_then(|a| a.psyche_familiar_restrictions.clone());
             }
             preflight.commit()?;
             let mut negotiated = HostNegotiation::default();
@@ -421,14 +437,34 @@ fn run(
                                 "Installed Psyche advertises an unknown worker admission profile.",
                             )),
                         };
-                    negotiated.workers = Some(
+                }
+                if profile == ROLE_CATALOG_PROFILE {
+                    // Psyche advertises its owner's enrollment. Coven signs those workers
+                    // with exactly the restrictions this definition declares.
+                    let supported = advertised["supportedCatalogs"]
+                        .as_array()
+                        .is_some_and(|catalogs| catalogs.iter().any(|c| c == CATALOG_V1));
+                    let catalog = RoleCatalog::parse(&advertised["workerEnrollment"])
+                        .ok()
+                        .filter(|_| supported)
+                        .ok_or_else(|| {
+                            refused(
+                                ErrorCode::CapabilityUnsupported,
+                                "Installed Psyche has no valid catalog v1 role enrollment.",
+                            )
+                        })?;
+                    negotiated.workers = Some(PairEnrollment::RoleCatalog(
+                        catalog.declared(restrictions.as_ref()),
+                    ));
+                } else if pair_profile(&profile) {
+                    negotiated.workers = Some(PairEnrollment::TwoLane(
                         Workers::parse(&advertised["workerEnrollment"]).map_err(|_| {
                             refused(
                                 ErrorCode::CapabilityUnsupported,
                                 "Installed Psyche has no valid two-worker enrollment.",
                             )
                         })?,
-                    );
+                    ));
                 } else {
                     negotiated.retention_supported = advertised["operationDescriptors"]
                         .as_array()
@@ -803,10 +839,25 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
         .strip_prefix("psyche-execution:")
         .unwrap_or_default();
     let versioned = r.outcome.is_some() || r.failed_dependency.is_some();
+    let catalogued = r.catalog_digest.is_some() || r.admitted_digest.is_some();
     let correct_profile = match (&request, invocation["profile"].as_str()) {
+        (PsycheRequest::Pair(pair), Some(ROLE_CATALOG_PROFILE))
+            if pair.profile() == ROLE_CATALOG_PROFILE =>
+        {
+            // The admitted set is recomputed from catalog v1, the signed enrollment and
+            // the binding's grant. The result contributes only its entry digests.
+            !versioned
+                && RoleCatalog::parse(&invocation["workerEnrollment"])?.validates_result(
+                    invocation,
+                    result,
+                    &expected,
+                    PAIR_CAPABILITIES,
+                )?
+        }
         (PsycheRequest::Pair(pair), Some(PAIR_PROFILE)) if pair.profile() == PAIR_PROFILE => {
             let workers = Workers::parse(&invocation["workerEnrollment"])?;
             !versioned
+                && !catalogued
                 && r.workers.is_some()
                 && workers.validates_result(invocation, result, &expected)?
         }
@@ -815,11 +866,15 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
         {
             // The whole aggregate, including which lane failed, is recomputed from the
             // signed request. The presented result only contributes its entry digests.
-            Workers::parse(&invocation["workerEnrollment"])?
-                .validates_outcome(invocation, pair, result)?
+            !catalogued
+                && Workers::parse(&invocation["workerEnrollment"])?
+                    .validates_outcome(invocation, pair, result)?
         }
         (PsycheRequest::Digest(_), Some(PROFILE)) => {
-            !versioned && r.profile == "psyche.automation.result.v1" && r.workers.is_none()
+            !versioned
+                && !catalogued
+                && r.profile == "psyche.automation.result.v1"
+                && r.workers.is_none()
         }
         _ => false,
     };
@@ -945,7 +1000,7 @@ fn profile_request<'a>(
 
 #[derive(Default)]
 struct HostNegotiation {
-    workers: Option<Workers>,
+    workers: Option<PairEnrollment>,
     retention_supported: bool,
     worker_admission: bool,
 }
