@@ -1457,3 +1457,239 @@ fn post_marker_duplicate_opening_remains_an_integrity_incident() -> Result<()> {
         Ok(())
     })
 }
+
+// #1899 (criterion-4 option A): a quarantined, post-marker window with no
+// apply intent and no retained claim. After the original deadline recovery
+// closes it only where it can show that nothing was written, holds it where
+// its evidence still replays (the owner restore path, #1900) or where it
+// cannot decide, and leaves every quarantined file where it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuarantinedEvidence {
+    /// The bound replay copy is intact and the target is unchanged.
+    Replays,
+    /// The target changed after the opening: the replay diverges.
+    Diverged,
+    /// The bound replay copy is gone, so the evidence cannot be produced.
+    NotProducible,
+    /// As `NotProducible`, plus an apply intent row: a write may have started.
+    ApplyIntent,
+    /// As `NotProducible`, plus a quarantined claim still in its applying
+    /// state: a write may have started.
+    ApplyingSidecar,
+    /// As `Diverged`, but the target cannot be read at the deadline.
+    #[cfg(unix)]
+    TransientRead,
+    /// Only an untrusted name remains and the bound replay copy is gone.
+    Untrusted,
+    /// Only an untrusted name remains, but the bound replay copy is intact.
+    /// Untrusted names are never replayed, and this copy is not restored for
+    /// review while a name for the proposal remains, so it holds.
+    UntrustedWithCopy,
+}
+
+fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<()> {
+    use QuarantinedEvidence as E;
+    run_lifecycle_journey(name, |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::write(&pending, "not a valid proposal")?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        let mut quarantined_claim = None;
+        match evidence {
+            E::Replays => {}
+            E::Diverged => fs::write(&target, &changed)?,
+            #[cfg(unix)]
+            E::TransientRead => fs::write(&target, &changed)?,
+            E::UntrustedWithCopy => {}
+            E::NotProducible | E::ApplyIntent | E::ApplyingSidecar | E::Untrusted => {
+                let deleted = fixture.store()?.execute(
+                    "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+                    [&id],
+                )?;
+                anyhow::ensure!(deleted == 1);
+            }
+        }
+        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedWithCopy);
+        if untrusted {
+            // An unknown suffix is never authoritative (census: untrusted).
+            fs::rename(&pending, pending.with_extension("json.partial"))?;
+        }
+        if evidence == E::ApplyIntent {
+            // Explicit corrupt-history injection, as in `corrupt_case`.
+            fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type, proposal_id, familiar_id, ward_hash,
+                 decision, files_touched, submitted_at, decided_at)
+                 SELECT 'validation_verdict', proposal_id, familiar_id, ward_hash,
+                 'proposal-apply-intent', files_touched, submitted_at, decided_at
+                 FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                [&id],
+            )?;
+        }
+        if evidence == E::ApplyingSidecar {
+            let quarantine = fixture.coven_home.join("pending/quarantine");
+            fs::create_dir_all(&quarantine)?;
+            let name = pending
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("pending file name")?;
+            let claim = quarantine.join(format!(
+                "{name}.approve.deciding.invalid.{}",
+                Uuid::new_v4()
+            ));
+            fs::write(&claim, br#"{"decisionState":{"phase":"applying"}}"#)?;
+            quarantined_claim = Some(claim);
+        }
+        write_evidence(
+            fixture,
+            "corruption",
+            &json!({
+                "opening_provenance": "supported_owner_ipc_daemon_intake",
+                "mutation_provenance": "synthetic_corruption_while_owned_daemon_stopped",
+                "state": state(fixture)?,
+            }),
+        )?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        anyhow::ensure!(!pending.exists(), "the malformed pending file was not quarantined");
+        let held_class = if evidence == E::ApplyIntent {
+            "unprovable_apply"
+        } else if untrusted {
+            "untrusted_artifacts"
+        } else {
+            "quarantined_opening"
+        };
+        let quarantined = retained_artifacts(fixture, &id)?;
+        anyhow::ensure!(
+            quarantined
+                .iter()
+                .any(|line| line.contains(if untrusted { ".json.partial" } else { "quarantine/" })),
+            "no damaged artifact retained: {quarantined:?}"
+        );
+        // Never before the deadline, across a restart.
+        for (label, offset) in [("quarantined", 60), ("before-deadline", 3599)] {
+            advance_clock_to_offset(fixture, capability, offset)?;
+            tick_scheduler(fixture, capability)?;
+            let window = census(fixture, &id, label, held_class)?;
+            anyhow::ensure!(window["terminalRows"] == json!([]), "closed before the deadline");
+            fixture.restart_daemon()?;
+        }
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        #[cfg(unix)]
+        if evidence == E::TransientRead {
+            use std::os::unix::fs::PermissionsExt;
+            let original = fs::metadata(&target)?.permissions();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+            let tick = (|| -> Result<()> {
+                anyhow::ensure!(
+                    fs::read(&target).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied
+                );
+                tick_scheduler(fixture, capability)?;
+                tick_scheduler(fixture, capability)?;
+                Ok(())
+            })();
+            fs::set_permissions(&target, original)?;
+            tick?;
+            let window = census(fixture, &id, "transient-read", held_class)?;
+            anyhow::ensure!(window["terminalRows"] == json!([]), "closed on a transient read failure");
+        }
+        let expected = match evidence {
+            E::Diverged => Some("evidence_diverged"),
+            #[cfg(unix)]
+            E::TransientRead => Some("evidence_diverged"),
+            E::NotProducible | E::Untrusted => Some("revalidation_failed"),
+            E::Replays | E::ApplyIntent | E::ApplyingSidecar | E::UntrustedWithCopy => None,
+        };
+        let bytes = if matches!(expected, Some("evidence_diverged")) {
+            changed.clone()
+        } else {
+            FORMAT_BEFORE.to_owned()
+        };
+        let mut settled = None;
+        for label in ["deadline", "after-first-restart", "after-second-restart"] {
+            if settled.is_some() {
+                fixture.restart_daemon()?;
+            }
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            let window = match expected {
+                Some(reason) => {
+                    assert_window_terminal(fixture, &id, "proposal_rejected", reason, json!(false))?;
+                    census(fixture, &id, label, "typed_terminal_recorded")?
+                }
+                None => {
+                    let window = census(fixture, &id, label, held_class)?;
+                    anyhow::ensure!(window["terminalRows"] == json!([]), "recovery closed a held window");
+                    window
+                }
+            };
+            anyhow::ensure!(
+                window["applyIntentRows"].as_array().map(Vec::len)
+                    == Some(usize::from(evidence == E::ApplyIntent))
+            );
+            anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.is_empty(), "recovery wrote the owner's close");
+            anyhow::ensure!(fs::read_to_string(&target)? == bytes);
+            let applies: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='apply_audit'",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(applies == 0, "recovery recorded an applied write");
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == quarantined,
+                "recovery consumed or changed quarantined evidence"
+            );
+            if let Some(claim) = &quarantined_claim {
+                anyhow::ensure!(claim.exists());
+            }
+            let observed = state(fixture)?;
+            if let Some(first) = &settled {
+                anyhow::ensure!(&observed == first, "restart changed settled authority or effects");
+            } else {
+                settled = Some(observed);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn quarantined_window_with_replayable_evidence_is_held_for_owner_restore() -> Result<()> {
+    quarantined_window_case("quarantined-replays-held", QuarantinedEvidence::Replays)
+}
+
+#[test]
+fn quarantined_window_with_diverged_replay_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("quarantined-diverged", QuarantinedEvidence::Diverged)
+}
+
+#[test]
+fn quarantined_window_without_producible_evidence_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("quarantined-not-producible", QuarantinedEvidence::NotProducible)
+}
+
+#[test]
+fn quarantined_window_with_an_apply_intent_is_never_closed_by_recovery() -> Result<()> {
+    quarantined_window_case("quarantined-apply-intent", QuarantinedEvidence::ApplyIntent)
+}
+
+#[test]
+fn quarantined_window_with_an_applying_claim_is_never_closed_by_recovery() -> Result<()> {
+    quarantined_window_case("quarantined-applying-claim", QuarantinedEvidence::ApplyingSidecar)
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantined_window_holds_while_its_target_is_unreadable() -> Result<()> {
+    quarantined_window_case("quarantined-transient-read", QuarantinedEvidence::TransientRead)
+}
+
+#[test]
+fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("untrusted-not-producible", QuarantinedEvidence::Untrusted)
+}
+
+#[test]
+fn untrusted_window_with_a_replay_copy_is_held() -> Result<()> {
+    quarantined_window_case("untrusted-with-copy-held", QuarantinedEvidence::UntrustedWithCopy)
+}
