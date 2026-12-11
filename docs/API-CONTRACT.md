@@ -3617,12 +3617,12 @@ No store schema changes. The protected-step profiles continue only a v1 pair. Fo
 
 A definition may instead opt into the experimental `coven.psyche.role-catalog.v1` request. The request is `{"profile":"coven.psyche.role-catalog.v1","operation":"sha256-then-verify","text":"public input","catalogDigest":"sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e"}`.
 - `catalogDigest` pins Psyche's orchestration role catalog v1. It is required under this profile and refused under every other.
-- Coven knows no other catalog, so it refuses any other pin at registration.
+- This profile pins only catalog v1, so Coven refuses any other pin at registration. Catalog v2 belongs to its own profile below.
 - The grant, the 4,096-byte bound and both worker grants are the two-lane pair's. The descriptor adds `catalogDigest`, and its version is `role-catalog.1`.
 
 **Familiar restrictions.** The owner declares the familiar restriction of each role in `authority.psycheFamiliarRestrictions`, for example `{"digest":"unrestricted","verifier":"unrestricted"}`.
 - Only a role-catalog request may carry it.
-- Its keys must be catalog v1 roles. Each value is 1–128 printable ASCII bytes without spaces.
+- Its keys must be roles of the catalog the request pins: catalog v1 roles here. Each value is 1–128 printable ASCII bytes without spaces.
 - Coven signs exactly the declared value and signs none for a role the owner leaves out. Psyche admits only `"unrestricted"`, so an undeclared or other restriction is denied there.
 
 **Dispatch.** Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.role-catalog.v1"`.
@@ -3638,6 +3638,34 @@ A definition may instead opt into the experimental `coven.psyche.role-catalog.v1
 **Settlement.** It is the v1 pair's. A succeeded result signs the existing base receipt.
 
 **Compatibility and rollback.** No store schema changes, and the two-lane requests, descriptors, results and receipts are unchanged. The protected-step profiles continue only a v1 pair. For rollback, remove the role-catalog definition and the host's role-catalog enrollment. An earlier Coven refuses a role-catalog definition at registration. [Psyche contract](https://github.com/OpenCoven/psyche/pull/151) · [Owner decisions](https://github.com/OpenCoven/coven/issues/1964)
+
+### Working roles (role-catalog v2)
+
+A definition may instead opt into the experimental `coven.psyche.role-catalog.v2` request. An implementer lane proposes, and its result settles only with the approval of a reviewer lane on a different enrolled worker. The request is `{"profile":"coven.psyche.role-catalog.v2","operation":"propose-then-review","text":"public input","catalogDigest":"sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1"}`.
+- `catalogDigest` pins Psyche's orchestration role catalog v2, which adds the `implementer` and `reviewer` roles. This profile accepts no other pin and no other operation. No earlier profile accepts this pin or this operation.
+- The request carries no expectation and no verdict. The proposal is the signed text, and the reviewer approves it exactly when it is not empty, so Coven can recompute the whole result.
+- The grant and the 4,096-byte bound are the two-lane pair's. The implementer holds the digest worker's read grant and the reviewer holds none. The descriptor names the two roles and `propose-then-review`, carries `catalogDigest`, and has version `role-catalog.2`.
+
+**Familiar restrictions.** `authority.psycheFamiliarRestrictions` works as above, with keys `implementer` and `reviewer`. A catalog v1 role key is refused under this profile, and these keys are refused under the v1 profile.
+
+**Dispatch.** Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.role-catalog.v2"`.
+- Before reserving an attempt, Coven runs `pair-host-count --profile coven.psyche.role-catalog.v2`. It requires `supportedCatalogs` to include catalog v2 and the advertised enrollment to name catalog v2 with exactly one implementer and one reviewer.
+- The two workers must have different identities and different executables, so one worker never reviews its own proposal. A self-review, a role the catalog does not name, a second implementer and a worker that carries its own grant are each refused with `CAPABILITY_UNSUPPORTED`, and no attempt is created.
+- Coven signs the advertised enrollment as for the v1 profile.
+
+**Result.** Psyche returns a `psyche.automation.role-catalog-result.v2` aggregate with `outcome`, `catalogDigest`, `admittedDigest` and two `psyche.automation.review-outcome.v1` lane frames, implementer first.
+- The implementer frame is `{profile, outcome: "succeeded", role: "implementer", assignmentDigest, outputDigest, entryDigest}`. `outputDigest` is the SHA-256 of the signed text.
+- An approving reviewer frame adds `predecessorDigest` and repeats `outputDigest`, both equal to the proposal digest. The aggregate's `outcome` is `succeeded`.
+- A rejecting reviewer frame has `outcome: "failed"`, `predecessorDigest` and `failure: {code: "review_rejected", proposalDigest}`, with no `outputDigest`. The aggregate's `outcome` is `failed` and it names `failedDependency: {role: "reviewer", assignmentDigest}`.
+- The reviewer's assignment digest commits the digest of the implementer's retained frame as its dependency. Every assignment digest commits the catalog and the admitted set.
+- Coven recomputes the admitted set from catalog v2's pinned roles as above, then recomputes the whole aggregate from the signed invocation, request and enrollment. Only the two entry digests come from the presented result.
+- An implementer frame with no reviewer frame, with a second implementer frame, with a review of another proposal, or with the verdict the signed text does not imply is refused with `ADOPTION_REPLAY_MISMATCH`, and the attempt stays open.
+
+**Settlement.** An approval signs the existing base receipt with `disposition: "succeeded"`. A rejection is terminal and signs `{"disposition":"failed","partialFailures":[{"step":"reviewer","reason":"review_rejected","recovered":false}],"recoveryDisposition":"not_required"}`, with no `failureClass`, as for the outcome profile's mismatch. Nothing retries it.
+
+**Worker admission.** A host that advertises worker admission asks before each lane with the role keys `implementer` and `reviewer`. Coven admits the reviewer only for the assignment that depends on the retained implementer frame. It refuses a reviewer request under any other role key or assignment.
+
+**Compatibility and rollback.** No store schema changes. Every two-lane and catalog v1 request, descriptor, result and receipt is unchanged, and receipts of those profiles in the same store still verify. The protected-step profiles continue only a v1 pair. For rollback, remove the v2 definition and the host's `psyche.automation.role-catalog.v2` enrollment. An earlier Coven refuses a v2 definition at registration. [Psyche contract and owner decisions](https://github.com/OpenCoven/psyche/issues/157) · [Tracking issue](https://github.com/OpenCoven/coven/issues/1996)
 
 
 Definitions with a `sha256` request under `authority.psycheRequest` dispatch through the versioned owner-local exchange. An existing external harness named `psyche` retains its normal scheduling and manual launch behavior. The daemon checks the current owner activation, familiar revision and Threads decision, confirms the file under the declared project grant contains the exact pinned bytes, and commits a run, attempt, execution binding and invocation in one SQLite transaction. The verified Psyche process generates a fresh nonce before host entry. Coven checks live authority and durably records the signed, attempt-bound nonce response in the `opencoven:coven-psyche-host-admission:v1` domain before releasing any bytes. After the commit and durability barrier, Coven reacquires the issuer writer lock, rechecks the grant, deadline, original signer and exact issuance, and holds the lock during child delivery and completion. A retained packet alone cannot obtain a new host entry. An ordinary harness launch or scheduler tick cannot start this action.
@@ -3688,7 +3716,7 @@ The digest lane comes first with a `null` dependency. The verifier lane names th
 
 A stop or a withdrawn grant that commits before a lane is decided refuses that lane, and the dispatch returns the same refusal (`CANCEL_PENDING` or `AUTHORITY_REQUIRED`). A replayed dispatch only reads. A lane admitted before the stop may still complete. Its outcome stays pending until the original result is retained or the attempt is otherwise reconciled. Refusing a lane after the host permit was delivered does not confirm `confirmed_no_entry`. Read the host's own entry counts to see which worker entered.
 
-The `coven.psyche.role-catalog.v1` profile runs the same two lanes and uses the same exchange. Its assignment digest also commits `catalogDigest` and `admittedDigest`, and Coven recomputes the admitted set from catalog v1, the signed enrollment and the binding's grant. An enrollment with any worker that is not `unrestricted` has no admitted set, so Coven admits no lane of it.
+The `coven.psyche.role-catalog.v1` profile runs the same two lanes and uses the same exchange. Its assignment digest also commits `catalogDigest` and `admittedDigest`, and Coven recomputes the admitted set from catalog v1, the signed enrollment and the binding's grant. An enrollment with any worker that is not `unrestricted` has no admitted set, so Coven admits no lane of it. The `coven.psyche.role-catalog.v2` profile uses the same exchange with the role keys `implementer` and `reviewer`.
 
 A host that advertises nothing uses the earlier exchange, in which one host permit covers both workers and the writer lock spans the exchange. An unknown `workerAdmission` value is refused with `CAPABILITY_UNSUPPORTED` before reservation. Worker admission stores nothing, so it changes no schema and an earlier producer can still open the store.
 
