@@ -584,6 +584,33 @@ impl<'a> TrustedAuthority<'a> {
         Ok(permit)
     }
 
+    /// Response to a live challenge for one worker assignment of an admitted execution.
+    /// It names the exact assignment and admits no other lane.
+    pub(super) fn psyche_worker_admission(
+        &self,
+        invocation: &Value,
+        nonce: &str,
+        execution: &str,
+        role: &str,
+        assignment: &str,
+        dependency: Option<&str>,
+    ) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::WORKER_ADMISSION,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "executionId":execution,"role":role,"assignmentDigest":assignment,"dependency":dependency,
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-worker-admission:v1")?;
+        Ok(permit)
+    }
+
     /// Signs `value` in place with the `dispatch-authority` key under
     /// `domain`, as the contract's integrity rule reads it.
     pub(super) fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
