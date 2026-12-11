@@ -36,13 +36,143 @@ fn execute_guarded_ward_audit_batch(conn: &Connection, sql: &str, operation: &st
     Ok(())
 }
 
+/// Refuse a store in which a row references a `ward_audit` id that does not
+/// exist. Every Coven connection keeps foreign keys on and `ward_audit` is
+/// append-only, so only a rebuild that lost a row, or damage, can leave one.
+/// Such a store is not repaired and not migrated: it does not open.
+///
+/// Only the tables that declare a reference to `ward_audit` are checked, so
+/// the cost does not grow with the rest of the store.
+fn ensure_no_dangling_ward_audit_references(conn: &Connection, when: &str) -> Result<()> {
+    let referencing_tables = {
+        let mut statement = conn
+            .prepare(
+                "SELECT DISTINCT m.name
+                 FROM sqlite_master AS m
+                 JOIN pragma_foreign_key_list(m.name) AS f
+                 WHERE m.type = 'table' AND lower(f.\"table\") = 'ward_audit'
+                 ORDER BY m.name",
+            )
+            .context("failed to list the tables that reference ward_audit")?;
+        let names = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .context("failed to list the tables that reference ward_audit")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("failed to list the tables that reference ward_audit")?;
+        names
+    };
+    let mut dangling = 0_i64;
+    for table in &referencing_tables {
+        dangling += conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check(?1)
+                 WHERE lower(parent) = 'ward_audit'",
+                [table],
+                |row| row.get::<_, i64>(0),
+            )
+            .context("failed to check references into ward_audit")?;
+    }
+    anyhow::ensure!(
+        dangling == 0,
+        "{when}: {dangling} dangling references into ward_audit; the store is not opened"
+    );
+    Ok(())
+}
+
+/// The Threads migrations rebuild `ward_audit`: create the new table, copy
+/// every row with its id, drop the old table, rename. Coven's
+/// `coven_window_replay.submission_id` references `ward_audit(id)`, so with
+/// foreign keys on, the drop's implicit delete refuses while any veto window
+/// is open and the store cannot open. SQLite's documented rebuild procedure
+/// turns foreign keys off around the rebuild's own transaction (the pragma is
+/// a no-op inside one) and turns them back on whatever happened. (Found by the
+/// parallel threads-030-adoption session, #1949 comment 7477237984.)
+///
+/// The caller checks for dangling references before and after: with foreign
+/// keys off the rebuild itself enforces nothing.
+fn rebuild_ward_audit_with_foreign_keys_off(
+    conn: &Connection,
+    rebuild: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(
+        conn.is_autocommit(),
+        "a ward_audit rebuild must own its transaction"
+    );
+    conn.execute_batch("PRAGMA foreign_keys = OFF")
+        .context("failed to disable foreign keys for the ward_audit rebuild")?;
+    let rebuilt = rebuild();
+    conn.execute_batch("PRAGMA foreign_keys = ON")
+        .context("failed to re-enable foreign keys after the ward_audit rebuild")?;
+    rebuilt
+}
+
+/// Run one guarded Threads migration. Each migration re-checks its exact
+/// source state under `BEGIN IMMEDIATE` and fails without mutation otherwise,
+/// so an error is success only if reclassification shows that a concurrent
+/// migrator already reached one of `reached`.
+///
+/// A store with a dangling reference into `ward_audit` is refused before the
+/// rebuild, so it is left exactly as it was. That refusal is never read as
+/// "already reached": `apply_ward_audit_schema_state` repeats the check once
+/// the schema step is over, whichever way it ended.
+fn migrate_ward_audit_step(
+    conn: &Connection,
+    sql: &str,
+    operation: &str,
+    reached: &[&str],
+) -> Result<()> {
+    let migrated = ensure_no_dangling_ward_audit_references(conn, operation).and_then(|()| {
+        rebuild_ward_audit_with_foreign_keys_off(conn, || {
+            execute_guarded_ward_audit_batch(conn, sql, operation)
+        })
+    });
+    match migrated {
+        Ok(()) => Ok(()),
+        Err(migration_error) => match load_ward_audit_schema_state(conn) {
+            Ok(state) if reached.contains(&state.as_str()) => Ok(()),
+            Ok(_) => Err(migration_error),
+            Err(reclassification_error) => Err(migration_error).with_context(|| {
+                format!(
+                    "failed to reclassify ward_audit after migration error: \
+                     {reclassification_error}"
+                )
+            }),
+        },
+    }
+}
+
+/// Bring `ward_audit` to the coven-threads-core 0.3.0 shape (`current_v030`,
+/// coven-threads#144): create it when missing, migrate exact v0.2.0 forward,
+/// and migrate exact legacy v0.1.3 through v0.2.0. Every other shape fails
+/// closed. There is no automatic rollback: Threads' explicit
+/// `WARD_AUDIT_ROLLBACK_V030_SQL` refuses once an outcome-unknown close exists.
+///
+/// Whatever the starting shape, the store opens only if no reference into
+/// `ward_audit` dangles, before the schema step and after it (review M1 on
+/// #1951). The check before covers a store with no ledger at all, where
+/// creating an empty one would hide that it was lost.
 pub(super) fn apply_ward_audit_schema_state(conn: &Connection, schema_state: &str) -> Result<()> {
+    ensure_no_dangling_ward_audit_references(conn, "ward_audit schema check")?;
+    bring_ward_audit_to_current_schema(conn, schema_state)?;
+    ensure_no_dangling_ward_audit_references(conn, "ward_audit schema check")
+}
+
+fn bring_ward_audit_to_current_schema(conn: &Connection, schema_state: &str) -> Result<()> {
     use coven_threads_core::{
-        WARD_AUDIT_MIGRATION_V020_SQL, WARD_AUDIT_SCHEMA_SQL, WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        WARD_AUDIT_MIGRATION_V020_SQL, WARD_AUDIT_MIGRATION_V030_SQL, WARD_AUDIT_SCHEMA_SQL,
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020, WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
         WARD_AUDIT_SCHEMA_STATE_LEGACY_V013, WARD_AUDIT_SCHEMA_STATE_MISSING,
         WARD_AUDIT_SCHEMA_STATE_UNKNOWN,
     };
 
+    let migrate_v020_to_v030 = || {
+        migrate_ward_audit_step(
+            conn,
+            WARD_AUDIT_MIGRATION_V030_SQL,
+            "failed to migrate v0.2.0 ward_audit schema to v0.3.0",
+            &[WARD_AUDIT_SCHEMA_STATE_CURRENT_V030],
+        )
+    };
     match schema_state {
         WARD_AUDIT_SCHEMA_STATE_MISSING => execute_guarded_ward_audit_batch(
             conn,
@@ -50,25 +180,26 @@ pub(super) fn apply_ward_audit_schema_state(conn: &Connection, schema_state: &st
             "failed to initialize ward_audit schema",
         ),
         WARD_AUDIT_SCHEMA_STATE_LEGACY_V013 => {
-            match execute_guarded_ward_audit_batch(
+            migrate_ward_audit_step(
                 conn,
                 WARD_AUDIT_MIGRATION_V020_SQL,
                 "failed to migrate legacy ward_audit schema",
-            ) {
-                Ok(()) => Ok(()),
-                Err(migration_error) => match load_ward_audit_schema_state(conn) {
-                    Ok(state) if state == WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => Ok(()),
-                    Ok(_) => Err(migration_error),
-                    Err(reclassification_error) => Err(migration_error).with_context(|| {
-                        format!(
-                            "failed to reclassify ward_audit after migration error: \
-                             {reclassification_error}"
-                        )
-                    }),
-                },
+                &[
+                    WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+                    WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+                ],
+            )?;
+            let state = load_ward_audit_schema_state(conn)?;
+            match state.as_str() {
+                WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 => Ok(()),
+                WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => migrate_v020_to_v030(),
+                _ => anyhow::bail!(
+                    "unsupported ward_audit schema fingerprint state after legacy migration: {state}"
+                ),
             }
         }
-        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => Ok(()),
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => migrate_v020_to_v030(),
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 => Ok(()),
         WARD_AUDIT_SCHEMA_STATE_UNKNOWN => {
             anyhow::bail!("unsupported ward_audit schema fingerprint")
         }
@@ -101,6 +232,7 @@ pub(super) fn initialize_store_connection(
         .with_context(|| format!("failed to open Coven store at {}", path.display()))?;
     ensure_private_store_file(path)?;
     observe(StoreInitializationPhase::ConnectionOpened);
+    crate::automations::psyche_bridge::check_existing_schema(&conn)?;
     configure_initializing_connection(&conn)?;
     observe(StoreInitializationPhase::ConnectionConfigured);
     // Table-rebuild migrators own their transactions so they can change SQLite
@@ -312,12 +444,25 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
             value TEXT NOT NULL
         );
 
+        -- Bound eligibility to the committed submission id. Reopening an
+        -- upgraded store must never move the boundary past newer submissions.
+        INSERT INTO store_meta(key, value)
+            SELECT 'threads_window_durability_v1', CAST((SELECT COALESCE(MAX(id), 0) FROM ward_audit) AS TEXT)
+            WHERE NOT EXISTS (SELECT 1 FROM store_meta WHERE key = 'threads_window_durability_v1');
+
         CREATE TABLE IF NOT EXISTS coven_ward_audit_capacity (
             singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
             limit_bytes        INTEGER NOT NULL CHECK (limit_bytes > 0),
             used_bytes         INTEGER NOT NULL CHECK (used_bytes >= 0),
             row_overhead_bytes INTEGER NOT NULL CHECK (row_overhead_bytes > 0),
             wal_limit_bytes    INTEGER NOT NULL CHECK (wal_limit_bytes > 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS coven_window_replay (
+            proposal_id TEXT PRIMARY KEY NOT NULL,
+            submission_id INTEGER UNIQUE NOT NULL REFERENCES ward_audit(id),
+            envelope BLOB NOT NULL,
+            visibility_interrupted INTEGER NOT NULL DEFAULT 0 CHECK (visibility_interrupted IN (0,1))
         );
 
         CREATE TABLE IF NOT EXISTS coven_ward_audit_reservations (
@@ -581,6 +726,7 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::automations::contract::events::AUTOMATION_EVENTS_SCHEMA_SQL)
         .context("failed to initialize automation events schema")?;
     crate::automations::transition_events::ensure_transition_triggers(conn)?;
+    crate::automations::psyche_bridge::check_existing_schema(conn)?;
     conn.execute_batch(crate::automations::receipts::AUTOMATION_RECEIPTS_SCHEMA_SQL)
         .context("failed to initialize automation receipts schema")?;
     conn.execute_batch(

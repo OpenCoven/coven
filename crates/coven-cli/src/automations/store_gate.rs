@@ -188,6 +188,17 @@ pub(crate) fn authorized(
         );
     };
 
+    authorized_live_attempt(conn, held, timeout_at, now)
+}
+
+/// Shared withdrawal predicates after a runtime has proven its own live attempt correlation.
+pub(super) fn authorized_live_attempt(
+    conn: &Connection,
+    held: &Held,
+    timeout_at: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<std::result::Result<(), Withdrawal>> {
+    let withdrawn = |code, why| Ok(Err(Withdrawal { code, why }));
     // 2. The binding.
     let pinned: Option<String> = conn
         .query_row(

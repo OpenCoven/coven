@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod afs;
 mod afs_mount;
+mod agy_stream;
 mod api;
 mod api_health;
 mod api_response;
@@ -26,6 +27,7 @@ mod api_routes;
 mod capabilities;
 mod chat_context_admission;
 mod chat_workspace_policy;
+mod claude_owner_grants;
 mod claude_policy;
 mod claude_write_scope;
 mod claude_write_scope_audit;
@@ -37,6 +39,7 @@ mod daemon;
 mod encrypted_artifacts;
 mod engine;
 mod engine_install;
+mod engine_update;
 mod eval_loop;
 mod eval_loop_cli;
 mod event_writer;
@@ -63,6 +66,7 @@ mod harness;
 /// Public at the crate root so every adapter entrypoint shares one contract
 /// vocabulary instead of re-declaring embedded runner details.
 pub mod harness_contract;
+mod harness_models;
 mod help;
 mod hub;
 mod main_session;
@@ -72,6 +76,7 @@ mod main_session_notices;
 mod main_session_routes;
 mod main_session_start;
 mod main_session_transcript;
+mod maintenance_evidence;
 mod maintenance_gate;
 mod memory_dashboard;
 mod memory_import;
@@ -916,7 +921,7 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
     },
     #[command(about = "Run any Coven engine subcommand directly")]
     #[command(
-        long_about = "Run any Coven engine subcommand directly. The arguments are passed to the Coven engine unchanged — an escape hatch for engine features that have no dedicated `coven` command."
+        long_about = "Run Coven Code. Use `coven code update` to download, verify and select the latest stable engine. `coven code upgrade` is an alias. Other arguments are passed to the engine unchanged."
     )]
     Code {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
@@ -1776,6 +1781,15 @@ enum AdapterCommand {
         #[arg(help = "Adapter recipe to install")]
         adapter: String,
     },
+    #[command(
+        about = "List the models an adapter's CLI reports for the signed-in account (asks the CLI each time)"
+    )]
+    Models {
+        #[arg(help = "Adapter id to ask")]
+        adapter: String,
+        #[arg(long, help = "Print the model list as JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -1828,6 +1842,8 @@ enum DaemonCommand {
 
 #[derive(Subcommand, Debug)]
 enum EngineCommand {
+    #[command(about = "Update the engine coven uses to the latest stable release")]
+    Update(engine_update::UpdateArgs),
     #[command(about = "Show resolved engine path, source, version, and pin state")]
     Status {
         #[arg(long, help = "Emit JSON")]
@@ -1894,7 +1910,7 @@ enum WardCommand {
         #[arg(
             long,
             value_name = "TYPE",
-            help = "Only rows with this event type (proposal_submitted, proposal_window_opened, proposal_approved, proposal_rejected, proposal_vetoed, ward_updated, memory_entry_admitted, principal_authorized_write, validation_verdict, compaction_ledger, apply_audit)"
+            help = "Only rows with this ward_audit event type (for example proposal_submitted, proposal_window_opened, proposal_approved or apply_audit; any coven-threads-core event tag)"
         )]
         event: Option<String>,
         #[arg(long, help = "Print the ledger as JSON (machine-readable)")]
@@ -2080,6 +2096,19 @@ enum ClaimCommand {
 
 #[derive(Subcommand, Debug)]
 enum MaintenanceCommand {
+    #[command(about = "Read repository and worktree scoped maintenance evidence")]
+    Evidence {
+        #[arg(long)]
+        repository: String,
+        #[arg(long)]
+        worktree: PathBuf,
+        #[arg(long)]
+        branch: String,
+        #[arg(long = "head", required = true)]
+        heads: Vec<String>,
+        #[arg(long, required = true)]
+        json: bool,
+    },
     #[command(about = "Fence new Coven writers and begin draining existing writers")]
     Acquire {
         #[arg(help = "Stable owner id, usually supplied by the coordinating client")]
@@ -2861,6 +2890,14 @@ fn run_maintenance_command(command: MaintenanceCommand) -> Result<()> {
     let cwd = std::env::current_dir().context("failed to read current directory")?;
     let gate = maintenance_gate::MaintenanceGate::discover(&cwd)?;
     match command {
+        MaintenanceCommand::Evidence {
+            repository,
+            worktree,
+            branch,
+            heads,
+            json: _,
+        } => maintenance_evidence::Scope::verify(&cwd, repository, worktree, branch, heads)?
+            .print_report(),
         MaintenanceCommand::Status { json } => {
             let status = gate.status()?;
             render_maintenance_status(&status, json)
@@ -3180,7 +3217,7 @@ fn prompt_and_install_engine() -> Result<Option<PathBuf>> {
                  refusing to auto-install an unverified engine"
             )
         })?;
-        let (path, _) = engine_install::install(version, expected_sha256, false)?;
+        let (path, _) = engine_install::install(version, expected_sha256, false, true)?;
         Ok(Some(path))
     } else {
         Ok(None)
@@ -3306,6 +3343,13 @@ fn exec_engine(mut command: std::process::Command) -> Result<()> {
 /// Exec the engine with an optional fixed leading subcommand plus user args.
 /// Used for curated passthroughs (auth/models/acp) and the raw `code` hatch.
 fn run_engine_passthrough(lead: Option<&str>, args: &[OsString]) -> Result<()> {
+    if lead.is_none()
+        && args
+            .first()
+            .is_some_and(|arg| arg == "update" || arg == "upgrade")
+    {
+        return engine_update::run_code(&args[1..]);
+    }
     let engine = engine::require()?;
     let mut command = engine_command(&engine.path);
     if let Some(lead) = lead {
@@ -3805,7 +3849,7 @@ fn print_doctor_prose(report: &DoctorReport) {
             ));
             if let Some(shadow) = &engine.other_on_path {
                 print_doctor_line(format!(
-                    "  [--] a different coven-code is first on PATH: {} — `coven-code` in this shell is not the engine `coven` runs; keep the managed engine current with: coven engine install",
+                    "  [--] a different coven-code is first on PATH: {} — `coven-code` in this shell is not the engine `coven` runs; update the managed engine with: coven code update",
                     shadow.display()
                 ));
             }
@@ -4193,7 +4237,7 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
             "engine:path",
             "a different coven-code is first on PATH; `coven-code` in this shell is not the engine coven runs",
             Some(
-                "keep the managed engine current with: coven engine install; remove the PATH copy if it is stale"
+                "update the managed engine with: coven code update; inspect the selected path with: coven engine status"
                     .to_string(),
             ),
         ));
@@ -4360,7 +4404,43 @@ fn run_adapter_command(command: AdapterCommand) -> Result<()> {
         AdapterCommand::List { json } => run_adapter_list(json),
         AdapterCommand::Doctor { adapter, json } => run_adapter_doctor(adapter.as_deref(), json),
         AdapterCommand::Install { adapter } => run_adapter_install(&adapter),
+        AdapterCommand::Models { adapter, json } => run_adapter_models(&adapter, json),
     }
+}
+
+fn run_adapter_models(adapter: &str, json: bool) -> Result<()> {
+    let Some((program, args)) = harness::models_command(adapter)? else {
+        if harness::configured_harnesses()?
+            .iter()
+            .any(|harness| harness.id == adapter)
+        {
+            anyhow::bail!(
+                "adapter `{adapter}` does not declare a model listing; pass a model id with \
+                 `coven run {adapter} --model <id>`"
+            );
+        }
+        anyhow::bail!("unknown adapter `{adapter}`; run `coven adapter list`");
+    };
+    let models = harness_models::list_models(&program, &args, harness_models::LIST_TIMEOUT)
+        .with_context(|| format!("listing models for adapter `{adapter}`"))?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "harness": adapter,
+                "models": models,
+            }))?
+        );
+        return Ok(());
+    }
+    let width = models.iter().map(|model| model.id.len()).max().unwrap_or(0);
+    for model in models {
+        match model.label {
+            Some(label) => println!("{:<width$}  {label}", model.id),
+            None => println!("{}", model.id),
+        }
+    }
+    Ok(())
 }
 
 fn run_adapter_list(json: bool) -> Result<()> {
@@ -5229,6 +5309,7 @@ fn resolve_install_sha256<'a>(
 
 fn run_engine_command(command: EngineCommand) -> Result<()> {
     match command {
+        EngineCommand::Update(args) => engine_update::run(args),
         EngineCommand::Status { json } => engine_status(json),
         EngineCommand::Install {
             version,
@@ -5236,6 +5317,7 @@ fn run_engine_command(command: EngineCommand) -> Result<()> {
             force,
         } => {
             let version = version.unwrap_or_else(|| engine::pinned_version().to_string());
+            let version = engine_update::normalize_version(&version)?;
             let (os, arch) = engine_install::current_platform()?;
             let artifact = engine_install::artifact_name(os, arch);
             // The built-in pin is only valid for the pinned version (artifact
@@ -5244,8 +5326,8 @@ fn run_engine_command(command: EngineCommand) -> Result<()> {
                 .then(|| engine::pinned_sha256(&artifact))
                 .flatten();
             let expected_sha256 =
-                resolve_install_sha256(pinned, sha256.as_deref(), &version, &artifact)?;
-            let (path, outcome) = engine_install::install(&version, expected_sha256, force)?;
+                resolve_install_sha256(pinned, sha256.as_deref(), version, &artifact)?;
+            let (path, outcome) = engine_install::install(version, expected_sha256, force, true)?;
             match outcome {
                 engine_install::InstallOutcome::Installed => {
                     println!("Installed Coven engine {version} at {}", path.display());
@@ -5497,7 +5579,11 @@ fn engine_status(json: bool) -> Result<()> {
                 println!("  Path:    {}", resolved.path.display());
                 println!("  Source:  {}", engine_source_label(&resolved.source));
                 println!("  Version: {version_str}");
-                println!("  Pin:     {}", engine::pinned_version());
+                println!(
+                    "  CLI pin: {} (used by `coven engine install`)",
+                    engine::pinned_version()
+                );
+                println!("  Update:  coven code update (latest stable engine)");
             }
             Ok(())
         }
@@ -6009,6 +6095,18 @@ fn run_session(
             );
         }
     }
+    if stream_json_input
+        && harness::declared_stream_protocol(&selected_harness.id)
+            != harness::StreamProtocol::ClaudeStreamJson
+    {
+        anyhow::bail!(
+            "harness `{}` cannot take --stream-json-input: its stream protocol is not Claude's \
+             stream-json, and Coven does not forward stdin turns to it yet. Run one prompt per \
+             `coven run {} --stream-json`.",
+            selected_harness.id,
+            selected_harness.id
+        );
+    }
     if think && !harness::harness_supports_think(&selected_harness.id) {
         eprintln!(
             "warning: harness `{}` does not support --think; ignoring the request",
@@ -6158,10 +6256,13 @@ fn run_session(
             .unwrap_or_else(|| source.id.clone())
     });
 
+    // Held until this process exits, so a later start sees this run as live.
+    let mut _fresh_owner = None;
     let engine_claim = if selected_harness.id == engine::ENGINE_HARNESS_ID {
         if let Some(engine_session_id) = resume_group_id.as_deref() {
             run_budget::state::start(
                 &conn,
+                &coven_home,
                 &record,
                 engine_session_id,
                 max_turns.is_some(),
@@ -6169,7 +6270,7 @@ fn run_session(
             )?
         } else {
             if budget_engine.is_some() {
-                run_budget::state::start_fresh(&conn, &record)?;
+                _fresh_owner = Some(run_budget::state::start_fresh(&conn, &coven_home, &record)?);
             } else {
                 store::insert_session(&conn, &record)?;
             }
@@ -6270,18 +6371,23 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
-        let stream_conversation_hint = if is_resume {
-            harness::ConversationHint::Resume {
-                id: resume_group_id
-                    .as_ref()
-                    .expect("resume group exists")
-                    .clone(),
-            }
-        } else {
-            harness::ConversationHint::Init {
-                id: record.id.clone(),
-            }
-        };
+        let stream_conversation_hint =
+            if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
+                harness::ConversationHint::Init {
+                    id: claim.engine_session_id.clone(),
+                }
+            } else if is_resume {
+                harness::ConversationHint::Resume {
+                    id: resume_group_id
+                        .as_ref()
+                        .expect("resume group exists")
+                        .clone(),
+                }
+            } else {
+                harness::ConversationHint::Init {
+                    id: record.id.clone(),
+                }
+            };
         let familiar_for_args = spec
             .as_ref()
             .filter(|s| s.system_prompt_flag.is_some())

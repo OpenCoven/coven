@@ -247,6 +247,66 @@ pub(crate) fn build_launched_receipt(
     )
 }
 
+/// Construct a receipt only after the configured Psyche runtime returned its independently retained result.
+pub(super) fn build_psyche_receipt(
+    receipt_id: &str,
+    binding: &AutomationExecutionBinding,
+    familiar_id: &str,
+    at: DateTime<Utc>,
+    result: &serde_json::Value,
+    verifier_failed: bool,
+) -> Result<AutomationReceipt> {
+    // The one terminal failure names no failure class, as for every authenticated
+    // runtime-reported failure. The verifier step carries the cause.
+    let partial_failures = verifier_failed
+        .then(|| {
+            serde_json::from_value(serde_json::json!([
+                {"step": "verifier", "reason": "expectation_mismatch", "recovered": false}
+            ]))
+        })
+        .transpose()?;
+    build_authority_receipt(
+        receipt_id,
+        binding,
+        familiar_id,
+        at,
+        ReceiptObservation {
+            runtime: Some(RuntimeDescriptor {
+                runtime_id: binding.runtime.runtime_id.clone(),
+                capabilities: serde_json::from_value(serde_json::json!(["analysis.read"]))?,
+                model: None,
+            }),
+            side_effect_class: SideEffectClass::LocalRead,
+            exercised_capabilities: serde_json::from_value(serde_json::json!(["analysis.read"]))?,
+            result_digest: Some(DigestValue {
+                algorithm: DigestAlgorithm::Sha256,
+                canonicalization: Canonicalization::JcsRfc8785,
+                value: Sha256Digest::new(super::contract::canonical_json::sha256_digest(result)?)?,
+            }),
+            delivery_digest: None,
+            outcome: ReceiptOutcome {
+                disposition: if verifier_failed {
+                    TerminalOutcome::Failed
+                } else {
+                    TerminalOutcome::Succeeded
+                },
+                failure_class: None,
+                detail: None,
+                partial_failures,
+                recovery_disposition: Some(ReceiptRecoveryDisposition::NotRequired),
+            },
+            privacy: ReceiptPrivacy {
+                classification: PrivacyClassification::Operational,
+                retention: RetentionClass {
+                    classification: RetentionClassification::Standard,
+                    delete_after: None,
+                },
+                notes: None,
+            },
+        },
+    )
+}
+
 pub(crate) fn build_receipt_recorded_event(
     event_id: &str,
     receipt: &AutomationReceipt,

@@ -212,6 +212,27 @@ pub(crate) fn reconcile_invalid_active_names(coven_home: &Path) -> Result<()> {
     reconcile_non_utf8_active_names_locked(&pending_dir)
 }
 
+/// Run `observe` under the pending proposal store lock, so that what it sees
+/// of pending, claim and quarantine names is consistent with every rename in
+/// the store (each of which takes this lock). Without a pending directory
+/// there is no entry to observe and nothing to lock.
+pub(crate) fn with_store_lock<T>(
+    coven_home: &Path,
+    observe: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let pending_dir = coven_home.join("pending");
+    match fs::symlink_metadata(&pending_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let _guard = ProposalStoreLock::acquire(&pending_dir)?;
+            observe()
+        }
+        Ok(_) => anyhow::bail!("pending proposal store is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => observe(),
+        Err(error) => Err(error)
+            .with_context(|| format!("reading pending proposal store {}", pending_dir.display())),
+    }
+}
+
 pub(crate) fn quarantine(coven_home: &Path, path: &Path, reason: &str) -> Result<Option<PathBuf>> {
     let pending_dir = coven_home.join("pending");
     anyhow::ensure!(
@@ -228,11 +249,60 @@ struct PendingProposalUsage {
     bytes: u64,
 }
 
+// Count a missing replayable envelope against intake even while its file
+// is absent. A later submission must not take the owner's recovery slot.
+fn reserved_window_bytes(pending_dir: &Path) -> Result<BTreeMap<String, u64>> {
+    let home = pending_dir
+        .parent()
+        .context("pending directory has no parent")?;
+    let Some(conn) =
+        crate::store::open_existing_store_read_only(&home.join(crate::STORE_FILE_NAME))?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    // A store from an older daemon can be opened read-only before migration.
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coven_window_replay')",
+        [], |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn.prepare("SELECT proposal_id, length(envelope) FROM coven_window_replay")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    let mut reserved = BTreeMap::new();
+    for row in rows {
+        let (id, bytes) = row?;
+        reserved.insert(id, u64::try_from(bytes)?);
+    }
+    Ok(reserved)
+}
+
+fn window_file_id(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    let name = name
+        .strip_suffix(".approve.deciding")
+        .or_else(|| name.strip_suffix(".reject.deciding"))
+        .unwrap_or(name);
+    let stem = name.strip_suffix(".json")?;
+    let (familiar, id) = stem.split_at_checked(36)?;
+    Uuid::parse_str(familiar).ok()?;
+    let id = id.strip_prefix('-')?;
+    Uuid::parse_str(id).ok()?;
+    Some(id)
+}
+
 fn pending_proposal_usage(
     pending_dir: &Path,
     excluded_path: Option<&Path>,
 ) -> Result<PendingProposalUsage> {
     reconcile_non_utf8_active_names_locked(pending_dir)?;
+    let mut reserved = reserved_window_bytes(pending_dir)?;
+    if let Some(id) = excluded_path.and_then(window_file_id) {
+        reserved.remove(id);
+    }
     let mut usage = PendingProposalUsage::default();
     for entry in fs::read_dir(pending_dir)
         .with_context(|| format!("reading pending proposal store {}", pending_dir.display()))?
@@ -252,14 +322,36 @@ fn pending_proposal_usage(
             continue;
         }
         usage.count = usage.count.saturating_add(1);
-        usage.bytes = usage.bytes.saturating_add(metadata.len());
+        let bound_bytes = window_file_id(&path)
+            .and_then(|id| reserved.remove(id))
+            .unwrap_or_default();
+        usage.bytes = usage.bytes.saturating_add(metadata.len().max(bound_bytes));
         if excluded_path.is_none()
             && (usage.count >= MAX_PENDING_PROPOSALS || usage.bytes >= MAX_PENDING_PROPOSAL_BYTES)
         {
             break;
         }
     }
+    for bytes in reserved.into_values() {
+        usage.count = usage.count.saturating_add(1);
+        usage.bytes = usage.bytes.saturating_add(bytes);
+    }
     Ok(usage)
+}
+
+pub(crate) fn validate_replay_capacity(conn: &rusqlite::Connection, incoming: usize) -> Result<()> {
+    let (count, bytes): (i64, i64) = conn.query_row(
+        "SELECT count(*), coalesce(sum(length(envelope)),0) FROM coven_window_replay",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    validate_quota(
+        PendingProposalUsage {
+            count: count.try_into()?,
+            bytes: bytes.try_into()?,
+        },
+        incoming.try_into()?,
+    )
 }
 
 fn validate_quota(usage: PendingProposalUsage, incoming_bytes: u64) -> Result<()> {
@@ -338,6 +430,21 @@ pub(crate) fn publish_new(coven_home: &Path, path: &Path, body: &[u8]) -> Result
     let usage = pending_proposal_usage(&pending_dir, None)?;
     validate_quota(usage, u64::try_from(body.len()).unwrap_or(u64::MAX))?;
     write_atomic(path, body)
+}
+
+/// Publish a recovery copy without replacing an entry which appeared while
+/// the snapshot was being checked. A partial write never becomes pending.
+pub(crate) fn restore_missing(coven_home: &Path, path: &Path, body: &[u8]) -> Result<()> {
+    let dir = coven_home.join("pending");
+    anyhow::ensure!(path.parent() == Some(dir.as_path()));
+    let _guard = ProposalStoreLock::acquire(&dir)?;
+    let usage = pending_proposal_usage(&dir, Some(path))?;
+    validate_quota(usage, body.len() as u64)?;
+    let mut stage = tempfile::NamedTempFile::new_in(&dir)?;
+    stage.write_all(body)?;
+    stage.as_file().sync_all()?;
+    stage.persist_noclobber(path)?;
+    crate::durable_fs::sync_parent(path)
 }
 
 pub(crate) fn replace_existing(path: &Path, body: &[u8]) -> Result<()> {

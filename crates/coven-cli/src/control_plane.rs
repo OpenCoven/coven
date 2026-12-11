@@ -135,6 +135,19 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.definition.list.v1",
                     "coven.automations.definition.get.v1",
                     "coven.automations.command.v1",
+                    "coven.automations.psyche.pin.v1",
+                    "coven.automations.psyche.dispatch.v1",
+                    "coven.automations.psyche.inspectMissionAttempt.v1",
+                    "coven.automations.psyche.lookup.v1",
+                    "coven.automations.psyche.reconcile.v1",
+                    "coven.automations.psyche.events.v1",
+                    "coven.automations.psyche.protected.prepare.v1",
+                    "coven.automations.psyche.protected.approve.v1",
+                    "coven.automations.psyche.protected.expire.v1",
+                    "coven.automations.psyche.protected.withdraw.v1",
+                    "coven.automations.psyche.protected.lookup.v1",
+                    "coven.automations.psyche.protected.reconcile.v1",
+                    "coven.automations.psyche.settle.v1",
                     "coven.automations.definition.create.v1",
                     "coven.automations.definition.revise.v1",
                     "coven.automations.definition.disable.v1",
@@ -887,6 +900,24 @@ pub(crate) fn route_action_at(
                         error,
                     ),
                 ),
+            }
+        }
+        name if crate::automations::psyche_bridge::ACTIONS.contains(&name) => {
+            match crate::automations::psyche_bridge::execute(&payload, conn, authority) {
+                Ok(result) => (
+                    200,
+                    ControlActionResponse {
+                        ok: true,
+                        accepted: true,
+                        action: name.to_string(),
+                        status: ActionStatus::Completed,
+                        reason: None,
+                        error: None,
+                        result: Some(result),
+                        event: None,
+                    },
+                ),
+                Err(error) => typed_rejection(name, error),
             }
         }
         crate::automations::run_now::RUN_NOW_ACTION => {
@@ -3449,18 +3480,22 @@ mod tests {
         }
 
         // A versioned action is advertised only as an implemented command or
-        // a named read extension; nothing slips in outside the matrix.
+        // an explicit producer extension in its own negotiated profile.
         for action in advertised.iter().filter(|action| action.ends_with(".v1")) {
             let command = action.strip_prefix("coven.automations.").unwrap();
             assert!(
                 COMMAND_MATRIX.iter().any(|entry| entry.command == command
                     && entry.support == CommandSupport::Implemented)
                     || PRODUCER_READ_EXTENSIONS.contains(action)
+                    || crate::automations::psyche_bridge::ACTIONS.contains(action)
                     || *action == crate::automations::command_envelope::ACTION,
                 "{action} is advertised but absent from the command matrix"
             );
         }
-        for extension in PRODUCER_READ_EXTENSIONS {
+        for extension in PRODUCER_READ_EXTENSIONS
+            .iter()
+            .chain(crate::automations::psyche_bridge::ACTIONS)
+        {
             assert!(advertised.contains(extension), "{extension}");
         }
     }

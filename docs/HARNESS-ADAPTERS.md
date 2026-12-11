@@ -16,7 +16,7 @@ Coven should treat every harness as an adapter. The daemon ships a small bundled
 | --- | --- | --- |
 | Bundled compatibility default | Codex, Claude Code, GitHub Copilot CLI | Install the harness; no Coven recipe. |
 | Trusted opt-in recipe | Hermes 1.0.3, OpenCode 0.1.1 | Install the upstream CLI, then its named Coven recipe (for example, `coven adapter install hermes`). |
-| Experimental opt-in recipe | Grok Build 1.0.0 | Install the upstream CLI and recipe; the promotion checklist remains open. |
+| Experimental opt-in recipe | Grok Build 1.0.0, Antigravity CLI 0.1.0 | Install the upstream CLI and recipe; the promotion checklist remains open. |
 | Future adapter direction | Aider, Gemini, Cline, custom | No bundled or trusted-recipe claim. |
 
 The goal is a harness-neutral runtime:
@@ -147,6 +147,23 @@ adapters deserialize unchanged with everything off):
   native flags. Two forms: a single `--flag value` pair per policy (shown
   above), or an argv list per policy for boolean/multi-token permission flags:
   `{ "full_args": ["--allow-all"], "read_only_args": ["--deny-tool", "write"] }`.
+- `stream_protocol` (alias `streamProtocol`) names the wire format a stream
+  adapter speaks. Omit it for Claude-shaped `stream-json`. The only other
+  value is `agy-stream-json`, the Antigravity CLI's `event`-keyed protocol:
+  Coven translates it at the process pipes into the Claude-shaped frames every
+  stream consumer reads, and translates user turns the other way. It requires
+  `capabilities.stream`. A one-shot `coven run <id> --stream-json` passes the
+  prompt behind the adapter's `prompt_flag` when it declares one.
+- `effort_flag` (alias `effortFlag`) names the flag that takes a reasoning
+  effort level. `coven run --think` forwards `[flag, "high"]`, and
+  `--speed fast|balanced|thorough` forwards `low`, `medium`, or `high`. It
+  requires `capabilities.think` or `capabilities.speed`. The bundled Claude,
+  Copilot, and Coven Code adapters declare `--effort`; an adapter that
+  declares no effort flag gets no argument and a warning.
+- `models_command` (alias `modelsCommand`) lists the arguments that make the
+  executable print its available models, one `<id>` or `<id>  <label>` per
+  line (a tab, or two or more spaces, before the label). `coven adapter models <id>`
+  runs it and prints the result; see [Adapter commands](#adapter-commands).
 - `coven adapter list --json` includes the declared `capabilities` block for
   every bundled or manifest adapter, using the same field names as manifests.
 - `add_dir_flag` (alias `addDirFlag`) names the harness's native flag for
@@ -309,7 +326,18 @@ coven adapter list --json
 coven adapter doctor
 coven adapter doctor codex
 coven adapter doctor claude
+coven adapter models agy
+coven adapter models agy --json
 ```
+
+`coven adapter models <id>` asks the adapter's own CLI which models the
+signed-in account can use, each time it runs: nothing is cached or bundled, so
+the list is the harness's current answer. It works for an adapter that
+declares `models_command` (today the Antigravity CLI recipe). Other adapters
+report that they declare no model listing; pass a model id with
+`coven run <id> --model <model>` instead. If the CLI is not signed in, its own
+message is shown and the command exits non-zero. `--json` prints
+`{"harness": "<id>", "models": [{"id": "...", "label": "..."}]}`.
 
 `coven doctor` includes the same configured adapter set in its broader local runtime report.
 
@@ -394,10 +422,12 @@ A round is an engine model dispatch and its tool batch, not a chat message, indi
 
 Coven preserves `outcome: "turn_budget_exhausted"`, `run_budget_version`, `turn_budget`, `num_turns` and authoritative `continuation` metadata on its terminal result. Exhaustion is unfinished work, even when a stream-input engine exits zero at EOF. Provider errors, cancellation and a nonzero process exit remain failures independent of the model receipt; a successful model receipt cannot erase a later process failure. Ordinary budgeted text runs use the same receipt-bearing protocol internally, render response text rather than JSON, and report the observed round count after settlement.
 
-The engine session id is distinct from Coven's ledger session id. Coven records the engine id as the conversation identity and forwards it on `--continue`; it does not reconstruct tool history from text. Each resumed query receives a fresh finite allowance. A continuation receipt promises resumability only to the extent reported by the engine after persistence. Missing or mismatched engine sessions fail before new model work rather than creating a replacement conversation. Stop may terminate before persistence, so cancellation alone does not promise resumability. No released engine version or installed Chat capability is implied by the declaration.
+The engine session id is distinct from Coven's ledger session id. Coven records the engine id as the conversation identity and forwards it on `--continue`; it does not reconstruct tool history from text. Each resumed query receives a fresh finite allowance. A continuation receipt promises resumability only to the extent reported by the engine after persistence. Missing or mismatched engine sessions fail before new model work rather than creating a replacement conversation. Stop may terminate before persistence, so cancellation alone does not promise resumability of the stopped work. No released engine version or installed Chat capability is implied by the declaration.
 
 
-Continuation confirmation follows the mutable engine history across all its ledger aliases. Before a confirmed continuation starts, a durable compare-and-set reserves that history and marks its latest confirmation pending. A failed or unconfirmed save prevents every older alias from selecting stale tool history; selecting an older ledger row cannot bypass the latest state. Confirmed v1 histories keep receipt-bearing settlement even on an ordinary unbudgeted resume. Explicit budgeted continuity requires confirmed backing; an unbudgeted legacy history never observed under v1 retains its previous adapter path.
+Continuation confirmation follows the mutable engine history across all its ledger aliases. Before a confirmed continuation starts, a durable compare-and-set reserves that history and marks its latest confirmation pending. A failed or unconfirmed save prevents every older alias from selecting stale tool history; selecting an older ledger row cannot bypass the latest state. Confirmed v1 histories keep receipt-bearing settlement even on an ordinary unbudgeted resume. Explicit budgeted continuity requires confirmed backing once v1 has observed a history. A history v1 has never observed, such as one created before the extension, holds no budgeted work: an unbudgeted resume retains its previous adapter path, and a budgeted resume starts observing it, pending like a fresh history, records `engine_continuation_observed` on its ledger row, and resumes the engine's own save.
+
+A run that reserves an engine history holds an OS lock keyed by that history for as long as its process lives; the OS releases it however the process ends, including a hard kill. A start that finds the reservation's lock held refuses with *"Another run of this engine history is still running"*. A start that finds a pending reservation nobody holds, and no receipt retained by the run that made it, recovers it: that run was stopped, killed or crashed before its result. The engine saves its history atomically, once per finished query, so the history it last saved is a whole transcript, from before the stopped run or including it. The new run continues from it, records `engine_continuation_recovered` on its ledger row, and marks a still-`running` owner row `orphaned`. When no run of the history ever retained a receipt and v1 did not first observe it as an existing history, the engine never confirmed saving any of it, so the new run starts the engine conversation again under the same id (its session-id flag) instead of resuming. A retained receipt that did not confirm the save still refuses every alias.
 
 The negotiated executable is canonicalized and bound to the launch, so a managed engine selector changing after the probe cannot substitute an unchecked binary. An already parsed one-shot receipt and its engine identity survive stdout delivery failure. A stream-input disconnect retains observed identity and evidence but cannot promise safe resumption when later queries may have begun without being observed.
 

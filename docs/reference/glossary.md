@@ -5,6 +5,7 @@ read_when:
   - Onboarding a contributor or stakeholder
 title: "Glossary"
 description: "Glossary of Coven and OpenCoven terms: CastCodes, ACP, coven.daemon.v1, harness, adapter, familiar, ritual, project root, archive, sacrifice, and capability."
+source_adjacent_reason: "Names the adapter recipes and runtime terms defined by this repository's source."
 ---
 
 > **See also:** the repo-root [Coven glossary](/GLOSSARY) (`docs/GLOSSARY.md`) is the fuller canonical term list; this reference page is a condensed view that adds future orchestration terms.
@@ -21,7 +22,8 @@ The compatibility version exposed by the daemon socket API. Current stable value
 
 The PTY-facing component that maps the daemon's harness contract onto a
 specific CLI. Hermes 1.0.3 and OpenCode 0.1.1 are current trusted opt-in
-recipes; Grok Build 1.0.0 is an experimental opt-in recipe.
+recipes; Grok Build 1.0.0 and Antigravity CLI 0.1.0 are experimental opt-in
+recipes.
 
 Aider, Cline, and Gemini remain future adapter directions. See [Harness adapters](/reference/harness-adapters).
 

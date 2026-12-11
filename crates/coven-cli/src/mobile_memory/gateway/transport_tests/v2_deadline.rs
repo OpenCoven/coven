@@ -58,11 +58,15 @@ const LATER_RECORD: Duration = Duration::from_secs(20);
 const REJECTED_ON_ARRIVAL: Duration = Duration::from_secs(15);
 /// The documented `daemon stop` contract (`daemon.rs`).
 const STOP_BUDGET: Duration = Duration::from_secs(2);
-/// Discriminating bound for the budget returning every permit: reopening
-/// takes the manager's retry backoff (2 or 4 seconds here) plus one tick,
-/// while a room opened with a permit that only a later expiry frees would
-/// arrive a further 30 seconds on.
+/// Discriminating bound for the budget returning every permit, measured from
+/// the moment a room's previous hosting can last no longer: reopening takes
+/// the manager's retry backoff (2 or 4 seconds here) plus one tick, while a
+/// room opened with a permit that only a later expiry frees would arrive a
+/// further 30 seconds on.
 const REOPENED_TOGETHER: Duration = Duration::from_secs(15);
+/// How old a hosting may be when a step that needs most of its budget starts
+/// on it; anything older waits for the room's next hosting instead.
+const FRESH_HOSTING: Duration = Duration::from_secs(5);
 /// Hang guard only, far above anything load can produce.
 const HANG_GUARD: Duration = Duration::from_secs(120);
 /// Counter rooms the watcher follows; the cases never move past room 5.
@@ -228,6 +232,8 @@ impl Journey {
             .env_clear()
             .args(["--exact", CHILD_TEST, "--nocapture"])
             .env(CHILD_ENV, "1")
+            // Each room worker names its steps on stderr (#1855).
+            .env("COVEN_TEST_COUNTER_ROOM_TRACE", "1")
             .env("COVEN_HOME", &home)
             .env("HOME", &user)
             .env("TMPDIR", &home)
@@ -380,6 +386,28 @@ impl Journey {
         (result, shared)
     }
 
+    /// The `nth` hosting of room `counter`, or a later one if it is already
+    /// too old for the step that follows to finish well inside its budget.
+    /// Waiting for a late sibling in [`Self::assert_window_reopened`] can age
+    /// the hostings that reopened promptly (#1855).
+    fn fresh_hosting(&self, counter: u64, nth: usize) -> Hosting {
+        let mut nth = nth;
+        loop {
+            let hosting = self.hosting(counter, nth);
+            if hosting.by.elapsed() < FRESH_HOSTING {
+                return hosting;
+            }
+            note(
+                self.case,
+                format_args!(
+                    "room {counter} hosting {nth} is {:?} old; waiting for the next",
+                    hosting.by.elapsed()
+                ),
+            );
+            nth += 1;
+        }
+    }
+
     /// (1): the daemon left the room when the budget that began with this
     /// hosting ran out, whatever the peer sent in between.
     fn assert_original_deadline(&self, hosting: Hosting, departed: Instant) {
@@ -419,20 +447,41 @@ impl Journey {
     /// permits, so that needs every permit back, including the one the
     /// adversary's room held. `nth` names the expected hosting of each room
     /// from `floor` upward; the adversary's room is the first.
+    ///
+    /// Each room's reopening is timed from when its own previous hosting can
+    /// last no longer, not from the adversary's departure. Under load the
+    /// daemon can first open a sibling room many seconds after the adversary's
+    /// (#1855). That room then still holds its own permit for its own budget,
+    /// which is not a permit the budget failed to get back. The adversary's
+    /// room is timed from `departed` either way, so a permit it kept is still
+    /// caught.
     fn assert_window_reopened(&self, floor: u64, nth: [usize; 4], departed: Instant) {
         let mut hostings = Vec::new();
+        let mut began = Vec::new();
         for (offset, nth) in nth.into_iter().enumerate() {
             let counter = floor + u64::try_from(offset).unwrap();
-            let remaining = REOPENED_TOGETHER.saturating_sub(departed.elapsed());
+            // A room the window gained when the floor moved has no previous
+            // hosting; it can open as soon as the daemon leaves.
+            let previous = (nth > 1).then(|| self.hosting(counter, nth - 1));
+            began.push(previous.map(|previous| departed.saturating_duration_since(previous.after)));
+            let expired = previous.map_or(departed, |previous| {
+                departed.max(previous.by + HANDSHAKE_BUDGET)
+            });
+            let remaining = (expired + REOPENED_TOGETHER).saturating_duration_since(Instant::now());
             let Some(hosting) = self.hosting_within(counter, nth, remaining) else {
                 panic!(
-                    "{}: room {counter} was not reopened within {REOPENED_TOGETHER:?} of the daemon \
-                     leaving; the listener budget did not get its permit back",
+                    "{}: room {counter} was not reopened within {REOPENED_TOGETHER:?} of its \
+                     previous hosting expiring; the listener budget did not get its permit back \
+                     (previous hostings began {began:?} before the daemon left)",
                     self.case
                 );
             };
             hostings.push(hosting);
         }
+        note(
+            self.case,
+            format_args!("previous hostings began {began:?} before the daemon left"),
+        );
         assert!(
             hostings[0].after >= departed,
             "{}: the adversary's room was reopened before the daemon left it",
@@ -626,7 +675,7 @@ fn withheld_possession_proof_expires_at_the_original_deadline_without_a_host_cou
     journey.assert_counters("after the deadline", [0, 0], (1, 0));
     journey.assert_window_reopened(0, [2; 4], departed);
 
-    let second = journey.hosting(1, 2);
+    let second = journey.fresh_hosting(1, 2);
     let (result, tap) = journey.device_through(1, &script, false, second.by);
     assert!(result.is_err());
     assert_eq!(peer::inbound(&tap), 3);
@@ -676,7 +725,7 @@ fn delayed_handshake_records_do_not_extend_the_original_deadline() {
     journey.assert_counters("after the late proof", [0, 0], (1, 0));
 
     // Stop lands while the adversary is still holding the first record back.
-    let second = journey.hosting(1, 2);
+    let second = journey.fresh_hosting(1, 2);
     std::thread::scope(|scope| {
         let (announce, announced) = std::sync::mpsc::channel();
         let journey = &journey;
@@ -773,7 +822,7 @@ fn replayed_handshake_records_are_refused_or_expire_at_the_original_deadline() {
     journey.assert_counters("after the replayed first flight", [0, 0], (1, 0));
     journey.assert_window_reopened(0, [3, 2, 2, 2], departed);
 
-    let third = journey.hosting(0, 3);
+    let third = journey.fresh_hosting(0, 3);
     let mut replayer = journey.join(0);
     replayer
         .send(&recorded[0], Instant::now() + Duration::from_secs(30))
@@ -813,7 +862,7 @@ fn reordered_handshake_and_proof_records_are_refused_or_expire_at_the_original_d
     // From the peer: a device holding the genuine key sends its completion
     // before its proof. Both records are valid ciphertext and the proof is
     // authentic for this exchange; only the order is wrong.
-    journey.hosting(0, 2);
+    journey.fresh_hosting(0, 2);
     let mut insider = Insider::open(journey.join(0), &journey.pairing, &journey.room(0)).unwrap();
     let (proof, signature) = insider.challenge(&journey.fixture.device).unwrap();
     assert_eq!((proof.host_floor, proof.counter), (0, 0));
@@ -829,7 +878,7 @@ fn reordered_handshake_and_proof_records_are_refused_or_expire_at_the_original_d
     journey.assert_counters("after the reordered proof", [0, 0], (0, 0));
 
     // Stop lands while the same peer holds an authentic proof it has not sent.
-    let held = journey.hosting(1, 2);
+    let held = journey.fresh_hosting(1, 2);
     let mut insider = Insider::open(journey.join(1), &journey.pairing, &journey.room(1)).unwrap();
     let (proof, _unsent) = insider.challenge(&journey.fixture.device).unwrap();
     assert_eq!((proof.host_floor, proof.counter), (0, 1));

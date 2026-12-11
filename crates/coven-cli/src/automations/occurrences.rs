@@ -1174,7 +1174,7 @@ fn plan_bounded_definition_page(
                 continue;
             }
         };
-        if definition.status != RoutineStatus::Active {
+        if definition.status != RoutineStatus::Active || definition.declares_psyche_action() {
             continue;
         }
         let created_at = definition_created_at(conn, &definition.id).unwrap_or(now);
@@ -1238,7 +1238,7 @@ fn active_definitions(conn: &Connection) -> Result<(Vec<RoutineDefinition>, Vec<
                 continue;
             }
         };
-        if definition.status != RoutineStatus::Active {
+        if definition.status != RoutineStatus::Active || definition.declares_psyche_action() {
             continue;
         }
         definitions.push(definition);
@@ -1755,7 +1755,7 @@ fn plan_latest_due_occurrence_in_transaction(
     created_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<PlanOutcome, String> {
-    if definition.status != RoutineStatus::Active {
+    if definition.status != RoutineStatus::Active || definition.declares_psyche_action() {
         return Ok(PlanOutcome::NotDue);
     }
     let current = super::store::get_definition(conn, &definition.id)

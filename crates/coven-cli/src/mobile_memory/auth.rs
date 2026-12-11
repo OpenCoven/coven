@@ -695,13 +695,15 @@ mod tests {
         let (_temp, authenticator) = authenticator();
         let authenticator = Arc::new(authenticator);
         let barrier = Arc::new(Barrier::new(8));
+        let shared_nonce: [u8; 32] =
+            Sha256::digest(b"accepted_nonce_cannot_be_replayed_even_concurrently").into();
         let mut workers = Vec::new();
         for _ in 0..8 {
             let authenticator = authenticator.clone();
             let barrier = barrier.clone();
             workers.push(std::thread::spawn(move || {
                 barrier.wait();
-                authenticator.insert_nonce(Uuid::from_u128(1), [7; 32], 100, 100)
+                authenticator.insert_nonce(Uuid::from_u128(1), shared_nonce, 100, 100)
             }));
         }
         let accepted = workers

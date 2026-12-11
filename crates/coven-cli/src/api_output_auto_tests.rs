@@ -837,6 +837,45 @@ fn stage_dual_evidence_with_window(
     Ok((path, document))
 }
 
+#[test]
+fn interrupted_window_submission_recovers_the_exact_bound_body() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let (pending, doc) = stage_dual_evidence_with_window(home, true, true)?;
+    assert!(doc.scheduled().unwrap().veto_deadline().is_some());
+    reconcile_scheduled_submission_reservations(home)?;
+    assert_dual_receipt(home, &doc)?;
+    let (body, digest): (Vec<u8>, String) = store::open_store(&store_path(home))?.query_row(
+        "SELECT r.envelope,json_extract(a.detail,'$.windowReplayV1') FROM coven_window_replay r
+         JOIN ward_audit a ON a.id=r.submission_id WHERE r.proposal_id=?1 AND a.proposal_id=?1",
+        [doc.pending().id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(body, std::fs::read(pending)?);
+    assert_eq!(crate::threads_gate::sha256_hex(&body), digest);
+    Ok(())
+}
+
+#[test]
+fn missing_window_keeps_its_file_store_slot_for_owner_review() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let (pending, _) = stage_dual_evidence_with_window(home, false, true)?;
+    let original = std::fs::read(&pending)?;
+    std::fs::remove_file(&pending)?;
+    let dir = home.join("pending");
+    for i in 1..crate::proposal_store::MAX_PENDING_PROPOSALS {
+        std::fs::write(dir.join(format!("occupied-{i}.json")), b"{}")?;
+    }
+    let extra = dir.join("unrelated.json");
+    let error = crate::proposal_store::publish_new(home, &extra, b"{}").unwrap_err();
+    assert!(crate::proposal_store::quota_failure(&error).is_some());
+    assert!(!extra.exists());
+    crate::proposal_store::restore_missing(home, &pending, &original)?;
+    assert_eq!(std::fs::read(pending)?, original);
+    Ok(())
+}
+
 fn assert_dual_receipt(home: &Path, document: &ProposalEnvelopeDocument) -> Result<()> {
     let conn = store::open_store(&store_path(home))?;
     let id = document.pending().id.to_string();
@@ -1057,8 +1096,8 @@ fn output_auto_changed_sidecar_preserves_original_non_authorizing_refusal() -> R
             );
             let conn = store::open_store(&store_path(home))?;
             let (count, event, decision, detail): (i64, String, String, Option<String>) = conn.query_row(
-                "SELECT COUNT(*), event_type, decision, detail FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_rejected','proposal_approved','proposal_vetoed')",
-                [document.pending().id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                "SELECT COUNT(*), event_type, decision, detail FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_rejected','proposal_approved','proposal_vetoed',?2)",
+                [document.pending().id.to_string(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag().to_owned()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
             assert_eq!(count, 1);
             assert_eq!(event, "proposal_rejected");
@@ -1164,6 +1203,8 @@ fn output_auto_rejection_proof_refuses_corrupt_or_unbound_original_evidence() ->
         let copy = tempfile::tempdir()?;
         let conn = store::open_store(&store_path(copy.path()))?;
         let mut receipt = original_receipt.clone();
+        // This fixture copies the legacy audit-only proof into a fresh history.
+        receipt["detail"].as_object_mut().context("receipt detail")?.remove("windowReplayV1");
         let mut opening = original_opening.clone();
         match change {
             "auto-missing" => {

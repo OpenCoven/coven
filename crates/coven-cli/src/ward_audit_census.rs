@@ -6,9 +6,10 @@ use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
 use coven_threads_core::{
-    AuditEventType, Channel, ProposalApprovalAuditDetail, ProposalId,
-    ProposalWindowCloseAuditDetail, SurfaceId, ThreadId, WardAuditRecord, WindowCloseReason,
-    WriterId, WARD_AUDIT_SCHEMA_STATE_CURRENT_V020, WARD_AUDIT_SCHEMA_STATE_SQL,
+    AuditEventType, Channel, OwnerAttestedCloseAuditDetail, ProposalApprovalAuditDetail,
+    ProposalId, ProposalWindowCloseAuditDetail, SurfaceId, ThreadId, WardAuditRecord,
+    WindowCloseReason, WriterId, WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+    WARD_AUDIT_SCHEMA_STATE_CURRENT_V030, WARD_AUDIT_SCHEMA_STATE_SQL,
 };
 use rusqlite::{types::ValueRef, Connection, Row};
 use serde::Serialize;
@@ -71,11 +72,11 @@ enum Issue {
 }
 
 #[derive(Debug, Default, Serialize)]
-struct Artifacts {
-    pending: usize,
-    claims: usize,
-    quarantine: usize,
-    untrusted: usize,
+pub(crate) struct Artifacts {
+    pub(crate) pending: usize,
+    pub(crate) claims: usize,
+    pub(crate) quarantine: usize,
+    pub(crate) untrusted: usize,
 }
 
 #[derive(Default)]
@@ -140,25 +141,28 @@ pub(crate) fn load(home: &Path, max_rows: u32) -> Result<Census> {
 
 fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
     let schema: String = conn.query_row(WARD_AUDIT_SCHEMA_STATE_SQL, [], |row| row.get(0))?;
+    // Read-only: a store last opened by a 0.2.x daemon is still exact v0.2.0.
     ensure!(
-        schema == WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
-        "audit census requires current_v020 ward_audit; found {schema}; no migration performed"
+        schema == WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 || schema == WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+        "audit census requires current_v030 or current_v020 ward_audit; found {schema}; no migration performed"
     );
     let through_audit_id = conn.query_row(
         "SELECT COALESCE(MAX(id), 0) FROM main.ward_audit",
         [],
         |row| row.get(0),
     )?;
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare(&format!(
         "SELECT id, event_type, proposal_id, familiar_id, ward_version, ward_hash,
                 CAST(tier AS TEXT), decision, approver, diff_hash, detail,
                 files_touched, channel, thread_id, submitted_at, decided_at
          FROM main.ward_audit
          WHERE event_type IN ('proposal_window_opened', 'proposal_approved',
-                              'proposal_rejected', 'proposal_vetoed', 'proposal_expired')
+                              'proposal_rejected', 'proposal_vetoed', 'proposal_expired',
+                              '{outcome_unresolved}')
             OR decision = 'proposal-apply-intent'
          ORDER BY id LIMIT ?1",
-    )?;
+        outcome_unresolved = AuditEventType::ProposalOutcomeUnresolved.tag(),
+    ))?;
     let mut rows = statement.query([i64::from(max_rows) + 1])?;
     let mut histories = BTreeMap::<(Option<Uuid>, Option<i64>), History>::new();
     let mut scanned_history_rows = 0;
@@ -255,7 +259,7 @@ fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
     })
 }
 
-fn decode_record(row: &Row<'_>) -> Result<WardAuditRecord> {
+pub(crate) fn decode_record(row: &Row<'_>) -> Result<WardAuditRecord> {
     let channel = row
         .get::<_, Option<String>>(12)?
         .map(|value| match value.as_str() {
@@ -304,6 +308,13 @@ fn window_close(record: &WardAuditRecord) -> Result<Option<WindowCloseReason>> {
         AuditEventType::ProposalRejected | AuditEventType::ProposalVetoed => Some(
             serde_json::from_str::<ProposalWindowCloseAuditDetail>(detail)?,
         ),
+        // The owner-attested close (coven-threads#144): outcome unknown, the
+        // target may have been written. It is typed, but never an approval.
+        AuditEventType::ProposalOutcomeUnresolved => {
+            return Ok(Some(
+                serde_json::from_str::<OwnerAttestedCloseAuditDetail>(detail)?.reason,
+            ))
+        }
         _ => None,
     };
     Ok(close.map(|close| close.reason))
@@ -393,6 +404,31 @@ fn classify(proposal_id: Option<Uuid>, history: History, artifacts: Artifacts) -
     }
 }
 
+/// Use the same bounded filename inventory for discovery and reporting. A
+/// partial or ambiguous inventory cannot establish absence for any proposal.
+pub(crate) fn exclude_observed_artifacts(
+    home: &Path,
+    ids: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let (observed, unattributed) = observe_artifacts(home)?;
+    if unattributed != 0 {
+        ids.clear();
+    } else {
+        ids.retain(|id| Uuid::parse_str(id).is_ok_and(|id| !observed.contains_key(&id)));
+    }
+    Ok(())
+}
+
+/// The bounded filename inventory for one proposal, or `None` when an
+/// unattributed entry means the inventory cannot establish absence.
+pub(crate) fn observe_window_artifacts(home: &Path, proposal: Uuid) -> Result<Option<Artifacts>> {
+    let (mut observed, unattributed) = observe_artifacts(home)?;
+    Ok((unattributed == 0).then(|| observed.remove(&proposal).unwrap_or_default()))
+}
+
 fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> {
     let mut artifacts = BTreeMap::<Uuid, Artifacts>::new();
     let mut entries = 0;
@@ -452,7 +488,7 @@ fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> 
     Ok((artifacts, unattributed))
 }
 
-fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
+pub(crate) fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
     let (stem, suffix) = name.rsplit_once(".json")?;
     let start = stem.len().checked_sub(36)?;
     let prefix = stem.get(..start)?;
@@ -465,7 +501,7 @@ fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use coven_threads_core::{ProposalWindowAuditDetail, WARD_AUDIT_SCHEMA_SQL};
     use rusqlite::params;
@@ -626,7 +662,12 @@ mod tests {
 
     #[test]
     fn duplicate_uuid_spellings_scope_and_order_are_inconsistent() -> Result<()> {
-        let (home, conn) = store()?;
+        // The 0.3.0 store refuses a second terminal under another spelling of
+        // the same id (coven-threads#144), so this history can only come from
+        // an exact v0.2.0 store, which the census still reads.
+        let home = tempfile::tempdir()?;
+        let conn = Connection::open(home.path().join(crate::STORE_FILE_NAME))?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_V020_SQL)?;
         let (event, detail) = close(WindowCloseReason::Superseded)?;
         let id = Uuid::from_u128(0xabcdef).to_string();
         append(
@@ -914,6 +955,29 @@ mod tests {
     }
 
     #[test]
+    fn orphan_discovery_excludes_claims_and_unattributed_artifacts() -> Result<()> {
+        use std::collections::BTreeSet;
+        let home = tempfile::tempdir()?;
+        let pending = home.path().join("pending");
+        fs::create_dir(&pending)?;
+        let claimed = Uuid::new_v4().to_string();
+        let missing = Uuid::new_v4().to_string();
+        let both = BTreeSet::from([claimed.clone(), missing.clone()]);
+        fs::write(
+            pending.join(format!("sage-{claimed}.json.approve.deciding")),
+            b"",
+        )?;
+        let mut candidates = both.clone();
+        exclude_observed_artifacts(home.path(), &mut candidates)?;
+        assert_eq!(candidates, BTreeSet::from([missing]));
+        fs::write(pending.join("unknown"), b"")?;
+        let mut candidates = both;
+        exclude_observed_artifacts(home.path(), &mut candidates)?;
+        assert!(candidates.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn artifacts_are_bounded_unverified_names_not_execution_authority() -> Result<()> {
         let (home, conn) = store()?;
         let id = Uuid::new_v4().to_string();
@@ -1049,6 +1113,169 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// Seed a held window through the 0.3.0 store guards: a scheduled
+    /// submission receipt, its opening (deadline `deadline`) and, when
+    /// `intent`, the daemon's apply intent row. No trigger is disabled.
+    pub(crate) fn seed_held_window(
+        conn: &Connection,
+        intent: bool,
+        deadline: OffsetDateTime,
+    ) -> Result<String> {
+        seed_held_window_at(conn, intent, deadline, "2026-09-13T00:00:00Z")
+    }
+
+    /// As above, with the receipt and opening stored as `submitted_text`.
+    pub(crate) fn seed_held_window_at(
+        conn: &Connection,
+        intent: bool,
+        deadline: OffsetDateTime,
+        submitted_text: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let staged = OffsetDateTime::parse("2026-09-13T00:00:00Z", &Rfc3339)?;
+        let opening = serde_json::to_string(&ProposalWindowAuditDetail {
+            approval_path_label: "familiar_review".to_owned(),
+            deadline,
+            earliest_close: staged + time::Duration::minutes(1),
+            evidence_replay_hash_hex: "00".repeat(32),
+            affected_regions: Vec::new(),
+        })?;
+        let insert = |event: &str, decision: &str, detail: Option<String>| -> Result<()> {
+            conn.execute(
+                "INSERT INTO ward_audit (
+                    event_type, proposal_id, familiar_id, ward_hash, decision,
+                    detail, files_touched, channel, submitted_at, decided_at
+                 ) VALUES (?1, ?2, 'sage', ?3, ?4, ?5, '[\"reviewed/skill.md\"]',
+                           'mutation', ?6, ?6)",
+                params![event, id, vec![0_u8; 32], decision, detail, submitted_text],
+            )?;
+            Ok(())
+        };
+        insert(
+            AuditEventType::ProposalSubmitted.tag(),
+            "staged:scheduled",
+            None,
+        )?;
+        insert(
+            AuditEventType::ProposalWindowOpened.tag(),
+            "window-opened",
+            Some(opening),
+        )?;
+        if intent {
+            insert(
+                AuditEventType::ValidationVerdict.tag(),
+                "proposal-apply-intent",
+                Some("{}".to_owned()),
+            )?;
+        }
+        Ok(id)
+    }
+
+    /// A held interrupted-apply window and the owner's outcome-unknown close,
+    /// inserted through the owner-attestation trigger like any other row.
+    pub(crate) fn seed_owner_outcome_unresolved(conn: &Connection) -> Result<(String, i64)> {
+        seed_owner_outcome_unresolved_with(conn, true)
+    }
+
+    /// As above; without an intent the close attests pre-marker history.
+    pub(crate) fn seed_owner_outcome_unresolved_with(
+        conn: &Connection,
+        intent: bool,
+    ) -> Result<(String, i64)> {
+        use coven_threads_core::{
+            AttestationMethod, OwnerAttestation, OwnerAttestedCloseAuditDetail,
+            UnresolvedEligibility,
+        };
+        let deadline = OffsetDateTime::parse("2026-09-13T00:05:00Z", &Rfc3339)?;
+        let id = seed_held_window(conn, intent, deadline)?;
+        let owner = WriterId::new("owner:local-ipc");
+        let attestation = OwnerAttestation::new(
+            ProposalId(Uuid::parse_str(&id)?),
+            owner.clone(),
+            AttestationMethod::OwnerCommand,
+            "ab".repeat(32),
+            "00".repeat(32),
+            if intent {
+                UnresolvedEligibility::InterruptedApply
+            } else {
+                UnresolvedEligibility::PreMarkerHistory
+            },
+            intent,
+            false,
+            OffsetDateTime::parse("2026-09-13T00:00:00Z", &Rfc3339)?,
+            (!intent).then_some(i64::from(i32::MAX)),
+        );
+        let detail = serde_json::to_string(&OwnerAttestedCloseAuditDetail::new(
+            attestation,
+            "The owner cannot tell whether the write happened.".to_owned(),
+        ))?;
+        conn.execute(
+            "INSERT INTO ward_audit (
+                event_type, proposal_id, familiar_id, ward_hash, decision,
+                approver, detail, files_touched, channel, submitted_at, decided_at
+             ) VALUES (?1, ?2, 'sage', ?3, ?4, ?5, ?6, '[\"reviewed/skill.md\"]',
+                       'mutation', '2026-09-13T00:06:00Z', '2026-09-13T00:06:00Z')",
+            params![
+                AuditEventType::ProposalOutcomeUnresolved.tag(),
+                id,
+                vec![0_u8; 32],
+                WindowCloseReason::RecoveryUnresolved.tag(),
+                owner.as_str(),
+                detail
+            ],
+        )?;
+        Ok((id, conn.last_insert_rowid()))
+    }
+
+    #[test]
+    fn owner_outcome_unresolved_close_is_a_typed_terminal() -> Result<()> {
+        let (home, conn) = store()?;
+        let (id, close) = seed_owner_outcome_unresolved(&conn)?;
+
+        let report = load(home.path(), 100)?;
+
+        assert_eq!(report.windows.len(), 1, "{report:?}");
+        let window = &report.windows[0];
+        assert_eq!(window.proposal_id, Some(Uuid::parse_str(&id)?));
+        assert!(
+            matches!(window.classification, Classification::TypedTerminalRecorded),
+            "{report:?}"
+        );
+        assert_eq!(window.terminal_rows, vec![close]);
+        assert_eq!(
+            window.close_reason,
+            Some(WindowCloseReason::RecoveryUnresolved)
+        );
+        assert_eq!(report.unresolved_histories, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn census_reads_an_exact_v020_store_without_migrating_it() -> Result<()> {
+        // A store last opened by a 0.2.x daemon is still inventoried read-only.
+        let home = tempfile::tempdir()?;
+        let conn = Connection::open(home.path().join(crate::STORE_FILE_NAME))?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_V020_SQL)?;
+        let id = Uuid::new_v4().to_string();
+        append(
+            &conn,
+            &id,
+            "proposal_window_opened",
+            Some(&opening()?),
+            "sage",
+        )?;
+
+        let report = load(home.path(), 100)?;
+
+        assert_eq!(report.windows.len(), 1, "{report:?}");
+        let state: String = conn.query_row(WARD_AUDIT_SCHEMA_STATE_SQL, [], |row| row.get(0))?;
+        assert_eq!(
+            state,
+            coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020
+        );
         Ok(())
     }
 

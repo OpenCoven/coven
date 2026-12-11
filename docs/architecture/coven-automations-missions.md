@@ -279,6 +279,8 @@ The owner-only `coven missions owner --json` action returns the daemon store's `
 
 `coven missions report MISSION_ID --expected-principal ID --json` reads the owner-only terminal report. A successful reply contains `missionId`, `principalId`, the verified `artifact` metadata, and its Markdown `content`. The daemon obtains the session from the stored mission. It uses one database snapshot to identify the authorized owner, retained terminal event and corresponding metadata. Complete observation, the recorded JCS SHA-256 digest and the UTF-8 byte bound apply before disclosure. A report whose retained event is absent, changed or unavailable returns `NOT_FOUND`. Ordinary mission reads still report mission state separately.
 
+For the experimental `retention-report.1` envelope, the mission view and report action use the signed Psyche receipt bound to that mission's successful attempt. Coven rechecks the original signer, attempt binding, and deterministic report in the retained result. The report artifact is identified by `psyche:receipt:<receiptId>` and preserves the evaluated retention shortfall. An attempt with an unresolved acknowledgment stays `reconciling` and has no report. If a settled receipt becomes untrusted, the mission keeps its settlement and withholds the report. These reads work with fresh admissions disabled.
+
 ## Fail-closed rules
 
 1. A principal comes only from the transport. A body field never grants

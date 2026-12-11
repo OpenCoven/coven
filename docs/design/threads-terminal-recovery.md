@@ -162,9 +162,7 @@ historical database corruption or infer missing close evidence for past writes.
 
 ## Deployed-history classification boundary
 
-Startup and decision recovery classify retained pending items; they do not
-perform a census of every historical `ward_audit` opening. The separate operator
-command below inventories that history without changing recovery behavior.
+Decision recovery classifies retained items. The scheduler also checks committed submissions and openings for the missing-envelope case below. The operator census inventories the history independently and is read-only.
 
 | Evidence available | Existing recovery disposition |
 | --- | --- |
@@ -172,8 +170,10 @@ command below inventories that history without changing recovery behavior.
 | Human-labelled envelope contradicts its opening, but original receipt and opening are fully provable and unapplied | Reconstruct rejection context only; never execute or rewrite it as approved history. |
 | Transient authority read failure | Preserve request, claim, and reservation for retry; an I/O error is not proof of invalid authority. |
 | Existing valid terminal plus leftover pending item | Consume leftover state idempotently without another write or terminal. |
-| Interrupted apply, corrupt/misbound receipt, unprovable original opening, or invalid decision origin | Preserve/quarantine evidence for explicit recovery; no fabricated no-write assertion or close. |
-| Audit opening without any retained pending/claim item | Outside the pending-item classifier; not automatically repaired or certified closed. |
+| Interrupted apply, corrupt/misbound receipt, unprovable original opening, or invalid decision origin | Preserve the original evidence for explicit recovery. A retained applying sidecar, durable intent, or ambiguous receipt prevents automatic orphan settlement. |
+| Audit opening without any retained pending/claim item | Restore a valid retained replay copy for owner review if available. With the staged bytes and replay copy both missing, the scheduler may issue one typed `revalidation_failed` after the original deadline under the staging and receipt checks below. |
+
+The first writable initialization with the marker records the current highest audit row ID in store metadata. Eligibility depends on the submission row falling strictly after that boundary. Opening a pre-marker proposal after the upgrade leaves it held. For an audit-only orphan, the scheduler rechecks the matching submission and opening, derived deadline and scope, absence of further proposal history, replay copy and reservations, and the pending and quarantine inventory under the Ward write lock and durable transaction. Unattributed artifacts or failed reads prevent settlement. A successful rejection has `replay_hash_matched=false` and records no apply.
 
 ### Read-only operator census
 
@@ -186,8 +186,9 @@ This offline-capable command reads the selected `COVEN_HOME/coven.sqlite3`
 without starting a daemon, initializing a profile, installing/migrating a schema,
 or consulting the current familiar registry. Deleted familiars and openings
 without retained proposals therefore remain visible. Only the exact canonical
-`current_v020` audit schema is accepted; missing, legacy, or unknown schemas
-produce an explicit error, not a successful empty report.
+`current_v030` audit schema, or an exact `current_v020` store not yet opened by
+a 0.3.0 daemon, is accepted; missing, legacy, or unknown schemas produce an
+explicit error, not a successful empty report.
 
 The JSON format is `coven.ward-window-census.v1`. `complete: true` and exit status
 zero mean the **bounded audit inventory completed**, not that every window is
@@ -200,9 +201,9 @@ target contents, approval rationale, or proposal bodies.
 | --- | --- |
 | `typed_terminal_recorded` | Exactly one opening and one core-valid typed terminal, with consistent familiar/target context, compatible available channels, and append order. This is not independent proof of original submission authority, replay inputs, or applied bytes. Existing recovery may consume retained leftovers idempotently. |
 | `open_unverified` | No terminal; a pending/claim filename was observed. Its contents, eligibility, and authority were not validated. Use existing daemon recovery only under its own receipt and revalidation gates. |
-| `quarantined_opening` / `untrusted_artifacts` | No terminal; only quarantined or untrusted matching names were observed. Preserve evidence for explicit recovery; do not promote these artifacts into the active queue. |
-| `orphaned_opening` | No terminal or recognized matching artifact name was observed. This is outside automatic per-item recovery; preserve the audit snapshot and investigate missing or unattributed proposal evidence. |
-| `unprovable_apply` | Apply intent exists without a terminal. Neither current bytes nor an absent claim proves that no write occurred. Preserve intent and before-image evidence for explicit recovery. |
+| `quarantined_opening` / `untrusted_artifacts` | The census found retained artifacts. Preserve them for investigation. Automatic orphan settlement excludes these proposals. The adopted design calls for separate replay qualification and an owner restore path for replayable quarantines. Those paths require their own daemon evidence. |
+| `orphaned_opening` | The census observed no terminal or matching artifact name. Preserve its snapshot. Only the daemon can establish post-marker eligibility, recheck the original deadline and receipts, and append the typed rejection. Legacy and ambiguous histories remain held. |
+| `unprovable_apply` | Apply intent exists without a terminal. Neither current bytes nor an absent claim proves that no write occurred. Preserve intent and before-image evidence for explicit recovery. Recovery never closes it; only the owner can, as outcome unknown (see [Owner close: outcome unknown](#owner-close-outcome-unknown)). |
 | `inconsistent_history` | Invalid records, missing typed closes, duplicate openings/terminals, reverse append order, apply intent outside its opening/terminal interval, or contradictory scope. Preserve the original rows; do not manufacture an approval or balancing rejection. |
 
 Audit reads and the canonical schema fingerprint share one SQLite read
@@ -237,3 +238,102 @@ diagnostic; it installs no schema or persistent state to undo.
 For deterministic scheduler deadlines, use the opt-in
 [Threads test clock](threads-test-clock.md). Neither the clock nor seeded
 historical recovery fixtures grant protected-write authority.
+
+## Owner close: outcome unknown
+
+coven-threads 0.3.0 (coven-threads#144, option B) adds one typed close that is
+neither an approval nor a rejection: `proposal_outcome_unresolved` with reason
+`recovery_unresolved`, meaning **closed, outcome unknown, the target may have
+been written**. Opening a store migrates `ward_audit` to `current_v030` (exact
+v0.2.0 forward, legacy through v0.2.0). There is no automatic rollback; Threads'
+explicit rollback refuses once such a close exists.
+
+Upgrade every process that opens the store together. The first 0.3.0
+process to open it (the daemon or a CLI command) migrates it, and an older
+daemon still running then fails closed on its next store open
+("unsupported ward_audit schema fingerprint state: current_v030") until it
+is restarted on 0.3.0. A store with an open veto window migrates in place:
+the rebuild keeps every `coven_window_replay` reference.
+
+A store in which a row references a `ward_audit` id that does not exist does
+not open. The check runs before the ledger is created or rebuilt, so such a
+store is left as it was (unmigrated, unrepaired, and without a ledger if it had
+none), and again once the schema step is over, whatever shape the store started
+in. `ward_audit` is append-only and every connection keeps
+foreign keys on, so a dangling reference means a lost row or damage.
+
+Only the owner writes it, through
+`POST /api/v1/threads/proposals/:id/close-outcome-unknown` on owner-local IPC.
+Threads cannot tell the owner from a daemon that fills the owner fields in, so
+"never automatic" is Coven's guarantee. The writer needs an authenticated
+owner, which can be made only from proof that the daemon accepted the request
+on its owner IPC socket (`daemon::OwnerIpcConnection`, a type with a private
+field). Outside the `daemon` module the compiler enforces that for safe code:
+no other module can make the proof. The `RequestAuthority::OwnerLocalIpc` value
+that in-process callers pass by default is not enough, so a request through the
+in-process API entry points gets `403`. The ordinary decision writer refuses
+the event. Recovery, the scheduler and the reconciler do not call it.
+
+Inside `daemon`, and against unsafe code, nothing but review stands in the way,
+helped by a source test. The test pins the spelling of every code line under
+`src/` that names the proof type, the field that carries it or the daemon's API
+entry point, requires the one construction to sit in the socket dispatch, and
+fails if anything outside the route names the writer's module, aliases
+included, or the route itself. It catches the ordinary ways of adding a second
+construction, an alias or a second caller. It is a tripwire, not a proof: it
+does not see code pulled in from outside `src/`, code hidden behind a comment
+marker, or a new caller inside `daemon` that hands the dispatch function the
+owner guard itself. Closing that last gap means minting the proof where the
+listener accepts the connection, which is not done here.
+
+The close is offered only for a window Coven holds:
+
+- the original deadline has passed;
+- there is no terminal, no `apply_audit` row, and no pending proposal or live
+  claim (those remain the ordinary path's). A persisted audit reservation left
+  by a crash is not a decision in flight: the close releases it, as the
+  ordinary terminals do;
+- and either an apply intent row or a retained applying sidecar shows a write
+  may have started (`interrupted_apply`), or the submission receipt is at or
+  before `store_meta.threads_window_durability_v1` and nothing at all remains of
+  the proposal on disk (`pre_marker_history`).
+
+Post-marker windows without an intent stay with automatic orphan settlement, and
+quarantined or restorable windows stay with recovery and the owner restore path.
+
+Under the Ward write/audit lock and one durable `IMMEDIATE` transaction, Coven
+reads the proposal's committed rows with their ids, observes the proposal's
+pending, claim and quarantine names under the proposal store lock (which every
+rename between them takes, so a decision in another process cannot be missed
+mid-rename), refuses a missing or non-canonical durability marker, builds the attestation
+(the marker's audit id, a SHA-256 of the owner request, the opening's replay
+hash). The request digest is taken over a domain tag, the proposal id, the
+authenticated owner and the rationale, not over the request bytes, so the same
+request in another JSON spelling is the same request. Coven then calls
+`check_owner_attested_close` with the authenticated owner, and appends the row
+bound to the opening's stored familiar, hash, targets and channel. It never
+touches the target bytes, the intent row or any retained artifact. Repeating
+the same request returns the committed close; a different request is refused,
+and the store's single-terminal trigger keeps concurrent writers to one close.
+
+Three limits are known and left as they are. None lets anything but an
+explicit owner command write the close.
+
+- **The durability marker is written whenever it is absent.** Store
+  initialization sets it to the highest audit id whenever the row is missing,
+  which is how a store from before the marker gets one. A marker lost from a
+  populated store is therefore replaced at the next process start with a
+  later boundary. Automatic orphan settlement then holds the windows before
+  it, which fails closed. The owner close does not: it becomes available for
+  those windows as `pre_marker_history`, so the owner's eligibility widens,
+  still by explicit owner command only. Nothing deletes the row, and within
+  one process a missing marker refuses the close. The marker is shared with
+  orphan settlement, so a change belongs with that work.
+- **One artifact name that cannot be attributed makes the inventory ambiguous
+  for every window.** Orphan settlement then settles nothing and every owner
+  close is refused with `close-outcome-unknown-artifacts-ambiguous`, until the
+  entry is dealt with. More than 4096 entries is an error. The rule is shared
+  with orphan settlement: a partial inventory cannot establish absence.
+- **A full ledger refuses the close with a generic error,** not
+  `507 ward_audit_capacity_exceeded`. No row is written.
+
