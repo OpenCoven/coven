@@ -1,5 +1,5 @@
 {
-  "policy_sha256": "83102d8b6a16b030db3801002ae7ffafb51434e57de96ae679b5f47775fb41cb",
+  "policy_sha256": "d8ed89d493ae08a418035cdc2819e92ac15ff70bf054cb796f3cc036d3f5785c",
   "commands": [
     [
       "python3",
@@ -60,6 +60,10 @@
     [
       "python3",
       "scripts/check-ci-workflow-test.py"
+    ],
+    [
+      "python3",
+      "scripts/cancel-dissolved-merge-groups-test.py"
     ],
     [
       "python3",
