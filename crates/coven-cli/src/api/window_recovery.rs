@@ -76,7 +76,35 @@ pub(super) fn missing_windows(
 // Candidate discovery only. Settlement must also check filesystem evidence,
 // validate both typed receipts and repeat the checks in its write transaction.
 fn audit_only_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTreeSet<String>> {
-    let mut statement = conn.prepare(
+    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Absent)?;
+    crate::ward_audit_census::exclude_observed_artifacts(home, &mut candidates)?;
+    Ok(candidates)
+}
+
+#[derive(Clone, Copy)]
+enum ReplayCopy {
+    /// The window has no retained replay copy.
+    Absent,
+    /// The window may or may not have one.
+    Any,
+}
+
+/// Proposals whose committed history is exactly one post-marker scheduled
+/// submission and one matching opening, and nothing else: no terminal of any
+/// kind (an untyped legacy one included), no apply intent and no reservation.
+/// A missing intent proves that no write started only after the durability
+/// marker (#1899 work item 2).
+fn post_marker_receipt_pairs(
+    conn: &rusqlite::Connection,
+    replay: ReplayCopy,
+) -> Result<BTreeSet<String>> {
+    let replay = match replay {
+        ReplayCopy::Absent => {
+            "AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)"
+        }
+        ReplayCopy::Any => "",
+    };
+    let mut statement = conn.prepare(&format!(
         "SELECT o.proposal_id
          FROM ward_audit o
          JOIN ward_audit s ON s.proposal_id=o.proposal_id
@@ -94,14 +122,12 @@ fn audit_only_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTr
            AND o.thread_id IS NULL AND s.thread_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM ward_audit x WHERE x.proposal_id=o.proposal_id
                            AND x.id NOT IN (o.id,s.id))
-           AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)
+           {replay}
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations
                            WHERE instr(token,o.proposal_id)>0)",
-    )?;
+    ))?;
     let ids = statement.query_map([], |row| row.get(0))?;
-    let mut candidates = ids.collect::<rusqlite::Result<_>>()?;
-    crate::ward_audit_census::exclude_observed_artifacts(home, &mut candidates)?;
-    Ok(candidates)
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
 // Caller owns the write/audit lock. Recheck the inventory and both committed
@@ -133,11 +159,74 @@ struct OrphanReceipts {
     tier: String,
 }
 
+/// A window whose two committed receipts were checked against each other and
+/// whose original deadline has passed. Its close binds to these values.
+struct ProvenWindow {
+    familiar: String,
+    hash: Vec<u8>,
+    targets: Vec<String>,
+    approval_path_label: String,
+    channel: coven_threads_core::Channel,
+    /// The submission receipt's `windowReplayV1` digest of the staged bytes.
+    replay_digest: String,
+}
+
 fn settle_one_orphan(
     conn: &rusqlite::Connection,
     id: &str,
     now: time::OffsetDateTime,
 ) -> Result<bool> {
+    let Some(window) = proven_window(conn, id, now)? else {
+        return Ok(false);
+    };
+    append_recovery_close(
+        conn,
+        id,
+        &window,
+        coven_threads_core::WindowCloseReason::RevalidationFailed,
+        now,
+    )?;
+    Ok(true)
+}
+
+fn append_recovery_close(
+    conn: &rusqlite::Connection,
+    id: &str,
+    window: &ProvenWindow,
+    reason: coven_threads_core::WindowCloseReason,
+    now: time::OffsetDateTime,
+) -> Result<()> {
+    let close = coven_threads_core::ProposalWindowCloseAuditDetail {
+        reason,
+        replay_hash_matched: Some(false),
+        rationale: None,
+    };
+    append_proposal_decision_audit(
+        conn,
+        ProposalDecisionAudit {
+            event_type: coven_threads_core::AuditEventType::ProposalRejected,
+            proposal_id: id,
+            familiar_id: &window.familiar,
+            weave_hash: &window.hash,
+            approver: None,
+            files_touched: &window.targets,
+            decision: close.reason.tag(),
+            approval_rationale: None,
+            approval_path_label: &window.approval_path_label,
+            window_close: Some(&close),
+            channel: window.channel,
+        },
+        now,
+    )
+}
+
+// Recheck both committed receipts against each other, against the opening
+// the classification implies, and against the original deadline.
+fn proven_window(
+    conn: &rusqlite::Connection,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<Option<ProvenWindow>> {
     let OrphanReceipts { submission, opening, staged, familiar, hash, targets, channel, tier } = conn.query_row(
         "SELECT s.detail,o.detail,s.submitted_at,s.familiar_id,s.ward_hash,s.files_touched,s.channel,s.tier
          FROM ward_audit s JOIN ward_audit o ON o.proposal_id=s.proposal_id
@@ -159,19 +248,19 @@ fn settle_one_orphan(
         serde_json::from_str::<Vec<String>>(&targets),
         time::OffsetDateTime::parse(&staged, &time::format_description::well_known::Rfc3339),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Ok(classification) = serde_json::from_value::<coven_threads_core::ProposalClassification>(
         receipt["classification"].clone(),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(window) = classification.approval_path.veto_window() else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Ok(deadline), Ok(earliest)) = (window.deadline(staged), window.earliest_close(staged))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let expected = committed_opening_detail(&classification, deadline, earliest);
     if now < deadline
@@ -193,31 +282,256 @@ fn settle_one_orphan(
             .as_str()
             .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let close = coven_threads_core::ProposalWindowCloseAuditDetail {
-        reason: coven_threads_core::WindowCloseReason::RevalidationFailed,
-        replay_hash_matched: Some(false),
-        rationale: None,
+    let replay_digest = receipt["windowReplayV1"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    Ok(Some(ProvenWindow {
+        familiar,
+        hash,
+        targets,
+        approval_path_label: expected.approval_path_label,
+        channel: classification.channel,
+        replay_digest,
+    }))
+}
+
+/// Settle quarantined and untrusted windows after their deadline (#1899,
+/// memo §7). Only a post-marker window qualifies whose sole retained
+/// artifacts are quarantined pending items or untrusted names. Any claim name,
+/// live or quarantined, holds it: an unreadable or applying claim cannot show
+/// that no write started. The close never moves or deletes a quarantined or
+/// untrusted file; they stay for investigation. Caller owns the write/audit
+/// lock.
+///
+/// | Bound evidence | Quarantined pending item | Only untrusted names |
+/// |---|---|---|
+/// | none re-derives to the receipt's digest | `revalidation_failed` | `revalidation_failed` |
+/// | re-derives, replay still matches | held, for the owner restore path (#1900) | held |
+/// | re-derives, replay diverged | `evidence_diverged` | held (never replayed) |
+/// | re-derives, replay undetermined | held, retried | held |
+pub(super) fn settle_due_quarantined(home: &Path, conn: &rusqlite::Connection) -> Result<usize> {
+    if quarantined_candidates(home, conn)?.is_empty() {
+        return Ok(0);
+    }
+    crate::store::durable_transaction(conn, || {
+        let now = crate::threads_clock::now(home)?;
+        let mut completed = 0;
+        for id in quarantined_candidates(home, conn)? {
+            if settle_one_quarantined(home, conn, &id, now)? {
+                completed += 1;
+            }
+        }
+        Ok(completed)
+    })
+}
+
+// Candidate discovery only: one inventory for the pass. Settlement repeats
+// the per-proposal observation and the receipt checks in its transaction.
+fn quarantined_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTreeSet<String>> {
+    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Any)?;
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let Some(observed) = crate::proposal_store::with_store_lock(home, || {
+        crate::ward_audit_census::observe_all_window_artifacts(home)
+    })?
+    else {
+        return Ok(BTreeSet::new());
     };
-    append_proposal_decision_audit(
-        conn,
-        ProposalDecisionAudit {
-            event_type: coven_threads_core::AuditEventType::ProposalRejected,
-            proposal_id: id,
-            familiar_id: &familiar,
-            weave_hash: &hash,
-            approver: None,
-            files_touched: &targets,
-            decision: close.reason.tag(),
-            approval_rationale: None,
-            approval_path_label: &expected.approval_path_label,
-            window_close: Some(&close),
-            channel: classification.channel,
+    candidates.retain(|id| {
+        Uuid::parse_str(id)
+            .ok()
+            .and_then(|id| observed.get(&id))
+            .is_some_and(|a| a.pending + a.claims == 0 && a.quarantine + a.untrusted > 0)
+    });
+    Ok(candidates)
+}
+
+/// What remains of a proposal on disk when only damaged state is left.
+struct DamagedArtifacts {
+    /// At least one quarantined pending item exists.
+    quarantined: bool,
+    /// The bytes of each quarantined pending item small enough to be the
+    /// staged envelope. Untrusted names are never read.
+    copies: Vec<Vec<u8>>,
+}
+
+/// Observed under the proposal store lock. `None` holds the window: an
+/// unattributed name anywhere, a pending item, a claim name (live, untrusted
+/// or quarantined), no quarantined or untrusted entry at all, or a read that
+/// failed.
+fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> {
+    let Ok(proposal) = Uuid::parse_str(id) else {
+        return Ok(None);
+    };
+    crate::proposal_store::with_store_lock(home, || {
+        let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(home, proposal)?
+        else {
+            return Ok(None);
+        };
+        if artifacts.pending + artifacts.claims > 0
+            || artifacts.quarantine + artifacts.untrusted == 0
+        {
+            return Ok(None);
+        }
+        let pending = home.join("pending");
+        let mut copies = Vec::new();
+        for (directory, quarantine) in [(pending.clone(), false), (pending.join("quarantine"), true)] {
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    return Ok(None);
+                };
+                let Some((owner, suffix)) = crate::ward_audit_census::artifact_id(&name) else {
+                    continue;
+                };
+                if owner != proposal {
+                    continue;
+                }
+                if suffix.contains(".deciding") {
+                    return Ok(None);
+                }
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                if !quarantine
+                    || !metadata.is_file()
+                    || metadata.len() > crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
+                {
+                    continue;
+                }
+                match fs::read(&path) {
+                    Ok(bytes) => copies.push(bytes),
+                    Err(_) => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(DamagedArtifacts {
+            quarantined: artifacts.quarantine > 0,
+            copies,
+        }))
+    })
+}
+
+fn settle_one_quarantined(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    id: &str,
+    now: time::OffsetDateTime,
+) -> Result<bool> {
+    let Some(window) = proven_window(conn, id, now)? else {
+        return Ok(false);
+    };
+    let Some(damaged) = damaged_artifacts(home, id)? else {
+        return Ok(false);
+    };
+    use rusqlite::OptionalExtension;
+    let retained: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT r.envelope FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
+             WHERE r.proposal_id=?1 AND a.proposal_id=?1 AND a.event_type='proposal_submitted'
+               AND typeof(r.envelope)='blob'",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let mut evidence = None;
+    for body in retained.iter().chain(damaged.copies.iter()) {
+        match bound_replay_document(conn, id, &window.replay_digest, body)? {
+            BoundCopy::Usable(document) => {
+                evidence = Some(document);
+                break;
+            }
+            BoundCopy::NotEvidence => {}
+            // The bytes are the staged body, but its authority no longer
+            // proves out against the receipts. That is not a proven absence.
+            BoundCopy::Unprovable => return Ok(false),
+        }
+    }
+    let reason = match evidence {
+        None => coven_threads_core::WindowCloseReason::RevalidationFailed,
+        // Evidence exists for a window that kept only untrusted names: those
+        // are never replayed, so nothing here may decide it.
+        Some(_) if !damaged.quarantined => return Ok(false),
+        Some(document) => match deadline_replay_matches(home, conn, &document, now)? {
+            Some(false) => coven_threads_core::WindowCloseReason::EvidenceDiverged,
+            Some(true) | None => return Ok(false),
         },
-        now,
-    )?;
+    };
+    append_recovery_close(conn, id, &window, reason, now)?;
+    // The replay copy is budgeted retention for recovery, released with the
+    // terminal as every other close releases it. Damaged files stay.
+    conn.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [id])?;
     Ok(true)
+}
+
+enum BoundCopy {
+    /// The staged body the receipt binds, with its authority proven.
+    Usable(ProposalEnvelopeDocument),
+    /// Bytes that are not the bound staged body.
+    NotEvidence,
+    /// The bound body, but its authority no longer proves out.
+    Unprovable,
+}
+
+/// Whether `body` is the exact staged envelope the submission receipt binds.
+fn bound_replay_document(
+    conn: &rusqlite::Connection,
+    id: &str,
+    digest: &str,
+    body: &[u8],
+) -> Result<BoundCopy> {
+    if body.is_empty()
+        || body.len() as u64 > crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
+        || crate::threads_gate::sha256_hex(body) != digest
+        || validate_proposal_envelope_preflight(body).is_err()
+    {
+        return Ok(BoundCopy::NotEvidence);
+    }
+    let Ok(doc) = ProposalEnvelopeDocument::parse_preflighted(body) else {
+        return Ok(BoundCopy::NotEvidence);
+    };
+    let Some(scheduled) = doc.scheduled() else {
+        return Ok(BoundCopy::NotEvidence);
+    };
+    if doc.pending().id.to_string() != id
+        || doc.decision_state.is_some()
+        || doc.decision_request.is_some()
+        || doc.review_kind.is_some()
+        || scheduled.veto_deadline().is_none()
+    {
+        return Ok(BoundCopy::NotEvidence);
+    }
+    match original_submission_detail(conn, doc.pending()) {
+        Ok(_) => (),
+        Err(error) if invalid_scheduled_submission_authority(&error) => {
+            return Ok(BoundCopy::Unprovable)
+        }
+        Err(error) => return Err(error),
+    }
+    let (familiar, weave) = match scheduled_submission_authority(
+        conn,
+        scheduled,
+        doc.identity_evidence,
+        doc.auto_regression_evidence,
+    ) {
+        Ok(pair) => pair,
+        Err(e) if invalid_scheduled_submission_authority(&e) => return Ok(BoundCopy::Unprovable),
+        Err(e) => return Err(e),
+    };
+    match original_opened_window_proof(conn, scheduled, familiar, weave) {
+        Ok(_) => (),
+        Err(e) if invalid_scheduled_submission_authority(&e) => return Ok(BoundCopy::Unprovable),
+        Err(e) => return Err(e),
+    }
+    Ok(BoundCopy::Usable(doc))
 }
 
 fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()> {
@@ -235,51 +549,14 @@ fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()>
     let Ok(detail) = serde_json::from_str::<Value>(&detail) else {
         return Ok(());
     };
-    let hash = crate::threads_gate::sha256_hex(&body);
-    if detail["windowReplayV1"].as_str() != Some(&hash) {
-        return Ok(());
-    }
-    if validate_proposal_envelope_preflight(&body).is_err() {
-        return Ok(());
-    }
-    let Ok(doc) = ProposalEnvelopeDocument::parse_preflighted(&body) else {
+    let Some(digest) = detail["windowReplayV1"].as_str() else {
         return Ok(());
     };
-    let Some(scheduled) = doc.scheduled() else {
-        return Ok(());
-    };
-    if doc.pending().id.to_string() != id
-        || doc.decision_state.is_some()
-        || doc.decision_request.is_some()
-        || doc.review_kind.is_some()
-    {
-        return Ok(());
-    }
     // The input remains inspectable after its deadline. The decision path
     // enforces the original veto deadline and the persisted visibility hold.
-    if scheduled.veto_deadline().is_none() {
+    let BoundCopy::Usable(doc) = bound_replay_document(conn, id, digest, &body)? else {
         return Ok(());
-    }
-    match original_submission_detail(conn, doc.pending()) {
-        Ok(_) => (),
-        Err(error) if invalid_scheduled_submission_authority(&error) => return Ok(()),
-        Err(error) => return Err(error),
-    }
-    let (familiar, weave) = match scheduled_submission_authority(
-        conn,
-        scheduled,
-        doc.identity_evidence,
-        doc.auto_regression_evidence,
-    ) {
-        Ok(pair) => pair,
-        Err(e) if invalid_scheduled_submission_authority(&e) => return Ok(()),
-        Err(e) => return Err(e),
     };
-    match original_opened_window_proof(conn, scheduled, familiar, weave) {
-        Ok(_) => (),
-        Err(e) if invalid_scheduled_submission_authority(&e) => return Ok(()),
-        Err(e) => return Err(e),
-    }
     store::durable_transaction(conn, || {
         anyhow::ensure!(
             conn.execute(
