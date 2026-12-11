@@ -40,12 +40,12 @@ class AllocationTests(GitFixture):
         self.assertEqual(subprocess.run(['git', '-C', str(destination), 'rev-parse', '@{upstream}'], capture_output=True).returncode, 128)
 
     def test_local_branch_cap_refuses_without_creating_any_artifact(self):
-        for n in range(32):
+        for n in range(36):
             self.git('branch', f'held/{n}')
         destination = self.root / 'task'
         result = self.run_tool('create', '--issue', '42', '--branch', 'fix/42', '--path', str(destination))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('local branches', result.stderr)
+        self.assertIn('local branches: 37 > 36', result.stderr)
         self.assertFalse(destination.exists())
         self.assertNotIn('fix/42', self.git('branch', '--format=%(refname:short)'))
 
@@ -77,14 +77,14 @@ class AllocationTests(GitFixture):
 
     def test_main_tag_does_not_consume_the_last_local_slot(self):
         self.git('tag', 'main')
-        for n in range(32):
+        for n in range(36):
             self.git('branch', f'held/{n}', 'refs/heads/main')
         result = self.run_tool('check')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.git('branch', 'held/next', 'refs/heads/main')
         result = self.run_tool('check')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('local branches: 33 > 32', result.stderr)
+        self.assertIn('local branches: 37 > 36', result.stderr)
 
     def test_symbolic_origin_head_does_not_consume_the_last_remote_slot(self):
         self.git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
@@ -124,7 +124,7 @@ class AllocationTests(GitFixture):
         self.assertIn('task worktrees', result.stderr)
 
     def test_check_allows_exact_limit_but_creation_refuses_next_branch(self):
-        for n in range(32):
+        for n in range(36):
             self.git('branch', f'held/{n}')
         result = self.run_tool('check')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -133,7 +133,7 @@ class AllocationTests(GitFixture):
         self.assertIn('local branches', result.stderr)
 
     def test_competing_allocations_cannot_consume_one_remaining_slot_twice(self):
-        for n in range(31):
+        for n in range(35):
             self.git('branch', f'held/{n}')
         processes = [subprocess.Popen(
             ['python3', str(SCRIPT), 'create', '--issue', str(42 + n), '--branch', f'fix/{42 + n}', '--path', str(self.root / f'task-{n}')],
@@ -142,7 +142,7 @@ class AllocationTests(GitFixture):
         results = [(p.communicate(), p.returncode) for p in processes]
         self.assertEqual(sum(status == 0 for _, status in results), 1, results)
         self.assertEqual(sum((self.root / f'task-{n}').exists() for n in range(2)), 1)
-        self.assertEqual(len(self.git('branch', '--format=%(refname:short)').splitlines()), 33)
+        self.assertEqual(len(self.git('branch', '--format=%(refname:short)').splitlines()), 37)
 
     def stray(self, count=1):
         for n in range(count):
@@ -157,7 +157,7 @@ class AllocationTests(GitFixture):
         self.stray(3)
         report = self.counts()
         self.assertEqual(report['counts']['stray remote refs'], 3)
-        self.assertEqual(report['limits'], {'task worktrees': 12, 'local branches': 32, 'origin branches': 48, 'stray remote refs': 0})
+        self.assertEqual(report['limits'], {'task worktrees': 12, 'local branches': 36, 'origin branches': 48, 'stray remote refs': 0})
 
     def test_clean_checkout_has_no_stray_remote_refs_and_passes_check(self):
         self.assertEqual(self.counts()['counts']['stray remote refs'], 0)
