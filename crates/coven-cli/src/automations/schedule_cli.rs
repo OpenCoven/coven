@@ -367,6 +367,31 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_with_actions_this_client_does_not_know_still_negotiates() {
+        // A newer daemon may advertise actions, capabilities and fields this
+        // client has never heard of. They must not hide the preview, and must
+        // not make an absent preview look present.
+        let newer = |actions: Value| {
+            serde_json::to_vec(&json!({
+                "catalogVersion": 99,
+                "capabilities": [
+                    {"id": "coven.unknown", "actions": ["coven.unknown.v1"], "extra": true},
+                    {"id": "coven.automations", "actions": actions, "futureField": {"nested": 1}},
+                ],
+            }))
+            .unwrap()
+        };
+        assert!(advertises_preview(
+            200,
+            &newer(json!(["coven.automations.future.v9", ACTION, 42]))
+        ));
+        assert!(!advertises_preview(
+            200,
+            &newer(json!(["coven.automations.future.v9", 42]))
+        ));
+    }
+
+    #[test]
     fn only_typed_preview_refusals_get_their_own_message() {
         let body = |action: &str, code: &str| {
             serde_json::to_vec(
