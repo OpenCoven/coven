@@ -1756,6 +1756,11 @@ fn damaged_window_inventory_failure_never_blocks_a_live_window() -> Result<()> {
         advance_clock_to_offset(fixture, capability, 7200)?;
         tick_scheduler(fixture, capability)?;
         tick_scheduler(fixture, capability)?;
+        // Settlement happened above, with the overflow present. Clear it so
+        // the census in the terminal assertion can complete its report.
+        for index in 0..4096 {
+            fs::remove_file(quarantine.join(format!("unattributed-{index}")))?;
+        }
         assert_window_terminal(fixture, &live, "proposal_approved", "applied", json!(true))?;
         anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_AFTER);
         let held_terminals: i64 = fixture.store()?.query_row(
