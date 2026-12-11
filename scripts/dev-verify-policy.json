@@ -1,5 +1,5 @@
 {
-  "policy_sha256": "8a5a444d7195b1e6f4d5259c6dd41b680cfc1a555f4958c7bc65cff91d658880",
+  "policy_sha256": "83102d8b6a16b030db3801002ae7ffafb51434e57de96ae679b5f47775fb41cb",
   "commands": [
     [
       "python3",
