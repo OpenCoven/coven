@@ -1479,6 +1479,12 @@ enum QuarantinedEvidence {
     /// As `Diverged`, but the target cannot be read at the deadline.
     #[cfg(unix)]
     TransientRead,
+    /// As `NotProducible`, plus a quarantined claim that cannot be parsed:
+    /// it cannot show that it carried no applying state.
+    MalformedClaim,
+    /// The quarantined item is the intact staged body, but the bound replay
+    /// record is gone, so its authority cannot be proven.
+    IntactWithoutRecord,
     /// Only an untrusted name remains and the bound replay copy is gone.
     Untrusted,
     /// Only an untrusted name remains, but the bound replay copy is intact and
@@ -1493,6 +1499,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
     run_lifecycle_journey(name, |fixture, capability| {
         let (id, pending) = open(fixture, capability)?;
         fixture.stop_daemon()?;
+        let intact = fs::read(&pending)?;
         fs::write(&pending, "not a valid proposal")?;
         let target = fixture.workspace.join(FORMAT_PATH);
         let changed = format!("{FORMAT_BEFORE} ");
@@ -1503,7 +1510,12 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             #[cfg(unix)]
             E::TransientRead => fs::write(&target, &changed)?,
             E::UntrustedWithCopy => fs::write(&target, &changed)?,
-            E::NotProducible | E::ApplyIntent | E::ApplyingSidecar | E::Untrusted => {
+            E::NotProducible
+            | E::ApplyIntent
+            | E::ApplyingSidecar
+            | E::MalformedClaim
+            | E::IntactWithoutRecord
+            | E::Untrusted => {
                 let deleted = fixture.store()?.execute(
                     "DELETE FROM coven_window_replay WHERE proposal_id=?1",
                     [&id],
@@ -1527,19 +1539,33 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
                 [&id],
             )?;
         }
-        if evidence == E::ApplyingSidecar {
-            let quarantine = fixture.coven_home.join("pending/quarantine");
+        let quarantine = fixture.coven_home.join("pending/quarantine");
+        let name = pending
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("pending file name")?
+            .to_owned();
+        if matches!(evidence, E::ApplyingSidecar | E::MalformedClaim) {
             fs::create_dir_all(&quarantine)?;
-            let name = pending
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("pending file name")?;
             let claim = quarantine.join(format!(
                 "{name}.approve.deciding.invalid.{}",
                 Uuid::new_v4()
             ));
-            fs::write(&claim, br#"{"decisionState":{"phase":"applying"}}"#)?;
+            let body: &[u8] = if evidence == E::ApplyingSidecar {
+                br#"{"decisionState":{"phase":"applying"}}"#
+            } else {
+                b"not a valid proposal"
+            };
+            fs::write(&claim, body)?;
             quarantined_claim = Some(claim);
+        }
+        if evidence == E::IntactWithoutRecord {
+            fs::create_dir_all(&quarantine)?;
+            fs::write(
+                quarantine.join(format!("{name}.submission-receipt.{}", Uuid::new_v4())),
+                &intact,
+            )?;
+            fs::remove_file(&pending)?;
         }
         write_evidence(
             fixture,
@@ -1599,7 +1625,12 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             #[cfg(unix)]
             E::TransientRead => Some("evidence_diverged"),
             E::NotProducible | E::Untrusted => Some("revalidation_failed"),
-            E::Replays | E::ApplyIntent | E::ApplyingSidecar | E::UntrustedWithCopy => None,
+            E::Replays
+            | E::ApplyIntent
+            | E::ApplyingSidecar
+            | E::MalformedClaim
+            | E::IntactWithoutRecord
+            | E::UntrustedWithCopy => None,
         };
         let bytes = if matches!(expected, Some("evidence_diverged")) || evidence == E::UntrustedWithCopy {
             changed.clone()
@@ -1693,4 +1724,47 @@ fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> 
 #[test]
 fn untrusted_window_with_a_replay_copy_is_held() -> Result<()> {
     quarantined_window_case("untrusted-with-copy-held", QuarantinedEvidence::UntrustedWithCopy)
+}
+
+#[test]
+fn quarantined_window_with_an_unreadable_claim_is_never_closed_by_recovery() -> Result<()> {
+    quarantined_window_case("quarantined-malformed-claim", QuarantinedEvidence::MalformedClaim)
+}
+
+#[test]
+fn quarantined_intact_body_without_its_bound_record_is_held() -> Result<()> {
+    quarantined_window_case("quarantined-intact-unbound", QuarantinedEvidence::IntactWithoutRecord)
+}
+
+// A damaged window that cannot be decided must never stop the pass: here the
+// bounded artifact inventory refuses (more than 4096 entries), and a healthy
+// window staged beside it still settles at its deadline.
+#[test]
+fn damaged_window_inventory_failure_never_blocks_a_live_window() -> Result<()> {
+    run_lifecycle_journey("quarantine-inventory-overflow-liveness", |fixture, capability| {
+        let (held, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::write(&pending, "not a valid proposal")?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        anyhow::ensure!(!pending.exists(), "the malformed pending file was not quarantined");
+        let (live, _) = open(fixture, capability)?;
+        let quarantine = fixture.coven_home.join("pending/quarantine");
+        for index in 0..4096 {
+            fs::write(quarantine.join(format!("unattributed-{index}")), "")?;
+        }
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        tick_scheduler(fixture, capability)?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &live, "proposal_approved", "applied", json!(true))?;
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_AFTER);
+        let held_terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+             AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
+            [held.as_str(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(held_terminals == 0, "the undecidable damaged window was closed");
+        Ok(())
+    })
 }
