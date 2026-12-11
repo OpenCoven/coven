@@ -1481,9 +1481,10 @@ enum QuarantinedEvidence {
     TransientRead,
     /// Only an untrusted name remains and the bound replay copy is gone.
     Untrusted,
-    /// Only an untrusted name remains, but the bound replay copy is intact.
-    /// Untrusted names are never replayed, and this copy is not restored for
-    /// review while a name for the proposal remains, so it holds.
+    /// Only an untrusted name remains, but the bound replay copy is intact and
+    /// the target changed. Untrusted names are never replayed, and this copy
+    /// is not restored for review while a name for the proposal remains, so
+    /// even a diverged replay holds.
     UntrustedWithCopy,
 }
 
@@ -1501,7 +1502,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             E::Diverged => fs::write(&target, &changed)?,
             #[cfg(unix)]
             E::TransientRead => fs::write(&target, &changed)?,
-            E::UntrustedWithCopy => {}
+            E::UntrustedWithCopy => fs::write(&target, &changed)?,
             E::NotProducible | E::ApplyIntent | E::ApplyingSidecar | E::Untrusted => {
                 let deleted = fixture.store()?.execute(
                     "DELETE FROM coven_window_replay WHERE proposal_id=?1",
@@ -1600,7 +1601,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             E::NotProducible | E::Untrusted => Some("revalidation_failed"),
             E::Replays | E::ApplyIntent | E::ApplyingSidecar | E::UntrustedWithCopy => None,
         };
-        let bytes = if matches!(expected, Some("evidence_diverged")) {
+        let bytes = if matches!(expected, Some("evidence_diverged")) || evidence == E::UntrustedWithCopy {
             changed.clone()
         } else {
             FORMAT_BEFORE.to_owned()
