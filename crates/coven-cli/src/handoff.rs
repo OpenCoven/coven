@@ -4,7 +4,7 @@
 //! must render it as quoted, untrusted context; it is never an authority or a
 //! replacement for the receiving harness' system policy.
 
-use std::{path::Path, process::Command};
+use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -199,7 +199,7 @@ pub struct WorkspaceSnapshot {
 impl WorkspaceSnapshot {
     pub fn capture(project_root: &Path) -> Self {
         let git = |args: &[&str]| -> Option<String> {
-            let output = Command::new("git")
+            let output = crate::pty_runner::sealed_command("git")
                 .arg("-C")
                 .arg(project_root)
                 .args(args)
