@@ -1,5 +1,5 @@
 {
-  "policy_sha256": "a217d0203524ce53fa30be48a192800b04cdcbe737669e548c922742e6ce8d64",
+  "policy_sha256": "d8ed89d493ae08a418035cdc2819e92ac15ff70bf054cb796f3cc036d3f5785c",
   "commands": [
     [
       "python3",
@@ -114,6 +114,10 @@
     [
       "python3",
       "scripts/task-worktree-test.py"
+    ],
+    [
+      "python3",
+      "scripts/qualify-psyche-test.py"
     ],
     [
       "python3",

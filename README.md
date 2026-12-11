@@ -3,7 +3,6 @@
 </p>
 
 # Coven
-
 **Local harness substrate for project-scoped agent sessions**
 
 Run Codex, Claude Code, GitHub Copilot CLI, and future coding harnesses inside explicit local project boundaries.
@@ -13,6 +12,7 @@ Launch, observe, attach, and coordinate agent work through one neutral runtime s
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows%20x64-9A8ECD?style=flat-square)](https://docs.opencoven.ai/docs/guide/platforms)
 [![npm](https://img.shields.io/badge/npm-%40opencoven%2Fcli-9A8ECD?style=flat-square)](https://www.npmjs.com/package/@opencoven/cli)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-9A8ECD?style=flat-square)](https://www.rust-lang.org/)
+[![Security: A — Skills Directory](https://www.skillsdirectory.com/api/skills/opencoven-coven-parallel-work/badge)](https://www.skillsdirectory.com/skills/opencoven-coven-parallel-work)
 
 | 🌐 **Ecosystem**                                      | 💬 **Community**                            | 🛠️ **Development**                                             |
 | :---------------------------------------------------- | :------------------------------------------ | :------------------------------------------------------------- |

@@ -47,7 +47,7 @@ flowchart LR
   subgraph Adapters["Harness adapters"]
     Bundled["Bundled compatibility defaults\nCodex / Claude Code / GitHub Copilot CLI"]
     Trusted["Trusted opt-in recipes\nHermes 1.0.3 / OpenCode 0.1.1"]
-    Experimental["Experimental opt-in recipe\nGrok Build 1.0.0"]
+    Experimental["Experimental opt-in recipes\nGrok Build 1.0.0 / Antigravity CLI 0.1.0"]
     Future["Future direction\nAider / Gemini / Cline / custom"]
     DesktopUse["desktop-use adapters"]
   end

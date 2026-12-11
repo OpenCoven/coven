@@ -100,13 +100,25 @@ impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let engine = root.path().join("engine");
-        fs::write(&engine, r#"#!/usr/bin/python3
-import sys,os,json,pathlib,time
-if sys.argv[1:] == ['--version']:
- print('0.9.1'); sys.exit(0)
-if sys.argv[1:] == ['--run-budget-capabilities']:
- pathlib.Path('capability-checked').touch()
- print(os.environ.get('TEST_BUDGET_CAPS','{}')); sys.exit(0)
+        fs::write(
+            &engine,
+            r#"#!/bin/sh
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        --version) printf '%s\n' '0.9.1'; exit 0 ;;
+        --run-budget-capabilities)
+            : > capability-checked
+            caps='{}'
+            if [ "${TEST_BUDGET_CAPS+x}" = x ]; then caps=$TEST_BUDGET_CAPS; fi
+            printf '%s\n' "$caps"
+            exit 0 ;;
+    esac
+fi
+exec /usr/bin/python3 ./engine-work.py "$@"
+"#,
+        )
+        .unwrap();
+        fs::write(root.path().join("engine-work.py"), r#"import sys,os,json,pathlib,time
 pathlib.Path('argv.json').write_text(json.dumps(sys.argv[1:]))
 limit = int(sys.argv[sys.argv.index('--max-turns')+1]) if '--max-turns' in sys.argv else 10
 sid = 'engine-session'
@@ -122,6 +134,8 @@ if os.environ.get('TEST_RESULT_GATE'):
   if time.monotonic()>deadline:sys.exit(64)
   time.sleep(.01)
 normal = {'type':'result','subtype':'success','is_error':False,'session_id':sid,'run_budget_version':1,'num_turns':1,'turn_budget':{'max_turns':limit,'source':'explicit','consumed':1},'continuation':{'session_id':sid,'resumable':True}}
+if os.environ.get('TEST_LEGACY_RESULT'):
+ normal = {'type':'result','subtype':'success','is_error':False,'session_id':sid,'num_turns':1}
 print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))
 sys.exit(int(os.environ.get('TEST_ENGINE_EXIT','0')))
 "#).unwrap();
@@ -178,7 +192,7 @@ fn transcript_prefill_and_ignored_frames_do_not_require_query_receipts() {
         (String::new(), "{\"type\":\"user\",\"message\":".into(), false),
     ] {
         let f = Fixture::new();
-        let engine = f.0.path().join("engine");
+        let engine = f.0.path().join("engine-work.py");
         let source = fs::read_to_string(&engine).unwrap().replace(
             "print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))",
             "sys.stdin.read()\nprint(json.dumps(normal),flush=True)",
@@ -207,7 +221,7 @@ fn later_streamed_input_needs_its_own_saved_result_before_continuation() {
     use std::io::Write;
     for (complete, exit) in [(false, 0), (false, 7), (true, 0)] {
         let f = Fixture::new();
-        let engine = f.0.path().join("engine");
+        let engine = f.0.path().join("engine-work.py");
         let complete_python = if complete { "True" } else { "False" };
         let source = fs::read_to_string(&engine).unwrap().replace(
             "print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))",
@@ -300,6 +314,14 @@ fn a_fresh_budgeted_history_is_pending_before_other_aliases_can_resume_it() {
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
     reader.read_line(&mut first).unwrap();
+    if first.is_empty() {
+        let o = child.wait_with_output().unwrap();
+        panic!(
+            "first frame missing: status={} stderr={}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     let init: Value = serde_json::from_str(&first).unwrap();
     let resumed = f
         .command()
@@ -345,6 +367,14 @@ fn end_a_run_without_a_receipt(f: &Fixture, args: &[&str], signal: i32) -> Strin
     BufReader::new(child.stdout.as_mut().unwrap())
         .read_line(&mut first)
         .unwrap();
+    if first.is_empty() {
+        let o = child.wait_with_output().unwrap();
+        panic!(
+            "engine did not enter work: status={} stderr={}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
     let ready = f.0.path().join("ready");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !ready.exists() {
@@ -509,10 +539,45 @@ fn invalid_and_unsupported_budgets_never_launch_work() {
 }
 
 #[test]
+fn late_capability_output_refuses_budgeted_work() {
+    let f = Fixture::new();
+    let engine = f.0.path().join("engine");
+    fs::rename(&engine, f.0.path().join("normal-engine")).unwrap();
+    fs::write(
+        &engine,
+        r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --run-budget-capabilities ]; then
+    : > delayed-probe-entered
+    sleep 5
+fi
+exec ./normal-engine "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(engine, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = f
+        .command()
+        .args(["run", "coven-code", "--max-turns", "12", "--", "hello"])
+        .output_serialized()
+        .unwrap();
+    assert!(
+        f.0.path().join("delayed-probe-entered").exists(),
+        "{output:?}"
+    );
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Engine run-budget v1 capability is unavailable"),
+        "{output:?}"
+    );
+    assert!(!f.0.path().join("argv.json").exists(), "{output:?}");
+}
+
+#[test]
 fn typed_exhaustion_survives_successful_stream_process_exit() {
     use std::io::Write;
     let f = Fixture::new();
-    let engine = f.0.path().join("engine");
+    let engine = f.0.path().join("engine-work.py");
     let source = fs::read_to_string(&engine).unwrap().replace(
         "print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))",
         "sys.stdin.readline()\nprint(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)),flush=True)",
@@ -575,14 +640,18 @@ fn process_failure_cannot_be_erased_by_a_successful_budget_receipt() {
         .output_serialized()
         .unwrap();
     assert_eq!(o.status.code(), Some(7));
-    assert_eq!(frames(&o).last().unwrap()["is_error"], true, "{o:?}");
+    assert_eq!(
+        frames(&o).last().map(|v| &v["is_error"]),
+        Some(&json!(true)),
+        "{o:?}"
+    );
 }
 
 #[test]
 fn streamed_provider_failure_stays_distinct_from_unconfirmed_query_history() {
     use std::io::Write;
     let f = Fixture::new();
-    let engine = f.0.path().join("engine");
+    let engine = f.0.path().join("engine-work.py");
     let source = fs::read_to_string(&engine).unwrap().replace(
         "print(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)))",
         "sys.stdin.readline()\nprint(os.environ.get('TEST_BUDGET_RESULT',json.dumps(normal)),flush=True)",
@@ -714,7 +783,11 @@ fn a_negotiated_budget_requires_a_matching_applied_receipt() {
             ])
             .output_serialized()
             .unwrap();
-        assert_eq!(frames(&o).last().unwrap()["is_error"], true, "{o:?}");
+        assert_eq!(
+            frames(&o).last().map(|v| &v["is_error"]),
+            Some(&json!(true)),
+            "{o:?}"
+        );
     }
 }
 
@@ -884,24 +957,24 @@ fn a_parsed_one_shot_receipt_survives_stdout_disconnect() {
 fn budget_probe_is_bound_to_the_executable_that_launches_work() {
     let f = Fixture::new();
     let root = f.0.path().join("home/.coven/engine");
-    let source = fs::read_to_string(f.0.path().join("engine")).unwrap();
-    for (version, label) in [("verified", "verified"), ("unverified", "unverified")] {
+    for version in ["verified", "unverified"] {
         let dir = root.join(version);
         fs::create_dir_all(&dir).unwrap();
-        let mut script = source.replace(
-            "pathlib.Path('argv.json')",
-            &format!(
-                "pathlib.Path('selected-engine').write_text('{label}')\npathlib.Path('argv.json')"
-            ),
-        );
-        if version == "verified" {
-            script = script.replace("pathlib.Path('capability-checked').touch()", "pathlib.Path('capability-checked').touch()\n (pathlib.Path(os.environ['HOME'])/'.coven/engine/current').write_text('unverified')");
+        let probe = if version == "verified" {
+            r#"printf 'unverified' > "$HOME/.coven/engine/current""#
         } else {
-            script = script.replace(
-                "print(os.environ.get('TEST_BUDGET_CAPS','{}'))",
-                "print('{}')",
-            );
-        }
+            "printf '{}\\n'; exit 0"
+        };
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = --run-budget-capabilities ]; then
+    {probe}
+elif [ "$#" -ne 1 ] || [ "$1" != --version ]; then
+    printf '%s' '{version}' > selected-engine
+fi
+exec ./engine "$@"
+"#
+        );
         let file = dir.join("coven-code");
         fs::write(&file, script).unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
@@ -921,6 +994,11 @@ fn budget_probe_is_bound_to_the_executable_that_launches_work() {
         ])
         .output_serialized()
         .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("current")).unwrap(),
+        "unverified",
+        "{out:?}"
+    );
     let selected = fs::read_to_string(f.0.path().join("selected-engine")).ok();
     if out.status.success() {
         assert_eq!(
@@ -972,5 +1050,108 @@ fn a_history_stopped_before_any_receipt_starts_again_under_its_own_id() {
             let receipt = frames(&next).pop().unwrap();
             assert_eq!(receipt["continuation"]["resumable"], true, "{receipt}");
         }
+    }
+}
+
+/// #1854: a history created before run-budget v1 has no continuation row. A
+/// budgeted resume of it cannot be replaying unfinished budgeted work, so it
+/// starts observing the history instead of refusing.
+#[test]
+fn a_budgeted_resume_starts_observing_a_history_created_before_run_budget_v1() {
+    let f = Fixture::new();
+    // The legacy run: no budget, and an engine that neither offers v1 nor
+    // returns a v1 receipt, so nothing records this history as observed. The
+    // engine keeps the id it was asked to use, which is the ledger id.
+    let legacy = f
+        .command()
+        .env("TEST_BUDGET_CAPS", "{}")
+        .env("TEST_ECHO_SESSION", "1")
+        .env("TEST_LEGACY_RESULT", "1")
+        .args(["run", "coven-code", "--stream-json", "--", "hello"])
+        .output_serialized()
+        .unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    let ledger = frames(&legacy)
+        .iter()
+        .find_map(|frame| frame["session_id"].as_str().map(str::to_owned))
+        .expect("legacy run reported its ledger id");
+
+    let resume = |prompt: &str| {
+        f.command()
+            .env("TEST_ECHO_SESSION", "1")
+            .args([
+                "run",
+                "coven-code",
+                "--max-turns",
+                "12",
+                "--stream-json",
+                "--continue",
+                &ledger,
+                "--",
+                prompt,
+            ])
+            .output_serialized()
+            .unwrap()
+    };
+    let resumed = resume("continue");
+    assert!(resumed.status.success(), "{resumed:?}");
+    let args = f.args();
+    let at = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[at + 1], ledger);
+    assert_eq!(
+        args[args.iter().position(|x| x == "--max-turns").unwrap() + 1],
+        "12"
+    );
+    // The history is observed from here on: its confirmed save continues.
+    let again = resume("continue again");
+    assert!(again.status.success(), "{again:?}");
+    let args = f.args();
+    let at = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[at + 1], ledger);
+}
+
+/// #1854: the engine already holds a save of a history v1 first met on a
+/// budgeted resume. If that resume is stopped before any receipt, the next
+/// one must still resume the save, not start the conversation again under
+/// the same id as it would for a fresh history that never saved.
+#[test]
+fn a_stopped_first_budgeted_resume_of_an_unobserved_history_still_resumes_it() {
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let f = Fixture::new();
+        let legacy = f
+            .command()
+            .env("TEST_BUDGET_CAPS", "{}")
+            .env("TEST_ECHO_SESSION", "1")
+            .env("TEST_LEGACY_RESULT", "1")
+            .args(["run", "coven-code", "--stream-json", "--", "hello"])
+            .output_serialized()
+            .unwrap();
+        assert!(legacy.status.success(), "signal {signal}: {legacy:?}");
+        let ledger = frames(&legacy)
+            .iter()
+            .find_map(|frame| frame["session_id"].as_str().map(str::to_owned))
+            .expect("legacy run reported its ledger id");
+
+        end_a_run_without_a_receipt(&f, &["--continue", &ledger, "--", "stopped"], signal);
+        fs::remove_file(f.0.path().join("release")).unwrap();
+
+        let next = f
+            .command()
+            .env("TEST_ECHO_SESSION", "1")
+            .args(["run", "coven-code", "--continue", &ledger])
+            .args(["--max-turns", "12", "--stream-json", "--", "after the stop"])
+            .output_serialized()
+            .unwrap();
+        assert!(next.status.success(), "signal {signal}: {next:?}");
+        let args = f.args();
+        let at = args
+            .iter()
+            .position(|arg| arg == "--resume")
+            .unwrap_or_else(|| panic!("signal {signal}: the save was not resumed: {args:?}"));
+        assert_eq!(args[at + 1], ledger, "signal {signal}");
+        assert!(
+            !args.iter().any(|arg| arg == "--session-id"),
+            "signal {signal}: the conversation was started again: {args:?}"
+        );
     }
 }

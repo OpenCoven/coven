@@ -196,6 +196,65 @@ fn declared_capabilities_in(specs: &[HarnessCommandSpec], harness_id: &str) -> C
         .unwrap_or(Capabilities::BASELINE)
 }
 
+/// The stream-mode wire format the configured harness declares. Unknown ids
+/// get the Claude-shaped default, which is a pass-through.
+pub fn declared_stream_protocol(harness_id: &str) -> StreamProtocol {
+    declared_stream_protocol_in(
+        &configured_harness_specs().unwrap_or_else(|_| built_in_harness_specs()),
+        harness_id,
+    )
+}
+
+fn declared_stream_protocol_in(specs: &[HarnessCommandSpec], harness_id: &str) -> StreamProtocol {
+    specs
+        .iter()
+        .find(|spec| spec.id == harness_id)
+        .map(|spec| spec.stream_protocol)
+        .unwrap_or_default()
+}
+
+/// The argv tail that carries a one-shot prompt on a stream-mode launch: the
+/// declared prompt flag bound with `=` for a harness that rejects a positional
+/// prompt, and the `-- <prompt>` options-terminator form otherwise.
+pub fn stream_prompt_args(harness_id: &str, prompt: &str) -> Vec<String> {
+    stream_prompt_args_in(
+        &configured_harness_specs().unwrap_or_else(|_| built_in_harness_specs()),
+        harness_id,
+        prompt,
+    )
+}
+
+fn stream_prompt_args_in(
+    specs: &[HarnessCommandSpec],
+    harness_id: &str,
+    prompt: &str,
+) -> Vec<String> {
+    match specs
+        .iter()
+        .find(|spec| spec.id == harness_id)
+        .and_then(|spec| spec.prompt_flag.as_deref())
+    {
+        Some(flag) => vec![format!("{flag}={prompt}")],
+        None => vec!["--".to_string(), prompt.to_string()],
+    }
+}
+
+/// The program and arguments that list the harness's available models, when
+/// the adapter declares a model listing.
+pub fn models_command(harness_id: &str) -> Result<Option<(String, Vec<String>)>> {
+    Ok(models_command_in(&configured_harness_specs()?, harness_id)
+        .map(|(executable, args)| (spawn_executable_for_platform(&executable), args)))
+}
+
+fn models_command_in(
+    specs: &[HarnessCommandSpec],
+    harness_id: &str,
+) -> Option<(String, Vec<String>)> {
+    let spec = specs.iter().find(|spec| spec.id == harness_id)?;
+    let args = spec.models_command.clone()?;
+    Some((spec.executable.clone(), args))
+}
+
 /// Whether the harness CLI has a long-lived JSON-streaming mode the daemon
 /// can keep alive across chat turns. Claude does (`stream-json`); codex
 /// doesn't (only one-shot `codex exec`). Unix kills the stream process tree
@@ -352,6 +411,33 @@ pub struct HarnessCommandSpec {
     /// `stream_args` for cold-started turns: adapters declare how to initialize
     /// or resume an upstream conversation without Coven hardcoding ids.
     pub continuity_args: Option<ContinuityArgs>,
+    /// The wire format this harness speaks in stream mode. Everything that
+    /// reads a stream session reads Claude-shaped frames; a harness with its
+    /// own protocol is translated at the process boundary.
+    pub stream_protocol: StreamProtocol,
+    /// CLI flag that takes a reasoning-effort level (`low`, `medium`, `high`).
+    /// When set, `coven run --think` and `--speed` forward `[flag, <level>]`.
+    /// `None` means the harness declares no effort mechanism, so both are
+    /// warned no-ops for it.
+    pub effort_flag: Option<String>,
+    /// Arguments that make the harness print the models the signed-in account
+    /// can use, one `<id>  <label>` per line (e.g. `["models"]`). `None` means
+    /// the harness declares no model listing.
+    pub models_command: Option<Vec<String>>,
+}
+
+/// The wire format a stream-mode harness speaks on stdin and stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum StreamProtocol {
+    /// Claude Code's `stream-json`: `type`-keyed frames out, `type: "user"`
+    /// envelopes in. The default, and the shape every consumer reads.
+    #[default]
+    #[serde(rename = "claude-stream-json")]
+    ClaudeStreamJson,
+    /// The Antigravity CLI's `stream-json`: `event`-keyed frames out,
+    /// `event: "user"` envelopes in. Translated by `crate::agy_stream`.
+    #[serde(rename = "agy-stream-json")]
+    AgyStreamJson,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,6 +760,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
             // no think/speed toggles.
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: Vec::new(),
                 resume_prefix_args: vec![
@@ -741,6 +830,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
                 session_id_flag: Some("--session-id".to_string()),
                 resume_flag: Some("--resume".to_string()),
             }),
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: Some("--effort".to_string()),
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: vec!["--print".to_string()],
                 resume_prefix_args: vec!["--print".to_string()],
@@ -791,6 +883,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
                 session_id_flag: Some("--session-id".to_string()),
                 resume_flag: Some("--resume".to_string()),
             }),
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: Some("--effort".to_string()),
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: vec!["--print".to_string()],
                 resume_prefix_args: vec!["--print".to_string()],
@@ -858,6 +953,9 @@ pub fn built_in_harness_specs() -> Vec<HarnessCommandSpec> {
                 speed: true,
             },
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: Some("--effort".to_string()),
+            models_command: None,
             continuity_args: Some(ContinuityArgs {
                 init_prefix_args: vec!["--no-color".to_string()],
                 resume_prefix_args: vec!["--no-color".to_string()],
@@ -1131,6 +1229,7 @@ fn adapter_manifest_paths_in_dir(dir: &Path) -> Vec<PathBuf> {
 
 pub fn known_adapter_manifest(adapter_id: &str) -> Option<&'static str> {
     match adapter_id {
+        "agy" => Some(AGY_ADAPTER_MANIFEST),
         "grok" => Some(GROK_BUILD_ADAPTER_MANIFEST),
         "hermes" => Some(HERMES_ADAPTER_MANIFEST),
         "opencode" => Some(OPENCODE_ADAPTER_MANIFEST),
@@ -1160,6 +1259,116 @@ fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -> bo
         .chain(legacy_adapter_manifests(adapter_id).iter().copied())
         .any(|manifest| manifest.len() as u64 == size)
 }
+
+// Google's Antigravity CLI (`agy`) is documented at
+// https://antigravity.google/docs/cli/headless and
+// https://antigravity.google/docs/cli/reference. The flags below were
+// checked against the `agy` 1.5.25 binary with no login, then against a
+// signed-in `agy` 1.5.27 (#1945; captures in tests/fixtures/agy/1.5.27):
+//
+// - The prompt is the VALUE of `--print` (`-p`, `--prompt`). agy exits 2 on a
+//   stray positional argument, so the `-- <prompt>` form cannot be used. The
+//   `=` form keeps a prompt that starts with `-` as the prompt.
+// - `--output-format text` is agy's default; it is pinned so a changed
+//   default cannot turn stdout into JSON.
+// - agy has no system-prompt flag, so familiar identity is prepended to the
+//   prompt, and no flag assigns a session id, so no continuity is declared.
+// - Stream mode is agy's own `stream-json` (`event`-keyed lines, not
+//   Claude's `type`-keyed frames), declared as `stream_protocol` and
+//   translated by `crate::agy_stream`. A stream session takes prompts on
+//   stdin; agy drops a `--print` prompt when `--input-format stream-json` is
+//   set, and `-p` would take the next flag as its prompt, so stream launches
+//   carry no prompt argument. The translation is tested against real
+//   captures.
+// - agy puts no reasoning text in its stream, only a thinking-token count.
+// - `--effort` takes `low` through `max` depending on the model; Coven's
+//   `--think` and `--speed` reach `low`, `medium`, and `high`. `--model`
+//   takes a family (`gemini-4-neon`) or an id with the effort in it
+//   (`gemini-4-neon-high`). agy exits 1 when `--effort` contradicts the
+//   id's effort, and the Orchestrator models refuse `--effort`, so pair
+//   `--think`/`--speed` with a family.
+// - `agy models` lists the model slugs the signed-in account can use, and
+//   fails with a sign-in message otherwise.
+//
+// Permission caveats, for whoever edits the mapping:
+//
+// - Full is `--mode accept-edits`, the maintainer's choice
+//   (OpenCoven/coven-cave#6850). Signed in, 1.5.27 let file edits run in the
+//   working directory and each `--add-dir`, and denied edits elsewhere and
+//   every shell command. `--dangerously-skip-permissions` allowed all of
+//   them, and `--sandbox` let a denied command retry unsandboxed, so neither
+//   is used.
+// - Google documents no read-only switch. Read-only passes session-only
+//   deny rules. Signed in, 1.5.27 denied a file write and a shell command
+//   under them (and did not list either in `denied_actions`). Browser, MCP
+//   and other tools are not covered by a verified rule.
+// - With `--permission` omitted, agy runs its default mode, in which 1.5.27
+//   confined file edits to the workspace but let shell commands write
+//   anywhere: wider than `full`. The omitted-means-full convention on
+//   `HarnessLaunchOptions::permission` does not describe agy.
+//   `docs/harnesses/antigravity-cli.md` says so.
+// - Under any mapping, a headless agy stops a turn's other parallel tool
+//   calls after one is denied, and still reports them `DONE` without
+//   running them.
+//
+// Keep this as an experimental opt-in recipe until the checklist on that page
+// is complete.
+//
+// The keys follow the order of the coven-runtimes registry entry
+// (OpenCoven/coven-runtimes#52), so the manifest Cave writes from that
+// registry into COVEN_HOME/adapters/agy.json is byte-identical to this
+// recipe and trusted without COVEN_HARNESS_ADAPTER_DIRS. Keep the order.
+const AGY_ADAPTER_MANIFEST: &str = r#"{
+  "adapters": [
+    {
+      "id": "agy",
+      "label": "Antigravity CLI",
+      "executable": "agy",
+      "interactive_prompt_prefix_args": [],
+      "non_interactive_prompt_prefix_args": [
+        "--output-format",
+        "text"
+      ],
+      "prompt_flag": "--print",
+      "interactive_prompt_flag": "--prompt-interactive",
+      "install_hint": "Install Google's Antigravity CLI by following https://antigravity.google/docs/getting-started?tab=cli. Make sure `agy` is on PATH and sign in once by running `agy` interactively, then retry `coven adapter doctor agy`.",
+      "model_flag": "--model",
+      "capabilities": {
+        "stream": true,
+        "preassigned_session_id": false,
+        "think": true,
+        "speed": true
+      },
+      "sandbox": {
+        "full_args": [
+          "--mode",
+          "accept-edits"
+        ],
+        "read_only_args": [
+          "--settings={\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\"]}}"
+        ]
+      },
+      "stream_args": {
+        "prefix_args": [
+          "--output-format",
+          "stream-json",
+          "--input-format",
+          "stream-json"
+        ]
+      },
+      "add_dir_flag": "--add-dir",
+      "stream_protocol": "agy-stream-json",
+      "effort_flag": "--effort",
+      "models_command": [
+        "models"
+      ],
+      "version": "0.1.0",
+      "homepage": "https://antigravity.google/docs/cli/headless",
+      "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort`; `agy models` lists the available models. Full permission maps to `--mode accept-edits`: file edits in the workspace run and shell commands are denied. Read-only maps to session-only `--settings` deny rules for file writes and commands. No continuity across launches."
+    }
+  ]
+}
+"#;
 
 // Grok Build's CLI is documented at https://docs.x.ai/build/cli/reference.
 // Coven runs it through its `--output-format plain` headless mode (Grok's
@@ -1474,7 +1683,7 @@ const LEGACY_OPENCODE_ADAPTER_MANIFEST: &str = r#"{
 "#;
 
 pub fn known_adapter_recipe_names() -> &'static [&'static str] {
-    &["grok", "hermes", "opencode"]
+    &["agy", "grok", "hermes", "opencode"]
 }
 
 /// Executables that treat a following argument as a program to run.
@@ -1633,6 +1842,16 @@ struct ExternalHarnessAdapterSpec {
     /// One-shot non-interactive continuity args.
     #[serde(default, alias = "continuityArgs")]
     continuity_args: Option<ContinuityArgs>,
+    /// Stream-mode wire format. Omit for Claude-shaped `stream-json`.
+    #[serde(default, alias = "streamProtocol")]
+    stream_protocol: StreamProtocol,
+    /// CLI flag that takes a reasoning-effort level. Requires
+    /// `capabilities.think` or `capabilities.speed`.
+    #[serde(default, alias = "effortFlag")]
+    effort_flag: Option<String>,
+    /// Arguments that make the executable list its available models.
+    #[serde(default, alias = "modelsCommand")]
+    models_command: Option<Vec<String>>,
 }
 
 impl ExternalHarnessAdapterSpec {
@@ -1764,6 +1983,35 @@ impl ExternalHarnessAdapterSpec {
             }
             _ => {}
         }
+        if self.stream_protocol != StreamProtocol::default() && !self.capabilities.stream {
+            anyhow::bail!(
+                "external harness adapter `{id}` in {} declares `stream_protocol` but \
+                 `capabilities.stream` is false (dead config)",
+                manifest_path.display()
+            );
+        }
+        let effort_flag = match self.effort_flag.as_deref().map(str::trim) {
+            None => None,
+            Some("") => anyhow::bail!(
+                "external harness adapter `{id}` in {} declares an empty `effort_flag`",
+                manifest_path.display()
+            ),
+            Some(_) if !self.capabilities.think && !self.capabilities.speed => anyhow::bail!(
+                "external harness adapter `{id}` in {} provides `effort_flag` but declares \
+                 neither `capabilities.think` nor `capabilities.speed` (dead config)",
+                manifest_path.display()
+            ),
+            Some(flag) => Some(flag.to_string()),
+        };
+        if let Some(args) = &self.models_command {
+            if args.is_empty() || args.iter().any(|arg| arg.trim().is_empty()) {
+                anyhow::bail!(
+                    "external harness adapter `{id}` in {} declares a `models_command` with \
+                     no arguments or a blank argument",
+                    manifest_path.display()
+                );
+            }
+        }
         if let Some(args) = &self.continuity_args {
             if !args.has_init_launch() && !args.has_resume_launch() {
                 anyhow::bail!(
@@ -1867,6 +2115,9 @@ impl ExternalHarnessAdapterSpec {
                 .filter(|flag| !flag.is_empty()),
             capabilities: self.capabilities,
             stream_args: self.stream_args,
+            stream_protocol: self.stream_protocol,
+            effort_flag,
+            models_command: self.models_command,
             continuity_args: self.continuity_args,
         }))
     }
@@ -2135,7 +2386,7 @@ fn command_parts_with_specs(
     // that declare no add-dir mechanism yield no args (the run layer warns).
     let add_dir_args: Vec<String> = spec.add_dir_args(options.add_dirs);
     let launch_policy_args = launch_policy_args(harness_id, mode, options)?;
-    let mut launch_option_args = launch_option_args(harness_id, options);
+    let mut launch_option_args = launch_option_args(&spec, options);
     if let Some(limit) = options.max_turns {
         let declared = spec
             .run_budget()
@@ -2304,19 +2555,15 @@ fn add_codex_exec_json_flag(spec: &HarnessCommandSpec, args: &mut Vec<String>) -
     Ok(())
 }
 
-fn launch_option_args(harness_id: &str, options: HarnessLaunchOptions<'_>) -> Vec<String> {
-    // Claude, the engine, and Copilot share the same `--effort <level>` flag,
-    // and Copilot accepts every level `claude_effort` emits (verified against
-    // the installed copilot CLI).
-    if harness_id != "claude"
-        && harness_id != crate::engine::ENGINE_HARNESS_ID
-        && harness_id != "copilot"
-    {
+/// `--think` and `--speed` as the harness's declared effort flag. A harness
+/// that declares none (codex) gets no argument; the run layer warns.
+fn launch_option_args(spec: &HarnessCommandSpec, options: HarnessLaunchOptions<'_>) -> Vec<String> {
+    let Some(flag) = spec.effort_flag.as_deref() else {
         return Vec::new();
-    }
+    };
     options
         .claude_effort()
-        .map(|effort| vec!["--effort".to_string(), effort.to_string()])
+        .map(|effort| vec![flag.to_string(), effort.to_string()])
         .unwrap_or_default()
 }
 
@@ -3043,6 +3290,9 @@ mod tests {
             add_dir_flag: None,
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: None,
         };
 
@@ -3108,7 +3358,7 @@ mod tests {
     fn unsupported_message_for_an_unknown_harness_lists_every_recipe() {
         let message = unsupported_harness_message("not-a-real-harness", &["codex"]);
 
-        assert!(message.contains("Known installable adapter recipes: grok, hermes, opencode."));
+        assert!(message.contains("Known installable adapter recipes: agy, grok, hermes, opencode."));
     }
 
     #[test]
@@ -3164,7 +3414,7 @@ mod tests {
 
     #[test]
     fn trusted_recipe_size_candidates_cover_current_and_legacy_manifests() {
-        for id in ["grok", "hermes", "opencode"] {
+        for id in ["agy", "grok", "hermes", "opencode"] {
             let current = known_adapter_manifest(id).expect("current recipe");
             assert!(
                 trusted_adapter_manifest_size_is_candidate(id, current.len() as u64),
@@ -3483,6 +3733,535 @@ mod tests {
 
         assert!(!args.contains(&"--permission-mode".to_string()));
         assert!(!args.contains(&"--sandbox".to_string()));
+        Ok(())
+    }
+
+    /// The session settings `coven run agy --permission read-only` passes.
+    /// Kept as one constant so the argv tests and the JSON-shape test agree.
+    const AGY_READ_ONLY_SETTINGS_ARG: &str =
+        r#"--settings={"permissions":{"deny":["write_file(*)","command(*)"]}}"#;
+
+    fn agy_recipe_spec() -> anyhow::Result<HarnessCommandSpec> {
+        let specs = parse_external_harness_specs(
+            AGY_ADAPTER_MANIFEST,
+            Path::new("agy.json"),
+            &built_in_harness_specs(),
+        )?;
+        Ok(specs
+            .into_iter()
+            .find(|spec| spec.id == "agy")
+            .expect("Antigravity CLI recipe should parse"))
+    }
+
+    fn installed_agy_specs() -> anyhow::Result<(tempfile::TempDir, Vec<HarnessCommandSpec>)> {
+        let temp_dir = tempfile::tempdir()?;
+        let coven_home = temp_dir.path().join("coven-home");
+        fs::create_dir_all(trusted_adapter_dir(&coven_home))?;
+        fs::write(
+            trusted_adapter_manifest_path(&coven_home, "agy"),
+            known_adapter_manifest("agy").expect("agy is an installable recipe"),
+        )?;
+        let specs = configured_harness_specs_from(&AdapterEnv {
+            coven_home: Some(coven_home),
+            ..Default::default()
+        })?;
+        Ok((temp_dir, specs))
+    }
+
+    /// Cave writes this manifest into COVEN_HOME/adapters/agy.json from the
+    /// coven-runtimes registry entry. A daemon started outside Cave has no
+    /// COVEN_HARNESS_ADAPTER_DIRS, so it trusts that file only when the bytes
+    /// equal this recipe.
+    #[test]
+    fn agy_recipe_bytes_match_the_manifest_cave_writes_from_the_registry() -> anyhow::Result<()> {
+        let cave = include_str!("../tests/fixtures/agy/cave-registry-manifest.json");
+        assert_eq!(AGY_ADAPTER_MANIFEST, cave);
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("agy.json");
+        fs::write(&path, cave)?;
+        assert!(trusted_adapter_manifest_matches_recipe(&path, "agy"));
+        Ok(())
+    }
+
+    #[test]
+    fn agy_is_an_installable_recipe_and_not_a_bundled_default() {
+        assert_eq!(known_adapter_manifest("agy"), Some(AGY_ADAPTER_MANIFEST));
+        assert!(known_adapter_recipe_names().contains(&"agy"));
+        assert!(
+            built_in_harness_specs().iter().all(|spec| spec.id != "agy"),
+            "agy must stay an opt-in recipe"
+        );
+    }
+
+    #[test]
+    fn unsupported_agy_message_points_to_trusted_recipe() {
+        let message = unsupported_harness_message("agy", &["codex", "claude"]);
+
+        assert!(message.contains("coven adapter install agy"));
+        assert!(message.contains("coven adapter doctor agy"));
+    }
+
+    #[test]
+    fn agy_recipe_matches_headless_cli_contract() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+
+        assert_eq!(agy.label, "Antigravity CLI");
+        assert_eq!(agy.executable, "agy");
+        assert_eq!(agy.prompt_flag.as_deref(), Some("--print"));
+        assert_eq!(
+            agy.interactive_prompt_flag.as_deref(),
+            Some("--prompt-interactive")
+        );
+        // agy has no system-prompt flag: identity rides in the prompt.
+        assert_eq!(agy.system_prompt_flag, None);
+        assert_eq!(
+            agy.model_args("google/gemini-4-neon")?,
+            ["--model", "gemini-4-neon"]
+        );
+        assert_eq!(
+            agy.prompt_args("fix tests", HarnessLaunchMode::NonInteractive),
+            ["--output-format", "text", "--print=fix tests"]
+        );
+        assert_eq!(
+            agy.prompt_args("fix tests", HarnessLaunchMode::Interactive),
+            ["--prompt-interactive=fix tests"]
+        );
+        assert_eq!(
+            agy.add_dir_args(&["/tmp/a".to_string(), "/tmp/b".to_string()]),
+            ["--add-dir", "/tmp/a", "--add-dir", "/tmp/b"]
+        );
+        assert_eq!(
+            agy.sandbox_args(Permission::Full),
+            ["--mode", "accept-edits"]
+        );
+        assert_eq!(
+            agy.sandbox_args(Permission::ReadOnly),
+            [AGY_READ_ONLY_SETTINGS_ARG]
+        );
+        assert!(!agy.capabilities.preassigned_session_id);
+        Ok(())
+    }
+
+    /// agy rejects a stray positional argument, so a prompt can only travel
+    /// as the value of `--print`. The `=` form keeps a prompt that looks like
+    /// a flag from being parsed as one.
+    #[test]
+    fn agy_prompt_that_looks_like_a_flag_stays_the_prompt() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+
+        for prompt in ["-x", "--dangerously-skip-permissions", "--print=other"] {
+            let args = agy.prompt_args(prompt, HarnessLaunchMode::NonInteractive);
+            assert_eq!(args.last(), Some(&format!("--print={prompt}")), "{prompt}");
+            assert_eq!(args.len(), 3, "{prompt}");
+        }
+        Ok(())
+    }
+
+    /// The read-only mapping is one argv entry holding a JSON object. Pin the
+    /// object's meaning, not only its bytes, so an edit that leaves valid
+    /// JSON but drops a deny rule fails here.
+    #[test]
+    fn agy_read_only_settings_deny_writes_and_commands() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+        let args = agy.sandbox_args(Permission::ReadOnly);
+        assert_eq!(args.len(), 1);
+        let json = args[0]
+            .strip_prefix("--settings=")
+            .expect("read-only must bind session settings with `=`");
+        let settings: serde_json::Value = serde_json::from_str(json)?;
+
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "permissions": { "deny": ["write_file(*)", "command(*)"] }
+            })
+        );
+        Ok(())
+    }
+
+    /// agy cannot be handed a session id up front, and resuming needs an id
+    /// only its own output reveals. Until Coven reads that id, every turn is
+    /// a fresh conversation and no continuity flag may be invented.
+    #[test]
+    fn agy_recipe_declares_stream_effort_and_model_listing() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+
+        assert!(agy.capabilities.stream);
+        assert!(agy.capabilities.think);
+        assert!(agy.capabilities.speed);
+        assert_eq!(agy.stream_protocol, StreamProtocol::AgyStreamJson);
+        assert_eq!(
+            agy.stream_args,
+            Some(StreamArgs {
+                prefix_args: vec![
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--input-format".to_string(),
+                    "stream-json".to_string(),
+                ],
+                session_id_flag: None,
+                resume_flag: None,
+            })
+        );
+        assert_eq!(agy.effort_flag.as_deref(), Some("--effort"));
+        assert_eq!(agy.models_command, Some(vec!["models".to_string()]));
+        Ok(())
+    }
+
+    /// A stream session takes its prompts on stdin, so the launch carries no
+    /// prompt argument: `agy` drops a `--print` prompt in that mode.
+    #[test]
+    fn installed_agy_recipe_launches_a_stream_session_without_a_prompt_argument(
+    ) -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+
+        let parts = command_parts_in_specs(
+            &specs,
+            "agy",
+            "",
+            HarnessLaunchMode::Stream,
+            None,
+            None,
+            HarnessLaunchOptions {
+                model: Some("google/gemini-4-neon"),
+                think: true,
+                ..Default::default()
+            },
+        )?;
+
+        assert_eq!(
+            parts,
+            (
+                "agy".to_string(),
+                vec![
+                    "--model".to_string(),
+                    "gemini-4-neon".to_string(),
+                    "--effort".to_string(),
+                    "high".to_string(),
+                    "--output-format".to_string(),
+                    "stream-json".to_string(),
+                    "--input-format".to_string(),
+                    "stream-json".to_string(),
+                ],
+            )
+        );
+        assert_eq!(
+            declared_stream_protocol_in(&specs, "agy"),
+            StreamProtocol::AgyStreamJson
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_agy_recipe_maps_think_and_speed_to_effort() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        let effort = |options: HarnessLaunchOptions<'_>| -> anyhow::Result<Option<String>> {
+            let (_, args) = command_parts_in_specs(
+                &specs,
+                "agy",
+                "hi",
+                HarnessLaunchMode::NonInteractive,
+                None,
+                None,
+                options,
+            )?;
+            Ok(args
+                .iter()
+                .position(|arg| arg == "--effort")
+                .map(|at| args[at + 1].clone()))
+        };
+
+        assert_eq!(effort(HarnessLaunchOptions::default())?, None);
+        assert_eq!(
+            effort(HarnessLaunchOptions {
+                think: true,
+                ..Default::default()
+            })?
+            .as_deref(),
+            Some("high")
+        );
+        for (speed, level) in [
+            (HarnessSpeed::Fast, "low"),
+            (HarnessSpeed::Balanced, "medium"),
+            (HarnessSpeed::Thorough, "high"),
+        ] {
+            assert_eq!(
+                effort(HarnessLaunchOptions {
+                    speed: Some(speed),
+                    ..Default::default()
+                })?
+                .as_deref(),
+                Some(level)
+            );
+        }
+        Ok(())
+    }
+
+    fn effort_test_manifest(extra: &str) -> String {
+        format!(
+            r#"{{"adapters":[{{"id":"custom","label":"Custom","executable":"custom",
+            "interactive_prompt_prefix_args":[],"non_interactive_prompt_prefix_args":[],
+            "install_hint":"Install custom."{extra}}}]}}"#
+        )
+    }
+
+    fn parse_custom(extra: &str) -> anyhow::Result<Vec<HarnessCommandSpec>> {
+        parse_external_harness_specs(
+            &effort_test_manifest(extra),
+            Path::new("custom.json"),
+            &built_in_harness_specs(),
+        )
+    }
+
+    /// The effort flag is the adapter's declaration: no harness id is special.
+    #[test]
+    fn effort_flag_is_declared_by_the_adapter_not_by_its_id() -> anyhow::Result<()> {
+        let mut specs = built_in_harness_specs();
+        specs.extend(parse_custom(
+            r#","capabilities":{"think":true},"effort_flag":"--reasoning-effort""#,
+        )?);
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "custom",
+            "hi",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions {
+                think: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(args[..2], ["--reasoning-effort", "high"]);
+
+        let mut legacy = built_in_harness_specs();
+        legacy.extend(parse_custom(r#","capabilities":{"think":true}"#)?);
+        let (_, args) = command_parts_in_specs(
+            &legacy,
+            "custom",
+            "hi",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions {
+                think: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            !args.iter().any(|arg| arg == "high"),
+            "an adapter that declares no effort flag gets no effort argument"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_effort_flags_match_the_harnesses_that_take_one() {
+        let specs = built_in_harness_specs();
+        let flag = |id: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.id == id)
+                .and_then(|spec| spec.effort_flag.clone())
+        };
+        assert_eq!(flag("claude").as_deref(), Some("--effort"));
+        assert_eq!(flag("copilot").as_deref(), Some("--effort"));
+        assert_eq!(
+            flag(crate::engine::ENGINE_HARNESS_ID).as_deref(),
+            Some("--effort")
+        );
+        assert_eq!(flag("codex"), None);
+    }
+
+    #[test]
+    fn manifest_rejects_effort_stream_protocol_and_model_listing_that_cannot_work() {
+        for (extra, expected) in [
+            (r#","effort_flag":"--effort""#, "effort_flag"),
+            (
+                r#","capabilities":{"think":true},"effort_flag":"  ""#,
+                "effort_flag",
+            ),
+            (r#","stream_protocol":"agy-stream-json""#, "stream_protocol"),
+            (r#","models_command":[]"#, "models_command"),
+            (r#","models_command":["models"," "]"#, "models_command"),
+        ] {
+            let Err(error) = parse_custom(extra) else {
+                panic!("a manifest with {extra} must be rejected");
+            };
+            assert!(
+                format!("{error:#}").contains(expected),
+                "the refusal for {extra} must name `{expected}`: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_shot_stream_prompt_uses_the_declared_prompt_flag() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        assert_eq!(
+            stream_prompt_args_in(&specs, "agy", "-x explain"),
+            ["--print=-x explain"]
+        );
+        assert_eq!(
+            stream_prompt_args_in(&specs, "claude", "-x explain"),
+            ["--", "-x explain"]
+        );
+        assert_eq!(
+            declared_stream_protocol_in(&specs, "claude"),
+            StreamProtocol::ClaudeStreamJson
+        );
+        assert_eq!(
+            declared_stream_protocol_in(&specs, "no-such-harness"),
+            StreamProtocol::ClaudeStreamJson
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_adapter_that_declares_a_model_listing_has_a_models_command() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        assert_eq!(
+            models_command_in(&specs, "agy"),
+            Some(("agy".to_string(), vec!["models".to_string()]))
+        );
+        assert_eq!(models_command_in(&specs, "claude"), None);
+        assert_eq!(models_command_in(&specs, "no-such-harness"), None);
+        Ok(())
+    }
+
+    /// The chat app resumes a conversation only when it can name it up front
+    /// or capture its id. `agy` offers neither outside the stream itself.
+    #[test]
+    fn agy_chat_sessions_do_not_claim_cross_launch_resume() -> anyhow::Result<()> {
+        assert!(!spec_supports_chat_resume(&agy_recipe_spec()?));
+        Ok(())
+    }
+
+    #[test]
+    fn agy_recipe_declares_no_session_continuity() -> anyhow::Result<()> {
+        let agy = agy_recipe_spec()?;
+        let id = "11111111-2222-4333-8444-555555555555".to_string();
+
+        assert_eq!(agy.continuity_args, None);
+        assert_eq!(
+            continuity_args(
+                &agy,
+                HarnessLaunchMode::NonInteractive,
+                &ConversationHint::Init { id: id.clone() },
+            ),
+            None
+        );
+        assert_eq!(
+            continuity_args(
+                &agy,
+                HarnessLaunchMode::NonInteractive,
+                &ConversationHint::Resume { id },
+            ),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_agy_recipe_constructs_complete_launch_argv() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        let familiar = FamiliarContext {
+            id: "charm".to_string(),
+            display_name: "Charm".to_string(),
+            role: None,
+        };
+        let add_dirs = ["/tmp/a".to_string(), "/tmp/b".to_string()];
+
+        let parts = command_parts_in_specs(
+            &specs,
+            "agy",
+            "-x fix tests",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            Some(&familiar),
+            HarnessLaunchOptions {
+                model: Some("google/gemini-4-carbon-high"),
+                permission: Some(Permission::ReadOnly),
+                add_dirs: &add_dirs,
+                ..Default::default()
+            },
+        )?;
+
+        assert_eq!(
+            parts,
+            (
+                "agy".to_string(),
+                vec![
+                    "--model".to_string(),
+                    "gemini-4-carbon-high".to_string(),
+                    AGY_READ_ONLY_SETTINGS_ARG.to_string(),
+                    "--add-dir".to_string(),
+                    "/tmp/a".to_string(),
+                    "--add-dir".to_string(),
+                    "/tmp/b".to_string(),
+                    "--output-format".to_string(),
+                    "text".to_string(),
+                    format!("--print={}\n\n-x fix tests", familiar.identity_preamble()),
+                ],
+            )
+        );
+        Ok(())
+    }
+
+    /// `full` is `--mode accept-edits`, the maintainer's choice recorded on
+    /// OpenCoven/coven-cave#6850. Against agy 1.5.27 it let file edits run in
+    /// the working directory and every `--add-dir`, and denied edits outside
+    /// them and every shell command. `--dangerously-skip-permissions` would
+    /// allow all of those, outside writes included.
+    #[test]
+    fn installed_agy_recipe_maps_full_permission_to_accept_edits() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "agy",
+            "fix tests",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions {
+                permission: Some(Permission::Full),
+                ..Default::default()
+            },
+        )?;
+
+        assert_eq!(
+            args,
+            [
+                "--mode",
+                "accept-edits",
+                "--output-format",
+                "text",
+                "--print=fix tests"
+            ]
+        );
+        Ok(())
+    }
+
+    /// With `--permission` omitted Coven adds no permission argument, so agy
+    /// runs in its own headless default. That default is not `full`; the docs
+    /// page says so. This pins that Coven invents nothing.
+    #[test]
+    fn installed_agy_recipe_adds_no_permission_args_when_permission_is_unset() -> anyhow::Result<()>
+    {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "agy",
+            "fix tests",
+            HarnessLaunchMode::NonInteractive,
+            None,
+            None,
+            HarnessLaunchOptions::default(),
+        )?;
+
+        assert_eq!(args, ["--output-format", "text", "--print=fix tests"]);
         Ok(())
     }
 
@@ -5631,6 +6410,9 @@ mod tests {
             add_dir_flag: None,
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: None,
         };
         assert!(!spec.supports_permission());
@@ -5659,6 +6441,9 @@ mod tests {
             add_dir_flag: None,
             capabilities: Capabilities::BASELINE,
             stream_args: None,
+            stream_protocol: StreamProtocol::default(),
+            effort_flag: None,
+            models_command: None,
             continuity_args: None,
         };
         assert!(!spec.supports_add_dir());

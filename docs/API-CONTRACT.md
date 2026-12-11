@@ -19,6 +19,10 @@ selected by `COVEN_HOME` on Windows. Health and `coven daemon status` report
 the active endpoint; clients must not construct a Windows pipe name from the
 Unix convention.
 
+## Familiar reply attribution
+
+All consumers presenting verified familiar statements or actions must follow the [attribution and continuation requirements](../specs/coven-session-artifacts/TECH.md#familiar-reply-attribution-and-continuation). Treat an attribution as unverified whenever the authority cannot supply the required evidence. This requirement confers no new wire capability or access grant.
+
 ## Current stable version
 
 Clients negotiate compatibility with `GET /api/v1/health`. Its `apiVersion`
@@ -3591,6 +3595,50 @@ In the live exchange the child prints one newline-delimited `{"status":"admissio
 
 A definition may opt into the experimental `coven.psyche.two-lane-digest.v1` request by supplying `{"profile":"coven.psyche.two-lane-digest.v1","operation":"sha256-then-verify","text":"public input"}` as `authority.psycheRequest`. The same exact R0 grant and 4,096-byte UTF-8 bound apply. Definition creation, readback and exact command replay retain the request. The owner-local digest-v1 dispatch route refuses this profile with `CAPABILITY_UNSUPPORTED` before negotiation or reservation. The opt-in owner-local dispatch route requires the pinned Psyche host to advertise the exact pair profile and two distinct worker enrollments before Coven reserves an attempt. Coven signs both enrolled descriptors and the request on that one attempt. Psyche records the worker results and dependency, and Coven settles only against the correlated aggregate. For rollback, disable fresh admission and retain the compatible reader and existing receipts. [Paired qualification](https://github.com/OpenCoven/psyche/issues/98)
 
+### Two-lane terminal failure
+
+A definition may instead opt into the experimental `coven.psyche.two-lane-digest.v2` request by supplying `{"profile":"coven.psyche.two-lane-digest.v2","operation":"sha256-then-verify","text":"public input","expectedDigest":"sha256:<64 lowercase hex>"}`. `expectedDigest` is required under this profile and refused under every other. Coven signs it as opaque request content and never compares it with the text. The grant, the 4,096-byte bound and both worker grants are the same as in v1. The descriptor version is `sha256-then-verify.2`.
+
+Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.two-lane-digest.v2"`. Each pair profile is selected only by its own definition and command. Before reserving an attempt, Coven asks the pinned host for this exact profile with `pair-host-count --profile coven.psyche.two-lane-digest.v2` and requires its two distinct worker enrollments. A host that does not advertise it returns `CAPABILITY_UNSUPPORTED` and creates no attempt. The v1 negotiation is unchanged, so an earlier host still serves v1.
+
+Psyche returns a `psyche.automation.two-lane-result.v2` aggregate with `outcome`, both worker outcomes in dependency order and, on failure, `failedDependency` naming the verifier's role and assignment digest. Before accepting it, Coven recomputes the whole aggregate from its signed invocation, request and enrollment. Only the two entry digests come from the presented result. An aggregate that reports a failure the request does not imply, or a success where it implies a failure, is refused with `ADOPTION_REPLAY_MISMATCH` and the attempt stays open.
+
+Settlement requires the host's retained result to equal the presented one. A succeeded aggregate settles as before. A failed aggregate marks the original attempt, occurrence and run `failed` and signs the existing base receipt and authority sidecar with this outcome:
+
+```json
+{"disposition":"failed","partialFailures":[{"step":"verifier","reason":"expectation_mismatch","recovered":false}],"recoveryDisposition":"not_required"}
+```
+
+The receipt names no `failureClass` and the attempt's stored failure class stays null, as for every authenticated runtime-reported failure. The failure is terminal. Exact replays of dispatch, lookup and settle return the same packet, result and receipt, and no second attempt, occurrence or run is created. A Psyche definition is limited to one attempt, so nothing retries it. A missing, crossed or malformed result, an exit without valid output and a lost acknowledgement are not failures. They leave the attempt started, and reconcile reports the host as `indeterminate`.
+
+No store schema changes. The protected-step profiles continue only a v1 pair. For rollback, remove the v2 definition and the host's v2 enrollment. An earlier Coven refuses a v2 definition at registration, and v1 and single-digest receipts in the same store still verify. [Contract and owner decisions](https://github.com/OpenCoven/psyche/issues/120) · [Tracking issue](https://github.com/OpenCoven/coven/issues/1920)
+
+### Role-catalog pin
+
+A definition may instead opt into the experimental `coven.psyche.role-catalog.v1` request. The request is `{"profile":"coven.psyche.role-catalog.v1","operation":"sha256-then-verify","text":"public input","catalogDigest":"sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e"}`.
+- `catalogDigest` pins Psyche's orchestration role catalog v1. It is required under this profile and refused under every other.
+- Coven knows no other catalog, so it refuses any other pin at registration.
+- The grant, the 4,096-byte bound and both worker grants are the two-lane pair's. The descriptor adds `catalogDigest`, and its version is `role-catalog.1`.
+
+**Familiar restrictions.** The owner declares the familiar restriction of each role in `authority.psycheFamiliarRestrictions`, for example `{"digest":"unrestricted","verifier":"unrestricted"}`.
+- Only a role-catalog request may carry it.
+- Its keys must be catalog v1 roles. Each value is 1–128 printable ASCII bytes without spaces.
+- Coven signs exactly the declared value and signs none for a role the owner leaves out. Psyche admits only `"unrestricted"`, so an undeclared or other restriction is denied there.
+
+**Dispatch.** Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.role-catalog.v1"`.
+- Before reserving an attempt, Coven runs `pair-host-count --profile coven.psyche.role-catalog.v1`. It requires `supportedCatalogs` to include catalog v1 and the advertised enrollment to name catalog v1 with exactly one digest and one verifier worker. Otherwise it returns `CAPABILITY_UNSUPPORTED` and creates no attempt.
+- Coven signs the advertised enrollment in its advertised order, because Psyche requires the signed enrollment to equal its owner's exactly. It replaces each worker's `familiarRestriction` with the definition's declaration.
+
+**Result.** Psyche returns a `psyche.automation.role-catalog-result.v1` aggregate. It has the `two-lane-result.v1` shape and adds `catalogDigest` and `admittedDigest`. Each assignment digest also commits both.
+- Before accepting it, Coven recomputes the admitted set (`psyche.experimental.role_assignment.v1`) from catalog v1's pinned roles, the signed enrollment and the binding's grant. Each role's effective grant is its ceiling intersected with that grant.
+- Coven requires the result to commit exactly that set. Only the two entry digests come from the presented result.
+- No admitted set exists unless every signed restriction is `"unrestricted"`, so no result settles for an enrollment Psyche had to deny.
+- A result that differs is refused with `ADOPTION_REPLAY_MISMATCH`, and the attempt stays open. Neither two-lane result may carry `catalogDigest` or `admittedDigest`.
+
+**Settlement.** It is the v1 pair's. A succeeded result signs the existing base receipt.
+
+**Compatibility and rollback.** No store schema changes, and the two-lane requests, descriptors, results and receipts are unchanged. The protected-step profiles continue only a v1 pair. For rollback, remove the role-catalog definition and the host's role-catalog enrollment. An earlier Coven refuses a role-catalog definition at registration. [Psyche contract](https://github.com/OpenCoven/psyche/pull/151) · [Owner decisions](https://github.com/OpenCoven/coven/issues/1964)
+
 
 Definitions with a `sha256` request under `authority.psycheRequest` dispatch through the versioned owner-local exchange. An existing external harness named `psyche` retains its normal scheduling and manual launch behavior. The daemon checks the current owner activation, familiar revision and Threads decision, confirms the file under the declared project grant contains the exact pinned bytes, and commits a run, attempt, execution binding and invocation in one SQLite transaction. The verified Psyche process generates a fresh nonce before host entry. Coven checks live authority and durably records the signed, attempt-bound nonce response in the `opencoven:coven-psyche-host-admission:v1` domain before releasing any bytes. After the commit and durability barrier, Coven reacquires the issuer writer lock, rechecks the grant, deadline, original signer and exact issuance, and holds the lock during child delivery and completion. A retained packet alone cannot obtain a new host entry. An ordinary harness launch or scheduler tick cannot start this action.
 
@@ -3609,12 +3657,40 @@ To disable fresh work, pause the definition using its current revision. Preserve
 
 ### Reconcile a fenced producer attempt
 
-Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. The generic attempt-cancel route can return `CANCEL_PENDING` for this sessionless runtime, recording a rejected command response. Use the definition pause to withdraw fresh authority and inspect the actual outcome through reconciliation.
+Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. Use the definition pause to withdraw fresh authority for the whole definition. An exact owner stop applies only to its named attempt.
 
 ```sh
 jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.reconcile.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -e '.result'
 jq -n --arg id "$ORIGINAL_KEY_ID" '{action:"coven.automations.psyche.pin.v1",profile:"coven.psyche.invocation.v1",keyId:$id}' | action | jq -e '.result'
 ```
+
+To stop one reserved Psyche attempt, obtain its immutable attempt ID from the producer lookup and choose a separate cancellation adoption key. The existing flat or command-envelope `attempt.cancel.v1` route requires the authenticated owner-local transport. Preserve the exact attempt, cancellation key and request bytes across retries.
+
+```sh
+attempt_id=$(jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.lookup.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -er '.result.packet.invocation.attemptId')
+jq -n --arg id "$attempt_id" --arg key "$CANCEL_KEY" '{action:"coven.automations.attempt.cancel.v1",attemptId:$id,adoptionKey:$key}' > "$bridge/stop.json"
+action < "$bridge/stop.json"
+```
+
+A new `CANCEL_PENDING` on this bridge records the owner stop in the same durable transaction as its adoption. Both permit signing and live delivery consult the exact fence under the producer writer lock. A reopened store continues to refuse admission. When the original dispatcher confirms it withheld the permit before issuance, it cancels the correlated attempt, run and occurrence together. Replaying the original stop then returns `cancelled`. Reusing a cancellation key with changed request bytes returns `ADOPTION_REPLAY_MISMATCH`. Rejections retained by older versions keep their original outcome and confer no stop authority. Inspect the reconciliation report and use a fresh cancellation key to request a stop after upgrading.
+
+Reconciliation reports `stop: null` when the store has no exact stop evidence. `requested` means future admission is fenced and the outcome remains pending. `confirmed_no_entry` requires the retained no-delivery confirmation and all three correlated terminal states. `effect_observed` records the independent host result or a verified original receipt. Preserve and settle that original result. Once a receipt exists the cancel route returns `ILLEGAL_TRANSITION`. `evidence_conflict` and `evidence_unavailable` require preserving the original producer and host stores. A missing dispatcher, an old backup or a missing host result cannot confirm cancellation. The producer installs the stop table and its immutable constraints with the first owner stop. An older binary can inspect a pre-upgrade backup in isolation. Retain the upgraded store and its exact-stop history for recovery.
+
+#### One admission per worker assignment
+
+A pair host can advertise `"workerAdmission":"coven.psyche.worker-admission.v1"` in its `pair-host-count` report. Coven then holds the writer lock only while each permit crosses the pipe, so an owner stop can commit while a worker runs. The host permit admits the reservation and enters no worker. Before each worker the child prints one frame and waits for one answer.
+
+```json
+{"status":"worker_admission_challenge","nonce":"<64 lowercase hex>","executionId":"psyche-execution:…","role":"digest","assignmentDigest":"sha256:…","dependency":null}
+```
+
+The digest lane comes first with a `null` dependency. The verifier lane names the retained digest outcome it consumes. Coven recomputes the assignment digest from its own signed invocation and enrollment and refuses any other value. Under the writer lock it rechecks the exact stop, the current grant, the authorization window and the original signer, signs the permit and writes it to the child. The permit is a signed `coven.psyche.worker-admission.v1` object covering the host permit's correlation fields plus `executionId`, `role`, `assignmentDigest`, `dependency`, `nonce` and `issuedAt`, signed in the domain `opencoven:coven-psyche-worker-admission:v1`. The consumer accepts it for ten seconds. The dispatching process decides each lane once and in order, and a refused lane ends the exchange. No other process can ask.
+
+A stop or a withdrawn grant that commits before a lane is decided refuses that lane, and the dispatch returns the same refusal (`CANCEL_PENDING` or `AUTHORITY_REQUIRED`). A replayed dispatch only reads. A lane admitted before the stop may still complete. Its outcome stays pending until the original result is retained or the attempt is otherwise reconciled. Refusing a lane after the host permit was delivered does not confirm `confirmed_no_entry`. Read the host's own entry counts to see which worker entered.
+
+The `coven.psyche.role-catalog.v1` profile runs the same two lanes and uses the same exchange. Its assignment digest also commits `catalogDigest` and `admittedDigest`, and Coven recomputes the admitted set from catalog v1, the signed enrollment and the binding's grant. An enrollment with any worker that is not `unrestricted` has no admitted set, so Coven admits no lane of it.
+
+A host that advertises nothing uses the earlier exchange, in which one host permit covers both workers and the writer lock spans the exchange. An unknown `workerAdmission` value is refused with `CAPABILITY_UNSUPPORTED` before reservation. Worker admission stores nothing, so it changes no schema and an earlier producer can still open the store.
 
 | Reconciliation disposition | Interpretation and next action |
 | --- | --- |
