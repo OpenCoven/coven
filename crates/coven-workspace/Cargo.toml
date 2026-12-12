@@ -1,0 +1,16 @@
+[package]
+name = "coven-workspace"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+coven-client = { package = "opencoven-coven-client", path = "../coven-client", version = "0.1.0" }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+scraper = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+local-layout = ["dep:serde"]

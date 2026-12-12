@@ -240,6 +240,25 @@ struct CommitPlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CommitReceipt {
+    pub id: String,
+    pub session_id: String,
+    pub provenance_high_water: i64,
+    pub state: ReceiptState,
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptState {
+    Recorded,
+    Stale,
+    Missing,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommitView {
     pub id: String,
     pub branch: String,
@@ -822,6 +841,48 @@ impl AfsStore {
             }
         }
         Ok(())
+    }
+
+    /// Read the latest materialization of this bound delta. Do not project
+    /// an earlier success onto later writes, or expose the worktree path.
+    pub fn receipt(&self, id: &str, session: &str) -> AfsResult<CommitReceipt> {
+        let missing = || AfsError::SessionNotFound(id.to_string());
+        if !id
+            .strip_prefix("afs-")
+            .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+            || session.is_empty()
+        {
+            return Err(missing());
+        }
+        let delta = self.open_delta(id)?;
+        let binding = delta
+            .session_binding()?
+            .filter(|b| b.id == id && b.coven_session_id.as_deref() == Some(session))
+            .ok_or_else(missing)?;
+        let commits = delta.commits()?;
+        let high_water = delta.provenance_high_water()?;
+        let (state, commit) = match commits.first() {
+            None => (ReceiptState::Missing, None),
+            Some(row) if row.provenance_high_water != high_water => (ReceiptState::Stale, None),
+            Some(row)
+                if row.state == STATE_COMMITTED
+                    && binding.state == STATE_COMMITTED
+                    && row.commit_sha.as_ref().is_some_and(|s| {
+                        matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+                    }) =>
+            {
+                (ReceiptState::Recorded, row.commit_sha.clone())
+            }
+            Some(row) if row.state == STATE_COMMITTED => (ReceiptState::Stale, None),
+            Some(_) => (ReceiptState::Failed, None),
+        };
+        Ok(CommitReceipt {
+            id: id.into(),
+            session_id: session.into(),
+            provenance_high_water: high_water,
+            state,
+            commit,
+        })
     }
 
     /// `afs.session.commit` with `dryRun` — every refusal a real commit could
@@ -1788,6 +1849,49 @@ mod tests {
                 ..Default::default()
             })
             .unwrap()
+    }
+
+    #[test]
+    fn receipts_require_the_session_and_current_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let store = store(dir.path());
+        let id = store
+            .create(&CreateRequest {
+                project_root: root.to_string_lossy().into_owned(),
+                session_id: Some("bound".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        assert!(store.receipt(&id, "other").is_err());
+        assert_eq!(
+            store.receipt(&id, "bound").unwrap().state,
+            ReceiptState::Missing
+        );
+        let delta = store.open_delta(&id).unwrap();
+        delta.record_commit("branch", None, None, "failed").unwrap();
+        assert_eq!(
+            store.receipt(&id, "bound").unwrap().state,
+            ReceiptState::Failed
+        );
+        let sha = "a".repeat(40);
+        delta
+            .record_commit("branch", Some(&sha), None, STATE_COMMITTED)
+            .unwrap();
+        assert_eq!(
+            store.receipt(&id, "bound").unwrap().state,
+            ReceiptState::Stale
+        );
+        delta.set_session_state(&id, STATE_COMMITTED).unwrap();
+        assert_eq!(store.receipt(&id, "bound").unwrap().commit, Some(sha));
+        delta
+            .record_operation("write", "/later", None, None, None, 1, &Actor::default())
+            .unwrap();
+        let stale = store.receipt(&id, "bound").unwrap();
+        assert_eq!(stale.state, ReceiptState::Stale);
+        assert!(stale.commit.is_none());
     }
 
     // ---- commit fixtures ------------------------------------------------

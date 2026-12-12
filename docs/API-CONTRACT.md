@@ -276,9 +276,11 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
     "afsMount": false,
     "afsCommit": true,
     "afsCommitDryRun": true,
+    "afsCommitReceipt": true,
     "executionBindingContracts": ["psyche.execution_binding.v1"],
     "requestAdoptionContracts": ["psyche.request_adoption.v1"],
-    "sessionPolicyContracts": ["coven.session-policy.v1"]
+    "sessionPolicyContracts": ["coven.session-policy.v1"],
+    "replyAttributionContracts": ["coven.reply_attribution.v1"]
   },
   "daemon": {
     "pid": 12345,
@@ -328,9 +330,9 @@ durability.
 
 ### Capability fields
 
-The health example contains all 19 common capability fields.
+The health example contains all 21 common capability fields.
 
-Windows adds the optional 20th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 19 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
@@ -350,10 +352,16 @@ Windows adds the optional 20th capability field, `lifecycleShutdown: "observed-w
 | `afs` | boolean | The AFS route family is available. |
 | `afsMount` | string or `false` | Active mount backend, or `false` when mount-backed access is unavailable. |
 | `afsCommit` | boolean | AFS deltas can be materialized into a Git branch. |
+| `afsCommitReceipt` | boolean | Only owner-local IPC supports the session-bound receipt read. TCP returns `false`. A missing field means unsupported. |
 | `afsCommitDryRun` | boolean | AFS commit accepts the side-effect-free `dryRun` contract. |
 | `executionBindingContracts` | string array | Psyche execution-binding contract names this daemon accepts. Currently `["psyche.execution_binding.v1"]`. This remains the additive O2 capability field, including for O2-only bound kill integrations. See [Psyche execution binding contract (`v1`)](#psyche-execution-binding-contract-v1). |
 | `requestAdoptionContracts` | string array | Psyche request-adoption contract names accepted by the dedicated adopted launch/input routes. Currently `["psyche.request_adoption.v1"]`. This O3 value advertises the composite adopted-route contract, including its mandatory per-request exact O2 proof. The bundled adopted client checks this exact value before POST and does not independently gate those methods on `executionBindingContracts`; absence, malformed data, or an unsupported value fails locally without legacy fallback. See [Psyche request-adoption contract (`v1`)](#psyche-request-adoption-contract-v1). |
+| `replyAttributionContracts` | string array | Currently `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. |
 | `lifecycleShutdown` | optional string | Windows only. Currently `"observed-workers-v1"`. Omitted on other platforms and older daemons; see [Windows lifecycle shutdown](#windows-lifecycle-shutdown). |
+
+## AgentFS commit receipt
+
+After negotiating `afsCommitReceipt`, use `GET /api/v1/afs/sessions/{id}/receipt?sessionId={sessionId}` over owner-local IPC. TCP and unversioned requests receive 404. The ID must identify an AgentFS delta bound to the requested daemon session. The response includes `id`, `sessionId`, `provenanceHighWater`, `state` and `commit`. Compare the binding and revision before presenting a patch with a receipt. Only `recorded` carries a Git object ID, for a committed delta whose latest successful materialization matches its current provenance. The other states (`missing`, `stale` and `failed`) supply no commit. A materialization record establishes neither human approval nor a connection to any Ward proposal.
 
 ## Windows lifecycle shutdown
 
