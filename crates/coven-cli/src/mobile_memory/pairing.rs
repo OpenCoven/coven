@@ -8,6 +8,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
@@ -1629,7 +1630,8 @@ mod tests {
             assert_complete(harness.confirm_device(&pending.phrase), false);
 
             let live_id = Uuid::from_u128(2);
-            let live_nonce = [11; 32];
+            let mut live_nonce = [0u8; 32];
+            OsRng.fill_bytes(&mut live_nonce);
             harness
                 .manager
                 .begin_pairing_with_id(live_id, live_nonce, harness.now + Duration::minutes(30))
