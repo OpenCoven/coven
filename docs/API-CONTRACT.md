@@ -218,6 +218,8 @@ setting any of them requests the envelope.
 
 ### Project identities and Cave references
 
+Project v1 identifies an enrolled checkout independently of its contents. Editing files, committing changes and switching branches in the same directory preserve both `projectId` and `workspaceId`. Project operations do not pin a source revision or content digest. An operation that needs specific content must bind its required revision or digest and verify it when it uses that content. Matching Project and workspace IDs alone cannot establish that guarantee.
+
 An owner-local daemon advertising `capabilities.projectsV1: true` stores Projects in `$COVEN_HOME/coven.sqlite3`. Each version-1 record has `schemaVersion`, `projectId`, `displayName`, `roots` and `refs`. IDs use lowercase hyphenated UUIDv4 values prefixed by `project:` or `workspace:`. Each active root contains its `workspaceId` and canonical absolute `path`. Each reference contains `source` and `ref`. The daemon emits its own `coven` reference and all associated `cave` references. Names and paths may change during the life of the Project.
 
 | Read operation | Request | HTTP 200 response |

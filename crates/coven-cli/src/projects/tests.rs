@@ -78,6 +78,57 @@ fn checkouts_start_separate_and_share_only_by_explicit_binding() -> anyhow::Resu
 }
 
 #[test]
+fn edits_and_branch_switches_preserve_checkout_enrollment() -> anyhow::Result<()> {
+    let f = Fixture::new()?;
+    let root = f.directory("repo")?;
+    let git = |args: &[&str]| -> anyhow::Result<()> {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                f.scratch.path().join("empty.gitconfig"),
+            )
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "-q", "-b", "first"])?;
+    let file = root.join("notes");
+    fs::write(&file, "original")?;
+    git(&["add", "notes"])?;
+    git(&["commit", "-qm", "original"])?;
+    let project = create(&f.conn, "Notes", &root)?;
+    let enrolled = resolve_root(&f.conn, &root)?.unwrap();
+    assert_eq!(enrolled.project_id, project.project_id);
+    assert_eq!(enrolled.workspace_id, project.roots[0].workspace_id);
+
+    fs::write(&file, "edited")?;
+    assert_eq!(resolve_root(&f.conn, &root)?.unwrap(), enrolled);
+    git(&["checkout", "-qb", "second"])?;
+    git(&["commit", "-qam", "edited"])?;
+    assert_eq!(resolve_root(&f.conn, &root)?.unwrap(), enrolled);
+    git(&["checkout", "-q", "first"])?;
+    assert_eq!(fs::read_to_string(file)?, "original");
+    assert_eq!(resolve_root(&f.conn, &root)?.unwrap(), enrolled);
+    Ok(())
+}
+
+#[test]
 fn moves_replacements_and_retired_enrollments_fail_closed() -> anyhow::Result<()> {
     let f = Fixture::new()?;
     let original = f.directory("checkout")?;

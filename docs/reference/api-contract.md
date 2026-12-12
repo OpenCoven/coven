@@ -181,6 +181,8 @@ See [Error envelope](/daemon/error-envelope) for the full code list.
 
 ## Project identities
 
+Edits and Git branch changes in the same checkout preserve its Project and workspace IDs. An operation that requires a particular revision or digest must enforce that requirement itself.
+
 Use `coven project create --name NAME --root DIR` to enroll a checkout in a new Project. The owner-local daemon advertises `projectsV1` for list, get and source-tagged lookup. Use `coven project relocate` after a move to keep the Project ID and replace its checkout enrollment. The full contract covers the commands, read routes, Cave associations and grant recovery. [Project identities and Cave references](/API-CONTRACT#project-identities-and-cave-references)
 
 ## Host folder sync
