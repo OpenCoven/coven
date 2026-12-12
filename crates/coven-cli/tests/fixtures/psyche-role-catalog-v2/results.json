@@ -1,0 +1,146 @@
+{
+  "source": "OpenCoven/psyche crates/psyche-coven/tests/role_review_packet.rs: Packet::review_result over the public synthetic paired fixture, with entry digests of repeated 1 and 2",
+  "cases": [
+    {
+      "name": "approved",
+      "invocation": {
+        "producerInstance": "local-authority",
+        "attemptId": "attempt.daily-notes-1-1",
+        "invocationKey": "adopt:daily-notes-1-1",
+        "requestDigest": "sha256:276ba60b8313d95bcc5b6e986b5ec5030f3c37f8a43e0cbcdf08696fbbf7b9c7",
+        "bindingDigest": "sha256:6b057d75f945718bcf00ba85e99d75a49a9a69a90f2690b6c820cab4265e50d2",
+        "workerEnrollment": {
+          "catalogDigest": "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1",
+          "workers": [
+            {
+              "executableDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "familiarRestriction": "unrestricted",
+              "id": "worker-implementer",
+              "role": "implementer"
+            },
+            {
+              "executableDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "familiarRestriction": "unrestricted",
+              "id": "worker-reviewer",
+              "role": "reviewer"
+            }
+          ]
+        },
+        "integrity": {
+          "value": "4bed9e3d73226377cf12704cf0803db42f6fc4334f5cfed0447bfdca8e441687"
+        }
+      },
+      "request": {
+        "catalogDigest": "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1",
+        "operation": "propose-then-review",
+        "profile": "coven.psyche.role-catalog.v2",
+        "text": "public proposal"
+      },
+      "result": {
+        "admittedDigest": "sha256:185f50afb938f724313ebec66e12fb6e9f003599a323a0ceb881fce33557d011",
+        "attemptId": "attempt.daily-notes-1-1",
+        "catalogDigest": "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1",
+        "executionId": "exec:role-review",
+        "invocationKey": "adopt:daily-notes-1-1",
+        "outcome": "succeeded",
+        "outputDigest": "sha256:44a1a2ae25c3e57577b4965ca6febcc8992dcdfe72857ea4797137432223d99b",
+        "producerInstance": "local-authority",
+        "profile": "psyche.automation.role-catalog-result.v2",
+        "requestDigest": "sha256:276ba60b8313d95bcc5b6e986b5ec5030f3c37f8a43e0cbcdf08696fbbf7b9c7",
+        "workers": [
+          {
+            "assignmentDigest": "sha256:a9d7c3cb9e170e22522f0b80c1655dc55dee0bb379d618e6f880c7a5981f8c56",
+            "entryDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "outcome": "succeeded",
+            "outputDigest": "sha256:44a1a2ae25c3e57577b4965ca6febcc8992dcdfe72857ea4797137432223d99b",
+            "profile": "psyche.automation.review-outcome.v1",
+            "role": "implementer"
+          },
+          {
+            "assignmentDigest": "sha256:69ff54fa46ce20e6dc9ad23058572b72f4865c4d180931d239e7663e080708f5",
+            "entryDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "outcome": "succeeded",
+            "outputDigest": "sha256:44a1a2ae25c3e57577b4965ca6febcc8992dcdfe72857ea4797137432223d99b",
+            "predecessorDigest": "sha256:44a1a2ae25c3e57577b4965ca6febcc8992dcdfe72857ea4797137432223d99b",
+            "profile": "psyche.automation.review-outcome.v1",
+            "role": "reviewer"
+          }
+        ]
+      }
+    },
+    {
+      "name": "rejected",
+      "invocation": {
+        "producerInstance": "local-authority",
+        "attemptId": "attempt.daily-notes-1-1",
+        "invocationKey": "adopt:daily-notes-1-1",
+        "requestDigest": "sha256:60def5623b11d6d349a468d252752ba0b109fdffe5dda4582d5ca8cc9d9d5b3d",
+        "bindingDigest": "sha256:6b057d75f945718bcf00ba85e99d75a49a9a69a90f2690b6c820cab4265e50d2",
+        "workerEnrollment": {
+          "catalogDigest": "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1",
+          "workers": [
+            {
+              "executableDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "familiarRestriction": "unrestricted",
+              "id": "worker-implementer",
+              "role": "implementer"
+            },
+            {
+              "executableDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "familiarRestriction": "unrestricted",
+              "id": "worker-reviewer",
+              "role": "reviewer"
+            }
+          ]
+        },
+        "integrity": {
+          "value": "f1585e740b2b8d8b64f9bdd62368e962262e74d09ce3a2b85f2d7853c667d5f5"
+        }
+      },
+      "request": {
+        "catalogDigest": "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1",
+        "operation": "propose-then-review",
+        "profile": "coven.psyche.role-catalog.v2",
+        "text": ""
+      },
+      "result": {
+        "admittedDigest": "sha256:185f50afb938f724313ebec66e12fb6e9f003599a323a0ceb881fce33557d011",
+        "attemptId": "attempt.daily-notes-1-1",
+        "catalogDigest": "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1",
+        "executionId": "exec:role-review",
+        "failedDependency": {
+          "assignmentDigest": "sha256:707857dd14d3123580e8f3dae4f271a9e65e6a9087a6c4950c6d105641840e28",
+          "role": "reviewer"
+        },
+        "invocationKey": "adopt:daily-notes-1-1",
+        "outcome": "failed",
+        "outputDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "producerInstance": "local-authority",
+        "profile": "psyche.automation.role-catalog-result.v2",
+        "requestDigest": "sha256:60def5623b11d6d349a468d252752ba0b109fdffe5dda4582d5ca8cc9d9d5b3d",
+        "workers": [
+          {
+            "assignmentDigest": "sha256:3e05cc9698441d83415290533c2197da19b918a33602077c54eef25b77c0b31d",
+            "entryDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "outcome": "succeeded",
+            "outputDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "profile": "psyche.automation.review-outcome.v1",
+            "role": "implementer"
+          },
+          {
+            "assignmentDigest": "sha256:707857dd14d3123580e8f3dae4f271a9e65e6a9087a6c4950c6d105641840e28",
+            "entryDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+            "failure": {
+              "code": "review_rejected",
+              "proposalDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            },
+            "outcome": "failed",
+            "predecessorDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "profile": "psyche.automation.review-outcome.v1",
+            "role": "reviewer"
+          }
+        ]
+      }
+    }
+  ]
+}

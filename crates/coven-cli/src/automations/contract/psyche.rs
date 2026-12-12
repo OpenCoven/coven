@@ -121,15 +121,20 @@ impl TryFrom<PairRequestWire> for PairRequest {
 
     fn try_from(wire: PairRequestWire) -> Result<Self, Self::Error> {
         // The expectation exists exactly under the outcome profile, and the catalog
-        // pin exactly under the role-catalog profile, which Coven knows only at v1.
+        // pin exactly under a role-catalog profile. Each role-catalog profile pins its
+        // own catalog and runs its own operation, and no profile runs another's.
+        let review = wire.operation == PairOperation::ProposeThenReview;
         let well_formed = match (
             &wire.profile,
             wire.expected_digest.as_deref(),
             wire.catalog_digest.as_deref(),
         ) {
-            (PairProfile::TwoLaneDigestV1, None, None) => true,
-            (PairProfile::TwoLaneDigestV2, Some(expected), None) => known_digest(expected),
-            (PairProfile::RoleCatalogV1, None, Some(catalog)) => catalog == CATALOG_V1,
+            (PairProfile::TwoLaneDigestV1, None, None) => !review,
+            (PairProfile::TwoLaneDigestV2, Some(expected), None) => {
+                !review && known_digest(expected)
+            }
+            (PairProfile::RoleCatalogV1, None, Some(catalog)) => !review && catalog == CATALOG_V1,
+            (PairProfile::RoleCatalogV2, None, Some(catalog)) => review && catalog == CATALOG_V2,
             _ => false,
         };
         if !well_formed {
@@ -153,6 +158,8 @@ enum PairProfile {
     TwoLaneDigestV2,
     #[serde(rename = "coven.psyche.role-catalog.v1")]
     RoleCatalogV1,
+    #[serde(rename = "coven.psyche.role-catalog.v2")]
+    RoleCatalogV2,
 }
 
 impl PairRequest {
@@ -162,6 +169,7 @@ impl PairRequest {
             PairProfile::TwoLaneDigestV1 => PAIR_PROFILE,
             PairProfile::TwoLaneDigestV2 => OUTCOME_PAIR_PROFILE,
             PairProfile::RoleCatalogV1 => ROLE_CATALOG_PROFILE,
+            PairProfile::RoleCatalogV2 => REVIEW_PROFILE,
         }
     }
 
@@ -171,15 +179,32 @@ impl PairRequest {
             PairProfile::TwoLaneDigestV1 => PAIR_VERSION,
             PairProfile::TwoLaneDigestV2 => OUTCOME_PAIR_VERSION,
             PairProfile::RoleCatalogV1 => ROLE_CATALOG_VERSION,
+            PairProfile::RoleCatalogV2 => REVIEW_VERSION,
         }
     }
 
-    /// Whether the signed request itself implies the verifier's terminal failure.
-    /// Coven never refuses a mismatch up front. It only settles what Psyche retained.
+    /// Whether the signed request itself implies a lane's terminal failure: the
+    /// verifier's against a signed expectation, or the reviewer's rejection of an empty
+    /// proposal. Coven never refuses either up front. It only settles what Psyche retained.
     pub(crate) fn implies_failure(&self) -> bool {
-        self.expected_digest
-            .as_deref()
-            .is_some_and(|expected| expected != text_digest(&self.text))
+        self.failure().is_some()
+    }
+
+    /// The step and reason of the one terminal failure this request implies, if any.
+    pub(crate) fn failure(&self) -> Option<(&'static str, &'static str)> {
+        match self.profile {
+            PairProfile::TwoLaneDigestV2 => self
+                .expected_digest
+                .as_deref()
+                .is_some_and(|expected| expected != text_digest(&self.text))
+                .then_some(("verifier", "expectation_mismatch")),
+            // The proposal is the signed text, and the reviewer rejects only an empty one.
+            PairProfile::RoleCatalogV2 => self
+                .text
+                .is_empty()
+                .then_some(("reviewer", REVIEW_REJECTED)),
+            PairProfile::TwoLaneDigestV1 | PairProfile::RoleCatalogV1 => None,
+        }
     }
 }
 
@@ -191,6 +216,8 @@ fn text_digest(text: &str) -> String {
 #[serde(rename_all = "kebab-case")]
 enum PairOperation {
     Sha256ThenVerify,
+    /// The one operation of `coven.psyche.role-catalog.v2`.
+    ProposeThenReview,
 }
 
 pub(crate) const PROTECTED_PROFILE: &str = "coven.psyche.protected-step.v1";
@@ -296,21 +323,25 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
         };
     };
     if let Some(restrictions) = restrictions {
-        let role_catalog =
-            matches!(action, PsycheRequest::Pair(pair) if pair.profile() == ROLE_CATALOG_PROFILE);
+        // The restricted roles are exactly the roles of the catalog the request pins.
+        let catalog = match action {
+            PsycheRequest::Pair(pair) => catalog(pair.profile()),
+            _ => None,
+        };
         // A restriction is an opaque owner token: Coven bounds its shape and signs it,
         // and Psyche alone decides whether it admits the role.
         let token = |value: &str| {
             (1..=128).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
         };
-        if !role_catalog
-            || restrictions.is_empty()
-            || !restrictions
-                .iter()
-                .all(|(role, value)| catalog_role(role) && token(value))
+        if restrictions.is_empty()
+            || !catalog.is_some_and(|catalog| {
+                restrictions
+                    .iter()
+                    .all(|(role, value)| catalog.names(role) && token(value))
+            })
         {
             return Err(
-                "familiar restrictions need a Psyche role-catalog request naming catalog v1 roles"
+                "familiar restrictions need a Psyche role-catalog request naming its catalog's roles"
                     .to_owned(),
             );
         }
@@ -381,11 +412,25 @@ const ROLE_CATALOG_RESULT: &str = "psyche.automation.role-catalog-result.v1";
 /// `profiles/orchestration-roles/catalog.v1.json`. Coven knows no other catalog.
 pub(crate) const CATALOG_V1: &str =
     "sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e";
+/// Separately enrolled opt-in profile that pins Psyche's catalog v2 and runs its working
+/// roles: an implementer whose result settles only with a reviewer's approval
+/// (OpenCoven/coven#1996). It changes no byte of the profile above.
+pub(crate) const REVIEW_PROFILE: &str = "coven.psyche.role-catalog.v2";
+pub(crate) const REVIEW_VERSION: &str = "role-catalog.2";
+const REVIEW_RESULT: &str = "psyche.automation.role-catalog-result.v2";
+const REVIEW_OUTCOME: &str = "psyche.automation.review-outcome.v1";
+/// The reviewer's one terminal failure, and the reason its receipt step carries.
+pub(crate) const REVIEW_REJECTED: &str = "review_rejected";
+/// Psyche's catalog v2: SHA-256 over the canonical bytes of its
+/// `profiles/orchestration-roles/catalog.v2.json`.
+pub(crate) const CATALOG_V2: &str =
+    "sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1";
 const ADMISSION_SCHEMA: &str = "psyche.experimental.role_assignment.v1";
-/// The only familiar restriction Psyche admits for catalog v1.
+/// The only familiar restriction Psyche admits for either catalog.
 const UNRESTRICTED: &str = "unrestricted";
 
-/// One catalog v1 role: its key, pinned version and digest, and grant ceiling.
+/// One catalog role: its key, pinned version and digest, and grant ceiling.
+#[derive(Debug, PartialEq, Eq)]
 struct CatalogRole {
     key: &'static str,
     version: u32,
@@ -412,9 +457,71 @@ const CATALOG_V1_ROLES: [CatalogRole; 2] = [
     },
 ];
 
-/// The role keys a definition may declare a familiar restriction for.
-pub(crate) fn catalog_role(key: &str) -> bool {
-    CATALOG_V1_ROLES.iter().any(|role| role.key == key)
+/// Catalog v2's roles, ascending by key, as Psyche pins them. Neither ceiling exceeds
+/// a catalog v1 ceiling: the implementer's is the digest role's and the reviewer's is
+/// the verifier's.
+const CATALOG_V2_ROLES: [CatalogRole; 2] = [
+    CatalogRole {
+        key: "implementer",
+        version: 1,
+        digest: "sha256:a26367d4acffe61019221a89b7fc149a0cba1fd7e812a53b30cc48fd901c1d09",
+        capabilities: &["analysis.read"],
+        scope: "signed_input_read",
+    },
+    CatalogRole {
+        key: "reviewer",
+        version: 1,
+        digest: "sha256:232266dbd48771a7920d0e872548663faf5c4ffbd032b904295d7478fea931f0",
+        capabilities: &[],
+        scope: "none",
+    },
+];
+
+/// One role catalog Coven knows, with the one profile and operation that pin it. Its two
+/// roles are in lane order: the second depends on the first and is separated from it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Catalog {
+    profile: &'static str,
+    operation: &'static str,
+    pin: &'static str,
+    roles: [CatalogRole; 2],
+}
+
+static CATALOGS: [Catalog; 2] = [
+    Catalog {
+        profile: ROLE_CATALOG_PROFILE,
+        operation: "sha256-then-verify",
+        pin: CATALOG_V1,
+        roles: CATALOG_V1_ROLES,
+    },
+    Catalog {
+        profile: REVIEW_PROFILE,
+        operation: "propose-then-review",
+        pin: CATALOG_V2,
+        roles: CATALOG_V2_ROLES,
+    },
+];
+
+/// The catalog `profile` pins. Absent for every profile that is not a role catalog's.
+pub(crate) fn catalog(profile: &str) -> Option<&'static Catalog> {
+    CATALOGS.iter().find(|catalog| catalog.profile == profile)
+}
+
+impl Catalog {
+    pub(crate) fn pin(&self) -> &'static str {
+        self.pin
+    }
+
+    /// Whether `key` is one of this catalog's roles, which a definition may declare a
+    /// familiar restriction for.
+    pub(crate) fn names(&self, key: &str) -> bool {
+        self.roles.iter().any(|role| role.key == key)
+    }
+
+    /// The role key of one lane, as a host names it when it asks for that lane's admission.
+    pub(crate) fn lane_key(&self, lane: usize) -> Option<&'static str> {
+        self.roles.get(lane).map(|role| role.key)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -708,22 +815,27 @@ struct CatalogEnrollment {
     workers: Vec<CatalogWorker>,
 }
 
-/// A role-catalog enrollment: the two lanes it runs, and the exact enrollment Coven
-/// signs. Psyche runs a packet only if that enrollment equals its owner's exactly.
+/// A role-catalog enrollment: its catalog, the two lanes it runs, and the exact
+/// enrollment Coven signs. Psyche runs a packet only if that enrollment equals its
+/// owner's exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RoleCatalog {
+    catalog: &'static Catalog,
     lanes: Workers,
     signed: Value,
 }
 
 impl RoleCatalog {
-    /// Reads an enrollment of catalog v1 with exactly one digest and one verifier
-    /// worker, the only shape Psyche's runtime runs. The worker identity rules are the
-    /// two-lane pair's.
-    pub(crate) fn parse(value: &Value) -> Result<Self> {
+    /// Reads an enrollment of the catalog `profile` pins, with exactly one worker for
+    /// each of its two roles, the only shape Psyche's runtime runs. The worker identity
+    /// rules are the two-lane pair's: two different identities and two different
+    /// executables, so one worker never holds both roles.
+    pub(crate) fn parse(profile: &str, value: &Value) -> Result<Self> {
+        let catalog =
+            catalog(profile).ok_or_else(|| anyhow::anyhow!("profile pins no role catalog"))?;
         let enrollment: CatalogEnrollment = serde_json::from_value(value.clone())?;
         anyhow::ensure!(
-            enrollment.catalog_digest == CATALOG_V1 && enrollment.workers.len() == 2,
+            enrollment.catalog_digest == catalog.pin && enrollment.workers.len() == 2,
             "invalid Psyche role-catalog enrollment"
         );
         let lane = |key: &str| {
@@ -738,9 +850,13 @@ impl RoleCatalog {
                 _ => Err(anyhow::anyhow!("invalid Psyche role-catalog enrollment")),
             }
         };
-        let lanes =
-            Workers::parse(&json!({"digest": lane("digest")?, "verifier": lane("verifier")?}))?;
+        // `Workers` holds the two lanes in order under the two-lane names.
+        let lanes = Workers::parse(&json!({
+            "digest": lane(catalog.roles[0].key)?,
+            "verifier": lane(catalog.roles[1].key)?
+        }))?;
         Ok(Self {
+            catalog,
             lanes,
             signed: value.clone(),
         })
@@ -773,6 +889,7 @@ impl RoleCatalog {
             }
         }
         Self {
+            catalog: self.catalog,
             lanes: self.lanes.clone(),
             signed,
         }
@@ -782,12 +899,22 @@ impl RoleCatalog {
         &self.signed
     }
 
-    /// The two-lane descriptor's grants, with this profile and the catalog pin.
-    /// Psyche orders the workers by role and then enrollment, which is digest first.
+    /// The two-lane descriptor's grants, with this catalog's profile, operation, role
+    /// keys and pin. Psyche orders the workers by role and then enrollment, which is
+    /// lane order for both catalogs. For catalog v1 only the pin differs from the
+    /// two-lane descriptor.
     pub(crate) fn descriptor(&self) -> Value {
-        let mut descriptor = self.lanes.descriptor(ROLE_CATALOG_PROFILE);
-        descriptor["catalogDigest"] = json!(CATALOG_V1);
+        let mut descriptor = self.lanes.descriptor(self.catalog.profile);
+        descriptor["operation"] = json!(self.catalog.operation);
+        for (index, role) in self.catalog.roles.iter().enumerate() {
+            descriptor["workers"][index]["role"] = json!(role.key);
+        }
+        descriptor["catalogDigest"] = json!(self.catalog.pin);
         descriptor
+    }
+
+    fn commitments(&self, admitted: &str) -> Value {
+        json!({"catalogDigest": self.catalog.pin, "admittedDigest": admitted})
     }
 
     pub(crate) fn descriptor_digest(&self) -> String {
@@ -797,7 +924,7 @@ impl RoleCatalog {
         )
     }
 
-    /// The admitted set Psyche must bind, recomputed from catalog v1, the signed
+    /// The admitted set Psyche must bind, recomputed from the catalog, the signed
     /// enrollment and the capabilities the binding grants. Each effective grant is the
     /// role's ceiling intersected with that grant. There is none unless every worker
     /// carries the only restriction Psyche admits, so Coven never accepts a result for
@@ -810,11 +937,14 @@ impl RoleCatalog {
         {
             return None;
         }
-        let assignments: Vec<Value> = CATALOG_V1_ROLES
+        let assignments: Vec<Value> = self
+            .catalog
+            .roles
             .iter()
-            .map(|role| {
-                let id = match role.key {
-                    "digest" => &self.lanes.digest.id,
+            .enumerate()
+            .map(|(lane, role)| {
+                let id = match lane {
+                    0 => &self.lanes.digest.id,
                     _ => &self.lanes.verifier.id,
                 };
                 let capabilities: Vec<&str> = role
@@ -839,7 +969,7 @@ impl RoleCatalog {
             .collect();
         Some(json!({
             "schema_version": ADMISSION_SCHEMA,
-            "catalog_digest": CATALOG_V1,
+            "catalog_digest": self.catalog.pin,
             "assignments": assignments
         }))
     }
@@ -860,18 +990,18 @@ impl RoleCatalog {
             .admitted(granted)
             .ok_or_else(|| anyhow::anyhow!("role-catalog enrollment admits no worker"))?;
         Workers::assignment(
-            ROLE_CATALOG_PROFILE,
+            self.catalog.profile,
             invocation,
             &json!({"executionId": execution}),
             &self.descriptor()["workers"][lane],
             dependency,
-            Some(&json!({"catalogDigest": CATALOG_V1, "admittedDigest": digest(&admitted)?})),
+            Some(&self.commitments(&digest(&admitted)?)),
         )
     }
 
-    /// A role-catalog result: the original two-lane result under its own profile,
+    /// A catalog v1 result: the original two-lane result under its own profile,
     /// committing the catalog and the admitted set Coven recomputed, which every
-    /// assignment digest also commits.
+    /// assignment digest also commits. No other catalog's result has this shape.
     pub(crate) fn validates_result(
         &self,
         invocation: &Value,
@@ -879,6 +1009,9 @@ impl RoleCatalog {
         output_digest: &str,
         granted: &[&str],
     ) -> Result<bool> {
+        if self.catalog.profile != ROLE_CATALOG_PROFILE {
+            return Ok(false);
+        }
         let Some(admitted) = self.admitted(granted) else {
             return Ok(false);
         };
@@ -895,8 +1028,96 @@ impl RoleCatalog {
             invocation,
             result,
             output_digest,
-            Some(&json!({"catalogDigest": CATALOG_V1, "admittedDigest": admitted})),
+            Some(&self.commitments(&admitted)),
         )
+    }
+
+    /// Recomputes a catalog v2 aggregate from the signed invocation, request and
+    /// enrollment. Only the two entry digests come from the presented result, so a
+    /// worker's claim can never approve or reject what the signed request does not imply.
+    ///
+    /// The proposal is the signed text. The aggregate succeeds only with the reviewer's
+    /// frame over that exact proposal, bound to the implementer's retained frame. An
+    /// implementer frame alone, twice, or in the reviewer's place is never a result.
+    pub(crate) fn validates_review(
+        &self,
+        invocation: &Value,
+        request: &PairRequest,
+        result: &Value,
+        granted: &[&str],
+    ) -> Result<bool> {
+        if self.catalog.profile != REVIEW_PROFILE || request.profile() != REVIEW_PROFILE {
+            return Ok(false);
+        }
+        let Some(admitted) = self.admitted(granted) else {
+            return Ok(false);
+        };
+        let admitted = digest(&admitted)?;
+        let Some(legs) = result["workers"]
+            .as_array()
+            .filter(|values| values.len() == 2)
+        else {
+            return Ok(false);
+        };
+        let entries: Vec<&str> = legs
+            .iter()
+            .map(|leg| leg["entryDigest"].as_str().unwrap_or_default())
+            .collect();
+        if !entries.iter().all(|entry| known_digest(entry)) {
+            return Ok(false);
+        }
+        let descriptor = self.descriptor();
+        let commitments = self.commitments(&admitted);
+        let proposal = text_digest(&request.text);
+        let rejected = request.implies_failure();
+        let implementer = json!({
+            "profile": REVIEW_OUTCOME,
+            "outcome": "succeeded",
+            "role": "implementer",
+            "assignmentDigest": Workers::assignment(
+                REVIEW_PROFILE, invocation, result, &descriptor["workers"][0], None,
+                Some(&commitments),
+            )?,
+            "outputDigest": proposal,
+            "entryDigest": entries[0]
+        });
+        let dependency = digest(&implementer)?;
+        let lane = Workers::assignment(
+            REVIEW_PROFILE,
+            invocation,
+            result,
+            &descriptor["workers"][1],
+            Some(&dependency),
+            Some(&commitments),
+        )?;
+        let mut reviewer = json!({
+            "profile": REVIEW_OUTCOME,
+            "outcome": if rejected { "failed" } else { "succeeded" },
+            "role": "reviewer",
+            "assignmentDigest": lane,
+            "predecessorDigest": proposal,
+            "entryDigest": entries[1]
+        });
+        let mut expected = json!({
+            "profile": REVIEW_RESULT,
+            "producerInstance": invocation["producerInstance"],
+            "invocationKey": invocation["invocationKey"],
+            "attemptId": invocation["attemptId"],
+            "requestDigest": invocation["requestDigest"],
+            "executionId": result["executionId"],
+            "outputDigest": proposal,
+            "catalogDigest": self.catalog.pin,
+            "admittedDigest": admitted,
+            "outcome": reviewer["outcome"]
+        });
+        if rejected {
+            reviewer["failure"] = json!({"code": REVIEW_REJECTED, "proposalDigest": proposal});
+            expected["failedDependency"] = json!({"role": "reviewer", "assignmentDigest": lane});
+        } else {
+            reviewer["outputDigest"] = json!(proposal);
+        }
+        expected["workers"] = json!([implementer, reviewer]);
+        Ok(&expected == result)
     }
 }
 
@@ -910,7 +1131,10 @@ pub(crate) enum PairEnrollment {
 impl PairEnrollment {
     /// Whether this enrollment is the kind `profile` signs.
     pub(crate) fn fits(&self, profile: &str) -> bool {
-        matches!(self, Self::RoleCatalog(_)) == (profile == ROLE_CATALOG_PROFILE)
+        match self {
+            Self::TwoLane(_) => catalog(profile).is_none(),
+            Self::RoleCatalog(enrolled) => enrolled.catalog.profile == profile,
+        }
     }
 
     /// The invocation's signed `workerEnrollment`.
@@ -967,7 +1191,7 @@ mod role_catalog_tests {
 
     #[test]
     fn coven_recomputes_psyches_admitted_set_and_descriptor() {
-        let catalog = RoleCatalog::parse(&advertised())
+        let catalog = RoleCatalog::parse(ROLE_CATALOG_PROFILE, &advertised())
             .unwrap()
             .declared(Some(&unrestricted()));
         let admitted = catalog.admitted(PAIR_CAPABILITIES).unwrap();
@@ -978,7 +1202,7 @@ mod role_catalog_tests {
 
     #[test]
     fn a_narrower_grant_narrows_the_admitted_set() {
-        let catalog = RoleCatalog::parse(&advertised())
+        let catalog = RoleCatalog::parse(ROLE_CATALOG_PROFILE, &advertised())
             .unwrap()
             .declared(Some(&unrestricted()));
         let narrowed = catalog.admitted(&[]).unwrap();
@@ -991,7 +1215,7 @@ mod role_catalog_tests {
 
     #[test]
     fn coven_signs_only_the_restrictions_the_definition_declares() {
-        let catalog = RoleCatalog::parse(&advertised()).unwrap();
+        let catalog = RoleCatalog::parse(ROLE_CATALOG_PROFILE, &advertised()).unwrap();
         let undeclared = catalog.declared(None);
         for worker in undeclared.signed()["workers"].as_array().unwrap() {
             assert!(worker.get("familiarRestriction").is_none(), "{worker}");
@@ -1020,7 +1244,7 @@ mod role_catalog_tests {
     fn the_advertised_order_is_signed_unchanged() {
         let mut reversed = advertised();
         reversed["workers"].as_array_mut().unwrap().reverse();
-        let catalog = RoleCatalog::parse(&reversed)
+        let catalog = RoleCatalog::parse(ROLE_CATALOG_PROFILE, &reversed)
             .unwrap()
             .declared(Some(&unrestricted()));
         assert_eq!(catalog.signed(), &reversed);
@@ -1066,7 +1290,10 @@ mod role_catalog_tests {
         unknown_top["roles"] = json!([]);
         cases.push(unknown_top);
         for case in cases {
-            assert!(RoleCatalog::parse(&case).is_err(), "{case}");
+            assert!(
+                RoleCatalog::parse(ROLE_CATALOG_PROFILE, &case).is_err(),
+                "{case}"
+            );
         }
     }
 
@@ -1118,7 +1345,411 @@ mod role_catalog_tests {
             enrollment.descriptor_digest(PAIR_PROFILE),
             workers.descriptor_digest(PAIR_PROFILE)
         );
-        let catalog = PairEnrollment::RoleCatalog(RoleCatalog::parse(&advertised()).unwrap());
+        let catalog = PairEnrollment::RoleCatalog(
+            RoleCatalog::parse(ROLE_CATALOG_PROFILE, &advertised()).unwrap(),
+        );
         assert!(catalog.fits(ROLE_CATALOG_PROFILE) && !catalog.fits(PAIR_PROFILE));
+    }
+}
+
+#[cfg(test)]
+mod role_review_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Psyche's admitted set for catalog v2 with ids `worker-implementer` and
+    /// `worker-reviewer` and the binding granting `analysis.read`, as pinned by psyche
+    /// `crates/psyche-coven/tests/role_review_packet.rs`.
+    const ADMITTED: &str =
+        "sha256:185f50afb938f724313ebec66e12fb6e9f003599a323a0ceb881fce33557d011";
+    /// Psyche's `role-catalog.2` descriptor for these workers, computed independently of
+    /// this code from the shape in psyche `profiles/orchestration-roles/README.md`.
+    const DESCRIPTOR: &str = "537b16c229db57980aceaa9a0f251138654e61d2f946932234ec107abf226366";
+    /// Aggregates Psyche's own code built for a signed packet, approved and rejected.
+    const PSYCHE_RESULTS: &str =
+        include_str!("../../../tests/fixtures/psyche-role-catalog-v2/results.json");
+
+    fn worker(role: &str, id: &str, nibble: char) -> Value {
+        json!({
+            "role": role, "id": id,
+            "executableDigest": format!("sha256:{}", nibble.to_string().repeat(64)),
+            "familiarRestriction": "unrestricted"
+        })
+    }
+
+    fn advertised() -> Value {
+        json!({
+            "catalogDigest": CATALOG_V2,
+            "workers": [worker("implementer", "worker-implementer", 'a'), worker("reviewer", "worker-reviewer", 'b')]
+        })
+    }
+
+    fn unrestricted() -> BTreeMap<String, String> {
+        [("implementer", UNRESTRICTED), ("reviewer", UNRESTRICTED)]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    }
+
+    fn cases() -> Vec<(String, Value, PairRequest, Value)> {
+        let document: Value = serde_json::from_str(PSYCHE_RESULTS).unwrap();
+        document["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|case| {
+                (
+                    case["name"].as_str().unwrap().to_owned(),
+                    case["invocation"].clone(),
+                    serde_json::from_value(case["request"].clone()).unwrap(),
+                    case["result"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn validates(invocation: &Value, request: &PairRequest, result: &Value) -> bool {
+        RoleCatalog::parse(REVIEW_PROFILE, &invocation["workerEnrollment"])
+            .unwrap()
+            .validates_review(invocation, request, result, PAIR_CAPABILITIES)
+            .unwrap()
+    }
+
+    #[test]
+    fn coven_recomputes_psyches_catalog_v2_admitted_set_and_descriptor() {
+        let catalog = RoleCatalog::parse(REVIEW_PROFILE, &advertised())
+            .unwrap()
+            .declared(Some(&unrestricted()));
+        let admitted = catalog.admitted(PAIR_CAPABILITIES).unwrap();
+        assert_eq!(digest(&admitted).unwrap(), ADMITTED);
+        assert_eq!(catalog.descriptor_digest(), DESCRIPTOR);
+        assert_eq!(catalog.signed(), &advertised());
+        // The reviewer holds nothing, and the implementer nothing the binding withheld.
+        assert_eq!(
+            admitted["assignments"][1]["effective_grant"],
+            json!({"capabilities": [], "scope": "none"})
+        );
+        let narrowed = catalog.admitted(&[]).unwrap();
+        assert_eq!(
+            narrowed["assignments"][0]["effective_grant"],
+            json!({"capabilities": [], "scope": "none"})
+        );
+        // A wider binding grant adds nothing above either ceiling.
+        let wide = catalog
+            .admitted(&["analysis.read", "artifact.write"])
+            .unwrap();
+        assert_eq!(digest(&wide).unwrap(), ADMITTED);
+        // The advertised order does not change what is committed.
+        let mut reversed = advertised();
+        reversed["workers"].as_array_mut().unwrap().reverse();
+        let reversed = RoleCatalog::parse(REVIEW_PROFILE, &reversed).unwrap();
+        assert_eq!(reversed.descriptor_digest(), DESCRIPTOR);
+        assert_eq!(
+            digest(&reversed.admitted(PAIR_CAPABILITIES).unwrap()).unwrap(),
+            ADMITTED
+        );
+    }
+
+    #[test]
+    fn the_role_catalog_v1_descriptor_and_admitted_set_are_unchanged() {
+        let v1 = json!({
+            "catalogDigest": CATALOG_V1,
+            "workers": [worker("digest", "worker-digest", 'a'), worker("verifier", "worker-verifier", 'b')]
+        });
+        let catalog = RoleCatalog::parse(ROLE_CATALOG_PROFILE, &v1).unwrap();
+        assert_eq!(
+            catalog.descriptor_digest(),
+            "ba7a7cf23956f53511fe08cb2ef3024e1656c814a617fcfdfa8fa78be07927cc"
+        );
+        assert_eq!(
+            digest(&catalog.admitted(PAIR_CAPABILITIES).unwrap()).unwrap(),
+            "sha256:f4fda8c831174cee4b33da0d31c760977f93eb3df513bf28e17d9e6c3da98b04"
+        );
+    }
+
+    #[test]
+    fn psyches_own_approved_and_rejected_aggregates_validate() {
+        let cases = cases();
+        assert_eq!(cases.len(), 2);
+        for (name, invocation, request, result) in &cases {
+            assert!(validates(invocation, request, result), "{name}");
+            let rejected = name == "rejected";
+            assert_eq!(request.implies_failure(), rejected, "{name}");
+            assert_eq!(
+                request.failure(),
+                rejected.then_some(("reviewer", "review_rejected")),
+                "{name}"
+            );
+            assert_eq!(
+                result["outcome"],
+                if rejected { "failed" } else { "succeeded" }
+            );
+            assert_eq!(result["admittedDigest"], ADMITTED);
+        }
+        // Each aggregate belongs to its own signed request only.
+        let (_, approved_invocation, approved_request, approved) = &cases[0];
+        let (_, rejected_invocation, rejected_request, rejected) = &cases[1];
+        assert!(!validates(approved_invocation, approved_request, rejected));
+        assert!(!validates(rejected_invocation, rejected_request, approved));
+        assert!(!validates(approved_invocation, rejected_request, approved));
+        // The proposal is the signed text, never whatever digest the result presents.
+        let other: PairRequest = serde_json::from_value(json!({
+            "profile": REVIEW_PROFILE, "operation": "propose-then-review",
+            "text": "another proposal", "catalogDigest": CATALOG_V2
+        }))
+        .unwrap();
+        assert!(!validates(approved_invocation, &other, approved));
+    }
+
+    #[test]
+    fn an_implementer_result_never_validates_without_the_matching_review() {
+        type Forge = fn(&mut Value);
+        let forgeries: [(&str, Forge); 16] = [
+            ("no reviewer", |r| {
+                r["workers"].as_array_mut().unwrap().pop();
+            }),
+            ("the implementer twice", |r| {
+                r["workers"][1] = r["workers"][0].clone();
+            }),
+            ("a self-approval", |r| {
+                r["workers"][1]["role"] = json!("implementer");
+            }),
+            ("the lanes reversed", |r| {
+                r["workers"].as_array_mut().unwrap().reverse();
+            }),
+            ("another proposal approved", |r| {
+                r["workers"][1]["outputDigest"] = json!(format!("sha256:{}", "c".repeat(64)));
+            }),
+            ("a review of another proposal", |r| {
+                r["workers"][1]["predecessorDigest"] = json!(format!("sha256:{}", "c".repeat(64)));
+            }),
+            ("the implementer's assignment", |r| {
+                r["workers"][1]["assignmentDigest"] = r["workers"][0]["assignmentDigest"].clone();
+            }),
+            ("a verdict member", |r| {
+                r["workers"][1]["verdict"] = json!("approved")
+            }),
+            ("the outcome frame of the pair", |r| {
+                r["workers"][0]["profile"] = json!("psyche.automation.worker-outcome.v1");
+            }),
+            ("no outcome", |r| {
+                r.as_object_mut().unwrap().remove("outcome");
+            }),
+            ("an indeterminate outcome", |r| {
+                r["outcome"] = json!("indeterminate")
+            }),
+            ("the catalog v1 result profile", |r| {
+                r["profile"] = json!(ROLE_CATALOG_RESULT);
+            }),
+            ("catalog v1", |r| r["catalogDigest"] = json!(CATALOG_V1)),
+            ("another admitted set", |r| {
+                r["admittedDigest"] = json!(format!("sha256:{}", "c".repeat(64)));
+            }),
+            ("a malformed entry", |r| {
+                r["workers"][1]["entryDigest"] = json!("sha256:ABC");
+            }),
+            ("another execution's assignment", |r| {
+                r["workers"][0]["assignmentDigest"] = json!(format!("sha256:{}", "d".repeat(64)));
+            }),
+        ];
+        for (case, invocation, request, result) in cases() {
+            for (name, forge) in forgeries {
+                let mut forged = result.clone();
+                forge(&mut forged);
+                assert!(!validates(&invocation, &request, &forged), "{case}: {name}");
+            }
+            // The opposite verdict is not this request's result.
+            let mut flipped = result.clone();
+            let rejected = request.implies_failure();
+            flipped["outcome"] = json!(if rejected { "succeeded" } else { "failed" });
+            flipped["workers"][1]["outcome"] = flipped["outcome"].clone();
+            assert!(!validates(&invocation, &request, &flipped), "{case}");
+            // The admitted set is recomputed from the binding's grant, never read from the
+            // result: a result admitted under a wider grant than the binding's is refused.
+            assert!(
+                !RoleCatalog::parse(REVIEW_PROFILE, &invocation["workerEnrollment"])
+                    .unwrap()
+                    .validates_review(&invocation, &request, &result, &[])
+                    .unwrap(),
+                "{case}"
+            );
+            // An enrollment Psyche has to deny admits no set, so nothing validates.
+            let mut restricted = invocation.clone();
+            restricted["workerEnrollment"]["workers"][1]["familiarRestriction"] =
+                json!("read-only");
+            assert!(!validates(&restricted, &request, &result), "{case}");
+            // A catalog v1 enrollment and the v1 validator never accept this result.
+            let v1 = RoleCatalog::parse(
+                ROLE_CATALOG_PROFILE,
+                &json!({"catalogDigest": CATALOG_V1, "workers": [
+                    worker("digest", "worker-implementer", 'a'),
+                    worker("verifier", "worker-reviewer", 'b')
+                ]}),
+            )
+            .unwrap();
+            let output = result["outputDigest"].as_str().unwrap();
+            assert!(!v1
+                .validates_review(&invocation, &request, &result, PAIR_CAPABILITIES)
+                .unwrap());
+            assert!(!v1
+                .validates_result(&invocation, &result, output, PAIR_CAPABILITIES)
+                .unwrap());
+            let v2 = RoleCatalog::parse(REVIEW_PROFILE, &invocation["workerEnrollment"]).unwrap();
+            assert!(!v2
+                .validates_result(&invocation, &result, output, PAIR_CAPABILITIES)
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn only_an_implementer_and_a_reviewer_on_different_workers_enroll() {
+        let mut cases = Vec::new();
+        let mut other_catalog = advertised();
+        other_catalog["catalogDigest"] = json!(CATALOG_V1);
+        cases.push(other_catalog);
+        let mut one = advertised();
+        one["workers"].as_array_mut().unwrap().pop();
+        cases.push(one);
+        let mut three = advertised();
+        three["workers"]
+            .as_array_mut()
+            .unwrap()
+            .push(worker("reviewer", "worker-extra", 'c'));
+        cases.push(three);
+        let mut two_implementers = advertised();
+        two_implementers["workers"][1] = worker("implementer", "worker-reviewer", 'b');
+        cases.push(two_implementers);
+        for unknown in ["verifier", "digest", "approver"] {
+            let mut unknown_role = advertised();
+            unknown_role["workers"][1]["role"] = json!(unknown);
+            cases.push(unknown_role);
+        }
+        // A self-review: one identity, or one executable, in both roles.
+        let mut same_id = advertised();
+        same_id["workers"][1]["id"] = json!("worker-implementer");
+        cases.push(same_id);
+        let mut same_executable = advertised();
+        same_executable["workers"][1]["executableDigest"] =
+            advertised()["workers"][0]["executableDigest"].clone();
+        cases.push(same_executable);
+        // A worker cannot carry its own grant.
+        let mut grant = advertised();
+        grant["workers"][1]["grant"] = json!(["analysis.read"]);
+        cases.push(grant);
+        for case in cases {
+            assert!(RoleCatalog::parse(REVIEW_PROFILE, &case).is_err(), "{case}");
+        }
+        // Neither profile reads the other's enrollment, and no other profile pins a catalog.
+        assert!(RoleCatalog::parse(ROLE_CATALOG_PROFILE, &advertised()).is_err());
+        assert!(RoleCatalog::parse(PAIR_PROFILE, &advertised()).is_err());
+        let enrolled =
+            PairEnrollment::RoleCatalog(RoleCatalog::parse(REVIEW_PROFILE, &advertised()).unwrap());
+        assert!(enrolled.fits(REVIEW_PROFILE));
+        for other in [ROLE_CATALOG_PROFILE, PAIR_PROFILE, OUTCOME_PAIR_PROFILE] {
+            assert!(!enrolled.fits(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn each_profile_runs_only_its_own_operation_and_catalog() {
+        let request = |profile: &str, operation: &str, extra: Value| {
+            let mut value =
+                json!({"profile": profile, "operation": operation, "text": "public input"});
+            for (key, item) in extra.as_object().unwrap() {
+                value[key] = item.clone();
+            }
+            serde_json::from_value::<PairRequest>(value)
+        };
+        let review = "propose-then-review";
+        let accepted =
+            request(REVIEW_PROFILE, review, json!({"catalogDigest": CATALOG_V2})).unwrap();
+        assert_eq!(accepted.profile(), REVIEW_PROFILE);
+        assert_eq!(accepted.descriptor_version(), "role-catalog.2");
+        assert!(!accepted.implies_failure());
+        assert_eq!(
+            serde_json::to_value(&accepted).unwrap(),
+            json!({"profile": REVIEW_PROFILE, "operation": review, "text": "public input", "catalogDigest": CATALOG_V2})
+        );
+        let other = format!("sha256:{}", "c".repeat(64));
+        for refused in [
+            request(REVIEW_PROFILE, review, json!({})),
+            request(REVIEW_PROFILE, review, json!({"catalogDigest": CATALOG_V1})),
+            request(REVIEW_PROFILE, review, json!({"catalogDigest": other})),
+            request(
+                REVIEW_PROFILE,
+                "sha256-then-verify",
+                json!({"catalogDigest": CATALOG_V2}),
+            ),
+            request(
+                REVIEW_PROFILE,
+                "propose",
+                json!({"catalogDigest": CATALOG_V2}),
+            ),
+            request(
+                REVIEW_PROFILE,
+                review,
+                json!({"catalogDigest": CATALOG_V2, "expectedDigest": other}),
+            ),
+            request(
+                REVIEW_PROFILE,
+                review,
+                json!({"catalogDigest": CATALOG_V2, "verdict": "approved"}),
+            ),
+            // No earlier profile runs the review operation or pins catalog v2.
+            request(
+                ROLE_CATALOG_PROFILE,
+                review,
+                json!({"catalogDigest": CATALOG_V1}),
+            ),
+            request(
+                ROLE_CATALOG_PROFILE,
+                "sha256-then-verify",
+                json!({"catalogDigest": CATALOG_V2}),
+            ),
+            request(PAIR_PROFILE, review, json!({})),
+            request(
+                OUTCOME_PAIR_PROFILE,
+                review,
+                json!({"expectedDigest": other}),
+            ),
+        ] {
+            assert!(refused.is_err());
+        }
+        // Each earlier profile still accepts exactly its own request.
+        assert!(request(PAIR_PROFILE, "sha256-then-verify", json!({})).is_ok());
+        assert!(request(
+            OUTCOME_PAIR_PROFILE,
+            "sha256-then-verify",
+            json!({"expectedDigest": other})
+        )
+        .is_ok());
+        assert!(request(
+            ROLE_CATALOG_PROFILE,
+            "sha256-then-verify",
+            json!({"catalogDigest": CATALOG_V1})
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn each_catalog_names_only_its_own_roles() {
+        let v1 = catalog(ROLE_CATALOG_PROFILE).unwrap();
+        let v2 = catalog(REVIEW_PROFILE).unwrap();
+        assert_eq!((v1.pin(), v2.pin()), (CATALOG_V1, CATALOG_V2));
+        assert_eq!(
+            (v1.lane_key(0), v1.lane_key(1)),
+            (Some("digest"), Some("verifier"))
+        );
+        assert_eq!(
+            (v2.lane_key(0), v2.lane_key(1), v2.lane_key(2)),
+            (Some("implementer"), Some("reviewer"), None)
+        );
+        for role in ["implementer", "reviewer"] {
+            assert!(v2.names(role) && !v1.names(role), "{role}");
+        }
+        for role in ["digest", "verifier"] {
+            assert!(v1.names(role) && !v2.names(role), "{role}");
+        }
+        assert!(catalog(PAIR_PROFILE).is_none() && catalog(OUTCOME_PAIR_PROFILE).is_none());
     }
 }
