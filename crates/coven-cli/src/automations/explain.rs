@@ -18,9 +18,9 @@ use serde::Serialize;
 
 use super::definition::RoutineStatus;
 use super::occurrences::{
-    iso, latest_due_slot_after, latest_scheduled_slot, recorded_scheduler_authority,
-    stored_definition, verified_revision, RecordedSchedulerAuthority, ACTIVE_STATUS,
-    ELIGIBLE_OCCURRENCES_SQL,
+    iso, latest_due_slot_after, latest_scheduled_slot, planning_cursor,
+    recorded_scheduler_authority, scheduled_occurrence_id, stored_definition, verified_revision,
+    RecordedSchedulerAuthority, ACTIVE_STATUS, ELIGIBLE_OCCURRENCES_SQL,
 };
 
 pub(crate) const ACTION: &str = "coven.automations.explain.v1";
@@ -878,8 +878,7 @@ pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
             let created = DateTime::parse_from_rfc3339(&created_at)
                 .map(|created| created.with_timezone(&Utc))
                 .unwrap_or(now);
-            let effective = created.max(*revision_updated_at);
-            let cursor = latest.map_or(effective, |latest| effective.max(latest));
+            let cursor = planning_cursor(created.max(*revision_updated_at), *latest);
             let due = latest_due_slot_after(definition, cursor, now)
                 .map_err(|_| anyhow!("the routine schedule could not be evaluated"))?;
             match due {
@@ -935,7 +934,7 @@ fn planned_slot(
             "SELECT EXISTS (SELECT 1 FROM main.automation_occurrences WHERE id = ?1),
                     EXISTS (SELECT 1 FROM main.automation_occurrences
                             WHERE automation_id = ?2 AND scheduled_for = ?3)",
-            rusqlite::params![format!("{id}-{}", slot.timestamp_millis()), id, iso(slot)],
+            rusqlite::params![scheduled_occurrence_id(id, slot), id, iso(slot)],
             |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
         )
         .context("failed to read the routine's planned slots")?;

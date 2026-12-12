@@ -58,6 +58,7 @@ mod executor_node;
 mod familiar_cli;
 mod familiar_create;
 mod familiar_identity;
+mod familiar_orders;
 mod reply_attribution_routes;
 mod request_adoption;
 // Familiar Contract binding issuer; no production caller until the trusted
@@ -259,6 +260,12 @@ fn parse_nonempty_arg(value: &str) -> std::result::Result<String, String> {
     } else {
         Ok(value.to_owned())
     }
+}
+
+fn parse_rfc3339_arg(value: &str) -> std::result::Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|_| value.to_owned())
+        .map_err(|_| "value must be an RFC 3339 timestamp, such as 2027-01-04T09:00:00Z".to_owned())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1650,6 +1657,31 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        about = "Preview the slots the planner would consider in a window (read-only, --dry-run)"
+    )]
+    Schedule {
+        /// Window start, RFC 3339; slots at or after it are listed
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        from: String,
+        /// Window end, RFC 3339; slots before it are listed (at most 15 days after --from)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        to: String,
+        /// Preview one routine instead of every routine
+        #[arg(long)]
+        automation: Option<String>,
+        /// When the next planning pass is assumed to run, RFC 3339 (default: now)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        observed_at: Option<String>,
+        /// The most rows to return
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
+        limit: Option<u16>,
+        /// Required: the command only previews; no form changes the schedule
+        #[arg(long, required = true)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Retry a run held after a failure, before its deadline")]
     Retry {
         run_id: String,
@@ -2246,6 +2278,7 @@ fn main() -> Result<()> {
                 | AutomationsCommand::Run { .. }
                 | AutomationsCommand::Attempts { .. }
                 | AutomationsCommand::Explain { .. }
+                | AutomationsCommand::Schedule { .. }
                 | AutomationsCommand::Retry { .. }
         })
     ) || matches!(
@@ -3524,6 +3557,9 @@ struct DoctorReport {
     engine_auth: Option<Option<bool>>,
     familiars_manifest: PathBuf,
     familiars: std::result::Result<Vec<cockpit_sources::FamiliarDto>, String>,
+    /// `COVEN_HOME/orders.toml`, the familiar orders registry.
+    orders_registry: PathBuf,
+    orders: familiar_orders::OrdersStatus,
     default_harness: Option<String>,
 }
 
@@ -3573,7 +3609,10 @@ impl DoctorReport {
                 .map(engine::version_meets_minimum)
                 .unwrap_or(true),
         };
-        daemon_ok && repos_ok && harness_ok && engine_ok
+        // An absent registry only warns: orders are not enforced until the
+        // canon is installed. An installed registry that the store breaks fails.
+        let orders_ok = !matches!(self.orders, familiar_orders::OrdersStatus::Invalid(_));
+        daemon_ok && repos_ok && harness_ok && engine_ok && orders_ok
     }
 }
 
@@ -3660,10 +3699,13 @@ fn gather_doctor_report() -> Result<DoctorReport> {
         None => (None, None),
     };
     let familiars = cockpit_sources::read_familiars(&home).map_err(|err| format!("{err:#}"));
+    let orders = familiar_orders::check(&home);
     Ok(DoctorReport {
         mobile_relay_connection,
         mobile_direct_connection,
         familiars_manifest: home.join("familiars.toml"),
+        orders_registry: familiar_orders::registry_path(&home),
+        orders,
         home,
         project_root,
         daemon,
@@ -3897,6 +3939,7 @@ fn print_doctor_prose(report: &DoctorReport) {
     }
 
     print_familiars_section(&report.familiars_manifest, &report.familiars);
+    print_orders_section(report);
 
     println!("\nCredentials:");
     for line in credentials_lines(report.engine_auth, &report.harnesses) {
@@ -4006,6 +4049,7 @@ impl DoctorJsonPathRedactor {
             &report.familiars_manifest,
             "<familiars-manifest>".to_string(),
         );
+        add_path(&report.orders_registry, "<orders-registry>".to_string());
         if let Some(engine) = &report.engine {
             add_path(&engine.path, "<engine>".to_string());
         }
@@ -4281,6 +4325,7 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
         ),
         Ok(familiars) => DoctorCheck::pass("familiars", format!("{} configured", familiars.len())),
     });
+    checks.push(orders_check(report, &paths));
 
     if let Some(auth) = report.engine_auth {
         checks.push(match auth {
@@ -4329,6 +4374,91 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
     }
 
     checks
+}
+
+/// True when the store has at least one familiar, or its roster cannot be read.
+/// With no familiars there is nothing to order, so a missing registry passes.
+fn doctor_has_familiars(report: &DoctorReport) -> bool {
+    report
+        .familiars
+        .as_ref()
+        .map_or(true, |familiars| !familiars.is_empty())
+}
+
+const ORDERS_NOT_INSTALLED_HINT: &str =
+    "familiar orders are not enforced until the orders registry is installed";
+const ORDERS_INVALID_HINT: &str =
+    "fix the orders registry, familiars.toml or ROLE.md frontmatter; doctor reports only and changes nothing";
+
+fn orders_check(report: &DoctorReport, paths: &DoctorJsonPathRedactor) -> DoctorCheck {
+    let registry = paths.role_path(&report.orders_registry, "<orders-registry>");
+    match &report.orders {
+        familiar_orders::OrdersStatus::NotInstalled if doctor_has_familiars(report) => {
+            DoctorCheck::warn(
+                "orders",
+                format!("not installed ({registry})"),
+                Some(ORDERS_NOT_INSTALLED_HINT.to_string()),
+            )
+        }
+        familiar_orders::OrdersStatus::NotInstalled => {
+            DoctorCheck::pass("orders", format!("not installed ({registry})"))
+        }
+        familiar_orders::OrdersStatus::Valid(summary) => DoctorCheck::pass(
+            "orders",
+            format!(
+                "{} orders, {} familiars, {} roles valid",
+                summary.orders, summary.familiars, summary.roles
+            ),
+        ),
+        familiar_orders::OrdersStatus::Invalid(errors) => DoctorCheck::fail(
+            "orders",
+            format!(
+                "{} problem(s): {}",
+                errors.len(),
+                paths.text(errors.join("; "))
+            ),
+            Some(ORDERS_INVALID_HINT.to_string()),
+        ),
+    }
+}
+
+/// Familiar orders: registry state and every rule violation, one per line.
+fn print_orders_section(report: &DoctorReport) {
+    let registry = report.orders_registry.display();
+    match &report.orders {
+        familiar_orders::OrdersStatus::NotInstalled => {
+            if !doctor_has_familiars(report) {
+                return;
+            }
+            println!("\nOrders:");
+            print_doctor_line(format!("  [--] not installed ({registry})"));
+            print_doctor_line(format!("       {ORDERS_NOT_INSTALLED_HINT}"));
+        }
+        familiar_orders::OrdersStatus::Valid(summary) => {
+            println!();
+            print_doctor_line(format!("Orders ({registry}):"));
+            print_doctor_line(format!(
+                "  [OK] {} orders, {} familiars, {} roles valid",
+                summary.orders, summary.familiars, summary.roles
+            ));
+            let members = summary
+                .members
+                .iter()
+                .map(|(order, count)| format!("{order}={count}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            print_doctor_line(format!("       {members}"));
+        }
+        familiar_orders::OrdersStatus::Invalid(errors) => {
+            println!();
+            print_doctor_line(format!("Orders ({registry}):"));
+            print_doctor_line(format!("  [!!] {} problem(s):", errors.len()));
+            for error in errors {
+                print_doctor_line(format!("       - {error}"));
+            }
+            print_doctor_line(format!("       {ORDERS_INVALID_HINT}"));
+        }
+    }
 }
 
 fn doctor_json_body(report: &DoctorReport) -> serde_json::Value {
@@ -5017,6 +5147,25 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             automation_id,
             json,
         } => run(View::Explain(&automation_id), json),
+        AutomationsCommand::Schedule {
+            from,
+            to,
+            automation,
+            observed_at,
+            limit,
+            // Required by the parser; there is no other mode.
+            dry_run: _,
+            json,
+        } => automations::schedule_cli::run(
+            &automations::schedule_cli::Args {
+                from: &from,
+                to: &to,
+                automation: automation.as_deref(),
+                observed_at: observed_at.as_deref(),
+                limit,
+            },
+            json,
+        ),
         AutomationsCommand::Retry {
             run_id,
             prior_attempt,
@@ -10724,6 +10873,8 @@ mod tests {
             engine_auth: Some(Some(true)),
             familiars_manifest: PathBuf::from("/tmp/coven-home/familiars.toml"),
             familiars: Ok(vec![]),
+            orders_registry: PathBuf::from("/tmp/coven-home/orders.toml"),
+            orders: familiar_orders::OrdersStatus::NotInstalled,
             default_harness: Some("codex".to_string()),
         }
     }
@@ -10793,7 +10944,16 @@ mod tests {
         let mut unknown_engine_version = make_doctor_report();
         unknown_engine_version.engine.as_mut().unwrap().version = None;
 
+        let mut invalid_orders = make_doctor_report();
+        invalid_orders.orders =
+            familiar_orders::OrdersStatus::Invalid(vec!["familiar cody declares no order".into()]);
+
+        let mut uninstalled_orders = make_doctor_report();
+        uninstalled_orders.familiars = Err("unreadable".to_string());
+
         for (label, report) in [
+            ("invalid orders", &invalid_orders),
+            ("orders not installed", &uninstalled_orders),
             ("healthy", &healthy),
             ("stale daemon", &stale_daemon),
             ("bad repo", &bad_repo),
@@ -10810,6 +10970,57 @@ mod tests {
                 "{label}: check statuses disagree with healthy()"
             );
         }
+    }
+
+    #[test]
+    fn doctor_orders_check_warns_until_installed_and_fails_when_broken() {
+        let orders_check = |report: &DoctorReport| {
+            doctor_checks(report)
+                .into_iter()
+                .find(|check| check.id == "orders")
+                .expect("orders check")
+        };
+
+        // No familiars: nothing to order, so an absent registry passes.
+        let empty = make_doctor_report();
+        let check = orders_check(&empty);
+        assert_eq!(check.status, "pass");
+        assert_eq!(check.message, "not installed (<orders-registry>)");
+
+        // Familiars but no registry: a warning, never a failure.
+        let mut unordered = make_doctor_report();
+        unordered.familiars = Err("unreadable".to_string());
+        let check = orders_check(&unordered);
+        assert_eq!(check.status, "warn");
+        assert_eq!(check.message, "not installed (<orders-registry>)");
+        assert_eq!(check.hint.as_deref(), Some(ORDERS_NOT_INSTALLED_HINT));
+        assert!(unordered.healthy());
+
+        let mut valid = make_doctor_report();
+        valid.orders = familiar_orders::OrdersStatus::Valid(familiar_orders::OrdersSummary {
+            orders: 9,
+            familiars: 10,
+            roles: 19,
+            members: vec![],
+        });
+        let check = orders_check(&valid);
+        assert_eq!(check.status, "pass");
+        assert_eq!(check.message, "9 orders, 10 familiars, 19 roles valid");
+
+        let mut invalid = make_doctor_report();
+        invalid.orders = familiar_orders::OrdersStatus::Invalid(vec![
+            "order supreme holds 2 familiar(s) [\"cody\", \"nova\"], allowed 1..1".into(),
+            "could not read /tmp/coven-home/familiars.toml".into(),
+        ]);
+        let check = orders_check(&invalid);
+        assert_eq!(check.status, "fail");
+        assert_eq!(
+            check.message,
+            "2 problem(s): order supreme holds 2 familiar(s) [\"cody\", \"nova\"], allowed 1..1; \
+             could not read <familiars-manifest>"
+        );
+        assert_eq!(check.hint.as_deref(), Some(ORDERS_INVALID_HINT));
+        assert!(!invalid.healthy());
     }
 
     #[test]

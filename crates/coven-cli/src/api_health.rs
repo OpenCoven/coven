@@ -84,6 +84,9 @@ pub struct HealthCapabilities {
     /// accepted commit requests before preview semantics existed.
     #[serde(default)]
     pub afs_commit_dry_run: bool,
+    /// Owner IPC can inspect recorded materializations without committing.
+    #[serde(default)]
+    pub afs_commit_receipt: bool,
     /// Exact execution-binding contracts accepted by bound session
     /// launch/input/kill. Additive: absent/older wire payloads default to
     /// empty rather than failing deserialization.
@@ -197,6 +200,7 @@ pub(crate) fn health_response_for_authority(
             afs_mount: MountCapability::detect(),
             afs_commit: true,
             afs_commit_dry_run: true,
+            afs_commit_receipt: authority == RequestAuthority::OwnerLocalIpc,
             execution_binding_contracts: vec![crate::execution_binding::CONTRACT.to_string()],
             request_adoption_contracts: vec![crate::request_adoption::CONTRACT.to_string()],
             session_policy_contracts: if authority.allows_session_launch_policy() {
@@ -278,6 +282,30 @@ mod tests {
     }
 
     #[test]
+    fn common_health_example_matches_owner_ipc_capabilities() {
+        let example = include_str!("../../../docs/API-CONTRACT.md")
+            .split_once("## `GET /api/v1/health`")
+            .unwrap()
+            .1
+            .split_once("```json")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        let documented: serde_json::Value = serde_json::from_str(example).unwrap();
+        let mut common = health_response(None).capabilities;
+        // The common example uses the SDK-only configuration and omits the
+        // Windows-specific shutdown field.
+        common.afs_mount = MountCapability::Unavailable(false);
+        common.lifecycle_shutdown = None;
+        assert_eq!(
+            serde_json::to_value(common).unwrap(),
+            documented["capabilities"]
+        );
+    }
+
+    #[test]
     fn session_policy_contract_is_owner_local_only_and_other_health_is_unchanged() {
         let owner = serde_json::to_value(health_response_for_authority(
             None,
@@ -302,6 +330,9 @@ mod tests {
         assert_eq!(owner["capabilities"]["projectsV1"], json!(true));
         assert_eq!(tcp["capabilities"]["projectsV1"], json!(false));
         tcp["capabilities"]["projectsV1"] = json!(true);
+        assert_eq!(owner["capabilities"]["afsCommitReceipt"], json!(true));
+        assert_eq!(tcp["capabilities"]["afsCommitReceipt"], json!(false));
+        tcp["capabilities"]["afsCommitReceipt"] = json!(true);
         tcp["capabilities"]["hostSync"] = json!(true);
         tcp["capabilities"]["sessionClaudeWriteScope"] = json!(true);
         tcp["capabilities"]["sessionLaunchPolicy"] = json!(true);
@@ -319,6 +350,8 @@ mod tests {
         let mut expected_tcp = owner_local.clone();
         expected_tcp.capabilities.projects_v1 = false;
         expected_tcp.capabilities.host_sync = false;
+        assert!(owner_local.capabilities.afs_commit_receipt);
+        expected_tcp.capabilities.afs_commit_receipt = false;
         expected_tcp.capabilities.session_launch_policy = false;
         expected_tcp.capabilities.session_claude_write_scope = false;
         expected_tcp.capabilities.session_policy_contracts.clear();
@@ -348,6 +381,7 @@ mod tests {
             .expect("capabilities object");
         capabilities.remove("hostSync");
         capabilities.remove("afsCommitDryRun");
+        capabilities.remove("afsCommitReceipt");
         capabilities.remove("sessionLaunchPolicy");
         capabilities.remove("executionBindingContracts");
         capabilities.remove("requestAdoptionContracts");
@@ -356,6 +390,7 @@ mod tests {
         let decoded: HealthResponse = serde_json::from_value(payload)?;
         assert!(!decoded.capabilities.host_sync);
         assert!(!decoded.capabilities.afs_commit_dry_run);
+        assert!(!decoded.capabilities.afs_commit_receipt);
         assert!(!decoded.capabilities.session_launch_policy);
         assert!(decoded.capabilities.execution_binding_contracts.is_empty());
         assert!(decoded.capabilities.request_adoption_contracts.is_empty());
