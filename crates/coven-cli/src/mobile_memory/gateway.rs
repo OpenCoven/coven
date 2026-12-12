@@ -626,10 +626,7 @@ pub(super) fn tls_server_config(
     certificate: Vec<u8>,
     private_key: Vec<u8>,
 ) -> Result<Arc<ServerConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .context("failed to restrict mobile gateway to TLS 1.3")?
+    let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
         .with_no_client_auth()
         .with_single_cert(
             vec![CertificateDer::from(certificate)],

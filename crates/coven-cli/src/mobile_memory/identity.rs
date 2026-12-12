@@ -119,7 +119,8 @@ fn load_or_create_key_pair(path: &Path) -> Result<KeyPair> {
     match fs::symlink_metadata(path) {
         Ok(_) => load_key_pair(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let generated = KeyPair::generate().context("failed to generate mobile host key")?;
+            let generated = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .context("failed to generate mobile host key")?;
             let pem = generated.serialize_pem();
             if atomic_create_private(path, pem.as_bytes())? {
                 Ok(generated)

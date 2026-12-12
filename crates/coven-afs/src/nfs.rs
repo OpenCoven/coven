@@ -88,7 +88,7 @@ fn loopback_or_refuse(is_loopback: bool, host: &str) -> Result<(), Error> {
 /// and in Cave, so deriving from it would publish the token.
 pub fn export_token() -> String {
     let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).expect("OS entropy is required to export a filesystem");
+    getrandom::fill(&mut bytes).expect("OS entropy is required to export a filesystem");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -105,7 +105,7 @@ impl HandleKey {
         // A failure here means the OS entropy source is unavailable; there is
         // no safe weaker fallback, so refuse to serve rather than issue
         // forgeable handles.
-        getrandom::getrandom(&mut key).expect("OS entropy is required to export a filesystem");
+        getrandom::fill(&mut key).expect("OS entropy is required to export a filesystem");
         Self(key)
     }
 
