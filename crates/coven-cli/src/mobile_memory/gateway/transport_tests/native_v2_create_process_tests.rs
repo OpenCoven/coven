@@ -18,7 +18,7 @@ fn wait_native_file(path: &Path) {
 
 #[test]
 fn real_v2_floor_temp_created_kill_restarts_without_a_truncated_authority_floor() {
-    let _gateway = super::super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = super::super::process::RetainedOwnerGuard;
     let home = &fixture.state.coven_home;

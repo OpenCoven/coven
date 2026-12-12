@@ -1972,7 +1972,64 @@ mod tests {
     use std::net::{IpAddr, UdpSocket};
     use std::sync::Barrier;
 
-    pub(super) static TEST_GATEWAY_LOCK: Mutex<()> = Mutex::new(());
+    /// Serialises the tests that start a mobile gateway, which share the
+    /// process-wide `ACTIVE_GATEWAY` slot. Take it with
+    /// [`TestGatewayLock::lock`]. Outside this module the inner mutex is not
+    /// reachable, so `.lock().unwrap()` cannot come back there.
+    pub(super) static TEST_GATEWAY_LOCK: TestGatewayLock = TestGatewayLock::new();
+
+    pub(super) struct TestGatewayLock(Mutex<()>);
+
+    impl TestGatewayLock {
+        const fn new() -> Self {
+            Self(Mutex::new(()))
+        }
+
+        /// Poisoning only records that an earlier holder panicked. The lock
+        /// guards no data, so the next test takes it and runs on its own
+        /// merits; the test that panicked still fails with its own message.
+        pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+
+    /// coven#1917: a test that panics while holding the gateway lock must fail
+    /// alone, with its own message, and must not fail every later test with
+    /// `PoisonError`. Each test runs on its own thread, as here.
+    #[test]
+    fn a_panicking_gateway_test_fails_alone_and_the_next_test_still_runs() {
+        static LOCK: TestGatewayLock = TestGatewayLock::new();
+        const FIRST_FAILURE: &str = "first failure: a startup deadline expired under load";
+
+        let first = std::thread::spawn(|| {
+            let _guard = LOCK.lock();
+            panic!("{FIRST_FAILURE}");
+        })
+        .join();
+        let payload = first.expect_err("the test that panicked must still fail");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied());
+        assert_eq!(
+            message,
+            Some(FIRST_FAILURE),
+            "the first failure must keep its own message"
+        );
+
+        let next = std::thread::spawn(|| {
+            let _guard = LOCK.lock();
+            "ran on its own merits"
+        })
+        .join();
+        assert_eq!(
+            next.ok(),
+            Some("ran on its own merits"),
+            "the next gateway test failed only because an earlier one panicked"
+        );
+    }
 
     #[test]
     fn mobile_route_table_never_forwards_local_api_paths() {
@@ -2190,7 +2247,7 @@ mod tests {
 
     #[test]
     fn mobile_listener_requires_pinned_tls13() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, certificate)) = test_listener_config() else {
             return;
         };
@@ -2220,7 +2277,7 @@ mod tests {
 
     #[test]
     fn local_control_creates_memory_only_pairing() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2262,7 +2319,7 @@ mod tests {
 
     #[test]
     fn local_control_cancels_pairing_once_and_reports_terminal_status() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2309,7 +2366,7 @@ mod tests {
 
     #[test]
     fn concurrent_local_cancellation_emits_one_audit_record() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2361,7 +2418,7 @@ mod tests {
     fn cancellation_audit_is_retried_after_an_append_failure() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2492,7 +2549,7 @@ mod tests {
 
     #[test]
     fn relay_only_runtime_exposes_owner_introduction_controls_without_qr_listener() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         for disabled_config in [false, true] {
             let home = tempfile::tempdir().unwrap();
             let identity = load_or_create_host_identity(home.path(), "192.168.50.1").unwrap();
@@ -2578,7 +2635,7 @@ mod tests {
 
     #[test]
     fn owner_socket_introduction_admission_fails_closed() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2837,7 +2894,7 @@ mod tests {
 
     #[test]
     fn device_confirmation_replay_returns_same_envelope_data() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2899,7 +2956,7 @@ mod tests {
 
     #[test]
     fn local_control_replay_does_not_duplicate_pairing_completed_audit() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
@@ -2948,7 +3005,7 @@ mod tests {
 
     #[test]
     fn device_completion_audits_once_when_the_host_confirmed_first() {
-        let _guard = TEST_GATEWAY_LOCK.lock().unwrap();
+        let _guard = TEST_GATEWAY_LOCK.lock();
         let Some((temp, config, _)) = test_listener_config() else {
             return;
         };
