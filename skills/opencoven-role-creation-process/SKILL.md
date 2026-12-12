@@ -49,7 +49,8 @@ A Role is not a plugin list. A Role is the familiar's domain-specific way of bei
    - High-authority Roles should start inactive.
 
 7. **Validate.**
-   - Run `scripts/validate-roles.mjs`.
+   - When `orders.toml` is installed, copy the familiar’s `order` from the roster and choose an `order_role` from that order’s catalog. Include each field exactly once in the canonical role frontmatter.
+   - Run `scripts/validate-roles.mjs`. With an installed registry this also checks all canonical roles through `coven doctor --json`, even when you select one familiar. Use a Coven binary that reports the `orders` check.
    - Confirm required frontmatter, listed workflows, symlinks, and `SOUL.md` relationship text.
 
 8. **Report cleanly.**

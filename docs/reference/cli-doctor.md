@@ -79,6 +79,7 @@ availability, where any missing adapter is a `fail`.
 | `Harnesses` | Supported harness executables that are visible on this shell's `PATH`. |
 | `Engine` | Whether the Coven engine is installed and meets the minimum supported version. An advisory `[--]` line (JSON check `engine:path`) names a `coven-code` that is first on `PATH` but is not the engine `coven` runs. |
 | `Familiars` | Configured familiar identities from `familiars.toml`, if present. |
+| `Orders` | Whether the store follows its familiar orders registry (JSON check `orders`). See [Orders](#orders). |
 | `Credentials` | Advisory local engine auth configuration and explicit `authentication not verified` rows for external harnesses. Doctor calls only the engine's contractually offline `auth status --json`; it launches no provider CLI process, performs no provider network request, does not inspect provider tokens or credential stores, and does not verify authentication. |
 | `Next steps` | The safest next command based on the detected state. |
 
@@ -138,6 +139,34 @@ in that prefix only if you run it without `--prefix`.
 The JSON report keeps this check path-free (`install:conflicts` reports counts
 and origin kinds only), so bug reports and CI logs do not carry account or
 project directory names. Run the prose form for the paths and commands.
+
+## Orders
+
+Each familiar belongs to one order. The `supreme` order has exactly one member. Doctor reads `orders.toml` in the store (schema `opencoven.familiar_orders.v1`) and reports problems without repairing the store or blocking daemon startup.
+
+When the registry is present, Doctor checks the following rules.
+
+1. Order keys are unique and lowercase. Role keys are unique within each order. The maximum membership must be at least the minimum unless it is zero, which means unlimited. Both limits for `supreme` must equal one.
+2. Each familiar appears once in `familiars.toml` and declares one known `order`.
+3. Membership stays within each order’s limits.
+4. Each canonical `roles/familiars/<id>/<role>/ROLE.md` names a registered familiar. Its frontmatter declares `familiar` matching the directory ID, `order` matching the roster, and `order_role` from that order’s catalog, each exactly once.
+5. Each `- **Order:**` line in a familiar’s `IDENTITY.md` names the same order.
+
+The role creation validator reads the `orders` check from `coven doctor --json` when a registry is installed. An unrelated doctor failure, such as a stopped daemon, does not invalidate the roles.
+
+| State | Status |
+| --- | --- |
+| Registry absent, at least one familiar configured | `warn`: `not installed`. Orders are not enforced yet. |
+| Registry absent, no familiars | `pass`: `not installed`. There is nothing to order. |
+| Every rule holds | `pass`, with order, familiar and role counts. |
+| Any rule broken | `fail`, listing every problem. Doctor exits 1. |
+
+```text
+Orders (/path/to/coven-home/orders.toml):
+  [!!] 1 problem(s):
+       - cody:code-reviewer order_role "researcher" is not in builder (build_reviewer, debugger, implementer, operator)
+       fix the orders registry, familiars.toml or ROLE.md frontmatter; doctor reports only and changes nothing
+```
 
 ## Expected first-run loop
 
@@ -221,6 +250,7 @@ command exits `1` when it finds a blocking local problem:
 - a registered repo entry points at a missing or non-git path
 - `coven-code` is missing
 - the installed `coven-code` version is older than the supported minimum
+- an installed familiar orders registry is broken (see [Orders](#orders))
 
 Each missing harness prints an advisory `[--]` line with an install hint. When
 none is available, Doctor adds a blocking `[!!] No supported harness is
