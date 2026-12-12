@@ -257,6 +257,12 @@ fn parse_nonempty_arg(value: &str) -> std::result::Result<String, String> {
     }
 }
 
+fn parse_rfc3339_arg(value: &str) -> std::result::Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|_| value.to_owned())
+        .map_err(|_| "value must be an RFC 3339 timestamp, such as 2027-01-04T09:00:00Z".to_owned())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum MemoryImportSourceArg {
     Native,
@@ -1641,6 +1647,31 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        about = "Preview the slots the planner would consider in a window (read-only, --dry-run)"
+    )]
+    Schedule {
+        /// Window start, RFC 3339; slots at or after it are listed
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        from: String,
+        /// Window end, RFC 3339; slots before it are listed (at most 15 days after --from)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        to: String,
+        /// Preview one routine instead of every routine
+        #[arg(long)]
+        automation: Option<String>,
+        /// When the next planning pass is assumed to run, RFC 3339 (default: now)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        observed_at: Option<String>,
+        /// The most rows to return
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
+        limit: Option<u16>,
+        /// Required: the command only previews; no form changes the schedule
+        #[arg(long, required = true)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Retry a run held after a failure, before its deadline")]
     Retry {
         run_id: String,
@@ -2234,6 +2265,7 @@ fn main() -> Result<()> {
                 | AutomationsCommand::Run { .. }
                 | AutomationsCommand::Attempts { .. }
                 | AutomationsCommand::Explain { .. }
+                | AutomationsCommand::Schedule { .. }
                 | AutomationsCommand::Retry { .. }
         })
     ) || matches!(
@@ -5004,6 +5036,25 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             automation_id,
             json,
         } => run(View::Explain(&automation_id), json),
+        AutomationsCommand::Schedule {
+            from,
+            to,
+            automation,
+            observed_at,
+            limit,
+            // Required by the parser; there is no other mode.
+            dry_run: _,
+            json,
+        } => automations::schedule_cli::run(
+            &automations::schedule_cli::Args {
+                from: &from,
+                to: &to,
+                automation: automation.as_deref(),
+                observed_at: observed_at.as_deref(),
+                limit,
+            },
+            json,
+        ),
         AutomationsCommand::Retry {
             run_id,
             prior_attempt,

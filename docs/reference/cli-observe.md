@@ -123,6 +123,33 @@ pass, are in the [API contract](../API-CONTRACT.md#automations-explanation).
 Principal-scoped reads and the remaining operator surface are still tracked by
 #858.
 
+### Schedule preview
+
+```sh
+coven automations schedule --from <rfc3339> --to <rfc3339> \
+  [--automation <id>] [--observed-at <rfc3339>] [--limit N] --dry-run [--json]
+```
+
+`schedule` previews the slots planning would consider in a window of at most
+15 days, for one routine or for every routine, through
+`coven.automations.schedule.preview.v1`. `--dry-run` is required; no form of
+the command changes the schedule. Each slot is labeled `would_plan`,
+`already_planned` or `misfire_latest_only`. A routine planning skips gets one
+row instead: `skipped_not_active`, `skipped_quarantined`,
+`skipped_definition_unavailable` or `skipped_not_scheduled`. Slots are shown in
+UTC and in the routine's timezone, so a DST transition is visible before it
+happens.
+
+`--observed-at` is when the next planning pass is assumed to run; it defaults
+to now and may not be in the past. Set it later than now to see what a daemon
+that stays down until then would plan: misfire-latest plans only the latest
+due slot and collapses the others. The text form lists rows in slot order, so
+routines that share a minute sit together; `--json` uses the same projection,
+under `preview`, ordered by routine. It is a preview: overlap and admission are
+decided when each slot arrives. If the daemon does not advertise the action,
+the command says so and sends nothing. The full rules are in the
+[API contract](../API-CONTRACT.md#automations-schedule-preview).
+
 `coven automations retry` is the one write command under `coven automations`.
 It retries a run held after a failure, before its deadline; see
 [`cli-automations-retry.md`](cli-automations-retry.md).

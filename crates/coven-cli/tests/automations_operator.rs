@@ -122,6 +122,20 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
         (vec!["run", "run-1", "--json"], "run"),
         (vec!["attempts", "run-1", "--json"], "attempts"),
         (vec!["explain", "inspection", "--json"], "explanation"),
+        (
+            vec![
+                "schedule",
+                "--from",
+                "2026-10-18T00:00:00Z",
+                "--to",
+                "2026-10-20T00:00:00Z",
+                "--automation",
+                "inspection",
+                "--dry-run",
+                "--json",
+            ],
+            "preview",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_coven"))
             .arg("automations")
@@ -144,6 +158,14 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
         }
         if key == "attempts" {
             assert_eq!(body[key][0]["state"], "failed");
+        }
+        if key == "preview" {
+            // Paused: listed once, with no slot the planner would plan.
+            assert_eq!(
+                body[key]["rows"],
+                json!([{"automationId": "inspection", "revision": 1,
+                        "disposition": "skipped_not_active"}])
+            );
         }
         if key == "explanation" {
             // Paused: no next slot is promised.
@@ -212,6 +234,62 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
         |row| row.get(0),
     )?;
     assert_eq!(raw, "private diagnostic sentinel");
+
+    // The weekly slot is several days away, so this disposable daemon cannot
+    // dispatch the active fixture during the preview.
+    use chrono::{Datelike, Duration as TimeDelta, Utc};
+    let date = Utc::now().date_naive() + TimeDelta::days(3);
+    let weekday =
+        ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][date.weekday().num_days_from_monday() as usize];
+    let created = client.request_json(
+        "POST",
+        "/api/v1/actions",
+        Some(&json!({
+            "action": "coven.automations.definition.create.v1", "adoptionKey": "precision-fixture",
+            "definition": {"schemaVersion": 1, "id": "precision", "name": "Precision fixture",
+                "status": "ACTIVE", "rrule": format!("FREQ=WEEKLY;BYDAY={weekday};BYHOUR=9"), "timezone": "utc",
+                "misfire": "latest", "overlap": "forbid", "timeoutMinutes": 30,
+                "runtime": "coven-code", "prompt": "private diagnostic sentinel"}
+        })),
+    )?;
+    assert_eq!(created.status, 200);
+    let before = snapshot()?;
+    let slot = format!("{date}T09:00:00.000Z");
+    let after_slot = format!("{date}T09:00:00.000500Z");
+    let end = format!("{date}T09:00:00.000500001Z");
+    for (start, expected_count) in [(&slot, 1), (&after_slot, 0)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args([
+                "automations",
+                "schedule",
+                "--automation",
+                "precision",
+                "--dry-run",
+                "--json",
+                "--from",
+                start,
+                "--to",
+                &end,
+            ])
+            .env("COVEN_HOME", &home)
+            .output_serialized()?;
+        assert!(
+            output.status.success(),
+            "{start}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout)?;
+        let preview = &response["preview"];
+        assert_eq!(preview["from"], start.as_str());
+        assert_eq!(preview["to"], end);
+        let rows = preview["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), expected_count);
+        if expected_count == 1 {
+            assert_eq!(rows[0]["slot"], slot);
+            assert_eq!(rows[0]["disposition"], "would_plan");
+        }
+    }
+    assert_eq!(snapshot()?, before);
     Ok(())
 }
 
@@ -225,6 +303,14 @@ fn inspection_refuses_unavailable_daemon_without_creating_home() {
         vec!["run", "run-1", "--json"],
         vec!["attempts", "run-1", "--json"],
         vec!["explain", "routine-1", "--json"],
+        vec![
+            "schedule",
+            "--from",
+            "2027-01-04T00:00:00Z",
+            "--to",
+            "2027-01-05T00:00:00Z",
+            "--dry-run",
+        ],
         vec![
             "retry",
             "run-1",
@@ -277,6 +363,7 @@ fn inspection_help_exposes_reads_without_initializing_state() {
         "run",
         "attempts",
         "explain",
+        "Preview the slots the planner would consider",
         "Retry a run held after a failure",
         "conformance",
     ] {
@@ -362,4 +449,88 @@ fn retry_refuses_bad_arguments_before_reaching_a_daemon() {
         "Error: automation retry arguments are invalid\n"
     );
     assert!(!home.exists());
+}
+
+#[test]
+fn schedule_refuses_bad_arguments_before_reaching_a_daemon() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("missing-home");
+    let window = [
+        "--from",
+        "2027-01-04T00:00:00Z",
+        "--to",
+        "2027-01-05T00:00:00Z",
+    ];
+    for (args, error) in [
+        // No form of the command changes the schedule, so it must be asked
+        // for as a dry run.
+        (window.to_vec(), "--dry-run"),
+        (
+            vec![
+                "--from",
+                "monday",
+                "--to",
+                "2027-01-05T00:00:00Z",
+                "--dry-run",
+            ],
+            "RFC 3339",
+        ),
+        (
+            [window.as_slice(), &["--limit", "0", "--dry-run"]].concat(),
+            "invalid value '0'",
+        ),
+        (
+            [window.as_slice(), &["--limit", "501", "--dry-run"]].concat(),
+            "invalid value '501'",
+        ),
+        (
+            vec![
+                "--from",
+                "2027-01-04T00:00:00Z",
+                "--to",
+                "2027-01-20T00:00:00Z",
+                "--dry-run",
+            ],
+            "at most 15 days",
+        ),
+        (
+            vec![
+                "--from",
+                "2027-01-05T00:00:00Z",
+                "--to",
+                "2027-01-04T00:00:00Z",
+                "--dry-run",
+            ],
+            "`to` must be after `from`",
+        ),
+        (
+            [
+                window.as_slice(),
+                &["--observed-at", "2020-01-01T00:00:00Z", "--dry-run"],
+            ]
+            .concat(),
+            "`observedAt` may not be earlier",
+        ),
+        (
+            [
+                window.as_slice(),
+                &["--automation", "two\nlines", "--dry-run"],
+            ]
+            .concat(),
+            "`id` is not a valid automation id",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args(["automations", "schedule"])
+            .args(&args)
+            .env("COVEN_HOME", &home)
+            .output_serialized()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(error), "{args:?}: {stderr}");
+        assert!(!stderr.contains("owner-local"), "{args:?}: {stderr}");
+        assert!(!home.exists(), "schedule created home: {args:?}");
+    }
 }

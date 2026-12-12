@@ -66,6 +66,8 @@ pub mod runs;
 #[allow(dead_code)]
 pub mod runtime_terminal_evidence;
 pub mod schedule;
+pub(crate) mod schedule_cli;
+pub(crate) mod schedule_preview;
 // The scoped read service's exact-file reads (coven#857); nothing serves them
 // until the service channel and harness admission land.
 #[allow(dead_code)]
