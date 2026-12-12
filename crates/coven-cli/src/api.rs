@@ -1277,6 +1277,21 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 threads_proposals_response(coven_home, Some(id), None)
             }
         }
+        ("POST", path) if path.starts_with("/threads/proposals/") && path.ends_with("/restore") => {
+            let Some(owner) = owner_ipc else {
+                return api_error(
+                    403,
+                    "transport_forbidden",
+                    "Restoring a proposal requires the owner-gated local IPC transport.",
+                    Some(json!({ "requiredAuthority": "owner_local_ipc", "writeApplied": false })),
+                );
+            };
+            let id = path
+                .strip_prefix("/threads/proposals/")
+                .and_then(|s| s.strip_suffix("/restore"))
+                .unwrap_or_default();
+            window_recovery::restore(coven_home, id, body, owner)
+        }
         // Owner-only: the sole writer of the outcome-unknown close
         // (coven-threads#144 option B). The prefix gate above already refuses
         // every other transport. The owner is taken only from a request the
