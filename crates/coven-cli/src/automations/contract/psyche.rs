@@ -1492,6 +1492,13 @@ mod role_review_tests {
         assert!(!validates(approved_invocation, approved_request, rejected));
         assert!(!validates(rejected_invocation, rejected_request, approved));
         assert!(!validates(approved_invocation, rejected_request, approved));
+        // The proposal is the signed text, never whatever digest the result presents.
+        let other: PairRequest = serde_json::from_value(json!({
+            "profile": REVIEW_PROFILE, "operation": "propose-then-review",
+            "text": "another proposal", "catalogDigest": CATALOG_V2
+        }))
+        .unwrap();
+        assert!(!validates(approved_invocation, &other, approved));
     }
 
     #[test]
@@ -1557,6 +1564,15 @@ mod role_review_tests {
             flipped["outcome"] = json!(if rejected { "succeeded" } else { "failed" });
             flipped["workers"][1]["outcome"] = flipped["outcome"].clone();
             assert!(!validates(&invocation, &request, &flipped), "{case}");
+            // The admitted set is recomputed from the binding's grant, never read from the
+            // result: a result admitted under a wider grant than the binding's is refused.
+            assert!(
+                !RoleCatalog::parse(REVIEW_PROFILE, &invocation["workerEnrollment"])
+                    .unwrap()
+                    .validates_review(&invocation, &request, &result, &[])
+                    .unwrap(),
+                "{case}"
+            );
             // An enrollment Psyche has to deny admits no set, so nothing validates.
             let mut restricted = invocation.clone();
             restricted["workerEnrollment"]["workers"][1]["familiarRestriction"] =
