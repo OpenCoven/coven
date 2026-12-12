@@ -6,6 +6,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
+#[cfg(test)]
 use rand::{rngs::OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
