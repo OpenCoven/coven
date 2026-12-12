@@ -902,6 +902,46 @@ mod tests {
     }
 
     #[test]
+    fn unfamiliar_read_actions_do_not_change_mission_envelope_discovery() {
+        let envelope = json!({
+            "id": "r0-read.2",
+            "descriptorDigest": {
+                "algorithm": "sha256",
+                "canonicalization": "jcs-rfc8785",
+                "value": "3".repeat(64),
+            },
+        });
+        let mut catalog = json!({
+            "capabilities": [
+                { "id": "coven.future", "actions": ["coven.future.read.v1"] },
+                {
+                    "id": "coven.automations",
+                    "actions": [
+                        "coven.automations.schedule.preview.v1",
+                        GET_ACTION,
+                        "coven.automations.run.reconcile.preview.v1",
+                        "coven.automations.future.read.v9",
+                    ],
+                    "futureField": true,
+                    "missionEnvelopes": [envelope],
+                },
+            ],
+        });
+        let read = |catalog: &Value| catalog_envelopes(200, &serde_json::to_vec(catalog).unwrap());
+        assert_eq!(read(&catalog).unwrap(), json!({ "envelopes": [envelope] }));
+
+        // Advertising actions alone cannot establish a usable envelope.
+        let automations = &mut catalog["capabilities"][1];
+        automations
+            .as_object_mut()
+            .unwrap()
+            .remove("missionEnvelopes");
+        assert!(read(&catalog).is_err());
+        catalog["capabilities"][1]["missionEnvelopes"] = json!([{ "id": "r0-read.2" }]);
+        assert!(read(&catalog).is_err());
+    }
+
+    #[test]
     fn envelopes_are_read_from_the_catalog_and_never_guessed() {
         let digest = json!({ "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": "3".repeat(64) });
         let catalog = |automations: Value| {
