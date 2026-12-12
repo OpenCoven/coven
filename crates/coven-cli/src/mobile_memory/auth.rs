@@ -6,7 +6,6 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
-use rand::{rngs::OsRng, TryRngCore};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -649,10 +648,8 @@ mod tests {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
 
-        let mut nonce_a = [0u8; 32];
-        let mut nonce_b = [0u8; 32];
-        OsRng.try_fill_bytes(&mut nonce_a).unwrap();
-        OsRng.try_fill_bytes(&mut nonce_b).unwrap();
+        let nonce_a: [u8; 32] = rand::random();
+        let nonce_b: [u8; 32] = rand::random();
 
         auth.insert_nonce(id, nonce_a, 100, 100).unwrap();
         {
