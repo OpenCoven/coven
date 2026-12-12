@@ -1330,6 +1330,63 @@ Other unknown action ids return `400` and fail closed:
 }
 ```
 
+### Automations reconcile preview
+
+`coven.automations.run.reconcile.preview.v1` (`{ "runId": "<run-id>" }`) is an
+owner-local read. It reports what `coven.automations.occurrence.recover.v1`
+would decide now for one run, and which stored evidence that decision rests
+on, without deciding (#1909). Over TCP it returns `403 AUTHORITY_REQUIRED`
+before store access. A request with any field other than `action`, `runId`,
+`origin` and `intentId`, or a `runId` that is empty, longer than 512 bytes, has
+leading or trailing whitespace or contains a control character, returns
+`400 VALIDATION_FAILED`. An unknown run returns `404 NOT_FOUND`, and a store
+that cannot be read returns `500 INTERNAL` with a fixed message. The answer is
+the response's event payload `{ "reconcile": … }`. Nothing is published. Every
+read comes from one deferred transaction, which the preview rolls back, so it
+writes nothing.
+
+| Field | Meaning |
+| --- | --- |
+| `runId`, `occurrenceId`, `automationId` | the run, its occurrence (or `null`), and its routine |
+| `observedAt` | the daemon's clock, in canonical millisecond form; the only time-dependent check is the run's deadline |
+| `runStatus`, `occurrenceState` | the stored run status and occurrence state |
+| `attempt` | the latest attempt's `number` and `state`, or `null` |
+| `sessionStatus` | that attempt's session status, or `null` |
+| `held` | `true` when the run is `running` and its occurrence is `recovery_required` |
+| `externalEffect` | `"undetermined"` when held, otherwise `null` |
+| `findings` | why a held run is held, in the order below; empty when not held |
+| `determinations` | for each determination, in order `failed_deterministic`, `retry_with_new_attempt`: `{ determination, accepted: true, resultingState }` or `{ determination, accepted: false, refusalCode }` |
+
+`determinations` come from recovery's own decision. The command reads the held
+occurrence and decides each determination with the same function that the
+preview calls, so the preview and the command cannot disagree: an accepted
+determination leaves `resultingState` (`failed` or `planned`), and a refused
+one carries the error code the command would return. A run whose occurrence
+the command would act on through another running run, and a run without an
+occurrence, have an empty list.
+
+`findings` are read from structured rows only, never from a hold's free-text
+reason:
+
+| Finding | Holds when |
+| --- | --- |
+| `authority_bound` | the run has a Runtime Authority profile; recovery refuses it with `AUTHORITY_REQUIRED` |
+| `terminal_evidence_missing`, `terminal_evidence_unverifiable`, `terminal_evidence_partial`, `terminal_evidence_unknown`, `terminal_evidence_policy_violating`, `scoped_read_withheld`, `scoped_read_unreconciled`, `terminal_evidence_complete` | after `authority_bound`, the verdict settlement reaches on the run's stored terminal evidence, verified with the store's trusted terminal-observer keys. `terminal_evidence_complete` is complete evidence that arrived after the hold, which settlement leaves to the owner |
+| `cancel_pending` | a cancellation of the run is `requested` or `stopping` |
+| `restart_reconciliation_pending` | a plain run's latest attempt is still `dispatching`, `started` or `observing` with no stop fence: the shape a daemon shutdown leaves. Recovery refuses both determinations until startup reconciliation moves the attempt |
+| `attempt_ambiguous` | the latest attempt is `ambiguous` |
+| `session_live`, `session_orphaned` | the attempt's session is `created` or `running`; or `orphaned` |
+| `attempts_exhausted` | the latest attempt is the tenth, the attempts table's bound |
+| `stop_fence_live`, `stop_fence_expired` | a stop fence still owns the run, before or after its execution lease |
+| `deadline_passed` | the run's deadline is at or before `observedAt` |
+| `routine_not_active` | the routine is not `active`, or is tombstoned |
+
+Stored rows record what the daemon observed, never what the ambiguous work did
+outside it, so a held run's `externalEffect` is always `undetermined`. The
+preview never recommends a determination. The output carries ids, states and
+enumerated codes only: no session ids, adoption keys, lease owners, failure
+text, statements or report content.
+
 ## Claude scoped writes v1
 
 `capabilities.sessionClaudeWriteScope === true` advertises owner-local acceptance of `writeScope` on normal and adopted session launches. TCP rejects the field with `403 forbidden`. It is separate from unrestricted Full and the Codex-only `launchPolicy`; neither existing contract changes. Capability discovery does not establish platform/runtime qualification or grant authority.

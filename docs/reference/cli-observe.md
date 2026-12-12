@@ -48,6 +48,7 @@ coven automations occurrence <occurrence-id> --json
 coven automations run <run-id> --json
 coven automations attempts <run-id> --json
 coven automations explain <automation-id> --json
+coven automations reconcile <run-id> --dry-run --json
 ```
 
 They issue existing read control actions through the identity-bound Rust daemon
@@ -122,6 +123,24 @@ pass acts on stays `in_flight` or `running_run`, and which stores fail every
 pass, are in the [API contract](../API-CONTRACT.md#automations-explanation).
 Principal-scoped reads and the remaining operator surface are still tracked by
 #858.
+
+`reconcile <run-id> --dry-run` previews what
+`coven.automations.occurrence.recover.v1` would decide for one run held for
+recovery, and why it is held. `--dry-run` is required: without it the command
+is refused before any request, because no mutating form exists. Recovery itself
+stays the owner's determination. The `reconcile` field reports the run's
+status, its occurrence's state, the latest attempt and its session status, and
+`held`. It also lists `findings`, enumerated codes read from stored rows, such
+as `attempt_ambiguous`, `stop_fence_live`, `restart_reconciliation_pending`,
+`deadline_passed` or, for a Runtime Authority run, settlement's verdict on its
+evidence (`terminal_evidence_missing`, `scoped_read_withheld`, …). For
+`failed_deterministic` and `retry_with_new_attempt`, it says whether recovery
+would accept the determination now and the state it would leave, or the code
+it would refuse with. A held run's `externalEffect` is always `undetermined`:
+the store never proves what ambiguous work did outside it, and the preview
+never suggests a retry. An unknown run, a non-owner caller and a daemon that
+predates the preview each exit with a fixed message. The full contract is in
+the [API contract](../API-CONTRACT.md#automations-reconcile-preview).
 
 `coven automations retry` is the one write command under `coven automations`.
 It retries a run held after a failure, before its deadline; see
