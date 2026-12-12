@@ -92,6 +92,7 @@ class Drive(unittest.TestCase):
             self.git(repo, "init", "--quiet", "--initial-branch=main")
         self.script(self.coven / "scripts/qualify-psyche-events.py", "events")
         self.script(self.coven / "scripts/qualify-psyche-retention.py", "retention")
+        self.script(self.coven / "scripts/qualify-psyche-mismatch.py", "mismatch")
         for name in ("qualify_installed", "qualify_pair", "qualify_protected", "qualify_protected_close"):
             self.script(self.psyche / driver.PROFILE / f"{name}.py", name)
         self.old_coven, self.old_psyche = self.commit(self.coven, "old"), self.commit(self.psyche, "old")
@@ -134,7 +135,8 @@ class Drive(unittest.TestCase):
         names = [route["route"] for route in report["routes"]]
         self.assertEqual(names, ["digest", "events", "pair", "pair-lost-ack", "protected", "protected-expiry"]
                          + [f"protected-close-{case}" for case in driver.CLOSE_CASES]
-                         + ["retention-operation", "retention-mission"])
+                         + ["retention-operation", "retention-mission"]
+                         + [f"mismatch-{case}" for case in driver.MISMATCH_CASES])
         for route in report["routes"]:
             self.assertEqual((route["exit"], route["observations"]), (0, 2), route)
             self.assertEqual(route["hostCounts"], [{"workerDispatchCounts": [0, 1, 1]}, {"workerEntries": [1, 1]}],
@@ -167,7 +169,8 @@ class Drive(unittest.TestCase):
         self.logs = self.root / "logs"
         self.logs.mkdir()
         report = driver.qualify(self.record, self.new_coven, self.builder,
-                                ["protected", "protected-close-rollback", "events", "retention-mission"], 60, self.logs)
+                                ["protected", "protected-close-rollback", "events", "retention-mission",
+                                 "mismatch-newer-host"], 60, self.logs)
         self.assertFalse(report["complete"])
         work = self.root / "work"
         current = str(work / f"coven-{self.new_coven[:12]}/target/debug/coven")
@@ -175,7 +178,12 @@ class Drive(unittest.TestCase):
                     "protected-close-rollback": (self.mid_coven, self.mid_psyche)}
         seen = {route["route"]: json.loads((self.logs / f"{route['route']}.stdout").read_text().splitlines()[0])["args"]
                 for route in report["routes"]}
-        self.assertEqual(set(seen), {"protected", "protected-close-rollback", "events", "retention-mission"})
+        self.assertEqual(set(seen), {"protected", "protected-close-rollback", "events", "retention-mission",
+                                     "mismatch-newer-host"})
+        self.assertEqual(seen.pop("mismatch-newer-host"),
+                         ["--profile", str(work / f"psyche-{self.new_psyche[:12]}/{driver.PROFILE}/qualify_installed.py"),
+                          "--coven", current, "--psyche", str(work / f"psyche-{self.new_psyche[:12]}/target/debug/psyche"),
+                          "--only", "newer-host"])
         self.assertEqual(seen.pop("retention-mission"),
                          ["--profile", str(work / f"psyche-{self.new_psyche[:12]}/{driver.PROFILE}/qualify_installed.py"),
                           "--coven", current, "--psyche", str(work / f"psyche-{self.new_psyche[:12]}/target/debug/psyche"),
@@ -247,7 +255,7 @@ class Drive(unittest.TestCase):
         self.assertEqual((done.returncode, report["qualified"], report["complete"]), (0, True, True), done.stderr)
         self.assertEqual(report["coven"]["revision"], head)
         self.assertEqual(report["psyche"]["revision"], self.new_psyche)
-        self.assertEqual(len(report["routes"]), 15)
+        self.assertEqual(len(report["routes"]), 18)
         self.assertTrue((self.root / "cli-logs" / "retention-mission.stdout").is_file())
 
     def test_command_line_refuses_uncommitted_changes_and_reports_a_failed_route(self):
