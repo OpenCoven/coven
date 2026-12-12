@@ -301,16 +301,15 @@ pub fn settle_session(
         return Ok(false);
     }
     drop(raw);
-    // Prepare the result before taking the lock, so no writer waits on it.
-    // Stored output was redacted when it was stored; a result the launcher
-    // hands over is still as the harness wrote it.
+    // Prepare the result before taking the lock. Joining stored chunks can
+    // reconstruct a secret that no individual event contained in full.
     let artifact = match artifact {
-        Some(artifact) => {
-            let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
-            Some(crate::privacy::redact_text_with_config(artifact, &privacy))
-        }
+        Some(artifact) => Some(artifact.to_owned()),
         None => final_assistant_text(conn, session_id)?,
     };
+    let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
+    let artifact =
+        artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
     let artifact = artifact.as_deref();
 
     let _writing = lock_ledger(coven_home)?;
