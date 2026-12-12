@@ -126,6 +126,27 @@ fn replace_conversations_file(temp_path: &Path, path: &Path) -> std::io::Result<
     std::fs::rename(temp_path, path)
 }
 
+#[cfg(any(windows, test))]
+fn retry_windows_replace(mut replace: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    // A scanner can briefly hold the destination after the previous save.
+    // Retry only the atomic rename, with at most 75 ms of requested sleep.
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    for delay_ms in [5, 10, 20, 40] {
+        let Err(error) = replace() else {
+            return Ok(());
+        };
+        if !matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        ) {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+    replace()
+}
+
 #[cfg(windows)]
 fn replace_conversations_file(temp_path: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -149,23 +170,66 @@ fn replace_conversations_file(temp_path: &Path, path: &Path) -> std::io::Result<
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let ok = unsafe {
-        move_file_ex_w(
-            existing.as_ptr(),
-            new.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    retry_windows_replace(|| {
+        let ok = unsafe {
+            move_file_ex_w(
+                existing.as_ptr(),
+                new.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_replace_recovers_after_transient_denials() {
+        let mut results = [
+            Err(std::io::Error::from_raw_os_error(5)),
+            Err(std::io::Error::from_raw_os_error(32)),
+            Ok(()),
+        ]
+        .into_iter();
+        retry_windows_replace(|| results.next().expect("retried after success")).unwrap();
+        assert!(results.next().is_none());
+    }
+
+    #[test]
+    fn windows_replace_bounds_retries_and_preserves_the_last_error() {
+        let mut attempts = 0;
+        let error = retry_windows_replace(|| {
+            attempts += 1;
+            assert!(attempts <= 5, "unbounded replacement retries");
+            Err(std::io::Error::from_raw_os_error(if attempts == 5 {
+                32
+            } else {
+                5
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 5);
+        assert_eq!(error.raw_os_error(), Some(32));
+    }
+
+    #[test]
+    fn windows_replace_returns_unrelated_errors_immediately() {
+        let mut attempts = 0;
+        let error = retry_windows_replace(|| {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(3))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.raw_os_error(), Some(3));
+    }
 
     #[test]
     fn load_returns_empty_when_file_missing() {
@@ -218,6 +282,19 @@ mod tests {
         save_for_project(temp.path(), project.path(), &second).expect("second save");
 
         assert_eq!(load_for_project(temp.path(), project.path()), second);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn repeated_windows_saves_publish_each_latest_conversation() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        for index in 0..=200 {
+            let conversations = HashMap::from([("claude".to_string(), index.to_string())]);
+            save_for_project(temp.path(), project.path(), &conversations)
+                .unwrap_or_else(|error| panic!("save {index} failed: {error}"));
+            assert_eq!(load_for_project(temp.path(), project.path()), conversations);
+        }
     }
 
     #[test]
