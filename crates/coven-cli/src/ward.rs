@@ -3984,7 +3984,9 @@ fn remove_verified_owned_regular_artifact(
     }
 
     maybe_replace_windows_locked_cleanup_capture(&path.absolute)?;
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
     // SAFETY: `current` remains live and identifies the exact object validated
     // above; `disposition` has the layout and size required by Win32.
     let result = unsafe {
@@ -4659,7 +4661,7 @@ fn atomic_move_without_replace(source: &AnchoredEntry, destination: &AnchoredEnt
     // SAFETY: `buffer` is aligned and large enough for FILE_RENAME_INFO plus
     // the UTF-16 destination name, and all handles remain live for the call.
     let result = unsafe {
-        (*info).Anonymous.ReplaceIfExists = false;
+        (*info).Anonymous.ReplaceIfExists = false.into();
         (*info).RootDirectory = std::ptr::null_mut();
         (*info).FileNameLength =
             u32::try_from(destination_name.len() * 2).context("Windows rename name is too long")?;
