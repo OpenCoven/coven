@@ -1,6 +1,7 @@
 //! Chat TUI event loop. Reads keyboard events via crossterm and dispatches
 //! to `App` methods; calls `render_ui` between events.
 
+use super::workspace::ChatWorkspace;
 use std::io::Stdout;
 use std::time::Duration;
 
@@ -54,6 +55,19 @@ pub(super) fn run_event_loop(
                 needs_redraw = true;
             }
             match input_event {
+                Event::Key(key) if app.workspace.open && key.kind == KeyEventKind::Press => {
+                    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+                    match key.code {
+                        KeyCode::Char('g') if ctrl => app.workspace.toggle(),
+                        KeyCode::Char('c') if ctrl => {
+                            app.interrupt_active_session();
+                        }
+                        KeyCode::Char('d') if ctrl => return Ok(()),
+                        code if !ctrl => app.workspace.on_key(code),
+                        _ => {}
+                    }
+                }
                 Event::Key(key) => {
                     if key.kind != KeyEventKind::Press {
                         continue;
@@ -117,6 +131,9 @@ pub(super) fn run_event_loop(
                     }
 
                     match key.code {
+                        KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.workspace.toggle()
+                        }
                         KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
                             app.insert_newline();
                         }
@@ -238,6 +255,18 @@ pub(super) fn run_event_loop(
                         _ => {}
                     }
                 }
+                Event::Mouse(mouse) if app.workspace.open => {
+                    use crossterm::event::MouseEventKind;
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => {
+                            app.workspace.scroll = app.workspace.scroll.saturating_sub(3)
+                        }
+                        MouseEventKind::ScrollDown => {
+                            app.workspace.scroll = app.workspace.scroll.saturating_add(3)
+                        }
+                        _ => {}
+                    }
+                }
                 Event::Mouse(mouse) => {
                     use crossterm::event::MouseEventKind;
                     match mouse.kind {
@@ -253,6 +282,7 @@ pub(super) fn run_event_loop(
                 Event::Resize(..) => {
                     // Terminal will redraw on next loop
                 }
+                Event::Paste(value) if app.workspace.open => app.workspace.paste(&value),
                 Event::Paste(value) => {
                     app.insert_str(&value);
                 }
