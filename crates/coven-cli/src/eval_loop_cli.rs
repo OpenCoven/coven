@@ -2153,11 +2153,12 @@ mod tests {
 
     #[test]
     fn split_is_deterministic_and_roughly_proportional() {
-        let a = is_test_case("salt", "case-001", 30);
-        let b = is_test_case("salt", "case-001", 30);
+        let salt = Uuid::new_v4().to_string();
+        let a = is_test_case(&salt, "case-001", 30);
+        let b = is_test_case(&salt, "case-001", 30);
         assert_eq!(a, b);
         let n = (0..1000)
-            .filter(|i| is_test_case("salt", &format!("id-{i}"), 30))
+            .filter(|i| is_test_case(&salt, &format!("id-{i}"), 30))
             .count();
         assert!(
             (200..=400).contains(&n),
