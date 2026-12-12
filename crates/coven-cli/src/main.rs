@@ -99,6 +99,7 @@ mod prompt_refs;
 mod proposal_scheduler;
 mod proposal_store;
 mod pty_runner;
+mod remote_screen;
 mod repos_config;
 mod request_authority;
 mod reset;
@@ -3511,6 +3512,9 @@ struct DoctorReport {
     engine_auth: Option<Option<bool>>,
     familiars_manifest: PathBuf,
     familiars: std::result::Result<Vec<cockpit_sources::FamiliarDto>, String>,
+    /// Familiars with a remote screen (`coven familiar screen`), each with
+    /// its Tailscale route check and keychain state. Nothing connects.
+    remote_screens: std::result::Result<Vec<remote_screen::DoctorScreen>, String>,
     default_harness: Option<String>,
 }
 
@@ -3647,6 +3651,12 @@ fn gather_doctor_report() -> Result<DoctorReport> {
         None => (None, None),
     };
     let familiars = cockpit_sources::read_familiars(&home).map_err(|err| format!("{err:#}"));
+    let remote_screens = remote_screen::doctor_at(
+        &home,
+        &remote_screen::OsKeychain,
+        &remote_screen::check_route,
+    )
+    .map_err(|err| format!("{err:#}"));
     Ok(DoctorReport {
         mobile_relay_connection,
         mobile_direct_connection,
@@ -3659,6 +3669,7 @@ fn gather_doctor_report() -> Result<DoctorReport> {
         engine,
         engine_auth,
         familiars,
+        remote_screens,
         default_harness: default_harness_id(),
     })
 }
@@ -3884,6 +3895,7 @@ fn print_doctor_prose(report: &DoctorReport) {
     }
 
     print_familiars_section(&report.familiars_manifest, &report.familiars);
+    print_remote_screens_section(&report.home, &report.remote_screens);
 
     println!("\nCredentials:");
     for line in credentials_lines(report.engine_auth, &report.harnesses) {
@@ -4269,6 +4281,31 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
         Ok(familiars) => DoctorCheck::pass("familiars", format!("{} configured", familiars.len())),
     });
 
+    match &report.remote_screens {
+        Err(_) => checks.push(DoctorCheck::warn(
+            "remote-screens",
+            "could not read the familiars' remote screen file",
+            Some(format!(
+                "fix {}, then rerun coven doctor",
+                paths.role_path(
+                    &report.home.join(remote_screen::CONFIG_FILE),
+                    "<remote-screens>"
+                )
+            )),
+        )),
+        Ok(screens) => {
+            for screen in screens {
+                let id = format!("remote-screen:{}", screen.familiar);
+                let (passes, message, hint) = screen.check();
+                checks.push(if passes {
+                    DoctorCheck::pass(id, message)
+                } else {
+                    DoctorCheck::warn(id, message, hint)
+                });
+            }
+        }
+    }
+
     if let Some(auth) = report.engine_auth {
         checks.push(match auth {
             Some(true) => DoctorCheck::warn(
@@ -4399,6 +4436,47 @@ fn print_familiars_section(
             "  {:<id_width$} {}{}  (memory: {})",
             familiar.id, familiar.display_name, role, familiar.memory_freshness
         ));
+    }
+}
+
+/// One line per familiar with a remote screen: whether its host resolves only
+/// to Tailscale addresses and whether its keychain password is there. Doctor
+/// never connects to the Mac. Silent when no familiar has a screen.
+fn print_remote_screens_section(
+    home: &Path,
+    screens: &std::result::Result<Vec<remote_screen::DoctorScreen>, String>,
+) {
+    let screens = match screens {
+        Ok(screens) if screens.is_empty() => return,
+        Ok(screens) => screens,
+        Err(err) => {
+            println!("\nRemote screens:");
+            print_doctor_line(format!("  [--] {err}"));
+            print_doctor_line(format!(
+                "       fix {}, then rerun coven doctor",
+                home.join(remote_screen::CONFIG_FILE).display()
+            ));
+            return;
+        }
+    };
+    println!("\nRemote screens (looked up only; doctor does not connect):");
+    for screen in screens {
+        let (passes, message, hint) = screen.check();
+        let marker = if passes { "OK" } else { "--" };
+        let route = match (&screen.screen.host, &screen.screen.route) {
+            (Some(host), Some(route)) => route.describe(host),
+            _ => String::new(),
+        };
+        print_doctor_line(format!(
+            "  [{marker}] {} {} as {}: {message}",
+            screen.familiar, screen.screen.url, screen.screen.user
+        ));
+        if !route.is_empty() {
+            print_doctor_line(format!("       {route}"));
+        }
+        if let Some(hint) = hint {
+            print_doctor_line(format!("       {hint}"));
+        }
     }
 }
 
@@ -6170,6 +6248,16 @@ fn run_session(
                 .map(harness::LaunchPolicy::ClaudeScopedWrite)
         })
         .transpose()?;
+    // Only the engine works on a familiar's remote screen; it reads the
+    // password from the keychain itself.
+    let remote_screen = if selected_harness.id == engine::ENGINE_HARNESS_ID {
+        remote_screen::for_launch(
+            &coven_home,
+            familiar_ctx.as_ref().map(|familiar| familiar.id.as_str()),
+        )?
+    } else {
+        None
+    };
     let launch_options = harness::HarnessLaunchOptions {
         model: requested_model,
         think,
@@ -6178,6 +6266,7 @@ fn run_session(
         permission: requested_permission,
         add_dirs: &requested_add_dirs,
         launch_policy: scoped_policy.as_ref(),
+        remote_screen: remote_screen.as_ref(),
     };
 
     let effective_prompt = match (&familiar_ctx, spec.as_ref()) {
@@ -9361,6 +9450,82 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_familiar_screen_without_a_password_argument() {
+        for parent in ["familiar", "familiars"] {
+            let Some(Command::Familiars {
+                command: Some(familiar_create::FamiliarsCommand::Screen { command }),
+                id: None,
+                json: false,
+            }) = Cli::parse_from([
+                "coven",
+                parent,
+                "screen",
+                "set",
+                "sage",
+                "--url",
+                "vnc://studio-mac.example.ts.net",
+                "--user",
+                "owner",
+                "--password-stdin",
+            ])
+            .command
+            else {
+                panic!("expected `coven {parent} screen set` to parse");
+            };
+            assert_eq!(
+                command,
+                remote_screen::ScreenCommand::Set {
+                    familiar: "sage".into(),
+                    url: "vnc://studio-mac.example.ts.net".into(),
+                    user: "owner".into(),
+                    password_stdin: true,
+                }
+            );
+        }
+        assert!(matches!(
+            Cli::parse_from(["coven", "familiar", "screen", "show", "sage", "--json"]).command,
+            Some(Command::Familiars {
+                command: Some(familiar_create::FamiliarsCommand::Screen {
+                    command: remote_screen::ScreenCommand::Show { json: true, .. }
+                }),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["coven", "familiar", "screen", "clear", "sage"]).command,
+            Some(Command::Familiars {
+                command: Some(familiar_create::FamiliarsCommand::Screen {
+                    command: remote_screen::ScreenCommand::Clear { .. }
+                }),
+                ..
+            })
+        ));
+        // The password is never an argument, and the address and account
+        // are required.
+        for args in [
+            &[
+                "coven",
+                "familiar",
+                "screen",
+                "set",
+                "sage",
+                "--url",
+                "vnc://h",
+                "--user",
+                "u",
+                "--password",
+                "x",
+            ][..],
+            &["coven", "familiar", "screen", "set", "sage", "--user", "u"][..],
+            &[
+                "coven", "familiar", "screen", "set", "sage", "--url", "vnc://h",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn cli_parses_ward_approve_options() {
         let cli = Cli::parse_from([
             "coven",
@@ -10711,6 +10876,7 @@ mod tests {
             engine_auth: Some(Some(true)),
             familiars_manifest: PathBuf::from("/tmp/coven-home/familiars.toml"),
             familiars: Ok(vec![]),
+            remote_screens: Ok(vec![]),
             default_harness: Some("codex".to_string()),
         }
     }
@@ -10744,6 +10910,67 @@ mod tests {
         } else {
             assert_eq!(long.status, "warn");
         }
+    }
+
+    #[test]
+    fn doctor_reports_remote_screens_as_warnings_without_hosts() {
+        let screen = |familiar: &str, route, password_state| remote_screen::DoctorScreen {
+            familiar: familiar.to_string(),
+            screen: remote_screen::ShownScreen {
+                url: "vnc://studio-mac.private-tailnet.ts.net".to_string(),
+                user: "private-account".to_string(),
+                keychain_service: remote_screen::keychain_service(familiar),
+                password_state,
+                host: Some("studio-mac.private-tailnet.ts.net".to_string()),
+                route: Some(route),
+                invalid: None,
+            },
+        };
+        let mut report = make_doctor_report();
+        report.remote_screens = Ok(vec![
+            screen(
+                "sage",
+                remote_screen::Route::Tailnet(vec!["100.100.1.1".parse().unwrap()]),
+                remote_screen::PasswordState::Stored,
+            ),
+            screen(
+                "nova",
+                remote_screen::Route::OffTailnet(vec!["192.168.1.2".parse().unwrap()]),
+                remote_screen::PasswordState::Missing,
+            ),
+        ]);
+        let checks = doctor_checks(&report);
+        let check = |id: &str| checks.iter().find(|check| check.id == id).unwrap();
+        assert_eq!(check("remote-screen:sage").status, "pass");
+        let nova = check("remote-screen:nova");
+        assert_eq!(nova.status, "warn");
+        assert!(
+            nova.message.contains("not on your tailnet"),
+            "{}",
+            nova.message
+        );
+        assert!(
+            nova.message.contains("keychain password is missing"),
+            "{}",
+            nova.message
+        );
+        let body = doctor_json_body(&report).to_string();
+        assert!(!body.contains("private-tailnet"), "{body}");
+        assert!(!body.contains("private-account"), "{body}");
+        assert!(!body.contains("192.168.1.2"), "{body}");
+        // A remote screen never makes doctor fail.
+        assert!(report.healthy());
+        assert_eq!(doctor_json_body(&report)["ok"], true);
+
+        report.remote_screens = Err("bad file".to_string());
+        assert_eq!(
+            doctor_checks(&report)
+                .into_iter()
+                .find(|check| check.id == "remote-screens")
+                .unwrap()
+                .status,
+            "warn"
+        );
     }
 
     #[test]

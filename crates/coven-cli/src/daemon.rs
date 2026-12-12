@@ -1658,9 +1658,19 @@ impl LiveSessionRuntime {
             }
             (None, None) => None,
         };
+        // A familiar's remote screen reaches only an ordinary engine launch.
+        // Envelope launches promise not to widen the environment, so they
+        // never get one.
+        let remote_screen = match &self.coven_home {
+            Some(home) if !enveloped && launch.harness == crate::engine::ENGINE_HARNESS_ID => {
+                crate::remote_screen::for_launch(home, launch.familiar_id.as_deref())?
+            }
+            _ => None,
+        };
         let launch_options = crate::harness::HarnessLaunchOptions {
             model: launch.model.as_deref(),
             launch_policy: launch.launch_policy.as_ref(),
+            remote_screen: remote_screen.as_ref(),
             ..Default::default()
         };
         #[cfg(unix)]
