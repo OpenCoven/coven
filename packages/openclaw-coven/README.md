@@ -150,6 +150,23 @@ durable responsibility, not delivery or completion; the normative shape,
 errors, ordering, and retention rules live only in the canonical
 [request-adoption contract](../../docs/API-CONTRACT.md#psyche-request-adoption-contract-v1).
 
+### Reply attribution rendering
+
+`createReplyAttributionClient(socketPath).resolve({ reference })` asks the
+daemon to resolve a familiar reply reference under contract
+`coven.reply_attribution.v1` and returns a `ReplyPresentation`: whether the
+daemon verified the statement, the label to present it with, the speaker the
+daemon recorded, and whether the exchange can be continued. `presentReply`
+applies the same rules to an answer obtained another way.
+
+The client only renders. It calls the route only when
+`health.capabilities.replyAttributionContracts` contains the exact contract
+string. An older daemon is never asked, and an unknown answer, an
+`attribution_not_found` refusal and an older daemon are all presented as
+unverified. Any other failure surfaces as `CovenApiError`. The normative shape
+lives in the canonical
+[reply attribution profile](../../docs/API-CONTRACT.md#reply-attribution-profile-covenreply_attributionv1).
+
 ## Development notes
 
 The source lives in the Coven repo so the bridge can mature with the Coven daemon/API. Do not add Coven or OpenCoven code back into OpenClaw core as part of normal plugin work.

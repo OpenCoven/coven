@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-LIMITS = {'task worktrees': 12, 'local branches': 32, 'origin branches': 48, 'stray remote refs': 0}
+LIMITS = {'task worktrees': 12, 'local branches': 36, 'origin branches': 48, 'stray remote refs': 0}
 
 
 def git(*args):

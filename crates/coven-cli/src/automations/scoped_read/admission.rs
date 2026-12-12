@@ -27,7 +27,7 @@ use std::fs::{self, DirBuilder};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -442,7 +442,7 @@ fn installed_version(
     limit: Duration,
 ) -> Result<String, AdmissionError> {
     let unreadable = |why: &str| AdmissionError::VersionUnreadable(why.to_owned());
-    let mut child = Command::new(program)
+    let mut child = crate::pty_runner::sealed_command(program)
         .arg("--version")
         .env_clear()
         .env("HOME", home)

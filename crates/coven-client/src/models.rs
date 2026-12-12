@@ -28,6 +28,10 @@ pub struct HealthCapabilities {
     pub structured_errors: bool,
     #[serde(default)]
     pub host_sync: bool,
+    /// Reply-attribution contracts the daemon serves to this caller. Empty
+    /// on an older daemon and on a transport the daemon does not trust.
+    #[serde(default)]
+    pub reply_attribution_contracts: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

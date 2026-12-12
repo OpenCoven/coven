@@ -15,6 +15,7 @@
 //! part of the supported public surface and may change in any release.
 //!
 //! See the crate README for the compatibility policy and a usage example.
+mod attribution;
 mod discovery;
 mod error;
 pub mod host;
@@ -29,6 +30,9 @@ mod status;
 mod status_error;
 mod transport;
 
+pub use attribution::{
+    present_reply, PresentationLabel, ReplyPresentation, REPLY_ATTRIBUTION_CONTRACT,
+};
 pub use discovery::DaemonEndpoint;
 #[cfg(unix)]
 #[doc(hidden)]

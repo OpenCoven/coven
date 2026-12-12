@@ -254,14 +254,14 @@ pub(super) fn build_psyche_receipt(
     familiar_id: &str,
     at: DateTime<Utc>,
     result: &serde_json::Value,
-    verifier_failed: bool,
+    failure: Option<(&'static str, &'static str)>,
 ) -> Result<AutomationReceipt> {
-    // The one terminal failure names no failure class, as for every authenticated
-    // runtime-reported failure. The verifier step carries the cause.
-    let partial_failures = verifier_failed
-        .then(|| {
+    // A terminal failure names no failure class, as for every authenticated
+    // runtime-reported failure. The failed lane's step carries the cause.
+    let partial_failures = failure
+        .map(|(step, reason)| {
             serde_json::from_value(serde_json::json!([
-                {"step": "verifier", "reason": "expectation_mismatch", "recovered": false}
+                {"step": step, "reason": reason, "recovered": false}
             ]))
         })
         .transpose()?;
@@ -285,7 +285,7 @@ pub(super) fn build_psyche_receipt(
             }),
             delivery_digest: None,
             outcome: ReceiptOutcome {
-                disposition: if verifier_failed {
+                disposition: if failure.is_some() {
                     TerminalOutcome::Failed
                 } else {
                     TerminalOutcome::Succeeded

@@ -7,7 +7,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -73,7 +73,7 @@ impl Installed {
         let mut input = tempfile::NamedTempFile::new_in(launch.path())?;
         serde_json::to_writer(&mut input, packet)?;
         input.flush()?;
-        let mut command = Command::new(executable);
+        let mut command = crate::pty_runner::sealed_command(executable);
         command
             .env_clear()
             .arg("--config")
@@ -229,7 +229,8 @@ fn frames(
     let event_page = matches!(operation, HostOperation::Events(_));
     thread::spawn(move || {
         let mut reader = BufReader::new(stdout.take(32769));
-        for _ in 0..3 {
+        // A challenge, one request per lane and the report, then the end of output.
+        for _ in 0..5 {
             let mut bytes = Vec::new();
             let frame = reader.read_until(b'\n', &mut bytes);
             if frame.is_err() || bytes.is_empty() {
@@ -255,7 +256,7 @@ fn frames(
     };
     let response = next()?;
     if response["status"] == "admission_challenge" {
-        let HostOperation::Adopt(conn, delivery_started) = operation else {
+        let HostOperation::Adopt(conn, delivery) = operation else {
             anyhow::bail!("unexpected challenge")
         };
         let nonce = response["nonce"].as_str().context("missing nonce")?;
@@ -264,34 +265,76 @@ fn frames(
             "unknown challenge fields"
         );
         let permit = super::recovery::commit_issuance(conn, home, packet, nonce)?;
-        return super::recovery::deliver_issued(
-            conn,
-            home,
-            packet,
-            &permit,
-            delivery_started,
-            || {
-                let completed = (|| {
-                    write_live_permit(child, &permit)?;
-                    finish(child, next()?, &recv, deadline, operation)
-                })();
-                // Reap an uncertain child while the writer still serializes withdrawal.
-                if completed.is_err() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-                completed
-            },
-        );
+        if delivery.lanes.is_some() {
+            let admitted = admit_lanes(child, conn, home, packet, &permit, delivery, &next);
+            // Reap a child that was refused or went quiet before reporting anything.
+            if admitted.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            admitted?;
+            return finish(child, next()?, &recv, deadline, operation);
+        }
+        return super::recovery::deliver_issued(conn, home, packet, &permit, delivery, || {
+            let completed = (|| {
+                write_live_permit(child, &permit)?;
+                finish(child, next()?, &recv, deadline, operation)
+            })();
+            // Reap an uncertain child while the writer still serializes withdrawal.
+            if completed.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            completed
+        });
     }
     finish(child, response, &recv, deadline, operation)
 }
 
+/// A host that asks per worker gets the host permit, then one decision for each lane in
+/// order. The writer gate covers each pipe write and nothing longer, so an owner stop can
+/// commit while a worker runs and withholds the next lane.
+fn admit_lanes(
+    child: &mut Child,
+    conn: &rusqlite::Connection,
+    home: &Path,
+    packet: &Value,
+    permit: &Value,
+    delivery: &super::Delivery,
+    next: &dyn Fn() -> Result<Value>,
+) -> Result<()> {
+    let lanes = delivery
+        .lanes
+        .as_ref()
+        .context("worker admission was not negotiated")?;
+    let mut input = live_input(child)?;
+    super::recovery::deliver_issued(conn, home, packet, permit, delivery, || {
+        write_frame(&mut input, permit)
+    })?;
+    for _ in super::worker::Role::ORDER {
+        // A host that advertised the capability and reports without asking is refused.
+        let frame = next()?;
+        super::worker::admit(conn, home, packet, lanes, &frame, |admission| {
+            write_frame(&mut input, admission)
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn write_live_permit(child: &mut Child, permit: &Value) -> Result<()> {
+fn live_input(child: &mut Child) -> Result<std::process::ChildStdin> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-    let mut input = child.stdin.take().context("missing consumer stdin")?;
+    let input = child.stdin.take().context("missing consumer stdin")?;
     fcntl_setfl(&input, fcntl_getfl(&input)? | OFlags::NONBLOCK)?;
+    Ok(input)
+}
+
+#[cfg(not(unix))]
+fn live_input(_child: &mut Child) -> Result<std::process::ChildStdin> {
+    Err(super::unsupported_host_platform())
+}
+
+fn write_frame(input: &mut std::process::ChildStdin, permit: &Value) -> Result<()> {
     let mut frame = serde_json::to_vec(permit)?;
     frame.push(b'\n');
     ensure!(frame.len() <= 4096, "admission frame too large");
@@ -300,9 +343,8 @@ fn write_live_permit(child: &mut Child, permit: &Value) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn write_live_permit(_child: &mut Child, _permit: &Value) -> Result<()> {
-    Err(super::unsupported_host_platform())
+fn write_live_permit(child: &mut Child, permit: &Value) -> Result<()> {
+    write_frame(&mut live_input(child)?, permit)
 }
 
 #[derive(Debug)]
@@ -399,7 +441,11 @@ fn finish(
                     && response["counts"].as_array().is_some_and(|counts| {
                         counts.len() == 2 && counts.iter().all(|v| v.as_u64().is_some())
                     })
-                    && super::Workers::parse(&response["workerEnrollment"]).is_ok()
+                    && if super::catalog(profile).is_some() {
+                        super::RoleCatalog::parse(profile, &response["workerEnrollment"]).is_ok()
+                    } else {
+                        super::Workers::parse(&response["workerEnrollment"]).is_ok()
+                    }
             }
             _ => false,
         };

@@ -105,7 +105,7 @@ pub(crate) struct TrustedAuthority<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
     now: DateTime<Utc>,
-    psyche_workers: Option<&'a super::contract::psyche::Workers>,
+    psyche_workers: Option<&'a super::contract::psyche::PairEnrollment>,
 }
 
 impl<'a> TrustedAuthority<'a> {
@@ -123,7 +123,7 @@ impl<'a> TrustedAuthority<'a> {
 
     pub(super) fn with_psyche_workers(
         mut self,
-        workers: Option<&'a super::contract::psyche::Workers>,
+        workers: Option<&'a super::contract::psyche::PairEnrollment>,
     ) -> Self {
         self.psyche_workers = workers;
         self
@@ -587,7 +587,7 @@ impl<'a> TrustedAuthority<'a> {
             "requestDigest":super::contract::psyche::digest(&serde_json::to_value(request)?)?,
         });
         if let Some(workers) = self.psyche_workers {
-            invocation["workerEnrollment"] = json!(workers);
+            invocation["workerEnrollment"] = workers.signed();
         }
         for field in [
             "automationId",
@@ -619,6 +619,33 @@ impl<'a> TrustedAuthority<'a> {
             "nonce":nonce,"issuedAt":self.timestamp(self.now),
         });
         self.seal(&mut permit, b"opencoven:coven-psyche-host-admission:v1")?;
+        Ok(permit)
+    }
+
+    /// Response to a live challenge for one worker assignment of an admitted execution.
+    /// It names the exact assignment and admits no other lane.
+    pub(super) fn psyche_worker_admission(
+        &self,
+        invocation: &Value,
+        nonce: &str,
+        execution: &str,
+        role: &str,
+        assignment: &str,
+        dependency: Option<&str>,
+    ) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::WORKER_ADMISSION,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "executionId":execution,"role":role,"assignmentDigest":assignment,"dependency":dependency,
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-worker-admission:v1")?;
         Ok(permit)
     }
 
@@ -805,7 +832,7 @@ impl AuthorityEnvelope {
     fn for_definition(
         definition: &RoutineDefinition,
         authority: &RoutineAuthority,
-        workers: Option<&super::contract::psyche::Workers>,
+        workers: Option<&super::contract::psyche::PairEnrollment>,
     ) -> std::result::Result<Self, String> {
         if let Some(request) = definition
             .authority
@@ -821,7 +848,7 @@ impl AuthorityEnvelope {
                         digest.operation.version(),
                         digest.operation.descriptor_digest(),
                     ),
-                    (PsycheRequest::Pair(pair), Some(workers)) => (
+                    (PsycheRequest::Pair(pair), Some(workers)) if workers.fits(pair.profile()) => (
                         pair.descriptor_version(),
                         workers.descriptor_digest(pair.profile()),
                     ),
@@ -833,7 +860,7 @@ impl AuthorityEnvelope {
             return Ok(Self {
                 descriptor_version,
                 digest,
-                capabilities: &["analysis.read"],
+                capabilities: psyche::PAIR_CAPABILITIES,
                 side_effect: json!("local_read"),
             });
         }

@@ -9,7 +9,8 @@ use std::{
 
 use coven_client::{
     probe_unix_daemon_health, shutdown_unix_daemon, ClientError, DaemonClient, DaemonEndpoint,
-    LifecycleDaemonStatus, ReadEndpoint, UnixDaemonShutdown, WriteEndpoint, PROTOCOL_VERSION,
+    LifecycleDaemonStatus, PresentationLabel, ReadEndpoint, UnixDaemonShutdown, WriteEndpoint,
+    PROTOCOL_VERSION, REPLY_ATTRIBUTION_CONTRACT,
 };
 
 const HEALTH: &str = include_str!("../fixtures/health.json");
@@ -697,6 +698,146 @@ fn old_daemon_refuses_host_operation_before_transmission() {
             capability: "hostSync"
         })
     ));
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_older_daemon_is_never_asked_to_resolve_an_attribution() {
+    let home = TestHome::new();
+    // Health without `replyAttributionContracts`, and nothing else: a
+    // request to an attribution route would find no listener and fail.
+    let server = serve_once(&home.path, 200, HEALTH.to_owned());
+    let mut client = DaemonClient::new(DaemonEndpoint::discover(&home.path).unwrap());
+
+    let shown = client
+        .resolve_reply_attribution(&serde_json::json!({ "reference": {} }))
+        .expect("an older daemon is a presentation state, not an error");
+    assert!(!shown.verified);
+    assert_eq!(shown.label, PresentationLabel::Unverified);
+    assert_eq!(shown.reasons, vec!["daemon_unsupported".to_owned()]);
+    assert!(!shown.can_continue);
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_daemon_with_another_attribution_contract_is_not_asked_either() {
+    let home = TestHome::new();
+    let server = serve_once(
+        &home.path,
+        200,
+        health_with_capabilities(serde_json::json!({
+            "sessions": true,
+            "events": true,
+            "structuredErrors": true,
+            "replyAttributionContracts": ["coven.reply_attribution.v9"],
+        })),
+    );
+    let mut client = DaemonClient::new(DaemonEndpoint::discover(&home.path).unwrap());
+
+    let shown = client
+        .resolve_reply_attribution(&serde_json::json!({ "reference": {} }))
+        .unwrap();
+    assert_eq!(shown.reasons, vec!["daemon_unsupported".to_owned()]);
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+fn attribution_health() -> String {
+    health_with_capabilities(serde_json::json!({
+        "sessions": true,
+        "events": true,
+        "structuredErrors": true,
+        "replyAttributionContracts": [REPLY_ATTRIBUTION_CONTRACT],
+    }))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_capable_daemon_is_asked_and_its_answer_is_presented() {
+    let home = TestHome::new();
+    let answer = serde_json::json!({
+        "contract": REPLY_ATTRIBUTION_CONTRACT,
+        "state": "verified",
+        "label": "direct_quotation",
+        "reasons": [],
+        "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "d" },
+        "continuation": { "eligible": true },
+    });
+    let server = serve_responses(
+        &home.path,
+        vec![
+            ("/api/v1/health".to_owned(), 200, attribution_health()),
+            (
+                "/api/v1/attribution/resolve".to_owned(),
+                200,
+                answer.to_string(),
+            ),
+        ],
+    );
+    let mut client = DaemonClient::new(DaemonEndpoint::discover(&home.path).unwrap());
+
+    let shown = client
+        .resolve_reply_attribution(&serde_json::json!({ "reference": {} }))
+        .unwrap();
+    assert!(shown.verified);
+    assert_eq!(shown.label, PresentationLabel::DirectQuotation);
+    assert_eq!(shown.speaker.as_deref(), Some("nova"));
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_or_unknown_reference_is_presented_as_unverified() {
+    let home = TestHome::new();
+    let refusal = serde_json::json!({
+        "error": {
+            "code": "attribution_not_found",
+            "message": "No attributable reply matches this request.",
+        }
+    });
+    let server = serve_responses(
+        &home.path,
+        vec![
+            ("/api/v1/health".to_owned(), 200, attribution_health()),
+            (
+                "/api/v1/attribution/resolve".to_owned(),
+                404,
+                refusal.to_string(),
+            ),
+        ],
+    );
+    let mut client = DaemonClient::new(DaemonEndpoint::discover(&home.path).unwrap());
+
+    let shown = client
+        .resolve_reply_attribution(&serde_json::json!({ "reference": {} }))
+        .unwrap();
+    assert!(!shown.verified);
+    assert_eq!(shown.reasons, vec!["not_found".to_owned()]);
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn any_other_daemon_failure_stays_an_error_and_is_never_shown_as_verified() {
+    let home = TestHome::new();
+    let server = serve_responses(
+        &home.path,
+        vec![
+            ("/api/v1/health".to_owned(), 200, attribution_health()),
+            (
+                "/api/v1/attribution/resolve".to_owned(),
+                500,
+                ERROR.to_owned(),
+            ),
+        ],
+    );
+    let mut client = DaemonClient::new(DaemonEndpoint::discover(&home.path).unwrap());
+
+    assert!(client
+        .resolve_reply_attribution(&serde_json::json!({ "reference": {} }))
+        .is_err());
     server.join().unwrap();
 }
 
