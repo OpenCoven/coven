@@ -45,7 +45,7 @@
   "pnpm": {
     "overrides": {
       "@hono/node-server": "2.1.6",
-      "openclaw>minimatch": "11.0.8",
+      "openclaw>minimatch": "11.0.12",
       "undici": "8.12.2"
     }
   },
