@@ -21,7 +21,130 @@ Unix convention.
 
 ## Familiar reply attribution
 
-All consumers presenting verified familiar statements or actions must follow the [attribution and continuation requirements](../specs/coven-session-artifacts/TECH.md#familiar-reply-attribution-and-continuation). Treat an attribution as unverified whenever the authority cannot supply the required evidence. This requirement confers no new wire capability or access grant.
+All consumers presenting verified familiar statements or actions must follow the [attribution and continuation requirements](../specs/coven-session-artifacts/TECH.md#familiar-reply-attribution-and-continuation). Treat an attribution as unverified whenever the authority cannot supply the required evidence. The requirement and the profile below grant no access.
+
+### Reply attribution profile (`coven.reply_attribution.v1`)
+
+The daemon records attribution evidence for every `input`, `output`, `cast.summary`, `exit` and `kill` event it writes. Three additive routes let a client cite a reply, check a citation and continue the cited exchange. Existing routes and record shapes are unchanged.
+
+**Negotiation.** `GET /api/v1/health` reports `capabilities.replyAttributionContracts`, a string array. It is `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. Older daemons omit it. A client that does not find the exact contract string must not call these routes and must present every attribution as unverified. This field is additive and is not yet listed in the common capability table below.
+
+**Access.** The routes answer only on owner-local IPC. Every other caller, and every reference that matches nothing, receives the same response:
+
+```json
+{ "error": { "code": "attribution_not_found", "message": "No attributable reply matches this request." } }
+```
+
+with HTTP `404`. The body never contains an identifier from the request. The routes exist only under `/api/v1`; the unversioned namespace answers `404 not_found`. The author binding is execution evidence recorded at launch; it does not authenticate a principal.
+
+#### `GET /api/v1/attribution/replies/{eventId}`
+
+Mints a reference for one event and resolves it. Only `output` and `cast.summary` events are citable; any other event answers `attribution_not_found`. The response is the resolve response plus `reference`. A `legacy` event returns `reference: null`.
+
+```json
+{
+  "profile": "coven.reply_attribution.v1",
+  "conversationId": "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6",
+  "sessionId": "5d15a4e2-6bd4-4f50-bdce-f222073c9482",
+  "replyEventId": "f0330aa7-e1c4-4a82-824a-b10046dae500",
+  "request": { "kind": "input", "eventId": "c0ffee00-0000-4000-8000-000000000001", "digest": "<sha256 hex>" },
+  "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "contentDigest": "<sha256 hex>"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `conversationId` | The durable conversation, or `null` for an isolated session. |
+| `sessionId`, `replyEventId` | The session and the exact event. |
+| `request` | The `input` event the reply answers and its digest, or `{ "kind": "launch" }` when the reply answers the launch prompt. |
+| `author` | The familiar and harness the daemon launched, and a digest over both plus the stored execution binding. `familiarId` is `null` when the session has none. |
+| `contentDigest` | SHA-256 of the reply payload as stored. |
+| `representedRole` | Optional, client-supplied, at most 128 characters. Echoed, never treated as evidence. |
+
+Unknown fields are rejected with `400 invalid_request`.
+
+#### `POST /api/v1/attribution/resolve`
+
+Request: `{ "reference": <reference>, "action": { "receiptEventId": "<event id>" } }`. `action` is optional.
+
+```json
+{
+  "contract": "coven.reply_attribution.v1",
+  "state": "verified",
+  "reasons": [],
+  "label": "direct_quotation",
+  "sessionId": "5d15a4e2-6bd4-4f50-bdce-f222073c9482",
+  "conversationId": "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6",
+  "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "request": { "kind": "launch" },
+  "continuation": { "eligible": true },
+  "reply": { "eventId": "f0330aa7-e1c4-4a82-824a-b10046dae500", "seq": 1, "kind": "output", "createdAt": "2026-12-09T19:11:48.571313000Z", "payload": { "data": "..." } }
+}
+```
+
+| `state` | Meaning |
+|---|---|
+| `verified` | The record, the stored text, the author, the request and the conversation all match. |
+| `unverified` | At least one does not. `reasons` lists each of `unsupported_profile`, `not_a_reply`, `session_mismatch`, `conversation_mismatch`, `author_mismatch`, `request_mismatch`, `content_mismatch`, `stored_content_changed`, `stored_request_changed`. |
+| `legacy` | The event has no attribution record (reason `no_attribution_record`), or it answers a request that has none (reason `request_unattributed`). `reply` is returned; `author`, `request` and `conversationId` are not. |
+| `unavailable` | The record exists and the event was pruned. `reply` is absent. Reason `history_unavailable`. |
+
+`author`, `request` and `conversationId` are always the daemon's own record, not the values in the reference. `reply.payload` is the ordinary event read, with read-time redaction. It is the harness output as the daemon stored it and is not parsed: one event can hold several records, and some of them may not be the familiar's own words (a terminal session echoes typed input; a stream can carry the prompt back). A client must present only the part the payload marks as the familiar's output.
+
+`label` says how to present the event: `direct_quotation`, `attributed_summary`, `represented_role` (present `representedRole` beside `author`, never in its place), `isolated_session_output` or `unverified_historical_text`. The label describes what the daemon holds. Only `state` says whether the reference was verified.
+
+`continuation` is `{ "eligible": true }` or `{ "eligible": false, "reason": ... }` with `not_verified`, `not_a_reply`, `isolated_session`, `session_archived` or `adopted_session`.
+
+When the request has `action`, the response has `action`:
+
+```json
+{
+  "state": "verified",
+  "reasons": [],
+  "executor": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "observedResult": { "status": "completed", "exitCode": 0 },
+  "receipt": { "eventId": "<event id>", "kind": "exit", "digest": "<sha256 hex>" }
+}
+```
+
+An action is `verified` only when the reply is verified and `receiptEventId` names an `exit` event of the same session whose stored payload matches its recorded digest and whose `status` is `completed`. It means the execution that produced the reply completed as the daemon observed it. It does not verify any particular deed the text describes.
+
+Otherwise `state` is `unverified` and `reasons` holds one of `reply_not_verified`, `receipt_required`, `receipt_not_found`, `receipt_unverifiable`, `not_an_execution_record`, `receipt_session_mismatch`, `receipt_unavailable`, `receipt_content_changed` or `execution_not_successful`. `execution_not_successful` is a failed exit or a `kill`; it still returns `executor`, `observedResult` and `receipt` so a client can show what happened. Every other reason returns none of the three. The reply keeps its own `state`.
+
+#### `POST /api/v1/attribution/continue`
+
+Request: `{ "reference": <reference>, "prompt": "<non-empty text>" }`.
+
+The daemon resolves the reference and delivers the prompt to the same familiar in the same conversation. A live session receives it as input (`202`, `mode: "input"`). After a restart, the daemon resumes the Home conversation with the recorded familiar and harness (`201`, `mode: "launched"`, `conversation: "resume"`). A session outside Home continues only while it is live.
+
+```json
+{
+  "ok": true,
+  "contract": "coven.reply_attribution.v1",
+  "mode": "launched",
+  "conversation": "resume",
+  "conversationId": "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6",
+  "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "session": { "id": "..." }
+}
+```
+
+`session` is the full session record. When the exchange cannot be continued the daemon delivers nothing, starts no new exchange and answers `409`:
+
+```json
+{
+  "error": {
+    "code": "continuation_unavailable",
+    "message": "This exchange cannot be continued. Nothing was delivered and no new exchange was started.",
+    "details": { "reason": "conversation_not_resumable", "startNew": { "requiresExplicitChoice": true } }
+  }
+}
+```
+
+`details.reason` is one of the `continuation` reasons above, `session_not_live`, `conversation_superseded` (Home has moved to another conversation), `familiar_changed` or `conversation_not_resumable` (the harness no longer holds the history; the rejected resume attempt leaves one `failed` session record and the Home conversation is not rotated). `details.state` carries the resolve state when the reason is `not_verified`. The delivery path's own errors, such as `409 main_session_busy`, pass through unchanged. `conversationId` in a success is the conversation the prompt reached; it differs from the reference only if the harness reported a new native id while resuming, and a client must compare the two.
+
+The client must show that the exchange is unavailable and must start a new one only on an explicit user choice, through the existing launch or main-session routes. `POST /api/v1/main-session/turn` keeps its existing behavior.
 
 ## Current stable version
 

@@ -95,6 +95,11 @@ pub struct HealthCapabilities {
     /// Refusal-only admission contracts, advertised only over owner-local IPC.
     #[serde(default)]
     pub session_policy_contracts: Vec<String>,
+    /// Reply attribution contracts served under `/attribution/*`, advertised
+    /// only to a transport that may use them. A client that does not see its
+    /// contract here must treat every attribution as unverified.
+    #[serde(default)]
+    pub reply_attribution_contracts: Vec<String>,
 }
 
 /// `afsMount`: a backend name, or `false`.
@@ -196,6 +201,11 @@ pub(crate) fn health_response_for_authority(
             } else {
                 Vec::new()
             },
+            reply_attribution_contracts: if authority.allows_reply_attribution() {
+                vec![crate::reply_attribution::CONTRACT.to_string()]
+            } else {
+                Vec::new()
+            },
         },
         daemon,
         hub: None,
@@ -291,6 +301,8 @@ mod tests {
         tcp["capabilities"]["sessionLaunchPolicy"] = json!(true);
         tcp["capabilities"]["sessionPolicyContracts"] =
             owner["capabilities"]["sessionPolicyContracts"].clone();
+        tcp["capabilities"]["replyAttributionContracts"] =
+            owner["capabilities"]["replyAttributionContracts"].clone();
         assert_eq!(owner, tcp);
     }
 
@@ -303,6 +315,10 @@ mod tests {
         expected_tcp.capabilities.session_launch_policy = false;
         expected_tcp.capabilities.session_claude_write_scope = false;
         expected_tcp.capabilities.session_policy_contracts.clear();
+        expected_tcp
+            .capabilities
+            .reply_attribution_contracts
+            .clear();
 
         assert_eq!(tcp, expected_tcp);
         assert_eq!(
