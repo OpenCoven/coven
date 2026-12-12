@@ -17,12 +17,6 @@ on:
   push:
     tags:
       - 'coven-client-v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing signed coven-client-v<version> tag to rehearse (never publishes)
-        required: true
-        type: string
 
 permissions:
   contents: read
