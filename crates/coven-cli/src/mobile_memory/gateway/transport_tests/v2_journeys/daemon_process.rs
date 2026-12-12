@@ -180,9 +180,7 @@ fn integrated_v2_journey_survives_daemon_process_restarts() {
         crate::daemon::serve_forever(&home, Utc::now().rfc3339_offset(), None, &[]).unwrap();
         return;
     }
-    let _guard = super::super::super::tests::TEST_GATEWAY_LOCK
-        .lock()
-        .unwrap();
+    let _guard = super::super::super::tests::TEST_GATEWAY_LOCK.lock();
     let listener = private_listener();
     // Keep the daemon's Unix socket path below the macOS pathname limit.
     let mut host = Host::with(

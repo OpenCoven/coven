@@ -48,13 +48,15 @@ mod host_cli;
 mod host_sync;
 mod install_conflict;
 #[rustfmt::skip]
-mod request_adoption;
+mod reply_attribution;
 mod adoption_gate;
 mod automations;
 mod executor_node;
 mod familiar_cli;
 mod familiar_create;
 mod familiar_identity;
+mod reply_attribution_routes;
+mod request_adoption;
 // Familiar Contract binding issuer; no production caller until the trusted
 // Runtime Authority adapter (coven#857 slice 6).
 mod durable_fs;
@@ -255,6 +257,12 @@ fn parse_nonempty_arg(value: &str) -> std::result::Result<String, String> {
     }
 }
 
+fn parse_rfc3339_arg(value: &str) -> std::result::Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|_| value.to_owned())
+        .map_err(|_| "value must be an RFC 3339 timestamp, such as 2027-01-04T09:00:00Z".to_owned())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum MemoryImportSourceArg {
     Native,
@@ -377,8 +385,14 @@ struct ChatWorkspaceArgs {
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
     Chat,
-    #[command(about = "Open the interactive Coven UI (same as `coven chat`)")]
-    Tui,
+    #[command(about = "Open the interactive Coven UI")]
+    Tui {
+        #[arg(
+            long,
+            help = "Open Coven's native terminal UI without the Coven Code engine"
+        )]
+        native: bool,
+    },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
     )]
@@ -1634,6 +1648,31 @@ enum AutomationsCommand {
         json: bool,
     },
     #[command(
+        about = "Preview the slots the planner would consider in a window (read-only, --dry-run)"
+    )]
+    Schedule {
+        /// Window start, RFC 3339; slots at or after it are listed
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        from: String,
+        /// Window end, RFC 3339; slots before it are listed (at most 15 days after --from)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        to: String,
+        /// Preview one routine instead of every routine
+        #[arg(long)]
+        automation: Option<String>,
+        /// When the next planning pass is assumed to run, RFC 3339 (default: now)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        observed_at: Option<String>,
+        /// The most rows to return
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
+        limit: Option<u16>,
+        /// Required: the command only previews; no form changes the schedule
+        #[arg(long, required = true)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(
         about = "Preview which recovery the stored evidence supports for one held run (--dry-run)"
     )]
     Reconcile {
@@ -2237,6 +2276,7 @@ fn main() -> Result<()> {
                 | AutomationsCommand::Run { .. }
                 | AutomationsCommand::Attempts { .. }
                 | AutomationsCommand::Explain { .. }
+                | AutomationsCommand::Schedule { .. }
                 | AutomationsCommand::Reconcile { .. }
                 | AutomationsCommand::Retry { .. }
         })
@@ -2374,7 +2414,8 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) | Some(Command::Tui) => run_shared_interactive_shell(),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false),
+        Some(Command::Tui { native }) => run_shared_interactive_shell(native),
         Some(Command::Doctor { json }) => run_doctor(json),
         Some(Command::Setup {
             provider,
@@ -3145,27 +3186,29 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_shared_interactive_shell() -> Result<()> {
-    // coven-code is the canonical interactive front-end. The only escape
-    // hatch is an explicit `COVEN_LEGACY_TUI=1`, which keeps the legacy
-    // in-process tui::shell available during the transition.
-    if legacy_tui_opted_in() {
+fn run_shared_interactive_shell(explicit_native: bool) -> Result<()> {
+    let native =
+        explicit_native || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let stdout_is_terminal = io::stdout().is_terminal();
+
+    if !native && tui_opt_in_enabled(std::env::var("COVEN_LEGACY_TUI").ok().as_deref()) {
         eprintln!("{}", legacy_tui_warning_message(target_shell()));
-        return match interactive_shell_route(
-            None,
-            io::stdin().is_terminal(),
-            io::stdout().is_terminal(),
-        ) {
+        return match interactive_shell_route(stdin_is_terminal, stdout_is_terminal) {
             InteractiveShellRoute::Chat => tui::chat::run_chat(),
             InteractiveShellRoute::PlainCast => tui::shell::run(),
         };
     }
 
-    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+    if !(stdin_is_terminal && stdout_is_terminal) {
         anyhow::bail!(
             "the interactive Coven UI needs a real terminal (stdin/stdout are not TTYs).\n\
              Try instead: coven doctor · coven sessions --plain · coven run <harness> \"<task>\""
         );
+    }
+
+    if native {
+        return tui::chat::run_chat();
     }
 
     match coven_code_binary() {
@@ -3173,8 +3216,8 @@ fn run_shared_interactive_shell() -> Result<()> {
         None => {
             let offer = should_offer_auto_install(
                 false,
-                io::stdin().is_terminal(),
-                io::stdout().is_terminal(),
+                stdin_is_terminal,
+                stdout_is_terminal,
                 auto_install_opted_out(),
             );
             if offer {
@@ -3303,15 +3346,8 @@ fn legacy_tui_instructions(shell: TargetShell) -> &'static str {
     }
 }
 
-/// `COVEN_LEGACY_TUI=1` (or `=true`) opts back into the in-process tui::shell.
-/// This is a transitional escape hatch, not the supported path.
-fn legacy_tui_opted_in() -> bool {
-    legacy_tui_value_opts_in(std::env::var("COVEN_LEGACY_TUI").ok().as_deref())
-}
-
-/// Pure predicate behind [`legacy_tui_opted_in`], split out so tests can pin
-/// the opt-in rules without mutating process-global environment variables.
-fn legacy_tui_value_opts_in(value: Option<&str>) -> bool {
+/// TUI environment switches take effect only when explicitly enabled.
+fn tui_opt_in_enabled(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true"))
 }
 
@@ -3489,7 +3525,6 @@ fn try_delegate_to_coven_code(binary: &Path) -> Result<()> {
 }
 
 fn interactive_shell_route(
-    _command: Option<&Command>,
     stdin_is_terminal: bool,
     stdout_is_terminal: bool,
 ) -> InteractiveShellRoute {
@@ -5013,6 +5048,25 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             automation_id,
             json,
         } => run(View::Explain(&automation_id), json),
+        AutomationsCommand::Schedule {
+            from,
+            to,
+            automation,
+            observed_at,
+            limit,
+            // Required by the parser; there is no other mode.
+            dry_run: _,
+            json,
+        } => automations::schedule_cli::run(
+            &automations::schedule_cli::Args {
+                from: &from,
+                to: &to,
+                automation: automation.as_deref(),
+                observed_at: observed_at.as_deref(),
+                limit,
+            },
+            json,
+        ),
         AutomationsCommand::Reconcile {
             run_id,
             dry_run,
@@ -8687,9 +8741,16 @@ mod tests {
         let cli = Cli::parse_from(["coven", "tui"]);
 
         match cli.command {
-            Some(Command::Tui) => {}
+            Some(Command::Tui { native: false }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_accepts_native_tui_opt_in() {
+        let cli = Cli::parse_from(["coven", "tui", "--native"]);
+
+        assert!(matches!(cli.command, Some(Command::Tui { native: true })));
     }
 
     #[test]
@@ -8703,33 +8764,25 @@ mod tests {
     }
 
     #[test]
-    fn default_tui_and_chat_use_shared_chat_shell_for_interactive_terminals() {
+    fn legacy_tui_uses_chat_shell_for_interactive_terminals() {
         assert_eq!(
-            interactive_shell_route(None, true, true),
-            InteractiveShellRoute::Chat
-        );
-        assert_eq!(
-            interactive_shell_route(Some(&Command::Tui), true, true),
-            InteractiveShellRoute::Chat
-        );
-        assert_eq!(
-            interactive_shell_route(Some(&Command::Chat), true, true),
+            interactive_shell_route(true, true),
             InteractiveShellRoute::Chat
         );
     }
 
     #[test]
-    fn default_tui_and_chat_keep_plain_cast_output_for_pipes() {
+    fn legacy_tui_keeps_plain_cast_output_for_pipes() {
         assert_eq!(
-            interactive_shell_route(None, true, false),
+            interactive_shell_route(true, false),
             InteractiveShellRoute::PlainCast
         );
         assert_eq!(
-            interactive_shell_route(Some(&Command::Tui), false, true),
+            interactive_shell_route(false, true),
             InteractiveShellRoute::PlainCast
         );
         assert_eq!(
-            interactive_shell_route(Some(&Command::Chat), false, false),
+            interactive_shell_route(false, false),
             InteractiveShellRoute::PlainCast
         );
     }
@@ -10009,16 +10062,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tui_opt_in_respects_env_var() {
-        // Exercises the pure predicate instead of mutating COVEN_LEGACY_TUI in
+    fn tui_opt_in_requires_an_explicit_true_value() {
+        // Exercises the pure predicate instead of mutating the TUI opt-in in
         // the process env: tests run multi-threaded by default, so unguarded
         // set_var/remove_var races with every other env read in the binary.
-        assert!(legacy_tui_value_opts_in(Some("1")));
-        assert!(legacy_tui_value_opts_in(Some("true")));
-        assert!(!legacy_tui_value_opts_in(Some("0")));
-        assert!(!legacy_tui_value_opts_in(Some("TRUE")));
-        assert!(!legacy_tui_value_opts_in(Some("")));
-        assert!(!legacy_tui_value_opts_in(None));
+        assert!(tui_opt_in_enabled(Some("1")));
+        assert!(tui_opt_in_enabled(Some("true")));
+        assert!(!tui_opt_in_enabled(Some("0")));
+        assert!(!tui_opt_in_enabled(Some("TRUE")));
+        assert!(!tui_opt_in_enabled(Some("")));
+        assert!(!tui_opt_in_enabled(None));
     }
 
     #[test]

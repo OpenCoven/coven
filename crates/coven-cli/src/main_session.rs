@@ -191,6 +191,21 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MainSessionRecor
     })
 }
 
+/// The scope whose pointer currently holds `conversation_id`, if any. A
+/// conversation that was reset or rotated away is held by no scope.
+pub fn find_scope_by_conversation(
+    conn: &Connection,
+    conversation_id: &str,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT scope_key FROM main_sessions WHERE conversation_id = ?1 ORDER BY scope_key LIMIT 1",
+        [conversation_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .context("failed to look up the main session holding a conversation")
+}
+
 pub fn get_main_session(conn: &Connection, scope_key: &str) -> Result<Option<MainSessionRecord>> {
     conn.query_row(
         &format!("SELECT {MAIN_SESSION_COLUMNS} FROM main_sessions WHERE scope_key = ?1"),

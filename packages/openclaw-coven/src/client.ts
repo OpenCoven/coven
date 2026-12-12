@@ -2,6 +2,13 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
+import {
+  REPLY_ATTRIBUTION_CONTRACT,
+  presentReply,
+  refusedReplyPresentation,
+  unsupportedDaemonReplyPresentation,
+  type ReplyPresentation,
+} from "./attribution.js";
 import { lstatIfExists, pathIsInside } from "./path-utils.js";
 
 /**
@@ -86,6 +93,7 @@ export type CovenHealthCapabilities = {
   structuredErrors?: unknown;
   executionBindingContracts?: unknown;
   requestAdoptionContracts?: unknown;
+  replyAttributionContracts?: unknown;
 };
 
 export type CovenHealthResponse = {
@@ -845,6 +853,9 @@ function normalizeHealthResponse(value: unknown): CovenHealthResponse {
           executionBindingContracts:
             capabilities.executionBindingContracts ?? capabilities.execution_binding_contracts,
           requestAdoptionContracts,
+          replyAttributionContracts: Object.hasOwn(capabilities, "replyAttributionContracts")
+            ? capabilities.replyAttributionContracts
+            : capabilities.reply_attribution_contracts,
         }
       : undefined,
     ok: record.ok,
@@ -1161,6 +1172,82 @@ export function createCovenClient(
         body: { executionBinding: binding },
         signal,
       });
+    },
+  };
+}
+
+export interface ReplyAttributionClient {
+  /**
+   * Ask the daemon to resolve a reply reference and return what a client may
+   * show for it. The daemon decides; this only renders.
+   */
+  resolve(request: unknown, signal?: AbortSignal): Promise<ReplyPresentation>;
+}
+
+function isAttributionRefusal(error: unknown): boolean {
+  if (!(error instanceof CovenApiError) || error.status !== 404) {
+    return false;
+  }
+  try {
+    const body: unknown = JSON.parse(error.body);
+    return (
+      isJsonRecord(body) &&
+      isJsonRecord(body.error) &&
+      body.error.code === "attribution_not_found"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rendering client for contract `coven.reply_attribution.v1`. A daemon that
+ * does not advertise the contract is never asked and the statement is
+ * presented as unverified. A refusal and an unknown reference are the same
+ * answer from the daemon and the same presentation here. Any other failure
+ * stays an error, so nothing is ever shown as verified by default.
+ */
+export function createReplyAttributionClient(
+  socketPath: string,
+  clientOptions: { socketRoot?: string } = {},
+): ReplyAttributionClient {
+  return {
+    async resolve(request, signal) {
+      const health = normalizeHealthResponse(
+        await requestJson<unknown>({
+          socketPath,
+          socketRoot: clientOptions.socketRoot,
+          method: "GET",
+          path: `${COVEN_API_BASE_PATH}/health`,
+          signal,
+        }),
+      );
+      const contracts = health.capabilities?.replyAttributionContracts;
+      if (
+        health.apiVersion !== COVEN_DAEMON_API_VERSION_V1 ||
+        health.ok !== true ||
+        !Array.isArray(contracts) ||
+        !contracts.some((contract) => contract === REPLY_ATTRIBUTION_CONTRACT)
+      ) {
+        return unsupportedDaemonReplyPresentation();
+      }
+      try {
+        return presentReply(
+          await requestJson<unknown>({
+            socketPath,
+            socketRoot: clientOptions.socketRoot,
+            method: "POST",
+            path: `${COVEN_API_BASE_PATH}/attribution/resolve`,
+            body: request,
+            signal,
+          }),
+        );
+      } catch (error) {
+        if (isAttributionRefusal(error)) {
+          return refusedReplyPresentation();
+        }
+        throw error;
+      }
     },
   };
 }

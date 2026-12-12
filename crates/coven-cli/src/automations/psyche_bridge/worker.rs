@@ -9,7 +9,8 @@
 use super::*;
 use std::cell::Cell;
 
-/// The two lanes in dependency order.
+/// The two lanes in dependency order, under the two-lane names. A role catalog's first
+/// role runs in the digest lane and its second in the verifier lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role {
     Digest,
@@ -19,11 +20,15 @@ pub(super) enum Role {
 impl Role {
     pub(super) const ORDER: [Self; 2] = [Self::Digest, Self::Verifier];
 
-    fn key(self) -> &'static str {
-        match self {
-            Self::Digest => "digest",
-            Self::Verifier => "verifier",
-        }
+    /// The role key of this lane under `profile`. A role catalog names its own two
+    /// roles. Both two-lane profiles keep the original names.
+    fn key(self, profile: &str) -> &'static str {
+        catalog(profile)
+            .and_then(|catalog| catalog.lane_key(self.lane()))
+            .unwrap_or(match self {
+                Self::Digest => "digest",
+                Self::Verifier => "verifier",
+            })
     }
 
     fn lane(self) -> usize {
@@ -60,7 +65,7 @@ struct Request<'a> {
 impl<'a> Request<'a> {
     /// A child frame is a request only in this exact shape, for the next lane in order.
     /// The first lane depends on nothing and the second on exactly one retained outcome.
-    fn parse(frame: &'a Value, role: Role) -> Result<Self> {
+    fn parse(frame: &'a Value, role: Role, profile: &str) -> Result<Self> {
         let field = |name: &str| frame[name].as_str().context("worker admission field");
         let dependency = match role {
             Role::Digest => {
@@ -79,7 +84,7 @@ impl<'a> Request<'a> {
         ensure!(
             frame.as_object().is_some_and(|o| o.len() == 6)
                 && frame["status"] == "worker_admission_challenge"
-                && frame["role"] == role.key()
+                && frame["role"] == role.key(profile)
                 && lower_hex(request.nonce, 64)
                 && request.execution.starts_with("psyche-execution:")
                 && request.execution.len() <= 128
@@ -108,10 +113,10 @@ fn expected_assignment(packet: &Value, request: &Request<'_>) -> Result<String> 
         pair_profile(profile),
         "worker admission needs a two-lane profile"
     );
-    if profile == ROLE_CATALOG_PROFILE {
-        // The role catalog runs the same two lanes. Its assignments also commit the
+    if catalog(profile).is_some() {
+        // A role catalog runs two lanes as well. Its assignments also commit the
         // catalog and the admitted set this producer recomputes from the signed enrollment.
-        return RoleCatalog::parse(&invocation["workerEnrollment"])?.lane_assignment(
+        return RoleCatalog::parse(profile, &invocation["workerEnrollment"])?.lane_assignment(
             invocation,
             request.execution,
             request.role.lane(),
@@ -182,7 +187,10 @@ pub(super) fn admit(
     frame: &Value,
     deliver: impl FnOnce(&Value) -> Result<()>,
 ) -> Result<()> {
-    let request = &Request::parse(frame, lanes.take()?)?;
+    // The lane's one decision is spent first, whatever the packet or the frame holds.
+    let lane = lanes.take()?;
+    let profile = packet["invocation"]["profile"].as_str().unwrap_or_default();
+    let request = &Request::parse(frame, lane, profile)?;
     let gate = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     ensure!(
         required_packet(&gate, key(packet)?)? == *packet,
@@ -201,7 +209,7 @@ pub(super) fn admit(
         &packet["invocation"],
         request.nonce,
         request.execution,
-        request.role.key(),
+        request.role.key(profile),
         request.assignment,
         request.dependency,
     )?;

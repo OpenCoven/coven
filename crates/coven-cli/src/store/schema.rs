@@ -687,6 +687,8 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
     ensure_node_registry_dispatch_columns(conn)?;
     ensure_hub_job_result_columns(conn)?;
     ensure_session_external_columns(conn)?;
+    conn.execute_batch(crate::reply_attribution::EVENT_ATTRIBUTIONS_SCHEMA_SQL)
+        .context("failed to initialize event_attributions schema")?;
     conn.execute_batch(crate::main_session::MAIN_SESSIONS_SCHEMA_SQL)
         .context("failed to initialize main_sessions schema")?;
     crate::main_session::ensure_main_session_columns(conn)?;

@@ -178,6 +178,7 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.definition.health.v1",
                     "coven.automations.doctor.v1",
                     crate::automations::explain::ACTION,
+                    crate::automations::schedule_preview::ACTION,
                     crate::automations::reconcile_preview::ACTION,
                     "coven.automations.scheduler.status.v1",
                     "coven.automations.occurrence.list.v1",
@@ -270,6 +271,9 @@ pub(crate) fn automation_transport_rejection(
             "Automation lease inspection requires owner-local IPC."
         }
         crate::automations::explain::ACTION => "Automation explanations require owner-local IPC.",
+        crate::automations::schedule_preview::ACTION => {
+            "Automation schedule previews require owner-local IPC."
+        }
         crate::automations::reconcile_preview::ACTION => {
             "Automation reconcile previews require owner-local IPC."
         }
@@ -1197,6 +1201,9 @@ pub(crate) fn route_action_at(
             Ok(id) => automation_explain_result(conn, action, origin, intent_id, &id),
             Err(error) => validation_rejection(action, error),
         },
+        crate::automations::schedule_preview::ACTION => {
+            automation_schedule_preview_result(conn, action, origin, intent_id, &payload)
+        }
         crate::automations::reconcile_preview::ACTION => {
             match crate::automations::reconcile_preview::run_id_field(&payload) {
                 Ok(run_id) => {
@@ -2118,6 +2125,42 @@ fn automation_explain_result(
         Err(_) => typed_rejection(
             action,
             automation_error(ErrorCode::Internal, "the routine could not be explained"),
+        ),
+    }
+}
+
+fn automation_schedule_preview_result(
+    conn: &rusqlite::Connection,
+    action: &str,
+    origin: Option<String>,
+    intent_id: Option<String>,
+    payload: &Value,
+) -> (u16, ControlActionResponse) {
+    use crate::automations::contract::error::ErrorCode;
+    use crate::automations::schedule_preview::{parse_request, preview, Lookup};
+    let now = chrono::Utc::now();
+    let request = match parse_request(payload, now) {
+        Ok(request) => request,
+        Err(reason) => return validation_rejection(action, reason),
+    };
+    match preview(conn, &request, now) {
+        Ok(Lookup::Found(preview)) => (
+            200,
+            automation_event(action, origin, intent_id, json!({ "preview": preview })),
+        ),
+        // The id passed validation, which bounds it and refuses controls.
+        Ok(Lookup::NotFound) => typed_rejection(
+            action,
+            automation_error(ErrorCode::NotFound, "no routine with that id"),
+        ),
+        Ok(Lookup::Tombstoned) => typed_rejection(
+            action,
+            automation_error(ErrorCode::GoneTombstoned, "the routine is tombstoned"),
+        ),
+        // Store errors can name paths; the preview carries none.
+        Err(_) => typed_rejection(
+            action,
+            automation_error(ErrorCode::Internal, "the schedule could not be previewed"),
         ),
     }
 }

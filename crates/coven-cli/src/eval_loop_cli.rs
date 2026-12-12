@@ -2163,8 +2163,9 @@ mod tests {
             (200..=400).contains(&n),
             "30% of 1000 should be ~300, got {n}"
         );
-        assert!(is_test_case("s", "x", 100));
-        assert!(!is_test_case("s", "x", 0));
+        let dynamic_salt = Uuid::new_v4().to_string();
+        assert!(is_test_case(&dynamic_salt, "x", 100));
+        assert!(!is_test_case(&dynamic_salt, "x", 0));
     }
 
     // ── noise ──

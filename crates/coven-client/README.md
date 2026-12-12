@@ -61,6 +61,15 @@ the authority for signatures; the example shows the shape of a session.
   names the contract this crate was built against.
 - **Errors.** `ClientError` covers transport and validation failures;
   `DaemonError` carries the daemon's structured error body.
+- **Reply attribution rendering.** `DaemonClient::resolve_reply_attribution`
+  asks the daemon to resolve a reply reference under contract
+  `coven.reply_attribution.v1` (`REPLY_ATTRIBUTION_CONTRACT`) and returns a
+  `ReplyPresentation`: whether the daemon verified the statement, its
+  `PresentationLabel`, the speaker the daemon recorded, and whether the
+  exchange can be continued. `present_reply` applies the same rules to an
+  answer obtained another way. The crate only renders. A daemon that does not
+  advertise the contract is never asked, and an unknown answer, a refusal and
+  an older daemon are all presented as unverified.
 
 Items marked `#[doc(hidden)]` are lifecycle hooks for the daemon's own CLI
 (probe, shutdown, Windows status writing). They are not part of the supported
