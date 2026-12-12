@@ -36,12 +36,12 @@ updates:
         patterns:
           - "*"
   - package-ecosystem: npm
-    directory: /docs
+    directory: /scripts/browser
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
-      docs-version-updates:
+      browser-tools-version-updates:
         applies-to: version-updates
         patterns:
           - "*"
