@@ -234,6 +234,62 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
         |row| row.get(0),
     )?;
     assert_eq!(raw, "private diagnostic sentinel");
+
+    // The weekly slot is several days away, so this disposable daemon cannot
+    // dispatch the active fixture during the preview.
+    use chrono::{Datelike, Duration as TimeDelta, Utc};
+    let date = Utc::now().date_naive() + TimeDelta::days(3);
+    let weekday =
+        ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][date.weekday().num_days_from_monday() as usize];
+    let created = client.request_json(
+        "POST",
+        "/api/v1/actions",
+        Some(&json!({
+            "action": "coven.automations.definition.create.v1", "adoptionKey": "precision-fixture",
+            "definition": {"schemaVersion": 1, "id": "precision", "name": "Precision fixture",
+                "status": "ACTIVE", "rrule": format!("FREQ=WEEKLY;BYDAY={weekday};BYHOUR=9"), "timezone": "utc",
+                "misfire": "latest", "overlap": "forbid", "timeoutMinutes": 30,
+                "runtime": "coven-code", "prompt": "private diagnostic sentinel"}
+        })),
+    )?;
+    assert_eq!(created.status, 200);
+    let before = snapshot()?;
+    let slot = format!("{date}T09:00:00.000Z");
+    let after_slot = format!("{date}T09:00:00.000500Z");
+    let end = format!("{date}T09:00:00.000500001Z");
+    for (start, expected_count) in [(&slot, 1), (&after_slot, 0)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args([
+                "automations",
+                "schedule",
+                "--automation",
+                "precision",
+                "--dry-run",
+                "--json",
+                "--from",
+                start,
+                "--to",
+                &end,
+            ])
+            .env("COVEN_HOME", &home)
+            .output_serialized()?;
+        assert!(
+            output.status.success(),
+            "{start}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout)?;
+        let preview = &response["preview"];
+        assert_eq!(preview["from"], start.as_str());
+        assert_eq!(preview["to"], end);
+        let rows = preview["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), expected_count);
+        if expected_count == 1 {
+            assert_eq!(rows[0]["slot"], slot);
+            assert_eq!(rows[0]["disposition"], "would_plan");
+        }
+    }
+    assert_eq!(snapshot()?, before);
     Ok(())
 }
 

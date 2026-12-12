@@ -151,6 +151,23 @@ fn seeded(
 }
 
 #[test]
+fn submillisecond_window_never_includes_a_slot_before_its_start() {
+    let from = "2027-01-04T09:00:00.000500Z";
+    let to = "2027-01-04T17:00:00.000000001Z";
+    let observed = "2027-01-04T08:00:00.123456789Z";
+    let (_temp, conn, _, created) = seeded("FREQ=DAILY;BYHOUR=9,17", "utc", at(from));
+    let preview = found(&conn, &request(None, from, to, observed), created);
+    assert_eq!(preview.rows.len(), 1);
+    assert_eq!(
+        preview.rows[0].slot.as_deref(),
+        Some("2027-01-04T17:00:00.000Z")
+    );
+    assert_eq!(at(&preview.from), at(from));
+    assert_eq!(at(&preview.to), at(to));
+    assert_eq!(at(&preview.observed_at), at(observed));
+}
+
+#[test]
 fn slot_advance_preview_equals_the_occurrences_planning_creates_pass_by_pass() {
     for (rrule, timezone, from, to) in CASES {
         let (from, to) = (at(from), at(to));
