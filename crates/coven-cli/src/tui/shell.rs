@@ -1254,6 +1254,9 @@ fn dispatch_via_local_pty(
         None,
         false,
         None,
+        // caller familiar, parent session: a shell launch records no call.
+        None,
+        None,
         // model: the cast/shell path does not select a model.
         None,
         false,
@@ -2002,6 +2005,9 @@ fn run_guided_harness_session() -> Result<()> {
         Vec::new(),
         None,
         false,
+        None,
+        // caller familiar, parent session: a shell launch records no call.
+        None,
         None,
         // model: the cast/shell path does not select a model.
         None,

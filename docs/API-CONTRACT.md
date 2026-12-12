@@ -1566,6 +1566,181 @@ Marks an externally-registered session finished. The daemon updates the session 
 
 `POST /api/v1/sessions/:id/kill` returns `422 external_session_not_killable` when the target session has `external: true`. The kill endpoint is only valid for daemon-managed sessions.
 
+## Coven Calls ledger (`v1`)
+
+The Coven Calls ledger records one familiar handing work to another. A call is
+recorded when a launch names both familiars, and it is closed when the callee
+session ends. The ledger is a display and follow-up record. It does not grant
+or check who may call whom: delegation authority is not enforced by Coven.
+
+A call is recorded by:
+
+- `POST /api/v1/sessions` and `POST /api/v1/adopted-sessions` when the request
+  carries both `familiarId` and `callerFamiliarId`;
+- `coven run --familiar <callee> --caller-familiar <caller>` (see
+  [Recording a call from `coven run`](#recording-a-call-from-coven-run));
+- the interactive chat, for its own delegations.
+
+### `GET /api/v1/coven-calls[?sessionId=&familiarId=]` and `GET /api/v1/coven-calls/:id`
+
+```json
+{
+  "ok": true,
+  "lifecycle": "coven.calls.lifecycle.v1",
+  "calls": [
+    {
+      "id": "0c0f5a3e-7a0e-4a52-9a2e-0f4b8f4a2d11",
+      "callerFamiliarId": "cody",
+      "calleeFamiliarId": "sage",
+      "request": "Summarize the release notes",
+      "status": "completed",
+      "createdAt": "2026-12-06T10:00:00.000Z",
+      "endedAt": "2026-12-06T10:05:00.000Z",
+      "sessionId": "5f0c7f4e-1f2b-4d9c-8f43-2b6a2f0f9a10",
+      "artifact": "The release adds two commands and removes one flag."
+    }
+  ]
+}
+```
+
+The detail route returns `{ ok, lifecycle, call }` with the same record, or
+`404 call_not_found`. Calls are listed oldest first.
+
+| Query parameter | Meaning |
+|---|---|
+| `sessionId` | Only the call whose callee session is this id. |
+| `familiarId` | Only calls this familiar made or received. |
+
+Both may be given; a call must match both. Values are URL-decoded. A filter
+that matches nothing, including one given with an empty value, returns an
+empty `calls` array.
+
+`lifecycle` names this contract. A response that carries it checked every
+`running` record against its session and applied the filters. A response
+without it comes from an older daemon: any `status` may be stale, and the
+query parameters were ignored.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Call id. |
+| `callerFamiliarId` | string | The familiar that handed the work over. |
+| `calleeFamiliarId` | string | The familiar that received it. |
+| `request` | string | The prompt after the same privacy redaction as stored session output, cut to 300 characters and then ended with `…`. |
+| `status` | string | `running`, `completed`, `failed`, `cancelled`, or `unknown`. `unknown` is only ever reported, never stored. |
+| `createdAt` | string | When the call was recorded. |
+| `endedAt` | string, optional | When the callee session ended. Absent while `running` or `unknown`, and when a read cannot tell (see [What a read reports](#what-a-read-reports)). |
+| `sessionId` | string, optional | The callee session. |
+| `parentSessionId` | string, optional | The caller's own session, when the launcher named one. |
+| `artifact` | string, optional | The callee's final assistant text. Absent means no result was reported. |
+| `artifactTruncated` | `true`, optional | Present only when `artifact` was cut at the limit. |
+| `statusSource` | `"session"`, optional | Present only when `status` was derived from the callee session on this read. Never stored. |
+
+### How a call is closed
+
+When a session that has a `running` call ends, the call is closed once, by
+`sessionId`: `status` becomes the session's outcome, `endedAt` the session's
+`updated_at`, and `artifact` its result. A closed call is never rewritten,
+whatever happens to the session afterwards.
+
+| Session status | Call |
+|---|---|
+| `completed`, `idle` | closed as `completed` (`idle` is a finished turn of a conversation that can take another) |
+| `failed` | closed as `failed` |
+| `killed`, `cancelled` | closed as `cancelled` |
+| `created`, `running` | stays `running` |
+| `orphaned`, or no such session | not closed; reported as `unknown` |
+
+The call is closed by whichever of these ends the session: the daemon
+recording a daemon-hosted session's exit, `POST /api/v1/sessions/:id/kill`,
+`POST /api/v1/sessions/:id/complete`, or `coven run` finishing its own run. A
+session that ended before its launch recorded the call is closed as the call
+is recorded.
+
+`orphaned` is deliberately not final. A late exit still overwrites it with the
+harness's real result, and daemon startup marks every `running` row
+`orphaned`, including a `coven run` that is still working. Closing the call on
+`orphaned` would record a failure for work that then succeeds, and a closed
+call is never rewritten. If the session later ends, its call is closed with
+that outcome.
+
+### `artifact`
+
+`artifact` is the text the harness last reported as its reply. A `result`
+frame ends a turn: that turn's reply is the frame's `result`, or else the
+text of the turn's newest top-level `assistant` frame (a frame with
+`parent_tool_use_id` set belongs to a subagent and is skipped). The artifact
+is the reply of the last turn, or the assistant text of a turn that was still
+in progress. A last turn that reported no text leaves the call without an
+`artifact`; an earlier turn's reply is never used for it. A harness that
+prints plain text reports no assistant text either.
+
+For a daemon-hosted session the reply is read from the newest stored output,
+at most 256 events and 2 MiB; `coven run` takes it from the frames it relays.
+Either way it passes the same privacy redaction as stored session output
+before it is written.
+
+`artifact` holds at most 16,384 UTF-8 bytes. Longer text is cut on a character
+boundary and `artifactTruncated` is `true`. The full reply stays in the
+session's events.
+
+### What a read reports
+
+Reading never writes. A record the ledger still says is `running` is checked
+against its callee session on every read:
+
+- the session ended: the call reports that outcome, with
+  `statusSource: "session"`. `endedAt` is the time of the session's exit
+  event when that is its newest event, and otherwise the session's
+  `updated_at`. For an archived session with no exit event `endedAt` is
+  absent, because archiving rewrites `updated_at`;
+- the session is `orphaned` or is not in the store: the call reports
+  `unknown`, with `statusSource: "session"` and no `endedAt`. It never
+  reports success;
+- the session is `created` or `running`, or the record names no session: the
+  call is reported as recorded.
+
+This covers records written before calls were closed, and a launcher that was
+killed before it could close its call. The file on disk is left as it is;
+there is no command that rewrites old records.
+
+### Recording a call from `coven run`
+
+`coven run <harness> --familiar <callee> --caller-familiar <caller> [--parent-session <id>]`
+records a call once the session is live and closes it when the run ends.
+`--parent-session` names the caller's own Coven session and is stored as
+`parentSessionId`.
+
+With `--stream-json`, exactly one `coven_call` event is emitted after the
+session is live and before any harness output:
+
+```json
+{"type":"coven_call","call_id":"0c0f5a3e-…","session_id":"5f0c7f4e-…","caller_familiar_id":"cody","callee_familiar_id":"sage","parent_session_id":null}
+```
+
+Without `--stream-json`, the id is printed as `  call:    <id>` beside the
+session. A client can detect support by `coven run --help` listing
+`--caller-familiar`.
+
+Each refusal exits non-zero and ends its stderr message with the code in
+parentheses. All but the last are decided before a session exists and write
+nothing to stdout:
+
+| Code | Refused because |
+|---|---|
+| `caller_familiar_requires_familiar` | `--caller-familiar` was given without `--familiar`. |
+| `caller_familiar_is_callee` | The caller and the callee are the same familiar. |
+| `unknown_caller_familiar` | The caller is not declared in `familiars.toml`. |
+| `unknown_familiar` | The callee is not declared in `familiars.toml`. |
+| `unknown_parent_session` | `--parent-session` names no session in the local store. |
+| `parent_session_familiar_mismatch` | The parent session belongs to a familiar other than the caller. |
+| `call_record_failed` | The ledger could not be written or the call could not be announced. The session already exists: it is marked `failed`, the harness is not started, and a stream that has begun ends with an error `result` event. |
+
+`--parent-session` without `--caller-familiar`, and `--caller-familiar` with
+`--detach`, are usage errors.
+
+A run that stops on an error after its call was recorded, for example
+because its stdout was closed, ends its session and its call as `failed`.
+
 ## Main session (`v1`)
 
 Home — the single persistent chat on mobile and desktop — never carries a

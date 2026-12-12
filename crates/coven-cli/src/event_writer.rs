@@ -701,6 +701,19 @@ fn run_worker(
                 health.transactions += 1;
                 health.committed_events += committed as u64;
                 drop(health);
+                // After the commit, so the call never closes on an exit that
+                // was rolled back, and before the caller of `record_exit`
+                // resumes, so it reads a closed call.
+                for item in &batch {
+                    if let PendingEvent::Exit { session_id, .. } = &item.event {
+                        crate::coven_calls::settle_session_or_warn(
+                            &coven_home,
+                            &conn,
+                            session_id,
+                            None,
+                        );
+                    }
+                }
                 complete(&batch, Ok(()));
             }
             Err(error) => {
@@ -1468,6 +1481,68 @@ mod tests {
         complete(&queued, Ok(()));
         critical.join().expect("critical producer panicked")?;
         assert!(!lock_queue(&shared).closing_sessions.contains("s-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_exit_closes_the_sessions_coven_call_with_its_final_reply() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let call_id =
+            crate::coven_calls::emit_running(home.path(), "nova", "sage", "Research", Some("s-1"))?;
+        let writer = EventWriter::start(home.path().to_path_buf())?;
+        let reply = json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "Found it." }] },
+        });
+        assert!(writer.record_output("s-1", format!("{reply}\n"))?);
+
+        writer.record_exit(
+            "s-1",
+            PtyRunResult {
+                status: "completed",
+                exit_code: Some(0),
+            },
+        )?;
+
+        let call = crate::coven_calls::load_calls(home.path())?
+            .into_iter()
+            .find(|call| call.id == call_id)
+            .expect("call is in the ledger");
+        let ended = store::get_session(&conn, "s-1")?
+            .expect("session")
+            .updated_at;
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.ended_at.as_deref(), Some(ended.as_str()));
+        assert_eq!(call.artifact.as_deref(), Some("Found it."));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_exit_closes_the_sessions_coven_call_as_failed() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let call_id =
+            crate::coven_calls::emit_running(home.path(), "nova", "sage", "Research", Some("s-1"))?;
+        let writer = EventWriter::start(home.path().to_path_buf())?;
+
+        writer.record_exit(
+            "s-1",
+            PtyRunResult {
+                status: "failed",
+                exit_code: Some(2),
+            },
+        )?;
+
+        let call = crate::coven_calls::load_calls(home.path())?
+            .into_iter()
+            .find(|call| call.id == call_id)
+            .expect("call is in the ledger");
+        assert_eq!(call.status, "failed");
+        assert!(call.ended_at.is_some());
+        assert_eq!(call.artifact, None);
         Ok(())
     }
 

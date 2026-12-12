@@ -373,6 +373,33 @@ struct ChatWorkspaceArgs {
     chat_input_directory: Option<PathBuf>,
 }
 
+/// The familiar a run is for and, when the run is a delegated call, who made
+/// it. One boxed group: `Command::Run` is already the largest variant, and
+/// three more strings inline would put it past clippy's size bound.
+#[derive(clap::Args, Debug)]
+struct RunFamiliars {
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Familiar id to inject as identity context (e.g. charm). The identity preamble is injected via each harness's preferred mechanism (--system-prompt flag or prompt prefix)."
+    )]
+    familiar: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "detach",
+        help = "Record this run in the Coven Calls ledger as a call from this familiar to --familiar. Coven records the call and closes it when the run ends; it does not decide who may call whom. With --stream-json, one `coven_call` event carries the call id."
+    )]
+    caller_familiar: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "caller_familiar",
+        help = "The caller's own Coven session, recorded on the call (requires --caller-familiar)"
+    )]
+    parent_session: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
@@ -528,12 +555,8 @@ enum Command {
         visibility: Option<String>,
         #[arg(long, help = "Archive the session after the run completes")]
         archive: bool,
-        #[arg(
-            long,
-            value_name = "ID",
-            help = "Familiar id to inject as identity context (e.g. charm). The identity preamble is injected via each harness's preferred mechanism (--system-prompt flag or prompt prefix)."
-        )]
-        familiar: Option<String>,
+        #[command(flatten)]
+        familiars: Box<RunFamiliars>,
         #[arg(
             long,
             value_name = "FILE",
@@ -860,6 +883,20 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
     Calls {
         #[arg(help = "Call id for a detail view (omit to list all calls)")]
         id: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "id",
+            help = "List only the call whose callee session is this id"
+        )]
+        session: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "id",
+            help = "List only calls this familiar made or received"
+        )]
+        familiar: Option<String>,
         #[arg(long, help = "Print calls as JSON (machine-readable)")]
         json: bool,
     },
@@ -2406,7 +2443,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             labels,
             visibility,
             archive,
-            familiar,
+            familiars,
             context_admission,
             model,
             think,
@@ -2428,7 +2465,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             labels,
             visibility.as_deref(),
             archive,
-            familiar.as_deref(),
+            familiars.familiar.as_deref(),
+            familiars.caller_familiar.as_deref(),
+            familiars.parent_session.as_deref(),
             model.as_deref(),
             think,
             speed.as_deref(),
@@ -2652,7 +2691,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             None => observe::run_memory(json),
         },
         Some(Command::Research { json }) => observe::run_research(json),
-        Some(Command::Calls { id, json }) => observe::run_calls(id.as_deref(), json),
+        Some(Command::Calls {
+            id,
+            session,
+            familiar,
+            json,
+        }) => observe::run_calls(id.as_deref(), session.as_deref(), familiar.as_deref(), json),
         Some(Command::Hub { command }) => match command {
             HubCommand::Status { json } => observe::run_hub_status(json),
             HubCommand::Nodes { id, json } => observe::run_hub_nodes(id.as_deref(), json),
@@ -5954,6 +5998,8 @@ fn run_session(
     visibility: Option<&str>,
     archive: bool,
     familiar_id: Option<&str>,
+    caller_familiar: Option<&str>,
+    parent_session: Option<&str>,
     model: Option<&str>,
     think: bool,
     speed: Option<&str>,
@@ -6068,8 +6114,26 @@ fn run_session(
     // via that flag in build_harness_command_with_conversation; the prompt stays
     // clean. For harnesses without one (Codex), we prepend a bracketed identity
     // preamble to the prompt here so the integration layer remains harness-agnostic.
-    let familiar_ctx = session_launch::resolve_familiar(&coven_home, familiar_id)
-        .map_err(session_launch::FamiliarError::into_error)?;
+    let familiar_ctx = session_launch::resolve_familiar(&coven_home, familiar_id).map_err(
+        |error| match error {
+            // A recorded call names its refusals by stable code.
+            session_launch::FamiliarError::Unknown { error, .. } if caller_familiar.is_some() => {
+                coven_calls::rejection::error(
+                    coven_calls::rejection::UNKNOWN_FAMILIAR,
+                    format!("{error:#}"),
+                )
+            }
+            error => error.into_error(),
+        },
+    )?;
+    // Checked before the session row exists: a refused call starts nothing.
+    let run_call = coven_calls::check_run_call(
+        &coven_home,
+        &conn,
+        familiar_ctx.as_ref().map(|familiar| familiar.id.as_str()),
+        caller_familiar,
+        parent_session,
+    )?;
     let spec = Some(&selected_harness);
 
     // Resolve the requested model. Cave sends a provider-qualified id; the
@@ -6358,6 +6422,76 @@ fn run_session(
 
     activate_direct_launch_with_runner(&conn, &record.id, || Ok(()))?;
 
+    // Record the call once the session is live, and before the harness can
+    // produce anything. A call that cannot be recorded or announced does not
+    // run: the caller asked for a record it can follow.
+    let recorded_call = match &run_call {
+        None => false,
+        Some(call) => {
+            let announced = coven_calls::emit_running_from(
+                &coven_home,
+                &call.caller_familiar_id,
+                &call.callee_familiar_id,
+                &prompt,
+                Some(record.id.as_str()),
+                call.parent_session_id.as_deref(),
+            )
+            .and_then(|call_id| {
+                if stream_json {
+                    emit_stream_event(&stream_json::Event::CovenCall(stream_json::CovenCall {
+                        call_id,
+                        session_id: record.id.clone(),
+                        caller_familiar_id: call.caller_familiar_id.clone(),
+                        callee_familiar_id: call.callee_familiar_id.clone(),
+                        parent_session_id: call.parent_session_id.clone(),
+                    }))
+                } else {
+                    println!("  call:    {call_id}");
+                    Ok(())
+                }
+            });
+            if let Err(error) = announced {
+                store::update_session_status(
+                    &conn,
+                    &record.id,
+                    FAILED_SESSION_STATUS,
+                    None,
+                    &current_timestamp(),
+                )?;
+                coven_calls::settle_session_or_warn(&coven_home, &conn, &record.id, None);
+                let error = coven_calls::rejection::error(
+                    coven_calls::rejection::RECORD_FAILED,
+                    format!("the Coven Call could not be recorded; the harness was not started: {error:#}"),
+                );
+                // The stream has begun, so it ends like every failed run.
+                if stream_json {
+                    emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
+                        subtype: "error_during_execution".into(),
+                        duration_ms: stream_started.elapsed().as_millis() as u64,
+                        is_error: true,
+                        num_turns: 1,
+                        session_id: record.id.clone(),
+                        harness_session_id: None,
+                        error: Some(format!("{error:#}")),
+                        usage: None,
+                    }))?;
+                }
+                return Err(error);
+            }
+            true
+        }
+    };
+    // From here the run owns an open call. Each place that gives the session
+    // its final status closes it; an error return that reaches none of them
+    // ends the session and the call as failed when this is dropped.
+    let open_call =
+        recorded_call.then(|| coven_calls::OpenRunCall::new(&coven_home, &conn, &record.id));
+    let settle_call = |reply: Option<&str>| {
+        if let Some(call) = &open_call {
+            call.settle(reply);
+        }
+    };
+
     // Native stream-json harnesses pipe their JSONL events through ours between
     // the init/result frames we already emit. Codex's declared non-stream
     // JSONL protocol is one-shot and is bridged below after command
@@ -6371,6 +6505,12 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
+        // This path stores no output events, so a recorded call takes its
+        // result from the frames as they pass.
+        let reply = coven_calls::TappedReply::default();
+        if recorded_call {
+            handle = Box::new(reply.tap(handle));
+        }
         let stream_conversation_hint =
             if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
                 harness::ConversationHint::Init {
@@ -6463,6 +6603,9 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                // Before the terminal event: recording it closes a call that
+                // is still open, and it has no reply to give.
+                settle_call(reply.take().as_deref());
                 let failure =
                     pty_runner::native_failure_text(&format!("{error:#}"), &privacy_config);
                 let persistence =
@@ -6558,6 +6701,9 @@ fn run_session(
         )?;
         // Persist independently of stdout delivery. A disconnected client
         // must not erase terminal evidence from the session ledger.
+        // Before the terminal event: recording it closes a call that is
+        // still open, and it has no reply to give.
+        settle_call(reply.take().as_deref());
         let persistence = persist_terminal(status, Some(exit_code), failure.clone());
         let terminal = stream_json::RunResult {
             subtype: if is_error {
@@ -6671,6 +6817,7 @@ fn run_session(
                 None,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             if stream_json {
                 emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
                     subtype: "error_during_execution".into(),
@@ -6689,7 +6836,12 @@ fn run_session(
     apply_maintenance_participant(&mut command, maintenance_writer.as_ref())?;
     if stream_json && selected_harness.id == "codex" {
         let output_session_id = record.id.clone();
+        // This bridge stores no output events, so the call's result is the
+        // last message handed to it here.
+        let reply = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let last_reply = std::rc::Rc::clone(&reply);
         let outcome = pty_runner::stream_codex_json(&command, move |text| {
+            *last_reply.borrow_mut() = Some(text.to_string());
             emit_stream_event(&stream_json::Event::Assistant(
                 stream_json::AssistantMessage {
                     message: stream_json::MessageBody {
@@ -6713,6 +6865,7 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                settle_call(reply.borrow().as_deref());
                 emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
                     subtype: "error_during_execution".into(),
                     duration_ms: stream_started.elapsed().as_millis() as u64,
@@ -6749,6 +6902,7 @@ fn run_session(
             outcome.process.exit_code,
             &current_timestamp(),
         )?;
+        settle_call(reply.borrow().as_deref());
         emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
             subtype: if is_error {
                 "error_during_execution".into()
@@ -6793,6 +6947,7 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                settle_call(None);
                 return Err(error).context("failed to start attached session event writer");
             }
         })
@@ -6867,6 +7022,7 @@ fn run_session(
                 result.exit_code,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             exit_event?;
             if stream_json {
                 let is_error = result.exit_code.is_some_and(|c| c != 0);
@@ -6917,6 +7073,7 @@ fn run_session(
                 None,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             if let Err(persistence_error) = exit_event {
                 return Err(persistence_error).context(format!(
                     "failed to persist terminal event after attached run error: {error:#}"
@@ -7431,11 +7588,33 @@ mod tests {
             Some(Command::Research { json: false })
         ));
         match Cli::parse_from(["coven", "calls", "call-1", "--json"]).command {
-            Some(Command::Calls { id, json }) => {
+            Some(Command::Calls { id, json, .. }) => {
                 assert_eq!(id.as_deref(), Some("call-1"));
                 assert!(json);
             }
             other => panic!("expected calls command, got {other:?}"),
+        }
+        match Cli::parse_from(["coven", "calls", "--session", "s-1", "--familiar", "sage"]).command
+        {
+            Some(Command::Calls {
+                id,
+                session,
+                familiar,
+                json,
+            }) => {
+                assert_eq!(id, None);
+                assert_eq!(session.as_deref(), Some("s-1"));
+                assert_eq!(familiar.as_deref(), Some("sage"));
+                assert!(!json);
+            }
+            other => panic!("expected calls command, got {other:?}"),
+        }
+        // A filter narrows the list; it has no meaning beside one call id.
+        for filter in ["--session", "--familiar"] {
+            assert!(
+                Cli::try_parse_from(["coven", "calls", "call-1", filter, "x"]).is_err(),
+                "`coven calls <id> {filter}` must be refused"
+            );
         }
         assert!(matches!(
             Cli::parse_from(["coven", "doctor"]).command,
