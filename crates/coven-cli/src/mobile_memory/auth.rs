@@ -648,8 +648,10 @@ mod tests {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
 
-        let nonce_a: [u8; 32] = rand::random();
-        let nonce_b: [u8; 32] = rand::random();
+        let mut nonce_a: [u8; 32] = rand::random();
+        nonce_a[31] |= 1;
+        let mut nonce_b = nonce_a;
+        nonce_b[0] ^= 1;
 
         auth.insert_nonce(id, nonce_a, 100, 100).unwrap();
         {
