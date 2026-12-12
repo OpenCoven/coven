@@ -387,6 +387,54 @@ impl Drop for BackgroundCleanup<'_> {
     }
 }
 
+fn assert_background_guidance(home: &Path, message: &str) {
+    for expected in [
+        "mobile gateway configuration",
+        "mobile/gateway.json",
+        "non-zero",
+        "coven daemon restart",
+    ] {
+        // Capture only on failure, before the stop command can change the log.
+        // A record seen here may have arrived after the CLI stopped waiting.
+        assert!(
+            message.contains(expected),
+            "missing {expected}: {message}\nbefore background cleanup:\n{}",
+            daemon_startup_diagnostics::capture_startup_checkpoints(home)
+        );
+    }
+    assert!(!message.contains("192.168.1.10"), "{message}");
+}
+
+#[test]
+fn missing_background_guidance_preserves_only_filtered_startup_evidence() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("daemon-recovery.log"),
+        format!(
+            "[fixture] startup_checkpoint phase=daemon-store-end elapsed_ms=42\n[fixture] private-marker\n[fixture] startup_failure pid=123 attempt={} code=mobile-configuration\n",
+            "a".repeat(64)
+        ),
+    )?;
+    let panic = std::panic::catch_unwind(|| {
+        assert_background_guidance(home.path(), "connection reset by peer");
+    })
+    .expect_err("a missing diagnostic must still fail");
+    let report = panic.downcast::<String>().expect("formatted panic");
+    assert!(report.contains("connection reset by peer"), "{report}");
+    assert!(
+        report.contains("phase=daemon-store-end elapsed_ms=42"),
+        "{report}"
+    );
+    assert!(
+        report.contains("startup_failure code=mobile-configuration"),
+        "{report}"
+    );
+    for private in ["private-marker", "pid=", "attempt="] {
+        assert!(!report.contains(private), "{report}");
+    }
+    Ok(())
+}
+
 fn exercise_background_failure(action: &str) -> Result<()> {
     let base = if cfg!(unix) {
         PathBuf::from("/tmp")
@@ -424,15 +472,7 @@ fn exercise_background_failure(action: &str) -> Result<()> {
     assert!(!exit.success(), "invalid enabled gateway must fail startup");
     assert_eq!(fs::read(&config)?, original);
     let message = read_bounded(&stderr)?;
-    for expected in [
-        "mobile gateway configuration",
-        "mobile/gateway.json",
-        "non-zero",
-        "coven daemon restart",
-    ] {
-        assert!(message.contains(expected), "missing {expected}: {message}");
-    }
-    assert!(!message.contains("192.168.1.10"), "{message}");
+    assert_background_guidance(&home, &message);
     // The failure is reported only once the startup store is closed, so the
     // corrected start below cannot meet this daemon still closing it.
     let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
