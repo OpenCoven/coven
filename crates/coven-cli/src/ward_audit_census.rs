@@ -422,6 +422,15 @@ pub(crate) fn exclude_observed_artifacts(
     Ok(())
 }
 
+/// The bounded filename inventory of every proposal, or `None` when an
+/// unattributed entry means the inventory cannot establish absence.
+pub(crate) fn observe_all_window_artifacts(
+    home: &Path,
+) -> Result<Option<BTreeMap<Uuid, Artifacts>>> {
+    let (observed, unattributed) = observe_artifacts(home)?;
+    Ok((unattributed == 0).then_some(observed))
+}
+
 /// The bounded filename inventory for one proposal, or `None` when an
 /// unattributed entry means the inventory cannot establish absence.
 pub(crate) fn observe_window_artifacts(home: &Path, proposal: Uuid) -> Result<Option<Artifacts>> {
