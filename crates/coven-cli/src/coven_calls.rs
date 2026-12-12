@@ -665,13 +665,17 @@ fn lock_ledger(coven_home: &Path) -> Result<LedgerLock> {
 fn final_assistant_text(conn: &rusqlite::Connection, session_id: &str) -> Result<Option<String>> {
     // Identities and sizes only; payloads load one row at a time below.
     let mut statement = conn.prepare(
-        "SELECT rowid, octet_length(payload_json) FROM events
-         WHERE session_id = ?1 AND kind = 'output' ORDER BY rowid DESC",
+        "SELECT rowid, octet_length(payload_json), kind FROM events
+         WHERE session_id = ?1 AND kind IN ('output', 'output_truncated') ORDER BY rowid DESC",
     )?;
     let mut rows = statement.query([session_id])?;
     let mut window = Vec::new();
     let mut bytes = ARTIFACT_SCAN_MAX_BYTES;
     while let Some(row) = rows.next()? {
+        // Nothing before the newest gap can establish the final reply.
+        if row.get::<_, String>(2)? == "output_truncated" {
+            break;
+        }
         let size = u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default();
         if window.len() == ARTIFACT_SCAN_MAX_EVENTS || size > bytes {
             break;
