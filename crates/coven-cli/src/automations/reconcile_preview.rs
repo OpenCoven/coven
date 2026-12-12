@@ -25,6 +25,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::contract::runtime_terminal_evidence::RuntimeTerminalEvidenceVerifier;
+use super::ed25519_trust::{Ed25519TerminalEvidenceVerifier, TrustedKeys};
 use super::recovery::{decide, recovery_inputs, EvidenceDetermination, MAX_ATTEMPT_NUMBER};
 use super::runner::{read_runtime_authority_evidence, EvidenceHold, EvidenceReading};
 use crate::timestamp::Rfc3339;
@@ -74,7 +75,7 @@ pub(crate) fn preview(
     preview_with_key_loader(conn, run_id, now, observer_keys)
 }
 
-fn observer_keys(conn: &Connection) -> Result<super::ed25519_trust::TrustedKeys, String> {
+fn observer_keys(conn: &Connection) -> Result<TrustedKeys, String> {
     super::authority_keys::trusted_keys(
         conn,
         super::authority_keys::AuthorityKeyRole::TerminalObserver,
@@ -86,40 +87,52 @@ fn preview_with_key_loader(
     conn: &Connection,
     run_id: &str,
     now: DateTime<Utc>,
-    load_keys: impl FnOnce(&Connection) -> Result<super::ed25519_trust::TrustedKeys, String>,
+    load_keys: impl FnOnce(&Connection) -> Result<TrustedKeys, String>,
 ) -> Result<Lookup, String> {
-    let authority_bound: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM automation_runs
+    // Pin the profile, observer keys and evidence to the same snapshot.
+    // A rotation between the key and evidence reads must not mix generations.
+    with_snapshot(conn, |snapshot| {
+        let authority_bound: bool = snapshot
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM automation_runs
                             WHERE id = ?1 AND authority_profile IS NOT NULL)",
-            [run_id],
-            |row| row.get(0),
+                [run_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("failed to read the run's authority profile: {error}"))?;
+        let keys = if authority_bound {
+            load_keys(snapshot)?
+        } else {
+            TrustedKeys::default()
+        };
+        preview_in(
+            snapshot,
+            run_id,
+            &Ed25519TerminalEvidenceVerifier(&keys),
+            now,
         )
-        .map_err(|error| format!("failed to read the run's authority profile: {error}"))?;
-    let keys = if authority_bound {
-        load_keys(conn)?
-    } else {
-        super::ed25519_trust::TrustedKeys::default()
-    };
-    preview_with(
-        conn,
-        run_id,
-        &super::ed25519_trust::Ed25519TerminalEvidenceVerifier(&keys),
-        now,
-    )
+    })
 }
 
-/// Previews `run_id` at `now` inside one read snapshot, which it rolls back.
+/// Use a fixture verifier with the same snapshot boundary as production.
+#[cfg(test)]
 pub(crate) fn preview_with(
     conn: &Connection,
     run_id: &str,
     verifier: &dyn RuntimeTerminalEvidenceVerifier,
     now: DateTime<Utc>,
 ) -> Result<Lookup, String> {
+    with_snapshot(conn, |snapshot| preview_in(snapshot, run_id, verifier, now))
+}
+
+fn with_snapshot(
+    conn: &Connection,
+    read: impl FnOnce(&Connection) -> Result<Lookup, String>,
+) -> Result<Lookup, String> {
     let snapshot = conn
         .unchecked_transaction()
         .map_err(|error| format!("failed to begin the reconcile preview: {error}"))?;
-    let lookup = preview_in(&snapshot, run_id, verifier, now);
+    let lookup = read(&snapshot);
     snapshot
         .rollback()
         .map_err(|error| format!("failed to end the reconcile preview: {error}"))?;
