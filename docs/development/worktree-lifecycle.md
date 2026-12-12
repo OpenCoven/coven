@@ -6,7 +6,7 @@ source_adjacent_reason: "Defines the repository task allocator and shared checko
 
 # Task worktree lifecycle
 
-Run `python3 scripts/task-worktree.py inventory` at session start and after delivery. Fetch origin before making a decision based on remote counts. The budget is 12 linked task worktrees, 36 local branches excluding `main`, and 48 origin branches excluding `main` and symbolic `HEAD`. Detached, locked and missing worktree registrations count because they still need an explicit disposition. These are repository coordination limits, not a runtime authority policy.
+Run `python3 scripts/task-worktree.py inventory` at session start and after delivery. Fetch origin before making a decision based on remote counts. The budget is 16 linked task worktrees, 36 local branches excluding `main`, and 48 origin branches excluding `main` and symbolic `HEAD`. Detached, locked and missing worktree registrations count because they still need an explicit disposition. These are repository coordination limits, not a runtime authority policy.
 
 The inventory also reports `stray remote refs`: remote-tracking refs under `refs/remotes/<namespace>/` whose namespace is neither `origin` nor a configured remote, meaning one with a `remote.<name>.url`. Their limit is 0. A default fetch or prune of a configured remote does not reconcile them, so they accumulate unseen and crowd every branch picker. A custom refspec that maps a configured remote into another namespace still produces stray refs. A configured non-origin remote such as `upstream` is not stray, and its refs do not count toward the origin budget. `check` and `create` refuse while any stray ref exists; existing work and `publish` are unaffected.
 
