@@ -647,7 +647,15 @@ mod tests {
     fn replay_cache_never_evicts_live_operations_to_admit_more() {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
-        auth.insert_nonce(id, [7; 32], 100, 100).unwrap();
+        let mut replayed_nonce = [0u8; 32];
+        let replayed_seed = *Uuid::new_v4().as_bytes();
+        replayed_nonce[..16].copy_from_slice(&replayed_seed);
+        replayed_nonce[16..].copy_from_slice(&replayed_seed);
+        let mut rate_limited_nonce = [0u8; 32];
+        let rate_limited_seed = *Uuid::new_v4().as_bytes();
+        rate_limited_nonce[..16].copy_from_slice(&rate_limited_seed);
+        rate_limited_nonce[16..].copy_from_slice(&rate_limited_seed);
+        auth.insert_nonce(id, replayed_nonce, 100, 100).unwrap();
         {
             let mut cache = auth.replay.lock().unwrap();
             cache
@@ -660,17 +668,17 @@ mod tests {
             assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
         }
         assert_eq!(
-            auth.insert_nonce(id, [255; 32], 100, 100),
+            auth.insert_nonce(id, rate_limited_nonce, 100, 100),
             Err(MobileAuthError::RateLimited)
         );
         assert_eq!(
-            auth.insert_nonce(id, [7; 32], 100, 100),
+            auth.insert_nonce(id, replayed_nonce, 100, 100),
             Err(MobileAuthError::RequestReplayed)
         );
-        auth.insert_nonce(id, [255; 32], 401, 401).unwrap();
+        auth.insert_nonce(id, rate_limited_nonce, 401, 401).unwrap();
         assert_eq!(auth.replay.lock().unwrap().entries.len(), 1);
         assert_eq!(
-            auth.insert_nonce(id, [7; 32], 100, 100),
+            auth.insert_nonce(id, replayed_nonce, 100, 100),
             Err(MobileAuthError::RequestExpired)
         );
     }
@@ -679,14 +687,22 @@ mod tests {
     fn out_of_order_clock_samples_keep_valid_requests_usable() {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
-        auth.insert_nonce(id, [1; 32], 101, 101).unwrap();
-        auth.insert_nonce(id, [2; 32], 100, 100).unwrap();
+        let mut first_nonce = [0u8; 32];
+        let first_seed = *Uuid::new_v4().as_bytes();
+        first_nonce[..16].copy_from_slice(&first_seed);
+        first_nonce[16..].copy_from_slice(&first_seed);
+        let mut second_nonce = [0u8; 32];
+        let second_seed = *Uuid::new_v4().as_bytes();
+        second_nonce[..16].copy_from_slice(&second_seed);
+        second_nonce[16..].copy_from_slice(&second_seed);
+        auth.insert_nonce(id, first_nonce, 101, 101).unwrap();
+        auth.insert_nonce(id, second_nonce, 100, 100).unwrap();
         assert_eq!(
-            auth.insert_nonce(id, [1; 32], 100, 101),
+            auth.insert_nonce(id, first_nonce, 100, 101),
             Err(MobileAuthError::RequestReplayed)
         );
         // A nonce is device-scoped, not a reason to reject another paired device.
-        auth.insert_nonce(Uuid::new_v4(), [1; 32], 101, 101)
+        auth.insert_nonce(Uuid::new_v4(), first_nonce, 101, 101)
             .unwrap();
     }
 
