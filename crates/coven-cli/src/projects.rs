@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use uuid::Uuid;
 
 mod checkout;
+#[cfg(all(test, unix))]
+mod spawn_tests;
 #[cfg(test)]
 mod tests;
 
