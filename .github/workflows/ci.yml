@@ -126,6 +126,7 @@ jobs:
       - run: python3 scripts/check-reliability-scorecard.py
       - run: python3 scripts/check-workflows-test.py
       - run: python3 scripts/check-ci-workflow-test.py
+      - run: python3 scripts/cancel-dissolved-merge-groups-test.py
       - run: python3 scripts/install-native-link-dependencies-test.py
       - run: python3 scripts/bootstrap-contract/runner-test.py
       - run: python3 scripts/cloud/config-test.py
@@ -249,7 +250,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
@@ -282,7 +283,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Keep build outputs outside the audited source
         run: echo "CARGO_TARGET_DIR=${{ runner.temp }}/coven-target" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -336,7 +337,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Keep build outputs outside the audited source
         run: echo "CARGO_TARGET_DIR=${{ runner.temp }}/coven-target" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -380,7 +381,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Keep build outputs outside the source
         run: echo "CARGO_TARGET_DIR=${{ runner.temp }}/coven-target" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -403,10 +404,16 @@ jobs:
       - name: Exercise real-daemon Threads journeys
         run: cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock --test threads_identity_invariants --test threads_protected_intake --test threads_terminal_recovery --no-fail-fast
 
+  # The Windows Rust legs run in the merge queue and on main, not on pull
+  # requests. On 2026-12-06 they used about 1,000 runner minutes on pull
+  # requests alone while the organization sat at its concurrent-job ceiling,
+  # and every queue entry already reruns them on the exact commit that lands.
+  # `PR gate` requires all three whenever Rust changed outside a pull request,
+  # so a skipped Windows leg cannot admit a merge.
   rust-test-windows:
     name: Rust tests (Windows, ${{ matrix.shard }})
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     # Keep the two build profiles in separate required jobs so feature
     # evidence cannot be cancelled after the workspace consumes its budget.
@@ -440,7 +447,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       # `threads_e2e` is the only producer of Threads daemon evidence, and it no
@@ -464,14 +471,14 @@ jobs:
   relay-test-windows:
     name: Relay tests (Windows)
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     # Separate package coverage preserves the real idle-expiry contract without
     # competing with workspace compilation and CLI integrations for one budget.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -488,12 +495,12 @@ jobs:
   threads-test-windows:
     name: Threads daemon tests (Windows)
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' }}
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - name: Configure Threads evidence directory
@@ -557,7 +564,7 @@ jobs:
             test-args: '--skip automations:: --skip api::tests::threads'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -588,7 +595,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -623,7 +630,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -648,7 +655,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy
@@ -676,7 +683,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: clippy
@@ -716,7 +723,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -844,11 +851,60 @@ jobs:
       - run: pnpm test
         working-directory: packages/openclaw-coven
 
+  # Pull requests smoke the Linux package only. The Windows and Intel rows run
+  # in `npm-onboarding-queue` on the commit that lands, and all four targets
+  # run again on main. In the two days to 2026-12-06 the Windows and Intel rows
+  # used 859 of the 1,042 pull-request minutes this smoke cost, the Intel row
+  # on one of only five macOS runners the organization can use at once. In
+  # those runs the Windows row never failed and the Intel row failed once.
+  # `PR gate` requires the queue job whenever packaging changed outside a pull
+  # request, so a skipped row cannot admit a merge.
   npm-onboarding-pr:
     name: npm onboarding smoke (${{ matrix.npm-target }})
     needs: changes
-    if: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.changes.outputs.npm_packaging == 'true' }}
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.npm_packaging == 'true' }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      COVEN_NPM_DRY_RUN_VERSION: 999.0.0
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            npm-target: linux-x64
+            rust-target: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.rust-target }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-npm-
+      - name: Install native link dependencies
+        run: bash scripts/install-native-link-dependencies.sh
+      - run: cargo build --release --package coven-cli --target ${{ matrix.rust-target }}
+      - run: node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan
+
+  npm-onboarding-queue:
+    name: npm onboarding smoke (${{ matrix.npm-target }})
+    needs: changes
+    if: ${{ github.event_name == 'merge_group' && needs.changes.outputs.npm_packaging == 'true' }}
+    runs-on: ${{ matrix.os }}
+    # Every row builds the queue commit, which is the commit that lands.
     # A cold Intel optimized CLI build took 28m04s in queue 42802835255,
     # leaving the 30m job unable to finish the required AFS helper and npm
     # checks. Its 45m outer hang guard leaves about 15m beyond that observed
@@ -875,13 +931,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Intel qualifies the PR head. Other PR rows keep testing the merge ref.
-          ref: ${{ matrix.npm-target == 'macos-x64' && github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.rust-target }}
@@ -902,7 +956,7 @@ jobs:
       - name: Confirm Intel source and native toolchain
         if: matrix.npm-target == 'macos-x64'
         env:
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
           test "$(uname -sm)" = "Darwin x86_64"
@@ -951,7 +1005,7 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           targets: ${{ matrix.rust-target }}
@@ -1003,7 +1057,7 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1079,6 +1133,30 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # The queue deletes a group's branch when it removes or rebuilds the entry,
+  # but the group's CI run keeps its runners until it finishes (#1924). Each
+  # new group cancels the runs whose group no longer exists. This job is not
+  # part of `PR gate`: it is cleanup and cannot admit or refuse a merge.
+  dissolved-merge-groups:
+    name: Cancel dissolved merge groups
+    if: ${{ github.event_name == 'merge_group' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/cancel-dissolved-merge-groups.py
+          sparse-checkout-cone-mode: false
+      - name: Cancel CI runs for merge groups that no longer exist
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/cancel-dissolved-merge-groups.py --repository "$GITHUB_REPOSITORY" --current-run "$GITHUB_RUN_ID"
+
   pr-gate:
     name: PR gate
     # Keep the branch-protection context stable while also producing an
@@ -1108,6 +1186,7 @@ jobs:
       - channels
       - openclaw-bridge
       - npm-onboarding-pr
+      - npm-onboarding-queue
       - npm-onboarding-main
       - engine-contract
       - cargo-deny
@@ -1130,10 +1209,15 @@ jobs:
           required_jobs = ["changes", "policy-guard", "automations-protocol-bundle", "automations-authority-profile-bundle"]
           if jobs["changes"]["outputs"].get("rust") == "true":
               required_jobs.extend(["native-audit-linux", "rust-test-linux"])
+              if os.environ["GITHUB_EVENT_NAME"] != "pull_request":
+                  required_jobs.extend(["rust-test-windows", "relay-test-windows", "threads-test-windows"])
           if os.environ["GITHUB_EVENT_NAME"] == "push":
               required_jobs.append("npm-onboarding-main")
           elif jobs["changes"]["outputs"].get("npm_packaging") == "true":
-              required_jobs.append("npm-onboarding-pr")
+              if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+                  required_jobs.append("npm-onboarding-pr")
+              else:
+                  required_jobs.append("npm-onboarding-queue")
           for required in required_jobs:
               if jobs[required]["result"] != "success":
                   bad[required] = jobs[required]["result"]

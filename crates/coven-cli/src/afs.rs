@@ -1187,7 +1187,7 @@ fn worktree_slug(branch: &str) -> String {
 }
 
 fn git_branch_exists(project_root: &Path, branch: &str) -> bool {
-    std::process::Command::new("git")
+    crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(project_root)
         .args(["rev-parse", "--verify", "--quiet"])
@@ -1207,7 +1207,7 @@ fn materialize(
     request: &CommitRequest,
 ) -> AfsResult<String> {
     let base = binding.base_commit.clone().unwrap_or_default();
-    let add = std::process::Command::new("git")
+    let add = crate::pty_runner::sealed_command("git")
         // Repository configuration and hook files are untrusted. Git's
         // documented /dev/null hooks path disables every hook, including
         // post-checkout, without relying on individual --no-verify flags.
@@ -1229,7 +1229,7 @@ fn materialize(
 
     apply_plan(worktree_path, plan)?;
 
-    let stage = std::process::Command::new("git")
+    let stage = crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(worktree_path)
         .args(["add", "--all"])
@@ -1245,7 +1245,7 @@ fn materialize(
 
     // §5.6 — signed, always. A signing failure is surfaced, never worked
     // around by dropping -S.
-    let commit = std::process::Command::new("git")
+    let commit = crate::pty_runner::sealed_command("git")
         .args(["-c", "core.hooksPath=/dev/null"])
         .arg("-C")
         .arg(worktree_path)
@@ -1271,7 +1271,7 @@ fn materialize(
         )));
     }
 
-    let sha = std::process::Command::new("git")
+    let sha = crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(worktree_path)
         .args(["rev-parse", "HEAD"])
@@ -1491,7 +1491,7 @@ fn commit_message(binding: &SessionBinding, request: &CommitRequest) -> String {
 /// Best-effort teardown. Any failure here is already secondary to the error
 /// being reported, so it must not mask it.
 fn cleanup_failed_materialization(project_root: &Path, worktree_path: &Path, branch: &str) {
-    let _ = std::process::Command::new("git")
+    let _ = crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(project_root)
         .args(["worktree", "remove", "--force"])
@@ -1500,12 +1500,12 @@ fn cleanup_failed_materialization(project_root: &Path, worktree_path: &Path, bra
     if worktree_path.exists() {
         let _ = std::fs::remove_dir_all(worktree_path);
     }
-    let _ = std::process::Command::new("git")
+    let _ = crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(project_root)
         .args(["worktree", "prune"])
         .output();
-    let _ = std::process::Command::new("git")
+    let _ = crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(project_root)
         .args(["branch", "-D", "--", branch])
@@ -1661,7 +1661,7 @@ impl Write for CappedDiffWriter {
 // ---- base ingest --------------------------------------------------------
 
 fn git_head(project_root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
+    let output = crate::pty_runner::sealed_command("git")
         .arg("-C")
         .arg(project_root)
         .args(["rev-parse", "HEAD"])

@@ -390,10 +390,12 @@ struct AuditRow {
 
 impl AuditRow {
     fn is_terminal(&self) -> bool {
+        // The owner's outcome-unknown close is a terminal too (#1951 review
+        // M5): recovery must never write it, so these tests have to see it.
         matches!(
             self.event.as_str(),
             "proposal_approved" | "proposal_rejected" | "proposal_vetoed"
-        )
+        ) || self.event == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
     }
 }
 

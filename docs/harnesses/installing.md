@@ -5,6 +5,7 @@ read_when:
   - Setting up a new machine for Coven
 title: "Install harness CLIs for Coven"
 description: "How Coven detects harness CLIs on PATH and which packages to install for Codex, Claude Code, and other supported coding-agent harnesses."
+source_adjacent_reason: "Lists the adapter recipes that `coven adapter install` ships from harness.rs."
 ---
 
 Coven does **not** bundle harness CLIs. Each supported harness is an independent CLI that Coven detects on `PATH` at launch time and supervises through a PTY adapter. This page shows the install commands for every v0 harness and explains how `coven doctor` reports detection results.
@@ -38,6 +39,8 @@ v0. Test them through an explicit manifest and `coven adapter doctor`; see
 [Future harness notes](/FUTURE-HARNESSES) for the adapter direction.
 
 Grok Build has a reviewed **experimental recipe** but is not bundled by default. Install the Grok CLI and authenticate first, then run `coven adapter install grok`; see [Grok Build](/harnesses/grok-build) for the complete setup and permission mapping.
+
+Google's Antigravity CLI (`agy`) has an **experimental recipe** and is likewise not bundled. Install the CLI and sign in first, then run `coven adapter install agy`; see [Antigravity CLI](/harnesses/antigravity-cli) for the permission mapping and Google's terms.
 
 OpenCode has an accepted **registry recipe** and is likewise not bundled. Install the OpenCode CLI (`npm i -g opencode-ai`) first, then run `coven adapter install opencode`; see [OpenCode](/harnesses/opencode) for the adapter contract and chat behavior.
 
@@ -152,5 +155,6 @@ coven doctor
 - [Copilot CLI harness](/harnesses/copilot-cli)
 - [`coven setup`](/reference/cli-setup)
 - [Grok Build adapter](/harnesses/grok-build)
+- [Antigravity CLI adapter](/harnesses/antigravity-cli)
 - [Harness adapters](/HARNESS-ADAPTERS)
 - [Future harness notes](/FUTURE-HARNESSES)
