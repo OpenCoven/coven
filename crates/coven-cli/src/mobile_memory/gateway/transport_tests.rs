@@ -2544,9 +2544,7 @@ fn direct_wss_rejects_invalid_routing_before_upgrade() {
         ))
         .unwrap();
     let client_tls = Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );

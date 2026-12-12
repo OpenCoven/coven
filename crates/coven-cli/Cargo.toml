@@ -98,14 +98,14 @@ p256 = { version = "0.14", features = ["ecdsa", "pem", "pkcs8"] }
 # Parses and verifies optional device attestation chains against owner-supplied
 # anchors only; no vendor root is compiled in.
 x509-parser = { version = "0.18", features = ["verify"] }
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 # Event replay uses SQLite 3.43+'s metadata-only octet_length() path before
 # loading payloads. Keep SQLite bundled so the locked library version provides it.
 rusqlite = { version = "0.43", features = ["bundled", "functions", "hooks", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
-serde_jcs = "0.2"
-serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
+serde_jcs = "0.4"
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 sha2 = "0.11"
 similar = "3"
 toml = "1.1"
@@ -131,7 +131,7 @@ tempfile = "3"
 # Noise framework for the candidate E2EE profile; enable only its required primitives.
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
 # Reuse the relay server's locked WebSocket implementation with verified rustls TLS.
-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
+tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 # Encode fixed-array deterministic CBOR proofs locally; never decode peer-supplied CBOR graphs.
 ciborium = "0.2.2"
 log = "0.4"
@@ -146,7 +146,7 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(windows)'.dependencies]
 interprocess = "2"
 widestring = "1"
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_JobObjects", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_JobObjects", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
 # Exercise the production relay router behind verified local TLS. These reuse
