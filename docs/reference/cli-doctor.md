@@ -142,23 +142,17 @@ project directory names. Run the prose form for the paths and commands.
 
 ## Orders
 
-Familiar orders group familiars by what they do. Each familiar holds exactly one
-order, and the `supreme` order holds exactly one familiar. The registry lives at
-`orders.toml` in the store (schema `opencoven.familiar_orders.v1`). Doctor reads
-it and checks the store against it. It never repairs anything.
+Each familiar belongs to one order. The `supreme` order has exactly one member. Doctor reads `orders.toml` in the store (schema `opencoven.familiar_orders.v1`) and reports problems without repairing the store or blocking daemon startup.
 
-When the registry is present, Doctor checks that:
+When the registry is present, Doctor checks the following rules.
 
-1. the registry has the known schema, unique lowercase order keys, unique role
-   keys inside each order, a sane `min_familiars`/`max_familiars` range
-   (`max_familiars = 0` means no limit), and a `supreme` order with min 1, max 1;
-2. every `[[familiar]]` in `familiars.toml` declares exactly one known `order`;
-3. each order's member count is within its range;
-4. every `roles/familiars/<id>/<role>/ROLE.md` declares `familiar` (equal to
-   `<id>`), `order` (equal to that familiar's order) and an `order_role` from
-   that order's catalog, each exactly once;
-5. if a familiar's `IDENTITY.md` has a `- **Order:**` line, it names the same
-   order.
+1. Order keys are unique and lowercase. Role keys are unique within each order. The maximum membership must be at least the minimum unless it is zero, which means unlimited. Both limits for `supreme` must equal one.
+2. Each familiar appears once in `familiars.toml` and declares one known `order`.
+3. Membership stays within each order’s limits.
+4. Each canonical `roles/familiars/<id>/<role>/ROLE.md` names a registered familiar. Its frontmatter declares `familiar` matching the directory ID, `order` matching the roster, and `order_role` from that order’s catalog, each exactly once.
+5. Each `- **Order:**` line in a familiar’s `IDENTITY.md` names the same order.
+
+The role creation validator reads the `orders` check from `coven doctor --json` when a registry is installed. An unrelated doctor failure, such as a stopped daemon, does not invalidate the roles.
 
 | State | Status |
 | --- | --- |

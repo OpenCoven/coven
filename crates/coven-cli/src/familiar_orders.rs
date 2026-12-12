@@ -118,6 +118,28 @@ fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// Canon directories are optional. An unreadable directory is not an empty one.
+fn directories(root: &Path, errors: &mut Vec<String>) -> Vec<PathBuf> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            errors.push(format!("could not list canonical roles: {error}"));
+            return Vec::new();
+        }
+    };
+    let mut dirs = Vec::new();
+    for entry in entries {
+        match entry.and_then(|entry| Ok((entry.path(), entry.path().metadata()?))) {
+            Ok((path, metadata)) if metadata.is_dir() => dirs.push(path),
+            Ok(_) => {}
+            Err(error) => errors.push(format!("could not inspect canonical role: {error}")),
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
 /// Check `coven_home` against its installed orders registry. Reads only.
 pub(crate) fn check(coven_home: &Path) -> OrdersStatus {
     let registry = registry_path(coven_home);
@@ -235,11 +257,19 @@ pub(crate) fn check(coven_home: &Path) -> OrdersStatus {
     let mut familiar_order: BTreeMap<String, String> = BTreeMap::new();
     let mut workspaces: HashMap<String, PathBuf> = HashMap::new();
     for familiar in tables(&roster, "familiar") {
-        let id = familiar
-            .get("id")
-            .and_then(toml::Value::as_str)
-            .unwrap_or("<no id>")
-            .to_string();
+        let Some(id) = non_empty_str(familiar, "id") else {
+            errors.push("familiar has no id".to_string());
+            continue;
+        };
+        if Path::new(id).file_name().and_then(|name| name.to_str()) != Some(id) {
+            errors.push(format!("invalid familiar id {id:?}"));
+            continue;
+        }
+        let id = id.to_owned();
+        if familiar_order.contains_key(&id) {
+            errors.push(format!("familiar {id} declared twice"));
+            continue;
+        }
         let Some(order) = non_empty_str(familiar, "order") else {
             errors.push(format!("familiar {id} declares no order"));
             continue;
@@ -292,25 +322,30 @@ pub(crate) fn check(coven_home: &Path) -> OrdersStatus {
     // 4. Canon roles.
     let mut role_count = 0;
     let roles_root = coven_home.join("roles").join("familiars");
-    for (id, own_order) in &familiar_order {
-        let Ok(entries) = std::fs::read_dir(roles_root.join(id)) else {
+    for member_dir in directories(&roles_root, &mut errors) {
+        let Some(id) = member_dir.file_name().and_then(|name| name.to_str()) else {
+            errors.push("invalid canonical familiar directory name".to_string());
             continue;
         };
-        let mut role_dirs: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        role_dirs.sort();
-        for role_dir in role_dirs {
+        for role_dir in directories(&member_dir, &mut errors) {
             let role_file = role_dir.join("ROLE.md");
-            if !role_file.is_file() {
-                continue;
-            }
-            role_count += 1;
             let tag = format!(
                 "{id}:{}",
                 role_dir.file_name().unwrap_or_default().to_string_lossy()
             );
+            match role_file.try_exists() {
+                Ok(false) => continue,
+                Err(error) => {
+                    errors.push(format!("{tag} ROLE.md could not be inspected: {error}"));
+                    continue;
+                }
+                Ok(true) => {}
+            }
+            role_count += 1;
+            let Some(own_order) = familiar_order.get(id) else {
+                errors.push(format!("{tag} has no familiar in the roster"));
+                continue;
+            };
             let text = match std::fs::read_to_string(&role_file) {
                 Ok(text) => text,
                 Err(error) => {
@@ -373,8 +408,13 @@ pub(crate) fn check(coven_home: &Path) -> OrdersStatus {
             }
         };
         let name = &orders[order].name;
-        if let Some(line) = IDENTITY_ORDER.captures(&text) {
-            if !line[1].starts_with(name.as_str()) {
+        for line in IDENTITY_ORDER.captures_iter(&text) {
+            let value = line[1].trim();
+            if value != name
+                && !value
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|suffix| suffix.starts_with(" (") && suffix.ends_with(')'))
+            {
                 errors.push(format!("{id} IDENTITY.md Order line does not name {name}"));
             }
         }
@@ -750,9 +790,41 @@ purpose = "Watches."
             "familiars.toml",
             &format!(
                 "[[familiar]]\nid = \"nova\"\norder = \"supreme\"\n\n[[familiar]]\nid = \"cody\"\norder = \"builder\"\nworkspace = \"{}\"\n\n[[familiar]]\nid = \"salem\"\norder = \"guardian\"\n",
-                workspace.display()
+                workspace.to_string_lossy().replace('\\', "/")
             ),
         );
+        assert_refused(
+            check(canon.home()),
+            "cody IDENTITY.md Order line does not name Builders",
+        );
+    }
+
+    #[test]
+    fn refuses_a_canonical_role_without_a_roster_entry() {
+        let canon = Canon::new();
+        canon.role("unknown", "build", "unknown", "builder", "implementer");
+        assert_refused(
+            check(canon.home()),
+            "unknown:build has no familiar in the roster",
+        );
+    }
+
+    #[test]
+    fn refuses_duplicate_membership_in_different_orders() {
+        let canon = Canon::new();
+        canon.roster(&[
+            ("nova", Some("supreme")),
+            ("cody", Some("guardian")),
+            ("cody", Some("builder")),
+            ("salem", Some("guardian")),
+        ]);
+        assert_refused(check(canon.home()), "familiar cody declared twice");
+    }
+
+    #[test]
+    fn refuses_a_longer_identity_name_with_the_expected_prefix() {
+        let canon = Canon::new();
+        canon.write("familiars/cody/IDENTITY.md", "- **Order:** BuildersExtra\n");
         assert_refused(
             check(canon.home()),
             "cody IDENTITY.md Order line does not name Builders",
