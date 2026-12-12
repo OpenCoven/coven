@@ -93,6 +93,18 @@ def native_executable(binary: Path) -> Path:
     resolved = binary.resolve(strict=True)
     if resolved.suffix != ".js":
         return resolved
+    # The bundled wrapper forwards every argument to the CLI. Only infer its
+    # native path when its resolver matches the checked-in implementation.
+    packaged = REPO / "packages/cli/bin/coven.js"
+    if resolved.read_bytes() == packaged.read_bytes():
+        result = run(["node", "-p", "process.platform + '/' + process.arch"], timeout=60)
+        target = os.fsdecode(result.stdout).strip()
+        if result.returncode or not re.fullmatch(r"[a-z0-9]+/[a-z0-9]+", target):
+            raise Refusal("cannot determine the packaged wrapper's Node platform")
+        native = resolved.parents[1] / "native" / target / ("coven.exe" if os.name == "nt" else "coven")
+        if not native.is_file() or not os.access(native, os.X_OK):
+            raise Refusal("packaged wrapper has no executable for this platform")
+        return native.resolve(strict=True)
     # Use the wrapper's platform selection and Node resolution, including
     # hoisted packages and the nested dependency preferred over a sibling.
     result = run([resolved, "--print-native-binary-path"], timeout=60)

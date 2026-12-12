@@ -164,6 +164,30 @@ class Journeys(unittest.TestCase):
             native.write_text("fixture")
             self.assertEqual(qualify.native_executable(wrapper), native)
 
+    def test_packaged_wrapper_uses_its_platform_binary_even_with_a_decoy(self):
+        from shutil import copy2
+        package = self.root / "packaged"
+        wrapper = package / "bin/coven.js"
+        wrapper.parent.mkdir(parents=True)
+        source = qualify.REPO / "packages/cli"
+        copy2(source / "package.json", package)
+        copy2(source / "bin/coven.js", wrapper)
+        wrapper.chmod(0o755)
+        platform, arch = subprocess.check_output(
+            ["node", "-p", "process.platform+' '+process.arch"], text=True).split()
+        native = package / "native" / platform / arch / "coven"
+        native.parent.mkdir(parents=True)
+        copy2(self.binary, native)
+        other = package / "native/decoy/other/coven"
+        other.parent.mkdir(parents=True)
+        other.write_text("wrong executable")
+        report = qualify.qualify(wrapper, self.revision, self.coven_revision, self.host, 60)
+        self.assertEqual(report["covenSha256"], qualify.sha256(native))
+        self.assertTrue(report["qualified"])
+        native.unlink()
+        with self.assertRaises(qualify.Refusal):
+            qualify.native_executable(wrapper)
+
     def test_relative_binary_and_optimized_environment(self):
         from unittest.mock import patch
         self.journey(qualify.JOURNEYS[0], 'assert __debug__ and os.path.isabs(sys.argv[1])\n'
