@@ -80,9 +80,11 @@ GET /api/v1/health
     "afsMount": false,
     "afsCommit": true,
     "afsCommitDryRun": true,
+    "afsCommitReceipt": true,
     "executionBindingContracts": ["psyche.execution_binding.v1"],
     "requestAdoptionContracts": ["psyche.request_adoption.v1"],
-    "sessionPolicyContracts": ["coven.session-policy.v1"]
+    "sessionPolicyContracts": ["coven.session-policy.v1"],
+    "replyAttributionContracts": ["coven.reply_attribution.v1"]
   },
   "daemon": { "pid": 12345, "startedAt": "2026-07-14T12:00:00Z", "socket": "<local IPC endpoint>" },
   "eventWriter": {
@@ -98,9 +100,9 @@ GET /api/v1/health
 }
 ```
 
-The health `capabilities` object contains all 19 common fields: `hostSync`, `sessions`, `events`, `travel`, `scheduler`, `hub`, `executorDispatch`, `eventCursor`, `structuredErrors`, `sessionHandoff`, `sessionLaunchPolicy`, `sessionClaudeWriteScope`, `afs`, `afsMount`, `afsCommit`, `afsCommitDryRun`, `executionBindingContracts`, `requestAdoptionContracts`, and `sessionPolicyContracts`.
+The health `capabilities` object contains all 21 common fields: `hostSync`, `sessions`, `events`, `travel`, `scheduler`, `hub`, `executorDispatch`, `eventCursor`, `structuredErrors`, `sessionHandoff`, `sessionLaunchPolicy`, `sessionClaudeWriteScope`, `afs`, `afsMount`, `afsCommit`, `afsCommitDryRun`, `afsCommitReceipt`, `executionBindingContracts`, `requestAdoptionContracts`, `sessionPolicyContracts`, and `replyAttributionContracts`.
 
-Windows adds the optional 20th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 19 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination. See [Windows lifecycle shutdown](../API-CONTRACT.md#windows-lifecycle-shutdown) for owner validation, the required `202` acknowledgement, and the explicit `404`/`405` legacy-only fallback.
+Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination. See [Windows lifecycle shutdown](../API-CONTRACT.md#windows-lifecycle-shutdown) for owner validation, the required `202` acknowledgement, and the explicit `404`/`405` legacy-only fallback.
 
 `sessionPolicyContracts` is `["coven.session-policy.v1"]` only over owner-local
 IPC and `[]` over TCP. It advertises a refusal-only admission boundary, not an
