@@ -640,6 +640,13 @@ fn process_failure_cannot_be_erased_by_a_successful_budget_receipt() {
         .output_serialized()
         .unwrap();
     assert_eq!(o.status.code(), Some(7));
+    assert!(!fs::read_dir(f.0.path().join("state"))
+        .unwrap()
+        .any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("direct-session-")));
     assert_eq!(
         frames(&o).last().map(|v| &v["is_error"]),
         Some(&json!(true)),
