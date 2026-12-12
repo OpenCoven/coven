@@ -308,8 +308,7 @@ pub fn settle_session(
         None => final_assistant_text(conn, session_id)?,
     };
     let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
-    let artifact =
-        artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
+    let artifact = artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
     let artifact = artifact.as_deref();
 
     let _writing = lock_ledger(coven_home)?;
