@@ -8,3 +8,7 @@ crates/coven-cli/tests/fixtures/automations-release-stores/*.sql text eol=lf
 # The Windows runner artifact digest binds these exact bytes; a CRLF checkout
 # would make the CI workspace copy differ from a pinned clone of the same commit.
 conformance/automations/runner/conformance.mjs text eol=lf
+
+# Cave writes this manifest with LF line endings; the agy recipe test
+# compares it byte for byte.
+crates/coven-cli/tests/fixtures/agy/cave-registry-manifest.json text eol=lf

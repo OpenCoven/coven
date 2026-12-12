@@ -180,6 +180,42 @@ impl DaemonClient {
         Ok(())
     }
 
+    /// Ask the daemon to resolve a reply reference and return what a client
+    /// may show for it.
+    ///
+    /// The daemon decides; this only renders. A daemon that does not
+    /// advertise the contract is never asked, and the statement is presented
+    /// as unverified. A refusal and an unknown reference are the same answer
+    /// from the daemon and the same presentation here. Any other failure
+    /// stays an error, so nothing is ever shown as verified by default.
+    pub fn resolve_reply_attribution(
+        &mut self,
+        request: &Value,
+    ) -> Result<crate::attribution::ReplyPresentation, ClientError> {
+        use crate::attribution::{present_reply, ReplyPresentation, REPLY_ATTRIBUTION_CONTRACT};
+
+        self.ensure_health()?;
+        let supported = self
+            .capabilities()?
+            .reply_attribution_contracts
+            .iter()
+            .any(|contract| contract == REPLY_ATTRIBUTION_CONTRACT);
+        if !supported {
+            return Ok(ReplyPresentation::unsupported_daemon());
+        }
+        let body = serde_json::to_vec(request).map_err(ClientError::InvalidJson)?;
+        let response = self.send_bound("POST", "/api/v1/attribution/resolve", Some(&body))?;
+        match self.decode::<Value>(response) {
+            Ok(resolution) => Ok(present_reply(&resolution)),
+            Err(ClientError::Daemon { status: 404, error })
+                if error.code == "attribution_not_found" =>
+            {
+                Ok(ReplyPresentation::not_found())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Dispatch one typed host operation after authenticating the local daemon and
     /// negotiating hostSync. A run ticket keeps peer transfer latency off the IPC deadline.
     pub fn host(&mut self, operation: crate::host::HostOperation) -> Result<Value, ClientError> {

@@ -20,6 +20,10 @@ pub(crate) const STILL_RUNNING: &str =
 pub(crate) const UNCONFIRMED: &str =
     "The latest engine history was not confirmed saved, or is still running; continuation is unavailable.";
 pub(crate) const RECOVERED_EVENT: &str = "engine_continuation_recovered";
+/// Recorded on the ledger row of the budgeted resume that first observes an
+/// engine history v1 had no row for. The engine already holds a save of such
+/// a history, which no receipt says.
+pub(crate) const OBSERVED_EVENT: &str = "engine_continuation_observed";
 
 /// Proof that this process is the live run of one engine history.
 pub struct Owner {
@@ -105,10 +109,12 @@ fn retained(conn: &Connection, ledger_session_id: &str) -> Result<bool> {
     .context("reading the latest engine receipt")
 }
 
-/// Whether any run of this engine history ever retained a receipt.
-fn history_retained(conn: &Connection, engine_session_id: &str) -> Result<bool> {
+/// Whether the engine is known to hold a save of this history: a run of it
+/// retained a receipt, or v1 first observed it as an existing history.
+fn history_saved(conn: &Connection, engine_session_id: &str) -> Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE kind = 'engine_run_budget'
+        "SELECT EXISTS(SELECT 1 FROM events
+         WHERE kind IN ('engine_run_budget', 'engine_continuation_observed')
          AND json_extract(payload_json, '$.engine_session_id') = ?1)",
         [engine_session_id],
         |row| row.get(0),
@@ -132,12 +138,47 @@ pub fn start(
         [engine_session_id], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((previous_ledger, resumable)) = previous else {
-        ensure!(!require_confirmed, "Saved engine continuation is unconfirmed or unavailable; unfinished work cannot be replayed as a new conversation.");
-        // Preserve the pre-extension path only for an unbudgeted legacy
-        // request. Once v1 has observed this engine history, all aliases use
-        // its latest confirmation, including unbudgeted ordinary resumes.
-        crate::store::insert_session(conn, record)?;
-        return Ok(None);
+        if !require_confirmed {
+            // Preserve the pre-extension path only for an unbudgeted legacy
+            // request. Once v1 has observed this engine history, all aliases
+            // use its latest confirmation, including unbudgeted ordinary
+            // resumes.
+            crate::store::insert_session(conn, record)?;
+            return Ok(None);
+        }
+        // v1 has never observed this history: it was created before the
+        // extension, or by an unbudgeted run that retained no receipt. It
+        // cannot hold an exhausted budget or an unconfirmed v1 save, so a
+        // budgeted resume is not replaying unfinished budgeted work. Start
+        // observing it here, pending like a fresh history, and resume the
+        // engine's own save. An engine that answers under another identity
+        // is still refused when its receipt is checked (#1854). The event
+        // records that a save exists, so a recovery of this row resumes it.
+        let owner = owner.context(STILL_RUNNING)?;
+        if negotiated.is_none() {
+            *negotiated = Some(super::negotiate(crate::engine::ENGINE_HARNESS_ID, None)?);
+        }
+        crate::store::durable_transaction(conn, || {
+            crate::store::insert_session(conn, record)?;
+            conn.execute(
+                "INSERT INTO engine_continuations (engine_session_id, latest_ledger_id, resumable, updated_at) VALUES (?1, ?2, 0, ?3)",
+                params![engine_session_id, record.id, record.updated_at],
+            )?;
+            crate::store::insert_json_event(
+                conn,
+                &record.id,
+                OBSERVED_EVENT,
+                &serde_json::json!({ "engine_session_id": engine_session_id }),
+                &record.updated_at,
+            )?;
+            Ok(())
+        })?;
+        return Ok(Some(Claim {
+            engine_session_id: engine_session_id.to_owned(),
+            start_new: false,
+            ledger_session_id: record.id.clone(),
+            _owner: owner,
+        }));
     };
     let owner = owner.context(STILL_RUNNING)?;
     // A pending reservation nobody owns belongs to a run that ended (stopped,
@@ -150,7 +191,7 @@ pub fn start(
         !recovered || !retained(conn, &previous_ledger)?,
         UNCONFIRMED
     );
-    let start_new = recovered && !history_retained(conn, engine_session_id)?;
+    let start_new = recovered && !history_saved(conn, engine_session_id)?;
     if negotiated.is_none() {
         *negotiated = Some(super::negotiate(crate::engine::ENGINE_HARNESS_ID, None)?);
     }

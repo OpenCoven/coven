@@ -74,6 +74,24 @@ fn startup_observation(line: &str) -> Option<String> {
     let (_, message) = line.split_once("] ")?;
     let mut fields = message.split_whitespace();
     let kind = fields.next()?;
+    if kind == "startup_failure" {
+        // Only the fixed classification is useful here. Never echo process
+        // identity, attempt digests or arbitrary error text from the log.
+        fields.next()?.strip_prefix("pid=")?.parse::<u32>().ok()?;
+        let attempt = fields.next()?.strip_prefix("attempt=")?;
+        if attempt.len() != 64 || !attempt.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return match (fields.next()?, fields.next()) {
+            ("code=mobile-configuration", None) => {
+                Some("startup_failure code=mobile-configuration".to_owned())
+            }
+            ("code=mobile-initialization", None) => {
+                Some("startup_failure code=mobile-initialization".to_owned())
+            }
+            _ => None,
+        };
+    }
     let phase = fields.next()?.strip_prefix("phase=")?;
     let (measurement, value) = fields.next()?.split_once('=')?;
     let observer = fields.next();
@@ -194,6 +212,25 @@ mod tests {
             "startup_budget phase=before-spawn remaining_ms=100 prior_observer_ms=0 interval_us=0",
         ] {
             assert_eq!(startup_observation(&format!("[synthetic] {invalid}")), None);
+        }
+    }
+
+    #[test]
+    fn startup_failure_classification_rejects_unrecognized_or_extra_fields() {
+        let prefix = format!(
+            "[fixture] startup_failure pid=42 attempt={}",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            startup_observation(&format!("{prefix} code=mobile-initialization")).as_deref(),
+            Some("startup_failure code=mobile-initialization")
+        );
+        for invalid in [
+            format!("{prefix} code=private"),
+            format!("{prefix} code=mobile-configuration private"),
+            "[fixture] startup_failure pid=42 attempt=private code=mobile-configuration".to_owned(),
+        ] {
+            assert_eq!(startup_observation(&invalid), None);
         }
     }
 

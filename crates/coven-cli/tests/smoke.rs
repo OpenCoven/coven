@@ -555,6 +555,405 @@ fi
     Ok(())
 }
 
+/// A home with one familiar and a fake `claude` that answers every launch
+/// with the same native conversation id and one line of reply text.
+fn reply_attribution_fixture(root: &Path, native: &str) -> anyhow::Result<(PathBuf, OsString)> {
+    let home = root.join("home");
+    let project = root.join("project");
+    let bin = root.join("bin");
+    for dir in [&home, &project, &bin] {
+        fs::create_dir(dir)?;
+    }
+    fs::write(
+        home.join("familiars.toml"),
+        r#"[[familiar]]
+id = "nova"
+display_name = "Nova"
+role = "Lead"
+description = "Reply attribution fixture"
+"#,
+    )?;
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fixture 1.0.0'; exit 0; fi
+printf '%s\n' "$@" > "$(dirname "$0")/../argv"
+IFS= read -r prompt || exit 1
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"{native}"}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"the tide turns at nine"}}]}}}}'
+while IFS= read -r prompt; do :; done
+"#
+    );
+    let executable = bin.join("claude");
+    fs::write(&executable, script)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    let path = std::env::join_paths([bin, PathBuf::from("/usr/bin"), PathBuf::from("/bin")])?;
+    Ok((home, path))
+}
+
+/// The id of the newest event of `kind` the daemon holds for a session.
+fn wait_for_session_event(
+    coven_home: &Path,
+    session_id: &str,
+    kind: &str,
+) -> anyhow::Result<String> {
+    let mut found = None;
+    wait_until(&format!("a {kind} event in session {session_id}"), || {
+        let (status, body) = unix_http_request(
+            coven_home,
+            "GET",
+            &format!("/api/v1/events?sessionId={session_id}"),
+            None,
+        )?;
+        if status != 200 {
+            return Ok(false);
+        }
+        let body: Value = serde_json::from_str(&body)?;
+        let events = body.get("events").unwrap_or(&body);
+        found = events
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| event["kind"] == kind)
+            .filter_map(|event| event["id"].as_str())
+            .next_back()
+            .map(str::to_owned);
+        Ok(found.is_some())
+    })?;
+    found.ok_or_else(|| anyhow::anyhow!("no {kind} event was captured"))
+}
+
+fn json_request(
+    coven_home: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> anyhow::Result<(u16, Value)> {
+    let body = body.map(Value::to_string);
+    let (status, body) = unix_http_request_with_read_timeout(
+        coven_home,
+        method,
+        path,
+        body.as_deref(),
+        Some(Duration::from_secs(120)), // Hang guard beyond the startup budget.
+    )?;
+    Ok((status, serde_json::from_str(&body)?))
+}
+
+/// Conformance for `coven.reply_attribution.v1` (specs/coven-session-artifacts
+/// TECH.md, "Familiar reply attribution and continuation"): an authorized
+/// open and reply across two clients and a daemon restart.
+///
+/// The first client speaks raw HTTP over the owner socket. The second is the
+/// published Rust client crate with its own negotiation and rendering layer.
+/// Neither shares state with the other: the reference is the only thing that
+/// crosses between them, and the daemon is restarted in between.
+#[test]
+fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> anyhow::Result<()> {
+    use coven_client::{
+        DaemonClient, DaemonEndpoint, PresentationLabel, REPLY_ATTRIBUTION_CONTRACT,
+    };
+
+    const NATIVE: &str = "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6";
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, NATIVE)?;
+    let coven = coven_bin();
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: path.clone(),
+    };
+    assert_success(
+        "attribution daemon start",
+        &run_coven(&coven, &home, &path, &["daemon", "start"])?,
+    );
+    let first_daemon = wait_for_daemon_identity(&home)?;
+
+    // Client one asks the familiar something and cites its reply.
+    let (status, first) = json_request(
+        &home,
+        "POST",
+        "/api/v1/main-session/turn",
+        Some(&json!({
+            "prompt": "when does the tide turn?",
+            "projectRoot": root.join("project"),
+            "harness": "claude",
+        })),
+    )?;
+    assert_eq!(status, 201, "{first}");
+    let first_session = first["session"]["id"].as_str().context("session id")?;
+    let reply = wait_for_session_event(&home, first_session, "output")?;
+    let (status, minted) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/attribution/replies/{reply}"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{minted}");
+    assert_eq!(minted["state"], "verified", "{minted}");
+    assert_eq!(minted["label"], "direct_quotation");
+    let reference = minted["reference"].clone();
+    assert_eq!(reference["conversationId"], NATIVE);
+    assert_eq!(reference["sessionId"], first_session);
+    assert_eq!(reference["replyEventId"], reply.as_str());
+    assert_eq!(reference["author"]["familiarId"], "nova");
+    assert_eq!(reference["author"]["harness"], "claude");
+
+    // The daemon restarts. Nothing a client holds survives but the reference.
+    assert_success(
+        "attribution daemon restart",
+        &run_coven(&coven, &home, &path, &["daemon", "restart"])?,
+    );
+    let second_daemon = wait_for_daemon_identity(&home)?;
+    assert_ne!(first_daemon["pid"], second_daemon["pid"]);
+
+    // Client two opens the citation through the authority that recorded it.
+    let mut second_client = DaemonClient::new(DaemonEndpoint::discover(&home)?);
+    let health = second_client.health()?;
+    assert!(health
+        .capabilities
+        .reply_attribution_contracts
+        .iter()
+        .any(|contract| contract == REPLY_ATTRIBUTION_CONTRACT));
+    let shown = second_client.resolve_reply_attribution(&json!({ "reference": reference }))?;
+    assert!(shown.verified, "{shown:?}");
+    assert_eq!(shown.label, PresentationLabel::DirectQuotation);
+    assert_eq!(shown.speaker.as_deref(), Some("nova"));
+    assert!(shown.can_continue, "{shown:?}");
+
+    // A copied citation pointing at different text, a mismatched author and a
+    // mismatched parent are each refused verified status.
+    let mut other_text = reference.clone();
+    other_text["contentDigest"] = json!("0".repeat(64));
+    let mut other_author = reference.clone();
+    other_author["author"]["familiarId"] = json!("sage");
+    let mut other_parent = reference.clone();
+    other_parent["request"] = if reference["request"]["kind"] == "launch" {
+        json!({ "kind": "input", "eventId": "no-such-request", "digest": "0".repeat(64) })
+    } else {
+        json!({ "kind": "launch" })
+    };
+    for (forged, reason) in [
+        (other_text, "content_mismatch"),
+        (other_author, "author_mismatch"),
+        (other_parent, "request_mismatch"),
+    ] {
+        let shown = second_client.resolve_reply_attribution(&json!({ "reference": forged }))?;
+        assert!(!shown.verified, "{reason}: {shown:?}");
+        assert_eq!(shown.speaker, None, "{reason}");
+        assert!(!shown.can_continue, "{reason}");
+        assert_eq!(shown.reasons, vec![reason.to_owned()]);
+    }
+
+    // An action the reply claims, supported only by the message, is not
+    // verified. The statement itself still is.
+    let shown = second_client
+        .resolve_reply_attribution(&json!({ "reference": reference, "action": {} }))?;
+    assert!(shown.verified);
+    assert_eq!(shown.action_verified, Some(false));
+    let shown = second_client.resolve_reply_attribution(
+        &json!({ "reference": reference, "action": { "receiptEventId": reply } }),
+    )?;
+    assert_eq!(shown.action_verified, Some(false));
+
+    // Client two replies. The same familiar answers in the same conversation.
+    let continued = second_client.request_json_until(
+        "POST",
+        "/api/v1/attribution/continue",
+        Some(&json!({ "reference": reference, "prompt": "and the next one?" })),
+        Instant::now() + Duration::from_secs(120),
+    )?;
+    let body: Value = serde_json::from_slice(&continued.body)?;
+    assert_eq!(continued.status, 201, "{body}");
+    assert_eq!(body["conversation"], "resume", "{body}");
+    assert_eq!(body["conversationId"], NATIVE);
+    assert_eq!(body["author"], reference["author"]);
+    let second_session = body["session"]["id"]
+        .as_str()
+        .context("continued session")?;
+    assert_ne!(second_session, first_session);
+    let argv = fs::read_to_string(root.join("argv"))?;
+    let argv: Vec<_> = argv.lines().collect();
+    assert!(
+        argv.windows(2).any(|pair| pair == ["--resume", NATIVE]),
+        "{argv:?}"
+    );
+
+    // Client one opens the new reply and finds the same conversation and
+    // author, with the cited exchange still available.
+    let next_reply = wait_for_session_event(&home, second_session, "output")?;
+    let (status, next) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/attribution/replies/{next_reply}"),
+        None,
+    )?;
+    assert_eq!(status, 200, "{next}");
+    assert_eq!(next["state"], "verified", "{next}");
+    assert_eq!(next["reference"]["conversationId"], NATIVE);
+    assert_eq!(next["reference"]["author"], reference["author"]);
+    let (status, original) = json_request(
+        &home,
+        "POST",
+        "/api/v1/attribution/resolve",
+        Some(&json!({ "reference": reference })),
+    )?;
+    assert_eq!(status, 200, "{original}");
+    assert_eq!(original["state"], "verified", "{original}");
+    assert!(
+        original["reply"]["payload"]["data"]
+            .as_str()
+            .is_some_and(|text| text.contains("the tide turns at nine")),
+        "{original}"
+    );
+
+    assert_success(
+        "attribution daemon stop",
+        &run_coven(&coven, &home, &path, &["daemon", "stop"])?,
+    );
+    Ok(())
+}
+
+fn tcp_http_request(
+    address: &str,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> anyhow::Result<(u16, String)> {
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.write_all(request.as_bytes())?;
+    match stream.shutdown(Shutdown::Write) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotConnected => return Err(error.into()),
+        _ => {}
+    }
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid HTTP response: {response}"))?;
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    Ok((status, body))
+}
+
+/// Conformance for `coven.reply_attribution.v1`: revoked access. The only
+/// access basis the daemon has is the owner-local transport, so a caller
+/// that no longer holds it is the revoked case. A reference that resolved a
+/// moment ago must then be indistinguishable from one that never existed,
+/// for open and for reply, and nothing may be delivered or started.
+#[test]
+fn reply_attribution_conformance_access_that_no_longer_holds_reveals_nothing() -> anyhow::Result<()>
+{
+    const NATIVE: &str = "0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, NATIVE)?;
+    let coven = coven_bin();
+    let reservation = TcpListener::bind("127.0.0.1:0")?;
+    let address = reservation.local_addr()?.to_string();
+    drop(reservation);
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: path.clone(),
+    };
+    let mut daemon = ChildGuard::spawn(
+        Command::new(&coven)
+            .args(["daemon", "serve", "--tcp", &address])
+            .env("COVEN_HOME", &home)
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )?;
+    wait_for_daemon_health(&home)?;
+
+    // With access: the owner asks, cites and opens the reply.
+    let (status, turn) = json_request(
+        &home,
+        "POST",
+        "/api/v1/main-session/turn",
+        Some(&json!({
+            "prompt": "when does the tide turn?",
+            "projectRoot": root.join("project"),
+            "harness": "claude",
+        })),
+    )?;
+    assert_eq!(status, 201, "{turn}");
+    let session = turn["session"]["id"].as_str().context("session id")?;
+    let reply = wait_for_session_event(&home, session, "output")?;
+    let mint_path = format!("/api/v1/attribution/replies/{reply}");
+    let (status, minted) = json_request(&home, "GET", &mint_path, None)?;
+    assert_eq!(status, 200, "{minted}");
+    let reference = minted["reference"].clone();
+    let held = json!({ "reference": reference });
+    let (status, opened) = json_request(&home, "POST", "/api/v1/attribution/resolve", Some(&held))?;
+    assert_eq!((status, &opened["state"]), (200, &json!("verified")));
+
+    // What the daemon says about a reference that never existed.
+    let mut never = reference.clone();
+    never["replyEventId"] = json!("00000000-0000-4000-8000-000000000000");
+    let never = json!({ "reference": never });
+    let (status, unknown) = unix_http_request(
+        &home,
+        "POST",
+        "/api/v1/attribution/resolve",
+        Some(&never.to_string()),
+    )?;
+    assert_eq!(status, 404);
+    assert!(unknown.contains("attribution_not_found"), "{unknown}");
+
+    // Without access: the same caller-held reference, on a transport the
+    // daemon does not treat as the owner. Every route gives that same answer.
+    let (status, health) = tcp_http_request(&address, "GET", "/api/v1/health", None)?;
+    assert_eq!(status, 200, "{health}");
+    let health: Value = serde_json::from_str(&health)?;
+    assert_eq!(
+        health["capabilities"]["replyAttributionContracts"],
+        json!([]),
+        "{health}"
+    );
+    let continuing = json!({ "reference": reference, "prompt": "and the next one?" });
+    for (method, route, body) in [
+        ("POST", "/api/v1/attribution/resolve", Some(&held)),
+        ("POST", "/api/v1/attribution/resolve", Some(&never)),
+        ("GET", mint_path.as_str(), None),
+        ("POST", "/api/v1/attribution/continue", Some(&continuing)),
+    ] {
+        let (status, refused) = tcp_http_request(&address, method, route, body)?;
+        assert_eq!(status, 404, "{method} {route}: {refused}");
+        assert_eq!(refused, unknown, "{method} {route}");
+        assert!(!refused.contains(NATIVE) && !refused.contains(session));
+    }
+
+    // The refused reply delivered nothing: the conversation still has the
+    // one session it started with, and no input reached it.
+    let (status, sessions) = json_request(&home, "GET", "/api/v1/sessions", None)?;
+    assert_eq!(status, 200, "{sessions}");
+    assert_eq!(sessions.as_array().map(Vec::len), Some(1), "{sessions}");
+    let (_, events) = unix_http_request(
+        &home,
+        "GET",
+        &format!("/api/v1/events?sessionId={session}"),
+        None,
+    )?;
+    assert!(!events.contains("and the next one?"), "{events}");
+
+    daemon.terminate()?;
+    Ok(())
+}
+
 #[test]
 fn daemon_start_names_a_coven_home_too_long_for_its_socket() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
@@ -2330,6 +2729,335 @@ fn grok_adapter_runs_a_plain_turn() -> anyhow::Result<()> {
 }
 
 #[test]
+fn adapter_install_agy_writes_trusted_manifest() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let coven = coven_bin();
+
+    let install = run_coven(&coven, &coven_home, &path, &["adapter", "install", "agy"])?;
+
+    assert_success("adapter install agy", &install);
+    assert_stdout_contains("adapter install agy", &install, "Installed adapter `agy`");
+    // The generic first-run hint applies: with --permission omitted agy runs
+    // in its own headless default, which can read the project and answer.
+    assert_stdout_contains(
+        "adapter install agy",
+        &install,
+        "coven run agy \"what is in this project?\"",
+    );
+    let manifest_path = coven_home.join("adapters").join("agy.json");
+    let manifest = serde_json::from_str::<Value>(&fs::read_to_string(manifest_path)?)?;
+    let adapter = manifest
+        .get("adapters")
+        .and_then(Value::as_array)
+        .and_then(|adapters| adapters.first())
+        .expect("installed manifest should include one adapter");
+    assert_eq!(adapter.get("id").and_then(Value::as_str), Some("agy"));
+    assert_eq!(
+        adapter.get("executable").and_then(Value::as_str),
+        Some("agy")
+    );
+    assert_eq!(
+        adapter.get("prompt_flag").and_then(Value::as_str),
+        Some("--print")
+    );
+
+    // Keep diagnosis independent of whether agy is installed on the
+    // contributor's machine.
+    let doctor = run_coven(
+        &coven,
+        &coven_home,
+        &OsString::new(),
+        &["adapter", "doctor", "agy"],
+    )?;
+    assert_failure("adapter doctor agy", &doctor);
+    assert_stdout_contains("adapter doctor agy", &doctor, "Antigravity CLI");
+    assert_stdout_contains("adapter doctor agy", &doctor, "manifest:");
+    assert_stdout_contains(
+        "adapter doctor agy",
+        &doctor,
+        "Adapter doctor found unavailable adapters",
+    );
+    Ok(())
+}
+
+/// A plain `coven run agy --permission read-only <prompt>` turn against a
+/// fake `agy` that records its argv. agy rejects positional prompts, so the
+/// recorded argv must end with the prompt bound to `--print`.
+#[test]
+fn agy_adapter_runs_a_plain_read_only_turn() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let fake_bin = temp_dir.path().join("bin");
+    let repo = temp_dir.path().join("repo");
+    let arg_log = temp_dir.path().join("agy-args.log");
+    fs::create_dir_all(&fake_bin)?;
+    fs::create_dir_all(&repo)?;
+    init_git_repo(&repo)?;
+    write_fake_agy(&fake_bin)?;
+    let path = prepend_path(&fake_bin);
+    let coven = coven_bin();
+
+    let install = run_coven(&coven, &coven_home, &path, &["adapter", "install", "agy"])?;
+    assert_success("adapter install agy", &install);
+    let doctor = run_coven(&coven, &coven_home, &path, &["adapter", "doctor", "agy"])?;
+    assert_success("adapter doctor available agy", &doctor);
+
+    let arg_log_value = arg_log.to_string_lossy().into_owned();
+    let turn = run_coven_in(
+        &coven,
+        &coven_home,
+        &path,
+        &repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--permission",
+            "read-only",
+            "explain this repo",
+        ],
+    )?;
+    assert_success("agy turn", &turn);
+    assert_stdout_contains("agy turn", &turn, "fake agy reply");
+
+    let invocations = fs::read_to_string(&arg_log)?;
+    let args: Vec<&str> = invocations.lines().collect();
+    assert_eq!(args.first(), Some(&"BEGIN"));
+    assert!(invocations.contains("--output-format\ntext\n"));
+    assert!(
+        args.iter()
+            .any(|arg| arg.starts_with("--settings={") && arg.contains("\"deny\"")),
+        "read-only must reach agy as session settings: {invocations}"
+    );
+    assert!(!invocations.contains("--dangerously-skip-permissions"));
+    assert_eq!(args.last(), Some(&"--print=explain this repo"));
+    Ok(())
+}
+
+struct AgyFixture {
+    _temp_dir: tempfile::TempDir,
+    coven_home: PathBuf,
+    path: std::ffi::OsString,
+    repo: PathBuf,
+    arg_log: PathBuf,
+}
+
+fn installed_fake_agy() -> anyhow::Result<AgyFixture> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let fake_bin = temp_dir.path().join("bin");
+    let repo = temp_dir.path().join("repo");
+    let arg_log = temp_dir.path().join("agy-args.log");
+    fs::create_dir_all(&fake_bin)?;
+    fs::create_dir_all(&repo)?;
+    init_git_repo(&repo)?;
+    write_fake_agy(&fake_bin)?;
+    let path = prepend_path(&fake_bin);
+    let install = run_coven(
+        &coven_bin(),
+        &coven_home,
+        &path,
+        &["adapter", "install", "agy"],
+    )?;
+    assert_success("adapter install agy", &install);
+    Ok(AgyFixture {
+        _temp_dir: temp_dir,
+        coven_home,
+        path,
+        repo,
+        arg_log,
+    })
+}
+
+/// `coven run agy --stream-json` reads agy's own event stream and prints
+/// the frames Coven's stream consumers read: the tool call, its result, the
+/// response, and a result carrying agy's conversation id and token usage.
+#[test]
+fn agy_stream_json_run_shows_the_tool_call_and_thinking_usage() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let arg_log_value = fixture.arg_log.to_string_lossy().into_owned();
+    let turn = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--stream-json",
+            "--think",
+            "explain this repo",
+        ],
+    )?;
+    assert_success("agy stream turn", &turn);
+
+    let frames: Vec<serde_json::Value> = String::from_utf8(turn.stdout.clone())?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let of_type = |kind: &str| -> Vec<&serde_json::Value> {
+        frames
+            .iter()
+            .filter(|frame| frame["type"] == kind)
+            .collect()
+    };
+    let conversation = "edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3";
+
+    let assistant = of_type("assistant");
+    let tool_use = assistant
+        .iter()
+        .map(|frame| &frame["message"]["content"][0])
+        .find(|block| block["type"] == "tool_use")
+        .expect("the tool call must be visible in the stream");
+    assert_eq!(tool_use["name"], "run_command");
+    assert_eq!(tool_use["input"]["CommandLine"], "echo hello_headless_demo");
+
+    let tool_results = of_type("tool_result");
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0]["tool_use_id"], tool_use["id"]);
+    assert_eq!(tool_results[0]["is_error"], false);
+    assert_eq!(
+        tool_results[0]["content"][0]["text"],
+        "hello_headless_demo\r\n"
+    );
+
+    let text = assistant
+        .iter()
+        .map(|frame| &frame["message"]["content"][0])
+        .find(|block| block["type"] == "text")
+        .expect("the response text must be in the stream");
+    assert_eq!(text["text"], "It printed hello.");
+
+    let native_result = of_type("result")
+        .into_iter()
+        .find(|frame| frame["harness_session_id"] == conversation)
+        .expect("agy's own result must reach the stream with its conversation id");
+    assert_eq!(native_result["is_error"], false);
+    assert_eq!(native_result["usage"]["thinking_tokens"], 551);
+    assert_ne!(
+        native_result["session_id"], conversation,
+        "session_id is the Coven ledger id, not agy's conversation id"
+    );
+    assert!(
+        frames.iter().all(|frame| frame.get("event").is_none()),
+        "no untranslated agy event may reach stdout"
+    );
+
+    let invocations = fs::read_to_string(&fixture.arg_log)?;
+    let args: Vec<&str> = invocations.lines().collect();
+    assert!(invocations.contains("--output-format\nstream-json\n"));
+    assert!(invocations.contains("--effort\nhigh\n"));
+    assert!(
+        !invocations.contains("--input-format"),
+        "a one-shot stream run must not ask agy to read prompts from stdin"
+    );
+    assert_eq!(args.last(), Some(&"--print=explain this repo"));
+    Ok(())
+}
+
+#[test]
+fn agy_stream_json_input_is_refused_before_launch() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let arg_log_value = fixture.arg_log.to_string_lossy().into_owned();
+    let turn = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--stream-json",
+            "--stream-json-input",
+            "explain this repo",
+        ],
+    )?;
+    assert!(!turn.status.success(), "the run must be refused");
+    let stderr = String::from_utf8_lossy(&turn.stderr);
+    assert!(
+        stderr.contains("--stream-json-input") && stderr.contains("agy"),
+        "the refusal must name the flag and the harness: {stderr}"
+    );
+    assert!(!fixture.arg_log.exists(), "agy must not have been launched");
+    Ok(())
+}
+
+#[test]
+fn adapter_models_lists_what_the_harness_reports() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let listing = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "models", "agy", "--json"],
+    )?;
+    assert_success("adapter models agy", &listing);
+    let report: serde_json::Value = serde_json::from_slice(&listing.stdout)?;
+    assert_eq!(report["harness"], "agy");
+    assert_eq!(
+        report["models"],
+        serde_json::json!([
+            {"id": "gemini-4-neon-xhigh", "label": "Gemini 4 Neon (XHigh)"},
+            {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+            {"id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)"},
+        ])
+    );
+
+    let table = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "models", "agy"],
+    )?;
+    assert_success("adapter models agy table", &table);
+    assert_stdout_contains("adapter models agy table", &table, "gemini-4-neon-high");
+    assert_stdout_contains("adapter models agy table", &table, "Gemini 4 Neon (High)");
+    Ok(())
+}
+
+#[test]
+fn adapter_models_reports_the_harness_sign_in_message() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let listing = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_SIGNED_OUT", "1")],
+        &["adapter", "models", "agy"],
+    )?;
+    assert!(!listing.status.success());
+    let stderr = String::from_utf8_lossy(&listing.stderr);
+    assert!(
+        stderr.contains("Please sign in to view available models"),
+        "the harness's own reason must be shown: {stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn adapter_models_says_when_an_adapter_has_no_model_listing() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let listing = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "models", "codex"],
+    )?;
+    assert!(!listing.status.success());
+    let stderr = String::from_utf8_lossy(&listing.stderr);
+    assert!(
+        stderr.contains("codex") && stderr.contains("does not declare a model listing"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
 fn adapter_install_hermes_replaces_existing_manifest() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");
@@ -3038,6 +3766,52 @@ fn write_shutdown_fake_codex(fake_bin: &Path, pid_file: &Path) -> anyhow::Result
     let mut permissions = fs::metadata(&codex)?.permissions();
     permissions.set_mode(0o755);
     fs::set_permissions(&codex, permissions)?;
+    Ok(())
+}
+
+fn write_fake_agy(fake_bin: &Path) -> anyhow::Result<()> {
+    let agy = fake_bin.join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+if [ -n "$FAKE_AGY_ARG_LOG" ]; then
+  printf 'BEGIN\n' >> "$FAKE_AGY_ARG_LOG"
+  for arg in "$@"; do
+    printf '%s\n' "$arg" >> "$FAKE_AGY_ARG_LOG"
+  done
+fi
+
+if [ "$1" = "models" ]; then
+  if [ -n "$FAKE_AGY_SIGNED_OUT" ]; then
+    printf 'Fetching available models...\n' >&2
+    printf 'Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n' >&2
+    exit 1
+  fi
+  printf 'gemini-4-neon-xhigh           Gemini 4 Neon (XHigh)\n'
+  printf 'gemini-4-neon-high            Gemini 4 Neon (High)\n'
+  printf 'gemini-pro-orchestrator       Orchestrator (Carbon)\n'
+  printf '...\n'
+  exit 0
+fi
+
+case " $* " in
+  *" stream-json "*)
+    printf '%s\n' '{"event":"init","conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","init":{"cwd":"/workspace/project","tools":["ask_permission","run_command","write_to_file"],"permission_mode":"request-review"}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":0,"state":"DONE","step_type":"user_input"}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.07,"tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hello_headless_demo"},"output":"hello_headless_demo\r\n"}}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":5,"state":"ACTIVE","step_type":"agent_response","text_delta":"It printed "}}'
+    printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","step_index":5,"state":"DONE","step_type":"agent_response","text_delta":"hello.","duration_seconds":6.28,"usage":{"input_tokens":10302,"output_tokens":582,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":10884}}}'
+    printf '%s\n' '{"event":"result","result":{"conversation_id":"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3","status":"SUCCESS","response":"It printed hello.","duration_seconds":6.88,"num_turns":1,"usage":{"input_tokens":10418,"output_tokens":589,"thinking_tokens":551,"cache_read_tokens":8113,"total_tokens":11007}}}'
+    exit 0
+    ;;
+esac
+
+printf 'fake agy reply\n'
+"#,
+    )?;
+    let mut permissions = fs::metadata(&agy)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&agy, permissions)?;
     Ok(())
 }
 
