@@ -32,11 +32,9 @@ const SUPREME: &str = "supreme";
 
 static FRONTMATTER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\A---\r?\n((?s).*?)\r?\n---").expect("valid frontmatter regex"));
-static FRONTMATTER_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^([A-Za-z_][\w-]*):\s+"?([^"]*?)"?\s*$"#).expect("valid field regex")
+static IDENTITY_ORDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^- \*\*Order:\*\*[ \t]*([^\r\n]*)\r?$").expect("valid order-line regex")
 });
-static IDENTITY_ORDER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^- \*\*Order:\*\*\s*(.+)$").expect("valid order-line regex"));
 
 /// Outcome of checking a COVEN_HOME against its orders registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,12 +97,25 @@ fn frontmatter(text: &str) -> Option<HashMap<String, Vec<String>>> {
     let block = FRONTMATTER.captures(text)?.get(1)?.as_str();
     let mut fields: HashMap<String, Vec<String>> = HashMap::new();
     for line in block.lines() {
-        if let Some(field) = FRONTMATTER_FIELD.captures(line) {
-            fields
-                .entry(field[1].to_string())
-                .or_default()
-                .push(field[2].to_string());
+        // Count the key before inspecting the value. A blank or malformed
+        // second declaration must not silently disappear.
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim_end();
+        if !matches!(key, "familiar" | "order" | "order_role") {
+            continue;
         }
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        fields
+            .entry(key.to_owned())
+            .or_default()
+            .push(value.to_owned());
     }
     Some(fields)
 }
@@ -797,6 +808,35 @@ purpose = "Watches."
             check(canon.home()),
             "cody IDENTITY.md Order line does not name Builders",
         );
+    }
+
+    #[test]
+    fn blank_duplicate_frontmatter_keys_still_count() {
+        let canon = Canon::new();
+        for field in ["familiar", "order", "order_role"] {
+            canon.write(
+                "roles/familiars/cody/build/ROLE.md",
+                &format!(
+                    "---\nfamiliar: cody\norder: builder\norder_role: implementer\n{field}:\n---\n"
+                ),
+            );
+            assert_refused(
+                check(canon.home()),
+                &format!("must declare {field} exactly once (found 2)"),
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_identity_order_cannot_borrow_the_next_line() {
+        let canon = Canon::new();
+        for text in ["- **Order:**\n", "- **Order:**\r\nBuilders\r\n"] {
+            canon.write("familiars/cody/IDENTITY.md", text);
+            assert_refused(
+                check(canon.home()),
+                "cody IDENTITY.md Order line does not name Builders",
+            );
+        }
     }
 
     #[test]
