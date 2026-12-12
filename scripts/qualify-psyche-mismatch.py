@@ -65,10 +65,17 @@ class Case:
         home.setup()
         return home
 
+    def provision(self, home):
+        # A refusal must come from the mismatched installation, so first give
+        # the fixture's routine a valid checkout enrollment at activation.
+        self.fx["invoke"]([self.coven, "project", "create", "--name", "Mismatch", "--root", home.project],
+                          env=home.env, cwd=home.root)
+        home.provision()
+
     def before_dispatch(self, root):
         home = self.home(root)
         with home.running():
-            home.provision()
+            self.provision(home)
             counts = [home.count()]
             self.mismatch(home)
             first = refused(home, home.dispatch)
@@ -85,7 +92,7 @@ class Case:
     def after_dispatch(self, root):
         home, command, key = self.home(root), self.fx["command"], self.fx["KEY"]
         with home.running():
-            home.provision()
+            self.provision(home)
             result = home.action(home.dispatch)["result"]
             events = command("events", adoptionKey=key, executionId=result["executionId"], limit=1, reset=False)
             settle = command("settle", adoptionKey=key, result=result)
