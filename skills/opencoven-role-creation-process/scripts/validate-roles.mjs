@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -80,6 +81,27 @@ for (const familiar of selected) {
       if (!fs.existsSync(workflowFile)) errors.push(`${familiar}:${roleId} missing workflow ${workflow}`);
     }
     roles.push(`${familiar}:${roleId}`);
+  }
+}
+
+// The Rust check owns roster membership and the canonical role catalog.
+// Other doctor checks (for example, a stopped daemon) can also cause exit 1.
+if (fs.existsSync(path.join(covenHome, "orders.toml"))) {
+  const doctor = spawnSync("coven", ["doctor", "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, COVEN_HOME: path.resolve(covenHome) },
+    timeout: 30_000,
+  });
+  let orders;
+  if (doctor.status === 0 || doctor.status === 1) {
+    try {
+      orders = JSON.parse(doctor.stdout).checks.find((check) => check.id === "orders");
+    } catch {
+      // A missing or malformed report cannot establish order membership.
+    }
+  }
+  if (orders?.status !== "pass") {
+    errors.push(orders?.message || "cannot verify orders with coven doctor --json");
   }
 }
 
