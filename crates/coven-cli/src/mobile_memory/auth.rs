@@ -679,14 +679,20 @@ mod tests {
     fn out_of_order_clock_samples_keep_valid_requests_usable() {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
-        auth.insert_nonce(id, [1; 32], 101, 101).unwrap();
-        auth.insert_nonce(id, [2; 32], 100, 100).unwrap();
+        let first_nonce: [u8; 32] =
+            Sha256::digest(b"out_of_order_clock_samples_keep_valid_requests_usable:first").into();
+        let second_nonce: [u8; 32] = Sha256::digest(
+            b"out_of_order_clock_samples_keep_valid_requests_usable:second",
+        )
+        .into();
+        auth.insert_nonce(id, first_nonce, 101, 101).unwrap();
+        auth.insert_nonce(id, second_nonce, 100, 100).unwrap();
         assert_eq!(
-            auth.insert_nonce(id, [1; 32], 100, 101),
+            auth.insert_nonce(id, first_nonce, 100, 101),
             Err(MobileAuthError::RequestReplayed)
         );
         // A nonce is device-scoped, not a reason to reject another paired device.
-        auth.insert_nonce(Uuid::new_v4(), [1; 32], 101, 101)
+        auth.insert_nonce(Uuid::new_v4(), first_nonce, 101, 101)
             .unwrap();
     }
 
