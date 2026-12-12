@@ -11,7 +11,6 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::random;
 use chrono::{DateTime, Utc};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -2847,7 +2846,7 @@ mod tests {
         let now = Utc::now();
         let invitation = state
             .pairing
-            .begin_pairing(random::<[u8; 32]>(), now + PAIRING_LIFETIME)
+            .begin_pairing(rand::random::<[u8; 32]>(), now + PAIRING_LIFETIME)
             .unwrap();
         let enrolled = state
             .pairing
