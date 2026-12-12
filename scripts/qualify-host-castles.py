@@ -208,7 +208,7 @@ def run_journey(script: Path, binary: Path, scratch: Path, timeout: int) -> dict
 
 
 def qualify(binary: Path, revision: str, coven_revision: str | None, host_source: Path | None, timeout: int) -> dict:
-    binary = binary.resolve(strict=True)
+    binary = binary.absolute()
     native = native_executable(binary)
     if coven_revision is not None:
         if not SHA.fullmatch(coven_revision):
