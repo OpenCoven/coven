@@ -8,6 +8,7 @@ mod highlight;
 mod persistence;
 mod render;
 mod settings;
+mod workspace;
 
 // Re-export the public types so callers see them at `tui::chat::*` instead of
 // having to reach into `tui::chat::app::*`. Matches the surface of the old

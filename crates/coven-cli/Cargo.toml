@@ -11,6 +11,7 @@ name = "coven"
 path = "src/main.rs"
 
 [features]
+local-layout = ["coven-workspace/local-layout"]
 default = []
 threads-test-clock = ["time/serde-well-known"]
 
@@ -52,6 +53,7 @@ name = "threads_terminal_recovery"
 required-features = ["threads-test-clock"]
 
 [dependencies]
+coven-workspace = { path = "../coven-workspace", version = "0.1.0" }
 # Rust Castle reconciliation and the independently runnable authenticated peer.
 coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "e455ee4e41d4add8baf0da12488c4817ccd65a8f", version = "0.1.0" }
 coven-afs = { path = "../coven-afs", version = "0.1.0" }
@@ -119,7 +121,7 @@ dirs-next = "2"
 chacha20poly1305 = { version = "0.10", features = ["std", "rand_core"] }
 globset = "0.4"
 # Chat TUI
-ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm", "underline-color", "unstable-rendered-line-info"] }
 unicode-width = "0.2"
 textwrap = "0.16"
 unicode-casefold = "0.2.0"

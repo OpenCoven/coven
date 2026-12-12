@@ -1090,6 +1090,24 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ),
         ("POST", "/afs/sessions") => afs_create(coven_home, body),
         ("GET", "/afs/sessions") => afs_list(coven_home),
+        ("GET", p) if p.starts_with("/afs/sessions/") && p.ends_with("/receipt") => {
+            if authority != RequestAuthority::OwnerLocalIpc || !path.starts_with("/api/v1/") {
+                return api_error(404, "not_found", "Route not found.", None);
+            }
+            let Some((id, Some(action))) = afs_target(p) else {
+                return api_error(404, "not_found", "Route not found.", None);
+            };
+            let Some(session) = query
+                .and_then(|q| decoded_query_param(q, "sessionId"))
+                .filter(|_| action == "receipt")
+            else {
+                return api_error(400, "invalid_request", "A sessionId is required.", None);
+            };
+            match crate::afs::AfsStore::new(coven_home).receipt(&id, &session) {
+                Ok(view) => json_response(200, &view),
+                Err(error) => afs_failure(error),
+            }
+        }
         ("GET", p) if p.starts_with("/afs/sessions/") => afs_read(coven_home, p, query),
         ("POST", p) if p.starts_with("/afs/sessions/") => afs_write(coven_home, p, body),
         ("DELETE", p) if p.starts_with("/afs/sessions/") => afs_delete(coven_home, p),
@@ -16580,6 +16598,32 @@ pub(crate) mod tests {
     }
     use super::*;
     use crate::api_routes::{COVEN_API_ROUTE_VERSION, SUPPORTED_API_ROUTE_VERSIONS};
+
+    #[test]
+    fn afs_receipt_requires_versioned_owner_ipc() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let route = "/afs/sessions/afs-example/receipt";
+        for (path, authority) in [
+            (route.to_string(), RequestAuthority::OwnerLocalIpc),
+            (format!("/api/v1{route}"), RequestAuthority::Tcp),
+        ] {
+            let response = handle_request_with_runtime_and_authority(
+                "GET",
+                &path,
+                temp.path(),
+                None,
+                None,
+                &NoopSessionRuntime,
+                authority,
+            )?;
+            assert_eq!(response.status, 404);
+        }
+        assert_eq!(
+            handle_request("GET", &format!("/api/v1{route}"), temp.path(), None)?.status,
+            400
+        );
+        Ok(())
+    }
 
     fn doctor_boundary_request(home: &Path, authority: RequestAuthority) -> Result<ApiResponse> {
         handle_request_with_runtime_and_authority(

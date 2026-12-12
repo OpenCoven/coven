@@ -1,6 +1,7 @@
 //! Chat application state, behavior, and helpers. Owns `App` and all of its
 //! methods; provides `discover_agents` and the spinner-frame data.
 
+use super::workspace::ChatWorkspace;
 use crate::timestamp::Rfc3339;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -211,6 +212,7 @@ pub(super) struct App {
     pub(super) input: String,
     pub(super) cursor_pos: usize,
     pub(super) scroll_offset: usize,
+    pub(super) last_bottom: usize,
     pub(super) agents: Vec<AgentInfo>,
     pub(super) active_agent: Option<usize>,
     project_label: String,
@@ -228,6 +230,7 @@ pub(super) struct App {
     /// time; `None` whenever we are not responding.
     pub(super) responding_since: Option<Instant>,
     pub(super) last_tick: Instant,
+    pub(super) workspace: super::workspace::Workspace,
     pub(super) active_session_id: Option<String>,
     pub(super) last_event_seq: Option<i64>,
     event_poll_backoff_until: Option<Instant>,
@@ -375,6 +378,10 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         summary: "Open the daemon session overlay",
     },
     SlashCommand {
+        name: "/workspace",
+        summary: "Inspect a reply with footnotes (Ctrl+G)",
+    },
+    SlashCommand {
         name: "/attach",
         summary: "Attach to a daemon session",
     },
@@ -458,6 +465,7 @@ impl App {
             input: String::new(),
             cursor_pos: 0,
             scroll_offset: 0,
+            last_bottom: 0,
             agents,
             active_agent,
             project_label: current_project_label(),
@@ -469,6 +477,7 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
+            workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
             event_poll_backoff_until: None,
@@ -840,6 +849,8 @@ impl App {
         }
         self.messages.clear();
         self.scroll_offset = 0;
+        self.last_bottom = 0;
+        self.workspace = Default::default();
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -862,6 +873,7 @@ impl App {
     /// the head of an in-flight line still streaming into that transcript
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
+        self.workspace = Default::default();
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -954,6 +966,10 @@ impl App {
             "/session" | "/sessions" => {
                 self.refresh_sessions();
                 self.show_session_overlay = !self.show_session_overlay;
+                SlashCommandResult::Handled
+            }
+            "/workspace" => {
+                self.workspace.toggle();
                 SlashCommandResult::Handled
             }
             "/attach" => {
@@ -1362,6 +1378,12 @@ impl App {
         // daemon session.
         if harness::harness_supports_stream_mode(harness) {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
+                if self.active_session_id.as_ref() != Some(&stream_id) {
+                    self.workspace = Default::default();
+                    if let Ok(session) = self.client.get_session(&stream_id) {
+                        self.workspace.bind(&session);
+                    }
+                }
                 self.active_session_id = Some(stream_id.clone());
                 self.active_session_harness = Some(harness.to_string());
                 self.chat_owns_active_session = true;
@@ -1399,6 +1421,7 @@ impl App {
         let result = result.and_then(|request| self.client.launch_session(request));
         match result {
             Ok(session) => {
+                self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = true;
@@ -1593,6 +1616,7 @@ impl App {
     pub(super) fn attach_session(&mut self, session_id: &str) {
         match self.resolve_session_reference(session_id) {
             Ok(session) => {
+                self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = false;
@@ -1636,6 +1660,7 @@ impl App {
         match self.client.summon_session(session_id) {
             Ok(session) => {
                 self.push_system_message(&format!("Summoned session {session_id}."));
+                self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 // Summon attaches to an externally-spawned (or
@@ -1843,6 +1868,10 @@ impl App {
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
                     return changed;
                 }
+                if event.session_id != session_id {
+                    return self
+                        .record_event_poll_failure(anyhow::anyhow!("Session scope changed"));
+                }
                 self.last_event_seq = Some(event.seq);
                 self.push_event_message(&event);
                 changed = true;
@@ -1864,6 +1893,7 @@ impl App {
     }
 
     fn record_event_poll_failure(&mut self, error: anyhow::Error) -> bool {
+        self.workspace.invalidate();
         let message = error.to_string();
         if is_api_mismatch_error(&message) {
             self.event_poll_paused_for_api_mismatch = true;
@@ -2424,9 +2454,19 @@ impl App {
             }
             return;
         }
+        let data = (event.kind == "output")
+            .then(|| event_payload_text(event, "data"))
+            .flatten();
+        self.workspace.timeline.observe(
+            &event.session_id,
+            &event.id,
+            event.seq,
+            &event.kind,
+            data.as_deref(),
+        );
         match event.kind.as_str() {
             "output" => {
-                if let Some(data) = event_payload_text(event, "data") {
+                if let Some(data) = data {
                     self.maybe_capture_codex_session_id(&data);
                     // Stale-id detection is scoped per-mode to avoid
                     // false-positive auto-retries on assistant text
@@ -2644,7 +2684,7 @@ impl App {
     }
 
     pub(super) fn tick_timeout(&self) -> Option<Duration> {
-        if self.is_responding {
+        if self.is_responding || self.workspace.open {
             return Some(CHAT_TICK_INTERVAL.saturating_sub(self.last_tick.elapsed()));
         }
 
@@ -2674,7 +2714,7 @@ impl App {
             self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
         }
         let session_changed = self.poll_session_events();
-        spinner_changed || session_changed
+        self.workspace.poll(self.coven_home.as_deref()) || spinner_changed || session_changed
     }
 
     pub(super) fn insert_char(&mut self, c: char) {
@@ -2962,6 +3002,7 @@ fn is_chat_local_slash(input: &str) -> bool {
     matches!(
         command.as_str(),
         "/help"
+            | "/workspace"
             | "/h"
             | "/commands"
             | "/palette"
@@ -3877,6 +3918,57 @@ mod tests {
                 id: "persisted-session".to_string()
             })
         );
+    }
+
+    #[test]
+    fn narrow_chat_tracks_the_reply_until_scrolled_up() {
+        let mut app = app_with_agents(vec![agent("codex", true)]);
+        app.messages.clear();
+        for i in 0..6 {
+            app.push_system_message(&format!("Attached to daemon session 12345678-1234-4321-9876-0123456789{i:02} (codex, completed)"));
+        }
+        render_app_plain(&mut app, 40, 15);
+        app.push_agent_message("Codex", "visible reply");
+        assert!(render_app_plain(&mut app, 40, 15).contains("visible reply"));
+        app.scroll_offset = 0;
+        app.push_system_message("later");
+        assert!(!render_app_plain(&mut app, 40, 15).contains("visible reply"));
+        app.scroll_to_bottom();
+        assert!(render_app_plain(&mut app, 40, 15).contains("later"));
+    }
+
+    #[test]
+    fn workspace_is_local_and_preserves_chat_state_after_exit() {
+        let client =
+            RecordingChatClient::with_session(test_session("one", "codex", "first", "completed"));
+        client.events.borrow_mut().extend([
+            output_event(1, "one", "codex\nhello"),
+            output_event(2, "one", "hello"),
+            terminal_event(3, "one", "exit"),
+        ]);
+        let (mut app, mirror) = app_with_client(client);
+        app.attach_session("one");
+        assert!(app.active_session_id.is_none());
+        app.insert_str("/workspace");
+        app.handle_input();
+        assert!(app.workspace.open);
+        assert!(mirror.launched.borrow().is_empty());
+        let selected = app.workspace.timeline.selected().unwrap();
+        assert_eq!(selected.event, "event-1");
+        assert_eq!(selected.receipt.as_deref(), Some("event-3"));
+        app.workspace.toggle();
+        app.insert_str("one\n雨");
+        app.move_cursor_left();
+        let before = (app.input.clone(), app.cursor_pos, app.scroll_offset);
+        app.workspace.toggle();
+        assert!(render_app_plain(&mut app, 80, 24).contains("Reply with footnotes"));
+        app.workspace.toggle();
+        assert_eq!(
+            (app.input.clone(), app.cursor_pos, app.scroll_offset),
+            before
+        );
+        app.start_new_conversation();
+        assert!(app.workspace.timeline.selected().is_none());
     }
 
     #[test]
