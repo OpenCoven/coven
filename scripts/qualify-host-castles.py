@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -92,12 +93,13 @@ def native_executable(binary: Path) -> Path:
     resolved = binary.resolve(strict=True)
     if resolved.suffix != ".js":
         return resolved
-    packages = resolved.parent.parent / "node_modules" / "@opencoven"
-    names = ["coven.exe", "coven"] if os.name == "nt" else ["coven"]
-    found = sorted(p for name in names for p in packages.glob(f"cli-*/bin/{name}") if p.is_file())
-    if len(found) != 1:
-        raise Refusal(f"expected one native executable beside {resolved}; found {len(found)}")
-    return found[0]
+    # Use the wrapper's platform selection and Node resolution, including
+    # hoisted packages and the nested dependency preferred over a sibling.
+    result = run([resolved, "--print-native-binary-path"], timeout=60)
+    paths = os.fsdecode(result.stdout).splitlines()
+    if result.returncode or len(paths) != 1 or not Path(paths[0]).is_absolute() or not Path(paths[0]).is_file():
+        raise Refusal("npm wrapper did not resolve a native executable")
+    return Path(paths[0]).resolve(strict=True)
 
 
 def embeds(path: Path, revision: str) -> bool:
@@ -146,16 +148,53 @@ def export_journeys(revision: str, source: Path | None, into: Path) -> None:
         raise Refusal(f"coven-host {revision} lacks {', '.join(missing)}")
 
 
+# Two Darwin journeys explicitly choose /tmp for short socket paths. Keep
+# their temporary profiles inside our short private root even on timeout.
+JOURNEY_MAIN = """
+import runpy, sys, tempfile
+sys.argv = sys.argv[1:]
+original = tempfile.TemporaryDirectory
+def private_directory(*args, **kwargs):
+    kwargs['dir'] = tempfile.gettempdir()
+    return original(*args, **kwargs)
+tempfile.TemporaryDirectory = private_directory
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+
+
+def stop_profiles(binary: Path, scratch: Path, env: dict) -> None:
+    """Detached daemons escape the journey group. Stop them through their own CLI."""
+    for state in scratch.rglob("daemon.json"):
+        if state.is_symlink() or state.resolve() != state or not state.is_file():
+            raise Refusal("unsafe daemon state in the journey directory")
+        stopped = run([binary, "daemon", "stop"], env=dict(env, COVEN_HOME=str(state.parent)), timeout=45)
+        if stopped.returncode:
+            raise Refusal("could not stop a disposable journey daemon")
+
+
 def run_journey(script: Path, binary: Path, scratch: Path, timeout: int) -> dict:
+    scratch = scratch.resolve(strict=True)
     env = dict(os.environ, TMPDIR=str(scratch), TEMP=str(scratch), TMP=str(scratch), PYTHONDONTWRITEBYTECODE="1")
-    for name in ("COVEN_HOME", "COVEN_HOST_STATE"):
+    for name in ("COVEN_HOME", "COVEN_HOST_STATE", "PYTHONOPTIMIZE"):
         env.pop(name, None)
     started = time.monotonic()
-    try:
-        done = run([sys.executable, "-B", script.name, binary], cwd=script.parent, env=env, timeout=timeout)
-        code, out, err = done.returncode, done.stdout, done.stderr
-    except subprocess.TimeoutExpired as expired:
-        code, out, err = None, expired.stdout or b"", expired.stderr or b""
+    command = [sys.executable, "-B", "-c", JOURNEY_MAIN, script.name, str(binary)]
+    with subprocess.Popen(command, cwd=script.parent, env=env, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            # Kill the whole private group before reaping its leader. A detached
+            # daemon may keep pipes open, so stop it before draining output.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=30)
+            stop_profiles(binary, scratch, env)
+            out, err = proc.communicate(timeout=10)
+            code = None
     lines = out.decode(errors="replace").splitlines()
     result = {
         "journey": script.name,
@@ -169,6 +208,7 @@ def run_journey(script: Path, binary: Path, scratch: Path, timeout: int) -> dict
 
 
 def qualify(binary: Path, revision: str, coven_revision: str | None, host_source: Path | None, timeout: int) -> dict:
+    binary = binary.resolve(strict=True)
     native = native_executable(binary)
     if coven_revision is not None:
         if not SHA.fullmatch(coven_revision):

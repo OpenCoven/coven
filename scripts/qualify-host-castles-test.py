@@ -148,18 +148,77 @@ class Journeys(unittest.TestCase):
         self.assertFalse(report["qualified"])
         self.assertIsNone(report["journeys"][0]["exit"])
 
-    def test_npm_wrapper_resolves_to_its_one_native_executable(self):
+    def test_wrapper_resolves_the_platform_binary_in_nested_and_hoisted_installs(self):
         wrapper = self.root / "lib/node_modules/@opencoven/cli/bin/coven.js"
-        native = self.root / "lib/node_modules/@opencoven/cli/node_modules/@opencoven/cli-macos/bin/coven"
-        for path in (wrapper, native):
-            path.parent.mkdir(parents=True)
-            path.write_text("x")
-        self.assertEqual(qualify.native_executable(wrapper), native)
-        other = native.parents[2] / "cli-linux-x64/bin/coven"
-        other.parent.mkdir(parents=True)
-        other.write_text("y")
-        with self.assertRaisesRegex(qualify.Refusal, "expected one native executable"):
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes((qualify.REPO / "npm/coven/bin/coven.js").read_bytes())
+        wrapper.chmod(0o755)
+        with self.assertRaises(qualify.Refusal):
             qualify.native_executable(wrapper)
+        package = subprocess.check_output(
+            ["node", "-p", "({ 'darwin-arm64':'cli-macos', 'darwin-x64':'cli-macos-x64',"
+             "'linux-x64':'cli-linux-x64' })[process.platform+'-'+process.arch]"], text=True).strip()
+        for root in (wrapper.parents[2], wrapper.parents[1] / "node_modules/@opencoven"):
+            native = root / package / "bin/coven"
+            native.parent.mkdir(parents=True)
+            native.write_text("fixture")
+            self.assertEqual(qualify.native_executable(wrapper), native)
+
+    def test_relative_binary_and_optimized_environment(self):
+        from unittest.mock import patch
+        self.journey(qualify.JOURNEYS[0], 'assert __debug__ and os.path.isabs(sys.argv[1])\n'
+                                          'if not __debug__ or not os.path.isfile(sys.argv[1]): sys.exit(3)\n'
+                                          'print("PASS checked")')
+        with patch.dict(os.environ, PYTHONOPTIMIZE="1"):
+            report = qualify.qualify(Path(os.path.relpath(self.binary)), self.commit("relative"), None, self.host, 60)
+        self.assertTrue(report["qualified"], report)
+
+    def test_optimized_parent_cannot_turn_a_failed_assertion_into_a_pass(self):
+        from unittest.mock import patch
+        self.journey(qualify.JOURNEYS[0], 'assert False, "wrong route"\nprint("PASS misleading")')
+        with patch.dict(os.environ, PYTHONOPTIMIZE="1"):
+            result = qualify.run_journey(self.host / qualify.JOURNEYS[0], self.binary, self.root, 60)
+        self.assertNotEqual(result["exit"], 0)
+        self.assertIn("wrong route", result["error"])
+
+    def test_timeout_cleans_up_the_process_group_and_stops_only_disposable_profiles(self):
+        import fcntl
+        from unittest.mock import patch
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        ready = self.root / "ready"
+        stopped = self.root / "stopped"
+        self.binary.write_text(f'#!/bin/sh\ntest "$1 $2" = "daemon stop" || exit 1\n'
+                               f'echo "$COVEN_HOME" > "{stopped}"\n')
+        child = ("import fcntl,sys,time; f=open(sys.argv[1],'w'); fcntl.flock(f,fcntl.LOCK_EX); "
+                 "f.write('ready'); f.flush(); time.sleep(30)")
+        self.journey(qualify.JOURNEYS[0], f"""import subprocess, tempfile, time
+from pathlib import Path
+profile = Path(tempfile.mkdtemp()) / 'profile'
+profile.mkdir()
+(profile / 'daemon.json').touch()
+subprocess.Popen([sys.executable, '-c', {child!r}, {str(ready)!r}])
+time.sleep(30)""")
+        # Deliver the timeout only after the child owns the lock.
+        original = subprocess.Popen.communicate
+
+        def communicate(proc, *args, **kwargs):
+            if proc.args[0] == sys.executable and kwargs.get("timeout") == 30:
+                import time
+                deadline = time.monotonic() + 15
+                while not ready.exists() or not ready.stat().st_size:
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        self.fail("child did not acquire its lock")
+                    time.sleep(0.01)
+                raise subprocess.TimeoutExpired(proc.args, 30)
+            return original(proc, *args, **kwargs)
+
+        with patch.object(subprocess.Popen, "communicate", communicate):
+            result = qualify.run_journey(self.host / qualify.JOURNEYS[0], self.binary, scratch, 30)
+        self.assertIsNone(result["exit"])
+        self.assertTrue(Path(stopped.read_text().strip()).is_relative_to(scratch))
+        with ready.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_command_line_prints_one_json_report_and_exit_status(self):
         done = subprocess.run([sys.executable, "-B", str(SCRIPT), "--coven", str(self.binary),
