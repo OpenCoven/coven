@@ -241,13 +241,13 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
-/// The digest profile and the three separately enrolled pair profiles.
+/// The digest profile and the four separately enrolled pair profiles.
 fn bridge_profile(profile: &str) -> bool {
     profile == PROFILE || pair_profile(profile)
 }
 
 fn pair_profile(profile: &str) -> bool {
-    profile == PAIR_PROFILE || profile == OUTCOME_PAIR_PROFILE || profile == ROLE_CATALOG_PROFILE
+    profile == PAIR_PROFILE || profile == OUTCOME_PAIR_PROFILE || catalog(profile).is_some()
 }
 
 #[derive(Clone, Copy)]
@@ -438,19 +438,20 @@ fn run(
                             )),
                         };
                 }
-                if profile == ROLE_CATALOG_PROFILE {
+                if let Some(pinned) = catalog(&profile) {
                     // Psyche advertises its owner's enrollment. Coven signs those workers
-                    // with exactly the restrictions this definition declares.
+                    // with exactly the restrictions this definition declares. The host
+                    // must support the one catalog this profile pins.
                     let supported = advertised["supportedCatalogs"]
                         .as_array()
-                        .is_some_and(|catalogs| catalogs.iter().any(|c| c == CATALOG_V1));
-                    let catalog = RoleCatalog::parse(&advertised["workerEnrollment"])
+                        .is_some_and(|catalogs| catalogs.iter().any(|c| c == pinned.pin()));
+                    let catalog = RoleCatalog::parse(&profile, &advertised["workerEnrollment"])
                         .ok()
                         .filter(|_| supported)
                         .ok_or_else(|| {
                             refused(
                                 ErrorCode::CapabilityUnsupported,
-                                "Installed Psyche has no valid catalog v1 role enrollment.",
+                                "Installed Psyche has no valid role enrollment for the pinned catalog.",
                             )
                         })?;
                     negotiated.workers = Some(PairEnrollment::RoleCatalog(
@@ -840,44 +841,50 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
         .unwrap_or_default();
     let versioned = r.outcome.is_some() || r.failed_dependency.is_some();
     let catalogued = r.catalog_digest.is_some() || r.admitted_digest.is_some();
-    let correct_profile = match (&request, invocation["profile"].as_str()) {
-        (PsycheRequest::Pair(pair), Some(ROLE_CATALOG_PROFILE))
-            if pair.profile() == ROLE_CATALOG_PROFILE =>
-        {
-            // The admitted set is recomputed from catalog v1, the signed enrollment and
-            // the binding's grant. The result contributes only its entry digests.
-            !versioned
-                && RoleCatalog::parse(&invocation["workerEnrollment"])?.validates_result(
-                    invocation,
-                    result,
-                    &expected,
-                    PAIR_CAPABILITIES,
-                )?
-        }
-        (PsycheRequest::Pair(pair), Some(PAIR_PROFILE)) if pair.profile() == PAIR_PROFILE => {
-            let workers = Workers::parse(&invocation["workerEnrollment"])?;
-            !versioned
-                && !catalogued
-                && r.workers.is_some()
-                && workers.validates_result(invocation, result, &expected)?
-        }
-        (PsycheRequest::Pair(pair), Some(OUTCOME_PAIR_PROFILE))
-            if pair.profile() == OUTCOME_PAIR_PROFILE =>
-        {
-            // The whole aggregate, including which lane failed, is recomputed from the
-            // signed request. The presented result only contributes its entry digests.
-            !catalogued
-                && Workers::parse(&invocation["workerEnrollment"])?
-                    .validates_outcome(invocation, pair, result)?
-        }
-        (PsycheRequest::Digest(_), Some(PROFILE)) => {
-            !versioned
-                && !catalogued
-                && r.profile == "psyche.automation.result.v1"
-                && r.workers.is_none()
-        }
-        _ => false,
-    };
+    let correct_profile =
+        match (&request, invocation["profile"].as_str()) {
+            (PsycheRequest::Pair(pair), Some(ROLE_CATALOG_PROFILE))
+                if pair.profile() == ROLE_CATALOG_PROFILE =>
+            {
+                // The admitted set is recomputed from catalog v1, the signed enrollment and
+                // the binding's grant. The result contributes only its entry digests.
+                !versioned
+                    && RoleCatalog::parse(ROLE_CATALOG_PROFILE, &invocation["workerEnrollment"])?
+                        .validates_result(invocation, result, &expected, PAIR_CAPABILITIES)?
+            }
+            (PsycheRequest::Pair(pair), Some(REVIEW_PROFILE))
+                if pair.profile() == REVIEW_PROFILE =>
+            {
+                // The whole aggregate, including the reviewer's verdict, is recomputed from
+                // the signed request, catalog v2 and the signed enrollment. An implementer
+                // result with no matching review is never a result.
+                RoleCatalog::parse(REVIEW_PROFILE, &invocation["workerEnrollment"])?
+                    .validates_review(invocation, pair, result, PAIR_CAPABILITIES)?
+            }
+            (PsycheRequest::Pair(pair), Some(PAIR_PROFILE)) if pair.profile() == PAIR_PROFILE => {
+                let workers = Workers::parse(&invocation["workerEnrollment"])?;
+                !versioned
+                    && !catalogued
+                    && r.workers.is_some()
+                    && workers.validates_result(invocation, result, &expected)?
+            }
+            (PsycheRequest::Pair(pair), Some(OUTCOME_PAIR_PROFILE))
+                if pair.profile() == OUTCOME_PAIR_PROFILE =>
+            {
+                // The whole aggregate, including which lane failed, is recomputed from the
+                // signed request. The presented result only contributes its entry digests.
+                !catalogued
+                    && Workers::parse(&invocation["workerEnrollment"])?
+                        .validates_outcome(invocation, pair, result)?
+            }
+            (PsycheRequest::Digest(_), Some(PROFILE)) => {
+                !versioned
+                    && !catalogued
+                    && r.profile == "psyche.automation.result.v1"
+                    && r.workers.is_none()
+            }
+            _ => false,
+        };
     if !correct_profile
         || invocation["producerInstance"] != r.producer_instance
         || invocation["invocationKey"] != r.invocation_key
@@ -1157,12 +1164,13 @@ fn reserve(
     Ok(packet)
 }
 
-/// Whether this packet's validated result is the outcome profile's terminal failure.
-fn settles_failed(packet: &Value) -> Result<bool> {
+/// The step and reason of the terminal failure this packet's validated result is, if
+/// any: the verifier's expectation mismatch or the reviewer's rejection.
+fn settles_failed(packet: &Value) -> Result<Option<(&'static str, &'static str)>> {
     Ok(
         match serde_json::from_value::<PsycheRequest>(packet["request"].clone())? {
-            PsycheRequest::Pair(pair) => pair.implies_failure(),
-            _ => false,
+            PsycheRequest::Pair(pair) => pair.failure(),
+            _ => None,
         },
     )
 }
@@ -1187,7 +1195,8 @@ fn settle(
     // The caller validated the result against the signed packet, so the terminal state
     // follows from the signed request alone. A failed attempt is never retried: every
     // Psyche definition is limited to one attempt, and this settlement is terminal.
-    let failed = settles_failed(packet)?;
+    let failure = settles_failed(packet)?;
+    let failed = failure.is_some();
     let terminal = if failed { "failed" } else { "succeeded" };
     ensure!(conn.execute("UPDATE automation_attempts SET state=?4,settled_at=?2 WHERE id=?1 AND state='started' AND adoption_key=?3",params![attempt,now.millis_z(),key,terminal])?==1,"attempt not live");
     ensure!(
@@ -1217,7 +1226,7 @@ fn settle(
         "run not live"
     );
     let id = format!("receipt-{}", Uuid::new_v4().simple());
-    let receipt = receipts::build_psyche_receipt(&id, &binding, &familiar, now, result, failed)?;
+    let receipt = receipts::build_psyche_receipt(&id, &binding, &familiar, now, result, failure)?;
     let adapter = TrustedAuthority::new(conn, home, now);
     let sidecar = adapter.produce_terminal_evidence(&AutomationTerminalAuthorityRequest {
         execution_binding: &binding,
