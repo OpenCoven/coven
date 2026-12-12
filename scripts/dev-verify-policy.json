@@ -1,5 +1,5 @@
 {
-  "policy_sha256": "d8ed89d493ae08a418035cdc2819e92ac15ff70bf054cb796f3cc036d3f5785c",
+  "policy_sha256": "04a142ff99eba3176d17effa1259e61939cab89496da398b801081684901df49",
   "commands": [
     [
       "python3",
@@ -126,6 +126,10 @@
     [
       "python3",
       "scripts/propose-engine-bump-test.py"
+    ],
+    [
+      "python3",
+      "scripts/qualify-host-castles-test.py"
     ],
     [
       "npm",

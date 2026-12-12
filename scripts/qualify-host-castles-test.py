@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Tests for the one-command installed Castle qualification."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).with_name("qualify-host-castles.py")
+spec = importlib.util.spec_from_file_location("qualify_host_castles", SCRIPT)
+qualify = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(qualify)
+
+PIN = "d031b333498c06250fd9410f702401851caa330f"
+OTHER = "e455ee4000000000000000000000000000000000"
+MANIFEST = f'coven-host = {{ git = "https://github.com/OpenCoven/coven-host", rev = "{PIN}", version = "0.1.0" }}\n'
+LOCK = f'source = "git+https://github.com/OpenCoven/coven-host?rev={PIN}#{PIN}"\n'
+
+
+def reader(manifest=MANIFEST, lock=LOCK):
+    return lambda path: manifest if path.endswith("Cargo.toml") else lock
+
+
+class Pin(unittest.TestCase):
+    def test_manifest_and_lock_agree_on_one_full_commit(self):
+        self.assertEqual(qualify.pinned_revision(reader()), PIN)
+
+    def test_this_checkout_pins_one_revision(self):
+        revision = qualify.pinned_revision(lambda path: (qualify.REPO / path).read_text(encoding="utf-8"))
+        self.assertRegex(revision, r"^[0-9a-f]{40}$")
+
+    def test_disagreement_between_manifest_and_lock_is_refused(self):
+        with self.assertRaisesRegex(qualify.Refusal, "but Cargo.lock resolves"):
+            qualify.pinned_revision(reader(lock=LOCK.replace(PIN, OTHER)))
+
+    def test_branch_tag_or_short_revision_is_refused(self):
+        for value in ("main", "v0.1.2", PIN[:12]):
+            with self.subTest(value=value), self.assertRaisesRegex(qualify.Refusal, "not a full commit"):
+                qualify.manifest_pin(MANIFEST.replace(PIN, value))
+
+    def test_missing_or_duplicated_dependency_is_refused(self):
+        for text in ("", MANIFEST * 2, MANIFEST.replace("OpenCoven/coven-host", "example/coven-host")):
+            with self.subTest(text=text[:40]), self.assertRaisesRegex(qualify.Refusal, "exactly one"):
+                qualify.manifest_pin(text)
+
+    def test_lock_that_resolved_another_commit_is_refused(self):
+        with self.assertRaisesRegex(qualify.Refusal, "resolves coven-host"):
+            qualify.lock_pin(LOCK.replace("#" + PIN, "#" + OTHER))
+
+
+class Journeys(unittest.TestCase):
+    """Run the real driver against a disposable coven-host repository and a stand-in binary."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.binary = self.root / "coven"
+        self.coven_revision = "a" * 40
+        self.binary.write_text(f"#!/bin/sh\n# built from {self.coven_revision}\necho 'coven v9.9.9 (test)'\n")
+        self.binary.chmod(self.binary.stat().st_mode | stat.S_IXUSR)
+        self.host = self.root / "coven-host"
+        (self.host / "tests").mkdir(parents=True)
+        self.git("init", "--quiet", "--initial-branch=main")
+        for name in qualify.JOURNEYS:
+            self.journey(name, 'print("PASS " + __file__.rsplit("/", 1)[-1])')
+        self.revision = self.commit("journeys")
+
+    def git(self, *args):
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+        return subprocess.run(["git", "-C", str(self.host), "-c", "commit.gpgsign=false", *args], check=True,
+                              capture_output=True, env=env).stdout.decode().strip()
+
+    def journey(self, name, body):
+        (self.host / name).write_text("import os, sys\n" + body + "\n")
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_passing_journeys_qualify_and_name_both_revisions_and_the_binary(self):
+        report = qualify.qualify(self.binary, self.revision, self.coven_revision, self.host, 60)
+        self.assertTrue(report["qualified"])
+        self.assertEqual(report["covenHostRevision"], self.revision)
+        self.assertEqual(report["covenRevision"], self.coven_revision)
+        self.assertEqual(report["covenSha256"], qualify.sha256(self.binary))
+        self.assertEqual(report["covenVersion"], "coven v9.9.9 (test)")
+        self.assertEqual([j["journey"] for j in report["journeys"]], [Path(n).name for n in qualify.JOURNEYS])
+        self.assertTrue(all(j["exit"] == 0 and len(j["passed"]) == 1 for j in report["journeys"]))
+
+    def test_journeys_come_from_the_pinned_commit_not_the_checkout(self):
+        self.journey(qualify.JOURNEYS[0], "sys.exit(7)")
+        later = self.commit("a later, failing journey")
+        self.assertTrue(qualify.qualify(self.binary, self.revision, None, self.host, 60)["qualified"])
+        report = qualify.qualify(self.binary, later, None, self.host, 60)
+        self.assertFalse(report["qualified"])
+        self.assertEqual(report["journeys"][0]["exit"], 7)
+        self.assertEqual([j["exit"] for j in report["journeys"][1:]], [0, 0, 0], "later journeys still run")
+
+    def test_journey_that_exits_zero_without_a_pass_line_does_not_qualify(self):
+        self.journey(qualify.JOURNEYS[1], "pass")
+        self.assertFalse(qualify.qualify(self.binary, self.commit("silent"), None, self.host, 60)["qualified"])
+
+    def test_failing_journey_is_reported_and_later_journeys_still_run(self):
+        self.journey(qualify.JOURNEYS[1], "import sys; print('PASS early'); print('lost the peer', file=sys.stderr); sys.exit(3)")
+        report = qualify.qualify(self.binary, self.commit("failing"), None, self.host, 60)
+        self.assertFalse(report["qualified"])
+        self.assertEqual([journey["exit"] for journey in report["journeys"]], [0, 3, 0, 0])
+        self.assertEqual(report["journeys"][1]["error"], "lost the peer")
+        self.assertEqual(report["journeys"][1]["passed"], ["PASS early"])
+
+    def test_journeys_receive_the_binary_and_no_inherited_profile(self):
+        self.journey(qualify.JOURNEYS[2], 'assert "COVEN_HOME" not in os.environ and "COVEN_HOST_STATE" not in os.environ\n'
+                                          'assert os.path.isfile(sys.argv[1]) and os.path.isdir(os.environ["TMPDIR"])\n'
+                                          'print("PASS isolated")')
+        revision = self.commit("isolation probe")
+        previous = {name: os.environ.get(name) for name in ("COVEN_HOME", "COVEN_HOST_STATE")}
+        os.environ.update(COVEN_HOME="/nonexistent/profile", COVEN_HOST_STATE="/nonexistent/state")
+        try:
+            report = qualify.qualify(self.binary, revision, None, self.host, 60)
+        finally:
+            for name, value in previous.items():
+                os.environ.pop(name, None) if value is None else os.environ.__setitem__(name, value)
+        self.assertEqual(report["journeys"][2]["passed"], ["PASS isolated"])
+
+    def test_binary_built_from_another_commit_is_refused_before_any_journey(self):
+        with self.assertRaisesRegex(qualify.Refusal, "does not embed Coven revision"):
+            qualify.qualify(self.binary, self.revision, "b" * 40, self.host, 60)
+
+    def test_unknown_host_revision_and_missing_journey_are_refused(self):
+        with self.assertRaises(qualify.Refusal):
+            qualify.qualify(self.binary, "c" * 40, None, self.host, 60)
+        (self.host / qualify.JOURNEYS[3]).unlink()
+        with self.assertRaisesRegex(qualify.Refusal, "lacks tests/test_multi_client.py"):
+            qualify.qualify(self.binary, self.commit("dropped a journey"), None, self.host, 60)
+
+    def test_timeout_is_reported_as_a_failed_journey(self):
+        self.journey(qualify.JOURNEYS[0], "import time; time.sleep(30)")
+        report = qualify.qualify(self.binary, self.commit("hang"), None, self.host, 1)
+        self.assertFalse(report["qualified"])
+        self.assertIsNone(report["journeys"][0]["exit"])
+
+    def test_npm_wrapper_resolves_to_its_one_native_executable(self):
+        wrapper = self.root / "lib/node_modules/@opencoven/cli/bin/coven.js"
+        native = self.root / "lib/node_modules/@opencoven/cli/node_modules/@opencoven/cli-macos/bin/coven"
+        for path in (wrapper, native):
+            path.parent.mkdir(parents=True)
+            path.write_text("x")
+        self.assertEqual(qualify.native_executable(wrapper), native)
+        other = native.parents[2] / "cli-linux-x64/bin/coven"
+        other.parent.mkdir(parents=True)
+        other.write_text("y")
+        with self.assertRaisesRegex(qualify.Refusal, "expected one native executable"):
+            qualify.native_executable(wrapper)
+
+    def test_command_line_prints_one_json_report_and_exit_status(self):
+        done = subprocess.run([sys.executable, "-B", str(SCRIPT), "--coven", str(self.binary),
+                               "--coven-revision", "not-a-commit"], capture_output=True)
+        self.assertEqual(done.returncode, 2)
+        self.assertFalse(json.loads(done.stdout)["qualified"])
+
+
+if __name__ == "__main__":
+    unittest.main()
