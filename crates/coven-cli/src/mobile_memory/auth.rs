@@ -681,10 +681,8 @@ mod tests {
         let id = Uuid::new_v4();
         let first_nonce: [u8; 32] =
             Sha256::digest(b"out_of_order_clock_samples_keep_valid_requests_usable:first").into();
-        let second_nonce: [u8; 32] = Sha256::digest(
-            b"out_of_order_clock_samples_keep_valid_requests_usable:second",
-        )
-        .into();
+        let second_nonce: [u8; 32] =
+            Sha256::digest(b"out_of_order_clock_samples_keep_valid_requests_usable:second").into();
         auth.insert_nonce(id, first_nonce, 101, 101).unwrap();
         auth.insert_nonce(id, second_nonce, 100, 100).unwrap();
         assert_eq!(
