@@ -1155,3 +1155,74 @@ fn a_stopped_first_budgeted_resume_of_an_unobserved_history_still_resumes_it() {
         );
     }
 }
+
+/// The engine-history lock and the ledger owner have different lifetimes.
+/// A daemon restart must distinguish two direct runs even if neither has
+/// ever had a registration in the daemon's runtime.
+#[test]
+fn startup_reconciles_a_killed_direct_owner_but_preserves_a_live_one() {
+    use std::time::{Duration, Instant};
+
+    let f = Fixture::new();
+    let dead_id = end_a_run_without_a_receipt(&f, &["--", "first"], libc::SIGKILL);
+    // Use a separate fixture for the second engine's barriers, sharing only
+    // the ledger. The first engine can finish reading its own release file.
+    let live = Fixture::new();
+    let mut child = live
+        .command()
+        .env("COVEN_HOME", f.0.path().join("state"))
+        .env("TEST_RESULT_GATE", "1")
+        .env("TEST_ECHO_SESSION", "1")
+        .args([
+            "run",
+            "coven-code",
+            "--max-turns",
+            "12",
+            "--stream-json",
+            "--",
+            "second",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_serialized()
+        .unwrap();
+    // The file barrier orders startup. This timeout only bounds a wedge.
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60);
+    while !live.0.path().join("ready").exists() {
+        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+            let _ = child.kill();
+            panic!(
+                "second engine failed to start after {:?}: {:?}",
+                started.elapsed(),
+                child.wait_with_output()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let start = f.command().args(["daemon", "start"]).output_serialized();
+    let during = f
+        .command()
+        .args(["sessions", "--all", "--json"])
+        .output_serialized();
+    let stop = f.command().args(["daemon", "stop"]).output_serialized();
+    fs::write(live.0.path().join("release"), "").unwrap();
+    let result = child.wait_with_output().unwrap();
+    for output in [start.unwrap(), stop.unwrap(), result] {
+        assert!(output.status.success(), "{output:?}");
+    }
+    let during = during.unwrap();
+    assert!(during.status.success(), "{during:?}");
+    let listing: Value = serde_json::from_slice(&during.stdout).unwrap();
+    let rows = listing["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r["id"] == dead_id));
+    for row in rows {
+        let expected = if row["id"] == dead_id {
+            "orphaned"
+        } else {
+            "running"
+        };
+        assert_eq!(row["status"], expected, "{row:?}");
+    }
+}

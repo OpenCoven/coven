@@ -4914,6 +4914,7 @@ fn launch_patch_session(request: &patch::PatchRequest) -> Result<String> {
         labels: Vec::new(),
         visibility: None,
     });
+    let _session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
     store::insert_session(&conn, &record)?;
     let metadata = serde_json::json!({
         "patchTarget": request.repo.repo_name,
@@ -6309,6 +6310,10 @@ fn run_session(
             .clone()
             .unwrap_or_else(|| source.id.clone())
     });
+
+    // Direct ownership is per ledger row, independent of the engine history
+    // lock below. Take it before any of the insertion paths can publish the row.
+    let _session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
 
     // Held until this process exits, so a later start sees this run as live.
     let mut _fresh_owner = None;
