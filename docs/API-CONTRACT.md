@@ -216,6 +216,34 @@ corrupted or hand-composed value cannot smuggle a separator into the request
 target. Setting none of the three requests the inherited unpaginated array;
 setting any of them requests the envelope.
 
+### Project identities and Cave references
+
+An owner-local daemon advertising `capabilities.projectsV1: true` stores Projects in `$COVEN_HOME/coven.sqlite3`. Each version-1 record has `schemaVersion`, `projectId`, `displayName`, `roots` and `refs`. IDs use lowercase hyphenated UUIDv4 values prefixed by `project:` or `workspace:`. Each active root contains its `workspaceId` and canonical absolute `path`. Each reference contains `source` and `ref`. The daemon emits its own `coven` reference and all associated `cave` references. Names and paths may change during the life of the Project.
+
+| Read operation | Request | HTTP 200 response |
+| --- | --- | --- |
+| `GET /api/v1/projects` | Optional `limit` (1–100, default 50) and `cursor` | `{"projects":[...],"nextCursor":null}` on the last page. Pass a non-null cursor unchanged to continue in Project ID order. A byte limit can shorten a page. |
+| `GET /api/v1/projects/{projectId}` | The full namespaced ID | The schema-v1 Project record |
+| `POST /api/v1/projects/lookup` | For example, `{"source":"cave","ref":"existing-id"}` | The associated Project, or JSON `null` for a valid unmapped reference |
+
+The Rust client provides `list_projects`, `get_project` and `resolve_project`. It checks health before transmitting the read and reports a missing capability on older daemons. For an unmapped Cave reference, keep its original source and ref and resolve it through Cave Client v1. A registry failure returns an error and must be surfaced separately.
+
+Owners manage Projects with `coven project`. Every successful mutation prints the updated record. These commands use a dedicated internal owner-local IPC route.
+
+| Owner command | Effect |
+| --- | --- |
+| `coven project create --name NAME --root DIR` | Create an independent Project and enroll an existing directory. |
+| `coven project rename PROJECT_ID NAME` | Change the display name while preserving the Project and workspace IDs. |
+| `coven project bind PROJECT_ID DIR` | Explicitly share the Project with another checkout. Each checkout receives its own workspace ID. |
+| `coven project relocate PROJECT_ID OLD_WORKSPACE_ID NEW_DIR` | After a move or replacement, atomically retire the old enrollment and mint a fresh workspace ID. The Project ID remains stable. |
+| `coven project associate PROJECT_ID cave REF` | Associate an existing Cave reference. Repeating this for the same Project is idempotent. A conflicting association returns 409. |
+
+Use `coven project list`, `get PROJECT_ID` and `lookup SOURCE REF` for the corresponding reads. A Project supports up to 32 active roots and 64 Cave aliases. Display names and Cave refs allow 1–128 and 1–256 UTF-8 bytes respectively, without surrounding whitespace or control characters. A root must resolve to an existing directory with a verifiable filesystem identity, outside protected owner and daemon state. A filesystem root, the owner’s entire home, and any directory enclosing the owner or daemon home are ineligible. The daemon accepts absolute UTF-8 paths of up to 4096 bytes without control characters. The CLI expands relative root arguments.
+
+Owner activation pins the checkout enrollment and scoped dispatch signs both the Project ID and the workspace ID. A sibling checkout, a retired enrollment or a different directory at the original path receives a `ProjectMismatch` refusal before launch. Retiring an enrollment also withdraws its active scoped reads. Existing routines activated before enrollment require fresh approval. Enroll the intended root, update the configured path if it moved, then revise or reactivate the routine as its owner. Historical path-hash bindings receive a specific legacy refusal with the same recovery steps. A mission's submit pins the enrollment of its `project.cwd` in the same way. A mission for a folder that was not an enrolled checkout when its owner submitted it, or whose enrollment has since been retired, settles `unavailable` with reason `authority_unavailable` before a harness starts. Enroll the folder, then submit the mission again.
+
+Project routes use the structured error envelope. Invalid requests return `400 invalid_request`, and TCP callers receive `403 owner_local_required`. Unknown Projects or retired enrollment IDs return `404 project_not_found` when a command requires one. Duplicate or conflicting enrollments and exhausted per-Project limits return `409 project_conflict`. A registry read or write failure returns `503 project_store_unavailable`. An unsupported method on a Project route returns `405 method_not_allowed`, and a path that is no Project route returns `404 not_found`, which is a different code from `project_not_found`. Send Project and workspace IDs exactly as the daemon returned them, in the path and in `cursor`. The daemon does not percent-decode them, so an encoded colon is an invalid request.
+
 ### Host folder sync
 
 The daemon advertises `capabilities.hostSync: true` over owner-local IPC. An absent or false value means clients must stop before sending a host operation. TCP requests to the host routes return a structured 403. File contents travel exclusively through the authenticated peer protocol.
@@ -260,6 +288,7 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
   "apiVersion": "coven.daemon.v1",
   "covenVersion": "0.4.2",
   "capabilities": {
+    "projectsV1": true,
     "hostSync": true,
     "sessions": true,
     "events": true,
@@ -328,12 +357,13 @@ durability.
 
 ### Capability fields
 
-The health example contains all 19 common capability fields.
+The health example contains all 20 common capability fields.
 
-Windows adds the optional 20th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 19 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 21st capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 20 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
+| `projectsV1` | boolean | The schema-v1 Project registry is available over owner-local IPC. Treat an absent or false value as unavailable. |
 | `hostSync` | boolean | Host folder sync is available over owner-local IPC. Always `false` over TCP. Treat a missing field as unavailable. |
 | `sessions`        | boolean | Sessions API (`/sessions`, `/sessions/:id`) is available.        |
 | `events`          | boolean | Events API (`/events`) is available.                             |

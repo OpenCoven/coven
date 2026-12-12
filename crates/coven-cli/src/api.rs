@@ -1067,6 +1067,21 @@ fn handle_request_with_runtime_authority_and_automation_time(
             200,
             &health_response_with_hub(coven_home, daemon, runtime.event_writer_health(), authority),
         ),
+        (_, route)
+            if route == "/projects"
+                || route.starts_with("/projects/")
+                || route == "/internal/projects/manage" =>
+        {
+            if authority != RequestAuthority::OwnerLocalIpc {
+                return api_error(
+                    403,
+                    "owner_local_required",
+                    "Projects require owner-local IPC.",
+                    None,
+                );
+            }
+            crate::api_projects::handle(method, route, query, body, coven_home)
+        }
         (_, route) if route.starts_with("/host/") => {
             if authority != RequestAuthority::OwnerLocalIpc {
                 return api_error(

@@ -57,6 +57,22 @@ use crate::familiar_issuer::{self, BindingPurpose, BindingRequest, IssueRefusal,
 
 /// How long an attempt's authorization stays valid.
 const VALIDITY: TimeDelta = TimeDelta::minutes(5);
+pub(crate) const PROJECT_RECOVERY: &str = "ProjectMismatch: enroll the intended checkout, then revise or reactivate the routine as its owner to issue a fresh grant for this enrollment";
+pub(crate) const MISSION_PROJECT_RECOVERY: &str = "ProjectMismatch: enroll the intended checkout, then submit the mission again to issue a fresh grant for this enrollment";
+/// `detail`, when it is one of the fixed recovery instructions. They name
+/// no path, so they alone may be stored or returned with a refusal.
+pub(crate) fn project_recovery(detail: &str) -> Option<&'static str> {
+    [
+        PROJECT_RECOVERY,
+        MISSION_PROJECT_RECOVERY,
+        LEGACY_PROJECT_RECOVERY,
+    ]
+    .into_iter()
+    .find(|known| *known == detail)
+}
+
+pub(crate) const LEGACY_PROJECT_RECOVERY: &str = "ProjectMismatch: this legacy path-derived binding predates checkout enrollment; enroll the checkout and revise or reactivate the routine to issue a fresh grant";
+
 const POLICY_ID: &str = "coven-runtime-authority-policy:v1";
 const MANIFEST_ID: &str = "coven-protected-surfaces:v1";
 const PROFILE_VERSION: &str = "1.0.0";
@@ -214,6 +230,24 @@ impl<'a> TrustedAuthority<'a> {
                 Err(reason) => return refuse(AuthorityProfileErrorCode::RuntimeDowngrade, reason),
             };
 
+        // An owner approval belongs to the checkout enrolled when the owner
+        // activated this revision or submitted this mission. Registration or
+        // relocation after that action cannot mint fresh authority from the
+        // old approval.
+        let Some(checkout) =
+            owner_grants::granted_checkout(self.conn, &owner.grant, Path::new(cwd))?
+        else {
+            let recovery = if mission.is_some() {
+                MISSION_PROJECT_RECOVERY
+            } else {
+                PROJECT_RECOVERY
+            };
+            return refuse(
+                AuthorityProfileErrorCode::BindingMismatch,
+                recovery.to_owned(),
+            );
+        };
+
         // 3. The familiar embodiment binding. The contract's opaque ids carry a
         // namespace, which Coven's attempt ids do not.
         let target_id = format!("coven-attempt:{}", request.attempt_id);
@@ -272,8 +306,8 @@ impl<'a> TrustedAuthority<'a> {
             familiar_root_id: issued.authority.familiar_root_id.as_str(),
             embodiment_digest: &format!("sha256:{}", issued.binding_digest),
             definition_digest: &format!("sha256:{}", request.definition_digest),
-            project_id: &opaque_id("project", cwd),
-            workspace_id: &opaque_id("workspace", cwd),
+            project_id: &checkout.project_id,
+            workspace_id: &checkout.workspace_id,
             one_run: mission.is_some(),
         };
         let draft = inputs.request_draft(&self.timestamp(owner.issued_at));
@@ -495,6 +529,10 @@ impl<'a> TrustedAuthority<'a> {
             )
         };
         let cwd = definition.cwd.as_deref().context("missing project")?;
+        // A protected request is decided for the checkout its routine
+        // activation was made for, as a dispatch is.
+        let checkout = owner_grants::granted_checkout(self.conn, &owner.grant, Path::new(cwd))?
+            .context(PROJECT_RECOVERY)?;
         let envelope = AuthorityEnvelope {
             descriptor_version: profile,
             digest: descriptor_digest(
@@ -514,8 +552,8 @@ impl<'a> TrustedAuthority<'a> {
             familiar_root_id: &root_id,
             embodiment_digest: &format!("sha256:{embodiment_digest}"),
             definition_digest: &format!("sha256:{}", request.definition_digest),
-            project_id: &opaque_id("project", cwd),
-            workspace_id: &opaque_id("workspace", cwd),
+            project_id: &checkout.project_id,
+            workspace_id: &checkout.workspace_id,
         };
         let mut draft = inputs.request_draft(&self.timestamp(owner.issued_at));
         // Distinct requests may target the same original pair attempt.
@@ -1068,11 +1106,6 @@ fn enforceable_scopes(
         .map_err(|refusal| refusal.code().to_owned())
 }
 
-/// A stable opaque identifier for a working directory.
-pub(crate) fn opaque_id(kind: &str, cwd: &str) -> String {
-    format!("{kind}:{}", &sha256_hex(cwd.as_bytes())[..32])
-}
-
 fn envelope_side_effect(envelope: &RuntimeEnvelope) -> Value {
     envelope
         .tools
@@ -1134,12 +1167,12 @@ mod tests {
     }
 
     /// Creates routine `id` declaring `authority`, as the owner, with `status`.
-    fn create(home: &Home, id: &str, authority: Value, status: &str) {
+    fn create(home: &Home, root: &Path, id: &str, authority: Value, status: &str) {
         let routine = json!({
             "schemaVersion": 1, "id": id, "name": id, "status": status,
             "rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "utc", "misfire": "latest",
             "overlap": "forbid", "timeoutMinutes": 30, "runtime": "claude",
-            "familiarId": "sage", "cwd": home.path().display().to_string(),
+            "familiarId": "sage", "cwd": root.display().to_string(),
             "prompt": "Summarise the notes.", "authority": authority
         });
         let (status, response) = route_action_with_authority(
@@ -1157,12 +1190,14 @@ mod tests {
 
     /// A home with `sage` registered and an active R0 routine `notes` the
     /// owner created, so its creation is the grant.
-    fn home() -> Home {
+    fn home() -> (Home, tempfile::TempDir) {
         let home = Home::new();
+        let root = tempfile::tempdir().unwrap();
+        crate::projects::create(&home.conn, "Authority project", root.path()).unwrap();
         home.register("adopt:ledger:register");
-        create(&home, "notes", r0(), "ACTIVE");
+        create(&home, root.path(), "notes", r0(), "ACTIVE");
         authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
-        home
+        (home, root)
     }
 
     fn request(home: &Home, attempt: &str) -> AutomationAuthorityRequest {
@@ -1250,7 +1285,7 @@ mod tests {
 
     #[test]
     fn an_r0_routine_resolves_to_a_binding_the_contract_accepts() {
-        let home = home();
+        let (home, _root) = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
         let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
         let extensions = adapter.resolve(&request(&home, "a")).unwrap();
@@ -1279,8 +1314,133 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_activation_cannot_issue_for_a_later_enrollment() {
+        let (home, root) = home();
+        let conn = &home.conn;
+        let original = crate::projects::resolve_root(conn, root.path())
+            .unwrap()
+            .unwrap();
+        let current = crate::projects::relocate(
+            conn,
+            &original.project_id,
+            &original.workspace_id,
+            root.path(),
+        )
+        .unwrap();
+        assert_ne!(current.roots[0].workspace_id, original.workspace_id);
+        let denied = TrustedAuthority::new(conn, home.path(), Utc::now())
+            .resolve(&request(&home, "stale"))
+            .unwrap_err();
+        assert_eq!(denied.code(), AuthorityProfileErrorCode::BindingMismatch);
+        assert!(denied.to_string().contains("revise or reactivate"));
+        assert_eq!(decisions(&home), 0);
+
+        let mut document =
+            serde_json::to_value(current_definition(conn, "notes").unwrap().unwrap()).unwrap();
+        document["prompt"] = json!("Summarise the revised notes.");
+        let (status, response) = route_action_with_authority(
+            json!({"action": "coven.automations.definition.revise.v1", "adoptionKey": "adopt:notes:new-root", "expectedRevision": 1, "definition": document}),
+            conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert!(status == 200 && response.accepted, "{response:?}");
+        let adapter = TrustedAuthority::new(conn, home.path(), Utc::now());
+        let binding = validated(
+            &adapter,
+            &adapter.resolve(&request(&home, "fresh")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            binding["contextProjection"]["projectId"],
+            current.project_id
+        );
+        assert_eq!(
+            binding["contextProjection"]["workspaceId"],
+            current.roots[0].workspace_id
+        );
+    }
+
+    #[test]
+    fn enrollment_alone_does_not_upgrade_an_unmapped_owner_activation() {
+        let (home, _root) = home();
+        let other = tempfile::tempdir().unwrap();
+        create(&home, other.path(), "unmapped", r0(), "ACTIVE");
+        assert_eq!(
+            refusal(&home, &request_for(&home, "unmapped", "before")),
+            AuthorityProfileErrorCode::BindingMismatch
+        );
+        crate::projects::create(&home.conn, "Later enrollment", other.path()).unwrap();
+        assert_eq!(
+            refusal(&home, &request_for(&home, "unmapped", "after")),
+            AuthorityProfileErrorCode::BindingMismatch
+        );
+        assert_eq!(decisions(&home), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_genuinely_signed_legacy_path_binding_requires_fresh_issuance() {
+        use super::super::authority_projection::AutomationAuthorityConsumerProjection;
+        use super::super::trusted_launch::{
+            launch_scopes,
+            test_support::{scope, Fixture},
+            LaunchRefusal,
+        };
+        let fixture = Fixture::new();
+        fixture.create(
+            "notes",
+            super::super::trusted_launch::test_support::r0(vec![scope("notes/today.md", false)]),
+            "ACTIVE",
+        );
+        let (_, mut launch) = fixture.dispatch("notes");
+        let conn = &fixture.home.conn;
+        let pinned: String = conn
+            .query_row(
+                "SELECT authority_extension_json FROM automation_attempts WHERE id = ?1",
+                [launch.projection.attempt_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut legacy: Value = serde_json::from_str(&pinned).unwrap();
+        let digest = sha256_hex(launch.cwd.as_bytes());
+        let original_id = launch.projection.attempt_id.as_str().to_owned();
+        let legacy_id = format!("{original_id}-legacy");
+        let binding = &mut legacy["executionBinding"];
+        binding["base"]["attemptId"] = json!(legacy_id);
+        binding["base"]["attemptNumber"] = json!(2);
+        binding["base"]["adoptionKey"] = json!("automation:legacy-fixture:2");
+        binding["bindingId"] = json!(format!("binding:{legacy_id}"));
+        binding["contextProjection"]["projectId"] = json!(format!("project:{}", &digest[..32]));
+        binding["contextProjection"]["workspaceId"] = json!(format!("workspace:{}", &digest[..32]));
+        TrustedAuthority::new(conn, fixture.home.path(), Utc::now())
+            .seal(binding, BINDING_DOMAIN)
+            .unwrap();
+        let extension: AutomationAuthorityExtension =
+            serde_json::from_value(legacy.clone()).unwrap();
+        launch.projection = AutomationAuthorityConsumerProjection::from_validated(&extension);
+        conn.execute(
+            "INSERT INTO automation_attempts(id, run_id, occurrence_id, attempt_number, adoption_key,
+                occurrence_fence_generation, state, prior_attempt_number, prior_disposition,
+                retry_classification, not_before, opened_at, authority_extension_json)
+             SELECT ?2, run_id, occurrence_id, 2, 'automation:legacy-fixture:2',
+                occurrence_fence_generation, 'adopted', 1, 'failed',
+                'automatic_retry', not_before, opened_at, ?3
+             FROM automation_attempts WHERE id = ?1",
+            rusqlite::params![original_id, legacy_id, legacy.to_string()],
+        )
+        .unwrap();
+        let error = launch_scopes(conn, &fixture.launch(&launch), Utc::now()).unwrap_err();
+        assert!(
+            matches!(error, LaunchRefusal::LegacyProjectBinding),
+            "{error}"
+        );
+        assert!(error.to_string().contains("fresh grant"));
+    }
+
+    #[test]
     fn an_attempt_is_authorized_once() {
-        let home = home();
+        let (home, _root) = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
         let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
         adapter.resolve(&request(&home, "once")).unwrap();
@@ -1292,14 +1452,14 @@ mod tests {
 
     #[test]
     fn only_a_grant_an_envelope_enforces_and_the_profile_permits_dispatches() {
-        let home = home();
+        let (home, root) = home();
         // R1 writes: no v1 envelope enforces them.
         let mut writes = r0();
         writes["riskClass"] = json!("R1");
         writes["actionType"] = json!("artifact.create");
         writes["capabilities"] = json!(["artifact.write"]);
         writes["scopes"][0]["access"] = json!("write");
-        create(&home, "writes", writes, "ACTIVE");
+        create(&home, root.path(), "writes", writes, "ACTIVE");
         assert_eq!(
             refusal(&home, &request_for(&home, "writes", "w")),
             AuthorityProfileErrorCode::RuntimeDowngrade
@@ -1325,11 +1485,11 @@ mod tests {
             let mut declared = r0();
             declared["riskClass"] = json!(risk);
             declared["proposalSafe"] = json!(proposal_safe);
-            create(&home, id, declared, "ACTIVE");
+            create(&home, root.path(), id, declared, "ACTIVE");
             assert_eq!(refusal(&home, &request_for(&home, id, id)), refused, "{id}");
         }
         // A paused routine has no current activation.
-        create(&home, "paused", r0(), "PAUSED");
+        create(&home, root.path(), "paused", r0(), "PAUSED");
         assert_eq!(
             refusal(&home, &request_for(&home, "paused", "p")),
             AuthorityProfileErrorCode::DefinitionMismatch
@@ -1338,7 +1498,7 @@ mod tests {
 
     #[test]
     fn a_familiar_with_unadopted_changes_does_not_dispatch() {
-        let home = home();
+        let (home, _root) = home();
         home.write("sage", "SOUL.md", "# SOUL\nChanged out of band.\n");
         assert_eq!(
             refusal(&home, &request(&home, "stale")),
@@ -1358,7 +1518,7 @@ mod tests {
 
     #[test]
     fn a_scope_the_scoped_reader_cannot_enforce_is_refused_before_deciding() {
-        let home = home();
+        let (home, root) = home();
         let before = decisions(&home);
         let scope = |root: &str, path: &str, access: &str, recursive: bool| {
             json!({ "kind": "filesystem", "root": root, "path": path,
@@ -1394,7 +1554,7 @@ mod tests {
         ] {
             let mut declared = r0();
             declared["scopes"] = scopes;
-            create(&home, id, declared, "ACTIVE");
+            create(&home, root.path(), id, declared, "ACTIVE");
             assert_eq!(
                 refusal(&home, &request_for(&home, id, id)),
                 AuthorityProfileErrorCode::RuntimeDowngrade,

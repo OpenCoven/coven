@@ -23,7 +23,7 @@
 //!   the harness launches, `coven automations scoped-read-relay`.
 //!
 //! - [`admission`] admits a launch and prepares its channel and folder. The
-//!   daemon reaches it only through `automations::trusted_launch::prepare`,
+//!   daemon reaches it only through `automations::trusted_launch::prepare_for_spawn`,
 //!   whose `StoreGate` (`automations::store_gate`) admits each call and
 //!   commits each result under the store's write lock.
 
@@ -195,22 +195,6 @@ pub(crate) const R0_READ_POLICY: ReadPolicy = ReadPolicy {
     match_bytes: 512,
 };
 
-/// The owner's harness configuration and credential folders and files,
-/// relative to their home. The reader refuses each, and anything beneath.
-const OWNER_PROTECTED: &[&str] = &[
-    ".aws",
-    ".claude",
-    ".claude.json",
-    ".codex",
-    ".config/claude",
-    ".config/gh",
-    ".docker",
-    ".gemini",
-    ".gnupg",
-    ".netrc",
-    ".ssh",
-];
-
 /// What the reader refuses beyond the grant's own exclusions.
 pub(crate) fn protected_paths(
     coven_home: &std::path::Path,
@@ -219,7 +203,11 @@ pub(crate) fn protected_paths(
 ) -> Vec<std::path::PathBuf> {
     let mut paths = vec![coven_home.to_path_buf(), launch.to_path_buf()];
     if let Some(home) = owner_home {
-        paths.extend(OWNER_PROTECTED.iter().map(|entry| home.join(entry)));
+        paths.extend(
+            crate::project::OWNER_PROTECTED
+                .iter()
+                .map(|entry| home.join(entry)),
+        );
     }
     paths
 }

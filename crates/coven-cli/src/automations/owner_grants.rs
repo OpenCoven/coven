@@ -63,6 +63,21 @@ pub(crate) const AUTOMATION_OWNER_GRANTS_SCHEMA_SQL: &str = "
         granted_at TEXT NOT NULL,
         PRIMARY KEY (automation_id, revision)
     );
+    -- Missing rows are intentional for legacy activations and roots that had
+    -- no enrollment when the owner acted. Never infer one from today's path.
+    CREATE TABLE IF NOT EXISTS automation_owner_project_enrollments (
+        automation_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES project_roots(workspace_id),
+        PRIMARY KEY (automation_id, revision),
+        FOREIGN KEY (automation_id, revision) REFERENCES automation_owner_grants(automation_id, revision)
+    );
+    -- The same for a mission, whose submit is its one-run owner grant: the
+    -- enrollment of the folder it named when the owner submitted it.
+    CREATE TABLE IF NOT EXISTS automation_mission_project_enrollments (
+        automation_id TEXT PRIMARY KEY NOT NULL REFERENCES automation_missions(automation_id),
+        workspace_id TEXT NOT NULL REFERENCES project_roots(workspace_id)
+    );
 ";
 
 /// The owner command that made one revision active.
@@ -76,6 +91,7 @@ pub(crate) struct OwnerGrant {
     pub request_digest: String,
     pub principal_id: String,
     pub granted_at: String,
+    pub workspace_id: Option<String>,
 }
 
 /// What a scheduled attempt presents: the owner principal, its grant, and a
@@ -171,6 +187,7 @@ pub(crate) fn record_grant_if_activating(
     adoption_key: &str,
     request_digest: &str,
     granted_at: &str,
+    definition_json: &str,
 ) -> Result<bool> {
     let activating = matches!(
         command,
@@ -196,10 +213,47 @@ pub(crate) fn record_grant_if_activating(
         ],
     )
     .context("failed to record the owner grant")?;
+    let definition: super::definition::RoutineDefinition = serde_json::from_str(definition_json)
+        .context("the activated routine definition must be readable")?;
+    if definition.authority.is_some() {
+        if let Some(cwd) = definition.cwd.as_deref() {
+            if let Some(root) = enrolled_checkout(conn, std::path::Path::new(cwd))? {
+                conn.execute(
+                    "INSERT INTO automation_owner_project_enrollments(automation_id, revision, workspace_id) VALUES (?1, ?2, ?3)",
+                    params![automation_id, i64::try_from(revision)?, root.workspace_id],
+                ).context("failed to pin the owner's checkout enrollment")?;
+            }
+        }
+    }
     Ok(true)
 }
 
+/// An unavailable or protected directory grants no authority; an unreadable
+/// registry is a distinct store error.
+pub(crate) fn enrolled_checkout(
+    conn: &Connection,
+    path: &std::path::Path,
+) -> Result<Option<crate::projects::ResolvedRoot>> {
+    match crate::projects::resolve_root(conn, path) {
+        Ok(root) => Ok(root),
+        Err(crate::projects::ProjectError::Invalid(_)) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The grant that made `revision` of `automation_id` active, if any.
+/// The enrolled checkout at `path`, only when it is the enrollment `grant`
+/// was made for. An owner approval never follows the folder to an enrollment
+/// made, or a relocation done, after the owner acted.
+pub(crate) fn granted_checkout(
+    conn: &Connection,
+    grant: &OwnerGrant,
+    path: &std::path::Path,
+) -> Result<Option<crate::projects::ResolvedRoot>> {
+    Ok(enrolled_checkout(conn, path)?
+        .filter(|root| grant.workspace_id.as_deref() == Some(root.workspace_id.as_str())))
+}
+
 pub(crate) fn activation_grant(
     conn: &Connection,
     automation_id: &str,
@@ -207,10 +261,11 @@ pub(crate) fn activation_grant(
 ) -> Result<Option<OwnerGrant>> {
     ensure_owner_grants_schema(conn)?;
     conn.query_row(
-        "SELECT automation_id, revision, command, adoption_key, request_digest, principal_id,
-                granted_at
-         FROM automation_owner_grants
-         WHERE automation_id = ?1 AND revision = ?2",
+        "SELECT g.automation_id, g.revision, g.command, g.adoption_key, g.request_digest, g.principal_id,
+                g.granted_at, e.workspace_id
+         FROM automation_owner_grants AS g
+         LEFT JOIN automation_owner_project_enrollments AS e USING (automation_id, revision)
+         WHERE g.automation_id = ?1 AND g.revision = ?2",
         params![
             automation_id,
             i64::try_from(revision).context("automation revision exceeds SQLite range")?,
@@ -225,6 +280,7 @@ pub(crate) fn activation_grant(
                 request_digest: row.get(4)?,
                 principal_id: row.get(5)?,
                 granted_at: row.get(6)?,
+                workspace_id: row.get(7)?,
             })
         },
     )

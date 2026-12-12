@@ -63,6 +63,12 @@ class Journey:
         fx["write_config"](home.cfg, home.data, home.sock, home.action(fx["command"]("pin")), allow_fresh=True)
         return dict(rootId=registered["rootId"], revisionId=registered["revision"]["revisionId"])
 
+    def enroll(self):
+        """Enroll the project folder as a checkout: a routine or mission is granted for an enrollment."""
+        home = self.home
+        self.fx["invoke"]([home.coven, "project", "create", "--name", "Retention", "--root", home.project],
+                          env=home.env, cwd=home.root)
+
     def opt_in(self, enabled):
         """Set the installed Psyche's retention opt-in, which only its owner's config can grant."""
         text = self.home.cfg.read_text().replace(OPT_IN, "")
@@ -86,6 +92,7 @@ def operation(journey):
     key = fx["KEY"]
     with home.running():
         journey.provision()
+        journey.enroll()
         weekday = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")[(datetime.now(timezone.utc).weekday() + 1) % 7]
         home.action(dict(action="coven.automations.definition.create.v1", adoptionKey="create:retention:canary", definition=dict(
             schemaVersion=1, id="digest", name="Retention canary", status="ACTIVE",
@@ -144,6 +151,7 @@ def mission(journey):
     home.env.pop(ENVELOPES_FLAG, None)
     with home.running():
         familiar = journey.provision()
+        journey.enroll()
         journey.opt_in(True)
         assert OPERATION not in envelopes()
         home.env[ENVELOPES_FLAG] = "1"

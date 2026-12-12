@@ -1467,6 +1467,7 @@ mod over_the_channel {
                 relay: &harness.relay,
                 scopes: &scopes,
                 project: &root,
+                checkout: &admission::test_checkout(&coven_home, &root),
                 owner_home: Some(&owner_home),
                 deadline: None,
             },

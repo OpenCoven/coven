@@ -79,6 +79,8 @@ pub(crate) struct Held {
     pub identity_revision_id: String,
     pub automation_id: String,
     pub automation_revision: u64,
+    project_id: String,
+    workspace_id: String,
     /// The `dispatch-authority` key that signed the binding, the
     /// `threads-decision` key that signed the decision, and the
     /// `owner-principal` key that signed its request.
@@ -113,6 +115,8 @@ impl Held {
             automation_revision: base["automationRevision"]
                 .as_u64()
                 .context("the binding carries automationRevision")?,
+            project_id: text(&binding["contextProjection"], "projectId")?,
+            workspace_id: text(&binding["contextProjection"], "workspaceId")?,
             key_ids: vec![
                 text(&binding["authentication"], "keyId")?,
                 text(&decision["integrity"], "key_id")?,
@@ -146,6 +150,7 @@ pub(crate) struct Withdrawal {
 ///    mission, still the internal definition its submit recorded
 ///    (`DefinitionMismatch`).
 /// 7. The run's `timeout_at` has not passed (`Stale`).
+/// 8. The checkout enrollment remains active (`BindingMismatch`).
 ///
 /// It only reads. A store that has never stopped a run has no stop tables,
 /// and so nothing pending.
@@ -311,7 +316,23 @@ pub(super) fn authorized_live_attempt(
             return withdrawn(AuthorityProfileErrorCode::Stale, "the run's time is up");
         }
     }
+    // 8. Re-enrollment, including at a still-open directory, withdraws the
+    // old grant. The commitment transaction serializes this with relocation.
+    if !enrollment_active(conn, held)? {
+        return withdrawn(
+            AuthorityProfileErrorCode::BindingMismatch,
+            super::trusted_authority::PROJECT_RECOVERY,
+        );
+    }
     Ok(Ok(()))
+}
+
+/// Lookup by the never-reused enrollment and its signed Project.
+pub(super) fn enrollment_active(conn: &Connection, held: &Held) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM project_roots WHERE workspace_id = ?1 AND project_id = ?2 AND active = 1)",
+        params![held.workspace_id, held.project_id], |row| row.get(0),
+    ).context("failed to read the signed checkout enrollment")
 }
 
 /// The gate a trusted launch's scoped read service runs under. It holds its

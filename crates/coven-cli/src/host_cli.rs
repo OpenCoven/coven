@@ -1,9 +1,8 @@
 //! Host commands that use the owner's daemon or the independent peer service.
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
-use coven_client::{
-    host::{HostConnect, HostInit, HostOperation, HostResolution, HostResolve, HostRun},
-    DaemonClient, DaemonEndpoint,
+use coven_client::host::{
+    HostConnect, HostInit, HostOperation, HostResolution, HostResolve, HostRun,
 };
 use coven_host::CastleId;
 use serde_json::Value;
@@ -108,31 +107,6 @@ fn peer_command(
     Ok(())
 }
 
-fn daemon_client(home: &Path) -> Result<DaemonClient> {
-    if let Ok(endpoint) = DaemonEndpoint::discover(home) {
-        let mut client = DaemonClient::new(endpoint);
-        match client.health() {
-            Ok(_) => return Ok(client),
-            // A crashed daemon can leave a discoverable socket. Only a failed
-            // connect proves it is absent. Preserve live peers' protocol and
-            // capability errors, and never replay a host mutation.
-            Err(ref err @ coven_client::ClientError::Io { ref source, .. })
-                if err.request_was_definitely_not_sent()
-                    && matches!(
-                        source.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    crate::daemon::ensure_background_server(
-        home,
-        &std::env::current_exe()?,
-        crate::current_timestamp(),
-    )?;
-    Ok(DaemonClient::new(DaemonEndpoint::discover(home)?))
-}
-
 pub(crate) fn run(castle: CastleId, command: Command) -> Result<()> {
     use Command::*;
     let op = match command {
@@ -184,7 +158,7 @@ pub(crate) fn run(castle: CastleId, command: Command) -> Result<()> {
         Sync => HostOperation::Sync,
         Watch => HostOperation::Watch,
     };
-    let mut client = daemon_client(&crate::paths::coven_home_dir()?)?;
+    let mut client = crate::cli_daemon_client::connect(&crate::paths::coven_home_dir()?)?;
     match op {
         HostOperation::Sync | HostOperation::Resolve(_) => {
             let sync = matches!(op, HostOperation::Sync);

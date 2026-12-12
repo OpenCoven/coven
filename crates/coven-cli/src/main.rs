@@ -22,6 +22,7 @@ mod afs_mount;
 mod agy_stream;
 mod api;
 mod api_health;
+mod api_projects;
 mod api_response;
 mod api_routes;
 mod capabilities;
@@ -31,6 +32,7 @@ mod claude_owner_grants;
 mod claude_policy;
 mod claude_write_scope;
 mod claude_write_scope_audit;
+mod cli_daemon_client;
 mod cockpit_sources;
 mod config_paths;
 mod control_plane;
@@ -47,6 +49,7 @@ mod execution_binding;
 mod host_cli;
 mod host_sync;
 mod install_conflict;
+mod project_cli;
 #[rustfmt::skip]
 mod reply_attribution;
 mod adoption_gate;
@@ -95,6 +98,7 @@ mod pc;
 mod power_loss_tests;
 mod privacy;
 mod project;
+mod projects;
 mod prompt_refs;
 mod proposal_scheduler;
 mod proposal_store;
@@ -440,6 +444,11 @@ enum Command {
     Engine {
         #[command(subcommand)]
         command: EngineCommand,
+    },
+    /// Manage daemon-owned Projects and their explicitly enrolled checkouts.
+    Project {
+        #[command(subcommand)]
+        command: project_cli::Command,
     },
     /// Reconcile a local Castle folder or run an independent peer.
     Host {
@@ -2213,7 +2222,10 @@ fn main() -> Result<()> {
     }
     // Peer commands are independent of the desktop profile. Client commands
     // acquire their state through the daemon, including its existing startup gate.
-    if matches!(&cli.command, Some(Command::Host { .. })) {
+    if matches!(
+        &cli.command,
+        Some(Command::Host { .. } | Command::Project { .. })
+    ) {
         return run_cli(cli);
     }
     if matches!(
@@ -2394,6 +2406,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         }
         Some(Command::Adapter { command }) => run_adapter_command(command),
         Some(Command::Engine { command }) => run_engine_command(command),
+        Some(Command::Project { command }) => project_cli::run(command),
         Some(Command::Host { castle, command }) => host_cli::run(castle, command),
         Some(Command::Daemon { command }) => run_daemon_command(command),
         Some(Command::ProcessSupervisor { .. }) => {
