@@ -264,10 +264,19 @@ pub(crate) fn preview(
         }
     }
 
+    // Keep the existing millisecond spelling when exact. The CLI compares
+    // instants, so rounding either bound can invalidate even an empty preview.
+    let preview_time = |instant: DateTime<Utc>| {
+        if instant.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
+            instant.millis_z()
+        } else {
+            instant.auto_z()
+        }
+    };
     Ok(Lookup::Found(Preview {
-        observed_at: observed_at.millis_z(),
-        from: request.from.millis_z(),
-        to: request.to.millis_z(),
+        observed_at: preview_time(observed_at),
+        from: preview_time(request.from),
+        to: preview_time(request.to),
         rows,
         truncated,
     }))
@@ -346,6 +355,10 @@ fn routine_rows(
             break;
         };
         walk = slot;
+        // The initial millisecond of lookback can also include an earlier slot.
+        if slot < request.from {
+            continue;
+        }
         let occurrence_id = scheduled_occurrence_id(&record.id, slot);
         let fenced: Option<i64> = fence
             .query_row([&occurrence_id], |row| row.get(0))
