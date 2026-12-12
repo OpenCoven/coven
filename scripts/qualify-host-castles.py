@@ -245,8 +245,11 @@ def qualify(binary: Path, revision: str, coven_revision: str | None, host_source
         export_journeys(revision, host_source, work)
         scratch = work / "t"
         scratch.mkdir()
+        # Peers are stopped by PID. A synchronous JS wrapper can exit on
+        # SIGTERM while leaving the native server alive with open pipes.
+        # Run exactly the native executable whose digest we report.
         for name in JOURNEYS:
-            report["journeys"].append(run_journey(work / name, binary, scratch, timeout))
+            report["journeys"].append(run_journey(work / name, native, scratch, timeout))
     report["qualified"] = all(j["exit"] == 0 and j["passed"] for j in report["journeys"])
     return report
 

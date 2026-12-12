@@ -181,7 +181,8 @@ class Journeys(unittest.TestCase):
         other = package / "native/decoy/other/coven"
         other.parent.mkdir(parents=True)
         other.write_text("wrong executable")
-        report = qualify.qualify(wrapper, self.revision, self.coven_revision, self.host, 60)
+        self.journey(qualify.JOURNEYS[0], f'assert sys.argv[1] == {str(native)!r}\nprint("PASS native peer")')
+        report = qualify.qualify(wrapper, self.commit("peer path"), self.coven_revision, self.host, 60)
         self.assertEqual(report["covenSha256"], qualify.sha256(native))
         self.assertTrue(report["qualified"])
         native.unlink()

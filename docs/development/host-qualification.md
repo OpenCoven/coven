@@ -26,8 +26,7 @@ the journeys' environment so they cannot touch a real profile.
 3. The journeys are taken from coven-host at exactly the pinned commit:
    `test_named_castles.py`, `installed_profile_recovery.py`,
    `installed_deletion.py` and `test_multi_client.py`.
-4. Each journey runs against the given binary. `--coven` may be the npm wrapper
-   or the native executable. The driver resolves relative paths before changing directories and asks the npm wrapper for its platform binary with `--print-native-binary-path`. This also covers hoisted packages. For the bundled `packages/cli` wrapper, the driver checks the wrapper source before selecting its native executable using Node’s platform and architecture.
+4. The driver checks the supplied wrapper or executable with `--version`, then runs each journey directly against the resolved native executable so peer shutdown targets the server PID. The driver resolves relative paths before changing directories and asks the npm wrapper for its platform binary with `--print-native-binary-path`. This also covers hoisted packages. For the bundled `packages/cli` wrapper, the driver checks the wrapper source before selecting its native executable using Node’s platform and architecture.
 
 The driver keeps Python assertions enabled even if the caller sets `PYTHONOPTIMIZE`. Each Unix journey runs in its own process group. On timeout the driver kills that group, reaps its leader and uses `daemon stop` for disposable profiles with remaining daemon state before starting another journey. A cleanup refusal stops qualification.
 
