@@ -596,3 +596,66 @@ fn a_plain_run_is_previewed_without_reading_authority_keys() {
     .is_err());
     assert_eq!(previewed(&conn, &run_id, at)["held"], true);
 }
+
+#[test]
+fn observer_rotation_and_new_evidence_cannot_split_a_preview_snapshot() {
+    use crate::automations::authority_keys::{rotate_signing_key, AuthorityKeyRole};
+    use crate::automations::contract::types::TerminalOutcome;
+    use crate::automations::terminal_observer::{
+        self,
+        test_support::{ended_at, seed, RUN_ID, SESSION_ID},
+        Recorded,
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let reader = seed(home.path(), true);
+    reader.pragma_update(None, "journal_mode", "WAL").unwrap();
+    let writer =
+        crate::store::open_initialized_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+    let at = ended_at();
+    let rotation = at - chrono::Duration::seconds(1);
+    assert_eq!(
+        mark_active_attempts_for_restart_reconciliation(&reader, rotation).unwrap(),
+        1
+    );
+    let changes = reader.total_changes();
+    let before = previewed(&reader, RUN_ID, at);
+    assert_eq!(before["findings"][1], "terminal_evidence_missing");
+
+    // Commit the rotation and the signed ending on a second connection
+    // after the first has read its keys but before it reads the evidence.
+    let Lookup::Found(during) = preview_with_key_loader(&reader, RUN_ID, at, |conn| {
+        let keys = observer_keys(conn)?;
+        rotate_signing_key(
+            &writer,
+            home.path(),
+            AuthorityKeyRole::TerminalObserver,
+            rotation,
+        )
+        .unwrap();
+        let ending = writer.unchecked_transaction().unwrap();
+        assert!(crate::store::update_session_terminal_if_active(
+            &ending,
+            SESSION_ID,
+            "completed",
+            Some(0),
+            &at.millis_z()
+        )
+        .unwrap());
+        assert_eq!(
+            terminal_observer::record(&ending, SESSION_ID, TerminalOutcome::Succeeded, at),
+            Recorded::Stored
+        );
+        ending.commit().unwrap();
+        Ok(keys)
+    })
+    .unwrap() else {
+        panic!("held run disappeared");
+    };
+
+    let after = previewed(&reader, RUN_ID, at);
+    assert_eq!(after["sessionStatus"], "completed");
+    assert_eq!(after["findings"][1], "terminal_evidence_unknown");
+    assert_eq!(reader.total_changes(), changes);
+    assert_eq!(during, before);
+}

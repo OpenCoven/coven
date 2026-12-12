@@ -71,6 +71,23 @@ pub(crate) fn preview(
     run_id: &str,
     now: DateTime<Utc>,
 ) -> Result<Lookup, String> {
+    preview_with_key_loader(conn, run_id, now, observer_keys)
+}
+
+fn observer_keys(conn: &Connection) -> Result<super::ed25519_trust::TrustedKeys, String> {
+    super::authority_keys::trusted_keys(
+        conn,
+        super::authority_keys::AuthorityKeyRole::TerminalObserver,
+    )
+    .map_err(|error| format!("failed to read the terminal-observer keys: {error:#}"))
+}
+
+fn preview_with_key_loader(
+    conn: &Connection,
+    run_id: &str,
+    now: DateTime<Utc>,
+    load_keys: impl FnOnce(&Connection) -> Result<super::ed25519_trust::TrustedKeys, String>,
+) -> Result<Lookup, String> {
     let authority_bound: bool = conn
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM automation_runs
@@ -80,11 +97,7 @@ pub(crate) fn preview(
         )
         .map_err(|error| format!("failed to read the run's authority profile: {error}"))?;
     let keys = if authority_bound {
-        super::authority_keys::trusted_keys(
-            conn,
-            super::authority_keys::AuthorityKeyRole::TerminalObserver,
-        )
-        .map_err(|error| format!("failed to read the terminal-observer keys: {error:#}"))?
+        load_keys(conn)?
     } else {
         super::ed25519_trust::TrustedKeys::default()
     };
