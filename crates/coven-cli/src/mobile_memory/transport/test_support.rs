@@ -13,14 +13,29 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
+pub(crate) mod relay_view;
+
 /// Bytes exactly as the relay process sees them after TLS termination, in both
 /// directions and including the HTTP upgrade. This is the broker's vantage
 /// point for the "no plaintext or stable identifier" evidence.
 pub(crate) type Capture = Arc<Mutex<Vec<u8>>>;
 
+/// One connection's bytes by direction, as the relay process sees them after
+/// TLS termination: `inbound` is what the peer sent, `outbound` what the relay
+/// answered or forwarded. The shared [`Capture`] interleaves every connection,
+/// so it cannot say which peer sent which bytes; this can.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Transcript {
+    pub(crate) inbound: Vec<u8>,
+    pub(crate) outbound: Vec<u8>,
+}
+
+type Transcripts = Arc<Mutex<Vec<Arc<Mutex<Transcript>>>>>;
+
 pub(crate) struct CapturingIo<S> {
     inner: S,
     capture: Capture,
+    transcript: Arc<Mutex<Transcript>>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CapturingIo<S> {
@@ -36,6 +51,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for CapturingIo<S> {
             this.capture
                 .lock()
                 .unwrap()
+                .extend_from_slice(&buf.filled()[before..]);
+            this.transcript
+                .lock()
+                .unwrap()
+                .inbound
                 .extend_from_slice(&buf.filled()[before..]);
         }
         result
@@ -55,6 +75,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CapturingIo<S> {
                 .lock()
                 .unwrap()
                 .extend_from_slice(&bytes[..*written]);
+            this.transcript
+                .lock()
+                .unwrap()
+                .outbound
+                .extend_from_slice(&bytes[..*written]);
         }
         result
     }
@@ -70,6 +95,7 @@ struct TlsListener {
     listener: tokio::net::TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
     capture: Capture,
+    transcripts: Transcripts,
 }
 
 impl axum::serve::Listener for TlsListener {
@@ -82,10 +108,16 @@ impl axum::serve::Listener for TlsListener {
             if let Ok(Ok(stream)) =
                 tokio::time::timeout(Duration::from_secs(30), self.acceptor.accept(socket)).await
             {
+                let transcript = Arc::<Mutex<Transcript>>::default();
+                self.transcripts
+                    .lock()
+                    .unwrap()
+                    .push(Arc::clone(&transcript));
                 return (
                     CapturingIo {
                         inner: stream,
                         capture: Arc::clone(&self.capture),
+                        transcript,
                     },
                     address,
                 );
@@ -105,6 +137,7 @@ pub(crate) struct Relay {
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
     capture: Capture,
+    transcripts: Transcripts,
 }
 
 impl Relay {
@@ -144,6 +177,8 @@ impl Relay {
         let (stop, stopped) = oneshot::channel();
         let capture: Capture = Arc::default();
         let listener_capture = Arc::clone(&capture);
+        let transcripts = Transcripts::default();
+        let listener_transcripts = Arc::clone(&transcripts);
         let thread = thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -155,6 +190,7 @@ impl Relay {
                     listener: tokio::net::TcpListener::from_std(listener).unwrap(),
                     acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
                     capture: listener_capture,
+                    transcripts: listener_transcripts,
                 };
                 tokio::select! {
                     result = axum::serve(listener, coven_relay::router()).into_future() => result.unwrap(),
@@ -170,12 +206,24 @@ impl Relay {
             stop: Some(stop),
             thread: Some(thread),
             capture,
+            transcripts,
         }
     }
 
     /// Every byte the relay has read or written inside TLS so far.
     pub(crate) fn captured(&self) -> Vec<u8> {
         self.capture.lock().unwrap().clone()
+    }
+
+    /// Each connection the relay has accepted so far, in accept order, with
+    /// its bytes by direction.
+    pub(crate) fn transcripts(&self) -> Vec<Transcript> {
+        self.transcripts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|transcript| transcript.lock().unwrap().clone())
+            .collect()
     }
 
     pub(crate) fn configuration(&self) -> websocket::EndpointConfig {
