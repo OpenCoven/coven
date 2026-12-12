@@ -256,3 +256,7 @@ pub(crate) fn assert_bytes_exclude(captured: &[u8], markers: &[(&str, Vec<u8>)])
         );
     }
 }
+
+/// What a LAN observer reads from discovery packets (#1529). Declared at the
+/// end of the file so that it does not collide with other fixture modules.
+pub(crate) mod lan_view;
