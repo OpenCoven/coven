@@ -21,6 +21,25 @@ impl HumanPath {
         }
     }
 
+    /// The compiled approval path the seeded Ward must produce.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Review => "human_approval",
+            Self::Required => "human_approval_with_rationale",
+        }
+    }
+
+    /// Fail unless the staged proposal took this path.
+    fn ensure_staged(self, staged: &Value) -> Result<()> {
+        let kind = &staged["scheduledProposal"]["classification"]["approval_path"]["kind"];
+        anyhow::ensure!(
+            kind == self.kind(),
+            "{} staged on approval path {kind}",
+            self.label()
+        );
+        Ok(())
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Review => "human_review",
@@ -92,6 +111,43 @@ fn still_pending(fixture: &mut ThreadsFixture, id: &str) -> Result<bool> {
         .any(|proposal| proposal["proposalId"] == id))
 }
 
+/// Approve `id` from the owner while the daemon is held at the final commit,
+/// run `while_paused` there, and always release the pause. If the request
+/// never reaches the pause, the error carries the daemon's own answer.
+fn approve_through_final_commit(
+    fixture: &mut ThreadsFixture,
+    capability: &str,
+    id: &str,
+    payload: Value,
+    while_paused: impl FnOnce(&ThreadsFixture) -> Result<()>,
+) -> Result<(u16, Value)> {
+    arm_final_commit_pause(fixture, capability)?;
+    let home = fixture.coven_home.clone();
+    let route = format!("/api/v1/threads/proposals/{id}/approve");
+    let approve = thread::spawn(move || daemon_http_request(&home, "POST", &route, Some(&payload)));
+    let paused = wait_for_final_commit_pause(fixture);
+    let changed = if paused.is_ok() {
+        while_paused(fixture)
+    } else {
+        Ok(())
+    };
+    let released = release_final_commit_pause(fixture, capability);
+    let answer = approve
+        .join()
+        .map_err(|_| anyhow::anyhow!("approve thread panicked"))?;
+    if let Err(error) = paused {
+        let answer = answer.map_or_else(
+            |error| format!("{error:#}"),
+            |(s, b)| format!("HTTP {s} {b}"),
+        );
+        return Err(error.context(format!("the approval never paused; it answered {answer}")));
+    }
+    changed?;
+    released?;
+    let (status, body) = answer?;
+    Ok((status, serde_json::from_str(&body)?))
+}
+
 /// Matching authority: the approval reaches the final commit unchanged and
 /// applies exactly once, with no veto window.
 fn run_human_final_commit_matching(scenario: &str, path: HumanPath) -> Result<()> {
@@ -103,6 +159,7 @@ fn run_human_final_commit_matching(scenario: &str, path: HumanPath) -> Result<()
         |fixture, capability| {
             let staged = submit_retired_case(fixture, case)?;
             let id = staged["proposalId"].as_str().context("proposal id")?;
+            path.ensure_staged(&staged)?;
             anyhow::ensure!(
                 staged["scheduledProposal"]["veto_deadline"].is_null(),
                 "{} acquired a veto window",
@@ -111,18 +168,8 @@ fn run_human_final_commit_matching(scenario: &str, path: HumanPath) -> Result<()
             tick_scheduler(fixture, capability)?;
             assert_corpus_bytes(fixture, case, "before")?;
             let payload = proposal_decision_payload(fixture, id, "Synthetic owner rationale")?;
-            arm_final_commit_pause(fixture, capability)?;
-            let home = fixture.coven_home.clone();
-            let route = format!("/api/v1/threads/proposals/{id}/approve");
-            let approve =
-                thread::spawn(move || daemon_http_request(&home, "POST", &route, Some(&payload)));
-            let paused = wait_for_final_commit_pause(fixture);
-            release_final_commit_pause(fixture, capability)?;
-            paused?;
-            let (status, body) = approve
-                .join()
-                .map_err(|_| anyhow::anyhow!("approve thread panicked"))??;
-            let body: Value = serde_json::from_str(&body)?;
+            let (status, body) =
+                approve_through_final_commit(fixture, capability, id, payload, |_| Ok(()))?;
             anyhow::ensure!(
                 status == 200 && body["decision"] == "approved",
                 "matching {} approval failed: HTTP {status} {body}",
@@ -154,23 +201,16 @@ fn run_human_final_commit_stale(scenario: &str, path: HumanPath) -> Result<()> {
         |fixture, capability| {
             let staged = submit_retired_case(fixture, case)?;
             let id = staged["proposalId"].as_str().context("proposal id")?;
+            path.ensure_staged(&staged)?;
             tick_scheduler(fixture, capability)?;
             let payload = proposal_decision_payload(fixture, id, "Synthetic owner rationale")?;
-            arm_final_commit_pause(fixture, capability)?;
-            let home = fixture.coven_home.clone();
-            let route = format!("/api/v1/threads/proposals/{id}/approve");
-            let approve =
-                thread::spawn(move || daemon_http_request(&home, "POST", &route, Some(&payload)));
-            let paused = wait_for_final_commit_pause(fixture);
-            if paused.is_ok() {
-                tighten_ward_policy(fixture)?;
-            }
-            release_final_commit_pause(fixture, capability)?;
-            paused?;
-            let (status, body) = approve
-                .join()
-                .map_err(|_| anyhow::anyhow!("approve thread panicked"))??;
-            let body: Value = serde_json::from_str(&body)?;
+            let (status, body) = approve_through_final_commit(
+                fixture,
+                capability,
+                id,
+                payload,
+                tighten_ward_policy,
+            )?;
             anyhow::ensure!(
                 status == 409
                     && body["why"] == "proposal-revalidation-failed"
