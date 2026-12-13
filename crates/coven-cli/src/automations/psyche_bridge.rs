@@ -313,13 +313,7 @@ fn run(
             let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
             if let Some(receipt) = read_receipt(&tx, home, &packet, &attempt.key)? {
                 let checked = exchange(home, &packet, HostOperation::Inspect)?;
-                ensure!(
-                    checked["receiptId"].is_string()
-                        && checked["receiptId"] == receipt["baseReceipt"]["receiptId"]
-                        && checked["receiptId"].as_str() == attempt.receipt_id.as_deref()
-                        && checked["result"] == receipt["result"],
-                    "receipt not verified by pinned host"
-                );
+                check_mission_receipt(attempt.receipt_id.as_deref(), &receipt, &checked)?;
                 result["verdict"] = json!("verified");
                 result["receiptId"] = checked["receiptId"].clone();
                 result["report"] = receipt["result"]["report"].clone();
@@ -606,6 +600,33 @@ fn run(
             Ok(evidence)
         }
     }
+}
+
+fn check_mission_receipt(
+    attempt_receipt_id: Option<&str>,
+    receipt: &Value,
+    checked: &Value,
+) -> Result<()> {
+    let id = &receipt["baseReceipt"]["receiptId"];
+    ensure!(
+        id.as_str().is_some_and(|id| !id.is_empty())
+            && id.as_str() == attempt_receipt_id
+            && receipt["result"].is_object()
+            && checked["result"] == receipt["result"],
+        "mission receipt evidence mismatch"
+    );
+    // Inspect normalizes a matching result without host verification to an explicit null.
+    if checked.get("receiptId") == Some(&Value::Null) {
+        return Err(refused(
+            ErrorCode::IllegalTransition,
+            "The installed Psyche has not yet verified this mission receipt.",
+        ));
+    }
+    ensure!(
+        checked.get("receiptId") == Some(id),
+        "receipt not verified by pinned host"
+    );
+    Ok(())
 }
 
 /// Select the owner's exact attempt, or the sole settlement of the one-shot retention mission.

@@ -4,6 +4,38 @@ use crate::{
     familiar_ledger::tests::Home,
 };
 
+#[test]
+fn mission_inspection_distinguishes_pending_verification_from_inconsistent_evidence() {
+    let result = json!({"executionId": "execution-1", "report": "original"});
+    let receipt = json!({"baseReceipt": {"receiptId": "r1"}, "result": result});
+    let pending = json!({"receiptId": null, "result": result});
+    let verified = json!({"receiptId": "r1", "result": result});
+    check_mission_receipt(Some("r1"), &receipt, &verified).unwrap();
+    let error = check_mission_receipt(Some("r1"), &receipt, &pending).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Refused>(),
+        Some(Refused(ErrorCode::IllegalTransition, _))
+    ));
+
+    for (attempt_id, checked) in [
+        (None, pending.clone()),
+        (Some("other"), pending),
+        (Some("r1"), json!({"result": result})),
+        (Some("r1"), json!({"receiptId": "other", "result": result})),
+        (
+            Some("r1"),
+            json!({"receiptId": null, "result": {"report": "changed"}}),
+        ),
+        (
+            Some("r1"),
+            json!({"receiptId": "r1", "result": {"report": "changed"}}),
+        ),
+    ] {
+        let error = check_mission_receipt(attempt_id, &receipt, &checked).unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_none());
+    }
+}
+
 fn command(value: Value) -> Command {
     serde_json::from_value(value).unwrap()
 }
