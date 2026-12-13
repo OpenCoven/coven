@@ -158,6 +158,8 @@ impl std::error::Error for AdoptionRetentionError {}
 #[derive(Debug)]
 pub enum AdoptionResolution {
     Absent,
+    Fenced,
+    AuthorityLost,
     Replay {
         adoption_id: String,
         session: SessionRecord,
@@ -169,6 +171,8 @@ pub enum AdoptionResolution {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputAdoptionResult {
+    Fenced,
+    AuthorityLost,
     Adopted {
         adoption_id: String,
         lease_id: String,
@@ -1265,7 +1269,7 @@ pub fn open_existing_store_read_only(path: &Path) -> Result<Option<Connection>> 
     Ok(Some(conn))
 }
 
-fn open_existing_store_writable(path: &Path) -> Result<Option<Connection>> {
+pub(crate) fn open_existing_store_writable(path: &Path) -> Result<Option<Connection>> {
     if !existing_store_file_present(path)? {
         return Ok(None);
     }
@@ -2852,7 +2856,7 @@ where
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn load_request_adoption_by_key(
+pub(crate) fn load_request_adoption_by_key(
     conn: &Connection,
     adoption_key: &str,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2860,7 +2864,7 @@ fn load_request_adoption_by_key(
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
-fn load_launch_adoption_by_scope(
+pub(crate) fn load_launch_adoption_by_scope(
     conn: &Connection,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2893,8 +2897,7 @@ fn load_launch_adoption_for_session(
     )
 }
 
-#[cfg(test)]
-fn load_request_adoption_by_id(
+pub(crate) fn load_request_adoption_by_id(
     conn: &Connection,
     adoption_id: &str,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2932,7 +2935,7 @@ fn replay_resolution(
 // attempt (see `load_launch_adoption_by_scope`), which stays reported at
 // `executionBinding.attemptId`.
 #[cfg_attr(not(test), allow(dead_code))]
-fn keyed_adoption_mismatch(
+pub(crate) fn keyed_adoption_mismatch(
     record: &RequestAdoptionRecord,
     operation: RequestAdoptionOperation,
     session_id: Option<&str>,
@@ -2988,6 +2991,24 @@ pub fn resolve_launch_adoption(
     request: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<AdoptionResolution> {
+    resolve_launch_adoption_with_authority(conn, request, binding, None)
+}
+
+pub fn resolve_launch_adoption_with_authority(
+    conn: &Connection,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
+) -> Result<AdoptionResolution> {
+    if let Some(expected) = expected_authority_id {
+        match crate::adoption_resolution::store::check_authority(conn, expected) {
+            Ok(()) => {}
+            Err(crate::adoption_resolution::ResolutionError::AuthorityLost) => {
+                return Ok(AdoptionResolution::AuthorityLost)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     if let Some(record) = load_request_adoption_by_key(conn, &request.key)? {
         if let Some(field) = keyed_adoption_mismatch(
             &record,
@@ -3002,6 +3023,16 @@ pub fn resolve_launch_adoption(
     }
     #[cfg(test)]
     launch_adoption_key_miss_test_hook();
+    let exclusion = exclusion_admission_resolution(
+        conn,
+        RequestAdoptionOperation::Launch,
+        None,
+        request,
+        binding,
+    )?;
+    if !matches!(exclusion, AdoptionResolution::Absent) {
+        return Ok(exclusion);
+    }
     if load_launch_adoption_by_scope(conn, binding)?.is_some() {
         return Ok(AdoptionResolution::Conflict {
             field: "executionBinding.attemptId",
@@ -3017,8 +3048,33 @@ pub fn resolve_input_adoption(
     request: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<AdoptionResolution> {
+    resolve_input_adoption_with_authority(conn, session_id, request, binding, None)
+}
+
+pub fn resolve_input_adoption_with_authority(
+    conn: &Connection,
+    session_id: &str,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
+) -> Result<AdoptionResolution> {
+    if let Some(expected) = expected_authority_id {
+        match crate::adoption_resolution::store::check_authority(conn, expected) {
+            Ok(()) => {}
+            Err(crate::adoption_resolution::ResolutionError::AuthorityLost) => {
+                return Ok(AdoptionResolution::AuthorityLost)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let Some(record) = load_request_adoption_by_key(conn, &request.key)? else {
-        return Ok(AdoptionResolution::Absent);
+        return exclusion_admission_resolution(
+            conn,
+            RequestAdoptionOperation::Input,
+            Some(session_id),
+            request,
+            binding,
+        );
     };
     if let Some(field) = keyed_adoption_mismatch(
         &record,
@@ -3030,6 +3086,25 @@ pub fn resolve_input_adoption(
         return Ok(AdoptionResolution::Conflict { field });
     }
     replay_resolution(conn, record)
+}
+
+fn exclusion_admission_resolution(
+    conn: &Connection,
+    operation: RequestAdoptionOperation,
+    session_id: Option<&str>,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+) -> Result<AdoptionResolution> {
+    use crate::adoption_resolution::ResolutionError;
+    match crate::adoption_resolution::store::exclusion_denial(
+        conn, operation, session_id, request, binding,
+    )? {
+        None => Ok(AdoptionResolution::Absent),
+        Some(ResolutionError::Fenced) => Ok(AdoptionResolution::Fenced),
+        Some(ResolutionError::AuthorityLost) => Ok(AdoptionResolution::AuthorityLost),
+        Some(ResolutionError::Conflict(field)) => Ok(AdoptionResolution::Conflict { field }),
+        Some(error) => Err(error.into()),
+    }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -3207,6 +3282,7 @@ fn session_has_request_adoption(conn: &Connection, session_id: &str) -> Result<b
     conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM request_adoptions WHERE session_id = ?1
+             UNION ALL SELECT 1 FROM adoption_exclusions WHERE session_id = ?1
          )",
         [session_id],
         |row| row.get(0),
@@ -4201,53 +4277,64 @@ pub fn acquire_session_input_lease_and_adopt(
     binding: &crate::execution_binding::ExecutionBinding,
     now: &str,
 ) -> Result<InputAdoptionResult> {
-    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    match resolve_input_adoption(&transaction, session_id, request, binding)? {
-        AdoptionResolution::Replay { .. } => {
-            transaction.commit()?;
-            return Ok(InputAdoptionResult::Replay);
-        }
-        AdoptionResolution::Conflict { .. } => {
-            transaction.commit()?;
-            return Ok(InputAdoptionResult::Conflict);
-        }
-        AdoptionResolution::Absent => {}
-    }
-    let status = transaction
-        .query_row(
-            "SELECT status FROM sessions WHERE id = ?1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .context("failed to check adopted input session liveness")?;
-    if status.as_deref() != Some(crate::RUNNING_SESSION_STATUS) {
-        transaction.rollback()?;
-        return Ok(InputAdoptionResult::NotLive);
-    }
-    if session_input_handoff_fenced(&transaction, session_id)? {
-        transaction.commit()?;
-        return Ok(InputAdoptionResult::HandoffFenced);
-    }
+    acquire_session_input_lease_and_adopt_with_authority(
+        conn, session_id, request, binding, now, None,
+    )
+}
 
-    let adoption_id = uuid::Uuid::new_v4().to_string();
-    let lease_id = uuid::Uuid::new_v4().to_string();
-    transaction.execute(
-        "INSERT INTO session_input_leases (id, session_id, created_at) VALUES (?1, ?2, ?3)",
-        params![&lease_id, session_id, now],
-    )?;
-    insert_input_adoption(
-        &transaction,
-        &adoption_id,
-        session_id,
-        request,
-        binding,
-        now,
-    )?;
-    transaction.commit()?;
-    Ok(InputAdoptionResult::Adopted {
-        adoption_id,
-        lease_id,
+pub fn acquire_session_input_lease_and_adopt_with_authority(
+    conn: &mut Connection,
+    session_id: &str,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    now: &str,
+    expected_authority_id: Option<&str>,
+) -> Result<InputAdoptionResult> {
+    crate::adoption_resolution::before_admission_commit();
+    durable_transaction(conn, || {
+        match resolve_input_adoption_with_authority(
+            conn,
+            session_id,
+            request,
+            binding,
+            expected_authority_id,
+        )? {
+            AdoptionResolution::Replay { .. } => {
+                return Ok(InputAdoptionResult::Replay);
+            }
+            AdoptionResolution::Conflict { .. } => {
+                return Ok(InputAdoptionResult::Conflict);
+            }
+            AdoptionResolution::Fenced => return Ok(InputAdoptionResult::Fenced),
+            AdoptionResolution::AuthorityLost => return Ok(InputAdoptionResult::AuthorityLost),
+            AdoptionResolution::Absent => {}
+        }
+        let status = conn
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("failed to check adopted input session liveness")?;
+        if status.as_deref() != Some(crate::RUNNING_SESSION_STATUS) {
+            return Ok(InputAdoptionResult::NotLive);
+        }
+        if session_input_handoff_fenced(conn, session_id)? {
+            return Ok(InputAdoptionResult::HandoffFenced);
+        }
+
+        let adoption_id = uuid::Uuid::new_v4().to_string();
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO session_input_leases (id, session_id, created_at) VALUES (?1, ?2, ?3)",
+            params![&lease_id, session_id, now],
+        )?;
+        insert_input_adoption(conn, &adoption_id, session_id, request, binding, now)?;
+        Ok(InputAdoptionResult::Adopted {
+            adoption_id,
+            lease_id,
+        })
     })
 }
 
@@ -10722,7 +10809,16 @@ END;
         {
             let conn = open_initialized_store(&path)?;
             conn.execute_batch(
-                "DROP TRIGGER request_adoptions_no_update;
+                "-- This fixture exercises pre-O4 repair. Modern initialization also
+                 -- installs O4, so remove that synthetic layer before preparing
+                 -- the historical schema. An actual O4 store cannot discard or
+                 -- reconstruct retained discovery evidence after such deletion.
+                 DROP TRIGGER o4_adoption_guard;
+                 DROP TRIGGER o4_adoption_index;
+                 DROP TABLE adoption_resolution_entries;
+                 DROP TABLE adoption_exclusions;
+                 DROP TABLE adoption_resolution_authority;
+                 DROP TRIGGER request_adoptions_no_update;
                  DROP TRIGGER request_adoptions_no_delete;
                  DELETE FROM request_adoptions WHERE session_id IN ('bound-2', 'bound-3');",
             )?;

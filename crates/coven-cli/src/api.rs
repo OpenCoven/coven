@@ -856,6 +856,10 @@ pub trait SessionRuntime {
     fn event_writer_health(&self) -> Option<crate::event_writer::EventWriterHealth> {
         None
     }
+
+    fn adoption_resolution_health(&self) -> Option<crate::adoption_resolution::ResolutionHealth> {
+        None
+    }
 }
 
 pub struct NoopSessionRuntime;
@@ -879,8 +883,16 @@ fn health_response_with_hub(
     daemon: Option<DaemonStatus>,
     event_writer: Option<crate::event_writer::EventWriterHealth>,
     authority: RequestAuthority,
+    resolution: Option<crate::adoption_resolution::ResolutionHealth>,
 ) -> HealthResponse {
     let mut response = health_response_for_authority(daemon, authority);
+    if authority.allows_adoption_resolution() {
+        if let Some(ready) = resolution.filter(|ready| ready.valid()) {
+            response.capabilities.adoption_resolution_contracts = vec![ready.contract.to_owned()];
+            response.capabilities.adoption_resolution_authority_id = Some(ready.authority_id);
+            response.capabilities.adoption_resolution_retention = Some(ready.retention.to_owned());
+        }
+    }
     if let Ok(summary) = crate::hub::hub_health_summary(coven_home) {
         response.hub = serde_json::from_value(summary).ok();
     }
@@ -1032,6 +1044,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
     runtime: &dyn SessionRuntime,
     context: RequestExecutionContext<'_>,
 ) -> Result<ApiResponse> {
+    let o4_deadline = std::time::Instant::now() + crate::daemon::SOCKET_IO_TIMEOUT;
     let RequestExecutionContext {
         authority,
         automation_recorded_at,
@@ -1066,6 +1079,22 @@ fn handle_request_with_runtime_authority_and_automation_time(
             return crate::reply_attribution_routes::not_found();
         }
     }
+    if route.starts_with("/adoption-resolution/")
+        && !path.starts_with("/api/v1/adoption-resolution/")
+    {
+        return api_error(404, "not_found", "Route not found.", None);
+    }
+    if let Some(response) = crate::adoption_resolution::api::dispatch(
+        method,
+        route.as_ref(),
+        coven_home,
+        body,
+        runtime,
+        authority,
+        o4_deadline,
+    ) {
+        return response;
+    }
     if let Some(rejection) =
         crate::chat_context_admission::reject_api_intent(method, route.as_ref(), body, authority)?
     {
@@ -1081,7 +1110,13 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ),
         ("GET", "/health") => json_response(
             200,
-            &health_response_with_hub(coven_home, daemon, runtime.event_writer_health(), authority),
+            &health_response_with_hub(
+                coven_home,
+                daemon,
+                runtime.event_writer_health(),
+                authority,
+                runtime.adoption_resolution_health(),
+            ),
         ),
         (_, route) if route.starts_with("/host/") => {
             if authority != RequestAuthority::OwnerLocalIpc {
@@ -1646,12 +1681,12 @@ fn handle_request_with_runtime_authority_and_automation_time(
             crate::main_session_routes::rollover(coven_home, body)
         }
         ("POST", "/adopted-sessions") => {
-            launch_adopted_session(coven_home, body, runtime, authority)
+            launch_adopted_session(coven_home, body, runtime, authority, None, None)
         }
         ("POST", "/sessions/external") => register_external_session(coven_home, body),
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/adopted-input") => {
             let session_id = session_action_id(path, "/adopted-input");
-            record_adopted_input(coven_home, session_id, body, runtime)
+            record_adopted_input(coven_home, session_id, body, runtime, None, None)
         }
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/complete") => {
             let session_id = session_action_id(path, "/complete");
@@ -3050,7 +3085,7 @@ pub(crate) fn launch_session_with_executor(
     json_response(201, &record)
 }
 
-fn validate_adopted_launch_structure(payload: &Value) -> Result<()> {
+pub(crate) fn validate_adopted_launch_structure(payload: &Value) -> Result<()> {
     let object = payload
         .as_object()
         .context("request body must be a JSON object")?;
@@ -3164,9 +3199,25 @@ fn adopted_launch_resolution(
     conn: &rusqlite::Connection,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
-    match store::resolve_launch_adoption(conn, adoption, binding)? {
+    match store::resolve_launch_adoption_with_authority(
+        conn,
+        adoption,
+        binding,
+        expected_authority_id,
+    )? {
         store::AdoptionResolution::Absent => Ok(None),
+        store::AdoptionResolution::Fenced => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Fenced,
+            )?))
+        }
+        store::AdoptionResolution::AuthorityLost => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::AuthorityLost,
+            )?))
+        }
         store::AdoptionResolution::Replay { session, .. } => {
             Ok(Some(json_response(200, &session)?))
         }
@@ -3178,21 +3229,24 @@ fn adopted_launch_read_resolution(
     conn: &mut rusqlite::Connection,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
     // Consume the transaction before returning so no read snapshot crosses
     // into the adoption gate or mutable admission work.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let resolution = adopted_launch_resolution(&tx, adoption, binding);
+    let resolution = adopted_launch_resolution(&tx, adoption, binding, expected_authority_id);
     tx.rollback()
         .context("failed to close adopted launch read transaction")?;
     resolution
 }
 
-fn launch_adopted_session(
+pub(crate) fn launch_adopted_session(
     coven_home: &Path,
     body: Option<&str>,
     runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
+    expected_authority_id: Option<&str>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<ApiResponse> {
     let payload = match parse_body(body) {
         Ok(payload) => payload,
@@ -3245,7 +3299,9 @@ fn launch_adopted_session(
     // Replay and retained conflicts are immutable evidence, so resolve them
     // before consulting any mutable launch admission state.
     let mut conn = store::open_store(&store_path(coven_home))?;
-    if let Some(response) = adopted_launch_read_resolution(&mut conn, &adoption, &binding)? {
+    if let Some(response) =
+        adopted_launch_read_resolution(&mut conn, &adoption, &binding, expected_authority_id)?
+    {
         return Ok(response);
     }
 
@@ -3256,12 +3312,31 @@ fn launch_adopted_session(
         binding.node_id.as_str(),
         binding.attempt_id.as_str(),
     ];
-    let adoption_gate = crate::adoption_gate::AdoptionGate::acquire(
-        coven_home,
-        &adoption.key,
-        Some(&attempt_scope),
-    )?;
-    if let Some(response) = adopted_launch_read_resolution(&mut conn, &adoption, &binding)? {
+    let adoption_gate = if let Some(deadline) = deadline {
+        crate::adoption_gate::AdoptionGate::acquire_until(
+            coven_home,
+            &adoption.key,
+            Some(&attempt_scope),
+            deadline,
+        )
+        .map_err(|error| match error {
+            crate::adoption_gate::GateAcquireError::Busy => {
+                crate::adoption_resolution::ResolutionError::Busy
+            }
+            crate::adoption_gate::GateAcquireError::Io => {
+                crate::adoption_resolution::ResolutionError::Store
+            }
+        })?
+    } else {
+        crate::adoption_gate::AdoptionGate::acquire(
+            coven_home,
+            &adoption.key,
+            Some(&attempt_scope),
+        )?
+    };
+    if let Some(response) =
+        adopted_launch_read_resolution(&mut conn, &adoption, &binding, expected_authority_id)?
+    {
         return Ok(response);
     }
 
@@ -3341,8 +3416,12 @@ fn launch_adopted_session(
     }) {
         Ok(writer) => writer,
         Err(error) => {
-            if let Some(response) = adopted_launch_read_resolution(&mut conn, &adoption, &binding)?
-            {
+            if let Some(response) = adopted_launch_read_resolution(
+                &mut conn,
+                &adoption,
+                &binding,
+                expected_authority_id,
+            )? {
                 return Ok(response);
             }
             let gate_error = error.downcast_ref::<crate::maintenance_gate::GateError>();
@@ -3382,31 +3461,59 @@ fn launch_adopted_session(
         labels: Vec::new(),
         visibility: None,
     });
-    // The final resolution, child revalidation, and both inserts form the only
-    // writer transaction in the adopted admission path.
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(response) = adopted_launch_resolution(&tx, &adoption, &binding)? {
+    // Every final admission joins one FULL transaction, revalidates the saved
+    // authority and exclusions, and commits before the runtime boundary.
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Busy,
+            );
+        }
+        conn.busy_timeout(remaining.min(std::time::Duration::from_secs(5)))?;
+    }
+    crate::adoption_resolution::before_admission_commit();
+    let retained_response = store::durable_transaction(&conn, || {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(crate::adoption_resolution::ResolutionError::Busy.into());
+        }
+        if let Some(response) =
+            adopted_launch_resolution(&conn, &adoption, &binding, expected_authority_id)?
+        {
+            return Ok(Some(response));
+        }
+        if let Some(parent) = binding.parent.as_ref() {
+            if let Err(response) =
+                correlate_child_parent(&conn, parent, raw_caller_familiar_id.as_str())?
+            {
+                return Ok(Some(response));
+            }
+        }
+        store::insert_session(&conn, &record)?;
+        store::insert_launch_adoption(
+            &conn,
+            &Uuid::new_v4().to_string(),
+            &record.id,
+            &adoption,
+            &binding,
+            &now,
+        )?;
+        #[cfg(all(test, unix))]
+        crate::adoption_resolution::faults::pause(
+            crate::adoption_resolution::faults::FaultBoundary::BeforeAdoptionCommit,
+        );
+        Ok(None)
+    })?;
+    if let Some(response) = retained_response {
         return Ok(response);
     }
-    if let Some(parent) = binding.parent.as_ref() {
-        if let Err(response) = correlate_child_parent(&tx, parent, raw_caller_familiar_id.as_str())?
-        {
-            return Ok(response);
-        }
-    }
-    store::insert_session(&tx, &record)?;
-    store::insert_launch_adoption(
-        &tx,
-        &Uuid::new_v4().to_string(),
-        &record.id,
-        &adoption,
-        &binding,
-        &now,
-    )?;
-    tx.commit()?;
     // A replay may now observe durable `created`. The adopted runtime invokes
     // the terminal-safe publication callback at its exact ownership boundary.
     drop(adoption_gate);
+    #[cfg(all(test, unix))]
+    crate::adoption_resolution::faults::pause(
+        crate::adoption_resolution::faults::FaultBoundary::AfterAdoptionCommitBeforeRuntime,
+    );
 
     let mut ownership_callback_invoked = false;
     let mut ownership_publication_failed = false;
@@ -4537,9 +4644,26 @@ fn adopted_input_resolution(
     session_id: &str,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
-    match store::resolve_input_adoption(conn, session_id, adoption, binding)? {
+    match store::resolve_input_adoption_with_authority(
+        conn,
+        session_id,
+        adoption,
+        binding,
+        expected_authority_id,
+    )? {
         store::AdoptionResolution::Absent => Ok(None),
+        store::AdoptionResolution::Fenced => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Fenced,
+            )?))
+        }
+        store::AdoptionResolution::AuthorityLost => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::AuthorityLost,
+            )?))
+        }
         store::AdoptionResolution::Replay { .. } => Ok(Some(adopted_input_response(200, true)?)),
         store::AdoptionResolution::Conflict { field } => Ok(Some(adoption_conflict(field)?)),
     }
@@ -4550,9 +4674,16 @@ fn adopted_input_read_resolution(
     session_id: &str,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
     let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let resolution = adopted_input_resolution(&transaction, session_id, adoption, binding);
+    let resolution = adopted_input_resolution(
+        &transaction,
+        session_id,
+        adoption,
+        binding,
+        expected_authority_id,
+    );
     transaction
         .rollback()
         .context("failed to close adopted input read transaction")?;
@@ -4604,11 +4735,13 @@ fn acquire_input_adoption_gate(
     crate::adoption_gate::AdoptionGate::acquire(coven_home, request_key, None)
 }
 
-fn record_adopted_input(
+pub(crate) fn record_adopted_input(
     coven_home: &Path,
     session_id: &str,
     body: Option<&str>,
     runtime: &dyn SessionRuntime,
+    expected_authority_id: Option<&str>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<ApiResponse> {
     let mut conn = store::open_store(&store_path(coven_home))?;
     let Some(session) = store::get_session(&conn, session_id)? else {
@@ -4663,17 +4796,37 @@ fn record_adopted_input(
         return execution_binding_mismatch(path);
     }
 
-    if let Some(response) =
-        adopted_input_read_resolution(&mut conn, session_id, &adoption, &supplied_binding)?
-    {
+    if let Some(response) = adopted_input_read_resolution(
+        &mut conn,
+        session_id,
+        &adoption,
+        &supplied_binding,
+        expected_authority_id,
+    )? {
         return Ok(response);
     }
 
     adopted_input_before_gate_test_hook();
-    let adoption_gate = acquire_input_adoption_gate(coven_home, &adoption.key)?;
-    if let Some(response) =
-        adopted_input_read_resolution(&mut conn, session_id, &adoption, &supplied_binding)?
-    {
+    let adoption_gate = if let Some(deadline) = deadline {
+        crate::adoption_gate::AdoptionGate::acquire_until(coven_home, &adoption.key, None, deadline)
+            .map_err(|error| match error {
+                crate::adoption_gate::GateAcquireError::Busy => {
+                    crate::adoption_resolution::ResolutionError::Busy
+                }
+                crate::adoption_gate::GateAcquireError::Io => {
+                    crate::adoption_resolution::ResolutionError::Store
+                }
+            })?
+    } else {
+        acquire_input_adoption_gate(coven_home, &adoption.key)?
+    };
+    if let Some(response) = adopted_input_read_resolution(
+        &mut conn,
+        session_id,
+        &adoption,
+        &supplied_binding,
+        expected_authority_id,
+    )? {
         return Ok(response);
     }
 
@@ -4707,18 +4860,48 @@ fn record_adopted_input(
     }
     adopted_input_precommit_test_hook();
 
-    let committed = store::acquire_session_input_lease_and_adopt(
-        &mut conn,
-        session_id,
-        &adoption,
-        &supplied_binding,
-        &current_timestamp(),
-    )?;
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Busy,
+            );
+        }
+        conn.busy_timeout(remaining.min(std::time::Duration::from_secs(5)))?;
+    }
+    let committed = if let Some(expected) = expected_authority_id {
+        store::acquire_session_input_lease_and_adopt_with_authority(
+            &mut conn,
+            session_id,
+            &adoption,
+            &supplied_binding,
+            &current_timestamp(),
+            Some(expected),
+        )?
+    } else {
+        store::acquire_session_input_lease_and_adopt(
+            &mut conn,
+            session_id,
+            &adoption,
+            &supplied_binding,
+            &current_timestamp(),
+        )?
+    };
     let (adoption_id, lease_id) = match committed {
         store::InputAdoptionResult::Adopted {
             adoption_id,
             lease_id,
         } => (adoption_id, lease_id),
+        store::InputAdoptionResult::Fenced => {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Fenced,
+            )
+        }
+        store::InputAdoptionResult::AuthorityLost => {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::AuthorityLost,
+            )
+        }
         store::InputAdoptionResult::Replay => return adopted_input_response(200, true),
         store::InputAdoptionResult::Conflict => {
             return adoption_conflict("requestAdoption.key");

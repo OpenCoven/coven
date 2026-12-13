@@ -129,7 +129,7 @@ pub fn parse(value: &Value) -> Result<ExecutionBinding, ValidationError> {
 
 /// True when `value` is 1..=255 ASCII bytes drawn only from
 /// `[A-Za-z0-9._:/-]`.
-fn valid_opaque(value: &str) -> bool {
+pub(crate) fn valid_opaque(value: &str) -> bool {
     (1..=255).contains(&value.len())
         && value.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
@@ -138,7 +138,7 @@ fn valid_opaque(value: &str) -> bool {
 
 /// True when `value` is exactly `sha256:` followed by 64 lowercase hex
 /// digits.
-fn valid_digest(value: &str) -> bool {
+pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 71
         && value.starts_with("sha256:")
         && value[7..]

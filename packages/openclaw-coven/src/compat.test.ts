@@ -704,3 +704,20 @@ describe("Coven daemon API compatibility — v2026.4", () => {
     });
   });
 });
+
+it("keeps pre-O4 daemon health usable without negotiating a recovery pin", async () => {
+  const fixture = await loadFixture("health-available");
+  const methods: string[] = [];
+  await withServer(
+    (req, res) => {
+      methods.push(req.method!);
+      res.end(fixture);
+    },
+    async (socket) => {
+      const client = createCovenClient(socket);
+      expect((await client.health()).ok).toBe(true);
+      await expect(client.negotiateAdoptionResolution(async () => {})).rejects.toThrow();
+      expect(methods).toEqual(["GET", "GET"]);
+    },
+  );
+});

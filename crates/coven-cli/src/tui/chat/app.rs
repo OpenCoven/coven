@@ -7603,18 +7603,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
         let session = test_session("session-1", "codex", "Existing", "completed");
-        store::insert_session(&conn, &session)?;
-        conn.execute(
-            "INSERT INTO request_adoptions (
-                id, adoption_key, contract, operation, request_digest, session_id,
-                execution_binding_json, adopted_at
-             ) VALUES (
-                'retained-input', 'input-key', 'psyche.request_adoption.v1', 'input',
-                'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-                'session-1', '{}', '2026-05-19T00:00:00Z'
-             )",
-            [],
-        )?;
+        let session = crate::tui::chat::client::insert_retained_input(&conn, session)?;
         drop(conn);
 
         let mut app = App::new_with_state(

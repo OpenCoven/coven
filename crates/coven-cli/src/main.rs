@@ -50,6 +50,7 @@ mod install_conflict;
 #[rustfmt::skip]
 mod reply_attribution;
 mod adoption_gate;
+mod adoption_resolution;
 mod automations;
 mod executor_node;
 mod familiar_cli;
