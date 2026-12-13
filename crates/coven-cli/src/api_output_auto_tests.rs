@@ -1096,8 +1096,8 @@ fn output_auto_changed_sidecar_preserves_original_non_authorizing_refusal() -> R
             );
             let conn = store::open_store(&store_path(home))?;
             let (count, event, decision, detail): (i64, String, String, Option<String>) = conn.query_row(
-                "SELECT COUNT(*), event_type, decision, detail FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_rejected','proposal_approved','proposal_vetoed')",
-                [document.pending().id.to_string()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                "SELECT COUNT(*), event_type, decision, detail FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_rejected','proposal_approved','proposal_vetoed',?2)",
+                [document.pending().id.to_string(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag().to_owned()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
             assert_eq!(count, 1);
             assert_eq!(event, "proposal_rejected");

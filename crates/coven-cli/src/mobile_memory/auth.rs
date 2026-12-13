@@ -647,7 +647,13 @@ mod tests {
     fn replay_cache_never_evicts_live_operations_to_admit_more() {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
-        auth.insert_nonce(id, [7; 32], 100, 100).unwrap();
+
+        let mut nonce_a: [u8; 32] = rand::random();
+        nonce_a[31] |= 1;
+        let mut nonce_b = nonce_a;
+        nonce_b[0] ^= 1;
+
+        auth.insert_nonce(id, nonce_a, 100, 100).unwrap();
         {
             let mut cache = auth.replay.lock().unwrap();
             cache
@@ -660,17 +666,17 @@ mod tests {
             assert_eq!(cache.entries.len(), MAX_REPLAY_ENTRIES);
         }
         assert_eq!(
-            auth.insert_nonce(id, [255; 32], 100, 100),
+            auth.insert_nonce(id, nonce_b, 100, 100),
             Err(MobileAuthError::RateLimited)
         );
         assert_eq!(
-            auth.insert_nonce(id, [7; 32], 100, 100),
+            auth.insert_nonce(id, nonce_a, 100, 100),
             Err(MobileAuthError::RequestReplayed)
         );
-        auth.insert_nonce(id, [255; 32], 401, 401).unwrap();
+        auth.insert_nonce(id, nonce_b, 401, 401).unwrap();
         assert_eq!(auth.replay.lock().unwrap().entries.len(), 1);
         assert_eq!(
-            auth.insert_nonce(id, [7; 32], 100, 100),
+            auth.insert_nonce(id, nonce_a, 100, 100),
             Err(MobileAuthError::RequestExpired)
         );
     }
@@ -679,14 +685,18 @@ mod tests {
     fn out_of_order_clock_samples_keep_valid_requests_usable() {
         let (_temp, auth) = authenticator();
         let id = Uuid::new_v4();
-        auth.insert_nonce(id, [1; 32], 101, 101).unwrap();
-        auth.insert_nonce(id, [2; 32], 100, 100).unwrap();
+        let first_nonce: [u8; 32] =
+            Sha256::digest(b"out_of_order_clock_samples_keep_valid_requests_usable:first").into();
+        let second_nonce: [u8; 32] =
+            Sha256::digest(b"out_of_order_clock_samples_keep_valid_requests_usable:second").into();
+        auth.insert_nonce(id, first_nonce, 101, 101).unwrap();
+        auth.insert_nonce(id, second_nonce, 100, 100).unwrap();
         assert_eq!(
-            auth.insert_nonce(id, [1; 32], 100, 101),
+            auth.insert_nonce(id, first_nonce, 100, 101),
             Err(MobileAuthError::RequestReplayed)
         );
         // A nonce is device-scoped, not a reason to reject another paired device.
-        auth.insert_nonce(Uuid::new_v4(), [1; 32], 101, 101)
+        auth.insert_nonce(Uuid::new_v4(), first_nonce, 101, 101)
             .unwrap();
     }
 
@@ -695,13 +705,15 @@ mod tests {
         let (_temp, authenticator) = authenticator();
         let authenticator = Arc::new(authenticator);
         let barrier = Arc::new(Barrier::new(8));
+        let shared_nonce: [u8; 32] =
+            Sha256::digest(b"accepted_nonce_cannot_be_replayed_even_concurrently").into();
         let mut workers = Vec::new();
         for _ in 0..8 {
             let authenticator = authenticator.clone();
             let barrier = barrier.clone();
             workers.push(std::thread::spawn(move || {
                 barrier.wait();
-                authenticator.insert_nonce(Uuid::from_u128(1), [7; 32], 100, 100)
+                authenticator.insert_nonce(Uuid::from_u128(1), shared_nonce, 100, 100)
             }));
         }
         let accepted = workers

@@ -34,15 +34,16 @@ pub(super) fn missing_windows(
     conn: &rusqlite::Connection,
     requested: Option<&str>,
 ) -> Result<BTreeSet<String>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT r.proposal_id FROM coven_window_replay r
          WHERE (?1 IS NULL OR r.proposal_id=?1)
            AND EXISTS (SELECT 1 FROM ward_audit WHERE proposal_id=r.proposal_id AND event_type='proposal_window_opened')
            AND NOT EXISTS (SELECT 1 FROM ward_audit WHERE proposal_id=r.proposal_id AND
-               (event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed','apply_audit') OR decision='proposal-apply-intent'))
+               (event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed','apply_audit','{}') OR decision='proposal-apply-intent'))
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations WHERE token IN
-               ('proposal:'||r.proposal_id||':approve','proposal:'||r.proposal_id||':reject','proposal:'||r.proposal_id||':expiry'))"
-    )?;
+               ('proposal:'||r.proposal_id||':approve','proposal:'||r.proposal_id||':reject','proposal:'||r.proposal_id||':expiry'))",
+        coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
+    ))?;
     let ids = stmt
         .query_map([requested], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -122,12 +122,19 @@ suites require maintained Python 3.11+ as documented by the Cloud setup scripts.
 The following are explicitly reported as CI-only; local tier success does not
 prove their results:
 
-- Other OS runners: Linux/Windows workspace and Threads jobs, macOS feature
-  jobs, and the post-merge macOS workspace job. Full runs only its host suites.
+- Other OS runners: Linux workspace and Threads jobs, macOS feature jobs, the
+  Windows workspace, relay and Threads jobs, and the post-merge macOS workspace
+  job. Full runs only its host suites.
+- The Windows Rust jobs do not run on a pull request. They first run when the
+  merge queue builds the entry, so a green pull request does not prove Windows.
+  A Windows failure removes the entry from the queue; fix it and requeue.
 - Required exact-commit Automations protocol and authority bundle generation,
   digest verification, and artifact upload. Their unit tests are in Policy guard;
   unit tests do not prove artifact delivery.
 - Release-target npm onboarding matrix and the pinned engine contract job.
+  A pull request that changes packaging smokes the Linux package only. The
+  Windows and Intel macOS rows first run when the merge queue builds the entry,
+  and the Apple Silicon row first runs on `main`.
 - Informational/post-merge performance collection and the real mount probe.
 - Fresh Debian/Ubuntu bootstrap execution on routed setup, dependency and workflow changes.
 - GitHub's required `PR gate`, merge-queue evaluation, and protected-main review.

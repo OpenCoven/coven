@@ -172,7 +172,7 @@ impl MaintenanceGate {
     /// Resolve the common directory for `project_root`. This accepts a
     /// worktree root as well as the primary checkout.
     pub fn discover(project_root: &Path) -> Result<Self> {
-        let output = std::process::Command::new("git")
+        let output = crate::pty_runner::sealed_command("git")
             .arg("-C")
             .arg(project_root)
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -204,7 +204,7 @@ impl MaintenanceGate {
         if !maybe_in_repository(project_root) {
             return Ok(None);
         }
-        let output = std::process::Command::new("git")
+        let output = crate::pty_runner::sealed_command("git")
             .arg("-C")
             .arg(project_root)
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])

@@ -681,6 +681,7 @@ fn run_process_with_timeout(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::pty_runner::seal_inherited_descriptors(command);
     let mut child = command.spawn().context("failed to spawn process")?;
 
     let stdin_writer = stdin.map(|payload| {
@@ -768,6 +769,30 @@ mod tests {
         {
             vec!["cmd".to_string(), "/C".to_string(), script.to_string()]
         }
+    }
+
+    /// A descriptor another thread has created but not yet marked
+    /// close-on-exec is the window std leaves open on macOS (#1844). Model it
+    /// with a plain `pipe()`, which is inheritable until someone seals it.
+    #[cfg(unix)]
+    #[test]
+    fn node_process_does_not_inherit_a_descriptor_another_thread_has_not_sealed() {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` is a valid two-element buffer for pipe().
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let script = format!(
+            "if [ -e /dev/fd/{} ] || [ -e /dev/fd/{} ]; then echo inherited; else echo closed; fi",
+            ends[0], ends[1]
+        );
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", &script]);
+        let output = run_process_with_timeout(&mut command, None, Duration::from_secs(30));
+        // SAFETY: both descriptors were returned by the pipe() call above.
+        unsafe {
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+        }
+        assert_eq!(output.unwrap().stdout.trim(), "closed");
     }
 
     fn job_with_command(command: Vec<String>) -> ExecutorJob {

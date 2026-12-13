@@ -59,8 +59,8 @@ In an interactive terminal, `coven sessions` opens a browser with readable actio
 ## Adapter maturity and future path
 
 Hermes 1.0.3 and OpenCode 0.1.1 are trusted opt-in recipes through the adapter
-manifest/registry contract; they are not bundled defaults. Grok Build 1.0.0 is
-an experimental opt-in recipe. The adapter model supports future targets such
+manifest/registry contract; they are not bundled defaults. Grok Build 1.0.0 and
+Antigravity CLI 0.1.0 are experimental opt-in recipes. The adapter model supports future targets such
 as Aider, Gemini, Cline, and custom command adapters without requiring Coven
 to become a full plugin marketplace in the MVP.
 

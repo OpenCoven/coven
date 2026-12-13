@@ -257,11 +257,11 @@ fn identity_proposal_audit(fixture: &ThreadsFixture, id: &str) -> Result<Vec<Val
     let mut statement = conn.prepare(
         "SELECT event_type, decision, detail FROM ward_audit WHERE proposal_id = ?1
          AND event_type IN ('proposal_submitted', 'proposal_window_opened',
-                            'proposal_approved', 'proposal_rejected', 'proposal_vetoed')
+                            'proposal_approved', 'proposal_rejected', 'proposal_vetoed', ?2)
          ORDER BY rowid",
     )?;
     let rows = statement
-        .query_map([id], |row| {
+        .query_map([id, coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

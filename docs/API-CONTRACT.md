@@ -19,6 +19,133 @@ selected by `COVEN_HOME` on Windows. Health and `coven daemon status` report
 the active endpoint; clients must not construct a Windows pipe name from the
 Unix convention.
 
+## Familiar reply attribution
+
+All consumers presenting verified familiar statements or actions must follow the [attribution and continuation requirements](../specs/coven-session-artifacts/TECH.md#familiar-reply-attribution-and-continuation). Treat an attribution as unverified whenever the authority cannot supply the required evidence. The requirement and the profile below grant no access.
+
+### Reply attribution profile (`coven.reply_attribution.v1`)
+
+The daemon records attribution evidence for every `input`, `output`, `cast.summary`, `exit` and `kill` event it writes. Three additive routes let a client cite a reply, check a citation and continue the cited exchange. Existing routes and record shapes are unchanged.
+
+**Negotiation.** `GET /api/v1/health` reports `capabilities.replyAttributionContracts`, a string array. It is `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. Older daemons omit it. A client that does not find the exact contract string must not call these routes and must present every attribution as unverified. This field is additive and is not yet listed in the common capability table below.
+
+**Access.** The routes answer only on owner-local IPC. Every other caller, and every reference that matches nothing, receives the same response:
+
+```json
+{ "error": { "code": "attribution_not_found", "message": "No attributable reply matches this request." } }
+```
+
+with HTTP `404`. The body never contains an identifier from the request. The routes exist only under `/api/v1`; the unversioned namespace answers `404 not_found`. The author binding is execution evidence recorded at launch; it does not authenticate a principal.
+
+#### `GET /api/v1/attribution/replies/{eventId}`
+
+Mints a reference for one event and resolves it. Only `output` and `cast.summary` events are citable; any other event answers `attribution_not_found`. The response is the resolve response plus `reference`. A `legacy` event returns `reference: null`.
+
+```json
+{
+  "profile": "coven.reply_attribution.v1",
+  "conversationId": "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6",
+  "sessionId": "5d15a4e2-6bd4-4f50-bdce-f222073c9482",
+  "replyEventId": "f0330aa7-e1c4-4a82-824a-b10046dae500",
+  "request": { "kind": "input", "eventId": "c0ffee00-0000-4000-8000-000000000001", "digest": "<sha256 hex>" },
+  "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "contentDigest": "<sha256 hex>"
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `conversationId` | The durable conversation, or `null` for an isolated session. |
+| `sessionId`, `replyEventId` | The session and the exact event. |
+| `request` | The `input` event the reply answers and its digest, or `{ "kind": "launch" }` when the reply answers the launch prompt. |
+| `author` | The familiar and harness the daemon launched, and a digest over both plus the stored execution binding. `familiarId` is `null` when the session has none. |
+| `contentDigest` | SHA-256 of the reply payload as stored. |
+| `representedRole` | Optional, client-supplied, at most 128 characters. Echoed, never treated as evidence. |
+
+Unknown fields are rejected with `400 invalid_request`.
+
+#### `POST /api/v1/attribution/resolve`
+
+Request: `{ "reference": <reference>, "action": { "receiptEventId": "<event id>" } }`. `action` is optional.
+
+```json
+{
+  "contract": "coven.reply_attribution.v1",
+  "state": "verified",
+  "reasons": [],
+  "label": "direct_quotation",
+  "sessionId": "5d15a4e2-6bd4-4f50-bdce-f222073c9482",
+  "conversationId": "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6",
+  "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "request": { "kind": "launch" },
+  "continuation": { "eligible": true },
+  "reply": { "eventId": "f0330aa7-e1c4-4a82-824a-b10046dae500", "seq": 1, "kind": "output", "createdAt": "2026-12-09T19:11:48.571313000Z", "payload": { "data": "..." } }
+}
+```
+
+| `state` | Meaning |
+|---|---|
+| `verified` | The record, the stored text, the author, the request and the conversation all match. |
+| `unverified` | At least one does not. `reasons` lists each of `unsupported_profile`, `not_a_reply`, `session_mismatch`, `conversation_mismatch`, `author_mismatch`, `request_mismatch`, `content_mismatch`, `stored_content_changed`, `stored_request_changed`. |
+| `legacy` | The event has no attribution record (reason `no_attribution_record`), or it answers a request that has none (reason `request_unattributed`). `reply` is returned; `author`, `request` and `conversationId` are not. |
+| `unavailable` | The record exists and the event was pruned. `reply` is absent. Reason `history_unavailable`. |
+
+`author`, `request` and `conversationId` are always the daemon's own record, not the values in the reference. `reply.payload` is the ordinary event read, with read-time redaction. It is the harness output as the daemon stored it and is not parsed: one event can hold several records, and some of them may not be the familiar's own words (a terminal session echoes typed input; a stream can carry the prompt back). A client must present only the part the payload marks as the familiar's output.
+
+`label` says how to present the event: `direct_quotation`, `attributed_summary`, `represented_role` (present `representedRole` beside `author`, never in its place), `isolated_session_output` or `unverified_historical_text`. The label describes what the daemon holds. Only `state` says whether the reference was verified.
+
+`continuation` is `{ "eligible": true }` or `{ "eligible": false, "reason": ... }` with `not_verified`, `not_a_reply`, `isolated_session`, `session_archived` or `adopted_session`.
+
+When the request has `action`, the response has `action`:
+
+```json
+{
+  "state": "verified",
+  "reasons": [],
+  "executor": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "observedResult": { "status": "completed", "exitCode": 0 },
+  "receipt": { "eventId": "<event id>", "kind": "exit", "digest": "<sha256 hex>" }
+}
+```
+
+An action is `verified` only when the reply is verified and `receiptEventId` names an `exit` event of the same session whose stored payload matches its recorded digest and whose `status` is `completed`. It means the execution that produced the reply completed as the daemon observed it. It does not verify any particular deed the text describes.
+
+Otherwise `state` is `unverified` and `reasons` holds one of `reply_not_verified`, `receipt_required`, `receipt_not_found`, `receipt_unverifiable`, `not_an_execution_record`, `receipt_session_mismatch`, `receipt_unavailable`, `receipt_content_changed` or `execution_not_successful`. `execution_not_successful` is a failed exit or a `kill`; it still returns `executor`, `observedResult` and `receipt` so a client can show what happened. Every other reason returns none of the three. The reply keeps its own `state`.
+
+#### `POST /api/v1/attribution/continue`
+
+Request: `{ "reference": <reference>, "prompt": "<non-empty text>" }`.
+
+The daemon resolves the reference and delivers the prompt to the same familiar in the same conversation. A live session receives it as input (`202`, `mode: "input"`). After a restart, the daemon resumes the Home conversation with the recorded familiar and harness (`201`, `mode: "launched"`, `conversation: "resume"`). A session outside Home continues only while it is live.
+
+```json
+{
+  "ok": true,
+  "contract": "coven.reply_attribution.v1",
+  "mode": "launched",
+  "conversation": "resume",
+  "conversationId": "7a3f1e0c-2b4d-4c6e-8f90-a1b2c3d4e5f6",
+  "author": { "familiarId": "nova", "harness": "claude", "bindingDigest": "<sha256 hex>" },
+  "session": { "id": "..." }
+}
+```
+
+`session` is the full session record. When the exchange cannot be continued the daemon delivers nothing, starts no new exchange and answers `409`:
+
+```json
+{
+  "error": {
+    "code": "continuation_unavailable",
+    "message": "This exchange cannot be continued. Nothing was delivered and no new exchange was started.",
+    "details": { "reason": "conversation_not_resumable", "startNew": { "requiresExplicitChoice": true } }
+  }
+}
+```
+
+`details.reason` is one of the `continuation` reasons above, `session_not_live`, `conversation_superseded` (Home has moved to another conversation), `familiar_changed` or `conversation_not_resumable` (the harness no longer holds the history; the rejected resume attempt leaves one `failed` session record and the Home conversation is not rotated). `details.state` carries the resolve state when the reason is `not_verified`. The delivery path's own errors, such as `409 main_session_busy`, pass through unchanged. `conversationId` in a success is the conversation the prompt reached; it differs from the reference only if the harness reported a new native id while resuming, and a client must compare the two.
+
+The client must show that the exchange is unavailable and must start a new one only on an explicit user choice, through the existing launch or main-session routes. `POST /api/v1/main-session/turn` keeps its existing behavior.
+
 ## Current stable version
 
 Clients negotiate compatibility with `GET /api/v1/health`. Its `apiVersion`
@@ -107,7 +234,7 @@ The routes above select demo. For a named Castle, use the same methods and reque
 
 Within each Castle, the daemon runs sync and resolution operations one at a time. Each resolution receives its own ticket and preserves submission order. Consecutive sync requests can share a run. A sync submitted after a resolution observes its outcome. While these operations are active, configuration changes return 409. Each Castle retains tickets for its 32 most recent completed runs in this daemon instance. An expired or unknown ticket returns 404. The daemon polls every two seconds while a watcher is present, with backoff up to 30 seconds when offline. A watcher renews its eight-second lease through the watch route. Outstanding transfers finish after the last watcher leaves.
 
-Host routes use the structured error envelope. Invalid JSON, unknown fields and invalid run ticket syntax return `400 invalid_request`. A non-owner transport returns `403 owner_local_required`. Unknown routes and expired or unknown tickets return `404 not_found`. An unsupported method returns `405 method_not_allowed`. Operation failures such as a full queue, configuration contention or failed resolution return `409 host_sync_failed`. A missing worker returns `503 unavailable`. A reconciliation result can report `offline` or `needs attention` in a successful result response. Inspect its `phase` and `error` before treating the folder as synchronized.
+Host routes use the structured error envelope. Invalid JSON, unknown fields and invalid run ticket syntax return `400 invalid_request`. A non-owner transport returns `403 owner_local_required`. Unknown routes and expired or unknown tickets return `404 not_found`. An unsupported method returns `405 method_not_allowed`. Operation failures such as a full queue, configuration contention or failed resolution return `409 host_sync_failed`. A Castle folder that equals, contains or lies inside a familiar workspace returns `409 host_root_overlaps_workspace` from `init` and from the result of every later sync or resolution; a watcher sees the same value as `code` in the reconciliation result. The daemon reads the familiar roster on each run, so a workspace configured after the folder was bound blocks the next run. If the roster or a workspace path cannot be read, the same operations return `409 host_workspace_check_failed`. Neither refusal writes to the folder. A missing worker returns `503 unavailable`. A reconciliation result can report `offline` or `needs attention` in a successful result response. Inspect its `phase` and `error` before treating the folder as synchronized.
 
 The daemon stores the demo database in the `host` subdirectory of its profile. Named databases and their private recovery stores live under `castles/<id>` within the same state directory. On Linux the default profile recognizes a stopped Python client's existing `~/.local/state/coven-host/client/client.sqlite` when the new profile has no client database. A daemon launched with `COVEN_HOST_STATE` set to an absolute state directory uses that directory.
 
@@ -149,9 +276,11 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
     "afsMount": false,
     "afsCommit": true,
     "afsCommitDryRun": true,
+    "afsCommitReceipt": true,
     "executionBindingContracts": ["psyche.execution_binding.v1"],
     "requestAdoptionContracts": ["psyche.request_adoption.v1"],
-    "sessionPolicyContracts": ["coven.session-policy.v1"]
+    "sessionPolicyContracts": ["coven.session-policy.v1"],
+    "replyAttributionContracts": ["coven.reply_attribution.v1"]
   },
   "daemon": {
     "pid": 12345,
@@ -201,9 +330,9 @@ durability.
 
 ### Capability fields
 
-The health example contains all 19 common capability fields.
+The health example contains all 21 common capability fields.
 
-Windows adds the optional 20th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 19 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
@@ -223,10 +352,16 @@ Windows adds the optional 20th capability field, `lifecycleShutdown: "observed-w
 | `afs` | boolean | The AFS route family is available. |
 | `afsMount` | string or `false` | Active mount backend, or `false` when mount-backed access is unavailable. |
 | `afsCommit` | boolean | AFS deltas can be materialized into a Git branch. |
+| `afsCommitReceipt` | boolean | Only owner-local IPC supports the session-bound receipt read. TCP returns `false`. A missing field means unsupported. |
 | `afsCommitDryRun` | boolean | AFS commit accepts the side-effect-free `dryRun` contract. |
 | `executionBindingContracts` | string array | Psyche execution-binding contract names this daemon accepts. Currently `["psyche.execution_binding.v1"]`. This remains the additive O2 capability field, including for O2-only bound kill integrations. See [Psyche execution binding contract (`v1`)](#psyche-execution-binding-contract-v1). |
 | `requestAdoptionContracts` | string array | Psyche request-adoption contract names accepted by the dedicated adopted launch/input routes. Currently `["psyche.request_adoption.v1"]`. This O3 value advertises the composite adopted-route contract, including its mandatory per-request exact O2 proof. The bundled adopted client checks this exact value before POST and does not independently gate those methods on `executionBindingContracts`; absence, malformed data, or an unsupported value fails locally without legacy fallback. See [Psyche request-adoption contract (`v1`)](#psyche-request-adoption-contract-v1). |
+| `replyAttributionContracts` | string array | Currently `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. |
 | `lifecycleShutdown` | optional string | Windows only. Currently `"observed-workers-v1"`. Omitted on other platforms and older daemons; see [Windows lifecycle shutdown](#windows-lifecycle-shutdown). |
+
+## AgentFS commit receipt
+
+After negotiating `afsCommitReceipt`, use `GET /api/v1/afs/sessions/{id}/receipt?sessionId={sessionId}` over owner-local IPC. TCP and unversioned requests receive 404. The ID must identify an AgentFS delta bound to the requested daemon session. The response includes `id`, `sessionId`, `provenanceHighWater`, `state` and `commit`. Compare the binding and revision before presenting a patch with a receipt. Only `recorded` carries a Git object ID, for a committed delta whose latest successful materialization matches its current provenance. The other states (`missing`, `stale` and `failed`) supply no commit. A materialization record establishes neither human approval nor a connection to any Ward proposal.
 
 ## Windows lifecycle shutdown
 
@@ -1190,6 +1325,70 @@ times cannot be read as both reconciliation and the queue read them.
 still shows its work. Leases are read with
 `coven.automations.occurrence.leases.v1` and runs with
 `coven.automations.run.get.v1`.
+
+### Automations schedule preview
+
+`coven.automations.schedule.preview.v1` is an owner-local read of the slots
+planning would consider inside a window, for one routine or for every routine.
+Over TCP it returns `403 AUTHORITY_REQUIRED` before store access. Its answer is
+`{ "preview": … }` as the response's event payload. It is read from one
+snapshot, and nothing is published or written.
+
+```json
+{
+  "action": "coven.automations.schedule.preview.v1",
+  "from": "2027-01-04T00:00:00Z",
+  "to": "2027-01-11T00:00:00Z",
+  "id": "daily-report",
+  "observedAt": "2027-01-04T00:00:00Z",
+  "limit": 100
+}
+```
+
+`from` and `to` are required RFC 3339 times; a slot is listed when
+`from <= slot < to`. `to` must be after `from` and at most 15 days later, the
+planner's search window. `id` is optional; without it every routine that is
+neither tombstoned nor a mission is previewed. `limit` is optional, `1` to
+`500`, default `100`, and counts rows. `observedAt` is optional and defaults to
+the daemon's clock. A value earlier than the daemon's clock is refused, because
+the stored fences describe the present. Any other field, a malformed time, a
+reversed or longer window, a limit outside the range and a malformed `id` each
+return `400 VALIDATION_FAILED`. An unknown id or a mission returns
+`404 NOT_FOUND`; a tombstoned routine returns `410 GONE_TOMBSTONED`.
+
+The preview models one planning pass at `observedAt`, no pass between the
+daemon's clock and `observedAt`, and a pass at every slot after `observedAt`.
+With `observedAt` at `from` it lists what planning creates when every slot's
+pass runs. With `observedAt` at `to` it lists what one late pass creates.
+Planning plans only the latest slot due at a pass, from the cursor its
+revision keeps, and fences a slot by the id `<automationId>-<slotMillis>`; the
+preview reads the same cursor and fences with the planner's own functions.
+
+The answer carries `observedAt`, `from`, `to`, the `rows` and `truncated`,
+which is `true` when more rows exist than `limit`. Rows are ordered by
+`automationId`, then `slot`. Each row has `automationId`, `revision` and a
+`disposition`. A row that describes a slot also has `slot`, in canonical
+millisecond form, and `localSlot`, the same instant in the routine's timezone
+with its offset. An `already_planned` row also has `occurrenceId` and the
+`occurrenceRevision` that planned it.
+
+| `disposition` | Holds when |
+| --- | --- |
+| `would_plan` | the slot is after the planning cursor, no occurrence holds its fence id, and it is after `observedAt` or is the latest slot due at `observedAt` |
+| `already_planned` | an occurrence already holds the slot's fence id, whatever revision planned it; planning creates nothing for the slot |
+| `misfire_latest_only` | the slot is due at or before `observedAt` and after the cursor, but a later slot is due too, so misfire-latest collapses it |
+| `skipped_not_active` | one row, no slot: the stored status, or the definition's own status, is not `ACTIVE` |
+| `skipped_quarantined` | one row, no slot: retry exhaustion quarantined the routine |
+| `skipped_definition_unavailable` | one row, no slot: the definition is unreadable or invalid, or planning cannot verify its revision, creation time or schedule history (`definition_unavailable` and `schedule_history_unreadable` in the explanation) |
+| `skipped_not_scheduled` | one row, no slot: the routine declares a Psyche action, which planning does not schedule |
+
+The skip rows follow planning's own order: stored status, quarantine, the
+definition, its own status and action, then its revision and history. A slot
+at or before the cursor that no occurrence fences is not listed, because no
+pass considers it again. The preview says nothing about overlap, admission or
+runtime availability when a slot arrives, nor whether claiming later skips an
+older planned misfire. Prompts, digests, adoption keys, lease owners and failure
+text are never returned.
 
 Other unknown action ids return `400` and fail closed:
 
@@ -3591,6 +3790,78 @@ In the live exchange the child prints one newline-delimited `{"status":"admissio
 
 A definition may opt into the experimental `coven.psyche.two-lane-digest.v1` request by supplying `{"profile":"coven.psyche.two-lane-digest.v1","operation":"sha256-then-verify","text":"public input"}` as `authority.psycheRequest`. The same exact R0 grant and 4,096-byte UTF-8 bound apply. Definition creation, readback and exact command replay retain the request. The owner-local digest-v1 dispatch route refuses this profile with `CAPABILITY_UNSUPPORTED` before negotiation or reservation. The opt-in owner-local dispatch route requires the pinned Psyche host to advertise the exact pair profile and two distinct worker enrollments before Coven reserves an attempt. Coven signs both enrolled descriptors and the request on that one attempt. Psyche records the worker results and dependency, and Coven settles only against the correlated aggregate. For rollback, disable fresh admission and retain the compatible reader and existing receipts. [Paired qualification](https://github.com/OpenCoven/psyche/issues/98)
 
+### Two-lane terminal failure
+
+A definition may instead opt into the experimental `coven.psyche.two-lane-digest.v2` request by supplying `{"profile":"coven.psyche.two-lane-digest.v2","operation":"sha256-then-verify","text":"public input","expectedDigest":"sha256:<64 lowercase hex>"}`. `expectedDigest` is required under this profile and refused under every other. Coven signs it as opaque request content and never compares it with the text. The grant, the 4,096-byte bound and both worker grants are the same as in v1. The descriptor version is `sha256-then-verify.2`.
+
+Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.two-lane-digest.v2"`. Each pair profile is selected only by its own definition and command. Before reserving an attempt, Coven asks the pinned host for this exact profile with `pair-host-count --profile coven.psyche.two-lane-digest.v2` and requires its two distinct worker enrollments. A host that does not advertise it returns `CAPABILITY_UNSUPPORTED` and creates no attempt. The v1 negotiation is unchanged, so an earlier host still serves v1.
+
+Psyche returns a `psyche.automation.two-lane-result.v2` aggregate with `outcome`, both worker outcomes in dependency order and, on failure, `failedDependency` naming the verifier's role and assignment digest. Before accepting it, Coven recomputes the whole aggregate from its signed invocation, request and enrollment. Only the two entry digests come from the presented result. An aggregate that reports a failure the request does not imply, or a success where it implies a failure, is refused with `ADOPTION_REPLAY_MISMATCH` and the attempt stays open.
+
+Settlement requires the host's retained result to equal the presented one. A succeeded aggregate settles as before. A failed aggregate marks the original attempt, occurrence and run `failed` and signs the existing base receipt and authority sidecar with this outcome:
+
+```json
+{"disposition":"failed","partialFailures":[{"step":"verifier","reason":"expectation_mismatch","recovered":false}],"recoveryDisposition":"not_required"}
+```
+
+The receipt names no `failureClass` and the attempt's stored failure class stays null, as for every authenticated runtime-reported failure. The failure is terminal. Exact replays of dispatch, lookup and settle return the same packet, result and receipt, and no second attempt, occurrence or run is created. A Psyche definition is limited to one attempt, so nothing retries it. A missing, crossed or malformed result, an exit without valid output and a lost acknowledgement are not failures. They leave the attempt started, and reconcile reports the host as `indeterminate`.
+
+No store schema changes. The protected-step profiles continue only a v1 pair. For rollback, remove the v2 definition and the host's v2 enrollment. An earlier Coven refuses a v2 definition at registration, and v1 and single-digest receipts in the same store still verify. [Contract and owner decisions](https://github.com/OpenCoven/psyche/issues/120) · [Tracking issue](https://github.com/OpenCoven/coven/issues/1920)
+
+### Role-catalog pin
+
+A definition may instead opt into the experimental `coven.psyche.role-catalog.v1` request. The request is `{"profile":"coven.psyche.role-catalog.v1","operation":"sha256-then-verify","text":"public input","catalogDigest":"sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e"}`.
+- `catalogDigest` pins Psyche's orchestration role catalog v1. It is required under this profile and refused under every other.
+- This profile pins only catalog v1, so Coven refuses any other pin at registration. Catalog v2 belongs to its own profile below.
+- The grant, the 4,096-byte bound and both worker grants are the two-lane pair's. The descriptor adds `catalogDigest`, and its version is `role-catalog.1`.
+
+**Familiar restrictions.** The owner declares the familiar restriction of each role in `authority.psycheFamiliarRestrictions`, for example `{"digest":"unrestricted","verifier":"unrestricted"}`.
+- Only a role-catalog request may carry it.
+- Its keys must be roles of the catalog the request pins: catalog v1 roles here. Each value is 1–128 printable ASCII bytes without spaces.
+- Coven signs exactly the declared value and signs none for a role the owner leaves out. Psyche admits only `"unrestricted"`, so an undeclared or other restriction is denied there.
+
+**Dispatch.** Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.role-catalog.v1"`.
+- Before reserving an attempt, Coven runs `pair-host-count --profile coven.psyche.role-catalog.v1`. It requires `supportedCatalogs` to include catalog v1 and the advertised enrollment to name catalog v1 with exactly one digest and one verifier worker. Otherwise it returns `CAPABILITY_UNSUPPORTED` and creates no attempt.
+- Coven signs the advertised enrollment in its advertised order, because Psyche requires the signed enrollment to equal its owner's exactly. It replaces each worker's `familiarRestriction` with the definition's declaration.
+
+**Result.** Psyche returns a `psyche.automation.role-catalog-result.v1` aggregate. It has the `two-lane-result.v1` shape and adds `catalogDigest` and `admittedDigest`. Each assignment digest also commits both.
+- Before accepting it, Coven recomputes the admitted set (`psyche.experimental.role_assignment.v1`) from catalog v1's pinned roles, the signed enrollment and the binding's grant. Each role's effective grant is its ceiling intersected with that grant.
+- Coven requires the result to commit exactly that set. Only the two entry digests come from the presented result.
+- No admitted set exists unless every signed restriction is `"unrestricted"`, so no result settles for an enrollment Psyche had to deny.
+- A result that differs is refused with `ADOPTION_REPLAY_MISMATCH`, and the attempt stays open. Neither two-lane result may carry `catalogDigest` or `admittedDigest`.
+
+**Settlement.** It is the v1 pair's. A succeeded result signs the existing base receipt.
+
+**Compatibility and rollback.** No store schema changes, and the two-lane requests, descriptors, results and receipts are unchanged. The protected-step profiles continue only a v1 pair. For rollback, remove the role-catalog definition and the host's role-catalog enrollment. An earlier Coven refuses a role-catalog definition at registration. [Psyche contract](https://github.com/OpenCoven/psyche/pull/151) · [Owner decisions](https://github.com/OpenCoven/coven/issues/1964)
+
+### Working roles (role-catalog v2)
+
+A definition may instead opt into the experimental `coven.psyche.role-catalog.v2` request. An implementer lane proposes, and its result settles only with the approval of a reviewer lane on a different enrolled worker. The request is `{"profile":"coven.psyche.role-catalog.v2","operation":"propose-then-review","text":"public input","catalogDigest":"sha256:d4a8dc99c987a9fddbc267b1682d3b20c1b0cc0d65b15e877329d89b12acedf1"}`.
+- `catalogDigest` pins Psyche's orchestration role catalog v2, which adds the `implementer` and `reviewer` roles. This profile accepts no other pin and no other operation. No earlier profile accepts this pin or this operation.
+- The request carries no expectation and no verdict. The proposal is the signed text, and the reviewer approves it exactly when it is not empty, so Coven can recompute the whole result.
+- The grant and the 4,096-byte bound are the two-lane pair's. The implementer holds the digest worker's read grant and the reviewer holds none. The descriptor names the two roles and `propose-then-review`, carries `catalogDigest`, and has version `role-catalog.2`.
+
+**Familiar restrictions.** `authority.psycheFamiliarRestrictions` works as above, with keys `implementer` and `reviewer`. A catalog v1 role key is refused under this profile, and these keys are refused under the v1 profile.
+
+**Dispatch.** Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.role-catalog.v2"`.
+- Before reserving an attempt, Coven runs `pair-host-count --profile coven.psyche.role-catalog.v2`. It requires `supportedCatalogs` to include catalog v2 and the advertised enrollment to name catalog v2 with exactly one implementer and one reviewer.
+- The two workers must have different identities and different executables, so one worker never reviews its own proposal. A self-review, a role the catalog does not name, a second implementer and a worker that carries its own grant are each refused with `CAPABILITY_UNSUPPORTED`, and no attempt is created.
+- Coven signs the advertised enrollment as for the v1 profile.
+
+**Result.** Psyche returns a `psyche.automation.role-catalog-result.v2` aggregate with `outcome`, `catalogDigest`, `admittedDigest` and two `psyche.automation.review-outcome.v1` lane frames, implementer first.
+- The implementer frame is `{profile, outcome: "succeeded", role: "implementer", assignmentDigest, outputDigest, entryDigest}`. `outputDigest` is the SHA-256 of the signed text.
+- An approving reviewer frame adds `predecessorDigest` and repeats `outputDigest`, both equal to the proposal digest. The aggregate's `outcome` is `succeeded`.
+- A rejecting reviewer frame has `outcome: "failed"`, `predecessorDigest` and `failure: {code: "review_rejected", proposalDigest}`, with no `outputDigest`. The aggregate's `outcome` is `failed` and it names `failedDependency: {role: "reviewer", assignmentDigest}`.
+- The reviewer's assignment digest commits the digest of the implementer's retained frame as its dependency. Every assignment digest commits the catalog and the admitted set.
+- Coven recomputes the admitted set from catalog v2's pinned roles as above, then recomputes the whole aggregate from the signed invocation, request and enrollment. Only the two entry digests come from the presented result.
+- An implementer frame with no reviewer frame, with a second implementer frame, with a review of another proposal, or with the verdict the signed text does not imply is refused with `ADOPTION_REPLAY_MISMATCH`, and the attempt stays open.
+
+**Settlement.** An approval signs the existing base receipt with `disposition: "succeeded"`. A rejection is terminal and signs `{"disposition":"failed","partialFailures":[{"step":"reviewer","reason":"review_rejected","recovered":false}],"recoveryDisposition":"not_required"}`, with no `failureClass`, as for the outcome profile's mismatch. Nothing retries it.
+
+**Worker admission.** A host that advertises worker admission asks before each lane with the role keys `implementer` and `reviewer`. Coven admits the reviewer only for the assignment that depends on the retained implementer frame. It refuses a reviewer request under any other role key or assignment.
+
+**Compatibility and rollback.** No store schema changes. Every two-lane and catalog v1 request, descriptor, result and receipt is unchanged, and receipts of those profiles in the same store still verify. The protected-step profiles continue only a v1 pair. For rollback, remove the v2 definition and the host's `psyche.automation.role-catalog.v2` enrollment. An earlier Coven refuses a v2 definition at registration. [Psyche contract and owner decisions](https://github.com/OpenCoven/psyche/issues/157) · [Tracking issue](https://github.com/OpenCoven/coven/issues/1996)
+
 
 Definitions with a `sha256` request under `authority.psycheRequest` dispatch through the versioned owner-local exchange. An existing external harness named `psyche` retains its normal scheduling and manual launch behavior. The daemon checks the current owner activation, familiar revision and Threads decision, confirms the file under the declared project grant contains the exact pinned bytes, and commits a run, attempt, execution binding and invocation in one SQLite transaction. The verified Psyche process generates a fresh nonce before host entry. Coven checks live authority and durably records the signed, attempt-bound nonce response in the `opencoven:coven-psyche-host-admission:v1` domain before releasing any bytes. After the commit and durability barrier, Coven reacquires the issuer writer lock, rechecks the grant, deadline, original signer and exact issuance, and holds the lock during child delivery and completion. A retained packet alone cannot obtain a new host entry. An ordinary harness launch or scheduler tick cannot start this action.
 
@@ -3609,12 +3880,40 @@ To disable fresh work, pause the definition using its current revision. Preserve
 
 ### Reconcile a fenced producer attempt
 
-Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. The generic attempt-cancel route can return `CANCEL_PENDING` for this sessionless runtime, recording a rejected command response. Use the definition pause to withdraw fresh authority and inspect the actual outcome through reconciliation.
+Pause fresh admissions and preserve the controller database, authority key history, independent consumer configuration and original host data before investigating an interrupted attempt. Use the original adoption key with the owner-local reconciliation action. It inspects the producer journal, the independently pinned host and any committed receipt. The action leaves the attempt fenced. It never issues an admission or signs a replacement receipt. Use the definition pause to withdraw fresh authority for the whole definition. An exact owner stop applies only to its named attempt.
 
 ```sh
 jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.reconcile.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -e '.result'
 jq -n --arg id "$ORIGINAL_KEY_ID" '{action:"coven.automations.psyche.pin.v1",profile:"coven.psyche.invocation.v1",keyId:$id}' | action | jq -e '.result'
 ```
+
+To stop one reserved Psyche attempt, obtain its immutable attempt ID from the producer lookup and choose a separate cancellation adoption key. The existing flat or command-envelope `attempt.cancel.v1` route requires the authenticated owner-local transport. Preserve the exact attempt, cancellation key and request bytes across retries.
+
+```sh
+attempt_id=$(jq -n --arg key "$ADOPTION_KEY" '{action:"coven.automations.psyche.lookup.v1",profile:"coven.psyche.invocation.v1",adoptionKey:$key}' | action | jq -er '.result.packet.invocation.attemptId')
+jq -n --arg id "$attempt_id" --arg key "$CANCEL_KEY" '{action:"coven.automations.attempt.cancel.v1",attemptId:$id,adoptionKey:$key}' > "$bridge/stop.json"
+action < "$bridge/stop.json"
+```
+
+A new `CANCEL_PENDING` on this bridge records the owner stop in the same durable transaction as its adoption. Both permit signing and live delivery consult the exact fence under the producer writer lock. A reopened store continues to refuse admission. When the original dispatcher confirms it withheld the permit before issuance, it cancels the correlated attempt, run and occurrence together. Replaying the original stop then returns `cancelled`. Reusing a cancellation key with changed request bytes returns `ADOPTION_REPLAY_MISMATCH`. Rejections retained by older versions keep their original outcome and confer no stop authority. Inspect the reconciliation report and use a fresh cancellation key to request a stop after upgrading.
+
+Reconciliation reports `stop: null` when the store has no exact stop evidence. `requested` means future admission is fenced and the outcome remains pending. `confirmed_no_entry` requires the retained no-delivery confirmation and all three correlated terminal states. `effect_observed` records the independent host result or a verified original receipt. Preserve and settle that original result. Once a receipt exists the cancel route returns `ILLEGAL_TRANSITION`. `evidence_conflict` and `evidence_unavailable` require preserving the original producer and host stores. A missing dispatcher, an old backup or a missing host result cannot confirm cancellation. The producer installs the stop table and its immutable constraints with the first owner stop. An older binary can inspect a pre-upgrade backup in isolation. Retain the upgraded store and its exact-stop history for recovery.
+
+#### One admission per worker assignment
+
+A pair host can advertise `"workerAdmission":"coven.psyche.worker-admission.v1"` in its `pair-host-count` report. Coven then holds the writer lock only while each permit crosses the pipe, so an owner stop can commit while a worker runs. The host permit admits the reservation and enters no worker. Before each worker the child prints one frame and waits for one answer.
+
+```json
+{"status":"worker_admission_challenge","nonce":"<64 lowercase hex>","executionId":"psyche-execution:…","role":"digest","assignmentDigest":"sha256:…","dependency":null}
+```
+
+The digest lane comes first with a `null` dependency. The verifier lane names the retained digest outcome it consumes. Coven recomputes the assignment digest from its own signed invocation and enrollment and refuses any other value. Under the writer lock it rechecks the exact stop, the current grant, the authorization window and the original signer, signs the permit and writes it to the child. The permit is a signed `coven.psyche.worker-admission.v1` object covering the host permit's correlation fields plus `executionId`, `role`, `assignmentDigest`, `dependency`, `nonce` and `issuedAt`, signed in the domain `opencoven:coven-psyche-worker-admission:v1`. The consumer accepts it for ten seconds. The dispatching process decides each lane once and in order, and a refused lane ends the exchange. No other process can ask.
+
+A stop or a withdrawn grant that commits before a lane is decided refuses that lane, and the dispatch returns the same refusal (`CANCEL_PENDING` or `AUTHORITY_REQUIRED`). A replayed dispatch only reads. A lane admitted before the stop may still complete. Its outcome stays pending until the original result is retained or the attempt is otherwise reconciled. Refusing a lane after the host permit was delivered does not confirm `confirmed_no_entry`. Read the host's own entry counts to see which worker entered.
+
+The `coven.psyche.role-catalog.v1` profile runs the same two lanes and uses the same exchange. Its assignment digest also commits `catalogDigest` and `admittedDigest`, and Coven recomputes the admitted set from catalog v1, the signed enrollment and the binding's grant. An enrollment with any worker that is not `unrestricted` has no admitted set, so Coven admits no lane of it. The `coven.psyche.role-catalog.v2` profile uses the same exchange with the role keys `implementer` and `reviewer`.
+
+A host that advertises nothing uses the earlier exchange, in which one host permit covers both workers and the writer lock spans the exchange. An unknown `workerAdmission` value is refused with `CAPABILITY_UNSUPPORTED` before reservation. Worker admission stores nothing, so it changes no schema and an earlier producer can still open the store.
 
 | Reconciliation disposition | Interpretation and next action |
 | --- | --- |

@@ -1,5 +1,5 @@
 {
-  "policy_sha256": "8f16c3bdda856e62295c8bb2bc095cb276b53768c7fac0df9e6f3cf7408ef067",
+  "policy_sha256": "d8ed89d493ae08a418035cdc2819e92ac15ff70bf054cb796f3cc036d3f5785c",
   "commands": [
     [
       "python3",
@@ -63,6 +63,10 @@
     ],
     [
       "python3",
+      "scripts/cancel-dissolved-merge-groups-test.py"
+    ],
+    [
+      "python3",
       "scripts/install-native-link-dependencies-test.py"
     ],
     [
@@ -110,6 +114,10 @@
     [
       "python3",
       "scripts/task-worktree-test.py"
+    ],
+    [
+      "python3",
+      "scripts/qualify-psyche-test.py"
     ],
     [
       "python3",

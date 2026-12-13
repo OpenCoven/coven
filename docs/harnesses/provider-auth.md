@@ -6,6 +6,7 @@ read_when:
   - Reviewing the safety boundary before deploying Coven on a shared machine
 title: "Harness provider auth boundary"
 description: "Coven never stores or proxies provider credentials. Each harness keeps using its own login flow for OpenAI, Anthropic, or other providers."
+source_adjacent_reason: "Records the per-harness sign-in behavior that the adapters and recipes in this repository rely on."
 ---
 
 Coven supervises harness PTYs. It never reads, proxies, persists, or mints provider credentials. Every supported harness keeps using **its own** login flow for OpenAI, Anthropic, or any future provider it speaks to. This page records why, what that means in practice, and the exact boundary the Rust daemon enforces.
@@ -93,6 +94,7 @@ Clients (CastCodes, comux, the OpenClaw plugin) connect to the local socket. The
 | `claude` | `claude auth login` | `~/.config/anthropic/` and/or system keychain | Coven only relies on the binary being present unless you explicitly request setup verification. |
 | `copilot` | `copilot login` | `~/.copilot/` (GitHub device-flow token managed by the CLI) | Use `copilot logout` to revoke. GitHub-side Copilot access is governed by your GitHub plan. |
 | `grok` (experimental recipe) | `grok login` or `grok login --device-code` | `~/.grok/` and/or provider-managed local auth | `XAI_API_KEY` is also supported for headless use; Coven inherits it but never reads or stores it. |
+| `agy` (experimental recipe) | Run `agy` once interactively and sign in | The operating system keyring, managed by the Antigravity CLI | Headless runs reuse the cached sign-in. Coven never reads or stores it. Without a sign-in a run waits 60 seconds, then exits with status 1. |
 
 If the harness's `login` flow itself has a problem (expired refresh token, revoked org, network failure), Coven surfaces this as a normal harness exit — the session ends with whatever exit code the CLI returned, and the event log contains the error message printed by the CLI.
 

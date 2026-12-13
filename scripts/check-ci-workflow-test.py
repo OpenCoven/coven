@@ -7,6 +7,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 import unittest
 
@@ -14,11 +15,24 @@ CI_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflo
 RELEASE_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-npm.yml'
 RELEASE_GITHUB_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-github.yml'
 RELEASE_STRESS_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-stress.yml'
+DEPENDABOT_AUTO_MERGE_WORKFLOW = CI_WORKFLOW.parent / 'dependabot-auto-merge.yml'
 CACHE_SHA = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
-SETUP_NODE_SHA = "949feb2413d6458794dcd2491c4babbbce0c15c1"
+SETUP_NODE_SHA = "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
 CI_TEXT = CI_WORKFLOW.read_text(encoding='utf-8')
 RELEASE_TEXT = RELEASE_WORKFLOW.read_text(encoding='utf-8')
 RELEASE_GITHUB_TEXT = RELEASE_GITHUB_WORKFLOW.read_text(encoding='utf-8')
+DEPENDABOT_AUTO_MERGE_TEXT = DEPENDABOT_AUTO_MERGE_WORKFLOW.read_text(encoding='utf-8')
+
+
+def workflow_code(text: str) -> str:
+    """Return workflow text without its whole-line comments.
+
+    A comment may name an event or command to explain why the workflow avoids
+    it. Only the remaining lines can configure a trigger or run anything.
+    """
+    return ''.join(
+        line for line in text.splitlines(keepends=True) if not line.lstrip().startswith('#')
+    )
 
 
 def ci_job_block(job: str) -> str:
@@ -35,6 +49,13 @@ def ci_job_block(job: str) -> str:
     following_job = re.search(r"\n  [A-Za-z0-9_-]+:\n", remainder)
     return remainder[: following_job.start()] if following_job else remainder
 
+
+# Windows Rust legs run in the merge queue and on main, never on a pull request.
+WINDOWS_RUST_ROUTE = (
+    "if: ${{ github.event_name != 'pull_request'"
+    " && needs.changes.outputs.rust == 'true' }}"
+)
+WINDOWS_RUST_JOBS = ('rust-test-windows', 'relay-test-windows', 'threads-test-windows')
 
 THREADS_FEATURE_COMMAND = (
     "cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock "
@@ -126,11 +147,12 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('cargo test --workspace --locked --no-fail-fast', ci_job_block('rust-test-macos'))
 
     def test_ci_uses_expected_timeouts_and_cache_policy(self) -> None:
-        # The PR onboarding job gives Linux and Windows 20 minutes via its matrix.
-        pr = ci_job_block('npm-onboarding-pr')
-        self.assertIn('timeout-minutes: ${{ matrix.job-timeout }}', pr)
+        # The queue onboarding job gives Linux and Windows 20 minutes via its matrix.
+        queue = ci_job_block('npm-onboarding-queue')
+        self.assertIn('timeout-minutes: ${{ matrix.job-timeout }}', queue)
         for target in ('linux-x64', 'windows'):
-            self.assertRegex(pr, rf'npm-target: {target}\n[^\n]+\n            job-timeout: 20\n')
+            self.assertRegex(queue, rf'npm-target: {target}\n[^\n]+\n            job-timeout: 20\n')
+        self.assertIn('\n    timeout-minutes: 20\n', ci_job_block('npm-onboarding-pr'))
         self.assertGreaterEqual(CI_TEXT.count('timeout-minutes: 20') + 1, 10)
         self.assertIn(f"actions/cache@{CACHE_SHA}", CI_TEXT)
         self.assertNotIn('actions/cache@v', CI_TEXT)
@@ -180,13 +202,56 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('runs-on: windows-latest', relay)
         for job in (workspace, relay):
             self.assertIn('needs: changes', job)
-            self.assertIn("if: ${{ needs.changes.outputs.rust == 'true' }}", job)
+            self.assertIn(WINDOWS_RUST_ROUTE, job)
             self.assertNotIn('continue-on-error:', job)
         self.assertEqual(
             re.findall(r'^      - run: (cargo test .+)$', relay, re.MULTILINE),
             ['cargo test --locked -p coven-relay'],
         )
         self.assertIn('\n      - relay-test-windows\n', ci_job_block('pr-gate'))
+
+    def test_windows_rust_legs_skip_pull_requests_and_stay_required_in_the_queue(self) -> None:
+        # Pull requests no longer spend Windows runners on the Rust legs. That
+        # is safe only while the merge queue and main still run all three and
+        # the gate refuses a queue entry or main commit where one was skipped.
+        for name in WINDOWS_RUST_JOBS:
+            with self.subTest(job=name):
+                job = ci_job_block(name)
+                self.assertIn(f"\n    {WINDOWS_RUST_ROUTE}\n", job)
+                self.assertEqual(len(re.findall(r'^    if: ', job, re.MULTILINE)), 1)
+                self.assertIn(f"\n      - {name}\n", ci_job_block('pr-gate'))
+        gate = ci_job_block('pr-gate')
+        script = textwrap.dedent(gate.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        always = ('changes', 'policy-guard', 'automations-protocol-bundle', 'automations-authority-profile-bundle')
+        linux = ('native-audit-linux', 'rust-test-linux')
+        cases = [
+            ('pull_request', 'true', 'skipped', True),
+            ('pull_request', 'true', 'failure', False),
+            ('merge_group', 'true', 'success', True),
+            ('merge_group', 'true', 'skipped', False),
+            ('merge_group', 'true', 'failure', False),
+            ('push', 'true', 'success', True),
+            ('push', 'true', 'skipped', False),
+            ('merge_group', 'false', 'skipped', True),
+            ('push', 'false', 'skipped', True),
+        ]
+        for event, rust, windows_result, accepted in cases:
+            for skipped_job in WINDOWS_RUST_JOBS:
+                with self.subTest(event=event, rust=rust, windows=windows_result, job=skipped_job):
+                    jobs = {name: {'result': 'success'} for name in always + linux + WINDOWS_RUST_JOBS}
+                    jobs['changes']['outputs'] = {'rust': rust, 'npm_packaging': 'false'}
+                    jobs['npm-onboarding-pr'] = {'result': 'skipped'}
+                    jobs['npm-onboarding-queue'] = {'result': 'skipped'}
+                    jobs['npm-onboarding-main'] = {'result': 'success' if event == 'push' else 'skipped'}
+                    if windows_result != 'success':
+                        jobs[skipped_job] = {'result': windows_result}
+                    result = subprocess.run(
+                        [sys.executable, '-c', script], capture_output=True, text=True,
+                        env={**os.environ, 'JOB_RESULTS': json.dumps(jobs), 'GITHUB_EVENT_NAME': event},
+                    )
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                    if not accepted:
+                        self.assertIn(f'{skipped_job}={windows_result}', result.stderr)
 
     def test_macos_workspace_shards_reuse_the_windows_predicate(self) -> None:
         # The macOS workspace suite outgrew its 30-minute hang guard as one job
@@ -403,13 +468,14 @@ class CheckCiWorkflowTests(unittest.TestCase):
         ]:
             self.assertIn(needle, CI_TEXT)
         self.assertIn("\n  npm-onboarding-pr:\n", CI_TEXT)
+        self.assertIn("\n  npm-onboarding-queue:\n", CI_TEXT)
         self.assertIn("\n  npm-onboarding-main:\n", CI_TEXT)
-        self.assertIn(
-            "if: ${{ (github.event_name == 'pull_request'"
-            " || github.event_name == 'merge_group')"
-            " && needs.changes.outputs.npm_packaging == 'true' }}",
-            CI_TEXT,
-        )
+        for event in ('pull_request', 'merge_group'):
+            self.assertIn(
+                f"if: ${{{{ github.event_name == '{event}'"
+                " && needs.changes.outputs.npm_packaging == 'true' }}",
+                CI_TEXT,
+            )
 
     def test_intel_onboarding_has_scoped_outer_build_capacity(self) -> None:
         job = ci_job_block('npm-onboarding-main')
@@ -439,12 +505,18 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan', job)
         self.assertNotIn('continue-on-error:', job)
 
-    def test_pr_intel_qualifies_exact_head_and_builds_the_packaged_helper(self) -> None:
-        job = ci_job_block('npm-onboarding-pr')
-        self.assertIn("needs.changes.outputs.npm_packaging == 'true'", job)
+    def test_queue_intel_qualifies_the_landing_commit_and_builds_the_packaged_helper(self) -> None:
+        job = ci_job_block('npm-onboarding-queue')
+        self.assertIn(
+            "\n    if: ${{ github.event_name == 'merge_group'"
+            " && needs.changes.outputs.npm_packaging == 'true' }}\n", job)
         self.assertIn("os: macos-15-intel\n            npm-target: macos-x64\n"
                       "            rust-target: x86_64-apple-darwin\n            job-timeout: 45", job)
-        self.assertIn("ref: ${{ matrix.npm-target == 'macos-x64' && github.event.pull_request.head.sha || github.sha }}", job)
+        self.assertIn("os: windows-latest\n            npm-target: windows\n", job)
+        self.assertIn("os: ubuntu-latest\n            npm-target: linux-x64\n", job)
+        # The queue commit is the commit that lands; no row may build another ref.
+        self.assertNotIn('ref:', job)
+        self.assertIn('EXPECTED_SHA: ${{ github.sha }}', job)
         self.assertIn('test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"', job)
         self.assertIn('test "$(uname -sm)" = "Darwin x86_64"', job)
         self.assertIn("if: matrix.npm-target != 'macos-x64'", job)
@@ -454,25 +526,62 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build', job)
         self.assertNotIn('continue-on-error:', job)
 
+    def test_pull_requests_smoke_linux_onboarding_only(self) -> None:
+        # Pull requests no longer spend Windows or Intel macOS runners on the
+        # onboarding smoke. That is safe only while the queue runs all three
+        # rows and the gate refuses a queue entry where they were skipped.
+        job = ci_job_block('npm-onboarding-pr')
+        self.assertIn(
+            "\n    if: ${{ github.event_name == 'pull_request'"
+            " && needs.changes.outputs.npm_packaging == 'true' }}\n", job)
+        self.assertEqual(re.findall(r'^          - os: (.+)$', job, re.MULTILINE), ['ubuntu-latest'])
+        self.assertNotIn('windows', job)
+        self.assertNotIn('macos', job)
+        self.assertIn('npm-target: linux-x64', job)
+        self.assertIn('node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan', job)
+        self.assertNotIn('continue-on-error:', job)
+        for name in ('npm-onboarding-pr', 'npm-onboarding-queue', 'npm-onboarding-main'):
+            self.assertIn(f'\n      - {name}\n', ci_job_block('pr-gate'))
+
+    def test_dissolved_merge_group_cleanup_cannot_decide_a_merge(self) -> None:
+        job = ci_job_block('dissolved-merge-groups')
+        self.assertIn("\n    if: ${{ github.event_name == 'merge_group' }}\n", job)
+        self.assertIn('\n    continue-on-error: true\n', job)
+        self.assertIn('\n    permissions:\n      actions: write\n      contents: read\n', job)
+        self.assertIn('persist-credentials: false', job)
+        self.assertIn('python3 scripts/cancel-dissolved-merge-groups.py --repository "$GITHUB_REPOSITORY" --current-run "$GITHUB_RUN_ID"', job)
+        self.assertNotIn('needs:', job)
+        self.assertNotIn('dissolved-merge-groups', ci_job_block('pr-gate'))
+        # No other job may hold the token that can cancel runs.
+        self.assertEqual(CI_TEXT.count('actions: write'), 1)
+        self.assertIn('      - run: python3 scripts/cancel-dissolved-merge-groups-test.py\n', ci_job_block('policy-guard'))
+
     def test_gate_requires_onboarding_when_scheduled(self) -> None:
         gate = ci_job_block('pr-gate')
         script = textwrap.dedent(gate.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        # (event, packaging changed, pull-request job, queue job, main job, accepted)
         cases = [
-            ('push', 'false', 'skipped', 'success', True),
-            ('push', 'false', 'skipped', 'skipped', False),
-            ('push', 'false', 'skipped', 'failure', False),
-            ('pull_request', 'true', 'success', 'skipped', True),
-            ('pull_request', 'true', 'skipped', 'skipped', False),
-            ('pull_request', 'false', 'skipped', 'skipped', True),
-            ('merge_group', 'true', 'failure', 'skipped', False),
+            ('push', 'false', 'skipped', 'skipped', 'success', True),
+            ('push', 'false', 'skipped', 'skipped', 'skipped', False),
+            ('push', 'false', 'skipped', 'skipped', 'failure', False),
+            ('pull_request', 'true', 'success', 'skipped', 'skipped', True),
+            ('pull_request', 'true', 'skipped', 'skipped', 'skipped', False),
+            ('pull_request', 'true', 'failure', 'skipped', 'skipped', False),
+            ('pull_request', 'false', 'skipped', 'skipped', 'skipped', True),
+            ('merge_group', 'true', 'skipped', 'success', 'skipped', True),
+            ('merge_group', 'true', 'skipped', 'skipped', 'skipped', False),
+            ('merge_group', 'true', 'skipped', 'failure', 'skipped', False),
+            ('merge_group', 'true', 'skipped', 'cancelled', 'skipped', False),
+            ('merge_group', 'false', 'skipped', 'skipped', 'skipped', True),
         ]
-        for event, packaging, pr_result, main_result, accepted in cases:
-            with self.subTest(event=event, packaging=packaging, pr=pr_result, main=main_result):
+        for event, packaging, pr_result, queue_result, main_result, accepted in cases:
+            with self.subTest(event=event, packaging=packaging, pr=pr_result, queue=queue_result, main=main_result):
                 jobs = {name: {'result': 'success'} for name in (
                     'changes', 'policy-guard', 'automations-protocol-bundle', 'automations-authority-profile-bundle'
                 )}
                 jobs['changes']['outputs'] = {'npm_packaging': packaging}
                 jobs['npm-onboarding-pr'] = {'result': pr_result}
+                jobs['npm-onboarding-queue'] = {'result': queue_result}
                 jobs['npm-onboarding-main'] = {'result': main_result}
                 result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,
                                         env={**os.environ, 'JOB_RESULTS': json.dumps(jobs), 'GITHUB_EVENT_NAME': event})
@@ -562,6 +671,10 @@ class CheckCiWorkflowTests(unittest.TestCase):
                 jobs['changes']['outputs'] = {'rust': rust, 'npm_packaging': 'false'}
                 jobs['native-audit-linux'] = {'result': audit}
                 jobs['rust-test-linux'] = {'result': workspace}
+                # The queue also requires the Windows legs; hold them at the
+                # result routing gives them so only the Linux pair varies.
+                for name in WINDOWS_RUST_JOBS:
+                    jobs[name] = {'result': 'success' if rust == 'true' else 'skipped'}
                 result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,
                                         env={**os.environ, 'JOB_RESULTS': json.dumps(jobs),
                                              'GITHUB_EVENT_NAME': 'merge_group'})
@@ -790,7 +903,8 @@ class CheckCiWorkflowTests(unittest.TestCase):
             )
 
         # The independent native audit owns its own native link prerequisites.
-        expected_invocations = 9 + 3 + 1
+        # The pull-request and queue onboarding jobs each install their own.
+        expected_invocations = 10 + 3 + 1
         actual_invocations = (
             CI_TEXT.count("bash scripts/install-native-link-dependencies.sh")
             + RELEASE_TEXT.count("bash scripts/install-native-link-dependencies.sh")
@@ -946,6 +1060,115 @@ class CheckCiWorkflowTests(unittest.TestCase):
             "concurrency:\n  group: release-npm-${{ github.ref }}\n  cancel-in-progress: false",
             RELEASE_TEXT,
         )
+
+    def test_no_workflow_uses_the_blocked_pull_request_target_trigger(self) -> None:
+        # GitHub's default Actions policy blocks pull_request_target in public
+        # repositories. A workflow that names the event fails at startup on
+        # every pull request, before any job or `if:` is evaluated (#1911).
+        for path in sorted(CI_WORKFLOW.parent.glob('*.y*ml')):
+            with self.subTest(workflow=path.name):
+                self.assertNotIn('pull_request_target', workflow_code(path.read_text(encoding='utf-8')))
+        self.assertIn("\non: pull_request\n", DEPENDABOT_AUTO_MERGE_TEXT)
+
+    def test_dependabot_auto_merge_stays_limited_to_open_security_alerts(self) -> None:
+        code = workflow_code(DEPENDABOT_AUTO_MERGE_TEXT)
+        self.assertIn("\npermissions:\n  contents: write\n  pull-requests: write\n\njobs:\n", code)
+        self.assertEqual(code.count('permissions:'), 1)
+        self.assertIn(
+            "\n  auto-merge:\n    runs-on: ubuntu-latest\n    if: ${{ github.actor == 'dependabot[bot]' }}\n",
+            code,
+        )
+        self.assertIn(
+            "      - name: Enable auto-merge for security updates\n"
+            "        if: ${{ steps.meta.outputs.ghsa-id != '' && steps.meta.outputs.alert-state == 'OPEN' }}\n"
+            "        run: gh pr merge --auto --squash \"$PR_URL\"\n",
+            code,
+        )
+        self.assertEqual(code.count('gh pr merge'), 1)
+        self.assertIn("          alert-lookup: true\n", code)
+        # The job must never bring pull-request content into the workspace.
+        self.assertEqual(re.findall(r"(?m)^\s+uses: (\S+)", code), [
+            'dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98',
+        ])
+        self.assertNotRegex(code, r"git (fetch|clone|checkout)|gh pr checkout")
+
+    def test_dependabot_auto_merge_guard_gates_the_action(self) -> None:
+        # Under pull_request the workflow file comes from the pull request, so
+        # the guard has to run before the only third-party action, and the
+        # action has to require the guard's positive result.
+        code = workflow_code(DEPENDABOT_AUTO_MERGE_TEXT)
+        steps = re.findall(r"(?m)^      - name: (.+)$", code)
+        self.assertEqual(steps, [
+            'Stop if the pull request changes this workflow',
+            'Fetch Dependabot security metadata',
+            'Enable auto-merge for security updates',
+        ])
+        self.assertIn(
+            "      - name: Fetch Dependabot security metadata\n"
+            "        id: meta\n"
+            "        if: ${{ steps.guard.outputs.workflow-unchanged == 'true' }}\n"
+            "        uses: dependabot/fetch-metadata@",
+            code,
+        )
+        self.assertIn(
+            "          WORKFLOW_PATH: .github/workflows/dependabot-auto-merge.yml\n",
+            code,
+        )
+        self.assertTrue(DEPENDABOT_AUTO_MERGE_WORKFLOW.as_posix().endswith(
+            '.github/workflows/dependabot-auto-merge.yml'))
+
+    def test_dependabot_auto_merge_guard_fails_closed(self) -> None:
+        guard = DEPENDABOT_AUTO_MERGE_TEXT.split("        id: guard\n        run: |\n", 1)[1].split("        env:\n", 1)[0]
+        script = textwrap.dedent(guard)
+        workflow = '.github/workflows/dependabot-auto-merge.yml'
+        unchanged = 'workflow-unchanged=true\n'
+        many = [f'crates/file-{index}.rs' for index in range(2999)]
+        cases = [
+            ('ordinary update', ['Cargo.lock', 'Cargo.toml'], 0, unchanged),
+            ('another workflow', ['.github/workflows/ci.yml'], 0, unchanged),
+            ('near-miss paths', [f'docs/{workflow}', f'{workflow}.bak'], 0, unchanged),
+            ('largest complete list', many, 0, unchanged),
+            ('this workflow', ['.github/workflows/ci.yml', workflow], 0, ''),
+            ('this workflow last', many[:-1] + [workflow], 0, ''),
+            ('files request fails', None, 1, ''),
+            ('empty list', [], 1, ''),
+            ('truncated list', many + ['crates/file-2999.rs'], 1, ''),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            stub = root / 'bin' / 'gh'
+            stub.parent.mkdir()
+            stub.write_text(
+                '#!/usr/bin/env bash\n'
+                'printf \'%s\\n\' "$*" > "$GH_CALL"\n'
+                '[ -f "$GH_FILES" ] || { echo "HTTP 500" >&2; exit 1; }\n'
+                'cat "$GH_FILES"\n',
+                encoding='utf-8',
+            )
+            stub.chmod(0o755)
+            for name, files, status, output in cases:
+                with self.subTest(case=name):
+                    listing = root / 'files'
+                    listing.unlink(missing_ok=True)
+                    if files is not None:
+                        listing.write_text(''.join(f'{path}\n' for path in files), encoding='utf-8')
+                    github_output = root / 'output'
+                    github_output.write_text('', encoding='utf-8')
+                    result = subprocess.run(
+                        ['bash', '-c', script], capture_output=True, text=True,
+                        env={
+                            'PATH': f"{stub.parent}{os.pathsep}{os.environ['PATH']}",
+                            'GH_FILES': str(listing), 'GH_CALL': str(root / 'call'),
+                            'GITHUB_OUTPUT': str(github_output), 'GH_TOKEN': 'unused',
+                            'REPO': 'OpenCoven/coven', 'PR_NUMBER': '1911', 'WORKFLOW_PATH': workflow,
+                        },
+                    )
+                    self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                    self.assertEqual(github_output.read_text(encoding='utf-8'), output)
+                    self.assertIn(
+                        'repos/OpenCoven/coven/pulls/1911/files',
+                        (root / 'call').read_text(encoding='utf-8'),
+                    )
 
 
 if __name__ == '__main__':

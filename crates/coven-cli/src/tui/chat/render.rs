@@ -2,6 +2,7 @@
 //! ratatui widgets. The entry point is `render_ui`; the other render_* fns
 //! are private helpers it composes.
 
+use super::workspace::ChatWorkspace;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
     style::{Modifier, Style},
@@ -38,6 +39,10 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         area,
     );
 
+    if app.workspace.open {
+        app.workspace.render(f, app.active_session_id.is_some());
+        return;
+    }
     let input_height = input_height(app);
     // The activity rail only exists while a response is in flight, and only
     // where there is height to spare. A zero-length constraint renders
@@ -299,23 +304,18 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
             MessageRole::System | MessageRole::Tool => format!("{prefix}{}", msg.content),
         };
 
-        if matches!(msg.role, MessageRole::Tool) {
-            for content_line in msg.content.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {content_line}"),
-                    sender_style,
-                )));
-            }
-            continue;
-        }
-
-        if matches!(msg.role, MessageRole::System) {
+        // Count wrapped system and tool rows before slicing the viewport.
+        // A long attachment ID otherwise pushes the reply below the last page.
+        if matches!(msg.role, MessageRole::Tool | MessageRole::System) {
             for (idx, content_line) in msg.content.lines().enumerate() {
-                let prefix = if idx == 0 { "\u{2731} " } else { "  " };
-                lines.push(Line::from(Span::styled(
-                    format!("{prefix}{content_line}"),
-                    sender_style,
-                )));
+                let prefix = if idx == 0 && matches!(msg.role, MessageRole::System) {
+                    "✱ "
+                } else {
+                    "  "
+                };
+                for row in textwrap::wrap(&format!("{prefix}{content_line}"), width) {
+                    lines.push(Line::styled(row.into_owned(), sender_style));
+                }
             }
             continue;
         }
@@ -346,10 +346,13 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let total_lines = lines.len();
     let visible_height = inner.height as usize;
 
-    // Auto-scroll to bottom
-    if app.scroll_offset == usize::MAX || app.scroll_offset + visible_height > total_lines {
-        app.scroll_offset = total_lines.saturating_sub(visible_height);
+    // Follow a streaming reply only while the previous viewport was at
+    // the bottom. A reader who scrolled back keeps their place.
+    let bottom = total_lines.saturating_sub(visible_height);
+    if app.scroll_offset >= app.last_bottom || app.scroll_offset > bottom {
+        app.scroll_offset = bottom;
     }
+    app.last_bottom = bottom;
 
     let visible_lines: Vec<Line<'_>> = lines
         .into_iter()
@@ -1036,6 +1039,9 @@ fn hint_bar_spans<'a>(app: &App) -> Vec<Span<'a>> {
         separator(),
         key("Ctrl+K"),
         label(" help"),
+        separator(),
+        key("Ctrl+G"),
+        label(" workspace"),
     ]
 }
 
@@ -1069,6 +1075,10 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             "Sessions",
             vec![
                 ("/sessions", "Open daemon session overlay"),
+                (
+                    "/workspace, Ctrl+G",
+                    "Inspect reply footnotes · Esc returns",
+                ),
                 ("/attach <id>", "Attach to daemon session"),
                 ("/run <harness> <prompt>", "Launch via daemon"),
                 ("/kill [id]", "Ask daemon to kill a live session"),

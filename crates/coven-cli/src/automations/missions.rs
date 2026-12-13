@@ -415,6 +415,7 @@ impl DispatchGrant {
     pub(crate) fn authority(&self) -> RoutineAuthority {
         RoutineAuthority {
             psyche_request: None,
+            psyche_familiar_restrictions: None,
             action_type: "analysis.read".to_owned(),
             risk_class: RoutineRiskClass::R0,
             capabilities: vec!["analysis.read".to_owned()],
@@ -2639,15 +2640,21 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'injected outer adoption failure'); END;",
             )
             .unwrap();
-        let error = execute_mission_cancel(
+        // Neither failure message formats a value from the daemon: its error
+        // text can carry a session identifier, and so can a returned mission.
+        let Err(error) = execute_mission_cancel(
             &fixture.home.conn,
             &NoopSessionRuntime,
             CommandAuthority::OwnerLocal,
             request.clone(),
             now(),
-        )
-        .unwrap_err();
-        assert!(error.contains("injected outer adoption failure"), "{error}");
+        ) else {
+            panic!("the injected adoption failure must refuse the cancel");
+        };
+        assert!(
+            error.contains("injected outer adoption failure"),
+            "the cancellation failed for another reason than the injected outer adoption failure"
+        );
         assert_eq!(view_of(&fixture, &mission_id)["state"], "cancelled");
         fixture
             .home
