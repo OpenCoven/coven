@@ -2670,3 +2670,368 @@ describe("createCovenClient", () => {
     ).toThrow(/not supported on Windows/);
   });
 });
+
+describe("adoption resolution", () => {
+  const contract = "psyche.adoption_resolution.v1" as const;
+  const authorityId = "11111111-1111-4111-8111-111111111111";
+  const sessionId = "22222222-2222-4222-8222-222222222222";
+  const pin = { contract, authorityId, retention: "indefinite" } as const;
+  const capabilities = {
+    executionBindingContracts: [PSYCHE_EXECUTION_BINDING_V1],
+    requestAdoptionContracts: [REQUEST_ADOPTION_CONTRACT],
+    adoptionResolutionContracts: [contract],
+    adoptionResolutionAuthorityId: authorityId,
+    adoptionResolutionRetention: "indefinite",
+  };
+  const health = { ...o3Health(), capabilities };
+  const proof = { executionBinding: validBinding(), requestAdoption: validAdoption() };
+  const request = {
+    contract,
+    expectedAuthorityId: authorityId,
+    operation: "launch",
+    sessionId: null,
+    ...proof,
+  } as const;
+  const launch = {
+    projectRoot: "/repo",
+    cwd: "/repo",
+    harness: "codex",
+    prompt: "synthetic",
+    title: "Test",
+    familiarId: "sage",
+    ...proof,
+  };
+  const unknown = { contract, authorityId, disposition: "unknown", adoption: null, fence: null };
+  const adoption = {
+    operation: "launch",
+    sessionId,
+    adoptedAt: "2026-11-09T10:00:00.012345678Z",
+    sessionStatus: "created",
+    delivery: "not_asserted",
+  };
+  const fence = {
+    id: sessionId,
+    committedAt: "2026-11-09T10:00:00Z",
+    scope: "request-and-attempt",
+  };
+  const selector = {
+    principalRef: "principal:operator",
+    projectDigest: DIGEST_B,
+    graphId: "graph-1",
+    parentSessionId: null,
+  };
+  const query = { contract, expectedAuthorityId: authorityId, selector, limit: 1, cursor: null };
+  const base = "/api/v1/adoption-resolution/";
+  type Call = { path: string; body: Record<string, unknown> };
+  function exercise(
+    respond: (call: Call) => [number, unknown],
+    check: (client: ReturnType<typeof createCovenClient>, calls: Call[]) => Promise<void>,
+  ) {
+    const calls: Call[] = [];
+    return withServer(
+      async (req, res) => {
+        let raw = "";
+        for await (const chunk of req) raw += chunk;
+        const call = { path: req.url!, body: raw ? JSON.parse(raw) : {} };
+        calls.push(call);
+        const [code, value] = respond(call);
+        if (!code) return res.destroy();
+        res.statusCode = code;
+        res.end(typeof value === "string" ? value : JSON.stringify(value));
+      },
+      (socket) => check(createCovenClient(socket), calls),
+    );
+  }
+
+  it("resolution_pin_persistence_completes_before_any_mutation", async () => {
+    await exercise(
+      (call) =>
+        call.path === "/api/v1/health" ? [200, health] : [201, { ...sessionWire(), id: sessionId }],
+      async (client, calls) => {
+        let release!: () => void;
+        const pending = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let started!: (value: string) => void;
+        const saving = new Promise<string>((resolve) => {
+          started = resolve;
+        });
+        const negotiated = client.negotiateAdoptionResolution(async (id) => {
+          started(id);
+          await pending;
+        });
+        const result = negotiated.then((saved) => client.launchResolvedSession(launch, saved));
+        expect(await Promise.race([saving, negotiated])).toBe(authorityId);
+        expect(calls.map((c) => c.path)).toEqual(["/api/v1/health"]);
+        release();
+        expect(await negotiated).toEqual(pin);
+        await expect(result).resolves.toMatchObject({ id: sessionId });
+        expect(calls.slice(1)).toEqual([
+          {
+            path: base + "adopted-sessions",
+            body: { ...launch, expectedAuthorityId: authorityId },
+          },
+        ]);
+      },
+    );
+  });
+
+  it("resolution_pin_failure_sends_zero_posts", async () => {
+    await exercise(
+      () => [200, health],
+      async (client, calls) => {
+        await expect(
+          client
+            .negotiateAdoptionResolution(async () => {
+              throw new Error("store failed");
+            })
+            .then((saved) => client.launchResolvedSession(launch, saved)),
+        ).rejects.toThrow();
+        await expect(
+          client.launchResolvedSession(launch, { ...pin, authorityId: "" }),
+        ).rejects.toThrow();
+        await expect(
+          client.lookupAdoption({ ...request, expectedAuthorityId: "" }),
+        ).rejects.toThrow();
+        expect(calls.map((c) => c.path)).toEqual(["/api/v1/health"]);
+      },
+    );
+  });
+
+  it("rejects malformed negotiation before persistence", async () => {
+    for (const value of [
+      { ...health, ok: 1 },
+      { ...health, apiVersion: "coven.daemon.v2" },
+      ...Object.keys(capabilities).map((key) => ({
+        ...health,
+        capabilities: { ...capabilities, [key]: "other" },
+      })),
+      { ...health, capabilities: { ...capabilities, adoptionResolutionContracts: [contract, 1] } },
+      '{"ok":false,' + JSON.stringify(health).slice(1),
+    ]) {
+      await exercise(
+        () => [200, value],
+        async (client, calls) => {
+          let saved = false;
+          await expect(
+            client.negotiateAdoptionResolution(async () => {
+              saved = true;
+            }),
+          ).rejects.toThrow();
+          expect(saved).toBe(false);
+          expect(calls.map((c) => c.path)).toEqual(["/api/v1/health"]);
+        },
+      );
+    }
+  });
+
+  it("resolution_uses_only_dedicated_routes_after_health_replacement", async () => {
+    for (const status of [404, 409, 403, 0]) {
+      await exercise(
+        (call) =>
+          call.path === "/api/v1/health"
+            ? [200, health]
+            : [
+                status,
+                {
+                  ok: false,
+                  error: {
+                    code: "adoption_resolution_authority_lost",
+                    message: "private-sentinel",
+                  },
+                },
+              ],
+        async (client, calls) => {
+          const saved = await client.negotiateAdoptionResolution(async () => {});
+          for (const operation of [
+            () => client.launchResolvedSession(launch, saved),
+            () =>
+              client.sendResolvedInput(sessionId, "test", validBinding(), validAdoption(), saved),
+          ]) {
+            const result = await operation().catch((error: unknown) => error);
+            expect(result).toBeInstanceOf(Error);
+            expect(String(result) + JSON.stringify(result)).not.toContain("private-sentinel");
+            if (status) expect(result).toMatchObject({ status });
+          }
+          expect(calls.slice(1).map((c) => c.path)).toEqual([
+            base + "adopted-sessions",
+            base + "sessions/" + sessionId + "/adopted-input",
+          ]);
+          expect(calls.slice(1).map((c) => c.body.expectedAuthorityId)).toEqual([
+            authorityId,
+            authorityId,
+          ]);
+        },
+      );
+    }
+  });
+
+  it("resolution_responses_reject_extra_wrong_type_or_inconsistent_members", async () => {
+    const adopted = { ...unknown, disposition: "adopted", adoption };
+    for (const data of [
+      { ...unknown, authorityId: sessionId },
+      { ...unknown, extra: "hidden" },
+      { ...unknown, contract: "other" },
+      { ...unknown, adoption },
+      { ...unknown, fence },
+      { ...adopted, fence },
+      { ...adopted, adoption: { ...adoption, sessionStatus: 1 } },
+      { ...adopted, adoption: { ...adoption, adoptedAt: "2026-02-30T10:00:00Z" } },
+      { ...adopted, adoption: { ...adoption, operation: "input" } },
+      { ...adopted, adoption: { ...adoption, delivery: "delivered" } },
+      { ...unknown, disposition: "proven-not-adopted", fence: { ...fence, scope: "request" } },
+    ]) {
+      await exercise(
+        () => [200, { ok: true, data }],
+        async (client) => {
+          await expect(client.lookupAdoption(request)).rejects.toThrow();
+        },
+      );
+    }
+    await exercise(
+      () => [
+        200,
+        '{"ok":true,"data":{"disposition":"adopted",' + JSON.stringify(unknown).slice(1) + "}",
+      ],
+      async (client) => {
+        await expect(client.returnOrFence(request)).rejects.toThrow();
+      },
+    );
+  });
+
+  it("returns only correlated evidence and never retries a rejected continuation", async () => {
+    const item = { ...proof, disposition: "adopted", adoption, fence: null };
+    const page = { authorityId, contract, items: [item], nextCursor: "cursor" };
+    const excluded = { ...unknown, disposition: "proven-not-adopted", fence };
+    const accepted = { adopted: true, replayed: false, delivery: "not_asserted" };
+    await exercise(
+      ({ path, body }) => {
+        if (path.endsWith("adopted-input")) return [202, accepted];
+        if (path.endsWith("query"))
+          return body.cursor ? [400, "private-sentinel"] : [200, { ok: true, data: page }];
+        return [200, { ok: true, data: path.endsWith("lookup") ? unknown : excluded }];
+      },
+      async (client, calls) => {
+        expect(await client.lookupAdoption(request)).toEqual(unknown);
+        expect(await client.returnOrFence(request)).toEqual(excluded);
+        expect(
+          await client.sendResolvedInput(sessionId, "ok", validBinding(), validAdoption(), pin),
+        ).toEqual(accepted);
+        expect(await client.queryAdoptions(query)).toEqual(page);
+        await expect(
+          client.queryAdoptions({
+            ...query,
+            cursor: "cursor",
+            selector: { ...selector, graphId: "other" },
+          }),
+        ).rejects.toMatchObject({ status: 400 });
+        expect(calls.map((c) => c.path.slice(base.length))).toEqual([
+          "lookup",
+          "return-or-fence",
+          "sessions/" + sessionId + "/adopted-input",
+          "query",
+          "query",
+        ]);
+        expect(calls.every((c) => c.body.expectedAuthorityId === authorityId)).toBe(true);
+      },
+    );
+  });
+  it("preserves the typed refusal without echoing remote error fields", async () => {
+    await exercise(
+      () => [
+        409,
+        {
+          ok: false,
+          error: {
+            code: "adoption_resolution_authority_lost",
+            message: "private-sentinel",
+            details: { fields: ["private-sentinel"] },
+          },
+        },
+      ],
+      async (client) => {
+        const error = await client.lookupAdoption(request).catch((error: unknown) => error);
+        expect(error).toBeInstanceOf(CovenApiError);
+        expect(JSON.parse((error as CovenApiError).body)).toMatchObject({
+          ok: false,
+          error: { code: "adoption_resolution_authority_lost" },
+        });
+        expect(JSON.stringify(error)).not.toContain("private-sentinel");
+      },
+    );
+  });
+  it("rejects malformed and uncorrelated discovery items", async () => {
+    const item = { ...proof, disposition: "adopted", adoption, fence: null };
+    for (const altered of [
+      { ...item, executionBinding: validBinding({ graphId: "another" }) },
+      { ...item, requestAdoption: null },
+      { ...item, extra: true },
+      { ...item, adoption: { ...adoption, operation: "input" } },
+    ]) {
+      await exercise(
+        () => [
+          200,
+          { ok: true, data: { contract, authorityId, items: [altered], nextCursor: null } },
+        ],
+        async (client) => {
+          await expect(client.queryAdoptions(query)).rejects.toThrow();
+        },
+      );
+    }
+  });
+  it("aborts before dispatch and rejects unpersisted negotiation", async () => {
+    await exercise(
+      () => [200, health],
+      async (client, calls) => {
+        const abort = new AbortController();
+        await expect(
+          client.negotiateAdoptionResolution(async () => abort.abort(), abort.signal),
+        ).rejects.toThrow();
+        await expect(client.launchResolvedSession(launch, pin, abort.signal)).rejects.toThrow();
+        await expect(client.queryAdoptions({ ...query, limit: 101 })).rejects.toThrow();
+        expect(calls.map((c) => c.path)).toEqual(["/api/v1/health"]);
+      },
+    );
+  });
+  it("checks repeated escaped JSON keys, target binding and input status", async () => {
+    const response = {
+      ok: true,
+      data: { ...unknown, disposition: "adopted", adoption: { ...adoption, operation: "input" } },
+    };
+    const input = { ...request, operation: "input", sessionId } as const;
+    await exercise(
+      () => [200, response],
+      async (client) => {
+        expect(await client.lookupAdoption(input)).toEqual(response.data);
+        await expect(client.lookupAdoption({ ...input, sessionId: authorityId })).rejects.toThrow();
+      },
+    );
+    await exercise(
+      () => [
+        200,
+        JSON.stringify(response).replace('"delivery":', '"d\\u0065livery":"ignored","delivery":'),
+      ],
+      async (client) => {
+        await expect(client.lookupAdoption(input)).rejects.toThrow();
+      },
+    );
+    await exercise(
+      () => [202, { adopted: true, replayed: true, delivery: "not_asserted" }],
+      async (client) => {
+        await expect(
+          client.sendResolvedInput(sessionId, "test", validBinding(), validAdoption(), pin),
+        ).rejects.toThrow();
+      },
+    );
+  });
+
+  it("exposes the raw health tuple without using it as a pin", async () => {
+    await exercise(
+      () => [200, health],
+      async (client, calls) => {
+        expect((await client.health()).capabilities).toMatchObject(capabilities);
+        expect(calls.map((c) => c.path)).toEqual(["/api/v1/health"]);
+      },
+    );
+  });
+});
