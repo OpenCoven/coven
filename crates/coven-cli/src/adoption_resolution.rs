@@ -460,3 +460,6 @@ pub(crate) fn before_admission_commit() {
         }
     });
 }
+
+#[cfg(all(test, unix))]
+pub(crate) mod faults;

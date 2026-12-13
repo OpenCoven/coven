@@ -481,6 +481,31 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
         errors = module.validate_session_launch_policy_docs(documents)
         self.assertIn(f"{path}: launchPolicy transport boundary is missing", errors)
 
+    def test_o4_wire_examples_require_exact_routes_fields_and_denials(self) -> None:
+        path = "docs/API-CONTRACT.md"
+        docs = self.o3_structure_documents()
+        title = "Psyche adoption resolution contract (`v1`)"
+        section = module.markdown_section(docs[path], title)
+        self.assertIsNotNone(section)
+        self.assertEqual(module.validate_o4_contract(docs[path]), [])
+        for literal in (
+            "/api/v1/adoption-resolution/lookup",
+            "/api/v1/adoption-resolution/return-or-fence",
+            "/api/v1/adoption-resolution/query",
+            "/api/v1/adoption-resolution/adopted-sessions",
+            "/api/v1/adoption-resolution/sessions/:id/adopted-input",
+            '"expectedAuthorityId"', '"executionBinding"', '"requestAdoption"',
+            '"adoptionResolutionRetention"', '"parentSessionId"', '"nextCursor"',
+            '"scope"', '"delivery"', '"authorityId"', '"adoption"', '"fence"',
+            "adoption_resolution_authority_lost", "request_adoption_fenced",
+            "Adoption resolution authority continuity is unavailable.",
+        ):
+            with self.subTest(literal=literal):
+                broken = self.replace_once(section or "", literal, "wrongName")
+                changed = self.replace_once(docs[path], section or "", broken)
+                changed += "\n\n## Unrelated\n\n" + literal + "\n"
+                self.assertTrue(module.validate_o4_contract(changed))
+
     def test_every_public_health_example_has_the_exact_capability_set(self) -> None:
         documents = {
             path: (module.ROOT / path).read_text(encoding="utf-8")

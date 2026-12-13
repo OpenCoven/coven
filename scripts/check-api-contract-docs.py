@@ -2646,6 +2646,126 @@ def validate_o3_document_structures(documents: dict[str, str]) -> list[str]:
     return errors
 
 
+def validate_o4_contract(document: str) -> list[str]:
+    """Guard O4 inside its own section. Examples elsewhere cannot satisfy it."""
+    title = "Psyche adoption resolution contract (`v1`)"
+    section = markdown_section(document, title)
+    label = "docs/API-CONTRACT.md: adoption resolution"
+    if not section:
+        return [f"{label} section is missing"]
+    errors: list[str] = []
+    routes = re.findall(r"^\| `POST /api/v1/adoption-resolution/([^`]+)` \|", section, re.M)
+    if sorted(routes) != sorted([
+        "lookup", "return-or-fence", "query", "adopted-sessions",
+        "sessions/:id/adopted-input",
+    ]):
+        errors.append(f"{label} must name exactly the five dedicated POST routes")
+
+    source = ROOT / "crates/coven-cli/src/adoption_resolution.rs"
+    wire = source.read_text(encoding="utf-8")
+    contract = "psyche.adoption_resolution.v1"
+    if f'pub const CONTRACT: &str = "{contract}";' not in wire:
+        errors.append(f"{label} contract differs from Rust")
+    denials = re.findall(
+        r"^\| (\d+) \| `([a-z_]+)` \| ([^|]+) \|", section, re.M
+    )
+    expected = {
+        "adoption_resolution_invalid": "400",
+        "adoption_resolution_unsupported": "400",
+        "forbidden": "403",
+        "adoption_resolution_conflict": "409",
+        "request_adoption_fenced": "409",
+        "adoption_resolution_unknown": "409",
+        "adoption_resolution_authority_lost": "409",
+        "adoption_resolution_busy": "503",
+        "adoption_resolution_store_error": "500",
+    }
+    if len(denials) != len(expected) or {c: s for s, c, _ in denials} != expected:
+        errors.append(f"{label} denial codes or statuses are incorrect")
+    for _, code, message in denials:
+        if f'"{code}"' not in wire or f'"{message}"' not in wire:
+            errors.append(f"{label} denial {code} differs from Rust")
+
+    def example(name: str) -> dict:
+        raw = json_example_after_marker(section, f"#### {name}")
+        try:
+            value = strict_json_loads(raw or "")
+        except json.JSONDecodeError:
+            value = None
+        if not isinstance(value, dict):
+            errors.append(f"{label} missing or invalid {name}")
+            return {}
+        return value
+
+    def exact(value: object, keys: str, name: str) -> bool:
+        if isinstance(value, dict) and set(value) == set(keys.split()):
+            return True
+        errors.append(f"{label} incorrect fields for {name}")
+        return False
+
+    health = example("Ready negotiation")
+    caps = health.get("capabilities")
+    if not isinstance(caps, dict):
+        caps = {}
+    authority = caps.get("adoptionResolutionAuthorityId")
+    if not isinstance(authority, str) or not strict_json_equal(health, {
+        "apiVersion": "coven.daemon.v1", "ok": True,
+        "capabilities": {
+            "executionBindingContracts": [EXECUTION_BINDING_CONTRACT],
+            "requestAdoptionContracts": [REQUEST_ADOPTION_CONTRACT],
+            "adoptionResolutionContracts": [contract],
+            "adoptionResolutionAuthorityId": authority,
+            "adoptionResolutionRetention": "indefinite",
+        },
+    }):
+        errors.append(f"{label} invalid negotiation tuple")
+    for name, keys in (
+        ("Exact request", "operation sessionId executionBinding requestAdoption"),
+        ("Discovery request", "selector limit cursor"),
+    ):
+        request = example(name)
+        exact(request, f"contract expectedAuthorityId {keys}", name)
+        if request.get("contract") != contract or request.get("expectedAuthorityId") != authority:
+            errors.append(f"{label} incorrect pin in {name}")
+        if name == "Discovery request":
+            exact(request.get("selector"), "principalRef projectDigest graphId parentSessionId", "selector")
+    for name, disposition in (
+        ("Unknown", "unknown"), ("Adopted", "adopted"),
+        ("Excluded", "proven-not-adopted"), ("Discovery", None),
+    ):
+        response = example(f"{name} response")
+        exact(response, "ok data", name)
+        data = response.get("data")
+        if not isinstance(data, dict) or response.get("ok") is not True:
+            errors.append(f"{label} invalid {name} envelope")
+            continue
+        if data.get("contract") != contract or data.get("authorityId") != authority:
+            errors.append(f"{label} incorrect authority in {name}")
+        if disposition is None:
+            exact(data, "contract authorityId items nextCursor", name)
+            items = data.get("items")
+            if not isinstance(items, list) or len(items) != 1:
+                errors.append(f"{label} missing historical reservation")
+            elif exact(items[0], "executionBinding requestAdoption disposition adoption fence", "item"):
+                if items[0]["disposition"] != "unknown" or any(
+                    items[0][k] is not None for k in ("requestAdoption", "adoption", "fence")
+                ):
+                    errors.append(f"{label} historical reservations must remain unknown")
+            continue
+        exact(data, "contract authorityId disposition adoption fence", name)
+        if data.get("disposition") != disposition:
+            errors.append(f"{label} incorrect disposition in {name}")
+        if name == "Adopted":
+            exact(data.get("adoption"), "operation sessionId adoptedAt sessionStatus delivery", name)
+        elif data.get("adoption") is not None:
+            errors.append(f"{label} unexpected adoption in {name}")
+        if name == "Excluded":
+            exact(data.get("fence"), "id committedAt scope", name)
+        elif data.get("fence") is not None:
+            errors.append(f"{label} unexpected fence in {name}")
+    return errors
+
+
 def main() -> int:
     paths = tuple(
         dict.fromkeys(
@@ -2668,6 +2788,7 @@ def main() -> int:
             )
             return 1
     errors = validate_documents(documents)
+    errors.extend(validate_o4_contract(documents["docs/API-CONTRACT.md"]))
     errors.extend(validate_session_launch_policy_docs(documents))
     errors.extend(validate_o3_document_structures(documents))
 

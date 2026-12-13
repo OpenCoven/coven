@@ -3498,6 +3498,10 @@ pub(crate) fn launch_adopted_session(
             &binding,
             &now,
         )?;
+        #[cfg(all(test, unix))]
+        crate::adoption_resolution::faults::pause(
+            crate::adoption_resolution::faults::FaultBoundary::BeforeAdoptionCommit,
+        );
         Ok(None)
     })?;
     if let Some(response) = retained_response {
@@ -3506,6 +3510,10 @@ pub(crate) fn launch_adopted_session(
     // A replay may now observe durable `created`. The adopted runtime invokes
     // the terminal-safe publication callback at its exact ownership boundary.
     drop(adoption_gate);
+    #[cfg(all(test, unix))]
+    crate::adoption_resolution::faults::pause(
+        crate::adoption_resolution::faults::FaultBoundary::AfterAdoptionCommitBeforeRuntime,
+    );
 
     let mut ownership_callback_invoked = false;
     let mut ownership_publication_failed = false;

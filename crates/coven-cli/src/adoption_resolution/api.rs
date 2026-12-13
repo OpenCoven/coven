@@ -90,6 +90,10 @@ pub fn dispatch(
                 let request = parse_resolution_body(raw)?;
                 require_ready(runtime)?;
                 let data = store::return_or_fence(home, &request, deadline)?;
+                #[cfg(all(test, unix))]
+                crate::adoption_resolution::faults::pause(
+                    crate::adoption_resolution::faults::FaultBoundary::AfterFenceCommitBeforeReply,
+                );
                 crate::api::json_response(200, &json!({"ok":true,"data":data}))
                     .map_err(from_internal)
             }

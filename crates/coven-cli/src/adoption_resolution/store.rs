@@ -882,6 +882,10 @@ pub fn return_or_fence(
         }
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
         let resolution = commit_absent_fence(&conn, request, &now)?;
+        #[cfg(all(test, unix))]
+        crate::adoption_resolution::faults::pause(
+            crate::adoption_resolution::faults::FaultBoundary::BeforeFenceCommit,
+        );
         // Force a FULL commit on exact retry too. A prior COMMIT may have lost
         // its directory barrier; old O3 evidence may predate FULL commits.
         crate::store::durable_barrier(&conn)?;

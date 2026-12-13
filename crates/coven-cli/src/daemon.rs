@@ -2161,6 +2161,10 @@ impl LiveSessionRuntime {
                 input
                     .write_all(data.as_bytes())
                     .context("failed to write input to live session")?;
+                #[cfg(all(test, unix))]
+                crate::adoption_resolution::faults::pause(
+                    crate::adoption_resolution::faults::FaultBoundary::DuringInputDelivery,
+                );
                 input
                     .flush()
                     .context("failed to flush live session input")?;
