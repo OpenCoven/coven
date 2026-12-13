@@ -229,6 +229,12 @@ pub(super) fn check_observation(conn: &Connection, packet: &Value) -> Result<()>
                 "Retained host admission cannot be authenticated.",
             )
         }),
+        Admission::Unknown if packet["invocation"]["profile"] == OUTCOME_PAIR_PROFILE => {
+            Err(refused(
+                ErrorCode::AuthorityRequired,
+                "Missing original checker admission.",
+            ))
+        }
         Admission::Unknown => Ok(()), // Legacy packets can be settled only with the independently observed result.
     }
 }
@@ -237,15 +243,53 @@ pub(super) fn reconcile(
     conn: &Connection,
     home: &Path,
     adoption_key: &str,
+    profile: &str,
     mut exchange: impl FnMut(&Path, &Value, HostOperation<'_>) -> Result<Value>,
 ) -> Result<Value> {
-    let packet = required_packet(conn, adoption_key)?;
-    let observed = exchange(home, &packet, HostOperation::Inspect);
+    let packet = stored_packet(conn, adoption_key)?
+        .ok_or_else(|| refused(ErrorCode::NotFound, "Unknown Psyche invocation."))?;
+    check_packet_profile(&packet, profile)?;
+    let registered = checker::verify(conn, adoption_key, &packet);
+    let observed = registered
+        .as_ref()
+        .ok()
+        .map(|()| exchange(home, &packet, HostOperation::Inspect));
     let tx = conn.unchecked_transaction()?;
     ensure!(
-        required_packet(&tx, adoption_key)? == packet,
+        stored_packet(&tx, adoption_key)?.as_ref() == Some(&packet),
         "producer packet changed"
     );
+    let receipt_id: Option<String> = tx
+        .query_row(
+            "SELECT receipt_id FROM automation_psyche_results_v1 WHERE adoption_key=?1",
+            [adoption_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Never use an unverified packet to select another invocation's admission,
+    // signer or stop metadata. Report only the requested key and retained ID.
+    if registered.is_err() || checker::verify(&tx, adoption_key, &packet).is_err() {
+        let revoked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_attempts a
+             JOIN automation_authority_keys k ON k.key_id=json_extract(a.authority_extension_json,'$.executionBinding.authentication.keyId')
+             WHERE a.adoption_key=?1 AND k.revoked_at IS NOT NULL)",
+            [adoption_key], |row| row.get(0))?;
+        tx.commit()?;
+        return Ok(json!({
+            "profile":"coven.psyche.recovery.v1", "invocationKey":adoption_key,
+            "disposition":if receipt_id.is_some() {"retained_receipt_unverified"} else {"indeterminate"},
+            "admission":"unknown", "permitVerification":"unverified", "permitDigest":null,
+            "attemptId":null, "signerStatus":if revoked {"revoked"} else {"unknown"},
+            "signerKeyId":null, "hostStatus":"unavailable", "hostReceiptId":null,
+            "receiptId":receipt_id, "receipt":null, "result":null, "stop":null
+        }));
+    }
+    let observed = if profile == OUTCOME_PAIR_PROFILE {
+        check_observation(&tx, &packet)
+            .and_then(|()| observed.context("missing checker exchange")?)
+    } else {
+        observed.context("missing checker exchange")?
+    };
     let admission = admission(&tx, &packet)?;
     let signer = named_record(&tx, signer_id(&packet)?).ok();
     let signer_status = match &signer {
@@ -254,13 +298,6 @@ pub(super) fn reconcile(
         Some(r) if r.valid_until.is_some() => "retired",
         Some(_) => "current",
     };
-    let receipt_id: Option<String> = tx
-        .query_row(
-            "SELECT receipt_id FROM automation_psyche_results_v1 WHERE adoption_key=?1",
-            [adoption_key],
-            |row| row.get(0),
-        )
-        .optional()?;
     let receipt = read_receipt(&tx, home, &packet, adoption_key);
     let (stage, commitment) = match &admission {
         Admission::Unknown => ("unknown", None),

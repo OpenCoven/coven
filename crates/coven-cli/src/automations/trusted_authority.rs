@@ -563,7 +563,7 @@ impl<'a> TrustedAuthority<'a> {
         ] {
             invocation[field] = base[field].clone();
         }
-        self.seal(&mut invocation, b"opencoven:coven-psyche-invocation:v1")?;
+        self.seal(&mut invocation, super::contract::psyche::INVOCATION_DOMAIN)?;
         Ok(invocation)
     }
 
