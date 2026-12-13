@@ -440,7 +440,7 @@ pub(crate) mod tests {
         use std::ptr;
         use windows_sys::Win32::Security::{
             Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            EqualSid, GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE,
+            EqualSid, GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE, ACE_HEADER,
             DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
         };
         use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -478,6 +478,11 @@ pub(crate) mod tests {
         let mut entry = ptr::null_mut();
         assert_ne!(unsafe { GetAce(dacl, 0, &mut entry) }, 0);
         assert!(!entry.is_null());
+
+        let header = unsafe { &*entry.cast::<ACE_HEADER>() };
+        assert_eq!(header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+        assert!(usize::from(header.AceSize) >= std::mem::size_of::<ACCESS_ALLOWED_ACE>());
+
         let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
         assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
         assert_eq!(ace.Header.AceFlags, 0);
