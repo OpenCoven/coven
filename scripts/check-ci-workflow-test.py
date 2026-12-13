@@ -13,6 +13,7 @@ import unittest
 
 CI_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'ci.yml'
 RELEASE_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-npm.yml'
+RELEASE_CRATES_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-crates.yml'
 RELEASE_GITHUB_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-github.yml'
 RELEASE_STRESS_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-stress.yml'
 DEPENDABOT_AUTO_MERGE_WORKFLOW = CI_WORKFLOW.parent / 'dependabot-auto-merge.yml'
@@ -66,6 +67,14 @@ THREADS_FEATURE_COMMAND = (
 
 
 class CheckCiWorkflowTests(unittest.TestCase):
+    def test_crate_release_uses_only_the_pushed_tag(self) -> None:
+        workflow = workflow_code(RELEASE_CRATES_WORKFLOW.read_text(encoding='utf-8'))
+        triggers = workflow.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        self.assertEqual(triggers.strip(), "push:\n    tags:\n      - 'coven-client-v*'")
+        self.assertNotIn('inputs.tag', workflow)
+        self.assertIn('group: release-crates-${{ github.ref_name }}', workflow)
+        self.assertIn('tag="$GITHUB_REF_NAME"', workflow)
+
     def test_ci_routes_pull_requests_through_gate(self) -> None:
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", CI_TEXT)
         self.assertIn('git diff --name-only --diff-filter=ACMRD "$range"', CI_TEXT)
