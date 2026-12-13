@@ -3204,7 +3204,8 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
                     // Best-effort: a failure on one session must not abort the search.
                     eprintln!(
                         "warning: run_sessions_search: failed to ingest transcript for session \
-                         {session_id}: {e}"
+                         {}: {e}",
+                        redact_session_id(&session_id)
                     );
                     ingest_warned = true;
                 }
