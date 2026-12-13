@@ -827,6 +827,78 @@ fn a_mission_cancel_after_its_conclusive_completion_loses_to_it() {
     drop(runtime);
 }
 
+/// The reconcile preview (#1909) names a held scoped read run from
+/// settlement's own verdict: a read withheld when the attempt's authority
+/// ended, and commitments no closed channel accounts for.
+#[test]
+fn the_reconcile_preview_names_why_a_scoped_read_run_is_held() {
+    use crate::automations::reconcile_preview::{preview, Lookup};
+    let held = |fixture: &Fixture| {
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+            .unwrap();
+        let run_id: String = fixture
+            .home
+            .conn
+            .query_row("SELECT id FROM automation_runs", [], |row| row.get(0))
+            .unwrap();
+        let Lookup::Found(preview) =
+            preview(&fixture.home.conn, &run_id, chrono::Utc::now()).unwrap()
+        else {
+            panic!("the run was not found");
+        };
+        assert_eq!(preview["held"], true, "{preview}");
+        assert_eq!(preview["findings"][0], "authority_bound", "{preview}");
+        assert_eq!(preview["externalEffect"], "undetermined", "{preview}");
+        for entry in preview["determinations"].as_array().unwrap() {
+            assert_eq!(entry["refusalCode"], "AUTHORITY_REQUIRED", "{entry}");
+        }
+        preview["findings"][1].clone()
+    };
+
+    let fixture = Fixture::new();
+    let runtime = scoped_run(
+        &fixture,
+        &two_reads(),
+        |fixture| {
+            fixture
+                .home
+                .conn
+                .execute(
+                    "UPDATE familiar_ledger_revisions
+                     SET status = 'revoked', revoked_at = '2026-10-30T00:00:00.000Z',
+                         revocation_reason = 'compromised'",
+                    [],
+                )
+                .unwrap();
+        },
+        |results| assert_eq!(results.len(), 1, "the service stops: {results:?}"),
+    );
+    assert_eq!(held(&fixture), "scoped_read_withheld");
+    drop(runtime);
+
+    let fixture = Fixture::new();
+    let runtime = scoped_run_ending_with(&fixture, &two_reads());
+    let attempt: String = fixture
+        .home
+        .conn
+        .query_row("SELECT id FROM automation_attempts", [], |row| row.get(0))
+        .unwrap();
+    fixture
+        .home
+        .conn
+        .execute(
+            "INSERT INTO automation_scoped_read_commitments (
+                attempt_id, channel_id, sequence, tool, outcome, refusal,
+                result_digest, result_bytes, committed_at
+             ) VALUES (?1, 'forged', 1, 'read_file', 'served', NULL, ?2, 1,
+                       '2026-10-30T00:00:00.000Z')",
+            rusqlite::params![attempt, "ab".repeat(32)],
+        )
+        .unwrap();
+    assert_eq!(held(&fixture), "scoped_read_unreconciled");
+    drop(runtime);
+}
+
 /// Authority withdrawn or expired while the harness runs, before it reads
 /// (#1608, work breakdown 4). The gate withholds the read and stops the
 /// service, no byte of the note reaches the harness, and settlement holds
