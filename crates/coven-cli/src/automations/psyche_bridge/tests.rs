@@ -624,6 +624,46 @@ fn partial_or_incompatible_adjunct_is_never_repaired_in_place() {
 }
 
 #[test]
+fn the_termination_adjunct_is_recognized_only_exactly_and_beside_its_stop() {
+    let recovered = || {
+        let conn = Connection::open_in_memory().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        ensure_schema(&tx).unwrap();
+        tx.commit().unwrap();
+        conn
+    };
+    let conn = recovered();
+    let tx = conn.unchecked_transaction().unwrap();
+    schema::ensure_adjunct(&tx, schema::Adjunct::Stop).unwrap();
+    schema::ensure_adjunct(&tx, schema::Adjunct::Termination).unwrap();
+    schema::ensure_adjunct(&tx, schema::Adjunct::Termination).unwrap();
+    tx.commit().unwrap();
+    check_existing_schema(&conn).unwrap();
+    assert!(schema::has(&conn, schema::Adjunct::Termination).unwrap());
+    for ddl in [
+        // A termination never stands without the stop it confirms.
+        stop::TERMINATION_SCHEMA.to_owned(),
+        format!(
+            "{}{}",
+            stop::SCHEMA,
+            stop::TERMINATION_SCHEMA.replace(
+                "CREATE TRIGGER automation_psyche_termination_immutable",
+                "CREATE TRIGGER automation_psyche_termination_changed",
+            )
+        ),
+        format!(
+            "{}{}",
+            stop::SCHEMA,
+            stop::TERMINATION_SCHEMA.replace("CHECK(length(stop_permit_digest)=71)", "")
+        ),
+    ] {
+        let conn = recovered();
+        conn.execute_batch(&ddl).unwrap();
+        assert!(check_existing_schema(&conn).is_err());
+    }
+}
+
+#[test]
 fn legacy_psyche_harness_still_plans_and_launches_manually() {
     let home = Home::new();
     let project = tempfile::tempdir().unwrap();
@@ -2445,6 +2485,7 @@ mod pair_outcomes {
     // One admission per worker assignment (#1882).
 
     use std::cell::RefCell;
+    use std::time::{Duration, Instant};
 
     const ROLES: [&str; 2] = ["digest", "verifier"];
 
@@ -2779,6 +2820,531 @@ mod pair_outcomes {
         assert_eq!(report["stop"]["state"], "effect_observed");
         let (_, late) = stop(&home, &packet, stop_key);
         assert_eq!(late, "ILLEGAL_TRANSITION");
+    }
+
+    // Stop of a running worker (#2015, Psyche #99 row 15).
+
+    /// Runs while lane `index`'s worker runs. `Some` is the host's whole answer.
+    type During<'a> =
+        &'a dyn Fn(usize, &Connection, &Value, &worker::Sequence) -> Option<Result<Value>>;
+    type Host<'a> = &'a dyn Fn(&Path, &Value, HostOperation) -> Result<Value>;
+
+    /// An installed pair that asks before each lane, as [`lane_host`], and lets `during`
+    /// act while each admitted worker runs. Lookups are answered by `lookup`.
+    fn stopping_host<'a>(
+        frames: &'a RefCell<Vec<Value>>,
+        during: During<'a>,
+        lookup: Host<'a>,
+    ) -> impl Fn(&Path, &Value, HostOperation) -> Result<Value> + 'a {
+        move |home, packet, mode| match mode {
+            HostOperation::NegotiatePair(_) => Ok(json!({
+                "workerEnrollment": enrollment(), "workerAdmission": WORKER_ADMISSION
+            })),
+            HostOperation::Adopt(conn, delivery) => {
+                let lanes = delivery
+                    .lanes
+                    .as_ref()
+                    .expect("negotiated worker admission");
+                let permit = recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                recovery::deliver_issued(conn, home, packet, &permit, delivery, || Ok(()))?;
+                for index in 0..2 {
+                    let frame = lane_frame(packet, index);
+                    frames.borrow_mut().push(frame.clone());
+                    ask(conn, home, packet, lanes, index, &frame)?;
+                    if let Some(answer) = during(index, conn, packet, lanes) {
+                        return answer;
+                    }
+                }
+                std::fs::write(
+                    home.join("observed"),
+                    serde_json::to_vec(&aggregate(packet))?,
+                )?;
+                Ok(aggregate(packet))
+            }
+            HostOperation::Lookup | HostOperation::Inspect => lookup(home, packet, mode),
+            _ => panic!("a pair dispatch reached another host operation"),
+        }
+    }
+
+    /// Offers the producer the chance to stop the running worker, as the host loop does.
+    fn write_stop(
+        conn: &Connection,
+        home: &Path,
+        packet: &Value,
+        lanes: &worker::Sequence,
+        stops: &RefCell<Vec<Value>>,
+    ) -> bool {
+        worker::stop_running(conn, home, packet, lanes, |stop| {
+            assert!(
+                !conn.is_autocommit(),
+                "a worker stop left outside the writer gate"
+            );
+            stops.borrow_mut().push(stop.clone());
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// The host's exact answer after terminating lane `index`'s worker.
+    fn terminated_report(packet: &Value, index: usize) -> Value {
+        json!({
+            "status": "worker_terminated", "executionId": EXECUTION, "role": ROLES[index],
+            "assignmentDigest": aggregate(packet)["workers"][index]["assignmentDigest"]
+        })
+    }
+
+    fn terminated(report: Value) -> anyhow::Error {
+        host::LookupFailure::Terminated(report).into()
+    }
+
+    /// An owner stop of the exact attempt, returning the whole answer.
+    fn stop_answer(home: &Home, packet: &Value, key: &str) -> (u16, Value) {
+        let (code, body) = route_action_with_authority(
+            json!({
+                "action": "coven.automations.attempt.cancel.v1",
+                "attemptId": packet["invocation"]["attemptId"], "adoptionKey": key
+            }),
+            &reopen(home),
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        (code, body.result.unwrap_or(Value::Null))
+    }
+
+    /// The stop is the admission envelope without the dependency, bound to the stopped
+    /// worker's own challenge nonce and sealed in the stop domain only.
+    fn check_stop_permit(home: &Home, packet: &Value, permit: &Value, frame: &Value) {
+        let invocation = &packet["invocation"];
+        assert_eq!(
+            *permit,
+            json!({
+                "profile": "coven.psyche.worker-stop.v1",
+                "audience": "psyche.automation.v1",
+                "producerInstance": invocation["producerInstance"],
+                "invocationKey": invocation["invocationKey"],
+                "attemptId": invocation["attemptId"],
+                "requestDigest": invocation["requestDigest"],
+                "bindingDigest": invocation["bindingDigest"],
+                "invocationDigest": format!("sha256:{}", invocation["integrity"]["value"].as_str().unwrap()),
+                "executionId": frame["executionId"], "role": frame["role"],
+                "assignmentDigest": frame["assignmentDigest"], "nonce": frame["nonce"],
+                "issuedAt": permit["issuedAt"],
+                "integrity": permit["integrity"], "authentication": permit["authentication"]
+            })
+        );
+        let issued = permit["issuedAt"].as_str().unwrap();
+        assert!(issued.len() == 24 && issued.as_bytes()[19] == b'.' && issued.ends_with('Z'));
+        assert_eq!(
+            permit["authentication"]["keyId"],
+            invocation["authentication"]["keyId"]
+        );
+        let authority = TrustedAuthority::new(&home.conn, home.path(), Utc::now());
+        let mut resealed = permit.clone();
+        authority
+            .seal(&mut resealed, b"opencoven:coven-psyche-worker-stop:v1")
+            .unwrap();
+        assert_eq!(resealed, *permit);
+        for domain in [
+            &b"opencoven:coven-psyche-worker-admission:v1"[..],
+            b"opencoven:coven-psyche-host-admission:v1",
+        ] {
+            let mut retagged = permit.clone();
+            authority.seal(&mut retagged, domain).unwrap();
+            assert_ne!(retagged["integrity"], permit["integrity"]);
+        }
+    }
+
+    fn cancelled() -> (String, Option<String>, String, String, [i64; 3]) {
+        (
+            "cancelled".into(),
+            Some("cancelled".into()),
+            "cancelled".into(),
+            "cancelled".into(),
+            [1, 1, 1],
+        )
+    }
+
+    fn terminations(home: &Home) -> Vec<(String, String, String, String)> {
+        if !schema::has(&home.conn, schema::Adjunct::Termination).unwrap() {
+            return Vec::new();
+        }
+        let mut statement = home
+            .conn
+            .prepare("SELECT execution_id,role,assignment_digest,stop_permit_digest FROM automation_psyche_terminations_v1")
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn reconcile_with(conn: &Connection, home: &Path, lookup: Host<'_>) -> Value {
+        run(
+            command(json!({
+                "action": "coven.automations.psyche.reconcile.v1", "profile": OUTCOME,
+                "adoptionKey": KEY
+            })),
+            conn,
+            home,
+            |home, packet, mode| {
+                assert!(matches!(mode, HostOperation::Inspect));
+                lookup(home, packet, mode)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_committed_stop_terminates_the_running_worker_and_settles_cancelled() {
+        for lane in 0..2 {
+            let (home, _project) = setup(outcome_request());
+            let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let stop_key = "stop:running-worker";
+            let answered = |_: &Path, packet: &Value, _: HostOperation| {
+                Err(terminated(terminated_report(packet, lane)))
+            };
+            let dispatched = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                stopping_host(
+                    &frames,
+                    &|index, conn, packet, lanes| {
+                        // Nothing is written before the owner stop commits.
+                        assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                        if index != lane {
+                            return None;
+                        }
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        assert!(write_stop(conn, home.path(), packet, lanes, &stops));
+                        // At most one stop per dispatch.
+                        assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                        Some(Err(terminated(terminated_report(packet, lane))))
+                    },
+                    &answered,
+                ),
+            );
+            assert_code(dispatched.unwrap_err(), ErrorCode::CancelPending);
+            let packet = required_packet(&home.conn, KEY).unwrap();
+            let (frames, stops) = (frames.into_inner(), stops.into_inner());
+            assert_eq!(frames.len(), lane + 1);
+            assert_eq!(stops.len(), 1);
+            check_stop_permit(&home, &packet, &stops[0], &frames[lane]);
+            assert_eq!(durable(&home), cancelled());
+            no_receipt(&home);
+            let report = terminated_report(&packet, lane);
+            assert_eq!(
+                terminations(&home),
+                vec![(
+                    EXECUTION.to_owned(),
+                    ROLES[lane].to_owned(),
+                    report["assignmentDigest"].as_str().unwrap().to_owned(),
+                    digest(&stops[0]).unwrap()
+                )]
+            );
+            // The retained termination is immutable and never deleted.
+            for sql in [
+                "UPDATE automation_psyche_terminations_v1 SET role='other'",
+                "DELETE FROM automation_psyche_terminations_v1",
+            ] {
+                assert!(home.conn.execute(sql, []).is_err());
+            }
+
+            // The confirmation survives a restart: the stop replays as cancelled, and
+            // reconciliation shows the host's own report.
+            let reopened = reopen(&home);
+            let (code, body) = stop_answer(&home, &packet, stop_key);
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body["status"], "cancelled", "{body}");
+            let observed = reconcile_with(&reopened, home.path(), &answered);
+            assert_eq!(observed["hostStatus"], "worker_terminated");
+            assert_eq!(observed["stop"]["state"], "confirmed_terminated");
+            assert_eq!(observed["admission"], "issuance_committed");
+            assert!(observed["receiptId"].is_null());
+            // A replayed dispatch only reads, and changes nothing.
+            let replay = run(dispatch(OUTCOME), &reopened, home.path(), &answered);
+            assert_code(replay.unwrap_err(), ErrorCode::IllegalTransition);
+            assert_eq!(durable(&home), cancelled());
+            // A store holding the termination still opens.
+            schema::check_existing_schema(&reopened).unwrap();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Unconfirmed {
+        /// The stop committed, but this process wrote none.
+        NoStopWritten,
+        OtherAssignment,
+        OtherRole,
+        /// The answer was lost or the host timed out after the stop was written.
+        Lost,
+        Indeterminate,
+    }
+
+    #[test]
+    fn only_the_live_answer_to_the_written_stop_confirms_it() {
+        for case in [
+            Unconfirmed::NoStopWritten,
+            Unconfirmed::OtherAssignment,
+            Unconfirmed::OtherRole,
+            Unconfirmed::Lost,
+            Unconfirmed::Indeterminate,
+        ] {
+            let (home, _project) = setup(outcome_request());
+            let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let stop_key = "stop:unconfirmed";
+            let answered = |_: &Path, packet: &Value, _: HostOperation| {
+                Err(terminated(terminated_report(packet, 0)))
+            };
+            let dispatched = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                stopping_host(
+                    &frames,
+                    &|_, conn, packet, lanes| {
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        if !matches!(case, Unconfirmed::NoStopWritten) {
+                            assert!(write_stop(conn, home.path(), packet, lanes, &stops));
+                        }
+                        let mut report = terminated_report(packet, 0);
+                        Some(Err(match case {
+                            Unconfirmed::NoStopWritten => terminated(report),
+                            Unconfirmed::OtherAssignment => {
+                                report["assignmentDigest"] =
+                                    json!(format!("sha256:{}", "11".repeat(32)));
+                                terminated(report)
+                            }
+                            Unconfirmed::OtherRole => terminated(terminated_report(packet, 1)),
+                            Unconfirmed::Lost => anyhow!("consumer deadline"),
+                            Unconfirmed::Indeterminate => host::LookupFailure::Indeterminate.into(),
+                        }))
+                    },
+                    &answered,
+                ),
+            );
+            assert_code(dispatched.unwrap_err(), ErrorCode::IllegalTransition);
+            assert_eq!(
+                stops.borrow().len(),
+                usize::from(!matches!(case, Unconfirmed::NoStopWritten)),
+                "{case:?}"
+            );
+            assert_eq!(durable(&home), live(), "{case:?}");
+            no_receipt(&home);
+            assert!(terminations(&home).is_empty());
+            assert!(!schema::has(&home.conn, schema::Adjunct::Termination).unwrap());
+            // A later lookup may show the host's termination. It never settles the stop.
+            let reopened = reopen(&home);
+            let observed = reconcile_with(&reopened, home.path(), &answered);
+            assert_eq!(observed["hostStatus"], "worker_terminated", "{case:?}");
+            assert_eq!(observed["stop"]["state"], "requested", "{case:?}");
+            assert_eq!(observed["disposition"], "indeterminate", "{case:?}");
+            let replay = run(dispatch(OUTCOME), &reopened, home.path(), &answered);
+            assert_code(replay.unwrap_err(), ErrorCode::IllegalTransition);
+            let (code, error) = stop(&home, &packet_of(&home), stop_key);
+            assert_eq!((code, error), (409, json!("CANCEL_PENDING")), "{case:?}");
+            assert_eq!(durable(&home), live(), "{case:?}");
+        }
+    }
+
+    fn packet_of(home: &Home) -> Value {
+        required_packet(&home.conn, KEY).unwrap()
+    }
+
+    #[test]
+    fn a_result_retained_before_the_stop_is_answered_still_wins() {
+        let (home, _project) = setup(outcome_request());
+        let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let stop_key = "stop:after-result";
+        let completed = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            stopping_host(
+                &frames,
+                &|index, conn, packet, lanes| {
+                    if index == 1 {
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        // The stop crosses the pipe, but the worker's result was read first.
+                        assert!(write_stop(conn, home.path(), packet, lanes, &stops));
+                    }
+                    None
+                },
+                &pair_host,
+            ),
+        )
+        .unwrap();
+        let packet = packet_of(&home);
+        assert_eq!(completed["result"], aggregate(&packet));
+        assert_eq!(stops.borrow().len(), 1);
+        assert_eq!(durable(&home), live());
+        assert!(terminations(&home).is_empty());
+        let reopened = reopen(&home);
+        let report = reconcile(&reopened, home.path(), OUTCOME);
+        assert_eq!(report["stop"]["state"], "effect_observed");
+        assert_eq!(report["disposition"], "result_available");
+        run(
+            settle(OUTCOME, &completed["result"]),
+            &reopened,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+        let (_, late) = stop(&home, &packet, stop_key);
+        assert_eq!(late, "ILLEGAL_TRANSITION");
+        assert!(terminations(&home).is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_cannot_be_prepared_leaves_the_worker_to_finish() {
+        let (home, _project) = setup(outcome_request());
+        let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let stop_key = "stop:unprepared";
+        let completed = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            stopping_host(
+                &frames,
+                &|index, conn, packet, lanes| {
+                    if index == 1 {
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        // Another writer holds the gate, so the recheck under it fails.
+                        let holder = reopen(&home);
+                        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        conn.busy_timeout(Duration::from_millis(1)).unwrap();
+                        assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                        holder.execute_batch("ROLLBACK").unwrap();
+                        assert!(stops.borrow().is_empty());
+                    }
+                    // The worker's result is read before any later quiet interval.
+                    None
+                },
+                &pair_host,
+            ),
+        )
+        .unwrap();
+        let packet = packet_of(&home);
+        assert_eq!(completed["result"], aggregate(&packet));
+        assert_eq!(frames.borrow().len(), 2);
+        assert!(stops.borrow().is_empty());
+        assert!(terminations(&home).is_empty());
+        assert_eq!(durable(&home), live());
+        let reopened = reopen(&home);
+        run(
+            settle(OUTCOME, &completed["result"]),
+            &reopened,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+        let (_, late) = stop(&home, &packet, stop_key);
+        assert_eq!(late, "ILLEGAL_TRANSITION");
+    }
+
+    /// The live channel itself: a scripted child stands in for the installed pair, so the
+    /// producer's own pipe reader, stop poll and exit classification run unchanged.
+    #[test]
+    fn the_live_channel_carries_one_stop_and_its_exact_answer() {
+        for exit in [4, 0] {
+            let (home, _project) = setup(outcome_request());
+            let root = home.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let dir = scratch.path().to_path_buf();
+            let frame = RefCell::new(Value::Null);
+            let stop_key = "stop:live-channel";
+            let dispatched = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                |home_path: &Path, packet: &Value, mode: HostOperation| match mode {
+                    HostOperation::NegotiatePair(_) => Ok(json!({
+                        "workerEnrollment": enrollment(), "workerAdmission": WORKER_ADMISSION
+                    })),
+                    HostOperation::Adopt(..) => {
+                        let lane = lane_frame(packet, 0);
+                        *frame.borrow_mut() = lane.clone();
+                        let challenge =
+                            json!({"status": "admission_challenge", "nonce": fresh_host_nonce()});
+                        let report = terminated_report(packet, 0);
+                        let script = format!(
+                            "printf '%s\\n' '{challenge}'\n\
+                             IFS= read -r permit || exit 9\n\
+                             printf '%s\\n' '{lane}'\n\
+                             IFS= read -r admitted || exit 9\n\
+                             : > '{dir}/admitted'\n\
+                             IFS= read -r stop || exit 9\n\
+                             printf '%s\\n' \"$stop\" > '{dir}/stop.json'\n\
+                             printf '%s\\n' '{report}'\n\
+                             exit {exit}\n",
+                            dir = dir.display()
+                        );
+                        let mut command = std::process::Command::new("/bin/sh");
+                        command.arg("-c").arg(script);
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                // The owner stops the attempt on its own connection while
+                                // the admitted worker runs.
+                                let deadline = Instant::now() + Duration::from_secs(8);
+                                while !dir.join("admitted").exists() {
+                                    if Instant::now() > deadline {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                let conn = crate::store::open_store(&crate::api::store_path(&root))
+                                    .unwrap();
+                                let (code, body) = route_action_with_authority(
+                                    json!({
+                                        "action": "coven.automations.attempt.cancel.v1",
+                                        "attemptId": packet["invocation"]["attemptId"],
+                                        "adoptionKey": stop_key
+                                    }),
+                                    &conn,
+                                    &NoopSessionRuntime,
+                                    CommandAuthority::OwnerLocal,
+                                );
+                                assert_eq!(code, 409);
+                                assert_eq!(body.error.unwrap()["code"], "CANCEL_PENDING");
+                            });
+                            host::converse(command, home_path, packet, mode)
+                        })
+                    }
+                    _ => panic!("a pair dispatch reached another host operation"),
+                },
+            );
+            let packet = packet_of(&home);
+            let written: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("stop.json")).unwrap()).unwrap();
+            check_stop_permit(&home, &packet, &written, &frame.borrow());
+            if exit == 4 {
+                assert_code(dispatched.unwrap_err(), ErrorCode::CancelPending);
+                assert_eq!(durable(&home), cancelled());
+                assert_eq!(terminations(&home).len(), 1);
+                let (code, body) = stop_answer(&home, &packet, stop_key);
+                assert_eq!(
+                    (code, &body["status"]),
+                    (200, &json!("cancelled")),
+                    "{body}"
+                );
+            } else {
+                // The same report without the host's unavailable exit confirms nothing.
+                assert_code(dispatched.unwrap_err(), ErrorCode::IllegalTransition);
+                assert_eq!(durable(&home), live());
+                assert!(terminations(&home).is_empty());
+            }
+            no_receipt(&home);
+        }
     }
 
     #[test]

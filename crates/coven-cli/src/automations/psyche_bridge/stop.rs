@@ -22,6 +22,23 @@ WHEN OLD.confirmed_at IS NOT NULL OR NEW.confirmed_at IS NULL OR OLD.attempt_id!
 BEGIN SELECT RAISE(ABORT,'immutable Psyche stop'); END;
 ";
 
+/// The host's authenticated termination of the worker this producer stopped, retained
+/// beside the stop it confirms. Installed with the first such confirmation.
+pub(super) const TERMINATION_SCHEMA: &str = "
+CREATE TABLE automation_psyche_terminations_v1(
+    attempt_id TEXT PRIMARY KEY NOT NULL REFERENCES automation_psyche_stops_v1(attempt_id),
+    execution_id TEXT NOT NULL CHECK(length(execution_id) BETWEEN 18 AND 128),
+    role TEXT NOT NULL CHECK(length(role) BETWEEN 1 AND 64),
+    assignment_digest TEXT NOT NULL CHECK(length(assignment_digest)=71),
+    stop_permit_digest TEXT NOT NULL CHECK(length(stop_permit_digest)=71),
+    confirmed_at TEXT NOT NULL
+);
+CREATE TRIGGER automation_psyche_termination_retained BEFORE DELETE ON automation_psyche_terminations_v1
+BEGIN SELECT RAISE(ABORT,'retained Psyche termination'); END;
+CREATE TRIGGER automation_psyche_termination_immutable BEFORE UPDATE ON automation_psyche_terminations_v1
+BEGIN SELECT RAISE(ABORT,'immutable Psyche termination'); END;
+";
+
 pub(in crate::automations) fn packet_for_attempt(
     conn: &Connection,
     attempt: &str,
@@ -116,6 +133,32 @@ fn state(conn: &Connection, packet: &Value) -> Result<(String, String, String, O
     )?)
 }
 
+/// Whether an unconfirmed owner stop of this exact attempt has durably committed with its
+/// adopted request, while the attempt still runs without a retained result. Only then may
+/// the running worker be stopped.
+pub(super) fn committed(conn: &Connection, packet: &Value) -> Result<bool> {
+    let Some(stop) = fence(conn, packet)? else {
+        return Ok(false);
+    };
+    if stop.confirmed.is_some() || !adopted_request(conn, packet, Some(&stop.key))? {
+        return Ok(false);
+    }
+    let (attempt, run, occurrence, receipt) = state(conn, packet)?;
+    Ok(attempt == "started" && run == "running" && occurrence == "running" && receipt.is_none())
+}
+
+/// Whether the retained termination confirms this exact stop.
+fn is_terminated(conn: &Connection, packet: &Value, confirmed: &str) -> Result<bool> {
+    if !schema::has(conn, schema::Adjunct::Termination)? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_psyche_terminations_v1 WHERE attempt_id=?1 AND confirmed_at=?2)",
+        params![packet["invocation"]["attemptId"].as_str(), confirmed],
+        |row| row.get(0),
+    )?)
+}
+
 pub(in crate::automations) fn request(
     conn: &Connection,
     packet: &Value,
@@ -180,7 +223,8 @@ pub(in crate::automations) fn reply(
         if attempt == "cancelled"
             && run == "cancelled"
             && occurrence == "cancelled"
-            && super::recovery::is_withheld(conn, packet)?
+            && (super::recovery::is_withheld(conn, packet)?
+                || (super::recovery::is_issued(conn, packet)? && is_terminated(conn, packet, &at)?))
         {
             let inv = &packet["invocation"];
             return Ok(CancelExecution::Success {
@@ -213,13 +257,30 @@ pub(super) fn acknowledge_withheld(conn: &Connection, packet: &Value) -> Result<
         attempt == "started" && run == "running" && occurrence == "running" && receipt.is_none(),
         "exact attempt changed before no-entry confirmation"
     );
-    let inv = &packet["invocation"];
     let now = Utc::now();
+    cancel(
+        conn,
+        packet,
+        "Owner stopped before Psyche host admission.",
+        now,
+    )?;
+    confirm(conn, &stop.key, &now.millis_z())
+}
+
+/// Settles the exact attempt, its occurrence and its run as cancelled, in the caller's
+/// durable transaction.
+fn cancel(
+    conn: &Connection,
+    packet: &Value,
+    reason: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<()> {
+    let inv = &packet["invocation"];
     let at = now.millis_z();
     let changed = conn.execute(
-        "UPDATE automation_attempts SET state='cancelled', failure_class='cancelled', state_reason='Owner stopped before Psyche host admission.', settled_at=?3
+        "UPDATE automation_attempts SET state='cancelled', failure_class='cancelled', state_reason=?4, settled_at=?3
          WHERE id=?1 AND adoption_key=?2 AND state='started'",
-        params![inv["attemptId"].as_str(), inv["invocationKey"].as_str(), at],
+        params![inv["attemptId"].as_str(), inv["invocationKey"].as_str(), at, reason],
     )?;
     ensure!(changed == 1, "attempt changed before stop acknowledgment");
     ensure!(
@@ -227,7 +288,7 @@ pub(super) fn acknowledge_withheld(conn: &Connection, packet: &Value) -> Result<
             conn,
             inv["occurrenceId"].as_str().context("missing occurrence")?,
             "cancelled",
-            Some("Owner stopped before Psyche host admission."),
+            Some(reason),
             now
         )
         .map_err(anyhow::Error::msg)?,
@@ -248,13 +309,71 @@ pub(super) fn acknowledge_withheld(conn: &Connection, packet: &Value) -> Result<
         )?,
         "run changed"
     );
+    Ok(())
+}
+
+fn confirm(conn: &Connection, key: &str, at: &str) -> Result<()> {
     let confirmed = conn.execute(
         "UPDATE automation_psyche_stops_v1 SET confirmed_at=?2 WHERE adoption_key=?1 AND confirmed_at IS NULL",
-        params![stop.key, at],
+        params![key, at],
     )?;
     ensure!(confirmed == 1, "stop fence changed");
     Ok(())
 }
+
+/// Confirms the owner stop from the host's live, authenticated answer to the one worker
+/// stop this process wrote. The report must name exactly that worker, the stop must still
+/// be unconfirmed with its adopted request, the host permit must have been issued, and the
+/// attempt must still run with no retained result. Anything else confirms nothing, and
+/// the stop stays pending. Returns whether the attempt was cancelled.
+pub(super) fn acknowledge_terminated(
+    conn: &Connection,
+    packet: &Value,
+    stopped: &super::worker::Stopped,
+    report: &Value,
+) -> Result<bool> {
+    if *report != stopped.lane.terminated() {
+        return Ok(false);
+    }
+    crate::store::durable_transaction(conn, || {
+        let key = packet["invocation"]["invocationKey"]
+            .as_str()
+            .context("missing invocation key")?;
+        if required_packet(conn, key)? != *packet || !committed(conn, packet)? {
+            return Ok(false);
+        }
+        let Some(stop) = fence(conn, packet)? else {
+            return Ok(false);
+        };
+        if !super::recovery::is_issued(conn, packet)? {
+            return Ok(false);
+        }
+        let now = Utc::now();
+        let at = now.millis_z();
+        cancel(
+            conn,
+            packet,
+            "Owner stop terminated the running Psyche worker.",
+            now,
+        )?;
+        schema::ensure_adjunct(conn, schema::Adjunct::Termination)?;
+        conn.execute(
+            "INSERT INTO automation_psyche_terminations_v1(attempt_id,execution_id,role,assignment_digest,stop_permit_digest,confirmed_at)
+             VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                packet["invocation"]["attemptId"].as_str(),
+                stopped.lane.execution,
+                stopped.lane.role,
+                stopped.lane.assignment,
+                stopped.permit,
+                at
+            ],
+        )?;
+        confirm(conn, &stop.key, &at)?;
+        Ok(true)
+    })
+}
+
 pub(super) fn projection(
     conn: &Connection,
     packet: &Value,
@@ -276,15 +395,17 @@ pub(super) fn projection(
         );
     }
     let (attempt, run, occurrence, _) = state(conn, packet)?;
+    let cancelled = attempt == "cancelled" && run == "cancelled" && occurrence == "cancelled";
     let status = if conflict || (observed && stop.confirmed.is_some()) {
         "evidence_conflict"
-    } else if stop.confirmed.is_some()
-        && attempt == "cancelled"
-        && run == "cancelled"
-        && occurrence == "cancelled"
-        && super::recovery::is_withheld(conn, packet)?
-    {
+    } else if stop.confirmed.is_some() && cancelled && super::recovery::is_withheld(conn, packet)? {
         "confirmed_no_entry"
+    } else if let Some(at) = stop.confirmed.as_deref().filter(|_| cancelled) {
+        if super::recovery::is_issued(conn, packet)? && is_terminated(conn, packet, at)? {
+            "confirmed_terminated"
+        } else {
+            "evidence_conflict"
+        }
     } else if stop.confirmed.is_some() {
         "evidence_conflict"
     } else if observed {

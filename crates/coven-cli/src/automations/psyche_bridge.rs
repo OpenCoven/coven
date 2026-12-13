@@ -519,6 +519,25 @@ fn run(
                     if fresh && !delivery.started.get() {
                         recovery::record_withholding(conn, &packet)?;
                     }
+                    // Only the live, authenticated answer to the one stop this process wrote
+                    // confirms it. A replayed lookup, a lost answer or a report for another
+                    // worker leaves the stop pending.
+                    if let (
+                        Some(host::LookupFailure::Terminated(report)),
+                        Some(stopped),
+                        HostOperation::Adopt(..),
+                    ) = (
+                        error.downcast_ref::<host::LookupFailure>(),
+                        delivery.lanes.as_ref().and_then(worker::Sequence::stopped),
+                        operation,
+                    ) {
+                        if stop::acknowledge_terminated(conn, &packet, &stopped, report)? {
+                            return Err(refused(
+                                ErrorCode::CancelPending,
+                                "Owner stop terminated the running Psyche worker. Replay the stop for its confirmation.",
+                            ));
+                        }
+                    }
                     if error.downcast_ref::<Refused>().is_some() {
                         return Err(error);
                     }

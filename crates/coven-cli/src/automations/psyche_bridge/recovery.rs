@@ -287,6 +287,8 @@ pub(super) fn reconcile(
             match e.downcast_ref::<host::LookupFailure>() {
                 Some(host::LookupFailure::NotFound) => "not_found",
                 Some(host::LookupFailure::Indeterminate) => "indeterminate",
+                // Reported, never settled from here: only the live answer confirms a stop.
+                Some(host::LookupFailure::Terminated(_)) => "worker_terminated",
                 None => "unavailable",
             },
             None,
