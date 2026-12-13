@@ -6446,8 +6446,11 @@ fn run_session(
                         parent_session_id: call.parent_session_id.clone(),
                     }))
                 } else {
-                    println!("  call:    {call_id}");
-                    Ok(())
+                    let stdout = io::stdout();
+                    let mut handle = stdout.lock();
+                    writeln!(handle, "  call:    {call_id}")
+                        .and_then(|()| handle.flush())
+                        .context("failed to announce the Coven Call")
                 }
             });
             if let Err(error) = announced {
