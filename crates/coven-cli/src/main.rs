@@ -6467,17 +6467,19 @@ fn run_session(
                     format!("the Coven Call could not be recorded; the harness was not started: {error:#}"),
                 );
                 // The stream has begun, so it ends like every failed run.
+                // Preserve the refusal even if stdout is already closed.
                 if stream_json {
-                    emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
-                        subtype: "error_during_execution".into(),
-                        duration_ms: stream_started.elapsed().as_millis() as u64,
-                        is_error: true,
-                        num_turns: 1,
-                        session_id: record.id.clone(),
-                        harness_session_id: None,
-                        error: Some(format!("{error:#}")),
-                        usage: None,
-                    }))?;
+                    let _ =
+                        emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
+                            subtype: "error_during_execution".into(),
+                            duration_ms: stream_started.elapsed().as_millis() as u64,
+                            is_error: true,
+                            num_turns: 1,
+                            session_id: record.id.clone(),
+                            harness_session_id: None,
+                            error: Some(format!("{error:#}")),
+                            usage: None,
+                        }));
                 }
                 return Err(error);
             }
