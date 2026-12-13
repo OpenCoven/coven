@@ -1588,9 +1588,11 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
         };
         let quarantined = retained_artifacts(fixture, &id)?;
         anyhow::ensure!(
-            quarantined
-                .iter()
-                .any(|line| line.contains(if untrusted { ".json.partial" } else { "quarantine/" })),
+            quarantined.iter().any(|line| if untrusted {
+                line.contains(".json.partial")
+            } else {
+                Path::new(line).starts_with("quarantine")
+            }),
             "no damaged artifact retained: {quarantined:?}"
         );
         // Never before the deadline, across a restart.
