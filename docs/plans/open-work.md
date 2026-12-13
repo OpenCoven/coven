@@ -33,7 +33,7 @@ waiting for a maintainer decision, not for engineering work.
 | [#854](https://github.com/OpenCoven/coven/issues/854) Automations v1 program | #857, #858, #1378, #1608 | Gate A fixes, Gate B adapter, mission launch | Close the gaps named in the 2026-12-06 matrix | release go/no-go |
 | [#857](https://github.com/OpenCoven/coven/issues/857) Run authority binding | #1313, #1378, #1608, #858, #1856, #1882, #1883, #1886 | Receipts, sidecar, scoped reads, trusted adapter, mission launch, Psyche attempt binding | Finish the #1608 certification steps on the packed artifact | #1608 tuple approval, delivery of drafts #1885 and #1887 |
 | [#858](https://github.com/OpenCoven/coven/issues/858) Conformance and diagnostics | #1378, #1608, #1907, #1910 | Runner, diagnostics, Windows runner foundation, schedule (#1908) and reconciliation (#1909) previews | Track `events --after` (#1907) and `cancel` (#1910) through protected delivery | win32 refusal (#1378), SLOs |
-| [#1183](https://github.com/OpenCoven/coven/issues/1183) Daemon-owned main session | #1137, #1182 | P1–P5 | #1182 slice 1: route main-session start through admission | #1137 questions |
+| [#1183](https://github.com/OpenCoven/coven/issues/1183) Daemon-owned main session | #1137, #1182 | P1–P5 | #1182 assembly behind the admitted path, after #1137 | #1137 questions |
 | [#1238](https://github.com/OpenCoven/coven/issues/1238) Psyche | #1230–#1237, #1629 | O2, O3, O4 design and plan, ADR 1 identity mapping | Land the recovered #1629 O4 implementation | psyche#12, #1232 D1–D7 |
 | [#1442](https://github.com/OpenCoven/coven/issues/1442) Reproducible cloud environment | #1446 | Bootstrap and readiness scripts | none for an agent | Codex Cloud environment |
 | [#1444](https://github.com/OpenCoven/coven/issues/1444) Autonomous issue-to-PR delivery | #1451, #1452, #1453 | Maintainer skill, preflight, allocator-aware handoff | none for an agent | Cloud environment |
@@ -162,7 +162,7 @@ Issues outside these plans are listed under [Standalone issues](#standalone-issu
 | Issue | State | Next step |
 |---|---|---|
 | #1137 Ordinary-chat context admission | blocked; every intent is refused | **Owner:** answer the context-binding and receipt-reconciliation questions in a decision PR against `docs/architecture/ordinary-chat-context-admission-v1.md` |
-| #1182 Memory priming | gated by #1137 | Slice 1 needs no decision: route main-session start through admission and log the refusal |
+| #1182 Memory priming | gated by #1137 | Slice 1 asks admission at each fresh conversation and logs the refusal. The source list, caps and assembly wait on #1137 |
 
 **Not covered by any issue:** an installed-runtime matrix that covers one shared mobile and desktop flow.
 
