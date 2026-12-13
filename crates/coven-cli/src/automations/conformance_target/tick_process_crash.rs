@@ -4,10 +4,10 @@
 //! day's slot, and the restarted scheduler must plan each slot once and launch
 //! exactly one, the one the misfire policy selects. Every launch goes through a
 //! no-op runtime; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -254,10 +254,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The tick inserts the planned
@@ -306,7 +304,7 @@ fn store_definition(conn: &Connection, definition: &Value) -> Result<(), &'stati
 fn prepare(
     home: &Path,
     definition: &Value,
-    tick_at: DateTime<Utc>,
+    tick_at: UtcTime,
 ) -> Result<(Connection, SchedulerLeadership), &'static str> {
     let conn = crate::store::open_store(&crate::api::store_path(home)).map_err(|_| FAILED)?;
     store_definition(&conn, definition)?;
@@ -577,7 +575,7 @@ fn snapshot(conn: &Connection) -> Result<Vec<Vec<rusqlite::types::Value>>, &'sta
 }
 
 /// Ends the launched session the way a runtime reports a clean exit.
-fn end_session(conn: &Connection, now: DateTime<Utc>) -> Result<(), &'static str> {
+fn end_session(conn: &Connection, now: UtcTime) -> Result<(), &'static str> {
     let session_id: String = conn
         .query_row("SELECT id FROM sessions", [], |row| row.get(0))
         .map_err(|_| FAILED)?;
@@ -611,7 +609,7 @@ struct Recovery {
 
 fn recover(home: &Path, path: &Path, scene: Scene) -> Result<Recovery, &'static str> {
     let restart_at = at(base()?, scene.restart_at());
-    let after = |seconds: i64| restart_at + chrono::Duration::seconds(seconds);
+    let after = |seconds: i64| restart_at + jiff::SignedDuration::from_secs(seconds);
     // One runtime counts every stop and launch for the restart and each pass.
     let runtime = CountingRuntime::default();
     let leadership = restart(home, &runtime, restart_at)?;

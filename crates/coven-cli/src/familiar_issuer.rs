@@ -18,11 +18,11 @@
 //! execution binding's `familiar` member, mapped to Coven's vocabulary.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -143,7 +143,7 @@ pub(crate) fn issue(
     conn: &Connection,
     coven_home: &Path,
     request: &BindingRequest<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<IssuedBinding, IssueRefusal>> {
     ensure_familiar_bindings_schema(conn)?;
     // The key store opens its own transaction, so the key comes first.
@@ -167,7 +167,7 @@ pub(crate) fn issue_in(
     conn: &Connection,
     coven_home: &Path,
     request: &BindingRequest<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<IssuedBinding, IssueRefusal>> {
     let now =
         crate::timestamp::truncate_millis(now).context("binding time cannot be represented")?;
@@ -222,8 +222,7 @@ pub(crate) fn issue_in(
     if let Some(predecessor) = binding["familiar"]["lineageEvidence"].get("predecessor") {
         let transition = &predecessor["transition"];
         let signed_at = crate::timestamp::parse_rfc3339(&head.head.recorded_at)
-            .context("revision time is RFC 3339")?
-            .with_timezone(&Utc);
+            .context("revision time is RFC 3339")?;
         authenticate(
             conn,
             &transition["authentication"],
@@ -272,7 +271,7 @@ fn unsigned_binding(
     conn: &Connection,
     head: &LedgerHead,
     request: &BindingRequest<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Value> {
     let revision = &head.head;
     let at = timestamp(now);
@@ -405,7 +404,7 @@ fn authenticate(
     conn: &Connection,
     authentication: &Value,
     digest_hex: &str,
-    signed_at: DateTime<Utc>,
+    signed_at: UtcTime,
 ) -> Result<()> {
     let signer_id = authentication["signerId"]
         .as_str()
@@ -448,11 +447,12 @@ fn authenticate(
 fn projection(
     binding: &Value,
     head: &LedgerHead,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<AuthorityFamiliarBinding> {
     let revision: &RevisionRecord = &head.head;
     let at = timestamp(now);
-    let not_after = timestamp(now + TimeDelta::seconds(i64::from(FRESHNESS_BOUND_SECONDS)));
+    let not_after =
+        timestamp(now + jiff::SignedDuration::from_secs(i64::from(FRESHNESS_BOUND_SECONDS)));
     let digest = |value: &str| json!({ "algorithm": "sha256", "canonicalization": "jcs-rfc8785", "value": value });
     serde_json::from_value(json!({
         "familiarRootId": revision.root_id,
@@ -471,7 +471,7 @@ fn projection(
     .context("the issued binding does not fit Coven's familiar binding")
 }
 
-fn timestamp(at: DateTime<Utc>) -> String {
+fn timestamp(at: UtcTime) -> String {
     at.millis_z()
 }
 

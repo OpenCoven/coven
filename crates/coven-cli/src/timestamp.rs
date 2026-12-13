@@ -1,11 +1,8 @@
 //! Stored and wire RFC 3339 timestamps and their precision rules (#1798).
 //!
 //! Timestamps are persisted and compared as strings, and SQLite reads them
-//! back with `strftime` and `julianday`, so every writer must keep producing
-//! the same bytes. Each method here delegates to exactly the chrono call it
-//! replaced. The golden tests below pin those bytes, so replacing the backend
-//! with `jiff` (slice 3 of #1798) changes this file only and the tests prove
-//! the output is unchanged.
+//! back with `strftime` and `julianday`. The UTC type uses Jiff for calendar
+//! arithmetic while preserving the exact historical wire and serde grammars.
 //!
 //! Choose by the shape already stored, never by taste:
 //!
@@ -17,96 +14,111 @@
 //! | [`Rfc3339::auto_z`] | 0, 3, 6 or 9 fractional digits, `Z` |
 //! | [`Rfc3339::rfc3339_offset`] | like `auto_z`, but UTC prints `+00:00` |
 //!
-//! `rfc3339_offset` exists because chrono's `to_rfc3339()` prints UTC as
-//! `+00:00`, not `Z`. Those writers must not be "normalized" to `Z`: that
-//! would change stored values and digests.
+//! `rfc3339_offset` prints UTC as `+00:00`. Changing that suffix changes
+//! stored values and digests.
 
 mod instant;
+use instant::InvalidTimestamp;
 pub use instant::UtcTime;
 
-use chrono::{DateTime, DurationRound, FixedOffset, SecondsFormat, TimeZone, Utc};
-use std::fmt::Display;
-
-/// Strict wire parser. Preserve the offset for consumers that compare the
-/// original local date or require a particular spelling of UTC. Derived
-/// fields historically use the more permissive FromStr grammar.
-pub(crate) fn parse_rfc3339(value: &str) -> Result<DateTime<FixedOffset>, chrono::ParseError> {
-    DateTime::parse_from_rfc3339(value)
+pub(crate) fn parse_rfc3339(value: &str) -> Result<UtcTime, InvalidTimestamp> {
+    UtcTime::parse_wire(value)
 }
 
-/// Floor to stored precision before making an authority decision. Keep a
-/// failed conversion observable to callers that reject out-of-range values.
-pub(crate) fn truncate_millis(
-    value: DateTime<Utc>,
-) -> Result<DateTime<Utc>, chrono::RoundingError> {
-    value.duration_trunc(chrono::TimeDelta::milliseconds(1))
+/// Most callers need the instant. Decision reports retain the source
+/// offset so that translating to UTC cannot move the decision to another day.
+struct OffsetTime {
+    instant: UtcTime,
+    offset: i32,
 }
 
-/// Adoption accepts only the four canonical UTC precisions, even when a
-/// different timestamp spelling would identify the same instant.
+impl OffsetTime {
+    fn parse(value: &str) -> Result<Self, InvalidTimestamp> {
+        let (instant, offset) = instant::parse(value, false)?;
+        Ok(Self { instant, offset })
+    }
+}
+
+impl Rfc3339 for OffsetTime {
+    fn parts(&self) -> (UtcTime, i32) {
+        (self.instant, self.offset)
+    }
+}
+
+pub(crate) fn local_wire_date(value: &str) -> Result<String, InvalidTimestamp> {
+    // The strict grammar guarantees four local year digits.
+    Ok(OffsetTime::parse(value)?.secs_z()[..10].to_owned())
+}
+
+/// Only for the chat clock and dated notes. Scheduling separately requires
+/// a proven, exact zone name and must never fall back to the display clock.
+pub(crate) fn local_clock(instant: UtcTime, format: &str) -> String {
+    let timestamp = jiff::Timestamp::from_second(instant.timestamp())
+        .expect("local clock reads a current system instant");
+    timestamp
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .strftime(format)
+        .to_string()
+}
+
+/// Existing authority checks accept only the signed 64-bit nanosecond
+/// range before flooring to stored milliseconds, including before 1970.
+pub(crate) fn truncate_millis(value: UtcTime) -> Result<UtcTime, InvalidTimestamp> {
+    let fraction = value.timestamp_subsec_nanos();
+    let nanos = i128::from(value.timestamp()) * 1_000_000_000 + i128::from(fraction);
+    i64::try_from(nanos).map_err(|_| InvalidTimestamp)?;
+    UtcTime::from_timestamp(value.timestamp(), fraction - fraction % 1_000_000)
+        .ok_or(InvalidTimestamp)
+}
+
+/// Adoption requires one of the four canonical UTC precisions.
 pub(crate) fn is_canonical_utc(value: &str) -> bool {
     parse_rfc3339(value).is_ok_and(|time| {
         value.ends_with('Z')
-            && [
-                SecondsFormat::Secs,
-                SecondsFormat::Millis,
-                SecondsFormat::Micros,
-                SecondsFormat::Nanos,
-            ]
-            .iter()
-            .any(|precision| time.to_rfc3339_opts(*precision, true) == value)
+            && [0, 3, 6, 9]
+                .into_iter()
+                .any(|p| time.render(p, true) == value)
     })
 }
 
 /// Byte-stable RFC 3339 printers for every stored timestamp shape.
 pub(crate) trait Rfc3339 {
+    fn parts(&self) -> (UtcTime, i32);
+
     /// Milliseconds, `Z` for UTC.
-    fn millis_z(&self) -> String;
-    /// Nanoseconds, `Z` for UTC.
-    fn nanos_z(&self) -> String;
-    /// Whole seconds, `Z` for UTC.
-    fn secs_z(&self) -> String;
-    /// The shortest of 0, 3, 6 or 9 fractional digits, `Z` for UTC.
-    fn auto_z(&self) -> String;
-    /// The shortest of 0, 3, 6 or 9 fractional digits; UTC prints `+00:00`.
-    fn rfc3339_offset(&self) -> String;
-}
-
-impl<Tz: TimeZone> Rfc3339 for DateTime<Tz>
-where
-    Tz::Offset: Display,
-{
     fn millis_z(&self) -> String {
-        self.to_rfc3339_opts(SecondsFormat::Millis, true)
+        let (instant, offset) = self.parts();
+        instant.render_at(3, true, offset)
     }
-
+    /// Nanoseconds, `Z` for UTC.
     fn nanos_z(&self) -> String {
-        self.to_rfc3339_opts(SecondsFormat::Nanos, true)
+        let (instant, offset) = self.parts();
+        instant.render_at(9, true, offset)
     }
-
+    /// Whole seconds, `Z` for UTC.
     fn secs_z(&self) -> String {
-        self.to_rfc3339_opts(SecondsFormat::Secs, true)
+        let (instant, offset) = self.parts();
+        instant.render_at(0, true, offset)
     }
-
+    /// The shortest of 0, 3, 6 or 9 fractional digits, `Z` for UTC.
     fn auto_z(&self) -> String {
-        self.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+        let (instant, offset) = self.parts();
+        instant.render_at(instant.precision(), true, offset)
     }
-
+    /// The shortest of 0, 3, 6 or 9 fractional digits; UTC prints `+00:00`.
     fn rfc3339_offset(&self) -> String {
-        self.to_rfc3339()
+        let (instant, offset) = self.parts();
+        instant.render_at(instant.precision(), false, offset)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Rfc3339;
-    use chrono::{DateTime, FixedOffset, TimeZone, Utc};
+    use super::{Rfc3339, UtcTime};
 
-    fn at(nanos: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 18, 7, 0, 0)
-            .unwrap()
-            .checked_add_signed(chrono::Duration::nanoseconds(i64::from(nanos)))
-            .unwrap()
+    fn at(nanos: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 11, 18, 7, 0, 0).unwrap()
+            + jiff::SignedDuration::from_nanos(i64::from(nanos))
     }
 
     /// (fractional nanoseconds, millis_z, nanos_z, secs_z, auto_z, rfc3339_offset)
@@ -186,8 +198,12 @@ mod tests {
 
     #[test]
     fn non_utc_offsets_print_the_offset_in_every_shape() {
-        let berlin = FixedOffset::east_opt(3600).unwrap();
-        let time = at(123_000_000).with_timezone(&berlin);
+        let time = super::OffsetTime::parse("2026-11-18T08:00:00.123+01:00").unwrap();
+        assert_eq!(time.instant, at(123_000_000));
+        assert_eq!(
+            super::local_wire_date("2026-11-18T00:01:00+01:00").unwrap(),
+            "2026-11-18"
+        );
         assert_eq!(time.millis_z(), "2026-11-18T08:00:00.123+01:00");
         assert_eq!(time.nanos_z(), "2026-11-18T08:00:00.123000000+01:00");
         assert_eq!(time.secs_z(), "2026-11-18T08:00:00+01:00");
@@ -198,7 +214,7 @@ mod tests {
     #[test]
     fn every_shape_parses_back_to_the_same_instant_at_its_precision() {
         let time = at(123_456_789);
-        let parse = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let parse = |s: &str| super::parse_rfc3339(s).unwrap();
         assert_eq!(parse(&time.nanos_z()), time);
         assert_eq!(parse(&time.auto_z()), time);
         assert_eq!(parse(&time.rfc3339_offset()), time);
@@ -222,7 +238,7 @@ mod tests {
             ("2017-01-01T00:59:60.12+01:00", "2016-12-31T23:59:60.120Z"),
         ] {
             let parsed = super::parse_rfc3339(input).unwrap();
-            assert_eq!(parsed.with_timezone(&Utc).auto_z(), expected, "{input}");
+            assert_eq!(parsed.auto_z(), expected, "{input}");
         }
         for bad in [
             "2026-01-01T01:02Z",
@@ -248,7 +264,7 @@ mod tests {
 
     #[test]
     fn stored_milliseconds_floor_before_epoch_and_keep_the_range_check() {
-        let utc = |s| super::parse_rfc3339(s).unwrap().with_timezone(&Utc);
+        let utc = |s| super::parse_rfc3339(s).unwrap();
         let before = utc("1969-12-31T23:59:59.999999999Z");
         let truncated = super::truncate_millis(before).unwrap();
         assert_eq!(truncated.auto_z(), "1969-12-31T23:59:59.999Z");

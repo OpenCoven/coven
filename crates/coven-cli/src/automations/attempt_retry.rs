@@ -14,7 +14,7 @@
 //! determination.
 
 use crate::timestamp::Rfc3339;
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -73,7 +73,7 @@ type RetryRun = (String, Option<String>, Option<String>, Option<String>);
 pub fn execute_attempt_retry(
     conn: &Connection,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RetryExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(RetryExecution::Rejected(error));
@@ -245,7 +245,7 @@ fn parse(body: &Value) -> Result<RetryRequest, ErrorEnvelope> {
 fn retry_in(
     conn: &Connection,
     request: &RetryRequest,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<Value, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
     let run: Option<(String, RetryRun)> = conn
@@ -463,7 +463,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
         .expect("attempt retry error messages satisfy protocol bounds")
 }
 
-fn iso(now: DateTime<Utc>) -> String {
+fn iso(now: UtcTime) -> String {
     now.millis_z()
 }
 
@@ -528,7 +528,7 @@ mod tests {
         _temp: tempfile::TempDir,
         conn: Connection,
         run_id: String,
-        now: DateTime<Utc>,
+        now: UtcTime,
     }
 
     /// A routine whose first run is dispatched at `now` and still running.
@@ -545,7 +545,7 @@ mod tests {
         }))
         .unwrap();
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(
             insert_claimed_occurrence(&conn, "occ.notes-1", "notes", "daemon", 60, now).unwrap()
         );
@@ -636,7 +636,7 @@ mod tests {
         let (_, conflict) = crate::control_plane::route_action(changed, &conn, &NoopSessionRuntime);
         assert_eq!(conflict.error.unwrap()["code"], "ADOPTION_REPLAY_MISMATCH");
         let RetryExecution::Success { payload, replayed } =
-            execute_attempt_retry(&conn, flat, Utc::now()).unwrap()
+            execute_attempt_retry(&conn, flat, UtcTime::now()).unwrap()
         else {
             panic!("flat replay was refused");
         };
@@ -656,7 +656,7 @@ mod tests {
         assert!(corrupt.event.is_none());
     }
 
-    fn refused(fixture: &Fixture, body: Value, at: DateTime<Utc>) -> ErrorCode {
+    fn refused(fixture: &Fixture, body: Value, at: UtcTime) -> ErrorCode {
         match execute_attempt_retry(&fixture.conn, body, at).unwrap() {
             RetryExecution::Rejected(error) => error.code(),
             success => panic!("expected a refusal, got {success:?}"),
@@ -1101,7 +1101,7 @@ mod tests {
         unknown["runId"] = json!("run-none");
         assert_eq!(refused(&fixture, unknown, fixture.now), ErrorCode::NotFound);
         // Past the deadline, before settlement catches up.
-        let late = fixture.now + chrono::TimeDelta::minutes(31);
+        let late = fixture.now + jiff::SignedDuration::from_mins(31);
         assert_eq!(
             refused(
                 &fixture,
@@ -1198,7 +1198,7 @@ mod tests {
             // The held-deadline worker can have captured a later clock value
             // while an operator request that started before the deadline wins.
             let at = if already_held {
-                fixture.now + chrono::TimeDelta::minutes(31)
+                fixture.now + jiff::SignedDuration::from_mins(31)
             } else {
                 fixture.now
             };
@@ -1253,7 +1253,7 @@ mod tests {
             &iso(fixture.now),
         )
         .unwrap();
-        let before_lease_expiry = fixture.now + chrono::TimeDelta::seconds(29);
+        let before_lease_expiry = fixture.now + jiff::SignedDuration::from_secs(29);
         assert_eq!(
             settle_finished_runs(&fixture.conn, before_lease_expiry)
                 .unwrap()
@@ -1320,7 +1320,7 @@ mod tests {
     #[test]
     fn held_cancellation_cannot_override_the_deadline() {
         let fixture = held();
-        let deadline = fixture.now + chrono::TimeDelta::minutes(30);
+        let deadline = fixture.now + jiff::SignedDuration::from_mins(30);
         let body = json!({
             "action": OCCURRENCE_CANCEL_ACTION,
             "adoptionKey": "adopt:cancel:expired-hold",
@@ -1407,7 +1407,7 @@ mod tests {
                     params![
                         fixture.run_id,
                         owner,
-                        iso(fixture.now - chrono::TimeDelta::seconds(1))
+                        iso(fixture.now - jiff::SignedDuration::from_secs(1))
                     ],
                 )
                 .unwrap();
@@ -1713,7 +1713,7 @@ mod tests {
             ),
             ErrorCode::IllegalTransition
         );
-        let late = fixture.now + chrono::TimeDelta::minutes(31);
+        let late = fixture.now + jiff::SignedDuration::from_mins(31);
         assert_eq!(settle_finished_runs(&fixture.conn, late).unwrap().failed, 0);
     }
 }

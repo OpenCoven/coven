@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::{SessionLaunch, SessionRuntime};
+use crate::timestamp::UtcTime;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -31,7 +32,6 @@ fn dropped_answer_replays_one_terminal_event_and_one_cli_adoption() {
             definition::RoutineDefinition, occurrences::insert_claimed_occurrence,
             runner::dispatch_claimed_occurrences_with_clock, store::insert_definition,
         };
-        use chrono::Utc;
         let temp = tempfile::tempdir().unwrap();
         let conn = crate::store::open_store(&temp.path().join("store.sqlite")).unwrap();
         let runtime = Runtime {
@@ -46,11 +46,13 @@ fn dropped_answer_replays_one_terminal_event_and_one_cli_adoption() {
         }))
         .unwrap();
         insert_definition(&conn, &definition).unwrap();
-        insert_claimed_occurrence(&conn, "occ.notes-1", "notes", "daemon", 60, Utc::now()).unwrap();
-        let id = dispatch_claimed_occurrences_with_clock(&conn, &runtime, Utc::now(), Utc::now)
-            .unwrap()
-            .dispatched[0]
-            .clone();
+        insert_claimed_occurrence(&conn, "occ.notes-1", "notes", "daemon", 60, UtcTime::now())
+            .unwrap();
+        let id =
+            dispatch_claimed_occurrences_with_clock(&conn, &runtime, UtcTime::now(), UtcTime::now)
+                .unwrap()
+                .dispatched[0]
+                .clone();
         let route = |request: &Value| {
             let (status, body) =
                 crate::control_plane::route_action(request.clone(), &conn, &runtime);

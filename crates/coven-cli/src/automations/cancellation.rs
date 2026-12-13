@@ -1,5 +1,5 @@
 use crate::timestamp::Rfc3339;
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,7 +13,7 @@ use super::runs::{record_run_finish, RunFinish};
 use crate::api::SessionRuntime;
 
 #[cfg(test)]
-type StopFenceClockHook = Box<dyn FnOnce() -> DateTime<Utc>>;
+type StopFenceClockHook = Box<dyn FnOnce() -> UtcTime>;
 
 #[cfg(test)]
 thread_local! {
@@ -63,16 +63,16 @@ fn after_stop_fence_test_hook() {
 fn after_stop_fence_test_hook() {}
 
 #[cfg(test)]
-fn stop_fence_clock() -> DateTime<Utc> {
+fn stop_fence_clock() -> UtcTime {
     STOP_FENCE_CLOCK_TEST_HOOK
         .with(|cell| cell.borrow_mut().take())
         .map(|hook| hook())
-        .unwrap_or_else(Utc::now)
+        .unwrap_or_else(UtcTime::now)
 }
 
 #[cfg(not(test))]
-fn stop_fence_clock() -> DateTime<Utc> {
-    Utc::now()
+fn stop_fence_clock() -> UtcTime {
+    UtcTime::now()
 }
 
 pub const AUTOMATION_CANCELLATIONS_SCHEMA_SQL: &str = "
@@ -480,7 +480,7 @@ fn cancellation_lifecycle(
 fn recover_known_base_completion(
     conn: &Connection,
     reservation: &ReservedCancellation,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<CancellationExecution>, String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to inspect known cancellation completion: {error}"))?;
@@ -514,7 +514,7 @@ fn recover_known_base_completion(
 fn recover_settled_result(
     conn: &Connection,
     reservation: &ReservedCancellation,
-    now: DateTime<Utc>,
+    now: UtcTime,
     unknown_stop_outcome: bool,
 ) -> Result<Option<CancellationExecution>, String> {
     if let Some(execution) = recover_known_base_completion(conn, reservation, now)? {
@@ -822,7 +822,7 @@ pub fn execute_run_cancellation(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancellationExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancellationExecution::Rejected(error));
@@ -836,7 +836,7 @@ pub(crate) fn execute_delegated_run_cancellation(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancellationExecution, String> {
     execute_run_cancellation_with_stop_fence_time(conn, runtime, body, now, None, None)
 }
@@ -845,8 +845,8 @@ pub(crate) fn execute_run_cancellation_at_stop_fence(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: DateTime<Utc>,
+    now: UtcTime,
+    stop_fence_at: UtcTime,
 ) -> Result<CancellationExecution, String> {
     execute_run_cancellation_with_stop_fence_time(
         conn,
@@ -862,8 +862,8 @@ pub(crate) fn execute_run_cancellation_at_stop_fence_with_observer(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: DateTime<Utc>,
+    now: UtcTime,
+    stop_fence_at: UtcTime,
     before_stop_fence: Box<dyn FnOnce() -> Result<(), String>>,
 ) -> Result<CancellationExecution, String> {
     execute_run_cancellation_with_stop_fence_time(
@@ -882,8 +882,8 @@ pub(crate) fn execute_attempt_run_cancellation(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
 ) -> Result<CancellationExecution, String> {
     execute_run_cancellation_releasing(
         conn,
@@ -900,8 +900,8 @@ fn execute_run_cancellation_with_stop_fence_time(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
     before_stop_fence: Option<Box<dyn FnOnce() -> Result<(), String>>>,
 ) -> Result<CancellationExecution, String> {
     execute_run_cancellation_releasing(
@@ -929,8 +929,8 @@ fn execute_run_cancellation_releasing(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
     before_stop_fence: Option<Box<dyn FnOnce() -> Result<(), String>>>,
     held_run: HeldRun,
 ) -> Result<CancellationExecution, String> {
@@ -1031,9 +1031,9 @@ fn execute_reserved_cancellation(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     reservation: ReservedCancellation,
-    now: DateTime<Utc>,
+    now: UtcTime,
     replayed: bool,
-    stop_fence_at: Option<DateTime<Utc>>,
+    stop_fence_at: Option<UtcTime>,
     before_stop_fence: Option<Box<dyn FnOnce() -> Result<(), String>>>,
 ) -> Result<CancellationExecution, String> {
     if let Some(replay) =
@@ -1240,7 +1240,7 @@ fn execute_reserved_cancellation(
 pub(crate) fn reconcile_expired_cancellations(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<usize, String> {
     let now_iso = iso(now);
     let candidates = {
@@ -1297,7 +1297,7 @@ pub(crate) fn reconcile_expired_cancellations(
         state,
     ) in candidates
     {
-        let next_expiry = iso(now + chrono::Duration::seconds(30));
+        let next_expiry = iso(now + jiff::SignedDuration::from_secs(30));
         let transaction =
             rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(
                 |error| format!("failed to begin cancellation reconciliation claim: {error}"),
@@ -1352,7 +1352,7 @@ pub(crate) fn reconcile_expired_cancellations(
         let deadline_expired = timeout_at
             .map(|timeout_at| {
                 crate::timestamp::parse_rfc3339(&timeout_at)
-                    .map(|timeout_at| timeout_at.with_timezone(&Utc) <= now)
+                    .map(|timeout_at| timeout_at <= now)
                     .map_err(|error| {
                         format!(
                             "stored cancellation target timeout is invalid during reconciliation: {error}"
@@ -1408,7 +1408,7 @@ fn validate_request(request: &CancellationRequest) -> Result<(), String> {
 fn reserved_deadline_expired(
     conn: &Connection,
     reservation: &ReservedCancellation,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let timeout_at = conn
         .query_row(
@@ -1434,7 +1434,7 @@ fn reserved_deadline_expired(
     timeout_at
         .map(|timeout_at| {
             crate::timestamp::parse_rfc3339(&timeout_at)
-                .map(|timeout_at| timeout_at.with_timezone(&Utc) <= now)
+                .map(|timeout_at| timeout_at <= now)
                 .map_err(|error| format!("stored cancellation target timeout is invalid: {error}"))
         })
         .transpose()
@@ -1445,7 +1445,7 @@ fn reserve_cancellation(
     conn: &Connection,
     request: CancellationRequest,
     digest: String,
-    now: DateTime<Utc>,
+    now: UtcTime,
     held_run: HeldRun,
 ) -> Result<Result<CancellationReservation, ErrorEnvelope>, String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
@@ -1516,9 +1516,8 @@ fn reserve_cancellation(
             }
         }
         let expires_at = crate::timestamp::parse_rfc3339(&execution_expires_at)
-            .map_err(|error| format!("stored cancellation lease is invalid: {error}"))?
-            .with_timezone(&Utc);
-        let next_expiry = iso(now + chrono::Duration::seconds(30));
+            .map_err(|error| format!("stored cancellation lease is invalid: {error}"))?;
+        let next_expiry = iso(now + jiff::SignedDuration::from_secs(30));
         let (owns_execution, recover_unknown_stop, owned_expiry) =
             if matches!(state.as_str(), "requested" | "stopping") && expires_at <= now {
                 let changed = transaction
@@ -1576,7 +1575,7 @@ fn reserve_cancellation(
             let deadline_expired = timeout_at
                 .map(|timeout_at| {
                     crate::timestamp::parse_rfc3339(&timeout_at)
-                        .map(|timeout_at| timeout_at.with_timezone(&Utc) <= now)
+                        .map(|timeout_at| timeout_at <= now)
                         .map_err(|error| {
                             format!("stored cancellation target timeout is invalid: {error}")
                         })
@@ -1730,8 +1729,7 @@ fn reserve_cancellation(
     }
     if let Some(timeout_at) = timeout_at.filter(|_| !held) {
         let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
-            .map_err(|error| format!("stored cancellation target timeout is invalid: {error}"))?
-            .with_timezone(&Utc);
+            .map_err(|error| format!("stored cancellation target timeout is invalid: {error}"))?;
         if timeout_at <= now {
             transaction.rollback().map_err(|error| {
                 format!("failed to close expired cancellation reservation: {error}")
@@ -1744,7 +1742,7 @@ fn reserve_cancellation(
     }
 
     let requested_at = iso(now);
-    let execution_expires_at = iso(now + chrono::Duration::seconds(30));
+    let execution_expires_at = iso(now + jiff::SignedDuration::from_secs(30));
     transaction
         .execute(
             "INSERT INTO automation_command_reservations (
@@ -1867,7 +1865,7 @@ fn finalize_success(
     reservation: &ReservedCancellation,
     state: &str,
     payload: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let transaction = conn
         .unchecked_transaction()
@@ -1883,7 +1881,7 @@ fn finalize_success_in(
     reservation: &ReservedCancellation,
     state: &str,
     payload: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let now_iso = iso(now);
     let (acknowledged_at, reconciled_at) = if state == "cancelled" {
@@ -1939,7 +1937,7 @@ fn finalize_success_in(
 fn release_held_run_in(
     conn: &Connection,
     reservation: &ReservedCancellation,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<Value>, String> {
     let request = &reservation.request;
     let held = conn
@@ -2017,7 +2015,7 @@ fn finalize_rejection(
     conn: &Connection,
     reservation: &ReservedCancellation,
     error: &ErrorEnvelope,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin cancellation rejection: {error}"))?;
@@ -2032,7 +2030,7 @@ fn finalize_rejection_in(
     conn: &Connection,
     reservation: &ReservedCancellation,
     error: &ErrorEnvelope,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let changed = conn
         .execute(
@@ -2092,7 +2090,7 @@ fn persist_rejection(
     digest: &str,
     adoption_key: Option<&str>,
     error: &ErrorEnvelope,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<ErrorEnvelope>, String> {
     let Some(adoption_key) = adoption_key else {
         return Ok(None);
@@ -2181,7 +2179,7 @@ fn insert_adoption(
     reservation: &ReservedCancellation,
     outcome: &str,
     response: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     conn.execute(
         "INSERT INTO automation_command_adoptions (
@@ -2254,7 +2252,7 @@ fn valid_adoption_key(body: &Value) -> Option<String> {
     AdoptionKey::new(value.clone()).ok().map(|_| value)
 }
 
-fn iso(now: DateTime<Utc>) -> String {
+fn iso(now: UtcTime) -> String {
     now.millis_z()
 }
 

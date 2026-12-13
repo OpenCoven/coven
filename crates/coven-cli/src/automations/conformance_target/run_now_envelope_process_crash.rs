@@ -7,10 +7,10 @@
 //! not launch it again. A replay with no retained result must be refused as
 //! ambiguous. Every launch goes through a no-op runtime; no runtime process
 //! starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -462,7 +462,7 @@ fn retained(conn: &Connection) -> Result<Option<Value>, &'static str> {
 fn reissue(
     conn: &Connection,
     runtime: &CountingRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Answer, &'static str> {
     let before = snapshot(conn)?;
     let launches = runtime.launches();
@@ -509,7 +509,7 @@ struct Recovery {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Recovery, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Recovery, &'static str> {
     // One runtime counts every stop and launch for the restart, each pass and
     // each re-sent request.
     let runtime = CountingRuntime::default();

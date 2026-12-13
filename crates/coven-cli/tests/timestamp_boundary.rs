@@ -31,3 +31,28 @@ fn no_direct_wire_conversions_outside_the_facade() {
         "route timestamp operations through timestamp.rs in {violations:?}"
     );
 }
+
+#[test]
+fn workspace_crates_do_not_reintroduce_chrono() {
+    // Inspect resolved package names so renamed and workspace-inherited
+    // dependencies count. The pinned upstream Host still needs Chrono.
+    let lock: toml::Table = toml::from_str(include_str!("../../../Cargo.lock"))
+        .unwrap_or_else(|error| panic!("unable to parse Cargo.lock: {}", error.message()));
+    for package in lock["package"].as_array().unwrap() {
+        if package.get("source").is_some() {
+            continue;
+        }
+        if let Some(dependencies) = package.get("dependencies") {
+            for dep in dependencies.as_array().unwrap() {
+                assert!(
+                    !matches!(
+                        dep.as_str().unwrap().split_whitespace().next(),
+                        Some("chrono" | "chrono-tz")
+                    ),
+                    "{} depends on {dep}",
+                    package["name"]
+                );
+            }
+        }
+    }
+}

@@ -1,8 +1,8 @@
 //! Stop ownership with a lease: run stop fences, and owner cancellations that
 //! are still pending. Each is counted, and partitioned by whether its lease
 //! has expired.
+use crate::timestamp::UtcTime;
 use anyhow::{ensure, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 
 use super::super::leases::{classify_expiry, Expiry};
@@ -60,7 +60,7 @@ pub(super) enum Measurement {
 impl Partition {
     /// The caller owns the read snapshot. Only each row's bounded lease
     /// timestamp is selected: no run, session, owner, key or reason.
-    pub(super) fn inspect(&self, conn: &Connection, now: DateTime<Utc>) -> Result<Measurement> {
+    pub(super) fn inspect(&self, conn: &Connection, now: UtcTime) -> Result<Measurement> {
         if !super::projection_available(conn, self.table, self.columns)? {
             return Ok(Measurement::Unavailable);
         }
@@ -146,13 +146,12 @@ impl Partition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use rusqlite::types::Value;
 
     const PARTITIONS: [&Partition; 2] = [&STOP_FENCES, &PENDING_CANCELLATIONS];
 
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 22, 9, 0, 0).unwrap()
+    fn now() -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 22, 9, 0, 0).unwrap()
     }
 
     fn fixture() -> Connection {

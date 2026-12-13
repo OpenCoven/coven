@@ -7,10 +7,10 @@
 //! parent restarts the daemon's scheduler inside the run cancellation's lease
 //! and sends the same flat request again, before and after a pass reconciles
 //! it. Both launch through no-op runtimes; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -420,10 +420,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// The run cancellation's adoption key, derived from the owner's.
@@ -498,7 +496,7 @@ impl Request {
         &self,
         conn: &Connection,
         runtime: &dyn crate::api::SessionRuntime,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<CancelExecution, String> {
         match self.scene {
             Scene::Claimed => {
@@ -511,7 +509,7 @@ impl Request {
     }
 
     /// The answer that withdrew the claimed slot at the worker's request time.
-    fn withdrawn(&self, base: DateTime<Utc>) -> Value {
+    fn withdrawn(&self, base: UtcTime) -> Value {
         json!({"occurrenceId": self.target_id, "status": "cancelled", "reason": REASON,
             "cancelledAt": iso(at(base, CANCEL))})
     }
@@ -525,7 +523,7 @@ impl Request {
         &self,
         conn: &Connection,
         status: &str,
-        base: DateTime<Utc>,
+        base: UtcTime,
     ) -> Result<Option<Value>, &'static str> {
         let Some(StoreRun {
             run_id,
@@ -602,11 +600,7 @@ impl StoreRun {
 /// for a running attempt, launches it through a no-op runtime. The owner
 /// principal already exists, as for a daemon that has answered its owner
 /// before. Returns the leadership.
-fn prepared(
-    home: &Path,
-    base: DateTime<Utc>,
-    scene: Scene,
-) -> Result<SchedulerLeadership, &'static str> {
+fn prepared(home: &Path, base: UtcTime, scene: Scene) -> Result<SchedulerLeadership, &'static str> {
     let conn = &crate::store::open_store(&crate::api::store_path(home)).map_err(|_| FAILED)?;
     let claim_at = at(base, CLAIM);
     let definition = RoutineDefinition::from_json(&synthetic_definition()).map_err(|_| INVALID)?;
@@ -1000,7 +994,7 @@ fn reissue(
     conn: &Connection,
     runtime: &CountingRuntime,
     request: &Request,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Answer, &'static str> {
     let before = snapshot(conn)?;
     let execution = request.send(conn, runtime, now).map_err(|_| REFUSED)?;
@@ -1066,7 +1060,7 @@ struct Restarted {
 fn recover(
     home: &Path,
     path: &Path,
-    base: DateTime<Utc>,
+    base: UtcTime,
     scene: Scene,
 ) -> Result<Restarted, &'static str> {
     // One runtime confirms every stop and counts it, with every launch, for

@@ -6,6 +6,7 @@
 //! and wait for a commit acknowledgement, so an accepted output chunk cannot
 //! be overtaken by a following exit event.
 
+use crate::timestamp::UtcTime;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -1001,8 +1002,8 @@ fn record_exit(
                 "failed" => TerminalOutcome::Failed,
                 _ => TerminalOutcome::Ambiguous,
             };
-            let observed_at = crate::timestamp::parse_rfc3339(created_at)
-                .map_or_else(|_| chrono::Utc::now(), |at| at.with_timezone(&chrono::Utc));
+            let observed_at =
+                crate::timestamp::parse_rfc3339(created_at).unwrap_or_else(|_| UtcTime::now());
             crate::automations::terminal_observer::record(
                 conn,
                 session_id,

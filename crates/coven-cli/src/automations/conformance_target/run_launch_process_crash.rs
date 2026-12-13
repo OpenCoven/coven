@@ -2,12 +2,12 @@
 //! occurrence and is killed at a launch boundary, and the parent restarts the
 //! daemon's scheduler over its store. Both launch through no-op runtimes; no
 //! runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -187,10 +187,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks. The launch transaction inserts the session first
@@ -440,12 +438,12 @@ impl crate::api::SessionRuntime for CountingRuntime {
 
 /// A clock frozen at one instant. The passes it drives never sleep.
 struct FixedClock {
-    now: DateTime<Utc>,
+    now: UtcTime,
     system: SystemAutomationClock,
 }
 
 impl AutomationClock for FixedClock {
-    fn now_utc(&self) -> DateTime<Utc> {
+    fn now_utc(&self) -> UtcTime {
         self.now
     }
 
@@ -468,7 +466,7 @@ pub(super) fn pass(
     home: &Path,
     runtime: &CountingRuntime,
     leadership: &SchedulerLeadership,
-    now: DateTime<Utc>,
+    now: UtcTime,
     trigger: &str,
 ) -> Result<(), &'static str> {
     let clock = FixedClock {
@@ -499,7 +497,7 @@ pub(super) fn pass(
 fn acquire_leadership(
     home: &Path,
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<SchedulerLeadership, &'static str> {
     let deadline = Instant::now() + CHILD_GUARD;
     loop {
@@ -517,7 +515,7 @@ fn acquire_leadership(
 pub(super) fn restart(
     home: &Path,
     runtime: &CountingRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<SchedulerLeadership, &'static str> {
     let now_iso = iso(now);
     crate::daemon::recover_orphaned_sessions(home, &now_iso).map_err(|_| REFUSED)?;
@@ -540,7 +538,7 @@ struct Recovery {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Recovery, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Recovery, &'static str> {
     let runtime = CountingRuntime::default();
     let leadership = restart(home, &runtime, at(base, RESTART))?;
     let conn = crate::store::open_store(path).map_err(|_| FAILED)?;

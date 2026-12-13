@@ -41,6 +41,7 @@
 //! slice is separate, so only Claude main sessions are compacted here.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::{
     fs,
     io::{Read, Write},
@@ -48,7 +49,6 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Duration, Local, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -185,7 +185,7 @@ pub struct CompactionReport {
 pub fn tick(
     coven_home: &Path,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CompactionReport> {
     let scopes: Vec<String> = {
         let conn = store::open_store(&store_path(coven_home))?;
@@ -247,7 +247,7 @@ pub fn latest(conn: &Connection, record: &MainSessionRecord) -> Result<Option<Co
     .context("failed to read main-session compaction")
 }
 
-fn timestamp(instant: DateTime<Utc>) -> String {
+fn timestamp(instant: UtcTime) -> String {
     instant.nanos_z()
 }
 
@@ -256,10 +256,9 @@ fn sql_tokens(tokens: u64) -> i64 {
     i64::try_from(tokens).unwrap_or(i64::MAX)
 }
 
-fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    Ok(crate::timestamp::parse_rfc3339(value)
-        .with_context(|| format!("invalid main-session compaction timestamp {value}"))?
-        .with_timezone(&Utc))
+fn parse_timestamp(value: &str) -> Result<UtcTime> {
+    crate::timestamp::parse_rfc3339(value)
+        .with_context(|| format!("invalid main-session compaction timestamp {value}"))
 }
 
 fn request_if_due(
@@ -267,7 +266,7 @@ fn request_if_due(
     conn: &Connection,
     record: &MainSessionRecord,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
     report: &mut CompactionReport,
 ) -> Result<()> {
     let Some(context) = main_session_transcript::measure(conn, record)?.context else {
@@ -311,7 +310,7 @@ fn request_if_due(
             "requested" => return Ok(()),
             "failed" => {
                 let settled = parse_timestamp(previous.settled_at.as_deref().unwrap_or_default())?;
-                if now < settled + Duration::minutes(RETRY_AFTER_MINUTES) {
+                if now < settled + jiff::SignedDuration::from_mins(RETRY_AFTER_MINUTES) {
                     return Ok(());
                 }
             }
@@ -411,7 +410,7 @@ fn settle_open(
     coven_home: &Path,
     conn: &Connection,
     record: &MainSessionRecord,
-    now: DateTime<Utc>,
+    now: UtcTime,
     report: &mut CompactionReport,
 ) -> Result<()> {
     let open = conn
@@ -466,7 +465,8 @@ fn settle_open(
             if !host_running {
                 "the host session ended before the compaction finished".to_owned()
             } else if now
-                >= parse_timestamp(&open.requested_at)? + Duration::minutes(DEADLINE_MINUTES)
+                >= parse_timestamp(&open.requested_at)?
+                    + jiff::SignedDuration::from_mins(DEADLINE_MINUTES)
             {
                 format!("no compaction result within {DEADLINE_MINUTES} minutes")
             } else {
@@ -564,7 +564,7 @@ fn compacted(
     open: &Open,
     boundary: Boundary,
     summary: Option<String>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     let (facts, summary) = match summary {
         Some(summary) => {
@@ -734,8 +734,11 @@ fn clean_fact(fact: &str) -> String {
     bounded(text.trim(), FACT_MAX_BYTES)
 }
 
-fn note_relative_path(now: DateTime<Utc>) -> String {
-    format!("memory/{}.md", now.with_timezone(&Local).format("%Y-%m-%d"))
+fn note_relative_path(now: UtcTime) -> String {
+    format!(
+        "memory/{}.md",
+        crate::timestamp::local_clock(now, "%Y-%m-%d")
+    )
 }
 
 /// Appends `facts` to the familiar's daily note and returns the note's path
@@ -747,7 +750,7 @@ fn append_daily_note(
     familiar: &str,
     compaction_id: &str,
     facts: &[String],
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<String> {
     let workspace = crate::cockpit_sources::familiar_workspace(coven_home, familiar);
     let workspace = workspace
@@ -798,7 +801,7 @@ fn append_daily_note(
     };
     let mut entry = format!(
         "{separator}{marker}\n### Home compaction, {}\n\n",
-        now.with_timezone(&Local).format("%H:%M")
+        crate::timestamp::local_clock(now, "%H:%M")
     );
     for fact in facts {
         entry.push_str("- ");
@@ -811,7 +814,7 @@ fn append_daily_note(
     Ok(relative)
 }
 
-fn fail(conn: &Connection, id: &str, reason: &str, now: DateTime<Utc>) -> Result<()> {
+fn fail(conn: &Connection, id: &str, reason: &str, now: UtcTime) -> Result<()> {
     conn.execute(
         "UPDATE main_session_compactions SET state = 'failed', settled_at = ?2, reason = ?3
          WHERE id = ?1 AND state = 'requested'",
@@ -950,7 +953,7 @@ mod tests {
             boundary_seq
         }
 
-        fn tick(&self, now: DateTime<Utc>) -> CompactionReport {
+        fn tick(&self, now: UtcTime) -> CompactionReport {
             tick(self.home.path(), &self.runtime, now).unwrap()
         }
 
@@ -1005,11 +1008,9 @@ mod tests {
         }
     }
 
-    fn at(minutes: i64) -> DateTime<Utc> {
-        crate::timestamp::parse_rfc3339("2026-10-18T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + Duration::minutes(minutes)
+    fn at(minutes: i64) -> UtcTime {
+        crate::timestamp::parse_rfc3339("2026-10-18T12:00:00Z").unwrap()
+            + jiff::SignedDuration::from_mins(minutes)
     }
 
     #[test]

@@ -3,11 +3,11 @@
 //! parent restarts the daemon's scheduler inside the cancellation's lease and
 //! sends the same request again, before and after a pass reconciles the
 //! cancellation. Both launch through no-op runtimes; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -368,10 +368,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The cancellation reserves the global
@@ -467,11 +465,11 @@ fn request(target: &Target) -> Value {
 
 /// The answer naming the store's run with `status`. A cancellation is
 /// requested, and a confirmed stop settled, at the worker's request time.
-fn payload(target: &Target, status: &str, base: DateTime<Utc>) -> Value {
+fn payload(target: &Target, status: &str, base: UtcTime) -> Value {
     payload_requested_at(target, status, at(base, CANCEL))
 }
 
-fn payload_requested_at(target: &Target, status: &str, requested_at: DateTime<Utc>) -> Value {
+fn payload_requested_at(target: &Target, status: &str, requested_at: UtcTime) -> Value {
     let requested_at = iso(requested_at);
     let mut cancellation = json!({"scope": "run", "reason": REASON,
         "requestedBy": {"principalId": PRINCIPAL}, "requestedAt": requested_at});
@@ -527,7 +525,7 @@ pub(super) fn worker_stops(home: &Path) -> Result<u64, &'static str> {
 
 /// Claims and launches the routine's 09:00 slot under `home`'s scheduler
 /// leadership, through a no-op runtime. Returns the leadership.
-fn launched(home: &Path, base: DateTime<Utc>) -> Result<SchedulerLeadership, &'static str> {
+fn launched(home: &Path, base: UtcTime) -> Result<SchedulerLeadership, &'static str> {
     let conn = &crate::store::open_store(&crate::api::store_path(home)).map_err(|_| FAILED)?;
     let claim_at = at(base, CLAIM);
     let definition = RoutineDefinition::from_json(&synthetic_definition()).map_err(|_| INVALID)?;
@@ -828,7 +826,7 @@ fn reissue(
     conn: &Connection,
     runtime: &CountingRuntime,
     target: &Target,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Answer, &'static str> {
     let before = snapshot(conn)?;
     let execution =
@@ -884,7 +882,7 @@ struct Restarted {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Restarted, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Restarted, &'static str> {
     // One runtime confirms every stop and counts it, with every launch, for
     // the restart, each pass and each re-sent request.
     let runtime = CountingRuntime::default();

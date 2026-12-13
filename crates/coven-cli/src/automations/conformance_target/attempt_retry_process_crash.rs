@@ -2,10 +2,10 @@
 //! scheduled run and is killed while it handles `attempt.retry.v1`, and the
 //! parent restarts the daemon's scheduler and sends the same request again.
 //! Both launch through no-op runtimes; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -207,10 +207,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks. The retry transaction opens attempt 2, returns the
@@ -501,7 +499,7 @@ fn retry(conn: &Connection) -> Result<(Retry, u64), &'static str> {
 
 /// Sends the operator's request again at `now` and classifies the answer
 /// against the attempt 2 the store holds.
-fn reissue(conn: &Connection, run_id: &str, now: DateTime<Utc>) -> Result<Reissue, &'static str> {
+fn reissue(conn: &Connection, run_id: &str, now: UtcTime) -> Result<Reissue, &'static str> {
     let execution = execute_attempt_retry(conn, request(run_id), now).map_err(|_| REFUSED)?;
     let RetryExecution::Success { payload, replayed } = execution else {
         return Ok(Reissue::Mismatched);
@@ -560,7 +558,7 @@ struct Recovery {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Recovery, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Recovery, &'static str> {
     let runtime = CountingRuntime::default();
     let leadership = restart(home, &runtime, at(base, RESTART))?;
     let conn = crate::store::open_store(path).map_err(|_| FAILED)?;

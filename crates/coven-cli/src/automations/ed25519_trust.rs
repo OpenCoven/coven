@@ -15,9 +15,9 @@
 //! Authority adapter performs, and nothing here constructs that mode or
 //! advertises its capability.
 
+use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use ring::signature::{UnparsedPublicKey, ED25519};
 
 use super::contract::authority::{
@@ -68,8 +68,8 @@ pub(crate) struct TrustedKey {
     key_id: String,
     proof_ref: String,
     public_key: [u8; 32],
-    valid_from: DateTime<Utc>,
-    valid_until: Option<DateTime<Utc>>,
+    valid_from: UtcTime,
+    valid_until: Option<UtcTime>,
     producer: Option<ProducerScope>,
     revoked: bool,
 }
@@ -82,8 +82,8 @@ impl TrustedKey {
         key_id: &str,
         proof_ref: &str,
         public_key_der_hex: &str,
-        valid_from: DateTime<Utc>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: UtcTime,
+        valid_until: Option<UtcTime>,
     ) -> Result<Self, TrustedKeyError> {
         let der = decode_lower_hex(public_key_der_hex).ok_or(TrustedKeyError::PublicKeyInvalid)?;
         let public_key = der
@@ -143,7 +143,7 @@ impl TrustedKeys {
         key_id: &str,
         proof_ref: &str,
         producer: (&str, &str),
-        signed_at: DateTime<Utc>,
+        signed_at: UtcTime,
         signed_digest: &str,
         signature: &str,
     ) -> Result<(), KeyRefusal> {
@@ -212,14 +212,12 @@ pub(super) fn authenticate_authority_object(
     producer: &AuthorityProducer,
     decided_at: &AuthorityTimestamp,
 ) -> Result<(), AuthorityProfileError> {
-    let signed_at = crate::timestamp::parse_rfc3339(decided_at.as_str())
-        .map_err(|_| {
-            AuthorityProfileError::new(
-                AuthorityProfileErrorCode::SchemaInvalid,
-                "authority decision timestamp is invalid",
-            )
-        })?
-        .with_timezone(&Utc);
+    let signed_at = crate::timestamp::parse_rfc3339(decided_at.as_str()).map_err(|_| {
+        AuthorityProfileError::new(
+            AuthorityProfileErrorCode::SchemaInvalid,
+            "authority decision timestamp is invalid",
+        )
+    })?;
     keys.authenticate(
         authentication.key_id.as_str(),
         authentication.proof_ref.as_str(),
@@ -258,8 +256,7 @@ impl RuntimeTerminalEvidenceVerifier for Ed25519TerminalEvidenceVerifier<'_> {
         validate_integrity(evidence)?;
         let refuse = RuntimeTerminalEvidenceError::new;
         let signed_at = crate::timestamp::parse_rfc3339(evidence.produced_at.as_str())
-            .map_err(|_| refuse(RuntimeTerminalEvidenceErrorCode::SchemaInvalid))?
-            .with_timezone(&Utc);
+            .map_err(|_| refuse(RuntimeTerminalEvidenceErrorCode::SchemaInvalid))?;
         let authentication = &evidence.authentication;
         self.0
             .authenticate(
@@ -303,7 +300,7 @@ fn decode_lower_hex(value: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Utc};
+    use crate::timestamp::UtcTime;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use serde_json::{json, Value};
 
@@ -331,10 +328,8 @@ mod tests {
         include_str!("../../../../spec/coven-automations/authority/v1/test-vectors.json");
     const RUNTIME_SEED: [u8; 32] = [7; 32];
 
-    fn at(timestamp: &str) -> DateTime<Utc> {
-        crate::timestamp::parse_rfc3339(timestamp)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at(timestamp: &str) -> UtcTime {
+        crate::timestamp::parse_rfc3339(timestamp).unwrap()
     }
 
     fn hex(bytes: &[u8]) -> String {

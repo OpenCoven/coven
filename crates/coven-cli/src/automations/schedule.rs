@@ -5,7 +5,7 @@
 //! The planner in `occurrences.rs` walks this function forward to find the
 //! latest due slot for misfire-latest semantics.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use jiff::tz::AmbiguousOffset;
 
 use super::definition::RoutineTimezone;
@@ -13,7 +13,7 @@ use super::rrule::{parse_rrule, RruleFrequency};
 
 /// Schedules and local date placeholders only need whole seconds. Keep the
 /// original cursor for strict comparisons, including fractional instants.
-pub(super) fn schedule_second(instant: DateTime<Utc>) -> Result<jiff::Timestamp, String> {
+pub(super) fn schedule_second(instant: UtcTime) -> Result<jiff::Timestamp, String> {
     jiff::Timestamp::from_second(instant.timestamp())
         .map_err(|e| format!("instant outside the supported schedule range: {e}"))
 }
@@ -23,8 +23,8 @@ pub(super) fn schedule_second(instant: DateTime<Utc>) -> Result<jiff::Timestamp,
 pub fn next_due(
     rrule_text: &str,
     timezone: &RoutineTimezone,
-    from: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>, String> {
+    from: UtcTime,
+) -> Result<Option<UtcTime>, String> {
     let zone = timezone.zone()?;
     let parsed = parse_rrule(rrule_text)?;
     let window_start = zone.to_datetime(schedule_second(from)?).date();
@@ -50,7 +50,7 @@ pub fn next_due(
                 continue;
             }
             let instant = candidate.earlier().map_err(|e| e.to_string())?;
-            let instant = DateTime::from_timestamp(instant.as_second(), 0)
+            let instant = UtcTime::from_timestamp(instant.as_second(), 0)
                 .ok_or("schedule instant out of range")?;
             if instant > from {
                 return Ok(Some(instant));
@@ -64,11 +64,10 @@ pub fn next_due(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use serde_json::json;
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(y, m, d, h, min, 0).unwrap()
     }
 
     fn timezone(value: &str) -> RoutineTimezone {

@@ -7,10 +7,10 @@
 //! inside the dead stop owner's lease, sends the owner's request, and runs
 //! passes after the lease. Both launch through no-op runtimes; no runtime
 //! process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -451,10 +451,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The cancellation reserves the
@@ -524,7 +522,7 @@ fn request(target: &Target) -> Value {
 
 /// The answer naming the store's run with `status`. A cancellation is
 /// requested, and a confirmed stop settled, at the worker's request time.
-fn payload(target: &Target, status: &str, base: DateTime<Utc>) -> Value {
+fn payload(target: &Target, status: &str, base: UtcTime) -> Value {
     let requested_at = iso(at(base, CANCEL));
     let mut cancellation = json!({"scope": "run", "reason": REASON,
         "requestedBy": {"principalId": PRINCIPAL}, "requestedAt": requested_at});
@@ -934,7 +932,7 @@ fn send(
     conn: &Connection,
     runtime: &CountingRuntime,
     target: &Target,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Answer, &'static str> {
     let state = snapshot_tables(conn, &STATE_TABLES)?;
     let answers = snapshot_tables(conn, &["automation_command_adoptions"])?;
@@ -997,7 +995,7 @@ struct Restarted {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Restarted, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Restarted, &'static str> {
     // One runtime confirms every stop and counts it, with every launch, for
     // the restart, each pass and each request.
     let runtime = CountingRuntime::default();

@@ -366,7 +366,7 @@ fn insert_committed_base_receipt(conn: &rusqlite::Connection) -> anyhow::Result<
     conn.execute("UPDATE automation_event_stream_heads SET next_sequence=?1,updated_at=?2 WHERE stream_kind='run' AND stream_id='doctor-private-run'", rusqlite::params![sequence+1,time])?;
     conn.execute("INSERT INTO automation_events(event_id,stream_kind,stream_id,sequence,recorded_at,recorded_at_millis,observed_at,event_json)
         VALUES(?1,'run','doctor-private-run',?5,?2,?3,?2,?4)",
-        rusqlite::params![event_id,time,chrono::DateTime::parse_from_rfc3339(time)?.timestamp_millis(),serde_json::to_string(&event)?,sequence])?;
+        rusqlite::params![event_id,time,time.parse::<jiff::Timestamp>()?.as_millisecond(),serde_json::to_string(&event)?,sequence])?;
     conn.execute("INSERT INTO automation_receipts(id,run_id,attempt_id,automation_id,automation_revision,occurrence_id,occurrence_fence_generation,attempt_number,outcome,receipt_digest,receipt_json,event_id,produced_at)
         VALUES('doctor-private-receipt','doctor-private-run','doctor-private-attempt','doctor-private-definition',1,'doctor-private-occurrence',1,1,'failed',?1,?2,?3,?4)",
         rusqlite::params![receipt["integrity"]["value"].as_str().unwrap(),serde_json::to_string(&receipt)?,event_id,time])?;

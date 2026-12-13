@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,6 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::DateTime;
 const CLAIM_TTL_SECONDS: u64 = 60 * 60;
 /// Passes allowed through the acquire loop. Each pass either settles the claim
 /// or loses a race to another agent, and a loser only re-runs after the winner
@@ -357,11 +357,11 @@ fn render_claim_status_json(claims: &[Claim], now: u64) -> Result<String> {
 }
 
 /// Render an epoch-seconds timestamp as RFC 3339 UTC (e.g. `2026-01-01T00:00:00Z`).
-/// Falls back to the raw epoch value if it does not fit a chrono timestamp.
+/// Falls back to the raw epoch value if it does not fit the supported timestamp range.
 fn format_epoch_utc(epoch_seconds: u64) -> String {
     i64::try_from(epoch_seconds)
         .ok()
-        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .and_then(|seconds| UtcTime::from_timestamp(seconds, 0))
         .map(|timestamp| timestamp.secs_z())
         .unwrap_or_else(|| epoch_seconds.to_string())
 }

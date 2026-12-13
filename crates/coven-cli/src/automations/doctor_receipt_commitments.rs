@@ -1,5 +1,7 @@
 //! Bounded base receipt commitments; authenticated authority evidence is separate.
 use super::super::contract::types::{AttemptId, EventId, ReceiptId, RunId};
+#[cfg(test)]
+use crate::timestamp::UtcTime;
 use anyhow::Result;
 use rusqlite::{limits::Limit, Connection, ErrorCode, Row};
 use std::collections::BTreeSet;
@@ -409,7 +411,7 @@ mod tests {
     #[test]
     fn doctor_reports_verified_base_commitments_without_claiming_authority_evidence() {
         let (_root, conn) = fixture();
-        let report = crate::automations::doctor::inspect(&conn, chrono::Utc::now()).unwrap();
+        let report = crate::automations::doctor::inspect(&conn, UtcTime::now()).unwrap();
         let value = serde_json::to_value(report).unwrap();
         let delivery = value["observations"]
             .as_array()
@@ -428,7 +430,7 @@ mod tests {
     fn doctor_reports_corruption_without_disclosing_receipt_body() {
         let (_root, conn) = fixture();
         conn.execute_batch("DROP TRIGGER automation_receipts_no_update; UPDATE automation_receipts SET receipt_json=json_set(receipt_json,'$.privacy.notes','PRIVATE_DOCTOR_TAMPER');").unwrap();
-        let report = crate::automations::doctor::inspect(&conn, chrono::Utc::now()).unwrap();
+        let report = crate::automations::doctor::inspect(&conn, UtcTime::now()).unwrap();
         let value = serde_json::to_value(report).unwrap();
         assert!(!value.to_string().contains("PRIVATE_DOCTOR_TAMPER"));
         let delivery = value["observations"]
@@ -451,7 +453,7 @@ mod tests {
     fn report_rejects_forged_commitment_counts_and_gap_claims() {
         use crate::automations::doctor::{Category, Fact, Gap};
         let (_root, conn) = fixture();
-        let base = crate::automations::doctor::inspect(&conn, chrono::Utc::now()).unwrap();
+        let base = crate::automations::doctor::inspect(&conn, UtcTime::now()).unwrap();
         for mutate in [
             (|o: &mut crate::automations::doctor::Observation| {
                 o.facts.insert(Fact::ReceiptCommitmentsChecked, 2);

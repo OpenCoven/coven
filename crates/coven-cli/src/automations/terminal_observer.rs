@@ -27,8 +27,8 @@
 //!   channel that never closed, or any mismatch leaves coverage partial.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -85,7 +85,7 @@ pub(crate) fn record(
     conn: &Connection,
     session_id: &str,
     disposition: TerminalOutcome,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Recorded {
     let binding = match runtime_terminal_evidence::session_binding(conn, session_id) {
         Ok(None) => return Recorded::NotAuthority,
@@ -247,7 +247,7 @@ pub(crate) fn observe(
     key: &RoleSigningKey,
     binding: &AutomationExecutionBinding,
     observation: &TerminalObservation<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RuntimeTerminalEvidence> {
     let now =
         crate::timestamp::truncate_millis(now).context("observation time cannot be represented")?;
@@ -356,9 +356,9 @@ fn digest_bytes(hex: &str) -> Result<[u8; 32]> {
 /// tests seed it.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::timestamp::UtcTime;
     use std::path::Path;
 
-    use chrono::{DateTime, TimeZone, Utc};
     use rusqlite::Connection;
     use serde_json::json;
 
@@ -369,8 +369,8 @@ pub(crate) mod test_support {
     pub(crate) const RUN_ID: &str = "run.daily-notes-1";
 
     /// When the fixture's session ends.
-    pub(crate) fn ended_at() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 9, 3, 12, 30, 0).unwrap()
+    pub(crate) fn ended_at() -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 9, 3, 12, 30, 0).unwrap()
     }
 
     /// Seeds the store under `home`. With `observer_key`, the daemon's
@@ -445,7 +445,7 @@ pub(crate) mod test_support {
                 &conn,
                 home,
                 AuthorityKeyRole::TerminalObserver,
-                Utc.with_ymd_and_hms(2026, 9, 3, 11, 0, 0).unwrap(),
+                UtcTime::from_ymd_hms(2026, 9, 3, 11, 0, 0).unwrap(),
             )
             .unwrap();
         }
@@ -463,11 +463,10 @@ mod tests {
         RuntimeTerminalEvidenceErrorCode,
     };
     use crate::automations::ed25519_trust::Ed25519TerminalEvidenceVerifier;
-    use chrono::TimeZone;
     use rusqlite::Connection;
 
-    fn at(hour: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 4, hour, 0, 0).unwrap()
+    fn at(hour: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 4, hour, 0, 0).unwrap()
     }
 
     #[test]
@@ -525,7 +524,7 @@ mod tests {
             disposition: TerminalOutcome::Succeeded,
             stream: None,
         };
-        let refusal = |role: AuthorityKeyRole, produced: DateTime<Utc>| {
+        let refusal = |role: AuthorityKeyRole, produced: UtcTime| {
             let key = authority_keys::current_signing_key(&conn, temp.path(), role, at(9)).unwrap();
             let evidence = observe(&key, &binding, &observation, produced).unwrap();
             let trusted =

@@ -3,7 +3,7 @@
 //! preview reports is checked against `occurrence.recover.v1` on an
 //! identical copy of the store.
 
-use chrono::TimeZone;
+use crate::timestamp::UtcTime;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -26,13 +26,13 @@ use crate::automations::store::insert_definition;
 const OCCURRENCE: &str = "occurrence.notes-1";
 const STATEMENT: &str = "PRIVATE-STATEMENT";
 
-fn now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 5, 9, 0, 0).unwrap()
+fn now() -> UtcTime {
+    UtcTime::from_ymd_hms(2026, 10, 5, 9, 0, 0).unwrap()
 }
 
 /// A store whose routine `notes` has one running occurrence, dispatched at
 /// `at` with a 30-minute deadline.
-fn dispatched(at: DateTime<Utc>) -> (tempfile::TempDir, Connection, String) {
+fn dispatched(at: UtcTime) -> (tempfile::TempDir, Connection, String) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("store.sqlite");
     crate::store::initialize_store(&path).unwrap();
@@ -122,7 +122,7 @@ const SHAPES: [Shape; 11] = [
 
 /// Builds `shape`'s store and returns it with its run and the instant to
 /// read it at.
-fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, DateTime<Utc>) {
+fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, UtcTime) {
     let unconfirmed = |at| {
         let (temp, conn, run_id) = dispatched(at);
         mark_unconfirmed_stop_for_recovery(&conn, &run_id, "PRIVATE-FAILURE-TEXT", at).unwrap();
@@ -136,7 +136,7 @@ fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, DateTime<Utc
         }
         Shape::UnconfirmedCancellation | Shape::ExpiredStopFence => {
             // Cancellation fences stops on the real clock.
-            let at = Utc::now();
+            let at = UtcTime::now();
             let (temp, conn, run_id) = dispatched(at);
             let CancelExecution::Success { payload, .. } = execute_occurrence_cancel(
                 &conn,
@@ -160,8 +160,8 @@ fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, DateTime<Utc
                             |row| row.get(0),
                         )
                         .unwrap();
-                    crate::timestamp::parse_rfc3339(&expires).unwrap().to_utc()
-                        + chrono::TimeDelta::seconds(1)
+                    crate::timestamp::parse_rfc3339(&expires).unwrap()
+                        + jiff::SignedDuration::from_secs(1)
                 }
                 _ => at,
             };
@@ -183,7 +183,12 @@ fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, DateTime<Utc
         }
         Shape::DeadlinePassed => {
             let (temp, conn, run_id) = unconfirmed(now());
-            (temp, conn, run_id, now() + chrono::TimeDelta::hours(1))
+            (
+                temp,
+                conn,
+                run_id,
+                now() + jiff::SignedDuration::from_hours(1),
+            )
         }
         Shape::RoutinePaused => {
             let (temp, conn, run_id) = unconfirmed(now());
@@ -253,7 +258,7 @@ fn recover_request(key: &str, determination: &str) -> Value {
     })
 }
 
-fn previewed(conn: &Connection, run_id: &str, at: DateTime<Utc>) -> Value {
+fn previewed(conn: &Connection, run_id: &str, at: UtcTime) -> Value {
     match preview(conn, run_id, at).unwrap() {
         Lookup::Found(preview) => preview,
         Lookup::NotFound => panic!("run `{run_id}` was not found"),
@@ -613,7 +618,7 @@ fn observer_rotation_and_new_evidence_cannot_split_a_preview_snapshot() {
     let writer =
         crate::store::open_initialized_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
     let at = ended_at();
-    let rotation = at - chrono::Duration::seconds(1);
+    let rotation = at - jiff::SignedDuration::from_secs(1);
     assert_eq!(
         mark_active_attempts_for_restart_reconciliation(&reader, rotation).unwrap(),
         1

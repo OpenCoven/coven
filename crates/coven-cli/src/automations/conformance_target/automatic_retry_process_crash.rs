@@ -4,11 +4,11 @@
 //! re-claims and relaunches that retry. The parent restarts the daemon's
 //! scheduler over its store, then runs passes after the retry's backoff. Both
 //! launch through no-op runtimes; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -293,10 +293,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The slot's launch commits first. The
@@ -376,7 +374,7 @@ impl crate::api::SessionRuntime for UnavailableOnceRuntime {
 pub(super) fn dispatch(
     conn: &Connection,
     runtime: &UnavailableOnceRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
     fence: &SchedulerFence,
 ) -> Result<DispatchReport, &'static str> {
     dispatch_claimed_occurrences_with_clock_and_cancel_and_scheduler(
@@ -685,7 +683,7 @@ struct Restarted {
 fn recover(
     home: &Path,
     path: &Path,
-    base: DateTime<Utc>,
+    base: UtcTime,
     boundary: Boundary,
 ) -> Result<Restarted, &'static str> {
     // One runtime counts every stop and launch for the restart and each pass.

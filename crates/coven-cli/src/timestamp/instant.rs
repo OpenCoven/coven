@@ -40,7 +40,21 @@ impl std::error::Error for InvalidTimestamp {}
 
 impl UtcTime {
     pub(crate) fn now() -> Self {
-        let now = jiff::Timestamp::now();
+        Self::from_jiff(jiff::Timestamp::now())
+    }
+
+    pub(crate) fn from_system(value: std::time::SystemTime) -> Option<Self> {
+        let nanos = match value.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        };
+        Self::from_timestamp(
+            nanos.div_euclid(i128::from(BILLION)).try_into().ok()?,
+            nanos.rem_euclid(i128::from(BILLION)) as u32,
+        )
+    }
+
+    pub(crate) fn from_jiff(now: jiff::Timestamp) -> Self {
         let nanos = now.subsec_nanosecond();
         Self {
             seconds: now.as_second() - i64::from(nanos < 0),
@@ -59,7 +73,6 @@ impl UtcTime {
         Some(Self { seconds, nanos })
     }
 
-    #[cfg(test)]
     pub(crate) fn from_timestamp_millis(ms: i64) -> Option<Self> {
         Self::from_timestamp(ms.div_euclid(1000), ms.rem_euclid(1000) as u32 * 1_000_000)
     }
@@ -89,7 +102,42 @@ impl UtcTime {
         SignedDuration::new(seconds, self.nanos as i32 - other.nanos as i32)
     }
 
-    fn checked_add(self, delta: SignedDuration) -> Option<Self> {
+    pub(crate) fn timestamp_subsec_nanos(self) -> u32 {
+        self.nanos
+    }
+
+    #[cfg(test)]
+    pub(crate) fn utc_hour(self) -> u32 {
+        (self.seconds.rem_euclid(DAY) / 3600) as u32
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_ymd_hms(
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        second: u32,
+    ) -> Option<Self> {
+        let dt = civil::DateTime::new(
+            year.try_into().ok()?,
+            month.try_into().ok()?,
+            day.try_into().ok()?,
+            hour.try_into().ok()?,
+            minute.try_into().ok()?,
+            second.try_into().ok()?,
+            0,
+        )
+        .ok()?;
+        Self::from_timestamp(dt.duration_since(EPOCH).as_secs(), 0)
+    }
+
+    pub(crate) fn checked_sub(self, delta: SignedDuration) -> Option<Self> {
+        self.checked_add(delta.checked_neg()?)
+    }
+
+    pub(crate) fn checked_add(self, delta: SignedDuration) -> Option<Self> {
         let mut seconds = self.seconds;
         let mut nanos = i64::from(self.nanos) + i64::from(delta.subsec_nanos());
         if self.nanos >= BILLION {
@@ -106,12 +154,17 @@ impl UtcTime {
         )
     }
 
-    fn render(self, precision: usize, z: bool) -> String {
+    pub(super) fn render(self, precision: usize, z: bool) -> String {
+        self.render_at(precision, z, 0)
+    }
+
+    pub(super) fn render_at(self, precision: usize, z: bool, offset: i32) -> String {
+        let seconds = self.seconds + i64::from(offset);
         // Fold extended years by whole Gregorian cycles before asking Jiff
         // for calendar fields. The 400-year shift preserves month and day.
-        let cycles = (self.seconds - YEAR_2000).div_euclid(CYCLE);
+        let cycles = (seconds - YEAR_2000).div_euclid(CYCLE);
         let civil = EPOCH
-            .checked_add(SignedDuration::from_secs(self.seconds - cycles * CYCLE))
+            .checked_add(SignedDuration::from_secs(seconds - cycles * CYCLE))
             .expect("reduced year in 2000..2400");
         let year = i64::from(civil.year()) + cycles * 400;
         let year = if (0..=9999).contains(&year) {
@@ -131,17 +184,30 @@ impl UtcTime {
             let fraction = (self.nanos % BILLION) / 10u32.pow(9 - precision as u32);
             out.push_str(&format!(".{fraction:0precision$}"));
         }
-        out.push_str(if z { "Z" } else { "+00:00" });
+        if z && offset == 0 {
+            out.push('Z');
+        } else {
+            let sign = if offset < 0 { '-' } else { '+' };
+            let minutes = offset.unsigned_abs() / 60;
+            out.push_str(&format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60));
+        }
         out
     }
 
-    fn precision(self) -> usize {
+    pub(super) fn precision(self) -> usize {
         match self.nanos % BILLION {
             0 => 0,
             n if n.is_multiple_of(1_000_000) => 3,
             n if n.is_multiple_of(1_000) => 6,
             _ => 9,
         }
+    }
+}
+
+impl fmt::Display for UtcTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.auto_z();
+        write!(f, "{} UTC", text.trim_end_matches('Z').replace('T', " "))
     }
 }
 
@@ -179,20 +245,8 @@ impl Sub for UtcTime {
 }
 
 impl Rfc3339 for UtcTime {
-    fn millis_z(&self) -> String {
-        self.render(3, true)
-    }
-    fn nanos_z(&self) -> String {
-        self.render(9, true)
-    }
-    fn secs_z(&self) -> String {
-        self.render(0, true)
-    }
-    fn auto_z(&self) -> String {
-        self.render(self.precision(), true)
-    }
-    fn rfc3339_offset(&self) -> String {
-        self.render(self.precision(), false)
+    fn parts(&self) -> (UtcTime, i32) {
+        (*self, 0)
     }
 }
 
@@ -221,7 +275,7 @@ impl<'de> Deserialize<'de> for UtcTime {
 // Serde historically reads a wider grammar, including unpadded components,
 // compact offsets and the UTC designator. Never use that grammar for strict
 // validation. Both paths truncate excess decimal digits after nanoseconds.
-fn parse(input: &str, relaxed: bool) -> Result<(UtcTime, i32), InvalidTimestamp> {
+pub(super) fn parse(input: &str, relaxed: bool) -> Result<(UtcTime, i32), InvalidTimestamp> {
     static WIRE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]",
@@ -290,6 +344,23 @@ fn parse(input: &str, relaxed: bool) -> Result<(UtcTime, i32), InvalidTimestamp>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_time_preserves_the_instant_on_both_sides_of_the_epoch() {
+        use std::time::{Duration, UNIX_EPOCH};
+        for (system, expected) in [
+            (
+                UNIX_EPOCH - Duration::from_nanos(1),
+                "1969-12-31T23:59:59.999999999Z",
+            ),
+            (
+                UNIX_EPOCH + Duration::from_nanos(1),
+                "1970-01-01T00:00:00.000000001Z",
+            ),
+        ] {
+            assert_eq!(UtcTime::from_system(system).unwrap().auto_z(), expected);
+        }
+    }
 
     #[test]
     fn mobile_instants_keep_wire_precision_and_signed_years() {

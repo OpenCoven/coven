@@ -1,5 +1,6 @@
 //! A separate owner-private journal fences issued signatures across database restore.
 use super::*;
+use crate::timestamp::UtcTime;
 use std::{
     fs,
     io::{Read, Write},
@@ -127,7 +128,7 @@ pub(super) fn commit_approval(
     row: &Record,
     approval: &Value,
     bundle: &Value,
-    now: chrono::DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     let pending = &row.response["packet"];
     let (dir, mut state) = live_state(conn, home, pending)?;
@@ -162,7 +163,7 @@ fn signature_kind(kind: &str) -> Result<(&'static str, &'static [u8], &'static s
         _ => Err(mismatch()),
     }
 }
-fn stamp(value: &Value, k: &str) -> Result<chrono::DateTime<Utc>> {
+fn stamp(value: &Value, k: &str) -> Result<UtcTime> {
     Ok(text(value, k)?.parse()?)
 }
 fn verify(conn: &Connection, row: &Record, packet: &Value, kind: &str) -> Result<()> {
@@ -176,7 +177,7 @@ fn verify(conn: &Connection, row: &Record, packet: &Value, kind: &str) -> Result
         || packet["authentication"]["keyId"] != pending["authentication"]["keyId"]
         || packet["authentication"]["proofRef"] != pending["authentication"]["proofRef"]
         || when < stamp(pending, "issuedAt")?
-        || when > Utc::now()
+        || when > UtcTime::now()
         || (kind == "expired" && when < stamp(pending, "expiresAt")?)
         || (kind == "reserved" && when >= stamp(pending, "expiresAt")?)
         || (kind != "reserved" && packet["outcome"] != kind)
@@ -220,7 +221,7 @@ fn sign_decision(
     home: &Path,
     row: &Record,
     kind: &str,
-    now: chrono::DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Value> {
     let pending = &row.response["packet"];
     let (profile, domain, time) = signature_kind(kind)?;
@@ -245,7 +246,7 @@ fn decide(conn: &Connection, home: &Path, key: &str, row: &Record, kind: &str) -
     let packet = if state["decision"].is_object() {
         state["decision"].clone()
     } else {
-        let packet = sign_decision(conn, home, row, kind, Utc::now())?;
+        let packet = sign_decision(conn, home, row, kind, UtcTime::now())?;
         state["decision"] = packet.clone();
         write_state(&dir, &state, false)?;
         packet
@@ -273,7 +274,7 @@ pub(super) fn reserve(
         &packet,
         approval,
         || endpoint.exchange(home, &packet, HostOperation::ProtectedReserve),
-        Utc::now,
+        UtcTime::now,
     )
 }
 
@@ -283,7 +284,7 @@ fn confirm_before_expiry(
     reservation: &Value,
     approval: &Value,
     receive: impl FnOnce() -> Result<Value>,
-    clock: impl FnOnce() -> chrono::DateTime<Utc>,
+    clock: impl FnOnce() -> UtcTime,
 ) -> Result<()> {
     let observed = receive().map_err(|_| ambiguous())?;
     if observed["status"] != "reserved"
@@ -337,8 +338,8 @@ pub(super) fn close(
             conn,
             &row.routine,
             row.revision,
-            Utc::now(),
-            TimeDelta::minutes(5),
+            UtcTime::now(),
+            jiff::SignedDuration::from_mins(5),
         )?
         .map_err(|_| denied())?;
         let d = threads_decisions::recorded(conn, &row.decision_id)?.map_err(|_| denied())?;
@@ -394,7 +395,7 @@ pub(in super::super) fn attach(
     key: &str,
     base: &Value,
     closure: &Value,
-    now: chrono::DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     let mut extension = json!({"profile":RECEIPT,"producerInstance":closure["producerInstance"],"receiptId":base["baseReceipt"]["receiptId"],"receiptDigest":digest(base)?,"closureDigest":digest(closure)?});
     TrustedAuthority::new(conn, home, now).seal(&mut extension, RECEIPT_DOMAIN)?;
@@ -543,10 +544,8 @@ mod tests {
 
     #[test]
     fn delayed_reservation_acknowledgement_cannot_deliver_expired_approval() {
-        let before = "2026-01-02T00:00:00Z"
-            .parse::<chrono::DateTime<Utc>>()
-            .unwrap();
-        let deadline = before + TimeDelta::seconds(5);
+        let before = "2026-01-02T00:00:00Z".parse::<UtcTime>().unwrap();
+        let deadline = before + jiff::SignedDuration::from_secs(5);
         let clock = std::cell::Cell::new(before);
         let packet = json!({"attemptId":"attempt","graphId":"graph","laneId":"lane","stepId":"step","approvalRef":"approval"});
         let mut approval = packet.clone();

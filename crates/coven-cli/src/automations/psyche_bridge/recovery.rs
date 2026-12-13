@@ -2,6 +2,7 @@
 //! A stored preparation alone cannot prove continuity across a restored backup.
 use super::super::authority_keys::AuthorityKeyRecord;
 use super::*;
+use crate::timestamp::UtcTime;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE automation_psyche_admission_v2 (
@@ -50,7 +51,7 @@ pub(super) fn require_original_signer(
     let original = named_record(conn, signer_id(packet)?).map_err(|_| unavailable())?;
     if original.revoked_at.is_some()
         || original.valid_until.is_some()
-        || original.valid_from > Utc::now()
+        || original.valid_from > UtcTime::now()
     {
         return Err(unavailable());
     }
@@ -159,14 +160,14 @@ pub(super) fn deliver_issued<T>(
     let issued = permit["issuedAt"]
         .as_str()
         .context("missing permit time")?
-        .parse::<chrono::DateTime<Utc>>()?;
+        .parse::<UtcTime>()?;
     let until = packet["executionBinding"]["authorization"]["validUntil"]
         .as_str()
         .context("missing grant expiry")?
-        .parse::<chrono::DateTime<Utc>>()?;
-    let now = Utc::now();
+        .parse::<UtcTime>()?;
+    let now = UtcTime::now();
     ensure!(
-        issued <= now && now < issued + TimeDelta::seconds(10) && now < until,
+        issued <= now && now < issued + jiff::SignedDuration::from_secs(10) && now < until,
         "admission expired"
     );
     // Keep process-local knowledge across a lost response or externally restored image.

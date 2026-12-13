@@ -6,8 +6,8 @@
 //! observability surface Cave's UI reads — never a per-harness history file.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::definition::OutputTarget;
@@ -148,7 +148,7 @@ pub const AUTOMATION_ATTEMPTS_SCHEMA_SQL: &str = "
 
 const LOG_ENTRY_MAX_CHARS: usize = 64 * 1024;
 
-fn iso(instant: DateTime<Utc>) -> String {
+fn iso(instant: UtcTime) -> String {
     instant.millis_z()
 }
 
@@ -213,14 +213,14 @@ pub struct RunStart<'a> {
     pub session_id: Option<&'a str>,
     pub familiar_id: Option<&'a str>,
     pub runtime: &'a str,
-    pub timeout_at: DateTime<Utc>,
+    pub timeout_at: UtcTime,
 }
 
 pub fn record_run_start(
     conn: &Connection,
     run_id: &str,
     start: RunStart<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     let (automation_revision, definition_digest, definition_json) =
         definition_pin(conn, start.automation_id, start.occurrence_id)?;
@@ -337,7 +337,7 @@ pub fn record_run_finish(
     conn: &Connection,
     run_id: &str,
     finish: RunFinish,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool> {
     let RunFinish {
         status,
@@ -704,7 +704,7 @@ pub fn record_retry_exhaustion(
     automation_id: &str,
     failure_class: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO automation_retry_state
@@ -726,7 +726,7 @@ pub fn record_retry_exhaustion(
 pub fn clear_retry_quarantine(
     conn: &Connection,
     automation_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool> {
     let changed = conn
         .execute(
@@ -1068,7 +1068,6 @@ pub(crate) fn ensure_runtime_authority_unsupported_failure_class(conn: &Connecti
 mod tests {
     use super::*;
     use crate::store::initialize_store;
-    use chrono::TimeZone;
 
     /// The detail lines of `EXPLAIN QUERY PLAN` for `sql`, binding NULL to
     /// each of its `parameters` placeholders.
@@ -1121,8 +1120,8 @@ mod tests {
         }
     }
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(y, m, d, h, min, 0).unwrap()
     }
 
     fn temp_store() -> (tempfile::TempDir, Connection) {
@@ -1535,7 +1534,7 @@ mod tests {
                 session_id: None,
                 familiar_id: Some("charm"),
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
@@ -1551,7 +1550,7 @@ mod tests {
                 log_json: Some("log line".to_string()),
                 output_commit: Some("committed".to_string()),
             },
-            start + chrono::Duration::minutes(5),
+            start + jiff::SignedDuration::from_mins(5),
         )
         .unwrap();
         assert!(finished);
@@ -1594,7 +1593,7 @@ mod tests {
                 session_id: None,
                 familiar_id: Some("cody"),
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
@@ -1621,7 +1620,7 @@ mod tests {
                 session_id: None,
                 familiar_id: Some("cody"),
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
@@ -1643,7 +1642,7 @@ mod tests {
                 session_id: None,
                 familiar_id: None,
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
@@ -1672,7 +1671,7 @@ mod tests {
                 log_json: None,
                 output_commit: None,
             },
-            start + chrono::Duration::minutes(1),
+            start + jiff::SignedDuration::from_mins(1),
         )
         .unwrap();
         assert!(!again);
@@ -1695,7 +1694,7 @@ mod tests {
                 session_id: None,
                 familiar_id: None,
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
