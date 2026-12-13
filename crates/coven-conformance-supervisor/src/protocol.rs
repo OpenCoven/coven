@@ -305,7 +305,7 @@ mod tests {
             );
         }
         assert_eq!(
-            read_ack(&mut Cursor::new(frame), "invalid"),
+            read_ack(&mut Cursor::new(frame), &"a".repeat(7)),
             Err(Failure::InvalidLaunch)
         );
     }
