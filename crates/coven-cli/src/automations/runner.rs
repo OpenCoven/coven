@@ -26,6 +26,7 @@ use super::contract::events::stream_head;
 use super::contract::runtime_terminal_evidence::{
     RuntimeTerminalEvidence, RuntimeTerminalEvidenceClassification,
     RuntimeTerminalEvidenceErrorCode, RuntimeTerminalEvidenceVerifier,
+    VerifiedRuntimeTerminalEvidence,
 };
 use super::contract::types::TerminalOutcome;
 use super::contract::types::{AutomationReceipt, BackoffPolicy, ExtensionBag, RetryableClass};
@@ -4740,6 +4741,100 @@ fn consume_runtime_terminal_evidence(
 ) -> Result<EvidenceConsumption, String> {
     let occurrence_id = occurrence_id
         .ok_or_else(|| format!("running automation run `{run_id}` has no occurrence"))?;
+    let complete = match read_runtime_authority_evidence(conn, run_id, settlement.evidence)? {
+        EvidenceReading::Held(hold) => return Ok(EvidenceConsumption::Held(hold.reason())),
+        EvidenceReading::Complete(complete) => *complete,
+    };
+    let CompleteEvidence {
+        attempt_id,
+        session_id,
+        familiar_id,
+        verified,
+        binding,
+    } = complete;
+    if !matches!(occurrence_state, Some("claimed" | "running")) {
+        return Ok(EvidenceConsumption::Held(
+            RUNTIME_TERMINAL_EVIDENCE_LATE_REASON,
+        ));
+    }
+    let settled_here = settle_from_runtime_terminal_evidence(
+        conn,
+        TerminalEvidenceSettlement {
+            run_id,
+            occurrence_id,
+            attempt_id: &attempt_id,
+            session_id: &session_id,
+            familiar_id: &familiar_id,
+            exit_code,
+            evidence: &verified.evidence,
+            binding: &binding,
+        },
+        settlement.authority,
+        now,
+    )?;
+    Ok(if settled_here {
+        EvidenceConsumption::Settled(verified.evidence.disposition)
+    } else {
+        EvidenceConsumption::SettledElsewhere
+    })
+}
+
+/// Why a Runtime Authority run's stored terminal evidence does not settle
+/// it, as settlement decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvidenceHold {
+    /// No verifiable evidence is stored for the run's live attempt.
+    Missing,
+    /// Evidence is stored but does not verify.
+    Unverifiable,
+    /// The evidence is partial or ambiguous.
+    Partial,
+    /// The evidence reports unknown observations.
+    Unknown,
+    /// The evidence exceeds the attempt's authorized binding.
+    PolicyViolating,
+    /// The attempt's scoped read commitments do not reconcile.
+    ScopedReadUnreconciled,
+    /// A scoped read was withheld during the run.
+    ScopedReadWithheld,
+}
+
+impl EvidenceHold {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => RUNTIME_TERMINAL_EVIDENCE_REQUIRED_REASON,
+            Self::Unverifiable => RUNTIME_TERMINAL_EVIDENCE_UNVERIFIABLE_REASON,
+            Self::Partial => RUNTIME_TERMINAL_EVIDENCE_PARTIAL_REASON,
+            Self::Unknown => RUNTIME_TERMINAL_EVIDENCE_UNKNOWN_REASON,
+            Self::PolicyViolating => RUNTIME_TERMINAL_EVIDENCE_POLICY_REASON,
+            Self::ScopedReadUnreconciled => SCOPED_READ_UNRECONCILED_REASON,
+            Self::ScopedReadWithheld => SCOPED_READ_WITHHELD_REASON,
+        }
+    }
+}
+
+/// Complete, verified terminal evidence for a Runtime Authority attempt.
+pub(crate) struct CompleteEvidence {
+    attempt_id: String,
+    session_id: String,
+    familiar_id: String,
+    verified: VerifiedRuntimeTerminalEvidence,
+    binding: AutomationExecutionBinding,
+}
+
+/// What settlement finds in a Runtime Authority run's stored evidence.
+pub(crate) enum EvidenceReading {
+    Held(EvidenceHold),
+    Complete(Box<CompleteEvidence>),
+}
+
+/// Reads and verifies `run_id`'s terminal evidence the way settlement does,
+/// and says whether it holds the run or is complete. It only reads.
+pub(crate) fn read_runtime_authority_evidence(
+    conn: &Connection,
+    run_id: &str,
+    verifier: &dyn RuntimeTerminalEvidenceVerifier,
+) -> Result<EvidenceReading, String> {
     let attempt: Option<(String, Option<String>, Option<String>)> = conn
         .query_row(
             "SELECT attempt.id, attempt.session_id, run.familiar_id
@@ -4755,80 +4850,50 @@ fn consume_runtime_terminal_evidence(
         .optional()
         .map_err(|error| format!("failed to read Runtime Authority attempt: {error}"))?;
     let Some((attempt_id, Some(session_id), Some(familiar_id))) = attempt else {
-        return Ok(EvidenceConsumption::Held(
-            RUNTIME_TERMINAL_EVIDENCE_REQUIRED_REASON,
-        ));
+        return Ok(EvidenceReading::Held(EvidenceHold::Missing));
     };
     let verified = match read_verified_runtime_terminal_evidence_with_binding(
         conn,
         RuntimeTerminalEvidenceLookup::AttemptId(&attempt_id),
-        settlement.evidence,
+        verifier,
     ) {
         Ok(Some(verified)) => verified,
-        Ok(None) => {
-            return Ok(EvidenceConsumption::Held(
-                RUNTIME_TERMINAL_EVIDENCE_REQUIRED_REASON,
-            ))
-        }
+        Ok(None) => return Ok(EvidenceReading::Held(EvidenceHold::Missing)),
         Err(error) if error.code() == RuntimeTerminalEvidenceErrorCode::StoreUnavailable => {
             return Err(format!(
                 "failed to read Runtime Authority terminal evidence: {}",
                 error.code().as_str()
             ))
         }
-        Err(_) => {
-            return Ok(EvidenceConsumption::Held(
-                RUNTIME_TERMINAL_EVIDENCE_UNVERIFIABLE_REASON,
-            ))
-        }
+        Err(_) => return Ok(EvidenceReading::Held(EvidenceHold::Unverifiable)),
     };
     let (verified, binding) = verified;
-    let reason = match verified.classification {
+    let hold = match verified.classification {
         RuntimeTerminalEvidenceClassification::ReceiptEligibleComplete => {
             // A scoped read attempt settles only when what the gate
             // authorized and what the channel did reconcile, whatever the
             // evidence says (#1606). This comes before the late check, which
             // the hold itself trips, so a held run keeps saying why.
-            if let Some(reason) = scoped_reads_unsettled(conn, &binding, &attempt_id)? {
-                return Ok(EvidenceConsumption::Held(reason));
+            match scoped_reads_unsettled(conn, &binding, &attempt_id)? {
+                Some(hold) => hold,
+                None => {
+                    return Ok(EvidenceReading::Complete(Box::new(CompleteEvidence {
+                        attempt_id,
+                        session_id,
+                        familiar_id,
+                        verified,
+                        binding,
+                    })))
+                }
             }
-            if !matches!(occurrence_state, Some("claimed" | "running")) {
-                return Ok(EvidenceConsumption::Held(
-                    RUNTIME_TERMINAL_EVIDENCE_LATE_REASON,
-                ));
-            }
-            let settled_here = settle_from_runtime_terminal_evidence(
-                conn,
-                TerminalEvidenceSettlement {
-                    run_id,
-                    occurrence_id,
-                    attempt_id: &attempt_id,
-                    session_id: &session_id,
-                    familiar_id: &familiar_id,
-                    exit_code,
-                    evidence: &verified.evidence,
-                    binding: &binding,
-                },
-                settlement.authority,
-                now,
-            )?;
-            return Ok(if settled_here {
-                EvidenceConsumption::Settled(verified.evidence.disposition)
-            } else {
-                EvidenceConsumption::SettledElsewhere
-            });
         }
         RuntimeTerminalEvidenceClassification::AuthenticatedPartialOrAmbiguous => {
-            RUNTIME_TERMINAL_EVIDENCE_PARTIAL_REASON
+            EvidenceHold::Partial
         }
-        RuntimeTerminalEvidenceClassification::AuthenticatedUnknown => {
-            RUNTIME_TERMINAL_EVIDENCE_UNKNOWN_REASON
-        }
-        RuntimeTerminalEvidenceClassification::PolicyViolating => {
-            RUNTIME_TERMINAL_EVIDENCE_POLICY_REASON
-        }
+        RuntimeTerminalEvidenceClassification::AuthenticatedUnknown => EvidenceHold::Unknown,
+        RuntimeTerminalEvidenceClassification::PolicyViolating => EvidenceHold::PolicyViolating,
     };
-    Ok(EvidenceConsumption::Held(reason))
+    Ok(EvidenceReading::Held(hold))
 }
 
 /// Whether `binding`'s attempt either runs no scoped read service, or its
@@ -4837,7 +4902,7 @@ fn scoped_reads_unsettled(
     conn: &Connection,
     binding: &AutomationExecutionBinding,
     attempt_id: &str,
-) -> Result<Option<&'static str>, String> {
+) -> Result<Option<EvidenceHold>, String> {
     use super::scoped_read_settlement::{reconcile, Discrepancy};
     let scoped = super::runtime_envelope::by_descriptor_digest(
         binding.runtime.descriptor_digest.value.as_str(),
@@ -4848,8 +4913,8 @@ fn scoped_reads_unsettled(
     }
     match reconcile(conn, attempt_id, None) {
         Ok(Ok(_)) => Ok(None),
-        Ok(Err(Discrepancy::OperationWithheld)) => Ok(Some(SCOPED_READ_WITHHELD_REASON)),
-        Ok(Err(_)) => Ok(Some(SCOPED_READ_UNRECONCILED_REASON)),
+        Ok(Err(Discrepancy::OperationWithheld)) => Ok(Some(EvidenceHold::ScopedReadWithheld)),
+        Ok(Err(_)) => Ok(Some(EvidenceHold::ScopedReadUnreconciled)),
         Err(error) => Err(format!(
             "failed to reconcile scoped read commitments: {error:#}"
         )),
@@ -9265,6 +9330,68 @@ mod tests {
                 SettlementReport::default()
             );
             assert_eq!(receipt_count(&conn), 1);
+        }
+    }
+
+    /// The reconcile preview (#1909) names a held Runtime Authority run's
+    /// evidence with settlement's own verdict, refuses every determination as
+    /// the command does, and never claims the run's external effect.
+    #[test]
+    fn the_reconcile_preview_names_settlements_verdict_on_held_runtime_evidence() {
+        use crate::automations::reconcile_preview::{preview_with, Lookup};
+        let cases: [(&str, Option<EvidenceEdit>, &str); 4] = [
+            ("missing", None, "terminal_evidence_missing"),
+            (
+                "partial",
+                Some(|evidence| evidence["sideEffects"]["coverage"] = json!("partial")),
+                "terminal_evidence_partial",
+            ),
+            (
+                "unknown",
+                Some(|evidence| {
+                    evidence["result"] =
+                        json!({ "state": "unknown", "reasonCode": "runtime_result_unavailable" });
+                }),
+                "terminal_evidence_unknown",
+            ),
+            (
+                "violating",
+                Some(|evidence| {
+                    evidence["exercisedCapabilities"]["values"] =
+                        json!(["analysis.read", "artifact.write", "network.publish"]);
+                }),
+                "terminal_evidence_policy_violating",
+            ),
+        ];
+        for (name, edit, finding) in cases {
+            let (_temp, conn) = temp_store();
+            let run = launched_authority_run(&conn, &format!("authority-preview-{name}"));
+            if let Some(edit) = edit {
+                store_evidence(&conn, &run, edit);
+            }
+            let terminal_at = end_authority_session(&conn, &run);
+            settle_finished_runs_with(&conn, terminal_at, Some(VECTOR_SETTLEMENT)).unwrap();
+            assert_eq!(
+                authority_lifecycle(&conn, &run.run_id).0,
+                "recovery_required",
+                "{name}"
+            );
+            let Lookup::Found(preview) =
+                preview_with(&conn, &run.run_id, &VectorAuthority, terminal_at).unwrap()
+            else {
+                panic!("{name}: the run was not found");
+            };
+            assert_eq!(preview["held"], true, "{name}");
+            assert_eq!(preview["findings"][0], "authority_bound", "{name}");
+            assert_eq!(preview["findings"][1], finding, "{name}");
+            assert_eq!(preview["externalEffect"], "undetermined", "{name}");
+            for entry in preview["determinations"].as_array().unwrap() {
+                assert_eq!(entry["accepted"], false, "{name}: {entry}");
+                assert_eq!(
+                    entry["refusalCode"], "AUTHORITY_REQUIRED",
+                    "{name}: {entry}"
+                );
+            }
         }
     }
 

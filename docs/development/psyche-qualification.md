@@ -83,11 +83,7 @@ python3 scripts/qualify-psyche-retention.py \
   refused, with nothing reserved, until the installed Psyche sets
   `allowRetentionReport`. Then there is one host entry, and the same result and
   receipt after a daemon restart and after the opt-in is withdrawn.
-- `mission`: an owner-submitted retention mission. It is refused until the
-  daemon advertises the envelope (`COVEN_EXPERIMENTAL_RETENTION_MISSIONS=1`).
-  Then there is one occurrence, one attempt and one host entry, read back
-  through `coven.automations.psyche.inspectMissionAttempt.v1` by its owner
-  only.
+- The `mission` journey submits a retention mission as the owner. The daemon refuses it until it advertises the envelope (`COVEN_EXPERIMENTAL_RETENTION_MISSIONS=1`). Once enabled, the mission has one occurrence, one attempt and one host entry. Only the owner can read that attempt through `coven.automations.psyche.inspectMissionAttempt.v1`. When the retained receipt matches Psyche’s result but Psyche has yet to verify it, inspection returns HTTP 422 `ILLEGAL_TRANSITION`. The test repeats the refusal after restart, verifies the receipt explicitly and confirms the same verified report across another restart. Inspection never delivers the receipt or repeats the dispatch. A wrong owner or attempt receives HTTP 404 in both states.
 
 ## The mismatch routes
 

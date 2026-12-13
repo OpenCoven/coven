@@ -121,6 +121,10 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
         (vec!["occurrence", "occurrence-1", "--json"], "occurrence"),
         (vec!["run", "run-1", "--json"], "run"),
         (vec!["attempts", "run-1", "--json"], "attempts"),
+        (
+            vec!["reconcile", "run-1", "--dry-run", "--json"],
+            "reconcile",
+        ),
         (vec!["explain", "inspection", "--json"], "explanation"),
         (
             vec![
@@ -158,6 +162,18 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
         }
         if key == "attempts" {
             assert_eq!(body[key][0]["state"], "failed");
+        }
+        if key == "reconcile" {
+            let preview = &body[key];
+            assert_eq!(preview["runId"], "run-1");
+            assert_eq!(preview["runStatus"], "failed");
+            assert_eq!(preview["held"], false);
+            assert_eq!(preview["findings"], json!([]));
+            assert!(preview["determinations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| entry["accepted"] == false));
         }
         if key == "preview" {
             // Paused: listed once, with no slot the planner would plan.
@@ -302,6 +318,7 @@ fn inspection_refuses_unavailable_daemon_without_creating_home() {
         vec!["occurrence", "occurrence-1", "--json"],
         vec!["run", "run-1", "--json"],
         vec!["attempts", "run-1", "--json"],
+        vec!["reconcile", "run-1", "--dry-run", "--json"],
         vec!["explain", "routine-1", "--json"],
         vec![
             "schedule",
