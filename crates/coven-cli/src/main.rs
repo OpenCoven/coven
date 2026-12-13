@@ -3161,6 +3161,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
+fn redact_session_id(session_id: &str) -> String {
+    let mut chars = session_id.chars();
+    let prefix: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     let store_path = coven_store_path()?;
     let conn = store::open_store(&store_path)?;
@@ -3216,7 +3226,10 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     for hit in &hits {
         println!(
             "{}  {}  [{}]  {}",
-            hit.created_at, hit.session_id, hit.kind, hit.snippet
+            hit.created_at,
+            redact_session_id(&hit.session_id),
+            hit.kind,
+            hit.snippet
         );
     }
     Ok(())
