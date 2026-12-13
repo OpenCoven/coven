@@ -1,9 +1,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use crate::timestamp::UtcTime;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -165,7 +165,7 @@ impl MobileAuthenticator {
         path_and_query: &str,
         body: &[u8],
         auth: &MobileRequestAuth,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<VerifiedMobileDevice, MobileAuthError> {
         self.verify_with_assurance(
             method,
@@ -184,7 +184,7 @@ impl MobileAuthenticator {
         body: &[u8],
         auth: &MobileRequestAuth,
         assurance: AssuranceProofInput,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<VerifiedMobileDevice, MobileAuthError> {
         self.registry
             .reload()
@@ -253,7 +253,7 @@ impl MobileAuthenticator {
     pub fn issue_assurance_challenge(
         &self,
         verified: &VerifiedMobileDevice,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge, MobileAuthError> {
         self.registry
             .reload()
@@ -289,13 +289,13 @@ impl MobileAuthenticator {
         &self,
         verified: &VerifiedMobileDevice,
     ) -> Result<(), MobileAuthError> {
-        self.ensure_still_active_at(verified, Utc::now())
+        self.ensure_still_active_at(verified, UtcTime::now())
     }
 
     pub fn ensure_still_active_at(
         &self,
         verified: &VerifiedMobileDevice,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(), MobileAuthError> {
         self.registry
             .reload()
@@ -342,7 +342,7 @@ impl MobileAuthenticator {
         authorization: &DeviceAuthorizationRecord,
         canonical_request: &[u8],
         proof: &PresentedAssuranceProof,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(AssuranceLevel, VerifiedAssurance), AssuranceError> {
         let key = self
             .registry
@@ -476,7 +476,7 @@ mod tests {
     };
     use super::super::grant::DeviceGrant;
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
     use std::sync::Barrier;
@@ -491,7 +491,7 @@ mod tests {
             id: Uuid::from_u128(1),
             display_name: "Synthetic phone".to_owned(),
             public_key_x963: vector["publicKeyX963"].as_str().unwrap().to_owned(),
-            paired_at: Utc::now(),
+            paired_at: UtcTime::now(),
             revoked_at: None,
             suspended_at: None,
             scopes: vec![DeviceScope::MemoryRead],
@@ -554,7 +554,7 @@ mod tests {
             let (_temp, authenticator) = authenticator();
             let id = Uuid::new_v4();
             authenticator.registry.register(test_device(id)).unwrap();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let timestamp = now.timestamp() + skew;
             let nonce = URL_SAFE_NO_PAD.encode([7; 32]);
             let digest = URL_SAFE_NO_PAD.encode(Sha256::digest([]));
@@ -574,7 +574,7 @@ mod tests {
                 .verify("GET", "/api/v1/mobile/device", &[], &request, now)
                 .is_ok());
             let last_valid =
-                DateTime::from_timestamp(timestamp + MOBILE_REQUEST_WINDOW_SECONDS, 0).unwrap();
+                UtcTime::from_timestamp(timestamp + MOBILE_REQUEST_WINDOW_SECONDS, 0).unwrap();
             assert_eq!(
                 authenticator
                     .verify("GET", "/api/v1/mobile/device", &[], &request, last_valid)
@@ -589,7 +589,7 @@ mod tests {
                         "/api/v1/mobile/device",
                         &[],
                         &request,
-                        last_valid + Duration::seconds(1)
+                        last_valid + SignedDuration::from_secs(1)
                     )
                     .err(),
                 Some(MobileAuthError::RequestExpired),
@@ -603,8 +603,8 @@ mod tests {
         let (_temp, authenticator) = authenticator();
         let id = Uuid::new_v4();
         authenticator.registry.register(test_device(id)).unwrap();
-        let now = Utc::now();
-        let signed = |at: DateTime<Utc>, marker: u8| {
+        let now = UtcTime::now();
+        let signed = |at: UtcTime, marker: u8| {
             let nonce = URL_SAFE_NO_PAD.encode([marker; 32]);
             let digest = URL_SAFE_NO_PAD.encode(Sha256::digest([]));
             let canonical = canonical_request(
@@ -629,7 +629,7 @@ mod tests {
         assert!(authenticator
             .verify("GET", "/api/v1/mobile/device", &[], &original, now)
             .is_ok());
-        let later = now + Duration::seconds(MOBILE_REQUEST_WINDOW_SECONDS + 1);
+        let later = now + SignedDuration::from_secs(MOBILE_REQUEST_WINDOW_SECONDS + 1);
         let fresh = signed(later, 8);
         assert!(authenticator
             .verify("GET", "/api/v1/mobile/device", &[], &fresh, later)
@@ -749,7 +749,7 @@ mod tests {
         };
         authenticator
             .registry
-            .revoke(device_id, Utc::now() + Duration::seconds(1))
+            .revoke(device_id, UtcTime::now() + SignedDuration::from_secs(1))
             .unwrap();
         assert_eq!(
             authenticator.ensure_still_active(&verified),
@@ -787,7 +787,7 @@ mod tests {
         assert_eq!(authenticator.ensure_still_active(&verified), Ok(()));
         authenticator
             .registry
-            .suspend(device_id, Utc::now() + Duration::seconds(1))
+            .suspend(device_id, UtcTime::now() + SignedDuration::from_secs(1))
             .unwrap();
         assert_eq!(
             authenticator.ensure_still_active(&verified),
@@ -816,7 +816,7 @@ mod tests {
 
         authenticator
             .registry
-            .suspend(device_id, Utc::now())
+            .suspend(device_id, UtcTime::now())
             .unwrap();
         let during = authenticator
             .registry
@@ -862,7 +862,7 @@ mod tests {
         let record = test_device(device_id);
         // The default fixture grant never expires, so give this one a real
         // window -- otherwise the assertion below passes for the wrong reason.
-        let issued_at = Utc::now();
+        let issued_at = UtcTime::now();
         let mut grant = super::super::grant::DeviceGrant::for_device(
             record.id,
             &record.public_key_x963,
@@ -870,7 +870,7 @@ mod tests {
             issued_at,
         )
         .unwrap();
-        grant.expires_at = Some(issued_at + Duration::days(30));
+        grant.expires_at = Some(issued_at + SignedDuration::from_hours(30 * 24));
         authenticator
             .registry
             .register_with_grant(record, grant)
@@ -892,12 +892,12 @@ mod tests {
             verified_assurance: None,
             assurance_challenge_request: false,
         };
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert_eq!(authenticator.ensure_still_active_at(&verified, now), Ok(()));
         authenticator.registry.suspend(device_id, now).unwrap();
         authenticator.registry.resume(device_id).unwrap();
         // Past the grant's own expiry, which resuming must not move.
-        let long_after = now + Duration::days(31);
+        let long_after = now + SignedDuration::from_hours(31 * 24);
         assert!(
             authenticator
                 .ensure_still_active_at(&verified, long_after)
@@ -918,11 +918,11 @@ mod tests {
             .unwrap();
         authenticator
             .registry
-            .revoke(device_id, Utc::now())
+            .revoke(device_id, UtcTime::now())
             .unwrap();
         assert!(authenticator
             .registry
-            .suspend(device_id, Utc::now())
+            .suspend(device_id, UtcTime::now())
             .is_err());
         assert!(authenticator.registry.resume(device_id).is_err());
     }
@@ -1182,7 +1182,7 @@ mod tests {
                 harness.grant.restrictions.clone(),
                 harness.grant.minimum_assurance,
                 harness.now,
-                harness.now + Duration::days(30),
+                harness.now + SignedDuration::from_hours(30 * 24),
             )
             .unwrap();
         harness
@@ -1219,7 +1219,7 @@ mod tests {
             display_name: "Synthetic phone".to_owned(),
             public_key_x963: URL_SAFE_NO_PAD
                 .encode(signing_key.public_key().to_sec1_point(false).as_bytes()),
-            paired_at: Utc::now(),
+            paired_at: UtcTime::now(),
             revoked_at: None,
             suspended_at: None,
             scopes: vec![DeviceScope::MemoryRead],
@@ -1235,7 +1235,7 @@ mod tests {
         authorization_key_id: String,
         authorization_key_epoch: u64,
         grant: DeviceGrant,
-        now: DateTime<Utc>,
+        now: UtcTime,
     }
 
     impl StepUpHarness {
@@ -1246,7 +1246,7 @@ mod tests {
                 super::super::assurance::AssuranceChallengeStore::load(temp.path()).unwrap();
             let authenticator = MobileAuthenticator::with_assurance(registry, challenges);
             let device_id = Uuid::from_u128(1);
-            let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+            let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
             let possession_key = SigningKey::from_slice(&[1; 32]).unwrap();
             let authorization_key = SigningKey::from_slice(&[2; 32]).unwrap();
             let public_key_x963 = URL_SAFE_NO_PAD.encode(
@@ -1342,7 +1342,7 @@ mod tests {
         fn proof(
             &self,
             challenge: [u8; 32],
-            challenge_expires_at: DateTime<Utc>,
+            challenge_expires_at: UtcTime,
             canonical_request: &[u8],
         ) -> PresentedAssuranceProof {
             let issued_at = self.now;

@@ -6,9 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -99,8 +99,8 @@ pub struct PolicyProposal {
     pub previous_digest: Option<String>,
     pub policy: IntroductionPolicy,
     pub nonce: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 pub enum PolicyApproval {
@@ -121,7 +121,7 @@ pub struct InstalledPolicy {
     pub owner_root_key: String,
     pub root_generation: String,
     pub policy: IntroductionPolicy,
-    pub committed_at: DateTime<Utc>,
+    pub committed_at: UtcTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,9 +161,9 @@ struct StoredOwnerPolicy {
     digest: String,
     policy: PolicyDocument,
     approval: StoredApproval,
-    committed_at: DateTime<Utc>,
+    committed_at: UtcTime,
     transition_id: Uuid,
-    audited_at: Option<DateTime<Utc>>,
+    audited_at: Option<UtcTime>,
 }
 
 #[derive(Serialize)]
@@ -462,7 +462,7 @@ impl OwnerPolicyStore {
         owner_root_key: &str,
         proposal: &PolicyProposal,
         root_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<InstalledPolicy> {
         self.audited(now, MobileAuditEvent::IntroductionPolicyRejected, || {
             let _lock = PolicyStoreLock::acquire(self.lock_dir()?)?;
@@ -498,7 +498,7 @@ impl OwnerPolicyStore {
     pub fn issue_replacement_challenge(
         &self,
         device_id: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge> {
         let current = self
             .read()?
@@ -529,7 +529,7 @@ impl OwnerPolicyStore {
         &self,
         proposal: &PolicyProposal,
         approval: &PolicyApproval,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<InstalledPolicy> {
         self.audited(now, MobileAuditEvent::IntroductionPolicyRejected, || {
             let _lock = PolicyStoreLock::acquire(self.lock_dir()?)?;
@@ -608,7 +608,7 @@ impl OwnerPolicyStore {
         proposal: &PolicyProposal,
         previous_signature: &str,
         new_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<InstalledPolicy> {
         self.audited(now, MobileAuditEvent::OwnerRootRotationRejected, || {
             let _lock = PolicyStoreLock::acquire(self.lock_dir()?)?;
@@ -655,7 +655,7 @@ impl OwnerPolicyStore {
 
     /// Re-delivers an audit record for a committed transition. It never
     /// re-applies or re-authorizes a policy change.
-    pub fn reconcile_audit(&self, now: DateTime<Utc>) -> Result<bool> {
+    pub fn reconcile_audit(&self, now: UtcTime) -> Result<bool> {
         let _lock = PolicyStoreLock::acquire(self.lock_dir()?)?;
         let Some(stored) = self.read()? else {
             return Ok(false);
@@ -674,7 +674,7 @@ impl OwnerPolicyStore {
         action: &DeviceActionIntent,
         possession_signature: &str,
         step_up: &PresentedAssuranceProof,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<StoredApproval> {
         if previous
             .eligible_introducers
@@ -702,7 +702,9 @@ impl OwnerPolicyStore {
             )?;
             if step_up.issued_at < action.issued_at
                 || now - step_up.issued_at
-                    > chrono::Duration::seconds(i64::from(previous.maximum_step_up_age_seconds))
+                    > jiff::SignedDuration::from_secs(i64::from(
+                        previous.maximum_step_up_age_seconds,
+                    ))
             {
                 bail!("policy approval step-up is not fresh");
             }
@@ -796,7 +798,7 @@ impl OwnerPolicyStore {
         proposal: &PolicyProposal,
         digest: String,
         approval: StoredApproval,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<StoredOwnerPolicy> {
         let operation = match &approval {
             StoredApproval::RootRotation { .. } => ROTATE_OPERATION,
@@ -824,7 +826,7 @@ impl OwnerPolicyStore {
     /// audited, and success is returned only after audit delivery.
     fn audited(
         &self,
-        now: DateTime<Utc>,
+        now: UtcTime,
         rejected: MobileAuditEvent,
         commit: impl FnOnce() -> Result<StoredOwnerPolicy>,
     ) -> Result<InstalledPolicy> {
@@ -849,7 +851,7 @@ impl OwnerPolicyStore {
     fn deliver_audit(
         &self,
         mut stored: StoredOwnerPolicy,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<InstalledPolicy> {
         let event = match (&stored.approval, stored.revision) {
             (StoredApproval::RootRotation { .. }, _) => MobileAuditEvent::OwnerRootRotated,
@@ -997,10 +999,10 @@ fn installed(stored: StoredOwnerPolicy) -> InstalledPolicy {
     }
 }
 
-fn validate_window(action: &DeviceActionIntent, now: DateTime<Utc>) -> Result<()> {
+fn validate_window(action: &DeviceActionIntent, now: UtcTime) -> Result<()> {
     let lifetime = action.expires_at - action.issued_at;
-    if lifetime <= chrono::Duration::zero()
-        || lifetime > chrono::Duration::seconds(MAX_POLICY_ACTION_SECONDS)
+    if lifetime <= jiff::SignedDuration::ZERO
+        || lifetime > jiff::SignedDuration::from_secs(MAX_POLICY_ACTION_SECONDS)
         || action.issued_at > now
         || now >= action.expires_at
     {

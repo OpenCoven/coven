@@ -8,10 +8,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::Serialize;
@@ -44,7 +44,7 @@ const MOBILE_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HEADER_LINE_BYTES: usize = 4 * 1024;
 const MAX_HEADER_COUNT: usize = 32;
 const MAX_INFLIGHT_CONNECTIONS: usize = 32;
-const PAIRING_LIFETIME: chrono::Duration = chrono::Duration::minutes(5);
+const PAIRING_LIFETIME: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 
 static ACTIVE_GATEWAY: LazyLock<Mutex<Option<Weak<MobileGatewayState>>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -277,10 +277,8 @@ fn bounded(value: String, max_bytes: usize, field: &str) -> Result<String> {
     Ok(value)
 }
 
-fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    crate::timestamp::parse_rfc3339(value)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .context("invalid mobile timestamp in domain response")
+fn parse_timestamp(value: &str) -> Result<UtcTime> {
+    UtcTime::parse_wire(value).context("invalid mobile timestamp in domain response")
 }
 
 fn verification_state(value: &str) -> Result<MobileVerificationState> {
@@ -545,7 +543,7 @@ fn start_mobile_gateway_with_config_inner(
             let _storage_scope = state.storage_runtime.enter();
             let _ = append_event(
                 &thread_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::GatewayStarted,
                 None,
             );
@@ -608,7 +606,7 @@ fn start_mobile_gateway_with_config_inner(
             }
             let _ = append_event(
                 &thread_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::GatewayStopped,
                 None,
             );
@@ -838,13 +836,13 @@ fn handle_pairing_enrollment(
     };
     match state
         .pairing
-        .enroll_by_nonce(nonce, parsed, state.host_fingerprint, Utc::now())
+        .enroll_by_nonce(nonce, parsed, state.host_fingerprint, UtcTime::now())
     {
         Ok(enrolled) => success_response(202, enrolled),
         Err(error) => {
             let _ = append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::PairingRejected,
                 None,
             );
@@ -872,7 +870,7 @@ fn handle_pairing_confirmation(
     };
     match state
         .pairing
-        .confirm_device(id, &confirmation.phrase, Utc::now())
+        .confirm_device(id, &confirmation.phrase, UtcTime::now())
     {
         Ok(PairingProgress::Pending) => {
             error_response(409, MobileErrorCode::PairingConfirmationRequired)
@@ -884,7 +882,7 @@ fn handle_pairing_confirmation(
             if !replayed {
                 let _ = append_event(
                     &state.coven_home,
-                    Utc::now(),
+                    UtcTime::now(),
                     MobileAuditEvent::PairingCompleted,
                     Some(device.id),
                 );
@@ -895,7 +893,7 @@ fn handle_pairing_confirmation(
         Err(error) => {
             let _ = append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::PairingRejected,
                 None,
             );
@@ -983,7 +981,7 @@ fn handle_transport_message_with_generation(
     encoded: &[u8],
 ) -> Result<(MobileHttpResponse, bool)> {
     let _storage_scope = state.storage_runtime.enter();
-    super::transport::authority::check_current(&state.registry, pairing, direct, Utc::now())?;
+    super::transport::authority::check_current(&state.registry, pairing, direct, UtcTime::now())?;
     let mut reader = BufReader::new(std::io::Cursor::new(encoded));
     let request = read_mobile_request_buffered(&mut reader)?;
     if !reader.fill_buf()?.is_empty() {
@@ -1051,7 +1049,12 @@ fn handle_transport_message_with_generation(
     // Device deletion already revokes the channel's identity. Return its signed-
     // request result once; the scheduler must close that channel afterward.
     if route != MobileRoute::DeviceDelete {
-        super::transport::authority::check_current(&state.registry, pairing, direct, Utc::now())?;
+        super::transport::authority::check_current(
+            &state.registry,
+            pairing,
+            direct,
+            UtcTime::now(),
+        )?;
         if !direct_control {
             super::transport::storage::v2::check_channel(
                 &state.coven_home,
@@ -1117,7 +1120,7 @@ fn handle_protected_route(
         Err(error) => {
             let _ = append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::AuthenticationRejected,
                 None,
             );
@@ -1131,7 +1134,7 @@ fn handle_protected_route(
         &request.body,
         &auth,
         assurance,
-        Utc::now(),
+        UtcTime::now(),
     ) {
         Ok(verified) => verified,
         Err(error) => {
@@ -1140,7 +1143,12 @@ fn handle_protected_route(
                 MobileAuthError::AssuranceRequired => MobileAuditEvent::StepUpRejected,
                 _ => MobileAuditEvent::AuthenticationRejected,
             };
-            let _ = append_event(&state.coven_home, Utc::now(), event, Some(auth.device_id));
+            let _ = append_event(
+                &state.coven_home,
+                UtcTime::now(),
+                event,
+                Some(auth.device_id),
+            );
             return auth_error_response(error);
         }
     };
@@ -1161,7 +1169,7 @@ fn handle_protected_route(
         AssuranceAttempt::Rejected => {
             let _ = append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::StepUpRejected,
                 Some(verified.device_id),
             );
@@ -1169,7 +1177,7 @@ fn handle_protected_route(
         AssuranceAttempt::Verified => {
             let _ = append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::StepUpVerified,
                 Some(verified.device_id),
             );
@@ -1194,7 +1202,7 @@ fn handle_protected_route(
         MobileRoute::AssuranceChallenge => {
             match state
                 .authenticator
-                .issue_assurance_challenge(&verified, Utc::now())
+                .issue_assurance_challenge(&verified, UtcTime::now())
             {
                 Ok(challenge) => json_value(MobileAssuranceChallenge {
                     challenge: URL_SAFE_NO_PAD.encode(challenge.challenge),
@@ -1247,7 +1255,7 @@ fn handle_protected_route(
                                 &state.registry,
                                 &pairing,
                                 false,
-                                Utc::now(),
+                                UtcTime::now(),
                             )
                             .is_ok();
                             if let Some(config) = storage::RelayConfig::load(&state.coven_home)?
@@ -1308,7 +1316,7 @@ fn handle_protected_route(
                     &state.registry,
                     &material.pairing,
                     false,
-                    Utc::now(),
+                    UtcTime::now(),
                 )
                 .is_ok();
                 if let Some(config) =
@@ -1340,14 +1348,14 @@ fn handle_protected_route(
         MobileRoute::DeviceDelete => {
             if state
                 .registry
-                .revoke(verified.device_id, Utc::now())
+                .revoke(verified.device_id, UtcTime::now())
                 .is_err()
             {
                 return error_response(503, MobileErrorCode::DaemonUnavailable);
             }
             let _ = append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::DeviceRevoked,
                 Some(verified.device_id),
             );
@@ -1357,7 +1365,7 @@ fn handle_protected_route(
         // with its own step-up, when the approval is submitted.
         MobileRoute::Introductions => state
             .introductions
-            .pending_for(verified.device_id, Utc::now())
+            .pending_for(verified.device_id, UtcTime::now())
             .and_then(json_value),
         MobileRoute::IntroductionApproval => {
             let id = path
@@ -1371,7 +1379,7 @@ fn handle_protected_route(
             };
             match state
                 .introductions
-                .approve(id, verified.device_id, approval, Utc::now())
+                .approve(id, verified.device_id, approval, UtcTime::now())
             {
                 Ok(status) => json_value(status),
                 Err(_) => return error_response(409, MobileErrorCode::AssuranceRequired),
@@ -1412,7 +1420,7 @@ fn memory_detail_error_response(error: &anyhow::Error) -> MobileHttpResponse {
 struct LocalPairingInvitation {
     id: Uuid,
     terminal_output: String,
-    expires_at: DateTime<Utc>,
+    expires_at: UtcTime,
 }
 
 #[derive(Serialize)]
@@ -1578,14 +1586,14 @@ fn handle_local_control_inner(
                 .context("private mobile listener is not running")?;
             let invitation = state
                 .pairing
-                .begin_pairing(rand::random(), Utc::now() + PAIRING_LIFETIME)?;
+                .begin_pairing(rand::random(), UtcTime::now() + PAIRING_LIFETIME)?;
             let url =
                 super::pairing::build_pairing_url(&invitation, endpoint, state.host_fingerprint)?;
             let terminal_output =
                 super::pairing::render_pairing_invitation(&url, invitation.expires_at)?;
             append_event(
                 &state.coven_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::PairingCreated,
                 None,
             )?;
@@ -1623,7 +1631,7 @@ fn handle_local_control_inner(
         let state = active_gateway()?;
         match (method, action) {
             ("POST", "status") => {
-                let status = state.pairing.status(id, Utc::now())?;
+                let status = state.pairing.status(id, UtcTime::now())?;
                 crate::api::json_response(
                     200,
                     &LocalPairingStatus {
@@ -1635,11 +1643,11 @@ fn handle_local_control_inner(
             ("POST", "cancel") => {
                 let _audit_guard = super::store_lock::process(&PAIRING_CANCELLATION_AUDIT_LOCK)
                     .context("pairing cancellation audit lock unavailable")?;
-                let cancellation = state.pairing.cancel(id, Utc::now())?;
+                let cancellation = state.pairing.cancel(id, UtcTime::now())?;
                 if cancellation.audit_required() {
                     append_event(
                         &state.coven_home,
-                        Utc::now(),
+                        UtcTime::now(),
                         MobileAuditEvent::PairingCancelled,
                         None,
                     )?;
@@ -1658,13 +1666,13 @@ fn handle_local_control_inner(
                     serde_json::from_str(body.context("pairing confirmation omitted body")?)?;
                 match state
                     .pairing
-                    .confirm_host(id, &confirmation.phrase, Utc::now())?
+                    .confirm_host(id, &confirmation.phrase, UtcTime::now())?
                 {
                     PairingProgress::Complete { device, replayed } => {
                         if !replayed {
                             append_event(
                                 &state.coven_home,
-                                Utc::now(),
+                                UtcTime::now(),
                                 MobileAuditEvent::PairingCompleted,
                                 Some(device.id),
                             )?;
@@ -1696,7 +1704,7 @@ fn handle_local_introduction(
         return crate::api::api_error(405, "method_not_allowed", "Method not allowed.", None);
     }
     let state = active_gateway()?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     if path == ROOT {
         let envelope: IntroductionEnvelope =
             match serde_json::from_str(body.context("introduction omitted body")?) {
@@ -1804,7 +1812,7 @@ fn parse_assurance_headers(headers: &HashMap<String, String>) -> AssuranceProofI
     };
     let parse_timestamp = |name: &str| {
         let raw = &headers[name];
-        raw.parse::<DateTime<Utc>>()
+        raw.parse::<UtcTime>()
             .ok()
             .filter(|timestamp| timestamp.millis_z() == *raw)
     };
@@ -1917,7 +1925,7 @@ fn pairing_error_response(error: PairingError) -> MobileHttpResponse {
 fn request_id() -> String {
     const ALPHABET: [[u8; 8]; 4] = [*b"01234567", *b"89ABCDEF", *b"GHJKMNPQ", *b"RSTVWXYZ"];
     let mut bytes = [0_u8; 16];
-    let milliseconds = Utc::now().timestamp_millis().max(0) as u64;
+    let milliseconds = UtcTime::now().timestamp_millis().max(0) as u64;
     bytes[..6].copy_from_slice(&milliseconds.to_be_bytes()[2..]);
     bytes[6..].copy_from_slice(&Uuid::new_v4().as_bytes()[6..]);
     let mut value = u128::from_be_bytes(bytes);
@@ -2118,7 +2126,7 @@ mod tests {
     fn challenge_endpoint_remains_possession_authenticated_for_step_up_grants() {
         let temp = tempfile::tempdir().unwrap();
         let registry = Arc::new(DeviceRegistry::load(temp.path()).unwrap());
-        let now = Utc::now();
+        let now = UtcTime::now();
         let device_id = Uuid::from_u128(1);
         let possession_key = SigningKey::from_slice(&[1; 32]).unwrap();
         let authorization_key = SigningKey::from_slice(&[2; 32]).unwrap();
@@ -2514,7 +2522,7 @@ mod tests {
         path: &str,
         body: Vec<u8>,
     ) -> MobileHttpRequest {
-        let now = Utc::now();
+        let now = UtcTime::now();
         let nonce = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
         let body_digest = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(&body));
         let canonical = super::super::auth::canonical_request(
@@ -2606,7 +2614,7 @@ mod tests {
 
     #[test]
     fn introduction_approval_observes_runtime_registry_cancellation() {
-        let fixture = super::super::enrollment::tests::Fixture::new_at(Utc::now());
+        let fixture = super::super::enrollment::tests::Fixture::new_at(UtcTime::now());
         let state = introduction_gateway(&fixture);
         let admitted = state
             .introductions
@@ -2647,7 +2655,7 @@ mod tests {
         assert_eq!(call("POST", root, "{\"request\":{}}").status, 400);
 
         // A well-formed envelope is still refused with no installed policy.
-        let fixture = super::super::enrollment::tests::Fixture::new_at(Utc::now());
+        let fixture = super::super::enrollment::tests::Fixture::new_at(UtcTime::now());
         let envelope = serde_json::to_string(&fixture.envelope).unwrap();
         let refused = call("POST", root, &envelope);
         assert_eq!(refused.status, 409);
@@ -2699,7 +2707,7 @@ mod tests {
     fn introducer_lists_and_approves_over_the_authenticated_gateway() {
         // The fixture's synthetic clock is fixed; the gateway checks request
         // freshness against wall time, so re-anchor the fixture to now.
-        let fixture = super::super::enrollment::tests::Fixture::new_at(Utc::now());
+        let fixture = super::super::enrollment::tests::Fixture::new_at(UtcTime::now());
         let state = introduction_gateway(&fixture);
         let admitted = state
             .introductions
@@ -2897,7 +2905,7 @@ mod tests {
         };
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let invitation = state
             .pairing
             .begin_pairing(rand::random::<[u8; 32]>(), now + PAIRING_LIFETIME)
@@ -2959,7 +2967,7 @@ mod tests {
         };
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let invitation = state
             .pairing
             .begin_pairing([9; 32], now + PAIRING_LIFETIME)
@@ -3008,7 +3016,7 @@ mod tests {
         };
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let invitation = state
             .pairing
             .begin_pairing([11; 32], now + PAIRING_LIFETIME)

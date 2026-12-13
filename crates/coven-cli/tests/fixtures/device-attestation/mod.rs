@@ -100,7 +100,7 @@ impl Ca {
 }
 
 struct Fixture {
-    now: DateTime<Utc>,
+    now: UtcTime,
     device: SigningKey,
     challenge: [u8; 32],
     ca: Ca,
@@ -110,7 +110,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         Self {
-            now: DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            now: UtcTime::from_timestamp(1_800_000_000, 0).unwrap(),
             device: SigningKey::from_slice(&[3; 32]).unwrap(),
             challenge: attestation_challenge(b"exact transcript bytes"),
             ca: Ca::new(),
@@ -577,7 +577,7 @@ fn apple_app_attest_rejects_wrong_nonce_rp_id_anchor_key_and_replay() {
             &trust,
             &fixture.public(),
             &fixture.challenge,
-            DateTime::from_timestamp(0, 0).unwrap(),
+            UtcTime::from_timestamp(0, 0).unwrap(),
         ),
         unattested
     );

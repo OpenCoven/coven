@@ -238,7 +238,7 @@ fn signed_control_dispatch_loss_retries_without_replacing_material_or_resetting_
                     &parsed.body,
                     &auth,
                     parse_assurance_headers(&parsed.headers),
-                    Utc::now()
+                    UtcTime::now()
                 ),
                 Err(MobileAuthError::BodyDigestMismatch)
             ));
@@ -345,7 +345,7 @@ fn logical_long_offline_reconnect_obeys_grant_validity_without_changing_routing_
             let f = Fixture::new();
             let id = f.pairing.device_id;
             let current = f.state.registry.authorization_record(id).unwrap().unwrap();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let grant = current
                 .grant
                 .reissue(
@@ -354,7 +354,7 @@ fn logical_long_offline_reconnect_obeys_grant_validity_without_changing_routing_
                     current.grant.restrictions.clone(),
                     current.grant.minimum_assurance,
                     now,
-                    now + chrono::Duration::days(180),
+                    now + jiff::SignedDuration::from_hours(180 * 24),
                 )
                 .unwrap();
             f.state.registry.replace_grant(id, grant).unwrap();
@@ -371,7 +371,7 @@ fn logical_long_offline_reconnect_obeys_grant_validity_without_changing_routing_
                 phone.path(),
                 transport,
                 false,
-                Some(now + chrono::Duration::days(days)),
+                Some(now + jiff::SignedDuration::from_hours(days * 24)),
             );
             if days == 120 {
                 assert!(

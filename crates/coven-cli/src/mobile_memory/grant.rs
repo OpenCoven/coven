@@ -1,9 +1,9 @@
 use crate::timestamp::Rfc3339;
 use std::fmt;
 
+use crate::timestamp::UtcTime;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -98,9 +98,9 @@ pub struct DeviceGrant {
     pub scopes: Vec<DeviceScope>,
     pub restrictions: DeviceGrantRestrictions,
     pub minimum_assurance: AssuranceLevel,
-    pub issued_at: DateTime<Utc>,
-    pub not_before: DateTime<Utc>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub issued_at: UtcTime,
+    pub not_before: UtcTime,
+    pub expires_at: Option<UtcTime>,
     pub revocation_epoch: u64,
 }
 
@@ -109,7 +109,7 @@ impl DeviceGrant {
         device_id: Uuid,
         public_key_x963: &str,
         scopes: Vec<DeviceScope>,
-        issued_at: DateTime<Utc>,
+        issued_at: UtcTime,
     ) -> Result<Self, GrantError> {
         let grant = Self {
             version: DEVICE_GRANT_VERSION,
@@ -134,8 +134,8 @@ impl DeviceGrant {
         scopes: Vec<DeviceScope>,
         restrictions: DeviceGrantRestrictions,
         minimum_assurance: AssuranceLevel,
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: UtcTime,
+        expires_at: UtcTime,
     ) -> Result<Self, GrantError> {
         let revocation_epoch = self
             .revocation_epoch
@@ -182,7 +182,7 @@ impl DeviceGrant {
                 .is_some_and(|expires_at| expires_at <= &self.not_before)
             || self.expires_at.as_ref().is_some_and(|expires_at| {
                 expires_at.signed_duration_since(self.issued_at)
-                    > chrono::Duration::days(MAX_DEVICE_GRANT_LIFETIME_DAYS)
+                    > jiff::SignedDuration::from_hours(MAX_DEVICE_GRANT_LIFETIME_DAYS * 24)
             })
         {
             return Err(GrantError::InvalidTimeWindow);
@@ -194,7 +194,7 @@ impl DeviceGrant {
         &self,
         required_scope: Option<DeviceScope>,
         presented_assurance: AssuranceLevel,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(), GrantError> {
         if now < self.not_before
             || self
@@ -296,8 +296,8 @@ pub struct DeviceActionIntent {
     pub target: String,
     pub effect_digest: String,
     pub nonce: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 impl DeviceActionIntent {
@@ -345,7 +345,7 @@ impl DeviceActionIntent {
         validate_canonical_32_byte_base64url(&self.effect_digest)?;
         validate_canonical_32_byte_base64url(&self.nonce)?;
         let lifetime = self.expires_at.signed_duration_since(self.issued_at);
-        if lifetime.num_seconds() <= 0 || lifetime.num_seconds() > MAX_ACTION_LIFETIME_SECONDS {
+        if lifetime.as_secs() <= 0 || lifetime.as_secs() > MAX_ACTION_LIFETIME_SECONDS {
             return Err(ActionIntentError::InvalidTimeWindow);
         }
         Ok(())
@@ -388,7 +388,7 @@ fn validate_canonical_32_byte_base64url(value: &str) -> Result<(), ActionIntentE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use p256::elliptic_curve::sec1::ToSec1Point;
 
     fn public_key(seed: u8) -> String {
@@ -397,7 +397,7 @@ mod tests {
     }
 
     fn intent() -> DeviceActionIntent {
-        let issued_at = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let issued_at = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         DeviceActionIntent {
             version: DEVICE_ACTION_VERSION,
             scope: DeviceScope::ToolExecutionApprove,
@@ -406,13 +406,13 @@ mod tests {
             effect_digest: URL_SAFE_NO_PAD.encode([7_u8; 32]),
             nonce: URL_SAFE_NO_PAD.encode([9_u8; 32]),
             issued_at,
-            expires_at: issued_at + Duration::seconds(60),
+            expires_at: issued_at + SignedDuration::from_secs(60),
         }
     }
 
     #[test]
     fn device_grant_is_bound_to_the_enrolled_key() {
-        let now = Utc::now();
+        let now = UtcTime::now();
         let first = public_key(1);
         let second = public_key(2);
         let grant = DeviceGrant::for_device(
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn grant_scope_sets_are_sorted_unique_and_fail_closed() {
-        let now = Utc::now();
+        let now = UtcTime::now();
         let key = public_key(3);
         assert_eq!(
             DeviceGrant::for_device(
@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn grant_enforces_scope_time_and_assurance() {
-        let now = Utc::now();
+        let now = UtcTime::now();
         let key = public_key(4);
         let mut grant = DeviceGrant::for_device(
             Uuid::from_u128(4),
@@ -465,7 +465,7 @@ mod tests {
         .unwrap();
         grant.restrictions.require_fresh_user_verification_for =
             vec![DeviceScope::ToolExecutionApprove];
-        grant.expires_at = Some(now + Duration::minutes(1));
+        grant.expires_at = Some(now + SignedDuration::from_mins(1));
         grant.validate(&key).unwrap();
 
         grant
@@ -495,7 +495,7 @@ mod tests {
             grant.authorize(
                 Some(DeviceScope::MemoryRead),
                 AssuranceLevel::Possession,
-                now + Duration::minutes(1),
+                now + SignedDuration::from_mins(1),
             ),
             Err(GrantError::Inactive)
         );
@@ -512,7 +512,7 @@ mod tests {
         changed.effect_digest = URL_SAFE_NO_PAD.encode([8_u8; 32]);
         assert_ne!(canonical, changed.canonical_bytes().unwrap());
         let mut changed = base;
-        changed.expires_at += Duration::seconds(1);
+        changed.expires_at += SignedDuration::from_secs(1);
         assert_ne!(canonical, changed.canonical_bytes().unwrap());
     }
 }

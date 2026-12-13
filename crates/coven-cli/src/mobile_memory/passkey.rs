@@ -10,9 +10,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::DecodePublicKey;
@@ -83,8 +83,8 @@ pub struct PasskeyRegistration {
     pub origins: Vec<String>,
     pub public_key_spki: String,
     pub nonce: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,11 +99,11 @@ pub struct PasskeyCredential {
     pub backup_eligible: bool,
     pub backed_up: bool,
     pub sign_count: u32,
-    pub registered_at: DateTime<Utc>,
+    pub registered_at: UtcTime,
     pub owner_root_key: String,
     pub owner_root_generation: String,
     pub registration_transition_id: Uuid,
-    pub registration_audited_at: Option<DateTime<Utc>>,
+    pub registration_audited_at: Option<UtcTime>,
     pub registration_action: DeviceActionIntent,
     pub root_signature: String,
 }
@@ -227,7 +227,7 @@ impl PasskeyStore {
         registration: &PasskeyRegistration,
         possession: &PasskeyAssertion,
         root_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<PasskeyCredential> {
         // Policy → passkey: the root is read and the registration written under
         // one policy lock, so a rotation cannot land between them.
@@ -544,8 +544,8 @@ fn validate_registration(registration: &PasskeyRegistration) -> Result<()> {
                     url.scheme() != "https" || url.origin().ascii_serialization() != *origin
                 })
         })
-        || lifetime <= chrono::Duration::zero()
-        || lifetime > chrono::Duration::seconds(300)
+        || lifetime <= jiff::SignedDuration::ZERO
+        || lifetime > jiff::SignedDuration::from_secs(300)
     {
         bail!("invalid passkey registration");
     }
@@ -648,7 +648,7 @@ pub fn run_register(
         }
     }
     let signature = super::policy_cli::sign_action(&key, &action)?;
-    let credential = store.register(&registration, &possession, &signature, Utc::now())?;
+    let credential = store.register(&registration, &possession, &signature, UtcTime::now())?;
     println!(
         "Registered passkey {} ({}).",
         credential.credential_id,
