@@ -367,7 +367,7 @@ fn validate_dispatch_payload(
 
 fn valid_timestamp(at: &str) -> bool {
     super::contract::types::Timestamp::new(at.to_owned()).is_ok()
-        && DateTime::parse_from_rfc3339(at).is_ok()
+        && crate::timestamp::parse_rfc3339(at).is_ok()
 }
 
 pub(crate) fn result_adoption_key(key: &str) -> String {
@@ -1249,7 +1249,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            DateTime::parse_from_rfc3339(&at).unwrap() > claim_time,
+            crate::timestamp::parse_rfc3339(&at).unwrap() > claim_time,
             "result commitment must not reuse claim-entry timestamp {at}"
         );
     }

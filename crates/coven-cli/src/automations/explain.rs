@@ -849,7 +849,7 @@ pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
         .and_then(|definition| verified_revision(&record, definition).ok());
     let available = definition.is_some()
         && (record.status != ACTIVE_STATUS
-            || (revision.is_some() && DateTime::parse_from_rfc3339(&created_at).is_ok()));
+            || (revision.is_some() && crate::timestamp::parse_rfc3339(&created_at).is_ok()));
     if !available {
         conditions.push(condition(
             Code::DefinitionUnavailable,
@@ -875,7 +875,7 @@ pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
         (Some(Ok((latest, revision_updated_at))), Some(definition))
             if !quarantined && definition.status == RoutineStatus::Active =>
         {
-            let created = DateTime::parse_from_rfc3339(&created_at)
+            let created = crate::timestamp::parse_rfc3339(&created_at)
                 .map(|created| created.with_timezone(&Utc))
                 .unwrap_or(now);
             let cursor = planning_cursor(created.max(*revision_updated_at), *latest);
@@ -1044,7 +1044,7 @@ fn work(
         // is canonical. A deadline that does not parse leaves a run unnamed.
         let deadline = deadline.map(|stored| {
             String::from_utf8(stored).ok().and_then(|stored| {
-                DateTime::parse_from_rfc3339(&stored)
+                crate::timestamp::parse_rfc3339(&stored)
                     .ok()
                     .map(|deadline| (deadline.with_timezone(&Utc), stored))
             })
@@ -1083,7 +1083,7 @@ fn work(
         let launch_read = parses(launched) && contains(receipt, contained);
         let fence_expiry = fence_expiry
             .and_then(|expiry| String::from_utf8(expiry).ok())
-            .and_then(|expiry| DateTime::parse_from_rfc3339(&expiry).ok())
+            .and_then(|expiry| crate::timestamp::parse_rfc3339(&expiry).ok())
             .map(|expiry| expiry.with_timezone(&Utc));
         let fence_expired = fence_expiry.is_some_and(|expiry| expiry <= now);
         let fenced_step = fence_owner
@@ -1261,7 +1261,8 @@ fn work(
 /// Whether a time the pass parses whole, if there is one, parses.
 fn parses(stored: Option<Vec<u8>>) -> bool {
     stored.is_none_or(|stored| {
-        String::from_utf8(stored).is_ok_and(|stored| DateTime::parse_from_rfc3339(&stored).is_ok())
+        String::from_utf8(stored)
+            .is_ok_and(|stored| crate::timestamp::parse_rfc3339(&stored).is_ok())
     })
 }
 
@@ -1326,7 +1327,7 @@ fn condition(code: Code, next_step: NextStep) -> Condition {
 
 /// A stored timestamp leaves only in canonical form; anything else is omitted.
 fn canonical(stored: &str) -> Option<String> {
-    DateTime::parse_from_rfc3339(stored)
+    crate::timestamp::parse_rfc3339(stored)
         .ok()
         .map(|instant| instant.with_timezone(&Utc).millis_z())
 }

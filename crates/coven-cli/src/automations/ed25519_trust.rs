@@ -212,7 +212,7 @@ pub(super) fn authenticate_authority_object(
     producer: &AuthorityProducer,
     decided_at: &AuthorityTimestamp,
 ) -> Result<(), AuthorityProfileError> {
-    let signed_at = DateTime::parse_from_rfc3339(decided_at.as_str())
+    let signed_at = crate::timestamp::parse_rfc3339(decided_at.as_str())
         .map_err(|_| {
             AuthorityProfileError::new(
                 AuthorityProfileErrorCode::SchemaInvalid,
@@ -257,7 +257,7 @@ impl RuntimeTerminalEvidenceVerifier for Ed25519TerminalEvidenceVerifier<'_> {
     ) -> Result<(), RuntimeTerminalEvidenceError> {
         validate_integrity(evidence)?;
         let refuse = RuntimeTerminalEvidenceError::new;
-        let signed_at = DateTime::parse_from_rfc3339(evidence.produced_at.as_str())
+        let signed_at = crate::timestamp::parse_rfc3339(evidence.produced_at.as_str())
             .map_err(|_| refuse(RuntimeTerminalEvidenceErrorCode::SchemaInvalid))?
             .with_timezone(&Utc);
         let authentication = &evidence.authentication;
@@ -332,7 +332,7 @@ mod tests {
     const RUNTIME_SEED: [u8; 32] = [7; 32];
 
     fn at(timestamp: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(timestamp)
+        crate::timestamp::parse_rfc3339(timestamp)
             .unwrap()
             .with_timezone(&Utc)
     }

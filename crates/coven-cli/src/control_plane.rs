@@ -1839,7 +1839,7 @@ fn optional_event_from(payload: &Value, action: &str) -> Result<Option<String>, 
             serde_json::from_value::<crate::automations::contract::types::Timestamp>(value.clone())
                 .map_err(|error| format!("{action} has invalid `from` timestamp: {error}"))
                 .and_then(|timestamp| {
-                    chrono::DateTime::parse_from_rfc3339(timestamp.as_str())
+                    crate::timestamp::parse_rfc3339(timestamp.as_str())
                         .map(|_| Some(timestamp.as_str().to_owned()))
                         .map_err(|error| format!("{action} has invalid `from` timestamp: {error}"))
                 })

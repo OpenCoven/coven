@@ -657,8 +657,8 @@ fn execute(
         return Ok(Err(invalid("`adoptionKey` is not a valid adoption key")));
     }
     let request_digest = familiar_contract::digest_object(payload);
-    let now = chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::milliseconds(1))
-        .context("ledger time cannot be represented")?;
+    let now =
+        crate::timestamp::truncate_millis(now).context("ledger time cannot be represented")?;
     ensure_familiar_ledger_schema(conn)?;
     if let Some(replayed) = replay(conn, &adoption_key, action, &request_digest)? {
         return Ok(replayed);

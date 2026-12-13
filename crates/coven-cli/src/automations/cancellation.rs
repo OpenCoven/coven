@@ -1351,7 +1351,7 @@ pub(crate) fn reconcile_expired_cancellations(
         };
         let deadline_expired = timeout_at
             .map(|timeout_at| {
-                DateTime::parse_from_rfc3339(&timeout_at)
+                crate::timestamp::parse_rfc3339(&timeout_at)
                     .map(|timeout_at| timeout_at.with_timezone(&Utc) <= now)
                     .map_err(|error| {
                         format!(
@@ -1433,7 +1433,7 @@ fn reserved_deadline_expired(
         .flatten();
     timeout_at
         .map(|timeout_at| {
-            DateTime::parse_from_rfc3339(&timeout_at)
+            crate::timestamp::parse_rfc3339(&timeout_at)
                 .map(|timeout_at| timeout_at.with_timezone(&Utc) <= now)
                 .map_err(|error| format!("stored cancellation target timeout is invalid: {error}"))
         })
@@ -1515,7 +1515,7 @@ fn reserve_cancellation(
                 return Ok(Err(replay_mismatch_error()));
             }
         }
-        let expires_at = DateTime::parse_from_rfc3339(&execution_expires_at)
+        let expires_at = crate::timestamp::parse_rfc3339(&execution_expires_at)
             .map_err(|error| format!("stored cancellation lease is invalid: {error}"))?
             .with_timezone(&Utc);
         let next_expiry = iso(now + chrono::Duration::seconds(30));
@@ -1575,7 +1575,7 @@ fn reserve_cancellation(
                 .flatten();
             let deadline_expired = timeout_at
                 .map(|timeout_at| {
-                    DateTime::parse_from_rfc3339(&timeout_at)
+                    crate::timestamp::parse_rfc3339(&timeout_at)
                         .map(|timeout_at| timeout_at.with_timezone(&Utc) <= now)
                         .map_err(|error| {
                             format!("stored cancellation target timeout is invalid: {error}")
@@ -1729,7 +1729,7 @@ fn reserve_cancellation(
         return Ok(Err(not_cancellable()));
     }
     if let Some(timeout_at) = timeout_at.filter(|_| !held) {
-        let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+        let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
             .map_err(|error| format!("stored cancellation target timeout is invalid: {error}"))?
             .with_timezone(&Utc);
         if timeout_at <= now {
@@ -1978,7 +1978,7 @@ fn release_held_run_in(
         return Ok(None);
     };
     // Past its deadline, the hold settles failed; cancellation cannot win.
-    let deadline = DateTime::parse_from_rfc3339(&timeout_at)
+    let deadline = crate::timestamp::parse_rfc3339(&timeout_at)
         .map_err(|error| format!("invalid held cancellation deadline: {error}"))?;
     if deadline <= now {
         return Ok(None);

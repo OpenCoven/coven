@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use coven_threads_core::automation_authority::{canonical_digest, verify_dispatch, Domain};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -94,9 +94,7 @@ pub(crate) struct TrustedAuthority<'a> {
 
 impl<'a> TrustedAuthority<'a> {
     pub(crate) fn new(conn: &'a Connection, coven_home: &'a Path, now: DateTime<Utc>) -> Self {
-        let now = now
-            .duration_trunc(TimeDelta::milliseconds(1))
-            .unwrap_or(now);
+        let now = crate::timestamp::truncate_millis(now).unwrap_or(now);
         Self {
             conn,
             coven_home,

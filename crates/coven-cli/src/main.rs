@@ -271,7 +271,7 @@ fn parse_nonempty_arg(value: &str) -> std::result::Result<String, String> {
 }
 
 fn parse_rfc3339_arg(value: &str) -> std::result::Result<String, String> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    crate::timestamp::parse_rfc3339(value)
         .map(|_| value.to_owned())
         .map_err(|_| "value must be an RFC 3339 timestamp, such as 2027-01-04T09:00:00Z".to_owned())
 }

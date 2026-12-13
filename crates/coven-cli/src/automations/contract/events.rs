@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -226,7 +226,7 @@ fn stream_kind(kind: StreamKind) -> &'static str {
 }
 
 fn timestamp_millis(value: &str) -> Result<i64, EventStoreError> {
-    DateTime::parse_from_rfc3339(value)
+    crate::timestamp::parse_rfc3339(value)
         .map(|timestamp| timestamp.timestamp_millis())
         .map_err(|error| EventStoreError::Contract(anyhow::Error::new(error)))
 }
@@ -754,7 +754,7 @@ fn read_page(
         );
         next_after = cursor;
     }
-    let issued = DateTime::parse_from_rfc3339(issued_at)
+    let issued = crate::timestamp::parse_rfc3339(issued_at)
         .map_err(|error| EventStoreError::Contract(anyhow::Error::new(error)))?
         .with_timezone(&Utc);
     let prune_before = (issued - Duration::days(7)).millis_z();
@@ -828,9 +828,9 @@ pub fn resume_events(
             "automation event checkpoint belongs to a different stream".to_owned(),
         ));
     }
-    let resumed = DateTime::parse_from_rfc3339(resumed_at)
+    let resumed = crate::timestamp::parse_rfc3339(resumed_at)
         .map_err(|error| EventStoreError::Contract(anyhow::Error::new(error)))?;
-    let expires = DateTime::parse_from_rfc3339(&stored.3)
+    let expires = crate::timestamp::parse_rfc3339(&stored.3)
         .map_err(|error| EventStoreError::Contract(anyhow::Error::new(error)))?;
     if resumed >= expires {
         return Err(EventStoreError::CursorExpired {

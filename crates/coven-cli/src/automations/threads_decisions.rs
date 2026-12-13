@@ -32,7 +32,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use coven_threads_core::automation_authority::{
     canonical_digest, evaluate_authorization, sign_artifact, verify_decision_bundle,
     ArtifactSigner, AuthorityError, Domain, ErrorCode, Keyring, SignatureVerifier,
@@ -230,9 +230,8 @@ pub(crate) fn decide_in(
     policy: &Value,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
-    let now = now
-        .duration_trunc(TimeDelta::milliseconds(1))
-        .context("decision time cannot be represented")?;
+    let now =
+        crate::timestamp::truncate_millis(now).context("decision time cannot be represented")?;
     let at = timestamp(now);
     anyhow::ensure!(
         draft.get("integrity").is_none(),
@@ -632,7 +631,7 @@ fn digest_value(prefixed: &str) -> Result<Value> {
 /// A profile timestamp as the profile reads it: RFC 3339 UTC, truncated to
 /// whole milliseconds as `Date.parse` keeps only three fraction digits.
 fn profile_instant(text: &str) -> Option<DateTime<Utc>> {
-    let parsed = DateTime::parse_from_rfc3339(text).ok()?;
+    let parsed = crate::timestamp::parse_rfc3339(text).ok()?;
     Some(whole_millis(parsed.with_timezone(&Utc)))
 }
 
@@ -1221,7 +1220,7 @@ mod tests {
     }
 
     fn instant(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
+        crate::timestamp::parse_rfc3339(text)
             .unwrap()
             .with_timezone(&Utc)
     }

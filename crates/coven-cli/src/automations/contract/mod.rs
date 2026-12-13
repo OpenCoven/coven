@@ -266,13 +266,12 @@ mod tests {
                     vector["timezone"].clone(),
                 )
                 .unwrap();
-            let from = chrono::DateTime::parse_from_rfc3339(vector["from"].as_str().unwrap())
+            let from = crate::timestamp::parse_rfc3339(vector["from"].as_str().unwrap())
                 .unwrap()
                 .with_timezone(&chrono::Utc);
-            let expected =
-                chrono::DateTime::parse_from_rfc3339(vector["expected"].as_str().unwrap())
-                    .unwrap()
-                    .with_timezone(&chrono::Utc);
+            let expected = crate::timestamp::parse_rfc3339(vector["expected"].as_str().unwrap())
+                .unwrap()
+                .with_timezone(&chrono::Utc);
 
             let actual = crate::automations::schedule::next_due(
                 vector["rrule"].as_str().unwrap(),

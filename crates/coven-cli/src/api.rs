@@ -2235,7 +2235,7 @@ fn profile_freshness(profile: &store::TravelProfileRecord) -> &'static str {
 }
 
 fn timestamp_is_past_or_now(timestamp: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
+    crate::timestamp::parse_rfc3339(timestamp)
         .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
         .unwrap_or(true)
 }
@@ -21718,10 +21718,10 @@ pub(crate) mod tests {
             .as_str()
             .context("cancellation must persist reconciledAt")?;
         assert!(
-            chrono::DateTime::parse_from_rfc3339(requested_at)?
-                <= chrono::DateTime::parse_from_rfc3339(acknowledged_at)?
-                && chrono::DateTime::parse_from_rfc3339(acknowledged_at)?
-                    <= chrono::DateTime::parse_from_rfc3339(reconciled_at)?,
+            crate::timestamp::parse_rfc3339(requested_at)?
+                <= crate::timestamp::parse_rfc3339(acknowledged_at)?
+                && crate::timestamp::parse_rfc3339(acknowledged_at)?
+                    <= crate::timestamp::parse_rfc3339(reconciled_at)?,
             "cancellation lifecycle timestamps must be persisted in requested → acknowledged → reconciled order"
         );
 

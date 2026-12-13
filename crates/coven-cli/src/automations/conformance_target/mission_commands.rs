@@ -334,7 +334,7 @@ struct Fixture {
 fn case_matches(case: &Case) -> Result<bool, &'static str> {
     let home = scheduler_conformance_tempdir()?;
     let projects = scheduler_conformance_tempdir()?;
-    let first_at = DateTime::parse_from_rfc3339(FIRST_AT)
+    let first_at = crate::timestamp::parse_rfc3339(FIRST_AT)
         .map_err(failed)?
         .with_timezone(&Utc);
     let fixture = fixture(home.path(), projects.path(), first_at)?;

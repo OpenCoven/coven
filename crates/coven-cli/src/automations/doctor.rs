@@ -731,7 +731,7 @@ impl Report {
             self.schema_version == SCHEMA && self.observed_at.len() <= 64,
             "invalid doctor report"
         );
-        DateTime::parse_from_rfc3339(&self.observed_at)?;
+        crate::timestamp::parse_rfc3339(&self.observed_at)?;
         ensure!(
             self.observations.len() == CATEGORIES.len(),
             "invalid doctor categories"
@@ -1392,7 +1392,7 @@ impl Report {
 
 fn bounded_timestamp(value: &[u8]) -> Result<DateTime<Utc>> {
     ensure!(value.len() <= 64, "invalid doctor timestamp");
-    Ok(DateTime::parse_from_rfc3339(std::str::from_utf8(value)?)?.with_timezone(&Utc))
+    Ok(crate::timestamp::parse_rfc3339(std::str::from_utf8(value)?)?.with_timezone(&Utc))
 }
 
 // Presence-only contract for explicit objects created by the Automations

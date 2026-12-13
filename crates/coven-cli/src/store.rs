@@ -5238,7 +5238,7 @@ fn public_maintenance_error(value: Option<String>) -> Option<String> {
 
 fn maintenance_age_seconds(timestamp: Option<&str>) -> Option<u64> {
     let timestamp = timestamp?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
+    let parsed = crate::timestamp::parse_rfc3339(timestamp).ok()?;
     (Utc::now() - parsed.with_timezone(&Utc))
         .to_std()
         .ok()
@@ -5246,7 +5246,7 @@ fn maintenance_age_seconds(timestamp: Option<&str>) -> Option<u64> {
 }
 
 fn parse_rfc3339_utc(timestamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
+    crate::timestamp::parse_rfc3339(timestamp)
         .ok()
         .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
 }
@@ -5289,7 +5289,7 @@ fn retention_duration(days: u64) -> Result<Duration> {
 }
 
 pub fn retention_cutoff(now: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(now)
+    let parsed = crate::timestamp::parse_rfc3339(now)
         .map(|dt| dt.with_timezone(&Utc))
         .context("invalid retention cutoff timestamp")?;
     let cutoff = parsed
@@ -5299,7 +5299,7 @@ pub fn retention_cutoff(now: &str, days: u64) -> Result<String> {
 }
 
 fn retention_expires_at(created_at: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(created_at)
+    let parsed = crate::timestamp::parse_rfc3339(created_at)
         .map(|dt| dt.with_timezone(&Utc))
         .context("invalid retention expiry timestamp")?;
     let expires_at = parsed
@@ -9015,8 +9015,7 @@ END;
 
         let payload = "x".repeat(2_048);
         let mut pages_at_steady_state = None;
-        let start =
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&Utc);
+        let start = crate::timestamp::parse_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&Utc);
         for day in 0..65 {
             let created_at = (start + Duration::days(day)).nanos_z();
             let conn = open_store(&path)?;

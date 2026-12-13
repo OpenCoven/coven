@@ -104,7 +104,7 @@ pub fn ensure_occurrence_kind(conn: &Connection) -> Result<()> {
             rows
         };
         for (id, automation_id, scheduled_for) in rows {
-            let scheduled_at = chrono::DateTime::parse_from_rfc3339(&scheduled_for)
+            let scheduled_at = crate::timestamp::parse_rfc3339(&scheduled_for)
                 .with_context(|| format!("occurrence `{id}` has invalid scheduled_for"))?
                 .with_timezone(&Utc);
             let scheduled_id = format!("{automation_id}-{}", scheduled_at.timestamp_millis());
@@ -1283,7 +1283,7 @@ pub(crate) fn verified_revision(
             definition.id
         ));
     }
-    let revision_updated_at = DateTime::parse_from_rfc3339(&current.updated_at)
+    let revision_updated_at = crate::timestamp::parse_rfc3339(&current.updated_at)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .map_err(|error| {
             format!(
@@ -1550,7 +1550,7 @@ pub(crate) fn eligible_occurrence_count(conn: &Connection, now: DateTime<Utc>) -
             return Err(InvalidEligibleTimestamp.into());
         }
         let timestamp = std::str::from_utf8(&timestamp).map_err(|_| InvalidEligibleTimestamp)?;
-        DateTime::parse_from_rfc3339(timestamp).map_err(|_| InvalidEligibleTimestamp)?;
+        crate::timestamp::parse_rfc3339(timestamp).map_err(|_| InvalidEligibleTimestamp)?;
         count = count
             .checked_add(1)
             .context("eligible automation count overflow")?;
@@ -1594,7 +1594,7 @@ fn eligible_occurrences_for_active_definition_ids(
     candidates
         .into_iter()
         .map(|(id, automation_id, scheduled_for)| {
-            chrono::DateTime::parse_from_rfc3339(&scheduled_for).with_context(|| {
+            crate::timestamp::parse_rfc3339(&scheduled_for).with_context(|| {
                 format!("invalid scheduled occurrence timestamp `{scheduled_for}`")
             })?;
             Ok(EligibleOccurrence {
@@ -1614,7 +1614,7 @@ fn definition_created_at(conn: &Connection, id: &str) -> Result<DateTime<Utc>> {
             |row| row.get(0),
         )
         .with_context(|| format!("routine `{id}` has no definition row"))?;
-    chrono::DateTime::parse_from_rfc3339(&created)
+    crate::timestamp::parse_rfc3339(&created)
         .map(|parsed| parsed.with_timezone(&Utc))
         .context("routine created_at is not a valid RFC3339 timestamp")
 }
@@ -1690,7 +1690,7 @@ pub(crate) fn latest_scheduled_slot(
         .map_err(|error| format!("failed to read latest scheduled occurrence: {error}"))?;
     latest
         .map(|timestamp| {
-            DateTime::parse_from_rfc3339(&timestamp)
+            crate::timestamp::parse_rfc3339(&timestamp)
                 .map(|timestamp| timestamp.with_timezone(&Utc))
                 .map_err(|error| {
                     format!(
@@ -2417,7 +2417,7 @@ mod tests {
         assert!(scheduled.ends_with("T09:00:00.000Z"), "{scheduled}");
         // The fenced slot is within the last day-and-a-half, not a four-day
         // backfill of every missed morning.
-        let scheduled_at = chrono::DateTime::parse_from_rfc3339(&scheduled)
+        let scheduled_at = crate::timestamp::parse_rfc3339(&scheduled)
             .unwrap()
             .with_timezone(&Utc);
         assert!(

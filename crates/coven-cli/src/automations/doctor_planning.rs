@@ -24,7 +24,7 @@ fn instant(bytes: Option<Vec<u8>>) -> Option<DateTime<FixedOffset>> {
     if bytes.len() > 64 {
         return None;
     }
-    let instant = DateTime::parse_from_rfc3339(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let instant = crate::timestamp::parse_rfc3339(std::str::from_utf8(&bytes).ok()?).ok()?;
     u64::try_from(instant.timestamp_millis())
         .ok()
         .filter(|value| *value <= MAX_SAFE)?;

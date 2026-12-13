@@ -297,17 +297,7 @@ fn read_fence_id(conn: &Connection, id: &str) -> Result<RetainedFence, Resolutio
 }
 
 fn canonical_time(value: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(value).is_ok_and(|time| {
-        value.ends_with('Z')
-            && [
-                chrono::SecondsFormat::Secs,
-                chrono::SecondsFormat::Millis,
-                chrono::SecondsFormat::Micros,
-                chrono::SecondsFormat::Nanos,
-            ]
-            .iter()
-            .any(|precision| time.to_rfc3339_opts(*precision, true) == value)
-    })
+    crate::timestamp::is_canonical_utc(value)
 }
 
 pub fn read_exact(
@@ -901,7 +891,8 @@ pub fn return_or_fence(
         if std::time::Instant::now() >= deadline {
             return Err(ResolutionError::Busy.into());
         }
-        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        use crate::timestamp::Rfc3339;
+        let now = chrono::Utc::now().nanos_z();
         let resolution = commit_absent_fence(&conn, request, &now)?;
         #[cfg(all(test, unix))]
         crate::adoption_resolution::faults::pause(

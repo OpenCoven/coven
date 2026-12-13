@@ -305,7 +305,7 @@ pub(super) fn authorized_live_attempt(
 
     // 7. The run's time.
     if let Some(timeout_at) = timeout_at {
-        let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+        let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
             .context("the run's timeout_at is a timestamp")?;
         if now >= timeout_at {
             return withdrawn(AuthorityProfileErrorCode::Stale, "the run's time is up");

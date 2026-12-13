@@ -600,7 +600,7 @@ impl Timeline {
     /// hour away, and whose clock reads a millisecond before it.
     fn new(dispatched: &Dispatched) -> (Self, DateTime<Utc>) {
         let timeout_at =
-            DateTime::parse_from_rfc3339(&(Utc::now() + TimeDelta::hours(1)).millis_z())
+            crate::timestamp::parse_rfc3339(&(Utc::now() + TimeDelta::hours(1)).millis_z())
                 .unwrap()
                 .with_timezone(&Utc);
         dispatched

@@ -568,7 +568,7 @@ pub(crate) mod tests {
     }
 
     fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-18T09:00:00.000Z")
+        crate::timestamp::parse_rfc3339("2026-10-18T09:00:00.000Z")
             .unwrap()
             .with_timezone(&Utc)
             + chrono::Duration::seconds(seconds)

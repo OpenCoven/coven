@@ -151,7 +151,7 @@ pub(crate) fn valid_digest(value: &str) -> bool {
 /// rejected by round-tripping the parsed instant back through the same
 /// canonical formatting and comparing byte-for-byte.
 fn parse_expiry(value: &str) -> Option<DateTime<Utc>> {
-    let parsed = DateTime::parse_from_rfc3339(value)
+    let parsed = crate::timestamp::parse_rfc3339(value)
         .ok()?
         .with_timezone(&Utc);
     (parsed.secs_z() == value).then_some(parsed)

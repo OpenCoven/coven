@@ -400,7 +400,7 @@ pub(crate) fn eval_loop_lock(workspace: &Path) -> EvalLoopLockDto {
         && (!run_json_exists
             || requested_at
                 .as_deref()
-                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .and_then(|raw| crate::timestamp::parse_rfc3339(raw).ok())
                 .map(|dt| {
                     Utc::now()
                         .signed_duration_since(dt.with_timezone(&Utc))

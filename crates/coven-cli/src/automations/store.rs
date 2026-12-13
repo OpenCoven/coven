@@ -624,8 +624,8 @@ fn migrate_durable_local_timezones_in_transaction(conn: &Connection) -> Result<(
 
 fn later_timestamp(left: &str, right: &str) -> Result<String> {
     let left_instant =
-        chrono::DateTime::parse_from_rfc3339(left).context("migration timestamp is invalid")?;
-    let right_instant = chrono::DateTime::parse_from_rfc3339(right)
+        crate::timestamp::parse_rfc3339(left).context("migration timestamp is invalid")?;
+    let right_instant = crate::timestamp::parse_rfc3339(right)
         .context("stored automation definition timestamp is invalid")?;
     Ok(if right_instant > left_instant {
         right.to_owned()

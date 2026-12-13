@@ -344,7 +344,7 @@ fn retry_in(
     }
     let deadline_open = match timeout_at.as_deref() {
         Some(timeout_at) => {
-            DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
+            crate::timestamp::parse_rfc3339(timeout_at).map_err(|error| {
                 format!("run `{}` has an invalid timeout: {error}", request.run_id)
             })? > now
         }
