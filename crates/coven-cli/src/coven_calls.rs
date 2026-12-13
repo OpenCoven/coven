@@ -566,7 +566,7 @@ impl Drop for OpenRunCall<'_> {
             self.session_id,
             "failed",
             None,
-            &now_iso(),
+            &Utc::now().nanos_z(),
         );
         self.settle(None);
     }
