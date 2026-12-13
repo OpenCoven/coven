@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use rand::RngCore;
 use chrono::{DateTime, Utc};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -3009,9 +3010,11 @@ mod tests {
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
         let now = Utc::now();
+        let mut pairing_nonce_seed = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut pairing_nonce_seed);
         let invitation = state
             .pairing
-            .begin_pairing([11; 32], now + PAIRING_LIFETIME)
+            .begin_pairing(pairing_nonce_seed, now + PAIRING_LIFETIME)
             .unwrap();
         let enrolled = state
             .pairing
