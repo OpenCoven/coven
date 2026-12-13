@@ -75,9 +75,9 @@ fn threads_scheduler_pass_lock() -> &'static Mutex<()> {
 /// Hang guard for test handshakes: it only turns a wedged worker into a
 /// readable failure, and every wait on it is for a signal that must arrive.
 /// A worker reaches its pause through the process-wide Ward write/audit lock,
-/// which other tests in this binary hold while they are paused themselves. A
-/// loaded suite has shown waits of 5 seconds, nearly all of it on that lock
-/// (#1811), so the guard sits far above that.
+/// which other tests in this binary also use. Even with deliberate pauses
+/// scheduled separately, the guard must clear ordinary lock contention and
+/// scheduler jitter (#1811).
 #[cfg(test)]
 const TEST_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -183,6 +183,9 @@ impl DirectApplyPause {
     }
 }
 
+// A paused writer holds the process-wide Ward lock even across unrelated
+// homes. Schedule only the controllers that install a pause, before they
+// spawn workers or start their hang guards. Workers never take this mutex.
 #[cfg(test)]
 static DIRECT_APPLY_PAUSE_FIXTURE: Mutex<()> = Mutex::new(());
 
@@ -190,6 +193,7 @@ static DIRECT_APPLY_PAUSE_FIXTURE: Mutex<()> = Mutex::new(());
 struct DirectApplyPauseGuard {
     key: (PathBuf, String),
     pause: std::sync::Arc<DirectApplyPause>,
+    _fixture: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
@@ -261,6 +265,11 @@ fn direct_apply_pauses() -> &'static DirectApplyPauseMap {
 
 #[cfg(test)]
 fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPauseGuard {
+    // This mutex protects no data. A failed fixture cleans up in Drop and
+    // must not poison every subsequent test using a different home.
+    let fixture = DIRECT_APPLY_PAUSE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (coven_home.to_path_buf(), familiar_id.to_owned());
     let pause = std::sync::Arc::new(DirectApplyPause {
         state: Mutex::new(DirectApplyPauseState::default()),
@@ -271,7 +280,11 @@ fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPa
         .lock()
         .expect("direct apply pauses lock poisoned")
         .insert(key.clone(), std::sync::Arc::clone(&pause));
-    DirectApplyPauseGuard { key, pause }
+    DirectApplyPauseGuard {
+        key,
+        pause,
+        _fixture: fixture,
+    }
 }
 
 #[cfg(test)]
