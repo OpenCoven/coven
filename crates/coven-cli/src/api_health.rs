@@ -95,6 +95,12 @@ pub struct HealthCapabilities {
     /// empty rather than failing deserialization.
     #[serde(default)]
     pub request_adoption_contracts: Vec<String>,
+    #[serde(default)]
+    pub adoption_resolution_contracts: Vec<String>,
+    #[serde(default)]
+    pub adoption_resolution_authority_id: Option<String>,
+    #[serde(default)]
+    pub adoption_resolution_retention: Option<String>,
     /// Refusal-only admission contracts, advertised only over owner-local IPC.
     #[serde(default)]
     pub session_policy_contracts: Vec<String>,
@@ -200,6 +206,9 @@ pub(crate) fn health_response_for_authority(
             afs_commit_receipt: authority == RequestAuthority::OwnerLocalIpc,
             execution_binding_contracts: vec![crate::execution_binding::CONTRACT.to_string()],
             request_adoption_contracts: vec![crate::request_adoption::CONTRACT.to_string()],
+            adoption_resolution_contracts: Vec::new(),
+            adoption_resolution_authority_id: None,
+            adoption_resolution_retention: None,
             session_policy_contracts: if authority.allows_session_launch_policy() {
                 vec![crate::session_policy::CONTRACT.to_string()]
             } else {

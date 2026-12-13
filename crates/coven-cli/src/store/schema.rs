@@ -260,6 +260,7 @@ pub(super) fn initialize_store_connection(
             return Err(error);
         }
     }
+    crate::adoption_resolution::store::initialize(&conn)?;
     Ok(conn)
 }
 
@@ -747,6 +748,7 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn configure_initializing_connection(conn: &Connection) -> Result<()> {
+    crate::adoption_resolution::store::register_writer(conn)?;
     // WAL mode allows concurrent readers alongside a single writer and avoids
     // "database is locked" errors under typical daemon + API concurrency.
     // busy_timeout gives writers up to 5 s to retry before returning SQLITE_BUSY.
@@ -814,6 +816,7 @@ fn enable_wal_with_retry(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn configure_runtime_writable_connection(conn: &Connection) -> Result<()> {
+    crate::adoption_resolution::store::register_writer(conn)?;
     // See `configure_initializing_connection` for why recursive_triggers must
     // be ON: it closes the hidden-rowid REPLACE bypass around the
     // `request_adoptions_no_delete` / `request_adoptions_no_replace` guards.

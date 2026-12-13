@@ -263,6 +263,7 @@ pub struct LiveSessionRuntime {
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
+    adoption_resolution: Option<crate::adoption_resolution::ResolutionHealth>,
     sessions: Arc<Mutex<HashMap<String, LiveSessionHandle>>>,
     main_session_starts: Mutex<HashMap<String, Arc<crate::main_session_start::StartupMonitor>>>,
     shutting_down: AtomicBool,
@@ -685,10 +686,15 @@ impl LiveSessionRuntime {
 
     pub fn try_with_coven_home(coven_home: PathBuf) -> Result<Self> {
         let event_writer = crate::event_writer::EventWriter::start(coven_home.clone())?;
+        // The ready event writer retains its initialized connection throughout
+        // service, including WAL reader state. Health uses only this immutable
+        // snapshot; each request still checks durable continuity itself.
+        let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
+            adoption_resolution,
             sessions: Arc::default(),
             main_session_starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
@@ -1518,6 +1524,10 @@ impl SessionRuntime for LiveSessionRuntime {
         self.event_writer
             .as_ref()
             .map(crate::event_writer::EventWriter::health)
+    }
+
+    fn adoption_resolution_health(&self) -> Option<crate::adoption_resolution::ResolutionHealth> {
+        self.adoption_resolution.clone()
     }
 }
 

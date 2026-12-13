@@ -14,7 +14,7 @@ source_adjacent_reason: "Defines the test-first implementation sequence for the 
 
 **Spec:** `specs/psyche/O4_CONTRACT_DESIGN.md`, approved by the user on 2026-10-30 at [PR #1627](https://github.com/OpenCoven/coven/pull/1627) at commit `f1209c3e1f9606e55da90d7b329124be3dd14485`; approval recorded in PR #1627 comment `6518059993`. Owning issue: [#1629](https://github.com/OpenCoven/coven/issues/1629), under #1230. Source inspection baseline: `0d22aca7f935f6e632e112c51171c2cd4c4f3477`.
 
-**Status:** Plan proposed for review. Design approval does not approve this plan or feature code. Execute only after the design is delivered on protected main and a maintainer explicitly approves this plan's exact revision. Record both merge and approval revisions on #1629 before the first implementation edit.
+**Status:** Execution authorized for the unchanged plan revision from PR #1630 (`34410e1e28dbef3d31c6fd8d9fd7124e61d93fb2`), as recorded in [#1629's next-phase start audit](https://github.com/OpenCoven/coven/issues/1629#issuecomment-6537654827), and reaffirmed by the user's implementation goal on 2026-11-03. The plan was delivered through protected main as `aa68f73ced5c921c59d4ffb9ffa989c6b13941ce`. This records implementation authorization; protected review, runtime/conformance acceptance, and downstream gates remain separate.
 
 ## Global Constraints
 
@@ -262,4 +262,4 @@ Self-review: every approved design section is mapped above; named types and func
 
 ## Execution handoff
 
-The plan must be reviewed as a concrete artifact before execution. No execution method has been selected. Native execution is the recommended starting point because Tasks 2–6 share storage, transaction and routing seams; independently editing those in parallel would make correctness harder to review. If the user selects subagent-driven execution instead, serialize dependent implementation tasks and use fresh review gates rather than concurrent edits to shared files. Either choice remains blocked until explicit approval of this plan revision, and neither choice grants merge/deployment/conformance authority beyond the owning issue's gates.
+The execution authorization and exact revisions are recorded above. Native execution was selected on 2026-11-03 because Tasks 2–6 share storage, transaction and routing seams; independently editing those in parallel would make correctness harder to review. Execute dependent tasks in order with fresh verification gates. This grants no merge/deployment/conformance authority beyond the owning issue's gates.

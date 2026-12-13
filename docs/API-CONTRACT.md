@@ -279,6 +279,9 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
     "afsCommitReceipt": true,
     "executionBindingContracts": ["psyche.execution_binding.v1"],
     "requestAdoptionContracts": ["psyche.request_adoption.v1"],
+    "adoptionResolutionContracts": [],
+    "adoptionResolutionAuthorityId": null,
+    "adoptionResolutionRetention": null,
     "sessionPolicyContracts": ["coven.session-policy.v1"],
     "replyAttributionContracts": ["coven.reply_attribution.v1"]
   },
@@ -330,9 +333,9 @@ durability.
 
 ### Capability fields
 
-The health example contains all 21 common capability fields.
+The health example contains all 24 common capability fields.
 
-Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 25th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 24 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
@@ -356,6 +359,9 @@ Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-w
 | `afsCommitDryRun` | boolean | AFS commit accepts the side-effect-free `dryRun` contract. |
 | `executionBindingContracts` | string array | Psyche execution-binding contract names this daemon accepts. Currently `["psyche.execution_binding.v1"]`. This remains the additive O2 capability field, including for O2-only bound kill integrations. See [Psyche execution binding contract (`v1`)](#psyche-execution-binding-contract-v1). |
 | `requestAdoptionContracts` | string array | Psyche request-adoption contract names accepted by the dedicated adopted launch/input routes. Currently `["psyche.request_adoption.v1"]`. This O3 value advertises the composite adopted-route contract, including its mandatory per-request exact O2 proof. The bundled adopted client checks this exact value before POST and does not independently gate those methods on `executionBindingContracts`; absence, malformed data, or an unsupported value fails locally without legacy fallback. See [Psyche request-adoption contract (`v1`)](#psyche-request-adoption-contract-v1). |
+| `adoptionResolutionContracts` | string array | A ready owner-local daemon advertises `["psyche.adoption_resolution.v1"]`. The example shows the empty list returned without a ready authority. |
+| `adoptionResolutionAuthorityId` | string or null | Canonical UUID of the ready store authority. Persist it before dispatch. A missing id leaves outstanding requests unresolved. |
+| `adoptionResolutionRetention` | string or null | Exactly `indefinite` for the ready contract. No other value qualifies. |
 | `replyAttributionContracts` | string array | Currently `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. |
 | `lifecycleShutdown` | optional string | Windows only. Currently `"observed-workers-v1"`. Omitted on other platforms and older daemons; see [Windows lifecycle shutdown](#windows-lifecycle-shutdown). |
 
