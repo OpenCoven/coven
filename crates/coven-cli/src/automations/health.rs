@@ -63,7 +63,7 @@ pub fn routine_health(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
     let next_due_at = if retry_state.is_some() {
         None
     } else {
-        next_due(&definition.rrule, definition.timezone, now)
+        next_due(&definition.rrule, &definition.timezone, now)
             .map_err(|error| anyhow::anyhow!("{error}"))?
             .map(|slot| slot.millis_z())
     };

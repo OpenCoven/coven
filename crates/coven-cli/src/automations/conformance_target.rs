@@ -3074,7 +3074,7 @@ fn calendar_schedule_resolution_case_matches(
     }))
     .map_err(|_| "conformance vector is invalid")?;
     let from = canonical_timestamp(&case.from).ok_or("conformance vector is invalid")?;
-    let observed = super::schedule::next_due(&definition.rrule, definition.timezone, from);
+    let observed = super::schedule::next_due(&definition.rrule, &definition.timezone, from);
 
     Ok(match (&case.expected, observed) {
         (ExpectedCalendarScheduleResolution::Scheduled { next_due_at }, Ok(Some(observed))) => {
@@ -4595,7 +4595,7 @@ fn scheduled_after(
     definition: &super::definition::RoutineDefinition,
     instant: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    super::schedule::next_due(&definition.rrule, definition.timezone, instant)
+    super::schedule::next_due(&definition.rrule, &definition.timezone, instant)
         .ok()
         .flatten()
 }

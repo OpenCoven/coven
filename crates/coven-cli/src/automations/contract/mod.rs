@@ -276,7 +276,7 @@ mod tests {
 
             let actual = crate::automations::schedule::next_due(
                 vector["rrule"].as_str().unwrap(),
-                timezone,
+                &timezone,
                 from,
             )
             .unwrap()

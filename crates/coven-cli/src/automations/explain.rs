@@ -891,7 +891,7 @@ pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
     if let (true, Some(definition)) = (conditions.is_empty(), definition) {
         // Validation admits only DAILY or WEEKLY rules with an hour and an
         // exact timezone, which always have a slot within the search window.
-        let slot = super::schedule::next_due(&definition.rrule, definition.timezone, now)
+        let slot = super::schedule::next_due(&definition.rrule, &definition.timezone, now)
             .map_err(|_| anyhow!("the routine schedule could not be evaluated"))?
             .ok_or_else(|| anyhow!("the routine schedule has no next slot"))?;
         conditions.push(Condition {

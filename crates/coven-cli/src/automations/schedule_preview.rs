@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::definition::{RoutineDefinition, RoutineStatus, RoutineTimezone};
+use super::definition::{RoutineDefinition, RoutineStatus};
 use super::occurrences::{
     latest_due_slot_after, latest_scheduled_slot, planning_cursor, scheduled_occurrence_id,
     stored_definition, verified_revision, ACTIVE_STATUS,
@@ -348,7 +348,7 @@ fn routine_rows(
     // one millisecond early to include a slot at `from`.
     let mut walk = request.from - Duration::milliseconds(1);
     while rows.len() < budget {
-        let Ok(next) = next_due(&definition.rrule, definition.timezone, walk) else {
+        let Ok(next) = next_due(&definition.rrule, &definition.timezone, walk) else {
             return skip(Disposition::SkippedDefinitionUnavailable);
         };
         let Some(slot) = next.filter(|slot| *slot < request.to) else {
@@ -375,7 +375,7 @@ fn routine_rows(
             automation_id: record.id.clone(),
             revision: record.revision,
             slot: Some(slot.millis_z()),
-            local_slot: Some(local_slot(&definition, slot)),
+            local_slot: Some(local_slot(&definition, slot).map_err(anyhow::Error::msg)?),
             disposition,
             occurrence_revision: fenced.and_then(|revision| u64::try_from(revision).ok()),
             occurrence_id: fenced.map(|_| occurrence_id),
@@ -385,13 +385,10 @@ fn routine_rows(
 }
 
 /// The slot as wall-clock time in the routine's timezone, with its offset.
-fn local_slot(definition: &RoutineDefinition, slot: DateTime<Utc>) -> String {
-    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S%:z";
-    match definition.timezone {
-        RoutineTimezone::Iana(timezone) => slot.with_timezone(&timezone).format(FORMAT),
-        RoutineTimezone::Utc | RoutineTimezone::Local => slot.format(FORMAT),
-    }
-    .to_string()
+fn local_slot(definition: &RoutineDefinition, slot: DateTime<Utc>) -> Result<String, String> {
+    let local =
+        super::schedule::schedule_second(slot)?.to_zoned_datetime(definition.timezone.zone()?);
+    Ok(local.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
 }
 
 #[cfg(test)]

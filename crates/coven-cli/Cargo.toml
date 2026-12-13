@@ -126,7 +126,7 @@ textwrap = "0.16"
 unicode-casefold = "0.2.0"
 # Shares the already-locked Unicode property data used by the URL stack.
 icu_properties = "2.2.0"
-chrono-tz = "0.10.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 iana-time-zone = "0.1.65"
 tempfile = "3"
 # Noise framework for the candidate E2EE profile; enable only its required primitives.

@@ -8,7 +8,8 @@
 
 use std::path::{Component, Path};
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
+use jiff::civil::Date;
 use regex::{Regex, RegexBuilder};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -149,7 +150,7 @@ impl RoutinePostcondition {
         if final_line.starts_with(FAILED_PREFIX) {
             return unmet("the final output line reports failure");
         }
-        let (today, yesterday) = match local_dates(run.timezone, run.started_at) {
+        let (today, yesterday) = match local_dates(run.timezone.clone(), run.started_at) {
             Ok(dates) => dates,
             Err(_) => return unmet("the run's local date could not be resolved"),
         };
@@ -213,8 +214,8 @@ impl RoutinePostcondition {
 /// clock; a run's own write must never look older than its start.
 const MTIME_SLACK: chrono::Duration = chrono::Duration::seconds(2);
 
-fn sample_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2000, 1, 1).expect("a valid sample date")
+fn sample_date() -> Date {
+    Date::new(2000, 1, 1).expect("a valid sample date")
 }
 
 /// The values a run substitutes for each placeholder.
@@ -225,12 +226,12 @@ struct Placeholders {
 }
 
 impl Placeholders {
-    fn new(cwd: Option<&str>, today: NaiveDate, yesterday: NaiveDate) -> Self {
+    fn new(cwd: Option<&str>, today: Date, yesterday: Date) -> Self {
         Self {
             // `{cwd}/x` must not become `//x` for a cwd with a trailing slash.
             cwd: cwd.map(|cwd| cwd.trim_end_matches(['/', '\\']).to_owned()),
-            today: today.format("%Y-%m-%d").to_string(),
-            yesterday: yesterday.format("%Y-%m-%d").to_string(),
+            today: today.to_string(),
+            yesterday: yesterday.to_string(),
         }
     }
 
@@ -292,15 +293,14 @@ fn has_parent_component(path: &str) -> bool {
 fn local_dates(
     timezone: RoutineTimezone,
     started_at: DateTime<Utc>,
-) -> Result<(NaiveDate, NaiveDate), String> {
-    let today = match timezone.resolve_for_persistence()? {
-        RoutineTimezone::Utc => started_at.date_naive(),
-        RoutineTimezone::Iana(timezone) => started_at.with_timezone(&timezone).date_naive(),
-        RoutineTimezone::Local => return Err("timezone did not resolve".to_string()),
-    };
+) -> Result<(Date, Date), String> {
+    let zone = timezone.resolve_for_persistence()?.zone()?;
+    let today = zone
+        .to_datetime(super::schedule::schedule_second(started_at)?)
+        .date();
     let yesterday = today
-        .checked_sub_days(Days::new(1))
-        .ok_or_else(|| "the run's start date has no previous day".to_string())?;
+        .yesterday()
+        .map_err(|_| "the run's start date has no previous day".to_string())?;
     Ok((today, yesterday))
 }
 
@@ -400,7 +400,7 @@ mod tests {
     }
 
     fn chicago() -> RoutineTimezone {
-        RoutineTimezone::Iana("America/Chicago".parse().unwrap())
+        RoutineTimezone::parse("America/Chicago").unwrap()
     }
 
     struct Workspace {
@@ -709,8 +709,8 @@ mod tests {
         assert_eq!(
             local_dates(chicago(), noon_chicago()).unwrap(),
             (
-                NaiveDate::from_ymd_opt(2026, 11, 22).unwrap(),
-                NaiveDate::from_ymd_opt(2026, 11, 21).unwrap()
+                Date::new(2026, 11, 22).unwrap(),
+                Date::new(2026, 11, 21).unwrap()
             )
         );
     }
