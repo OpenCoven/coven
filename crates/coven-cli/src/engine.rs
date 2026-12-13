@@ -177,6 +177,14 @@ pub(crate) fn engine_version_until(binary: &Path, deadline: Instant) -> Result<(
         .ok_or_else(|| anyhow!("engine version response is not a supported version"))
 }
 
+// Reserve cleanup time even when earlier Doctor checks consumed the budget
+// before an engine command could start.
+fn probe_deadline(total_deadline: Instant, now: impl FnOnce() -> Instant) -> Option<Instant> {
+    const CLEANUP_BUDGET: Duration = Duration::from_millis(500);
+    let deadline = total_deadline.checked_sub(CLEANUP_BUDGET)?;
+    (now() < deadline).then_some(deadline)
+}
+
 /// Observe only an owned local engine process, including stdout EOF and cleanup.
 /// The caller supplies an absolute deadline so sequential probes share a budget.
 pub(crate) fn probe_stdout(
@@ -190,11 +198,7 @@ pub(crate) fn probe_stdout(
     use std::sync::mpsc::{self, TryRecvError};
     use std::time::{Duration, Instant};
 
-    const CLEANUP_BUDGET: Duration = Duration::from_millis(500);
-    let probe_deadline = total_deadline.checked_sub(CLEANUP_BUDGET)?;
-    if Instant::now() >= probe_deadline {
-        return None;
-    }
+    let probe_deadline = probe_deadline(total_deadline, Instant::now)?;
 
     let mut command = Command::new(binary);
     command
@@ -358,6 +362,24 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn no_probe_starts_with_only_cleanup_time_remaining() {
+        let start = Instant::now();
+        let end = start + PROBE_TIMEOUT;
+        let cutoff = start + Duration::from_millis(2500);
+        assert_eq!(probe_deadline(end, || start), Some(cutoff));
+        assert_eq!(
+            probe_deadline(end, || cutoff - Duration::from_millis(1)),
+            Some(cutoff)
+        );
+        assert_eq!(probe_deadline(end, || cutoff), None);
+        assert_eq!(
+            probe_deadline(end, || start + Duration::from_millis(2850)),
+            None
+        );
+        assert_eq!(probe_deadline(end, || end), None);
     }
 
     #[test]

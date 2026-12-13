@@ -48,13 +48,16 @@ mod host_cli;
 mod host_sync;
 mod install_conflict;
 #[rustfmt::skip]
-mod request_adoption;
+mod reply_attribution;
 mod adoption_gate;
 mod automations;
 mod executor_node;
 mod familiar_cli;
 mod familiar_create;
 mod familiar_identity;
+mod familiar_orders;
+mod reply_attribution_routes;
+mod request_adoption;
 // Familiar Contract binding issuer; no production caller until the trusted
 // Runtime Authority adapter (coven#857 slice 6).
 mod durable_fs;
@@ -181,6 +184,17 @@ struct Cli {
 
 impl Cli {
     fn validate(self) -> std::result::Result<Self, clap::Error> {
+        if let Some(Command::Automations {
+            command: AutomationsCommand::Events { stream, id, .. },
+        }) = &self.command
+        {
+            if !automations::events_cli::valid_stream(*stream, id.as_deref()) {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::ValueValidation,
+                    "automations events requires a valid --id for automation, occurrence or run and no --id for feed",
+                ));
+            }
+        }
         if let Some(Command::Memory {
             command: Some(memory_command),
             json,
@@ -253,6 +267,12 @@ fn parse_nonempty_arg(value: &str) -> std::result::Result<String, String> {
     } else {
         Ok(value.to_owned())
     }
+}
+
+fn parse_rfc3339_arg(value: &str) -> std::result::Result<String, String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|_| value.to_owned())
+        .map_err(|_| "value must be an RFC 3339 timestamp, such as 2027-01-04T09:00:00Z".to_owned())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -404,8 +424,14 @@ struct RunFamiliars {
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
     Chat,
-    #[command(about = "Open the interactive Coven UI (same as `coven chat`)")]
-    Tui,
+    #[command(about = "Open the interactive Coven UI")]
+    Tui {
+        #[arg(
+            long,
+            help = "Open Coven's native terminal UI without the Coven Code engine"
+        )]
+        native: bool,
+    },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
     )]
@@ -1670,6 +1696,42 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        about = "Preview the slots the planner would consider in a window (read-only, --dry-run)"
+    )]
+    Schedule {
+        /// Window start, RFC 3339; slots at or after it are listed
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        from: String,
+        /// Window end, RFC 3339; slots before it are listed (at most 15 days after --from)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        to: String,
+        /// Preview one routine instead of every routine
+        #[arg(long)]
+        automation: Option<String>,
+        /// When the next planning pass is assumed to run, RFC 3339 (default: now)
+        #[arg(long, value_parser = parse_rfc3339_arg)]
+        observed_at: Option<String>,
+        /// The most rows to return
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=500))]
+        limit: Option<u16>,
+        /// Required: the command only previews; no form changes the schedule
+        #[arg(long, required = true)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(
+        about = "Preview which recovery the stored evidence supports for one held run (--dry-run)"
+    )]
+    Reconcile {
+        run_id: String,
+        /// Required: only the read-only preview exists
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Retry a run held after a failure, before its deadline")]
     Retry {
         run_id: String,
@@ -1682,6 +1744,29 @@ enum AutomationsCommand {
         /// A note recorded with the new attempt
         #[arg(long)]
         note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Page through committed events through the owner-local daemon")]
+    Events {
+        /// The stream to read; the feed is every stream's events in commit order
+        #[arg(long, value_enum, default_value = "feed")]
+        stream: automations::events_cli::StreamArg,
+        /// The routine, occurrence or run whose stream to read; not used with the feed
+        #[arg(long)]
+        id: Option<String>,
+        /// Return the events after this cursor, taken from an earlier page
+        #[arg(
+            long,
+            conflicts_with = "from",
+            value_parser = clap::value_parser!(u64).range(..=automations::events_cli::CURSOR_MAX)
+        )]
+        after: Option<u64>,
+        /// Start at the first event recorded at or after this RFC 3339 time
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
         #[arg(long)]
         json: bool,
     },
@@ -2258,11 +2343,14 @@ fn main() -> Result<()> {
                 | AutomationsCommand::ScopedReadRelay
                 | AutomationsCommand::ApiKey { .. }
                 | AutomationsCommand::Leases { .. }
+                | AutomationsCommand::Events { .. }
                 | AutomationsCommand::Status { .. }
                 | AutomationsCommand::Occurrence { .. }
                 | AutomationsCommand::Run { .. }
                 | AutomationsCommand::Attempts { .. }
                 | AutomationsCommand::Explain { .. }
+                | AutomationsCommand::Schedule { .. }
+                | AutomationsCommand::Reconcile { .. }
                 | AutomationsCommand::Retry { .. }
         })
     ) || matches!(
@@ -2399,7 +2487,8 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) | Some(Command::Tui) => run_shared_interactive_shell(),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false),
+        Some(Command::Tui { native }) => run_shared_interactive_shell(native),
         Some(Command::Doctor { json }) => run_doctor(json),
         Some(Command::Setup {
             provider,
@@ -3116,6 +3205,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
+fn redact_session_id(session_id: &str) -> String {
+    let mut chars = session_id.chars();
+    let prefix: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     let store_path = coven_store_path()?;
     let conn = store::open_store(&store_path)?;
@@ -3171,33 +3270,38 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     for hit in &hits {
         println!(
             "{}  {}  [{}]  {}",
-            hit.created_at, hit.session_id, hit.kind, hit.snippet
+            hit.created_at,
+            redact_session_id(&hit.session_id),
+            hit.kind,
+            hit.snippet
         );
     }
     Ok(())
 }
 
-fn run_shared_interactive_shell() -> Result<()> {
-    // coven-code is the canonical interactive front-end. The only escape
-    // hatch is an explicit `COVEN_LEGACY_TUI=1`, which keeps the legacy
-    // in-process tui::shell available during the transition.
-    if legacy_tui_opted_in() {
+fn run_shared_interactive_shell(explicit_native: bool) -> Result<()> {
+    let native =
+        explicit_native || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
+    let stdin_is_terminal = io::stdin().is_terminal();
+    let stdout_is_terminal = io::stdout().is_terminal();
+
+    if !native && tui_opt_in_enabled(std::env::var("COVEN_LEGACY_TUI").ok().as_deref()) {
         eprintln!("{}", legacy_tui_warning_message(target_shell()));
-        return match interactive_shell_route(
-            None,
-            io::stdin().is_terminal(),
-            io::stdout().is_terminal(),
-        ) {
+        return match interactive_shell_route(stdin_is_terminal, stdout_is_terminal) {
             InteractiveShellRoute::Chat => tui::chat::run_chat(),
             InteractiveShellRoute::PlainCast => tui::shell::run(),
         };
     }
 
-    if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+    if !(stdin_is_terminal && stdout_is_terminal) {
         anyhow::bail!(
             "the interactive Coven UI needs a real terminal (stdin/stdout are not TTYs).\n\
              Try instead: coven doctor · coven sessions --plain · coven run <harness> \"<task>\""
         );
+    }
+
+    if native {
+        return tui::chat::run_chat();
     }
 
     match coven_code_binary() {
@@ -3205,8 +3309,8 @@ fn run_shared_interactive_shell() -> Result<()> {
         None => {
             let offer = should_offer_auto_install(
                 false,
-                io::stdin().is_terminal(),
-                io::stdout().is_terminal(),
+                stdin_is_terminal,
+                stdout_is_terminal,
                 auto_install_opted_out(),
             );
             if offer {
@@ -3335,15 +3439,8 @@ fn legacy_tui_instructions(shell: TargetShell) -> &'static str {
     }
 }
 
-/// `COVEN_LEGACY_TUI=1` (or `=true`) opts back into the in-process tui::shell.
-/// This is a transitional escape hatch, not the supported path.
-fn legacy_tui_opted_in() -> bool {
-    legacy_tui_value_opts_in(std::env::var("COVEN_LEGACY_TUI").ok().as_deref())
-}
-
-/// Pure predicate behind [`legacy_tui_opted_in`], split out so tests can pin
-/// the opt-in rules without mutating process-global environment variables.
-fn legacy_tui_value_opts_in(value: Option<&str>) -> bool {
+/// TUI environment switches take effect only when explicitly enabled.
+fn tui_opt_in_enabled(value: Option<&str>) -> bool {
     matches!(value, Some("1") | Some("true"))
 }
 
@@ -3521,7 +3618,6 @@ fn try_delegate_to_coven_code(binary: &Path) -> Result<()> {
 }
 
 fn interactive_shell_route(
-    _command: Option<&Command>,
     stdin_is_terminal: bool,
     stdout_is_terminal: bool,
 ) -> InteractiveShellRoute {
@@ -3552,6 +3648,9 @@ struct DoctorReport {
     engine_auth: Option<Option<bool>>,
     familiars_manifest: PathBuf,
     familiars: std::result::Result<Vec<cockpit_sources::FamiliarDto>, String>,
+    /// `COVEN_HOME/orders.toml`, the familiar orders registry.
+    orders_registry: PathBuf,
+    orders: familiar_orders::OrdersStatus,
     default_harness: Option<String>,
 }
 
@@ -3601,7 +3700,10 @@ impl DoctorReport {
                 .map(engine::version_meets_minimum)
                 .unwrap_or(true),
         };
-        daemon_ok && repos_ok && harness_ok && engine_ok
+        // An absent registry only warns: orders are not enforced until the
+        // canon is installed. An installed registry that the store breaks fails.
+        let orders_ok = !matches!(self.orders, familiar_orders::OrdersStatus::Invalid(_));
+        daemon_ok && repos_ok && harness_ok && engine_ok && orders_ok
     }
 }
 
@@ -3688,10 +3790,13 @@ fn gather_doctor_report() -> Result<DoctorReport> {
         None => (None, None),
     };
     let familiars = cockpit_sources::read_familiars(&home).map_err(|err| format!("{err:#}"));
+    let orders = familiar_orders::check(&home);
     Ok(DoctorReport {
         mobile_relay_connection,
         mobile_direct_connection,
         familiars_manifest: home.join("familiars.toml"),
+        orders_registry: familiar_orders::registry_path(&home),
+        orders,
         home,
         project_root,
         daemon,
@@ -3925,6 +4030,7 @@ fn print_doctor_prose(report: &DoctorReport) {
     }
 
     print_familiars_section(&report.familiars_manifest, &report.familiars);
+    print_orders_section(report);
 
     println!("\nCredentials:");
     for line in credentials_lines(report.engine_auth, &report.harnesses) {
@@ -4034,6 +4140,7 @@ impl DoctorJsonPathRedactor {
             &report.familiars_manifest,
             "<familiars-manifest>".to_string(),
         );
+        add_path(&report.orders_registry, "<orders-registry>".to_string());
         if let Some(engine) = &report.engine {
             add_path(&engine.path, "<engine>".to_string());
         }
@@ -4309,6 +4416,7 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
         ),
         Ok(familiars) => DoctorCheck::pass("familiars", format!("{} configured", familiars.len())),
     });
+    checks.push(orders_check(report, &paths));
 
     if let Some(auth) = report.engine_auth {
         checks.push(match auth {
@@ -4357,6 +4465,91 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
     }
 
     checks
+}
+
+/// True when the store has at least one familiar, or its roster cannot be read.
+/// With no familiars there is nothing to order, so a missing registry passes.
+fn doctor_has_familiars(report: &DoctorReport) -> bool {
+    report
+        .familiars
+        .as_ref()
+        .map_or(true, |familiars| !familiars.is_empty())
+}
+
+const ORDERS_NOT_INSTALLED_HINT: &str =
+    "familiar orders are not enforced until the orders registry is installed";
+const ORDERS_INVALID_HINT: &str =
+    "fix the orders registry, familiars.toml or ROLE.md frontmatter; doctor reports only and changes nothing";
+
+fn orders_check(report: &DoctorReport, paths: &DoctorJsonPathRedactor) -> DoctorCheck {
+    let registry = paths.role_path(&report.orders_registry, "<orders-registry>");
+    match &report.orders {
+        familiar_orders::OrdersStatus::NotInstalled if doctor_has_familiars(report) => {
+            DoctorCheck::warn(
+                "orders",
+                format!("not installed ({registry})"),
+                Some(ORDERS_NOT_INSTALLED_HINT.to_string()),
+            )
+        }
+        familiar_orders::OrdersStatus::NotInstalled => {
+            DoctorCheck::pass("orders", format!("not installed ({registry})"))
+        }
+        familiar_orders::OrdersStatus::Valid(summary) => DoctorCheck::pass(
+            "orders",
+            format!(
+                "{} orders, {} familiars, {} roles valid",
+                summary.orders, summary.familiars, summary.roles
+            ),
+        ),
+        familiar_orders::OrdersStatus::Invalid(errors) => DoctorCheck::fail(
+            "orders",
+            format!(
+                "{} problem(s): {}",
+                errors.len(),
+                paths.text(errors.join("; "))
+            ),
+            Some(ORDERS_INVALID_HINT.to_string()),
+        ),
+    }
+}
+
+/// Familiar orders: registry state and every rule violation, one per line.
+fn print_orders_section(report: &DoctorReport) {
+    let registry = report.orders_registry.display();
+    match &report.orders {
+        familiar_orders::OrdersStatus::NotInstalled => {
+            if !doctor_has_familiars(report) {
+                return;
+            }
+            println!("\nOrders:");
+            print_doctor_line(format!("  [--] not installed ({registry})"));
+            print_doctor_line(format!("       {ORDERS_NOT_INSTALLED_HINT}"));
+        }
+        familiar_orders::OrdersStatus::Valid(summary) => {
+            println!();
+            print_doctor_line(format!("Orders ({registry}):"));
+            print_doctor_line(format!(
+                "  [OK] {} orders, {} familiars, {} roles valid",
+                summary.orders, summary.familiars, summary.roles
+            ));
+            let members = summary
+                .members
+                .iter()
+                .map(|(order, count)| format!("{order}={count}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            print_doctor_line(format!("       {members}"));
+        }
+        familiar_orders::OrdersStatus::Invalid(errors) => {
+            println!();
+            print_doctor_line(format!("Orders ({registry}):"));
+            print_doctor_line(format!("  [!!] {} problem(s):", errors.len()));
+            for error in errors {
+                print_doctor_line(format!("       - {error}"));
+            }
+            print_doctor_line(format!("       {ORDERS_INVALID_HINT}"));
+        }
+    }
 }
 
 fn doctor_json_body(report: &DoctorReport) -> serde_json::Value {
@@ -4923,6 +5116,7 @@ fn launch_patch_session(request: &patch::PatchRequest) -> Result<String> {
         labels: Vec::new(),
         visibility: None,
     });
+    let _session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
     store::insert_session(&conn, &record)?;
     let metadata = serde_json::json!({
         "patchTarget": request.repo.repo_name,
@@ -5045,6 +5239,30 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             automation_id,
             json,
         } => run(View::Explain(&automation_id), json),
+        AutomationsCommand::Schedule {
+            from,
+            to,
+            automation,
+            observed_at,
+            limit,
+            // Required by the parser; there is no other mode.
+            dry_run: _,
+            json,
+        } => automations::schedule_cli::run(
+            &automations::schedule_cli::Args {
+                from: &from,
+                to: &to,
+                automation: automation.as_deref(),
+                observed_at: observed_at.as_deref(),
+                limit,
+            },
+            json,
+        ),
+        AutomationsCommand::Reconcile {
+            run_id,
+            dry_run,
+            json,
+        } => automations::operator_cli::reconcile(&run_id, dry_run, json),
         AutomationsCommand::Retry {
             run_id,
             prior_attempt,
@@ -5064,6 +5282,23 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             cursor,
             json,
         } => automations::lease_cli::run(automation_id.as_deref(), limit, cursor.as_deref(), json),
+        AutomationsCommand::Events {
+            stream,
+            id,
+            after,
+            from,
+            limit,
+            json,
+        } => automations::events_cli::run(
+            &automations::events_cli::Query {
+                stream,
+                id: id.as_deref(),
+                after,
+                from: from.as_deref(),
+                limit,
+            },
+            json,
+        ),
         AutomationsCommand::ScopedReadRelay => run_scoped_read_relay(),
         AutomationsCommand::ApiKey { command } => run_api_key_command(command),
         AutomationsCommand::Conformance { command } => match command {
@@ -5916,7 +6151,14 @@ pub(crate) fn exit_checks_failed() -> ! {
 /// Exit with the failed session's exit code so scripts can gate on
 /// `coven run ... && next-step`. The ledger has already recorded the failure
 /// and, on stream paths, the JSONL result event has already been emitted.
-fn exit_with_session_code(exit_code: i32, stream_json: bool) -> ! {
+fn exit_with_session_code(
+    exit_code: i32,
+    stream_json: bool,
+    owner: store::direct_owner::Owner,
+) -> ! {
+    // process::exit skips destructors. The terminal result is already durable,
+    // so discard the marker here as on a normal return.
+    drop(owner);
     if !stream_json {
         eprintln!("session failed (exit code {exit_code})");
     }
@@ -6333,6 +6575,10 @@ fn run_session(
             .clone()
             .unwrap_or_else(|| source.id.clone())
     });
+
+    // Direct ownership is per ledger row, independent of the engine history
+    // lock below. Take it before any of the insertion paths can publish the row.
+    let session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
 
     // Held until this process exits, so a later start sees this run as live.
     let mut _fresh_owner = None;
@@ -6764,7 +7010,7 @@ fn run_session(
             store::archive_session(&conn, &record.id, &archived_at)?;
         }
         if is_error && exit_code != 0 {
-            exit_with_session_code(exit_code, true);
+            exit_with_session_code(exit_code, true, session_owner);
         }
         return Ok(());
     }
@@ -6946,7 +7192,7 @@ fn run_session(
                 .exit_code
                 .filter(|code| *code != 0)
                 .unwrap_or(1);
-            exit_with_session_code(exit_code, true);
+            exit_with_session_code(exit_code, true, session_owner);
         }
         return Ok(());
     }
@@ -7068,7 +7314,7 @@ fn run_session(
                 }
             }
             if let Some(code) = result.exit_code.filter(|code| *code != 0) {
-                exit_with_session_code(code, stream_json);
+                exit_with_session_code(code, stream_json, session_owner);
             }
             Ok(())
         }
@@ -7753,6 +7999,60 @@ mod tests {
     }
 
     #[test]
+    fn automations_events_parses_a_page_request_and_refuses_bad_arguments() {
+        let events = |args: &[&str]| {
+            Cli::try_parse_from(["coven", "automations", "events"].iter().chain(args))
+                .and_then(Cli::validate)
+                .map(|_| ())
+                .map_err(|error| error.kind())
+        };
+        assert_eq!(events(&[]), Ok(()));
+        for args in [
+            &["--id", "all"][..],
+            &["--stream", "feed", "--id", "all"],
+            &["--stream", "automation"],
+            &["--stream", "occurrence"],
+            &["--stream", "run"],
+            &["--stream", "run", "--id", "a\rb"],
+        ] {
+            assert!(events(args).is_err(), "{args:?}");
+        }
+        assert_eq!(
+            events(&["--stream", "run", "--id", "run-1", "--after", "7", "--limit", "1000"]),
+            Ok(())
+        );
+        assert_eq!(
+            events(&["--from", "2026-09-01T09:00:00Z", "--limit", "1", "--json"]),
+            Ok(())
+        );
+        assert_eq!(
+            events(&["--after", "7", "--from", "2026-09-01T09:00:00Z"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+        for args in [
+            ["--limit", "0"],
+            ["--limit", "1001"],
+            ["--after", "9007199254740992"],
+        ] {
+            assert_eq!(
+                events(&args),
+                Err(clap::error::ErrorKind::ValueValidation),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            events(&["--stream", "private"]),
+            Err(clap::error::ErrorKind::InvalidValue)
+        );
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("automations")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("  events "), "{help}");
+    }
+
+    #[test]
     fn memory_open_rejects_list_flags_but_keeps_global_color_placements() {
         let error = Cli::try_parse_from(["coven", "memory", "--json", "open"])
             .and_then(Cli::validate)
@@ -8310,6 +8610,44 @@ mod tests {
     }
 
     #[test]
+    fn automations_reconcile_parses_and_runs_only_as_a_dry_run() {
+        for (args, dry_run) in [
+            (&["coven", "automations", "reconcile", "run-1"][..], false),
+            (
+                &[
+                    "coven",
+                    "automations",
+                    "reconcile",
+                    "run-1",
+                    "--dry-run",
+                    "--json",
+                ][..],
+                true,
+            ),
+        ] {
+            let Some(Command::Automations {
+                command:
+                    AutomationsCommand::Reconcile {
+                        run_id,
+                        dry_run: parsed,
+                        ..
+                    },
+            }) = Cli::parse_from(args).command
+            else {
+                panic!("{args:?} did not parse as reconcile");
+            };
+            assert_eq!((run_id.as_str(), parsed), ("run-1", dry_run));
+        }
+        let error = run_automations_command(AutomationsCommand::Reconcile {
+            run_id: "run-1".to_owned(),
+            dry_run: false,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("--dry-run"), "{error}");
+    }
+
+    #[test]
     fn cli_parses_automations_conformance_target_commands() {
         assert!(matches!(
             Cli::parse_from(["coven", "automations", "conformance", "capability"]).command,
@@ -8830,9 +9168,16 @@ mod tests {
         let cli = Cli::parse_from(["coven", "tui"]);
 
         match cli.command {
-            Some(Command::Tui) => {}
+            Some(Command::Tui { native: false }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_accepts_native_tui_opt_in() {
+        let cli = Cli::parse_from(["coven", "tui", "--native"]);
+
+        assert!(matches!(cli.command, Some(Command::Tui { native: true })));
     }
 
     #[test]
@@ -8846,33 +9191,25 @@ mod tests {
     }
 
     #[test]
-    fn default_tui_and_chat_use_shared_chat_shell_for_interactive_terminals() {
+    fn legacy_tui_uses_chat_shell_for_interactive_terminals() {
         assert_eq!(
-            interactive_shell_route(None, true, true),
-            InteractiveShellRoute::Chat
-        );
-        assert_eq!(
-            interactive_shell_route(Some(&Command::Tui), true, true),
-            InteractiveShellRoute::Chat
-        );
-        assert_eq!(
-            interactive_shell_route(Some(&Command::Chat), true, true),
+            interactive_shell_route(true, true),
             InteractiveShellRoute::Chat
         );
     }
 
     #[test]
-    fn default_tui_and_chat_keep_plain_cast_output_for_pipes() {
+    fn legacy_tui_keeps_plain_cast_output_for_pipes() {
         assert_eq!(
-            interactive_shell_route(None, true, false),
+            interactive_shell_route(true, false),
             InteractiveShellRoute::PlainCast
         );
         assert_eq!(
-            interactive_shell_route(Some(&Command::Tui), false, true),
+            interactive_shell_route(false, true),
             InteractiveShellRoute::PlainCast
         );
         assert_eq!(
-            interactive_shell_route(Some(&Command::Chat), false, false),
+            interactive_shell_route(false, false),
             InteractiveShellRoute::PlainCast
         );
     }
@@ -10152,16 +10489,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_tui_opt_in_respects_env_var() {
-        // Exercises the pure predicate instead of mutating COVEN_LEGACY_TUI in
+    fn tui_opt_in_requires_an_explicit_true_value() {
+        // Exercises the pure predicate instead of mutating the TUI opt-in in
         // the process env: tests run multi-threaded by default, so unguarded
         // set_var/remove_var races with every other env read in the binary.
-        assert!(legacy_tui_value_opts_in(Some("1")));
-        assert!(legacy_tui_value_opts_in(Some("true")));
-        assert!(!legacy_tui_value_opts_in(Some("0")));
-        assert!(!legacy_tui_value_opts_in(Some("TRUE")));
-        assert!(!legacy_tui_value_opts_in(Some("")));
-        assert!(!legacy_tui_value_opts_in(None));
+        assert!(tui_opt_in_enabled(Some("1")));
+        assert!(tui_opt_in_enabled(Some("true")));
+        assert!(!tui_opt_in_enabled(Some("0")));
+        assert!(!tui_opt_in_enabled(Some("TRUE")));
+        assert!(!tui_opt_in_enabled(Some("")));
+        assert!(!tui_opt_in_enabled(None));
     }
 
     #[test]
@@ -10907,6 +11244,8 @@ mod tests {
             engine_auth: Some(Some(true)),
             familiars_manifest: PathBuf::from("/tmp/coven-home/familiars.toml"),
             familiars: Ok(vec![]),
+            orders_registry: PathBuf::from("/tmp/coven-home/orders.toml"),
+            orders: familiar_orders::OrdersStatus::NotInstalled,
             default_harness: Some("codex".to_string()),
         }
     }
@@ -10976,7 +11315,16 @@ mod tests {
         let mut unknown_engine_version = make_doctor_report();
         unknown_engine_version.engine.as_mut().unwrap().version = None;
 
+        let mut invalid_orders = make_doctor_report();
+        invalid_orders.orders =
+            familiar_orders::OrdersStatus::Invalid(vec!["familiar cody declares no order".into()]);
+
+        let mut uninstalled_orders = make_doctor_report();
+        uninstalled_orders.familiars = Err("unreadable".to_string());
+
         for (label, report) in [
+            ("invalid orders", &invalid_orders),
+            ("orders not installed", &uninstalled_orders),
             ("healthy", &healthy),
             ("stale daemon", &stale_daemon),
             ("bad repo", &bad_repo),
@@ -10993,6 +11341,57 @@ mod tests {
                 "{label}: check statuses disagree with healthy()"
             );
         }
+    }
+
+    #[test]
+    fn doctor_orders_check_warns_until_installed_and_fails_when_broken() {
+        let orders_check = |report: &DoctorReport| {
+            doctor_checks(report)
+                .into_iter()
+                .find(|check| check.id == "orders")
+                .expect("orders check")
+        };
+
+        // No familiars: nothing to order, so an absent registry passes.
+        let empty = make_doctor_report();
+        let check = orders_check(&empty);
+        assert_eq!(check.status, "pass");
+        assert_eq!(check.message, "not installed (<orders-registry>)");
+
+        // Familiars but no registry: a warning, never a failure.
+        let mut unordered = make_doctor_report();
+        unordered.familiars = Err("unreadable".to_string());
+        let check = orders_check(&unordered);
+        assert_eq!(check.status, "warn");
+        assert_eq!(check.message, "not installed (<orders-registry>)");
+        assert_eq!(check.hint.as_deref(), Some(ORDERS_NOT_INSTALLED_HINT));
+        assert!(unordered.healthy());
+
+        let mut valid = make_doctor_report();
+        valid.orders = familiar_orders::OrdersStatus::Valid(familiar_orders::OrdersSummary {
+            orders: 9,
+            familiars: 10,
+            roles: 19,
+            members: vec![],
+        });
+        let check = orders_check(&valid);
+        assert_eq!(check.status, "pass");
+        assert_eq!(check.message, "9 orders, 10 familiars, 19 roles valid");
+
+        let mut invalid = make_doctor_report();
+        invalid.orders = familiar_orders::OrdersStatus::Invalid(vec![
+            "order supreme holds 2 familiar(s) [\"cody\", \"nova\"], allowed 1..1".into(),
+            "could not read /tmp/coven-home/familiars.toml".into(),
+        ]);
+        let check = orders_check(&invalid);
+        assert_eq!(check.status, "fail");
+        assert_eq!(
+            check.message,
+            "2 problem(s): order supreme holds 2 familiar(s) [\"cody\", \"nova\"], allowed 1..1; \
+             could not read <familiars-manifest>"
+        );
+        assert_eq!(check.hint.as_deref(), Some(ORDERS_INVALID_HINT));
+        assert!(!invalid.healthy());
     }
 
     #[test]

@@ -199,6 +199,7 @@ desktop/apps -> Coven -> chat/intake client UI updates
 - `coven`, `coven chat`, and `coven tui` open the managed interactive UI
   powered by `coven-code`. The first interactive run offers to install the
   pinned engine if it is missing.
+- `coven tui --native` opens the opt-in Rust TUI in a real terminal. Use `COVEN_NATIVE_TUI=1` (or `true`) for clients that launch `coven` without arguments. The UI uses the local daemon and the selected harness. Start the daemon with `coven daemon start`, then use `/run <harness> <prompt>` and `/attach <session-id>` in the TUI. The opt-in takes precedence over the legacy setting and applies only to interactive entry points.
 - `COVEN_LEGACY_TUI=1` explicitly enables the deprecated, temporary
   in-process TUI compatibility fallback. It will be removed.
 - `coven doctor` checks store/project/harness readiness and prints next steps.

@@ -18,7 +18,152 @@ const POLL: Duration = Duration::from_secs(2);
 const WATCH_LEASE: Duration = Duration::from_secs(8);
 const MAX_COMPLETED: usize = 32;
 const MAX_QUEUED: usize = 32;
-type Outcome = std::result::Result<Value, String>;
+/// Error codes of the two workspace refusals (#1901). Every other host
+/// operation failure keeps `host_sync_failed`.
+const WORKSPACE_OVERLAP: &str = "host_root_overlaps_workspace";
+const WORKSPACE_UNVERIFIED: &str = "host_workspace_check_failed";
+const FAILED: &str = "host_sync_failed";
+
+/// A failed run: the code for the error envelope and the owner-facing message.
+#[derive(Clone, Debug)]
+struct Failure {
+    code: &'static str,
+    message: String,
+}
+
+impl Failure {
+    fn of(error: &anyhow::Error) -> Self {
+        Self {
+            code: error
+                .downcast_ref::<WorkspaceRefusal>()
+                .map_or(FAILED, |refusal| refusal.code),
+            message: format!("{error:#}"),
+        }
+    }
+}
+
+type Outcome = std::result::Result<Value, Failure>;
+
+/// Castle sync writes peer-committed bytes below its root with no Ward or
+/// Threads decision on the path. A familiar's workspace holds its identity and
+/// Ward files, so a root may not equal, contain or lie inside one.
+#[derive(Debug)]
+struct WorkspaceRefusal {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for WorkspaceRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkspaceRefusal {}
+
+/// Components for an overlap comparison. macOS and Windows volumes ignore
+/// case by default, so their components compare without it. On a
+/// case-sensitive volume there, that refuses two distinct folders that differ
+/// only in case, which is the safe direction.
+fn comparable(path: &Path) -> Vec<std::ffi::OsString> {
+    path.components()
+        .map(|part| {
+            let part = part.as_os_str();
+            if cfg!(any(target_os = "macos", windows)) {
+                part.to_string_lossy().to_lowercase().into()
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect()
+}
+
+fn overlap(left: &Path, right: &Path) -> bool {
+    let (left, right) = (comparable(left), comparable(right));
+    let shared = left.len().min(right.len());
+    left[..shared] == right[..shared]
+}
+
+/// Device and inode of each existing directory from `path` upward, and whether
+/// `path` itself exists (then it is first). A macOS firmlink such as
+/// `/System/Volumes/Data/Users/...`, a bind mount or a second mount of the
+/// same volume names one directory by two paths that `canonicalize` leaves
+/// apart, so the overlap check compares identities as well as paths.
+#[cfg(unix)]
+fn identities(path: &Path) -> Result<(bool, Vec<(u64, u64)>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut chain = Vec::new();
+    let mut itself = false;
+    for (depth, ancestor) in path.ancestors().enumerate() {
+        match std::fs::metadata(ancestor) {
+            Ok(meta) => {
+                itself |= depth == 0;
+                chain.push((meta.dev(), meta.ino()));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot read {}", ancestor.display()))
+            }
+        }
+    }
+    Ok((itself, chain))
+}
+
+/// Whether `left` and `right` are the same directory, or one lies inside the
+/// other, by filesystem identity rather than by path.
+#[cfg(unix)]
+fn same_place(left: &Path, right: &Path) -> Result<bool> {
+    let (left_exists, left_chain) = identities(left)?;
+    let (right_exists, right_chain) = identities(right)?;
+    Ok((right_exists && left_chain.contains(&right_chain[0]))
+        || (left_exists && right_chain.contains(&left_chain[0])))
+}
+
+/// The standard library has no stable file identity on Windows, so there the
+/// path comparison stands alone. A mapped drive and its UNC path can still
+/// name one folder twice.
+#[cfg(not(unix))]
+fn same_place(_left: &Path, _right: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+/// Refuse `root` when it equals, contains or lies inside any familiar
+/// workspace in this daemon's roster. The roster is read on every call, so a
+/// workspace configured after a Castle was bound takes effect on the next run.
+/// A roster or workspace that cannot be read or resolved refuses as well: the
+/// check is never skipped.
+fn refuse_workspace_overlap(root: &Path, home: &Path) -> Result<()> {
+    let unverified = |error: anyhow::Error| {
+        WorkspaceRefusal {
+        code: WORKSPACE_UNVERIFIED,
+        message: format!(
+            "cannot check the Castle folder against familiar workspaces: {error:#}; fix familiars.toml and retry"
+        ),
+    }
+    };
+    let root = physical_path(root)?;
+    let workspaces = crate::cockpit_sources::familiar_workspaces(home).map_err(unverified)?;
+    for workspace in workspaces {
+        let physical = physical_path(&workspace)
+            .with_context(|| format!("familiar workspace {}", workspace.display()))
+            .map_err(unverified)?;
+        let same = same_place(&root, &physical)
+            .with_context(|| format!("familiar workspace {}", physical.display()))
+            .map_err(unverified)?;
+        if same || overlap(&root, &physical) {
+            return Err(WorkspaceRefusal {
+                code: WORKSPACE_OVERLAP,
+                message: format!(
+                    "Castle folder {} overlaps the familiar workspace {}; choose a folder outside every familiar workspace",
+                    root.display(),
+                    physical.display()
+                ),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
 
 pub struct Workers {
     demo: Worker,
@@ -108,8 +253,34 @@ struct Shared {
     castle: CastleId,
     home: PathBuf,
     state_dir: PathBuf,
+    /// The bound Castle root, read once from the client state and again after
+    /// each configuration change. Only this daemon profile can rebind it.
+    root: Mutex<Option<PathBuf>>,
     jobs: Mutex<Jobs>,
     wake: Condvar,
+}
+
+impl Shared {
+    /// The run-time half of the workspace refusal: every sync, resolution and
+    /// watch poll passes this before the reconciler can write.
+    fn refuse_workspace_overlap(&self, client: &coven_host::Client) -> Result<()> {
+        let root = {
+            let mut bound = self.root.lock().unwrap_or_else(|err| err.into_inner());
+            match &*bound {
+                Some(root) => root.clone(),
+                None => {
+                    let status = client.status()?;
+                    let root = PathBuf::from(
+                        status["root"]
+                            .as_str()
+                            .context("host status reported no Castle folder")?,
+                    );
+                    bound.insert(root).clone()
+                }
+            }
+        };
+        refuse_workspace_overlap(&root, &self.home)
+    }
 }
 
 #[derive(Default)]
@@ -225,6 +396,7 @@ impl Worker {
                 castle,
                 home: home.to_owned(),
                 state_dir,
+                root: Mutex::default(),
                 jobs: Mutex::default(),
                 wake: Condvar::new(),
             }),
@@ -264,7 +436,15 @@ impl Worker {
         };
         // Filesystem and database operations can block. Keep the queue mutex
         // available for ticket polling and the daemon's bounded shutdown.
-        apply()?;
+        let applied = apply();
+        // The operation may have bound a root, or failed part-way through
+        // doing so. Read it again before the next run either way.
+        *self
+            .shared
+            .root
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
+        applied?;
         let mut jobs = self.jobs();
         jobs.last_sync = None;
         jobs.next_poll = Some(Instant::now());
@@ -360,13 +540,16 @@ fn reconcile(shared: &Shared) {
         jobs.current = Some(Running { id, sync: is_sync });
         drop(jobs);
         let outcome = std::panic::catch_unwind(|| {
-            task.perform(
-                coven_host::Client::for_profile(&shared.state_dir, &shared.home)
-                    .for_castle(&shared.castle),
-            )
+            let client = coven_host::Client::for_profile(&shared.state_dir, &shared.home)
+                .for_castle(&shared.castle);
+            shared.refuse_workspace_overlap(&client)?;
+            task.perform(client)
         })
-        .map_err(|_| "host worker panicked; inspect status before retrying".to_owned())
-        .and_then(|result| result.map_err(|err| format!("{err:#}")));
+        .map_err(|_| Failure {
+            code: FAILED,
+            message: "host worker panicked; inspect status before retrying".to_owned(),
+        })
+        .and_then(|result| result.map_err(|err| Failure::of(&err)));
         jobs = shared.jobs.lock().unwrap_or_else(|err| err.into_inner());
         jobs.current = None;
         if is_sync {
@@ -375,7 +558,12 @@ fn reconcile(shared: &Shared) {
                 .is_ok_and(|value| value["phase"] == "offline");
             jobs.last_sync = Some(match &outcome {
                 Ok(value) => value.clone(),
-                Err(error) => json!({"phase":"needs attention","error":error}),
+                Err(error) if error.code == FAILED => {
+                    json!({"phase":"needs attention","error":error.message})
+                }
+                Err(error) => {
+                    json!({"phase":"needs attention","error":error.message,"code":error.code})
+                }
             });
             jobs.next_poll = Some(Instant::now() + if offline { backoff } else { POLL });
             backoff = if offline {
@@ -431,9 +619,10 @@ fn dispatch(worker: &Worker, method: &str, route: &str, body: Option<&str>) -> R
             let root = physical_path(&input.root)?;
             let home = physical_path(&worker.shared.home)?;
             ensure!(
-                !root.starts_with(&home) && !home.starts_with(&root),
+                !root.starts_with(&home) && !home.starts_with(&root) && !same_place(&root, &home)?,
                 "keep the daemon home and Castle folder separate"
             );
+            refuse_workspace_overlap(&input.root, &worker.shared.home)?;
             worker.configure(|| client.initialize(&input.root))?;
         }
         ("POST", "/host/connect") => {
@@ -494,7 +683,7 @@ pub(crate) fn route(
         }
         return match jobs.completed.iter().find(|(previous, _)| *previous == id) {
             Some((_, Ok(outcome))) => json_response(200, outcome),
-            Some((_, Err(error))) => api_error(409, "host_sync_failed", error, None),
+            Some((_, Err(error))) => api_error(409, error.code, &error.message, None),
             None => api_error(404, "not_found", "Unknown or expired host run.", None),
         };
     }
@@ -510,13 +699,368 @@ pub(crate) fn route(
         Err(error) if error.is::<serde_json::Error>() => {
             api_error(400, "invalid_request", &error.to_string(), None)
         }
-        Err(error) => api_error(409, "host_sync_failed", &format!("{error:#}"), None),
+        Err(error) => {
+            let failure = Failure::of(&error);
+            api_error(409, failure.code, &failure.message, None)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A daemon profile with one familiar whose workspace lies outside the
+    /// daemon home, as `familiars.toml` allows.
+    struct Profile {
+        _temp: tempfile::TempDir,
+        base: PathBuf,
+        home: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl Profile {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let home = base.join("daemon");
+            std::fs::create_dir(&home).unwrap();
+            let workspace = base.join("familiars").join("sage");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::write(workspace.join("SOUL.md"), b"owner soul").unwrap();
+            Self {
+                _temp: temp,
+                base,
+                home,
+                workspace,
+            }
+        }
+
+        fn workers(&self) -> Workers {
+            Workers {
+                demo: Worker::with_state(&self.home, self.home.join("host")),
+                named: Mutex::default(),
+            }
+        }
+
+        /// Replace the roster: one familiar per workspace.
+        fn configure(&self, workspaces: &[&Path]) {
+            let mut roster = String::new();
+            for (index, workspace) in workspaces.iter().enumerate() {
+                // A TOML literal string keeps Windows separators as they are.
+                roster.push_str(&format!(
+                    "[[familiar]]\nid = \"familiar-{index}\"\nworkspace = '{}'\n\n",
+                    workspace.display()
+                ));
+            }
+            std::fs::write(self.home.join("familiars.toml"), roster).unwrap();
+        }
+
+        fn init(&self, workers: &Workers, route: &str, root: &Path) -> ApiResponse {
+            let body = json!({ "root": root }).to_string();
+            workers.route("POST", route, Some(&body)).unwrap()
+        }
+
+        /// Submit a run and wait for its result.
+        fn run(&self, workers: &Workers, route: &str, body: Option<&str>) -> ApiResponse {
+            let ticket = workers.route("POST", route, body).unwrap();
+            assert_eq!(ticket.status, 202, "{}", ticket.body);
+            let result = route.rsplit_once('/').unwrap().0.to_owned() + "/result";
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                let response = workers.route("POST", &result, Some(&ticket.body)).unwrap();
+                if response.status != 202 {
+                    return response;
+                }
+                assert!(Instant::now() < deadline, "host run never finished");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn code(response: &ApiResponse) -> String {
+        serde_json::from_str::<Value>(&response.body).unwrap()["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// Every path under `root`, with file contents, in a stable order.
+    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    out.push((path.clone(), None));
+                    walk(&path, out);
+                } else {
+                    out.push((path.clone(), Some(std::fs::read(&path).unwrap())));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if root.is_dir() {
+            walk(root, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn init_refuses_a_root_that_equals_contains_or_lies_inside_a_familiar_workspace() {
+        let profile = Profile::new();
+        profile.configure(&[&profile.workspace]);
+        let workers = profile.workers();
+        let mut refused = vec![
+            ("equal", profile.workspace.clone()),
+            ("containing", profile.base.join("familiars")),
+            ("inside", profile.workspace.join("notes")),
+            (
+                "inside, deeper",
+                profile.workspace.join("a").join("b").join("castle"),
+            ),
+        ];
+        #[cfg(any(target_os = "macos", windows))]
+        refused.push((
+            "equal, other case",
+            profile.base.join("FAMILIARS").join("Sage"),
+        ));
+        #[cfg(unix)]
+        {
+            let link = profile.base.join("link-to-workspace");
+            std::os::unix::fs::symlink(&profile.workspace, &link).unwrap();
+            refused.push(("a link to it", link.clone()));
+            refused.push(("inside through a link", link.join("castle")));
+        }
+        let before = tree(&profile.base);
+        for (case, root) in &refused {
+            for route in ["/host/init", "/host/castles/research/init"] {
+                let response = profile.init(&workers, route, root);
+                assert_eq!(response.status, 409, "{case}: {}", response.body);
+                assert_eq!(
+                    code(&response),
+                    WORKSPACE_OVERLAP,
+                    "{case}: {}",
+                    response.body
+                );
+            }
+        }
+        assert_eq!(
+            tree(&profile.base),
+            before,
+            "a refused init wrote something"
+        );
+        assert!(!profile.home.join("host").exists());
+
+        // A root that shares only a name prefix with the workspace is separate.
+        for (route, root) in [
+            ("/host/init", profile.base.join("Coven")),
+            (
+                "/host/castles/research/init",
+                profile.base.join("familiars-archive"),
+            ),
+        ] {
+            let response = profile.init(&workers, route, &root);
+            assert_eq!(response.status, 200, "{}", response.body);
+            assert!(root.join("Castles").is_dir());
+        }
+        assert_eq!(
+            std::fs::read(profile.workspace.join("SOUL.md")).unwrap(),
+            b"owner soul"
+        );
+    }
+
+    /// A firmlink names one directory by a second path that `canonicalize`
+    /// leaves unchanged, so only an identity comparison sees the overlap.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn init_refuses_a_root_that_reaches_a_workspace_or_the_home_through_a_firmlink() {
+        let profile = Profile::new();
+        profile.configure(&[&profile.workspace]);
+        let workers = profile.workers();
+        let alias =
+            |path: &Path| Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+        let workspace = alias(&profile.workspace);
+        assert!(
+            workspace.is_dir(),
+            "no firmlink alias at {}",
+            workspace.display()
+        );
+        assert_eq!(workspace.canonicalize().unwrap(), workspace);
+        let refused = [
+            ("equal", workspace.clone()),
+            ("inside", workspace.join("castle")),
+            ("containing", alias(&profile.base.join("familiars"))),
+        ];
+        let before = tree(&profile.base);
+        for (case, root) in &refused {
+            for route in ["/host/init", "/host/castles/research/init"] {
+                let response = profile.init(&workers, route, root);
+                assert_eq!(response.status, 409, "{case}: {}", response.body);
+                assert_eq!(
+                    code(&response),
+                    WORKSPACE_OVERLAP,
+                    "{case}: {}",
+                    response.body
+                );
+            }
+        }
+        let home = profile.init(&workers, "/host/init", &alias(&profile.home).join("castle"));
+        assert_eq!(home.status, 409, "{}", home.body);
+        assert!(
+            home.body
+                .contains("keep the daemon home and Castle folder separate"),
+            "{}",
+            home.body
+        );
+        assert_eq!(
+            tree(&profile.base),
+            before,
+            "a refused init wrote something"
+        );
+
+        // A separate folder reached through the firmlink still binds.
+        let root = alias(&profile.base.join("Coven"));
+        let response = profile.init(&workers, "/host/init", &root);
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    #[test]
+    fn the_daemon_home_refusal_keeps_its_code_and_message() {
+        let profile = Profile::new();
+        profile.configure(&[&profile.workspace]);
+        let workers = profile.workers();
+        for root in [
+            profile.home.clone(),
+            profile.home.join("castle"),
+            profile.base.clone(),
+        ] {
+            let response = profile.init(&workers, "/host/init", &root);
+            assert_eq!(response.status, 409, "{}", response.body);
+            assert_eq!(code(&response), "host_sync_failed");
+            assert!(
+                response
+                    .body
+                    .contains("keep the daemon home and Castle folder separate"),
+                "{}",
+                response.body
+            );
+        }
+        // A familiar without an explicit workspace lives under the daemon
+        // home, which that refusal already covers.
+        std::fs::write(
+            profile.home.join("familiars.toml"),
+            "[[familiar]]\nid = \"sage\"\n",
+        )
+        .unwrap();
+        let response = profile.init(
+            &workers,
+            "/host/init",
+            &profile.home.join("familiars").join("sage"),
+        );
+        assert_eq!(code(&response), "host_sync_failed", "{}", response.body);
+    }
+
+    #[test]
+    fn a_roster_that_cannot_be_read_refuses_the_root_instead_of_skipping_the_check() {
+        let profile = Profile::new();
+        std::fs::write(profile.home.join("familiars.toml"), "[[familiar]\nid = ").unwrap();
+        let workers = profile.workers();
+        let root = profile.base.join("Coven");
+        let response = profile.init(&workers, "/host/init", &root);
+        assert_eq!(response.status, 409, "{}", response.body);
+        assert_eq!(code(&response), WORKSPACE_UNVERIFIED, "{}", response.body);
+        assert!(!root.exists());
+        // A relative workspace cannot be compared with an absolute root.
+        std::fs::write(
+            profile.home.join("familiars.toml"),
+            "[[familiar]]\nid = \"sage\"\nworkspace = 'relative/sage'\n",
+        )
+        .unwrap();
+        let response = profile.init(&workers, "/host/init", &root);
+        assert_eq!(code(&response), WORKSPACE_UNVERIFIED, "{}", response.body);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_workspace_configured_after_binding_blocks_sync_resolve_watch_and_rebinding() {
+        let profile = Profile::new();
+        let workers = profile.workers();
+        let root = profile.base.join("Coven");
+        for route in ["/host/init", "/host/castles/research/init"] {
+            let response = profile.init(&workers, route, &root);
+            assert_eq!(response.status, 200, "{}", response.body);
+        }
+        // Without an overlap a run reaches the reconciler, which reports the
+        // missing peer in its own words.
+        let unconnected = profile.run(&workers, "/host/sync", None);
+        assert_ne!(
+            code(&unconnected),
+            WORKSPACE_OVERLAP,
+            "{}",
+            unconnected.body
+        );
+
+        let inside = root.join("Castles").join("demo").join("files").join("sage");
+        let cases: [(&str, &Path); 3] = [
+            ("workspace inside the Castle folder", &inside),
+            ("workspace equal to the Castle folder", &root),
+            ("workspace containing the Castle folder", &profile.base),
+        ];
+        for (case, workspace) in cases {
+            profile.configure(&[&profile.workspace, workspace]);
+            let before = tree(&root);
+            for prefix in ["/host", "/host/castles/research"] {
+                let sync = profile.run(&workers, &format!("{prefix}/sync"), None);
+                assert_eq!(sync.status, 409, "{case}: {}", sync.body);
+                assert_eq!(code(&sync), WORKSPACE_OVERLAP, "{case}: {}", sync.body);
+                let resolve = profile.run(
+                    &workers,
+                    &format!("{prefix}/resolve"),
+                    Some(r#"{"path":"files/note","resolution":"local"}"#),
+                );
+                assert_eq!(
+                    code(&resolve),
+                    WORKSPACE_OVERLAP,
+                    "{case}: {}",
+                    resolve.body
+                );
+                let rebind = profile.init(&workers, &format!("{prefix}/init"), &root);
+                assert_eq!(code(&rebind), WORKSPACE_OVERLAP, "{case}: {}", rebind.body);
+            }
+            assert_eq!(tree(&root), before, "{case}: a refused run wrote something");
+        }
+
+        // Removing the overlap lifts the refusal without a restart.
+        profile.configure(&[&profile.workspace]);
+        let cleared = profile.run(&workers, "/host/sync", None);
+        assert_ne!(code(&cleared), WORKSPACE_OVERLAP, "{}", cleared.body);
+        assert_eq!(cleared.body, unconnected.body);
+
+        // A watcher sees the same typed refusal in the reconciliation result.
+        // This comes last: a watch lease keeps polling, and a later sync
+        // ticket could share a poll that read the roster before a change.
+        profile.configure(&[&inside]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let watch = workers.route("POST", "/host/watch", None).unwrap();
+            assert_eq!(watch.status, 200, "{}", watch.body);
+            let result: Value = serde_json::from_str(&watch.body).unwrap();
+            if result["code"] == WORKSPACE_OVERLAP {
+                assert_eq!(result["phase"], "needs attention");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch never reported the refusal: {result}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        workers.stop();
+    }
 
     #[test]
     fn named_routes_isolate_tickets_and_reopen_the_same_profile_root() {

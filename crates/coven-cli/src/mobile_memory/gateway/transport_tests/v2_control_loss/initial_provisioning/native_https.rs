@@ -189,10 +189,7 @@ impl<'a> Https<'a> {
         roots
             .add(CertificateDer::from(identity.certificate_der.clone()))
             .unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let client = ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
+        let client = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_root_certificates(roots)
             .with_no_client_auth();
         Self {

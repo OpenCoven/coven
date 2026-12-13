@@ -22,6 +22,7 @@ use crate::{
     privacy::{self, PrivacyConfig},
 };
 
+pub(crate) mod direct_owner;
 mod durability;
 mod schema;
 pub(crate) use durability::{barrier as durable_barrier, transaction as durable_transaction};
@@ -2368,22 +2369,28 @@ pub fn update_session_conversation_id(
 }
 
 pub fn mark_running_sessions_orphaned(conn: &Connection, updated_at: &str) -> Result<usize> {
-    let updated = conn
-        .execute(
-            "UPDATE sessions
-             SET status = 'orphaned',
-                 updated_at = ?1
-             WHERE status = 'running'
-               AND external = 0",
-            params![updated_at],
-        )
-        .context("failed to mark running sessions orphaned")?;
+    // Snapshot IDs before probing. A direct launch starting during recovery
+    // either owns its lock already or is outside this snapshot. Recheck
+    // status and external ownership in the write, permitting a racing exit.
+    let mut query =
+        conn.prepare("SELECT id FROM sessions WHERE status = 'running' AND external = 0")?;
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut updated = 0;
+    for id in ids {
+        updated += direct_owner::recover(conn, &id, || {
+            Ok(usize::from(mark_session_orphaned_if_running(
+                conn, &id, updated_at,
+            )?))
+        })?;
+    }
     Ok(updated)
 }
 
-/// Live-daemon counterpart to [`mark_running_sessions_orphaned`] for one
-/// session (#1196). The row changes only while it is still `running` and
-/// daemon-hosted, so a late exit write or an external owner always wins.
+/// Guarded write shared by startup recovery and the daemon's own live
+/// sweep (#1196). Callers establish loss of ownership first. Recheck the
+/// status and external flag so a racing completion or external owner wins.
 /// Returns whether the row changed.
 pub fn mark_session_orphaned_if_running(
     conn: &Connection,
@@ -2408,7 +2415,7 @@ pub fn mark_session_orphaned_if_running(
 /// inserts the session row as `created` and only flips it to `running`
 /// right before launching the harness. A run process that dies between
 /// those two writes (fork exhaustion, missing adapter, crash) leaves a row
-/// no process owns, so only age can prove it dead. Rows created before the
+/// no process owns. Check direct ownership as well as age. Rows created before the
 /// cutoff become `failed`; newer rows stay untouched so a slow-but-live
 /// launch is never clobbered. Launch adoptions, historical reservations, and
 /// correlated automation runs are durable ownership evidence, so those rows
@@ -2418,25 +2425,35 @@ pub fn mark_stale_created_sessions_failed(
     created_before: &str,
     updated_at: &str,
 ) -> Result<usize> {
-    let updated = conn
-        .execute(
-            "UPDATE sessions
-             SET status = 'failed',
-                 updated_at = ?2
-             WHERE status = 'created' AND created_at < ?1
-               AND NOT EXISTS (
-                 SELECT 1 FROM request_adoptions
-                 WHERE request_adoptions.session_id = sessions.id
-                  AND request_adoptions.operation = 'launch'
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM automation_runs
-                 WHERE automation_runs.session_id = sessions.id
-                   AND automation_runs.status = 'running'
-               )",
-            params![created_before, updated_at],
-        )
-        .context("failed to mark stale created sessions failed")?;
+    let mut query = conn.prepare(
+        "SELECT id FROM sessions WHERE status = 'created' AND created_at < ?1 AND external = 0",
+    )?;
+    let ids = query
+        .query_map([created_before], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut updated = 0;
+    for id in ids {
+        updated += direct_owner::recover(conn, &id, || {
+            conn.execute(
+                "UPDATE sessions
+                 SET status = 'failed',
+                     updated_at = ?2
+                 WHERE id = ?3 AND external = 0 AND status = 'created' AND created_at < ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM request_adoptions
+                     WHERE request_adoptions.session_id = sessions.id
+                      AND request_adoptions.operation = 'launch'
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM automation_runs
+                     WHERE automation_runs.session_id = sessions.id
+                       AND automation_runs.status = 'running'
+                   )",
+                params![created_before, updated_at, id],
+            )
+            .context("failed to mark stale created sessions failed")
+        })?;
+    }
     Ok(updated)
 }
 
@@ -3814,31 +3831,51 @@ fn insert_event_raw(
     sensitive: bool,
     request_adoption_id: Option<&str>,
 ) -> Result<()> {
-    conn.execute(
-        "INSERT INTO events (
-            id,
-            session_id,
-            kind,
-            payload_json,
-            created_at,
-            redaction_status,
-            sensitive,
-            request_adoption_id
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
+    conn.execute_batch("SAVEPOINT insert_event_raw")
+        .context("failed to start event insertion savepoint")?;
+    let result = (|| {
+        conn.execute(
+            "INSERT INTO events (
+                id,
+                session_id,
+                kind,
+                payload_json,
+                created_at,
+                redaction_status,
+                sensitive,
+                request_adoption_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &record.id,
+                &record.session_id,
+                &record.kind,
+                payload_json,
+                &record.created_at,
+                redaction_status,
+                if sensitive { 1 } else { 0 },
+                request_adoption_id,
+            ],
+        )
+        .with_context(|| format!("failed to insert event {}", record.id))?;
+        // Same savepoint as the event: the evidence commits or rolls back with
+        // the row it describes, even when the caller has no outer transaction.
+        crate::reply_attribution::record_event_attribution(
+            conn,
             &record.id,
             &record.session_id,
             &record.kind,
             payload_json,
             &record.created_at,
-            redaction_status,
-            if sensitive { 1 } else { 0 },
-            request_adoption_id,
-        ],
-    )
-    .with_context(|| format!("failed to insert event {}", record.id))?;
+        )?;
+        conn.execute_batch("RELEASE insert_event_raw")
+            .context("failed to commit event and attribution")?;
+        Ok(())
+    })();
 
-    Ok(())
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO insert_event_raw; RELEASE insert_event_raw");
+    }
+    result
 }
 
 fn set_event_redaction_status(conn: &Connection, event_id: &str, status: &str) -> Result<()> {
@@ -7429,6 +7466,105 @@ END;
     }
 
     #[test]
+    fn direct_owner_protects_only_its_own_row_during_recovery() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let conn = open_store(&path)?;
+        let now = "2026-04-27T07:00:00Z";
+        let owners = ["direct", "slow"]
+            .map(|id| direct_owner::claim(home.path(), id))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        for (id, status, external) in [
+            ("direct", "running", false),
+            ("slow", "created", false),
+            ("daemon", "running", false),
+            ("external", "running", true),
+            ("done", "completed", false),
+            ("legacy", "created", false),
+        ] {
+            let mut row = session_record(id, "2026-04-27T06:00:00Z");
+            row.status = status.into();
+            row.external = external;
+            row.conversation_id = Some("shared-history".into());
+            insert_session(&conn, &row)?;
+        }
+        let other = open_store(&path)?;
+        assert_eq!(mark_running_sessions_orphaned(&other, now)?, 1);
+        assert_eq!(mark_stale_created_sessions_failed(&other, now, now)?, 1);
+        assert_eq!(mark_running_sessions_orphaned(&other, now)?, 0);
+        assert_eq!(mark_stale_created_sessions_failed(&other, now, now)?, 0);
+        for (id, expected) in [
+            ("direct", "running"),
+            ("slow", "created"),
+            ("daemon", "orphaned"),
+            ("external", "running"),
+            ("done", "completed"),
+            ("legacy", "failed"),
+        ] {
+            assert_eq!(get_session(&conn, id)?.unwrap().status, expected);
+        }
+        // An owner can finish between the snapshot and the guarded write.
+        update_session_status(&conn, "direct", "completed", Some(0), now)?;
+        drop(owners);
+        assert!(!mark_session_orphaned_if_running(&other, "direct", now)?);
+        assert_eq!(mark_stale_created_sessions_failed(&other, now, now)?, 1);
+        assert_eq!(get_session(&conn, "direct")?.unwrap().exit_code, Some(0));
+        // A durable exit arriving after recovery can resolve an orphan once.
+        assert!(update_session_terminal_if_active(
+            &conn,
+            "daemon",
+            "completed",
+            Some(0),
+            now,
+        )?);
+        assert!(!update_session_terminal_if_active(
+            &other,
+            "daemon",
+            "failed",
+            Some(1),
+            now,
+        )?);
+        assert_eq!(mark_running_sessions_orphaned(&other, now)?, 0);
+        assert_eq!(get_session(&conn, "daemon")?.unwrap().status, "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_owner_racing_exit_and_recovery_converge_on_real_exit() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let conn = open_store(&path)?;
+        let other = open_store(&path)?;
+        let now = "2026-04-27T07:00:00Z";
+        let mut row = session_record("racing", now);
+        row.status = "running".into();
+        insert_session(&conn, &row)?;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let start = &barrier;
+            let recovery = scope.spawn(move || {
+                start.wait();
+                mark_running_sessions_orphaned(&other, now)
+            });
+            barrier.wait();
+            assert!(update_session_terminal_if_active(
+                &conn,
+                "racing",
+                "completed",
+                Some(0),
+                now,
+            )?);
+            assert!(recovery.join().unwrap()? <= 1);
+            Ok(())
+        })?;
+        let resolved = get_session(&conn, "racing")?.unwrap();
+        assert_eq!(resolved.status, "completed");
+        assert_eq!(resolved.exit_code, Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn marks_only_running_sessions_orphaned() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let conn = open_store(&temp_dir.path().join("coven.db"))?;
@@ -9481,6 +9617,38 @@ END;
             external: false,
             transcript_path: None,
         }
+    }
+
+    #[test]
+    fn event_insert_rolls_back_when_attribution_insert_fails() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = open_store(&temp.path().join("test.sqlite3"))?;
+        insert_session(&conn, &session_record("session-1", "2026-04-27T06:01:00Z"))?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_event_attribution
+             BEFORE INSERT ON event_attributions
+             BEGIN
+                 SELECT RAISE(ABORT, 'test attribution failure');
+             END;",
+        )?;
+        let event = EventRecord {
+            seq: 0,
+            id: "event-1".to_string(),
+            session_id: "session-1".to_string(),
+            kind: "output".to_string(),
+            payload_json: r#"{"data":"reply"}"#.to_string(),
+            created_at: "2026-04-27T06:01:01Z".to_string(),
+        };
+
+        assert!(insert_event(&conn, &event).is_err());
+        let event_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE id = 'event-1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(event_count, 0);
+
+        Ok(())
     }
 
     #[test]

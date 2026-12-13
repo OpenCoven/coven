@@ -425,7 +425,7 @@ fn rename_marker_handle(
     // through the call. Refuse any existing destination.
     let status = unsafe {
         (*header).Anonymous = FILE_RENAME_INFORMATION_0 {
-            ReplaceIfExists: false,
+            ReplaceIfExists: false.into(),
         };
         (*header).RootDirectory = registry.as_raw_handle();
         (*header).FileNameLength = name_length;

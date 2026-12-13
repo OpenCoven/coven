@@ -12,7 +12,7 @@ python3 scripts/qualify-psyche.py --work "$HOME/.cache/coven-psyche-qualificatio
 It needs Python 3.9 or later, Git, the Rust toolchains both repositories pin,
 and network access to fetch Psyche unless `--psyche-source <clone>` names a
 local clone. A first run makes eight builds and needs about 16 GB under
-`--work`. The routes then take about 25 minutes, most of it three real
+`--work`. The routes then take about 30 minutes, most of it three real
 five-minute waits for a signed authorization to expire.
 
 ## The record
@@ -49,6 +49,7 @@ with the change.
    | `protected`, `protected-expiry` | Psyche `qualify_protected.py` |
    | `protected-close-*` (seven cases) | Psyche `qualify_protected_close.py` |
    | `retention-operation`, `retention-mission` | Coven `scripts/qualify-psyche-retention.py` |
+   | `mismatch-digest`, `mismatch-unpinned`, `mismatch-newer-host` | Coven `scripts/qualify-psyche-mismatch.py` |
 
    Psyche's scripts are taken from the recorded Psyche commit and Coven's from
    the Coven commit under test.
@@ -82,11 +83,41 @@ python3 scripts/qualify-psyche-retention.py \
   refused, with nothing reserved, until the installed Psyche sets
   `allowRetentionReport`. Then there is one host entry, and the same result and
   receipt after a daemon restart and after the opt-in is withdrawn.
-- `mission`: an owner-submitted retention mission. It is refused until the
-  daemon advertises the envelope (`COVEN_EXPERIMENTAL_RETENTION_MISSIONS=1`).
-  Then there is one occurrence, one attempt and one host entry, read back
-  through `coven.automations.psyche.inspectMissionAttempt.v1` by its owner
-  only.
+- The `mission` journey submits a retention mission as the owner. The daemon refuses it until it advertises the envelope (`COVEN_EXPERIMENTAL_RETENTION_MISSIONS=1`). Once enabled, the mission has one occurrence, one attempt and one host entry. Only the owner can read that attempt through `coven.automations.psyche.inspectMissionAttempt.v1`. When the retained receipt matches Psyche’s result but Psyche has yet to verify it, inspection returns HTTP 422 `ILLEGAL_TRANSITION`. The test repeats the refusal after restart, verifies the receipt explicitly and confirms the same verified report across another restart. Inspection never delivers the receipt or repeats the dispatch. A wrong owner or attempt receives HTTP 404 in both states.
+
+## The mismatch routes
+
+Coven starts only the Psyche executable that
+`$COVEN_HOME/psyche-bridge/integration.json` names, and only while its SHA-256
+matches the pinned one. `scripts/qualify-psyche-mismatch.py` breaks that
+agreement three ways and checks what the owner is told. It can also be run on
+its own, with the same arguments as the retention script:
+
+| Route | The installation |
+| --- | --- |
+| `mismatch-digest` | The pinned digest differs from the executable. |
+| `mismatch-unpinned` | `integration.json` is missing. |
+| `mismatch-newer-host` | The pinned executable advertises only a later profile major. This is a stand-in script, because no Psyche does yet. |
+
+Each route runs twice on fresh state:
+
+- Before anything is dispatched, the dispatch is refused with 422
+  `CAPABILITY_UNSUPPORTED`. Lookup then answers 404 `NOT_FOUND`, there is no
+  host entry, and the same adoption key dispatches once the pin is repaired.
+- After a dispatch, `events`, a dispatch replay and `settle` are each refused
+  with a coded error. Lookup still returns the retained attempt unchanged.
+  Once the pin is repaired, the event stream continues, the replay returns the
+  original result and `settle` issues the receipt, still with one host entry.
+
+The second half checks that each refusal carries an error code, not which
+code. Today `events` answers 500 `INTERNAL` there, and the first-dispatch
+message names an unsupported profile even when the cause is the pin. Both are
+recorded on [#1928](https://github.com/OpenCoven/coven/issues/1928). The
+route prints every code and message, so `--logs` shows what an owner saw.
+
+A Psyche that is too old for event pages is covered by the `events` route,
+which replays against the earlier pair and expects 422
+`CAPABILITY_UNSUPPORTED`.
 
 ## What CI runs
 

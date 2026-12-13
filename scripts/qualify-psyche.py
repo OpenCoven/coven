@@ -4,7 +4,8 @@
 Builds Coven at the checkout's HEAD and Psyche at the revision named in
 scripts/psyche-qualification.json, builds the predecessors that file names,
 and runs every delivered owner-local Psyche route against the installed pair
-on disposable state. Prints one JSON report naming both source revisions,
+on disposable state, then each refusal an owner meets when the installed
+Psyche is not the pinned one. Prints one JSON report naming both source revisions,
 every executable's SHA-256, and each route's result and host entry counts.
 
     python3 scripts/qualify-psyche.py --work "$HOME/.cache/coven-psyche-qualification"
@@ -37,6 +38,7 @@ PSYCHE_BINS = ("psyche", "psyche-digest-worker", "psyche-verifier-worker")
 # event pages, and the readers that knew the first protected profile.
 PREDECESSORS = ("digest", "events", "protected")
 CLOSE_CASES = ("expiry", "expiry-race", "withdrawal", "approval", "race", "issued", "rollback")
+MISMATCH_CASES = ("digest", "unpinned", "newer-host")
 
 
 class Refusal(Exception):
@@ -203,6 +205,9 @@ def routes(coven: dict, psyche: dict, before: dict):
     for journey in ("operation", "mission"):
         yield (f"retention-{journey}", coven["source"] / "scripts" / "qualify-psyche-retention.py",
                ["--profile", profile / "qualify_installed.py", *pair, "--only", journey])
+    for case in MISMATCH_CASES:
+        yield (f"mismatch-{case}", coven["source"] / "scripts" / "qualify-psyche-mismatch.py",
+               ["--profile", profile / "qualify_installed.py", *pair, "--only", case])
 
 
 def identity(build: dict) -> dict:

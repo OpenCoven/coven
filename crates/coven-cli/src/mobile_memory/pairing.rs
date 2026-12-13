@@ -1421,12 +1421,20 @@ mod tests {
     #[test]
     fn pairing_nonce_is_consumed_on_first_enrollment_attempt() {
         let harness = PairingHarness::new();
+
+        let mut wrong_nonce = harness.pairing_nonce;
+        wrong_nonce[0] ^= 0x01;
+
         assert_eq!(
-            harness.enroll_with_nonce([9; 32]).unwrap_err(),
+            harness.enroll_with_nonce(wrong_nonce).unwrap_err(),
             PairingError::PairingPhraseMismatch
         );
+
+        let mut second_attempt_nonce = harness.pairing_nonce;
+        second_attempt_nonce[0] ^= 0x01;
+
         assert_eq!(
-            harness.enroll_with_nonce([7; 32]).unwrap_err(),
+            harness.enroll_with_nonce(second_attempt_nonce).unwrap_err(),
             PairingError::PairingConsumed
         );
     }

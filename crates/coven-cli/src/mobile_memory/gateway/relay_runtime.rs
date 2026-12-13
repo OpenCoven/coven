@@ -1,4 +1,5 @@
 //! Daemon-owned outbound workers; network state never changes device authority.
+mod addresses;
 mod budget;
 mod counter;
 use super::*;
@@ -333,23 +334,18 @@ fn serve(
     let deadline = Instant::now() + CONNECT_BUDGET;
     let cancellation = control.attempt()?;
     let addresses = endpoint.resolve(&cancellation, deadline)?;
-    let mut records = None;
-    for address in addresses {
-        let cancellation = control.attempt()?;
-        if let Ok(connection) = websocket::connect_cancellable(
-            &endpoint,
-            address,
-            websocket::Role::Host,
-            &room,
-            &credential,
-            deadline,
-            &cancellation,
-        ) {
-            records = Some(connection);
-            break;
-        }
-    }
-    let records = records.context("relay endpoints unavailable")?;
+    let records =
+        control.try_addresses(&addresses, deadline, |address, deadline, cancellation| {
+            websocket::connect_cancellable(
+                &endpoint,
+                address,
+                websocket::Role::Host,
+                &room,
+                &credential,
+                deadline,
+                cancellation,
+            )
+        })?;
     connection.authenticating()?;
     let mut channel = transport::accept(
         records,

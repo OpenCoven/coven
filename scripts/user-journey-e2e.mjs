@@ -135,10 +135,23 @@ export function createCommandRunner({
     return windowsCommandInvocation(command, commandArgs, env);
   }
 
+  function assertSafeCommandArgs(command, commandArgs) {
+    const unsafeArg = commandArgs.find((arg) => {
+      if (typeof arg !== 'string') {
+        return false;
+      }
+      return /[\0\r\n&|;<>`$()]/.test(arg);
+    });
+    if (unsafeArg !== undefined) {
+      fail(`refusing to execute ${command}: unsafe command argument "${unsafeArg}"`);
+    }
+  }
+
   function run(command, commandArgs, options = {}) {
     const printable = [command, ...commandArgs].join(' ');
     logger.log?.(`$ ${printable}`);
     const env = options.env ?? process.env;
+    assertSafeCommandArgs(command, commandArgs);
     const invocation = spawnInvocation(command, commandArgs, env);
     const result = spawnSyncImpl(invocation.command, invocation.commandArgs, {
       ...spawnOptionsForCommand(options, platform),
@@ -155,6 +168,7 @@ export function createCommandRunner({
     const printable = [command, ...commandArgs].join(' ');
     logger.log?.(`$ ${printable}`);
     const env = options.env ?? process.env;
+    assertSafeCommandArgs(command, commandArgs);
     const invocation = spawnInvocation(command, commandArgs, env);
     const result = spawnSyncImpl(invocation.command, invocation.commandArgs, {
       ...spawnOptionsForCommand(options, platform),

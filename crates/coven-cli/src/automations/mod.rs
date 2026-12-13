@@ -24,7 +24,9 @@ pub mod delivery;
 pub mod diagnostics;
 pub mod doctor;
 pub(crate) mod doctor_cli;
+pub(crate) mod events_cli;
 pub(crate) mod explain;
+pub(crate) mod reconcile_preview;
 // Role keys for the daemon's Runtime Authority signers; no production caller
 // until the trusted adapter lands (coven#857).
 #[allow(dead_code)]
@@ -66,6 +68,8 @@ pub mod runs;
 #[allow(dead_code)]
 pub mod runtime_terminal_evidence;
 pub mod schedule;
+pub(crate) mod schedule_cli;
+pub(crate) mod schedule_preview;
 // The scoped read service's exact-file reads (coven#857); nothing serves them
 // until the service channel and harness admission land.
 #[allow(dead_code)]

@@ -75,9 +75,9 @@ fn threads_scheduler_pass_lock() -> &'static Mutex<()> {
 /// Hang guard for test handshakes: it only turns a wedged worker into a
 /// readable failure, and every wait on it is for a signal that must arrive.
 /// A worker reaches its pause through the process-wide Ward write/audit lock,
-/// which other tests in this binary hold while they are paused themselves. A
-/// loaded suite has shown waits of 5 seconds, nearly all of it on that lock
-/// (#1811), so the guard sits far above that.
+/// which other tests in this binary also use. Even with deliberate pauses
+/// scheduled separately, the guard must clear ordinary lock contention and
+/// scheduler jitter (#1811).
 #[cfg(test)]
 const TEST_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -183,10 +183,17 @@ impl DirectApplyPause {
     }
 }
 
+// A paused writer holds the process-wide Ward lock even across unrelated
+// homes. Schedule only the controllers that install a pause, before they
+// spawn workers or start their hang guards. Workers never take this mutex.
+#[cfg(test)]
+static DIRECT_APPLY_PAUSE_FIXTURE: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 struct DirectApplyPauseGuard {
     key: (PathBuf, String),
     pause: std::sync::Arc<DirectApplyPause>,
+    _fixture: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
@@ -258,6 +265,11 @@ fn direct_apply_pauses() -> &'static DirectApplyPauseMap {
 
 #[cfg(test)]
 fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPauseGuard {
+    // This mutex protects no data. A failed fixture cleans up in Drop and
+    // must not poison every subsequent test using a different home.
+    let fixture = DIRECT_APPLY_PAUSE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (coven_home.to_path_buf(), familiar_id.to_owned());
     let pause = std::sync::Arc::new(DirectApplyPause {
         state: Mutex::new(DirectApplyPauseState::default()),
@@ -268,7 +280,11 @@ fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPa
         .lock()
         .expect("direct apply pauses lock poisoned")
         .insert(key.clone(), std::sync::Arc::clone(&pause));
-    DirectApplyPauseGuard { key, pause }
+    DirectApplyPauseGuard {
+        key,
+        pause,
+        _fixture: fixture,
+    }
 }
 
 #[cfg(test)]
@@ -1039,6 +1055,17 @@ fn handle_request_with_runtime_authority_and_automation_time(
             return api_error(404, "not_found", "Route not found.", None);
         }
     };
+    if route.starts_with("/attribution/") {
+        // Reply attribution (coven#1962) is served under a versioned path
+        // only, and a caller without access gets its one refusal before any
+        // other request screen can answer differently.
+        if !path.starts_with("/api/") {
+            return api_error(404, "not_found", "Route not found.", None);
+        }
+        if !authority.allows_reply_attribution() {
+            return crate::reply_attribution_routes::not_found();
+        }
+    }
     if let Some(rejection) =
         crate::chat_context_admission::reject_api_intent(method, route.as_ref(), body, authority)?
     {
@@ -1079,6 +1106,24 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ),
         ("POST", "/afs/sessions") => afs_create(coven_home, body),
         ("GET", "/afs/sessions") => afs_list(coven_home),
+        ("GET", p) if p.starts_with("/afs/sessions/") && p.ends_with("/receipt") => {
+            if authority != RequestAuthority::OwnerLocalIpc || !path.starts_with("/api/v1/") {
+                return api_error(404, "not_found", "Route not found.", None);
+            }
+            let Some((id, Some(action))) = afs_target(p) else {
+                return api_error(404, "not_found", "Route not found.", None);
+            };
+            let Some(session) = query
+                .and_then(|q| decoded_query_param(q, "sessionId"))
+                .filter(|_| action == "receipt")
+            else {
+                return api_error(400, "invalid_request", "A sessionId is required.", None);
+            };
+            match crate::afs::AfsStore::new(coven_home).receipt(&id, &session) {
+                Ok(view) => json_response(200, &view),
+                Err(error) => afs_failure(error),
+            }
+        }
         ("GET", p) if p.starts_with("/afs/sessions/") => afs_read(coven_home, p, query),
         ("POST", p) if p.starts_with("/afs/sessions/") => afs_write(coven_home, p, body),
         ("DELETE", p) if p.starts_with("/afs/sessions/") => afs_delete(coven_home, p),
@@ -1615,6 +1660,9 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let loop_id = path.trim_start_matches("/scheduler/loops/");
             get_scheduler_loop_state(coven_home, loop_id)
         }
+        (_, path) if path.starts_with("/attribution/") => crate::reply_attribution_routes::route(
+            coven_home, method, path, body, runtime, authority,
+        ),
         ("GET", "/sessions") => list_sessions_response(coven_home, query),
         ("POST", "/sessions") => launch_session(coven_home, body, runtime, authority),
         ("GET", "/main-session") => crate::main_session_routes::get_main_session(coven_home, query),
@@ -16648,6 +16696,32 @@ pub(crate) mod tests {
     }
     use super::*;
     use crate::api_routes::{COVEN_API_ROUTE_VERSION, SUPPORTED_API_ROUTE_VERSIONS};
+
+    #[test]
+    fn afs_receipt_requires_versioned_owner_ipc() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let route = "/afs/sessions/afs-example/receipt";
+        for (path, authority) in [
+            (route.to_string(), RequestAuthority::OwnerLocalIpc),
+            (format!("/api/v1{route}"), RequestAuthority::Tcp),
+        ] {
+            let response = handle_request_with_runtime_and_authority(
+                "GET",
+                &path,
+                temp.path(),
+                None,
+                None,
+                &NoopSessionRuntime,
+                authority,
+            )?;
+            assert_eq!(response.status, 404);
+        }
+        assert_eq!(
+            handle_request("GET", &format!("/api/v1{route}"), temp.path(), None)?.status,
+            400
+        );
+        Ok(())
+    }
 
     fn doctor_boundary_request(home: &Path, authority: RequestAuthority) -> Result<ApiResponse> {
         handle_request_with_runtime_and_authority(
@@ -34194,6 +34268,29 @@ tier = 1
             .cloned()
             .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn direct_apply_pause_reserves_the_fixture_until_cleanup() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let pause = set_direct_apply_pause(first.path(), "sage");
+        // Releasing a paused worker still leaves its test responsible for
+        // joining it and checking the audit. Probe from another thread so
+        // the result never depends on a delay or a recursive lock attempt.
+        pause.release();
+        let busy = std::thread::spawn(|| {
+            matches!(
+                DIRECT_APPLY_PAUSE_FIXTURE.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+        .join()
+        .unwrap();
+        drop(pause);
+        assert!(busy, "a second fixture could overlap the first");
+        let _next = set_direct_apply_pause(second.path(), "sage");
+        Ok(())
     }
 
     #[test]

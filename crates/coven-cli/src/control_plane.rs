@@ -178,6 +178,8 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.definition.health.v1",
                     "coven.automations.doctor.v1",
                     crate::automations::explain::ACTION,
+                    crate::automations::schedule_preview::ACTION,
+                    crate::automations::reconcile_preview::ACTION,
                     "coven.automations.scheduler.status.v1",
                     "coven.automations.occurrence.list.v1",
                     crate::automations::leases::ACTION,
@@ -269,6 +271,12 @@ pub(crate) fn automation_transport_rejection(
             "Automation lease inspection requires owner-local IPC."
         }
         crate::automations::explain::ACTION => "Automation explanations require owner-local IPC.",
+        crate::automations::schedule_preview::ACTION => {
+            "Automation schedule previews require owner-local IPC."
+        }
+        crate::automations::reconcile_preview::ACTION => {
+            "Automation reconcile previews require owner-local IPC."
+        }
         _ if OWNER_AUTOMATION_READS.contains(&action) => {
             "Automation reads that return prompts or run logs require owner-local IPC."
         }
@@ -820,11 +828,12 @@ pub(crate) fn route_action_at(
             }
         }
         crate::automations::cancel_commands::ATTEMPT_CANCEL_ACTION => {
-            match crate::automations::cancel_commands::execute_attempt_cancel(
+            match crate::automations::cancel_commands::execute_attempt_cancel_with_authority(
                 conn,
                 runtime,
                 payload.clone(),
                 chrono::Utc::now(),
+                authority,
             ) {
                 Ok(crate::automations::cancel_commands::CancelExecution::Success {
                     payload: result,
@@ -1086,7 +1095,7 @@ pub(crate) fn route_action_at(
                     action,
                     origin,
                     intent_id,
-                    crate::automations::contract::events::read_events(
+                    crate::automations::contract::events::read_existing_events(
                         conn,
                         &kind,
                         &id,
@@ -1192,6 +1201,17 @@ pub(crate) fn route_action_at(
             Ok(id) => automation_explain_result(conn, action, origin, intent_id, &id),
             Err(error) => validation_rejection(action, error),
         },
+        crate::automations::schedule_preview::ACTION => {
+            automation_schedule_preview_result(conn, action, origin, intent_id, &payload)
+        }
+        crate::automations::reconcile_preview::ACTION => {
+            match crate::automations::reconcile_preview::run_id_field(&payload) {
+                Ok(run_id) => {
+                    automation_reconcile_preview_result(conn, action, origin, intent_id, &run_id)
+                }
+                Err(error) => validation_rejection(action, error),
+            }
+        }
         "coven.automations.doctor.v1" => doctor_response(
             crate::automations::doctor::inspect_owner_store(conn, chrono::Utc::now()),
         ),
@@ -1652,7 +1672,7 @@ fn automation_event_store_result(
             let code = match error.code() {
                 "CURSOR_EXPIRED" => ErrorCode::CursorExpired,
                 "STREAM_OUT_OF_ORDER" => ErrorCode::StreamOutOfOrder,
-                "CHECKPOINT_NOT_FOUND" => ErrorCode::NotFound,
+                "CHECKPOINT_NOT_FOUND" | "STREAM_NOT_FOUND" => ErrorCode::NotFound,
                 "VALIDATION_FAILED" => ErrorCode::ValidationFailed,
                 "DUPLICATE_EVENT_ID" | "INTERNAL" => ErrorCode::Internal,
                 _ => ErrorCode::Internal,
@@ -2105,6 +2125,68 @@ fn automation_explain_result(
         Err(_) => typed_rejection(
             action,
             automation_error(ErrorCode::Internal, "the routine could not be explained"),
+        ),
+    }
+}
+
+fn automation_schedule_preview_result(
+    conn: &rusqlite::Connection,
+    action: &str,
+    origin: Option<String>,
+    intent_id: Option<String>,
+    payload: &Value,
+) -> (u16, ControlActionResponse) {
+    use crate::automations::contract::error::ErrorCode;
+    use crate::automations::schedule_preview::{parse_request, preview, Lookup};
+    let now = chrono::Utc::now();
+    let request = match parse_request(payload, now) {
+        Ok(request) => request,
+        Err(reason) => return validation_rejection(action, reason),
+    };
+    match preview(conn, &request, now) {
+        Ok(Lookup::Found(preview)) => (
+            200,
+            automation_event(action, origin, intent_id, json!({ "preview": preview })),
+        ),
+        // The id passed validation, which bounds it and refuses controls.
+        Ok(Lookup::NotFound) => typed_rejection(
+            action,
+            automation_error(ErrorCode::NotFound, "no routine with that id"),
+        ),
+        Ok(Lookup::Tombstoned) => typed_rejection(
+            action,
+            automation_error(ErrorCode::GoneTombstoned, "the routine is tombstoned"),
+        ),
+        // Store errors can name paths; the preview carries none.
+        Err(_) => typed_rejection(
+            action,
+            automation_error(ErrorCode::Internal, "the schedule could not be previewed"),
+        ),
+    }
+}
+
+fn automation_reconcile_preview_result(
+    conn: &rusqlite::Connection,
+    action: &str,
+    origin: Option<String>,
+    intent_id: Option<String>,
+    run_id: &str,
+) -> (u16, ControlActionResponse) {
+    use crate::automations::contract::error::ErrorCode;
+    use crate::automations::reconcile_preview::{preview, Lookup};
+    match preview(conn, run_id, chrono::Utc::now()) {
+        Ok(Lookup::Found(reconcile)) => (
+            200,
+            automation_event(action, origin, intent_id, json!({ "reconcile": reconcile })),
+        ),
+        Ok(Lookup::NotFound) => typed_rejection(
+            action,
+            automation_error(ErrorCode::NotFound, format!("no run `{run_id}`")),
+        ),
+        // Store errors can name paths; the preview carries none.
+        Err(_) => typed_rejection(
+            action,
+            automation_error(ErrorCode::Internal, "the run could not be previewed"),
         ),
     }
 }

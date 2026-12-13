@@ -32,7 +32,7 @@ waiting for a maintainer decision, not for engineering work.
 | [#806](https://github.com/OpenCoven/coven/issues/806) Authority-module concentration | none | Slices 1–6 | Publish slice 7 from `refactor/806-replay` | none |
 | [#854](https://github.com/OpenCoven/coven/issues/854) Automations v1 program | #857, #858, #1378, #1608 | Gate A fixes, Gate B adapter, mission launch | Close the gaps named in the 2026-12-06 matrix | release go/no-go |
 | [#857](https://github.com/OpenCoven/coven/issues/857) Run authority binding | #1313, #1378, #1608, #858, #1856, #1882, #1883, #1886 | Receipts, sidecar, scoped reads, trusted adapter, mission launch, Psyche attempt binding | Finish the #1608 certification steps on the packed artifact | #1608 tuple approval, delivery of drafts #1885 and #1887 |
-| [#858](https://github.com/OpenCoven/coven/issues/858) Conformance and diagnostics | #1378, #1608, #1907–#1910 | Runner, diagnostics, Windows runner foundation | Finish `events --after` (#1907, claimed 2026-12-06), then the other three operator commands | win32 refusal (#1378), SLOs |
+| [#858](https://github.com/OpenCoven/coven/issues/858) Conformance and diagnostics | #1378, #1608, #1907, #1910 | Runner, diagnostics, Windows runner foundation, schedule (#1908) and reconciliation (#1909) previews | Track `events --after` (#1907) and `cancel` (#1910) through protected delivery | win32 refusal (#1378), SLOs |
 | [#1183](https://github.com/OpenCoven/coven/issues/1183) Daemon-owned main session | #1137, #1182 | P1–P5 | #1182 slice 1: route main-session start through admission | #1137 questions |
 | [#1238](https://github.com/OpenCoven/coven/issues/1238) Psyche | #1230–#1237, #1629 | O2, O3, O4 design and plan, ADR 1 identity mapping | Land the recovered #1629 O4 implementation | psyche#12, #1232 D1–D7 |
 | [#1442](https://github.com/OpenCoven/coven/issues/1442) Reproducible cloud environment | #1446 | Bootstrap and readiness scripts | none for an agent | Codex Cloud environment |
@@ -74,7 +74,7 @@ Issues outside these plans are listed under [Standalone issues](#standalone-issu
 | #1744 Mobile transport extraction for Chat | extraction boundary, dependency closure and ABI shape posted 2026-12-06 | Review the checkpoint; then move code |
 | #1765 Pairing worker cancelled mid-handshake | owner chose to change it (2026-11-27); fix and ordering test on `main` (#1840) | Two leftovers in its 2026-12-06 checkpoint (a stale README example, a tolerated lost room in the journey tests); then **owner** closes |
 | #1855 v2 window room not reopened within 15 s | recurred once on `main` `b956a8cd` after #1862; did not reproduce on 2026-12-06 | Hosted cause unknown; #1913 records one sufficient cause |
-| #1913 Relay connect budget spent on the first address | found by injection, not seen in production | **Owner:** choose among its three options |
+| #1913 Relay connect budget spent on the first address | [Owner chose sequential shares on 2026-12-12](https://github.com/OpenCoven/coven/issues/1913#issuecomment-7653722726) | Verify fallback with a silent first address in both relay workers. Investigate #1855 separately. |
 
 **Not covered by any issue:** an independent review of the cryptographic profile; physical Wi-Fi, cellular and NAT switching beyond #1682; and an explicit decision on sender-constrained resumption tokens, which were deliberately not shipped.
 

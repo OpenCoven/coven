@@ -1647,6 +1647,24 @@ pub(crate) fn latest_due_slot_after(
     Ok(latest)
 }
 
+/// The instant a planning pass walks forward from: the time the current
+/// revision took effect, advanced to the latest slot that revision has already
+/// scheduled. Slots at or before it are never planned again.
+pub(crate) fn planning_cursor(
+    revision_effective_at: DateTime<Utc>,
+    latest_scheduled: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    latest_scheduled.map_or(revision_effective_at, |latest| {
+        revision_effective_at.max(latest)
+    })
+}
+
+/// The id that fences one schedule slot. Planning creates at most one
+/// occurrence under it, whatever revision is current.
+pub(crate) fn scheduled_occurrence_id(automation_id: &str, slot: DateTime<Utc>) -> String {
+    format!("{automation_id}-{}", slot.timestamp_millis())
+}
+
 pub(crate) fn latest_scheduled_slot(
     conn: &Connection,
     automation_id: &str,
@@ -1765,9 +1783,7 @@ fn plan_latest_due_occurrence_in_transaction(
     let revision_effective_at = created_at.max(revision_updated_at);
     let latest_scheduled =
         latest_scheduled_slot(conn, &definition.id, current.revision, &current_digest)?;
-    let cursor = latest_scheduled.map_or(revision_effective_at, |latest| {
-        revision_effective_at.max(latest)
-    });
+    let cursor = planning_cursor(revision_effective_at, latest_scheduled);
     let Some(slot) = latest_due_slot_after(definition, cursor, now)? else {
         return Ok(if latest_scheduled.is_some_and(|latest| latest <= now) {
             PlanOutcome::AlreadyFenced
@@ -1778,7 +1794,7 @@ fn plan_latest_due_occurrence_in_transaction(
 
     let slot_iso = iso(slot);
     let now_iso = iso(now);
-    let id = format!("{}-{}", definition.id, slot.timestamp_millis());
+    let id = scheduled_occurrence_id(&definition.id, slot);
     let changed = conn
         .execute(
             "INSERT OR IGNORE INTO automation_occurrences
