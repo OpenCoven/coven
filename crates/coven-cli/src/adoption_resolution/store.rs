@@ -90,10 +90,12 @@ pub fn initialize(conn: &Connection) -> Result<AuthorityState, ResolutionError> 
         validate_schema(conn)?;
         let state = read_authority(conn)?;
         validate_retained(conn)?;
-        // Initialization may previously have committed before its checked
-        // namespace barrier failed. Reopen is not an acknowledgement until
-        // the existing evidence has crossed that barrier too.
-        crate::store::durable_barrier(conn).map_err(|_| ResolutionError::Store)?;
+        // The migration already committed in FULL mode. A retry still owes
+        // both checked directory syncs if the post-COMMIT barrier failed.
+        // Use an empty durable transaction for those syncs: writing a random
+        // barrier marker on every ordinary open changes even a store whose
+        // first command must refuse because of unrelated page corruption.
+        crate::store::durable_transaction(conn, || Ok(())).map_err(|_| ResolutionError::Store)?;
         return Ok(state);
     }
     crate::store::durable_transaction(conn, || {

@@ -1001,6 +1001,20 @@ fn o4_schema_rejects_raw_exclusion_after_adoption_and_preserves_hidden_rowids() 
 }
 
 #[test]
+fn o4_schema_reopen_retries_directory_sync_without_a_marker_write() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let conn = crate::store::open_store(&temp.path().join("coven.sqlite3"))?;
+    let state = store::read_authority(&conn)?;
+    let changes = conn.total_changes();
+    crate::durable_fs::fail_next_directory_sync();
+    assert!(store::initialize(&conn).is_err());
+    assert_eq!(conn.total_changes(), changes);
+    assert_eq!(store::initialize(&conn)?.id, state.id);
+    assert_eq!(conn.total_changes(), changes);
+    Ok(())
+}
+
+#[test]
 fn o4_schema_retries_the_post_commit_directory_barrier() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let conn = crate::store::open_store(&temp.path().join("coven.sqlite3"))?;
