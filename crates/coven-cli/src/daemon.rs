@@ -2374,7 +2374,7 @@ fn output_observer_with_cleanup(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if *closed {
                 eprintln!(
-                    "coven daemon: discarded output observed after exit barrier for session `{output_session_id}`"
+                    "coven daemon: discarded output observed after exit barrier for a session"
                 );
                 return;
             }
