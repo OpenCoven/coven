@@ -185,9 +185,25 @@ decided when each slot arrives. If the daemon does not advertise the action,
 the command says so and sends nothing. The full rules are in the
 [API contract](../API-CONTRACT.md#automations-schedule-preview).
 
-`coven automations retry` is the one write command under `coven automations`.
-It retries a run held after a failure, before its deadline; see
-[`cli-automations-retry.md`](cli-automations-retry.md).
+### Retry or cancel a run
+
+These two commands change state through a running owner-local daemon. [`coven automations retry`](cli-automations-retry.md) opens a new attempt for a run held after failure, before its deadline.
+
+```sh
+coven automations cancel <run-id> --expected-state running [--reason <text>] [--json]
+```
+
+To cancel, confirm `running` explicitly. The optional reason can contain up to 500 Unicode scalar values. The CLI reads the run first and directs mission runs to `coven missions cancel`. It never starts the daemon. The daemon checks for an identical request before deciding whether a new cancellation can proceed. A fresh request for a settled run is refused, even if settlement happened after the read.
+
+If you lose the answer, check `coven automations run <run-id>` before repeating the command. Use the same reason, including whether you supplied one. Repeating the request uses the same key for that run and expected state. It can replay a completed cancellation after the run settles. Changing the reason under that key is refused.
+
+Only a confirmed cancellation exits zero. With `--json`, the output contains `schemaVersion` (`coven.automations.cancel.v1`), `runId` and `status`. Pending and recovery results include a `nextStep` command and exit nonzero. A refusal or unknown outcome exits nonzero with a fixed diagnostic on stderr.
+
+| Status | What to do |
+| --- | --- |
+| `cancelled` | The daemon confirmed cancellation. |
+| `pending` | The stop is pending. Check `coven automations run <run-id>`. |
+| `recovery_required` | The stop needs recovery. Inspect `coven automations reconcile <run-id> --dry-run`. |
 
 ## Color
 

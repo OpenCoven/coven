@@ -1695,6 +1695,19 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(about = "Cancel a running automation through the owner-local daemon")]
+    Cancel {
+        #[arg(value_parser = automations::cancel_cli::parse_run)]
+        run_id: automations::contract::types::RunId,
+        /// Confirm the required state for a new cancellation
+        #[arg(long, value_parser = ["running"])]
+        expected_state: String,
+        /// Record a reason of at most 500 characters
+        #[arg(long, value_parser = automations::cancel_cli::parse_reason)]
+        reason: Option<automations::contract::types::CommandReason>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Retry a run held after a failure, before its deadline")]
     Retry {
         run_id: String,
@@ -2314,6 +2327,7 @@ fn main() -> Result<()> {
                 | AutomationsCommand::Explain { .. }
                 | AutomationsCommand::Schedule { .. }
                 | AutomationsCommand::Reconcile { .. }
+                | AutomationsCommand::Cancel { .. }
                 | AutomationsCommand::Retry { .. }
         })
     ) || matches!(
@@ -5219,6 +5233,12 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             dry_run,
             json,
         } => automations::operator_cli::reconcile(&run_id, dry_run, json),
+        AutomationsCommand::Cancel {
+            run_id,
+            reason,
+            json,
+            ..
+        } => automations::cancel_cli::run(run_id, reason, json),
         AutomationsCommand::Retry {
             run_id,
             prior_attempt,

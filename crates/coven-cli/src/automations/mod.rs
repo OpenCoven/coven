@@ -8,6 +8,7 @@
 
 pub mod attempt_retry;
 pub mod authority_projection;
+pub(crate) mod cancel_cli;
 pub mod cancel_commands;
 pub mod cancellation;
 pub mod capability_negotiation;
