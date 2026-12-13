@@ -3321,7 +3321,9 @@ mod tests {
             };
             let canonical = canonical_command(&command).unwrap();
             assert_eq!(canonical["definition"]["kind"], "wire");
-            println!("fingerprint={}", definition_command_fingerprint(&command));
+            // Serial libtest leaves its progress prefix on the current line.
+            // Start a fresh line so the parent can keep matching the exact marker.
+            println!("\nfingerprint={}", definition_command_fingerprint(&command));
             return;
         }
 
