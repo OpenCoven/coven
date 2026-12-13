@@ -28,6 +28,7 @@ use super::scoped_read::{
 use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
+mod checker;
 mod events;
 mod host;
 mod protected;
@@ -373,9 +374,7 @@ fn run(
             adoption_key,
         } => {
             check(profile.clone())?;
-            let packet = required_packet(conn, adoption_key.as_str())?;
-            check_packet_profile(&packet, &profile)?;
-            recovery::reconcile(conn, home, adoption_key.as_str(), exchange)
+            recovery::reconcile(conn, home, adoption_key.as_str(), &profile, exchange)
         }
         Command::Dispatch {
             profile,
@@ -548,7 +547,12 @@ fn run(
                 }
             };
             validate_result(&packet, &result)?;
-            recovery::check_observation(conn, &packet)?;
+            // Reopen the registration and issuance together after the exchange.
+            // A replay can race a restore or a change of signer trust.
+            let tx = conn.unchecked_transaction()?;
+            ensure_same(&required_packet(&tx, key)?, &packet)?;
+            recovery::check_observation(&tx, &packet)?;
+            tx.commit()?;
             Ok(json!({"packet":packet,"result":result}))
         }
         Command::Lookup {
@@ -844,6 +848,16 @@ fn ensure_same(a: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 fn packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    let stored = stored_packet(conn, key)?;
+    if let Some(packet) = &stored {
+        checker::verify(conn, key, packet)?;
+    }
+    Ok(stored)
+}
+
+// Only reconciliation may inspect unverified metadata, to report a retained
+// receipt ID after signer revocation without returning an authenticated result.
+fn stored_packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
     if !schema::installed(conn)? {
         return Ok(None);
     }
@@ -1197,6 +1211,8 @@ fn reserve(
         "INSERT INTO automation_psyche_invocations_v1(adoption_key,attempt_id,packet) VALUES(?1,?2,?3)",
         params![key,attempt,serde_json::to_string(&packet)?],
     )?;
+    // Check the stored registration before any permit can leave the writer.
+    checker::verify(conn, key, &packet)?;
     conn.execute(
         "INSERT INTO automation_psyche_admission_v2(adoption_key,stage) VALUES(?1,'prepared')",
         [key],
@@ -1315,6 +1331,9 @@ fn read_receipt(
     let Some((id, result)) = record else {
         return Ok(None);
     };
+    if packet["invocation"]["profile"] == OUTCOME_PAIR_PROFILE {
+        recovery::check_observation(conn, packet)?;
+    }
     let unavailable = || {
         refused(ErrorCode::AuthorityRequired, "Original receipt signer is untrusted. Preserve the retained receipt and inspect its historical pin.")
     };
