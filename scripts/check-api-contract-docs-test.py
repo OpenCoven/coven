@@ -515,6 +515,24 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
                     f"{path}: health capability field count is stale", errors
                 )
 
+    def test_o4_common_count_in_canonical_capability_section_cannot_drift(self) -> None:
+        path = "docs/API-CONTRACT.md"
+        documents = {
+            name: (module.ROOT / name).read_text(encoding="utf-8")
+            for name in module.SESSION_LAUNCH_POLICY_DOCS
+        }
+        count = len(module.HEALTH_CAPABILITY_FIELDS)
+        claim = f"The health example contains all {count} common capability fields."
+        for change in ("", claim.replace(str(count), "19"), claim + "\n\n" + claim):
+            with self.subTest(change=change):
+                changed = dict(documents)
+                changed[path] = self.replace_once(changed[path], claim, change)
+                changed[path] += "\n\n### Other section\n\n" + claim + "\n"
+                self.assertIn(
+                    f"{path}: health capability field count is stale",
+                    module.validate_session_launch_policy_docs(changed),
+                )
+
     def test_every_public_capability_list_is_guarded(self) -> None:
         documents = {
             path: (module.ROOT / path).read_text(encoding="utf-8")

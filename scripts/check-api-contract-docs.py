@@ -179,6 +179,7 @@ HEALTH_CAPABILITY_LIST_DOCS = (
     "docs/daemon/socket-api.md",
 )
 HEALTH_CAPABILITY_COUNT_DOCS = (
+    "docs/API-CONTRACT.md",
     "docs/reference/api.md",
     "docs/reference/api-contract.md",
     "docs/daemon/socket-api.md",
@@ -2009,8 +2010,12 @@ def validate_session_launch_policy_docs(documents: dict[str, str]) -> list[str]:
 
     expected_count = len(HEALTH_CAPABILITY_FIELDS)
     for path in HEALTH_CAPABILITY_COUNT_DOCS:
-        heading, marker = HEALTH_CAPABILITY_LISTS[path]
-        section = markdown_section(documents[path], heading)
+        if path == "docs/API-CONTRACT.md":
+            section = markdown_section(documents[path], "Capability fields", level=3)
+            marker = "The health example contains"
+        else:
+            heading, marker = HEALTH_CAPABILITY_LISTS[path]
+            section = markdown_section(documents[path], heading)
         claims = markdown_paragraphs(section or "", marker)
         if len(claims) != 1 or not re.search(
             rf"\ball {expected_count}\b[^.]*\bfields\b", re.sub(r"\s+", " ", claims[0])
