@@ -2673,6 +2673,7 @@ def validate_o4_contract(document: str) -> list[str]:
         "adoption_resolution_invalid": "400",
         "adoption_resolution_unsupported": "400",
         "forbidden": "403",
+        "execution_binding_mismatch": "409",
         "adoption_resolution_conflict": "409",
         "request_adoption_fenced": "409",
         "adoption_resolution_unknown": "409",
@@ -2682,8 +2683,14 @@ def validate_o4_contract(document: str) -> list[str]:
     }
     if len(denials) != len(expected) or {c: s for s, c, _ in denials} != expected:
         errors.append(f"{label} denial codes or statuses are incorrect")
+    def variants(method: str) -> dict[str, str]:
+        arms = wire.split(f"pub fn {method}(self)", 1)[-1].split("pub fn ", 1)[0]
+        return dict(re.findall(r'Self::(\w+)(?:\(_\))? => "([^"]+)"', arms))
+
+    messages = variants("message")
+    by_code = {code: messages.get(name) for name, code in variants("code").items()}
     for _, code, message in denials:
-        if f'"{code}"' not in wire or f'"{message}"' not in wire:
+        if by_code.get(code) != message:
             errors.append(f"{label} denial {code} differs from Rust")
 
     def example(name: str) -> dict:
@@ -2719,6 +2726,41 @@ def validate_o4_contract(document: str) -> list[str]:
         },
     }):
         errors.append(f"{label} invalid negotiation tuple")
+    launch = example("Pinned launch request")
+    sent = example("Pinned input request")
+    session = example("Pinned launch response")
+    proof = "expectedAuthorityId executionBinding requestAdoption"
+    exact(launch, f"projectRoot harness familiarId prompt {proof}", "pinned launch")
+    exact(sent, f"data {proof}", "pinned input")
+    exact(session, "id project_root harness title status exit_code archived_at created_at "
+          "updated_at conversation_id familiar_id execution_binding labels visibility external "
+          "transcript_path", "pinned launch response")
+    if not strict_json_equal(example("Pinned input response"), {
+        "adopted": True, "replayed": False, "delivery": "not_asserted"
+    }):
+        errors.append(f"{label} incorrect first adoption response")
+    binding = launch.get("executionBinding")
+    if exact(binding, "contract principalRef familiarId familiarSnapshotDigest projectDigest "
+             "graphId nodeId attemptId requestDigest policyRevision expiresAt parent "
+             "delegationDigest", "execution binding"):
+        if (binding["contract"] != EXECUTION_BINDING_CONTRACT
+                or binding["familiarId"] != launch.get("familiarId")
+                or not strict_json_equal(binding, session.get("execution_binding"))):
+            errors.append(f"{label} inconsistent pinned launch binding")
+    for operation, body in (("launch", launch), ("input", sent)):
+        adoption = body.get("requestAdoption")
+        if (body.get("expectedAuthorityId") != authority
+                or not strict_json_equal(body.get("executionBinding"), binding)):
+            errors.append(f"{label} incorrect {operation} pin or binding")
+        if exact(adoption, " ".join(EXPECTED_REQUEST_ADOPTION_KEYS), operation):
+            if (adoption["contract"] != REQUEST_ADOPTION_CONTRACT
+                    or not isinstance(adoption["key"], str)
+                    or not REQUEST_ADOPTION_KEY.fullmatch(adoption["key"])
+                    or not isinstance(adoption["requestDigest"], str)
+                    or not REQUEST_ADOPTION_DIGEST.fullmatch(adoption["requestDigest"])
+                    or (operation == "launch" and isinstance(binding, dict)
+                        and binding.get("requestDigest") != adoption["requestDigest"])):
+                errors.append(f"{label} invalid {operation} adoption")
     for name, keys in (
         ("Exact request", "operation sessionId executionBinding requestAdoption"),
         ("Discovery request", "selector limit cursor"),
@@ -2729,6 +2771,10 @@ def validate_o4_contract(document: str) -> list[str]:
             errors.append(f"{label} incorrect pin in {name}")
         if name == "Discovery request":
             exact(request.get("selector"), "principalRef projectDigest graphId parentSessionId", "selector")
+        elif (request.get("operation") != "launch" or request.get("sessionId") is not None
+              or not strict_json_equal(request.get("executionBinding"), binding)
+              or not strict_json_equal(request.get("requestAdoption"), launch.get("requestAdoption"))):
+            errors.append(f"{label} exact request differs from launch")
     for name, disposition in (
         ("Unknown", "unknown"), ("Adopted", "adopted"),
         ("Excluded", "proven-not-adopted"), ("Discovery", None),
@@ -2747,6 +2793,8 @@ def validate_o4_contract(document: str) -> list[str]:
             if not isinstance(items, list) or len(items) != 1:
                 errors.append(f"{label} missing historical reservation")
             elif exact(items[0], "executionBinding requestAdoption disposition adoption fence", "item"):
+                if not strict_json_equal(items[0]["executionBinding"], binding):
+                    errors.append(f"{label} incorrect discovery binding")
                 if items[0]["disposition"] != "unknown" or any(
                     items[0][k] is not None for k in ("requestAdoption", "adoption", "fence")
                 ):
@@ -2756,11 +2804,17 @@ def validate_o4_contract(document: str) -> list[str]:
         if data.get("disposition") != disposition:
             errors.append(f"{label} incorrect disposition in {name}")
         if name == "Adopted":
-            exact(data.get("adoption"), "operation sessionId adoptedAt sessionStatus delivery", name)
+            if exact(data.get("adoption"), "operation sessionId adoptedAt sessionStatus delivery", name):
+                adoption = data["adoption"]
+                if (adoption["delivery"] != "not_asserted" or adoption["operation"] != "launch"
+                        or adoption["sessionId"] != session.get("id")):
+                    errors.append(f"{label} incorrect launch evidence")
         elif data.get("adoption") is not None:
             errors.append(f"{label} unexpected adoption in {name}")
         if name == "Excluded":
-            exact(data.get("fence"), "id committedAt scope", name)
+            if exact(data.get("fence"), "id committedAt scope", name):
+                if data["fence"]["scope"] != "request-and-attempt":
+                    errors.append(f"{label} incorrect launch fence scope")
         elif data.get("fence") is not None:
             errors.append(f"{label} unexpected fence in {name}")
     return errors

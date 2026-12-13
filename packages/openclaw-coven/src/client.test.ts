@@ -2936,6 +2936,57 @@ describe("adoption resolution", () => {
       },
     );
   });
+  it("allows unknown for lookup only", async () => {
+    await exercise(
+      () => [200, { ok: true, data: unknown }],
+      async (client) => {
+        expect(await client.lookupAdoption(request)).toEqual(unknown);
+        await expect(client.returnOrFence(request)).rejects.toThrow();
+      },
+    );
+  });
+  it("preserves static binding denials and post-adoption markers without peer data", async () => {
+    const adopted = { adopted: true, delivery: "not_asserted" };
+    const mismatch = { fields: ["executionBinding.familiarId"] };
+    const expired = { fields: ["executionBinding.expiresAt"] };
+    for (const [status, code, details, expected] of [
+      [409, "execution_binding_mismatch", mismatch, mismatch],
+      [409, "execution_binding_expired", expired, expired],
+      [500, "event_persistence_failed", adopted, adopted],
+      [409, "session_not_live", adopted, adopted],
+      [409, "execution_binding_mismatch", { fields: ["private-sentinel"] }, undefined],
+      [409, "execution_binding_mismatch", adopted, undefined],
+      [500, "event_persistence_failed", { ...adopted, delivery: "sent" }, undefined],
+      [409, "event_persistence_failed", adopted, null],
+      [409, "private-sentinel", adopted, null],
+    ] as const) {
+      await exercise(
+        () => [
+          status,
+          {
+            ok: false,
+            error: {
+              code,
+              message: "private-sentinel",
+              details: { ...details, other: "private-sentinel" },
+            },
+          },
+        ],
+        async (client) => {
+          const error = await client
+            .sendResolvedInput(sessionId, "ok", validBinding(), validAdoption(), pin)
+            .catch((error: unknown) => error);
+          expect(error).toBeInstanceOf(CovenApiError);
+          expect((error as CovenApiError).body).toEqual(
+            expected === null
+              ? ""
+              : JSON.stringify({ ok: false, error: { code, details: expected } }),
+          );
+          expect(JSON.stringify(error)).not.toContain("private-sentinel");
+        },
+      );
+    }
+  });
   it("preserves the typed refusal without echoing remote error fields", async () => {
     await exercise(
       () => [

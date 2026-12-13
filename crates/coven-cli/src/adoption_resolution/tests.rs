@@ -202,7 +202,7 @@ fn o4_query_historical_reservations_remain_unknown() -> anyhow::Result<()> {
     let request = schema_request(&conn);
     insert_schema_session(&conn, &request)?;
     let b = &request.execution_binding;
-    conn.execute("INSERT INTO request_adoptions(id,adoption_key,contract,operation,request_digest,session_id,execution_binding_json,principal_ref,project_digest,graph_id,node_id,attempt_id,adopted_at) VALUES('historical',NULL,NULL,'launch',?1,?2,?3,?4,?5,?6,?7,?8,'2026-11-03T00:00:00Z')", rusqlite::params![b.request_digest,AUTHORITY,serde_json::to_string(b)?,b.principal_ref,b.project_digest,b.graph_id,b.node_id,b.attempt_id])?;
+    insert_historical_reservation(&conn, b)?;
     let page = store::query(&conn, &query_request(&conn))?;
     assert_eq!(page.items.len(), 1);
     let item = &page.items[0];
@@ -1343,8 +1343,28 @@ fn o4_fence_input_excludes_only_exact_key_and_unknown_target_never_proves_absenc
         store::return_or_fence(temp.path(), &changed, deadline())?.disposition,
         Disposition::ProvenNotAdopted
     );
+    let mut mismatch = request.clone();
+    mismatch.execution_binding.node_id = "other-node".to_owned();
+    assert_eq!(
+        store::return_or_fence(temp.path(), &mismatch, deadline()),
+        Err(ResolutionError::Conflict("requestAdoption.key"))
+    );
+    mismatch.request_adoption.key = "other:key".to_owned();
+    let error = store::return_or_fence(temp.path(), &mismatch, deadline()).unwrap_err();
+    assert_eq!(error.code(), "execution_binding_mismatch");
+    assert_eq!(error.status(), 409);
+    assert_eq!(
+        error.details(),
+        json!({"fields":["executionBinding.nodeId"]})
+    );
+    assert!(!error.message().contains("other-node"));
     changed.session_id = Some("22222222-2222-4222-8222-222222222222".to_owned());
     changed.request_adoption.key = "unavailable:target".to_owned();
+    assert_eq!(
+        store::return_or_fence(temp.path(), &changed, deadline()),
+        Err(ResolutionError::Unknown)
+    );
+    conn.execute("INSERT INTO sessions (id,project_root,harness,title,status,created_at,updated_at) VALUES (?1,'/synthetic','codex','synthetic','created',?2,?2)", rusqlite::params![changed.session_id, "2026-11-03T00:00:00Z"])?;
     assert_eq!(
         store::return_or_fence(temp.path(), &changed, deadline()),
         Err(ResolutionError::Unknown)
@@ -1364,7 +1384,7 @@ fn o4_lookup_historical_reservation_cannot_fabricate_a_request_or_fence() -> any
     let request = schema_request(&conn);
     insert_schema_session(&conn, &request)?;
     let b = &request.execution_binding;
-    conn.execute("INSERT INTO request_adoptions(id,adoption_key,contract,operation,request_digest,session_id,execution_binding_json,principal_ref,project_digest,graph_id,node_id,attempt_id,adopted_at) VALUES('historical',NULL,NULL,'launch',?1,?2,?3,?4,?5,?6,?7,?8,'2026-11-03T00:00:00Z')", rusqlite::params![b.request_digest,AUTHORITY,serde_json::to_string(b)?,b.principal_ref,b.project_digest,b.graph_id,b.node_id,b.attempt_id])?;
+    insert_historical_reservation(&conn, b)?;
     let before = home_files(temp.path())?;
     assert_eq!(
         store::lookup(temp.path(), &request),
@@ -1755,14 +1775,7 @@ fn o4_health_migration_and_operator_restore_quarantine_survive_reopen() -> anyho
     query_adoption(&conn, 0)?;
     // Reconstruct a pre-O4 store. Its retained adoption cannot establish that
     // an old daemon which passed commit has stopped its runtime work.
-    let names = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'o4_%'")?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for name in names {
-        conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
-    }
-    conn.execute_batch("DROP TABLE adoption_resolution_entries; DROP TABLE adoption_exclusions; DROP TABLE adoption_resolution_authority;")?;
+    reconstruct_pre_o4_schema(&conn)?;
     store::initialize(&conn)?;
     let state = store::read_authority(&conn)?;
     drop(conn);
@@ -2208,6 +2221,86 @@ fn o4_routes_global_key_conflict_precedes_a_different_occupied_scope() -> anyhow
             assert_eq!(field, "requestAdoption.key")
         }
         other => panic!("wrong conflict: {other:?}"),
+    }
+    Ok(())
+}
+
+fn insert_historical_reservation(
+    conn: &rusqlite::Connection,
+    b: &ExecutionBinding,
+) -> anyhow::Result<()> {
+    conn.execute("INSERT INTO request_adoptions(id,adoption_key,contract,operation,request_digest,session_id,execution_binding_json,principal_ref,project_digest,graph_id,node_id,attempt_id,adopted_at) VALUES('historical',NULL,NULL,'launch',?1,?2,?3,?4,?5,?6,?7,?8,'2026-11-03T00:00:00Z')", rusqlite::params![b.request_digest,AUTHORITY,serde_json::to_string(b)?,b.principal_ref,b.project_digest,b.graph_id,b.node_id,b.attempt_id])?;
+    Ok(())
+}
+
+fn reconstruct_pre_o4_schema(conn: &rusqlite::Connection) -> anyhow::Result<()> {
+    let names = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'o4_%'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in names {
+        conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+    }
+    conn.execute_batch("DROP TABLE adoption_resolution_entries; DROP TABLE adoption_exclusions; DROP TABLE adoption_resolution_authority;")?;
+    Ok(())
+}
+
+#[test]
+fn o4_quarantined_migration_preserves_typed_rows_without_public_resolution() -> anyhow::Result<()> {
+    for keyed in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("coven.sqlite3");
+        let conn = crate::store::open_store(&path)?;
+        let mut request = schema_request(&conn);
+        insert_schema_session(&conn, &request)?;
+        let b = &request.execution_binding;
+        if keyed {
+            crate::store::insert_launch_adoption(
+                &conn,
+                "predecessor",
+                AUTHORITY,
+                &request.request_adoption,
+                b,
+                "2026-11-03T00:00:00Z",
+            )?;
+        } else {
+            insert_historical_reservation(&conn, b)?;
+        }
+        reconstruct_pre_o4_schema(&conn)?;
+        drop(conn);
+        // Simulate daemon startup explicitly. open_store caches initialized
+        // paths, including the one used to construct this pre-O4 fixture.
+        crate::store::initialize_store(&path)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        request.expected_authority_id = store::read_authority(&conn)?.id;
+        store::assert_quarantined_evidence(
+            &conn,
+            &request,
+            &query_request(&conn),
+            keyed.then_some(AUTHORITY),
+        )?;
+    }
+    // The disposable predecessor-binary control supplies a live, already
+    // migrated fixture after old launch commit and before that daemon exits.
+    if let Some(session) = std::env::var_os("COVEN_O4_TEST_PREDECESSOR_SESSION") {
+        let conn = rusqlite::Connection::open_with_flags(
+            "coven.sqlite3",
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut request = schema_request(&conn);
+        request.execution_binding.expires_at = "2099-01-01T00:00:00Z".to_owned();
+        store::assert_quarantined_evidence(
+            &conn,
+            &request,
+            &query_request(&conn),
+            Some(session.to_str().unwrap()),
+        )?;
+        eprintln!(
+            "predecessor retained adoption matched typed request and discovery under quarantine"
+        );
     }
     Ok(())
 }

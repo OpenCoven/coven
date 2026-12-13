@@ -133,8 +133,8 @@ export function parseResolutionJSON(raw: string): unknown {
   return value;
 }
 
-// The peer controls the message and details. Carry only a recognized refusal
-// code paired with its specified status, even if the peer echoes request data.
+// The peer controls the message and details. Rebuild only the closed wire
+// codes, static paths, and explicit post-adoption marker from execution_response.
 const denials = new Map([
   ["adoption_resolution_invalid", 400],
   ["adoption_resolution_unsupported", 400],
@@ -145,13 +145,90 @@ const denials = new Map([
   ["adoption_resolution_authority_lost", 409],
   ["adoption_resolution_busy", 503],
   ["adoption_resolution_store_error", 500],
+  ["execution_binding_mismatch", 409],
+  ["execution_binding_expired", 409],
+  ["execution_binding_invalid", 400],
+  ["execution_binding_required", 400],
+  ["session_handoff_active", 409],
+  ["unknown_familiar", 400],
+  ["familiar_lookup_failed", 500],
+  ["maintenance_locked", 423],
+  ["maintenance_state_invalid", 423],
+  ["maintenance_gate_unavailable", 423],
+  ["input_too_large", 413],
+  ["event_preflight_failed", 500],
+  ["session_not_live", 409],
+  ["launch_failed", 500],
+  ["launch_publication_failed", 500],
+  ["send_input_failed", 500],
+  ["input_coordination_failed", 500],
+  ["event_persistence_failed", 500],
+  ["input_lease_release_failed", 500],
+]);
+const afterAdoption = new Set([
+  "session_not_live",
+  "launch_failed",
+  "launch_publication_failed",
+  "send_input_failed",
+  "input_coordination_failed",
+  "event_persistence_failed",
+  "input_lease_release_failed",
+]);
+const refusalFields = new Set([
+  "body",
+  "contextAdmission",
+  "contract",
+  "cursor",
+  "data",
+  "expectedAuthorityId",
+  "limit",
+  "operation",
+  "sessionId",
+  "selector",
+  "selector.principalRef",
+  "selector.projectDigest",
+  "selector.graphId",
+  "selector.parentSessionId",
+  "requestAdoption",
+  "requestAdoption.contract",
+  "requestAdoption.key",
+  "requestAdoption.requestDigest",
+  "executionBinding",
+  "executionBinding.contract",
+  "executionBinding.principalRef",
+  "executionBinding.familiarId",
+  "executionBinding.familiarSnapshotDigest",
+  "executionBinding.projectDigest",
+  "executionBinding.graphId",
+  "executionBinding.nodeId",
+  "executionBinding.attemptId",
+  "executionBinding.requestDigest",
+  "executionBinding.policyRevision",
+  "executionBinding.expiresAt",
+  "executionBinding.parent",
+  "executionBinding.delegationDigest",
+  "parent.sessionId",
+  "parent.graphId",
+  "parent.nodeId",
+  "parent.attemptId",
+  "callerFamiliarId",
+  "familiarId",
 ]);
 
 export function redactedResolutionError(status: number, body: string): string {
   try {
     const response = fields(parseResolutionJSON(body));
-    const code = fields(response.error).code;
+    const { code, details } = fields(response.error);
     if (response.ok === false && typeof code === "string" && denials.get(code) === status) {
+      if (details && typeof details === "object" && !Array.isArray(details)) {
+        const { adopted, delivery, fields: paths } = fields(details);
+        if (afterAdoption.has(code)) {
+          if (adopted === true && delivery === "not_asserted")
+            return JSON.stringify({ ok: false, error: { code, details: { adopted, delivery } } });
+        } else if (Array.isArray(paths) && paths.length === 1 && refusalFields.has(paths[0])) {
+          return JSON.stringify({ ok: false, error: { code, details: { fields: [paths[0]] } } });
+        }
+      }
       return JSON.stringify({ ok: false, error: { code } });
     }
   } catch {
@@ -279,7 +356,7 @@ export function resolutionMethods(exchange: Exchange, validate: Validators): Res
   }
 
   async function resolve(
-    route: string,
+    route: "lookup" | "return-or-fence",
     request: CovenResolutionRequest,
     signal?: AbortSignal,
   ): Promise<CovenResolutionData> {
@@ -315,7 +392,9 @@ export function resolutionMethods(exchange: Exchange, validate: Validators): Res
     const data = envelope(result.body, authorityId, evidenceKeys);
     const target: Target =
       operation === "launch" ? { operation, sessionId: null } : { operation, sessionId };
-    return { contract, authorityId, ...evidence(data, target) };
+    const proof = evidence(data, target);
+    check(route === "lookup" || proof.disposition !== "unknown");
+    return { contract, authorityId, ...proof };
   }
 
   return {

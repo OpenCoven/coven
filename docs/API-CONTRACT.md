@@ -3094,6 +3094,120 @@ Check `GET /api/v1/health` for exact `apiVersion` first, then boolean `ok`, then
 
 Persist that exact id with the durable request intent before the first execution POST. The OpenClaw client's `negotiateAdoptionResolution` awaits the caller's persistence callback. Use `launchResolvedSession` and `sendResolvedInput` with the saved pin. Each execution body is the existing O3 body plus a required top-level `expectedAuthorityId`. Its success shape is unchanged. Never resample the id after uncertainty, never substitute a legacy path and never retrofit a pin to settle an earlier O3 request. A persistence error or failed negotiation sends zero mutations.
 
+### Pinned execution examples
+
+The following examples use a fresh launch and one input to its returned session. Both routes use the O3 [adopted request and replay rules](#adopted-routes-compatibility-and-responses). The launch returns the current session record on first admission and replay. The request metadata uses camel case and the stored session uses snake case.
+
+#### Pinned launch request
+
+```json
+{
+  "projectRoot": "/workspace",
+  "harness": "codex",
+  "familiarId": "familiar-1",
+  "prompt": "synthetic",
+  "expectedAuthorityId": "11111111-1111-4111-8111-111111111111",
+  "executionBinding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "requestAdoption": {
+    "contract": "psyche.request_adoption.v1",
+    "key": "root",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+}
+```
+
+#### Pinned launch response
+
+```json
+{
+  "id": "22222222-2222-4222-8222-222222222222",
+  "project_root": "/workspace",
+  "harness": "codex",
+  "title": "synthetic",
+  "status": "running",
+  "exit_code": null,
+  "archived_at": null,
+  "created_at": "2026-11-05T12:00:00Z",
+  "updated_at": "2026-11-05T12:00:01Z",
+  "conversation_id": null,
+  "familiar_id": "familiar-1",
+  "execution_binding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "labels": [],
+  "visibility": "private",
+  "external": false,
+  "transcript_path": null
+}
+```
+
+Send the next request to `POST /api/v1/adoption-resolution/sessions/22222222-2222-4222-8222-222222222222/adopted-input`. Replay changes only `replayed` to true and returns HTTP 200.
+
+#### Pinned input request
+
+```json
+{
+  "data": "synthetic\n",
+  "expectedAuthorityId": "11111111-1111-4111-8111-111111111111",
+  "executionBinding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "requestAdoption": {
+    "contract": "psyche.request_adoption.v1",
+    "key": "input-1",
+    "requestDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+}
+```
+
+#### Pinned input response
+
+```json
+{
+  "adopted": true,
+  "replayed": false,
+  "delivery": "not_asserted"
+}
+```
+
 ### Exact lookup and exclusion
 
 Use the same closed body for lookup and return-or-fence. Reject duplicates at every level, unknown fields and invalid versions. O2 and O3 syntax and byte equality still apply. Expired bindings can identify historical evidence without admitting new work. For launch, require null `sessionId` and equal O2/O3 request digests. For input, set `operation` to `input`, supply the bound session's canonical UUID and use the input's independent digest.
@@ -3129,7 +3243,7 @@ Use the same closed body for lookup and return-or-fence. Reject duplicates at ev
 }
 ```
 
-These examples show mutually exclusive outcomes. A healthy empty lookup returns `unknown`. Keep the request blocked. A retained adoption proves admission only. A launch may still start while its status is `created`. A retained fence proves exclusion only in the pinned authority lineage.
+These examples show mutually exclusive outcomes. A healthy empty lookup returns `unknown`. A successful return-or-fence always yields `adopted` or `proven-not-adopted`. Keep the request blocked. A retained adoption proves admission only. A launch may still start while its status is `created`. A retained fence proves exclusion only in the pinned authority lineage.
 
 #### Unknown response
 
@@ -3256,8 +3370,9 @@ Each refusal has `ok: false` and an `error` object containing `code`, `message` 
 | HTTP | Code | Static message | Details |
 |---|---|---|---|
 | 400 | `adoption_resolution_invalid` | Adoption resolution request is invalid. | Static field path |
-| 400 | `adoption_resolution_unsupported` | Adoption resolution contract is unsupported. | `contract` |
+| 400 | `adoption_resolution_unsupported` | Adoption resolution contract is unsupported. | `contract`, `executionBinding.contract` or `requestAdoption.contract` |
 | 403 | `forbidden` | Adoption resolution is not permitted. | null |
+| 409 | `execution_binding_mismatch` | Execution binding does not match the stored session. | First differing O2 field path |
 | 409 | `adoption_resolution_conflict` | Adoption resolution identity conflicts with retained evidence. | `requestAdoption.key` or `executionBinding.attemptId` |
 | 409 | `request_adoption_fenced` | Request admission is durably fenced. | null |
 | 409 | `adoption_resolution_unknown` | Adoption resolution remains unresolved. | null |
@@ -3267,7 +3382,7 @@ Each refusal has `ok: false` and an `error` object containing `code`, `message` 
 
 ### Continuity and retention
 
-Retain adoptions, reservations, exclusions, authority metadata and discovery entries indefinitely across restart, archive, summon and event pruning. No evidence release, expiry or pruning is supported. Maintain one authoritative writer lineage. Stop older writers and reconcile outstanding work before migration. The writer-format check blocks older adoption writes but cannot contain a process already past commit. A migration with existing O3 evidence withholds readiness and retains that quarantine across restart.
+Retain adoptions, reservations, exclusions, authority metadata and discovery entries indefinitely across restart, archive, summon and event pruning. No evidence release, expiry or pruning is supported. Maintain one authoritative writer lineage. Stop older writers and reconcile outstanding work before migration. The writer-format check blocks older adoption writes but cannot contain a process already past commit. Any preexisting O3 row, including an unkeyed historical reservation alone, permanently withholds O4 readiness for the migrated store. The stored evidence and discovery index survive, but no public O4 read or mutation can resolve that lineage. Restart and owner reconciliation do not clear this quarantine.
 
 A copied id cannot detect rollback, lost WAL or a writable fork. Before starting any restored or copied store, isolate it and place an `adoption-resolution.quarantine` marker in its Coven home. Keep outstanding routes blocked for explicit owner reconciliation. Never use matching copied ids to clear uncertainty. Mixed-version operation, writable clones and downgrade are unsupported.
 

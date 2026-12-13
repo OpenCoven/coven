@@ -128,6 +128,7 @@ pub enum ResolutionError {
     Unsupported(&'static str),
     Forbidden,
     Conflict(&'static str),
+    BindingMismatch(&'static str),
     Fenced,
     Unknown,
     AuthorityLost,
@@ -140,7 +141,11 @@ impl ResolutionError {
         match self {
             Self::Invalid(_) | Self::Unsupported(_) => 400,
             Self::Forbidden => 403,
-            Self::Conflict(_) | Self::Fenced | Self::Unknown | Self::AuthorityLost => 409,
+            Self::Conflict(_)
+            | Self::BindingMismatch(_)
+            | Self::Fenced
+            | Self::Unknown
+            | Self::AuthorityLost => 409,
             Self::Busy => 503,
             Self::Store => 500,
         }
@@ -152,6 +157,7 @@ impl ResolutionError {
             Self::Unsupported(_) => "adoption_resolution_unsupported",
             Self::Forbidden => "forbidden",
             Self::Conflict(_) => "adoption_resolution_conflict",
+            Self::BindingMismatch(_) => "execution_binding_mismatch",
             Self::Fenced => "request_adoption_fenced",
             Self::Unknown => "adoption_resolution_unknown",
             Self::AuthorityLost => "adoption_resolution_authority_lost",
@@ -166,6 +172,7 @@ impl ResolutionError {
             Self::Unsupported(_) => "Adoption resolution contract is unsupported.",
             Self::Forbidden => "Adoption resolution is not permitted.",
             Self::Conflict(_) => "Adoption resolution identity conflicts with retained evidence.",
+            Self::BindingMismatch(_) => "Execution binding does not match the stored session.",
             Self::Fenced => "Request admission is durably fenced.",
             Self::Unknown => "Adoption resolution remains unresolved.",
             Self::AuthorityLost => "Adoption resolution authority continuity is unavailable.",
@@ -176,7 +183,10 @@ impl ResolutionError {
 
     pub fn details(self) -> Value {
         match self {
-            Self::Invalid(path) | Self::Unsupported(path) | Self::Conflict(path) => {
+            Self::Invalid(path)
+            | Self::Unsupported(path)
+            | Self::Conflict(path)
+            | Self::BindingMismatch(path) => {
                 json!({"fields": [path]})
             }
             _ => Value::Null,

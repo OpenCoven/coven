@@ -499,12 +499,22 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
             '"scope"', '"delivery"', '"authorityId"', '"adoption"', '"fence"',
             "adoption_resolution_authority_lost", "request_adoption_fenced",
             "Adoption resolution authority continuity is unavailable.",
+            '"execution_binding"', '"projectRoot"', '"adopted"', '"replayed"',
+            '"principalRef"', '"delegationDigest"', '"requestDigest"', '"policyRevision"',
+            '"not_asserted"', '"request-and-attempt"', '"key"',
         ):
             with self.subTest(literal=literal):
                 broken = self.replace_once(section or "", literal, "wrongName")
                 changed = self.replace_once(docs[path], section or "", broken)
                 changed += "\n\n## Unrelated\n\n" + literal + "\n"
                 self.assertTrue(module.validate_o4_contract(changed))
+
+    def test_o4_wire_messages_stay_attached_to_their_denial_codes(self) -> None:
+        doc = self.o3_structure_documents()["docs/API-CONTRACT.md"]
+        first = "Adoption resolution request is invalid."
+        second = "Adoption resolution contract is unsupported."
+        swapped = doc.replace(first, "TEMP").replace(second, first).replace("TEMP", second)
+        self.assertTrue(module.validate_o4_contract(swapped))
 
     def test_every_public_health_example_has_the_exact_capability_set(self) -> None:
         documents = {

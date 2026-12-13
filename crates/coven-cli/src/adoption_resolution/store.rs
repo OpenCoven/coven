@@ -329,6 +329,15 @@ fn read_exact_snapshot(
     request: &ResolutionRequest,
 ) -> Result<ResolutionData, ResolutionError> {
     check_authority(conn, &request.expected_authority_id)?;
+    retained_exact(conn, request)
+}
+
+// Decode rows inside the caller's checked snapshot. Retention alone does
+// not authorize disclosure or establish authority continuity.
+fn retained_exact(
+    conn: &Connection,
+    request: &ResolutionRequest,
+) -> Result<ResolutionData, ResolutionError> {
     let b = &request.execution_binding;
     let by_key = crate::store::load_request_adoption_by_key(conn, &request.request_adoption.key)
         .map_err(|_| ResolutionError::Store)?;
@@ -444,9 +453,15 @@ pub fn commit_absent_fence(
             )
             .optional()
             .map_err(|_| ResolutionError::Store)?;
-        let encoded = serde_json::to_string(b).map_err(|_| ResolutionError::Store)?;
-        if stored.flatten().as_deref() != Some(&encoded) {
-            return Err(ResolutionError::Unknown);
+        let raw = stored.flatten().ok_or(ResolutionError::Unknown)?;
+        let value = super::parse_unique_value(&raw).map_err(|_| ResolutionError::Store)?;
+        let binding =
+            crate::execution_binding::parse(&value).map_err(|_| ResolutionError::Store)?;
+        if serde_json::to_string(&binding).map_err(|_| ResolutionError::Store)? != raw {
+            return Err(ResolutionError::Store);
+        }
+        if let Some(path) = binding.first_mismatch_path(b) {
+            return Err(ResolutionError::BindingMismatch(path));
         }
     }
     check_authority(conn, &request.expected_authority_id)?;
@@ -673,6 +688,10 @@ pub fn query(conn: &Connection, request: &QueryRequest) -> Result<QueryPage, Res
 
 fn query_snapshot(conn: &Connection, request: &QueryRequest) -> Result<QueryPage, ResolutionError> {
     check_authority(conn, &request.expected_authority_id)?;
+    retained_page(conn, request)
+}
+
+fn retained_page(conn: &Connection, request: &QueryRequest) -> Result<QueryPage, ResolutionError> {
     let state = read_authority(conn)?;
     if !(1..=100).contains(&request.limit) {
         return Err(ResolutionError::Invalid("limit"));
@@ -939,4 +958,57 @@ pub fn exclusion_denial(
         }
     }
     Ok(None)
+}
+
+// A migrated row can survive intact without proving continuity. Exercise the
+// retained row decoders inside a single read transaction, with both public
+// entry points still refusing before and after the inspection.
+#[cfg(test)]
+pub(super) fn assert_quarantined_evidence(
+    conn: &Connection,
+    request: &ResolutionRequest,
+    discovery: &QueryRequest,
+    session: Option<&str>,
+) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let changes = tx.total_changes();
+    assert!(!read_authority(&tx)?.continuity_ready);
+    assert_eq!(
+        read_exact(&tx, request),
+        Err(ResolutionError::AuthorityLost)
+    );
+    assert_eq!(query(&tx, discovery), Err(ResolutionError::AuthorityLost));
+    let page = retained_page(&tx, discovery)?;
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.execution_binding, request.execution_binding);
+    assert!(page.next_cursor.is_none() && item.fence.is_none());
+    let exact = retained_exact(&tx, request);
+    if let Some(session) = session {
+        let data = exact?;
+        assert_eq!(
+            item.request_adoption.as_ref(),
+            Some(&request.request_adoption)
+        );
+        assert_eq!(item.disposition, Disposition::Adopted);
+        assert_eq!(data.disposition, Disposition::Adopted);
+        assert_eq!(data.adoption, item.adoption);
+        let adoption = data.adoption.unwrap();
+        assert_eq!(adoption.session_id, session);
+        assert_eq!(adoption.operation, "launch");
+        assert_eq!(adoption.delivery, "not_asserted");
+        assert!(data.fence.is_none());
+    } else {
+        assert!(item.request_adoption.is_none() && item.adoption.is_none());
+        assert_eq!(item.disposition, Disposition::Unknown);
+        assert_eq!(exact, Err(ResolutionError::Unknown));
+    }
+    assert_eq!(
+        read_exact(&tx, request),
+        Err(ResolutionError::AuthorityLost)
+    );
+    assert_eq!(query(&tx, discovery), Err(ResolutionError::AuthorityLost));
+    assert_eq!(tx.total_changes(), changes);
+    tx.commit()?;
+    Ok(())
 }
