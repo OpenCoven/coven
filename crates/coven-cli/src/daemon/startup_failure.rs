@@ -68,6 +68,31 @@ pub(super) struct Observer {
     // the sender cancels its idle wait. A stalled OS read cannot be cancelled,
     // but never extends the foreground diagnostic budget.
     wake: Option<Sender<()>>,
+    fresh: Option<FreshRead>,
+}
+
+// Waking a poller interrupts its idle wait, but cannot interrupt a filesystem
+// call. Only an uncached health failure can launch this independent read.
+struct FreshRead {
+    read: Box<dyn FnOnce() -> Option<Failure> + Send>,
+    sender: mpsc::SyncSender<Failure>,
+}
+
+impl FreshRead {
+    fn start(self, until: Instant) {
+        // Scheduling and both readers share one budget. Never wait for an OS
+        // read to finish or for space if the poller already supplied context.
+        let _ = std::thread::Builder::new()
+            .name("coven-failure-read".to_owned())
+            .spawn(move || {
+                if Instant::now() >= until {
+                    return;
+                }
+                if let Some(failure) = (self.read)() {
+                    let _ = self.sender.try_send(failure);
+                }
+            });
+    }
 }
 
 impl Observer {
@@ -80,10 +105,14 @@ impl Observer {
 
     fn with_readers(
         mut read: impl FnMut() -> Option<Failure> + Send + 'static,
-        _fresh: impl FnOnce() -> Option<Failure> + Send + 'static,
+        fresh: impl FnOnce() -> Option<Failure> + Send + 'static,
         deadline: LifecycleDeadline,
     ) -> Self {
         let (failure_tx, failure_rx) = mpsc::sync_channel(1);
+        let fresh = FreshRead {
+            read: Box::new(fresh),
+            sender: failure_tx.clone(),
+        };
         let (wake_tx, wake_rx) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("coven-startup-failure".to_owned())
@@ -93,7 +122,7 @@ impl Observer {
                         return;
                     }
                     if let Some(failure) = read() {
-                        let _ = failure_tx.send(failure);
+                        let _ = failure_tx.try_send(failure);
                         return;
                     }
                     let remaining = deadline.instant.saturating_duration_since(Instant::now());
@@ -109,15 +138,25 @@ impl Observer {
             return Self {
                 failure: None,
                 wake: None,
+                fresh: None,
             };
         }
         Self {
             failure: Some(failure_rx),
             wake: Some(wake_tx),
+            fresh: Some(fresh),
         }
     }
 
+    fn collect_until(now: Instant, deadline: LifecycleDeadline) -> Instant {
+        deadline.instant.min(now + OBSERVATION_INTERVAL)
+    }
+
     pub(super) fn enrich<T>(self, result: Result<T>, deadline: LifecycleDeadline) -> Result<T> {
+        self.enrich_until(result, Self::collect_until(Instant::now(), deadline))
+    }
+
+    fn enrich_until<T>(self, result: Result<T>, until: Instant) -> Result<T> {
         result.map_err(|error| {
             let Some(receiver) = &self.failure else {
                 return error;
@@ -125,8 +164,7 @@ impl Observer {
             // A completed observation is useful even if health consumed the
             // entire budget. Never add a diagnostic grace period after it.
             let failure = receiver.try_recv().ok().or_else(|| {
-                let remaining = deadline.instant.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if Instant::now() >= until {
                     return None;
                 }
                 // Do not spend the entire collection budget waiting for the
@@ -135,8 +173,11 @@ impl Observer {
                 if let Some(wake) = &self.wake {
                     let _ = wake.send(());
                 }
+                if let Some(fresh) = self.fresh {
+                    fresh.start(until);
+                }
                 receiver
-                    .recv_timeout(remaining.min(OBSERVATION_INTERVAL))
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
                     .ok()
             });
             match failure {
@@ -300,6 +341,7 @@ mod tests {
             let (release_tx, release_rx) = mpsc::channel();
             let (finished_tx, finished_rx) = mpsc::channel();
             let deadline = LifecycleDeadline::after(Duration::from_secs(30))?;
+            let (fresh_tx, fresh_rx) = mpsc::channel();
             let observer = Observer::with_readers(
                 move || {
                     entered_tx.send(()).unwrap();
@@ -307,7 +349,10 @@ mod tests {
                     finished_tx.send(()).unwrap();
                     Some(Failure::MobileConfiguration)
                 },
-                || None,
+                move || {
+                    fresh_tx.send(()).unwrap();
+                    Some(Failure::MobileConfiguration)
+                },
                 deadline,
             );
             entered_rx.recv_timeout(Duration::from_secs(30))?;
@@ -328,6 +373,10 @@ mod tests {
             );
             release_tx.send(())?;
             finished_rx.recv_timeout(Duration::from_secs(30))?;
+            assert_eq!(
+                fresh_rx.recv_timeout(Duration::from_secs(30)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
             if healthy {
                 assert_eq!(result?, 42);
             } else {
@@ -345,6 +394,7 @@ mod tests {
             let observer = Observer {
                 failure: Some(rx),
                 wake: None,
+                fresh: None,
             };
             let result = if healthy {
                 Ok(42)
@@ -371,6 +421,7 @@ mod tests {
             let observer = Observer {
                 failure: Some(failure_rx),
                 wake: Some(wake_tx),
+                fresh: None,
             };
             let result = if healthy {
                 Ok(42)
@@ -421,8 +472,10 @@ mod tests {
             format!("[synthetic] {message}\n"),
         )?;
         let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        // Use a hang guard for thread scheduling. The primary reader remains
+        // blocked until after the result, regardless of scheduler jitter.
         let error = observer
-            .enrich::<()>(Err(reset.into()), deadline)
+            .enrich_until::<()>(Err(reset.into()), deadline.instant)
             .unwrap_err();
         release_tx.send(())?;
         finished_rx.recv_timeout(Duration::from_secs(30))?;
@@ -435,6 +488,54 @@ mod tests {
                 .kind(),
             io::ErrorKind::ConnectionReset
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_failure_collection_shares_one_window_with_the_lifecycle_deadline() {
+        let now = Instant::now();
+        for (remaining_ms, budget_ms) in [(0, 0), (17, 17), (50, 50), (5_000, 50)] {
+            let deadline =
+                LifecycleDeadline::from_instant(now + Duration::from_millis(remaining_ms));
+            assert_eq!(
+                Observer::collect_until(now, deadline),
+                now + Duration::from_millis(budget_ms)
+            );
+        }
+    }
+
+    #[test]
+    fn startup_failure_stalled_reads_cannot_hold_failed_health_open() -> Result<()> {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let (poll_tx, poll_rx) = mpsc::channel();
+        let (fresh_tx, fresh_rx) = mpsc::channel();
+        let guard = Duration::from_secs(30);
+        let deadline = LifecycleDeadline::after(guard)?;
+        let stalled = |release: Receiver<()>| {
+            let entered = entered_tx.clone();
+            let finished = finished_tx.clone();
+            move || {
+                entered.send(()).unwrap();
+                release.recv_timeout(guard).unwrap();
+                finished.send(()).unwrap();
+                Some(Failure::MobileInitialization)
+            }
+        };
+        let mut observer = Observer::with_readers(stalled(poll_rx), stalled(fresh_rx), deadline);
+        // Start the one-shot read ahead of collection so both workers have
+        // definitely entered the filesystem before the 50 ms budget begins.
+        observer.fresh.take().unwrap().start(deadline.instant);
+        entered_rx.recv_timeout(guard)?;
+        entered_rx.recv_timeout(guard)?;
+        let error = observer
+            .enrich::<()>(Err(anyhow::anyhow!("original failure")), deadline)
+            .unwrap_err();
+        poll_tx.send(())?;
+        fresh_tx.send(())?;
+        finished_rx.recv_timeout(guard)?;
+        finished_rx.recv_timeout(guard)?;
+        assert_eq!(error.to_string(), "original failure");
         Ok(())
     }
 
