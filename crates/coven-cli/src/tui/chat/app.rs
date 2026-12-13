@@ -1,7 +1,6 @@
 //! Chat application state, behavior, and helpers. Owns `App` and all of its
 //! methods; provides `discover_agents` and the spinner-frame data.
 
-use crate::timestamp::Rfc3339;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -314,9 +313,6 @@ pub(super) struct App {
     /// delegation events are emitted to `cave-coven-calls.json` whenever
     /// this chat dispatches a harness task to another familiar.
     familiar_id: Option<String>,
-    /// Coven call id of the currently-running delegation, if one was emitted.
-    /// Cleared when the associated session reaches a terminal event.
-    active_call_id: Option<String>,
 }
 
 /// Outcome of a Ctrl+C press routed through [`App::handle_interrupt`].
@@ -501,7 +497,6 @@ impl App {
             stream_tool_names: HashMap::new(),
             pty_line_buffers: HashMap::new(),
             familiar_id: None,
-            active_call_id: None,
             client,
         };
 
@@ -1088,22 +1083,9 @@ impl App {
                         ));
                     }
                     // Emit a delegation event when this chat is running as a familiar.
-                    if let (Some(home), Some(caller_id)) =
-                        (self.coven_home.as_deref(), self.familiar_id.as_deref())
-                    {
+                    if let Some(caller_id) = self.familiar_id.as_deref() {
                         let callee_id = explicit_callee_id.as_deref().unwrap_or("unknown");
-                        match crate::coven_calls::emit_running(
-                            home,
-                            caller_id,
-                            callee_id,
-                            prompt,
-                            Some(&session.id),
-                        ) {
-                            Ok(call_id) => self.active_call_id = Some(call_id),
-                            Err(_err) => {
-                                // Non-fatal: delegation event failures must never block the chat.
-                            }
-                        }
+                        self.record_delegation(caller_id, callee_id, prompt, &session.id);
                     }
                 }
             }
@@ -2409,6 +2391,29 @@ impl App {
         }
     }
 
+    fn record_delegation(&self, caller: &str, callee: &str, prompt: &str, session_id: &str) {
+        let Some(home) = self.coven_home.as_deref() else {
+            return;
+        };
+        if crate::coven_calls::emit_running(home, caller, callee, prompt, Some(session_id)).is_ok()
+        {
+            // The session may have ended before its call was recorded.
+            self.settle_delegation_session(session_id);
+        }
+    }
+
+    fn settle_delegation_session(&self, session_id: &str) {
+        let Some(home) = self.coven_home.as_deref() else {
+            return;
+        };
+        if !crate::coven_calls::calls_path(home).exists() {
+            return;
+        }
+        if let Ok(conn) = store::open_store(&home.join(crate::STORE_FILE_NAME)) {
+            crate::coven_calls::settle_session_or_warn(home, &conn, session_id, None);
+        }
+    }
+
     fn push_event_message(&mut self, event: &store::EventRecord) {
         // Drop events from sessions we've decided to hide (today: failed
         // sessions whose stale-id we already auto-recovered from). Clear
@@ -2470,31 +2475,7 @@ impl App {
                     event_payload_text(event, "status").unwrap_or_else(|| "exited".to_string());
                 self.is_responding = false;
                 self.responding_since = None;
-                // Resolve the delegation call status from the session exit status.
-                if let (Some(call_id), Some(home)) =
-                    (self.active_call_id.take(), self.coven_home.as_deref())
-                {
-                    // The daemon's exit event writes `status` as
-                    // `"completed"` / `"failed"` (pty_runner wait results via
-                    // `record_exit_event`), so match that vocabulary exactly
-                    // (#467). Anything other than a clean completion counts
-                    // as failed.
-                    let call_status = if status == "completed" {
-                        crate::coven_calls::CovenCallStatus::Completed
-                    } else {
-                        crate::coven_calls::CovenCallStatus::Failed
-                    };
-                    let ended_at = chrono::Utc::now().millis_z();
-                    if let Err(_err) = crate::coven_calls::emit_terminal(
-                        home,
-                        &call_id,
-                        call_status,
-                        &ended_at,
-                        None,
-                    ) {
-                        // Non-fatal.
-                    }
-                }
+                self.settle_delegation_session(&event.session_id);
                 if self.active_session_id.as_deref() == Some(event.session_id.as_str()) {
                     self.active_session_id = None;
                     self.active_session_harness = None;
@@ -2516,21 +2497,7 @@ impl App {
                 // and must fail open instead of disappearing.
                 self.flush_pty_candidate_on_kill(&event.session_id);
                 self.flush_pending_agent_buffer();
-                // Delegation call was cancelled by a kill event.
-                if let (Some(call_id), Some(home)) =
-                    (self.active_call_id.take(), self.coven_home.as_deref())
-                {
-                    let ended_at = chrono::Utc::now().millis_z();
-                    if let Err(_err) = crate::coven_calls::emit_terminal(
-                        home,
-                        &call_id,
-                        crate::coven_calls::CovenCallStatus::Cancelled,
-                        &ended_at,
-                        None,
-                    ) {
-                        // Non-fatal.
-                    }
-                }
+                self.settle_delegation_session(&event.session_id);
                 if self.active_session_id.as_deref() == Some(event.session_id.as_str()) {
                     self.active_session_id = None;
                     self.active_session_harness = None;
@@ -5161,97 +5128,117 @@ mod tests {
         );
     }
 
-    /// Regression for #467: the daemon's exit event writes `status` as
-    /// `"completed"` / `"failed"` (see `record_exit_event` in daemon.rs), so
-    /// the delegation-call resolution must key off that vocabulary. It used
-    /// to compare against `"0"` / `"success"`, which never match — every
-    /// cleanly-completed delegated call was recorded as failed.
     #[test]
-    fn completed_exit_resolves_delegation_call_as_completed() {
-        let coven_home = tempfile::tempdir().unwrap();
-        let call_id = crate::coven_calls::emit_running(
-            coven_home.path(),
-            "caller-familiar",
-            "callee-familiar",
-            "do the task",
-            None,
-        )
-        .expect("seed running call");
-
-        let client = RecordingChatClient::default();
-        let agents = vec![agent("codex", true), agent("claude", true)];
-        let mut app = App::new_with_state(
-            agents,
-            Some(0),
-            Box::new(client),
-            Some(coven_home.path().to_path_buf()),
-        );
-        app.active_call_id = Some(call_id.clone());
-
-        app.push_event_message(&EventRecord {
-            seq: 1,
-            id: "event-exit".to_string(),
-            session_id: "session-1".to_string(),
-            kind: "exit".to_string(),
-            payload_json: serde_json::json!({ "status": "completed" }).to_string(),
-            created_at: "2026-05-19T00:00:00Z".to_string(),
-        });
-
-        let calls = crate::coven_calls::load_calls(coven_home.path()).expect("load calls");
-        let record = calls
-            .iter()
-            .find(|call| call.id == call_id)
-            .expect("call record survives");
-        assert_eq!(
-            record.status, "completed",
-            "a status:\"completed\" exit event must resolve the delegation call as completed"
-        );
-        assert!(
-            record.ended_at.is_some(),
-            "terminal resolution must stamp ended_at"
-        );
+    fn delegation_terminal_events_settle_only_their_session_with_stored_result() {
+        for (kind, status, expected) in [
+            ("exit", "completed", "completed"),
+            ("exit", "failed", "failed"),
+            ("kill", "killed", "cancelled"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+            let session = test_session("session-1", "claude", "callee", status);
+            store::insert_session(&conn, &session).unwrap();
+            store::insert_session(
+                &conn,
+                &test_session("session-2", "claude", "other", "completed"),
+            )
+            .unwrap();
+            let output = serde_json::json!({
+                "type": "result", "subtype": "success", "result": "The answer."
+            })
+            .to_string()
+                + "\n";
+            store::insert_event_with_privacy(
+                &conn,
+                home.path(),
+                &output_event(1, "session-1", &output),
+            )
+            .unwrap();
+            for id in ["session-1", "session-2"] {
+                crate::coven_calls::emit_running(home.path(), "a", "b", "task", Some(id)).unwrap();
+            }
+            let mut app = App::new_with_state(
+                vec![agent("claude", true)],
+                Some(0),
+                Box::new(RecordingChatClient::default()),
+                Some(home.path().to_path_buf()),
+            );
+            app.push_event_message(&terminal_event(2, "session-1", kind));
+            let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+            assert_eq!(calls[0].status, expected, "{kind} / {status}");
+            assert_eq!(
+                calls[0].ended_at.as_deref(),
+                Some(session.updated_at.as_str())
+            );
+            assert_eq!(calls[0].artifact.as_deref(), Some("The answer."));
+            assert_eq!(calls[1].status, "running");
+        }
     }
 
     #[test]
-    fn failed_exit_resolves_delegation_call_as_failed() {
-        let coven_home = tempfile::tempdir().unwrap();
-        let call_id = crate::coven_calls::emit_running(
-            coven_home.path(),
-            "caller-familiar",
-            "callee-familiar",
-            "do the task",
-            None,
+    fn delegation_kill_event_does_not_close_a_live_session_call() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+        store::insert_session(
+            &conn,
+            &test_session("session-1", "claude", "callee", "running"),
         )
-        .expect("seed running call");
-
-        let client = RecordingChatClient::default();
-        let agents = vec![agent("codex", true), agent("claude", true)];
+        .unwrap();
+        crate::coven_calls::emit_running(home.path(), "a", "b", "task", Some("session-1")).unwrap();
         let mut app = App::new_with_state(
-            agents,
+            vec![agent("claude", true)],
             Some(0),
-            Box::new(client),
-            Some(coven_home.path().to_path_buf()),
+            Box::new(RecordingChatClient::default()),
+            Some(home.path().to_path_buf()),
         );
-        app.active_call_id = Some(call_id.clone());
-
-        app.push_event_message(&EventRecord {
-            seq: 1,
-            id: "event-exit".to_string(),
-            session_id: "session-1".to_string(),
-            kind: "exit".to_string(),
-            payload_json: serde_json::json!({ "status": "failed" }).to_string(),
-            created_at: "2026-05-19T00:00:00Z".to_string(),
-        });
-
-        let calls = crate::coven_calls::load_calls(coven_home.path()).expect("load calls");
-        let record = calls
-            .iter()
-            .find(|call| call.id == call_id)
-            .expect("call record survives");
+        app.push_event_message(&terminal_event(1, "session-1", "kill"));
         assert_eq!(
-            record.status, "failed",
-            "a status:\"failed\" exit event must resolve the delegation call as failed"
+            crate::coven_calls::load_calls(home.path()).unwrap()[0].status,
+            "running"
         );
+
+        store::update_session_status(&conn, "session-1", "killed", None, "2026-05-20T00:00:00Z")
+            .unwrap();
+        app.push_event_message(&terminal_event(2, "session-1", "exit"));
+        let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+        assert_eq!(calls[0].status, "cancelled");
+        assert_eq!(calls[0].ended_at.as_deref(), Some("2026-05-20T00:00:00Z"));
+    }
+
+    #[test]
+    fn delegation_recorded_after_session_exit_settles_immediately() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+        let session = test_session("session-1", "claude", "callee", "completed");
+        store::insert_session(&conn, &session).unwrap();
+        let output = serde_json::json!({
+            "type": "result", "subtype": "success", "result": "Already finished."
+        })
+        .to_string()
+            + "\n";
+        store::insert_event_with_privacy(
+            &conn,
+            home.path(),
+            &output_event(1, "session-1", &output),
+        )
+        .unwrap();
+        let app = App::new_with_state(
+            vec![agent("claude", true)],
+            Some(0),
+            Box::new(RecordingChatClient::default()),
+            Some(home.path().to_path_buf()),
+        );
+
+        app.record_delegation("a", "b", "task", "session-1");
+
+        let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+        assert_eq!(calls[0].status, "completed");
+        assert_eq!(
+            calls[0].ended_at.as_deref(),
+            Some(session.updated_at.as_str())
+        );
+        assert_eq!(calls[0].artifact.as_deref(), Some("Already finished."));
     }
 
     #[test]

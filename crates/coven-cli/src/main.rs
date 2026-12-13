@@ -6286,6 +6286,20 @@ fn run_session(
                         selected_harness.id,
                     );
                 }
+                if let Some(call) = &run_call {
+                    if source.familiar_id.as_deref()
+                        != Some(call.callee_familiar_id.as_str())
+                    {
+                        return Err(coven_calls::rejection::error(
+                            "continue_familiar_mismatch",
+                            format!(
+                                "continued session `{id}` belongs to familiar `{}`, but this call names `{}` as its callee",
+                                source.familiar_id.as_deref().unwrap_or("<none>"),
+                                call.callee_familiar_id
+                            ),
+                        ));
+                    }
+                }
                 (
                     continuation_sibling_record(&source, Uuid::new_v4().to_string(), now.clone()),
                     Some(source),

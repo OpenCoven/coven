@@ -378,6 +378,106 @@ fn a_parent_session_is_recorded_and_announced() {
 }
 
 #[test]
+fn continuing_a_familiar_session_rejects_a_different_call_callee() {
+    let fixture = Fixture::new();
+    let original = fixture.run(&[
+        "run",
+        "claude",
+        "--stream-json",
+        "--familiar",
+        "sage",
+        "--",
+        "start",
+    ]);
+    assert!(
+        original.status.success(),
+        "stderr: {}",
+        text(&original.stderr)
+    );
+    let session_id = frames(&original)[0]["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+    let sessions_before = fixture.sessions().len();
+
+    let out = fixture.run(&[
+        "run",
+        "claude",
+        "--stream-json",
+        "--continue",
+        &session_id,
+        "--familiar",
+        "cody",
+        "--caller-familiar",
+        "sage",
+        "--",
+        "continue",
+    ]);
+
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("(continue_familiar_mismatch)"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(text(&out.stdout).trim().is_empty());
+    assert_eq!(fixture.sessions().len(), sessions_before);
+    assert!(fixture.calls().is_empty());
+}
+
+#[test]
+fn continuing_with_the_same_familiar_records_the_call_to_that_familiar() {
+    let fixture = Fixture::new();
+    let original = fixture.run(&[
+        "run",
+        "claude",
+        "--stream-json",
+        "--familiar",
+        "sage",
+        "--",
+        "start",
+    ]);
+    assert!(
+        original.status.success(),
+        "stderr: {}",
+        text(&original.stderr)
+    );
+    let session_id = frames(&original)[0]["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_string();
+
+    let out = fixture.run(&[
+        "run",
+        "claude",
+        "--stream-json",
+        "--continue",
+        &session_id,
+        "--familiar",
+        "sage",
+        "--caller-familiar",
+        "cody",
+        "--",
+        "continue",
+    ]);
+
+    assert!(out.status.success(), "stderr: {}", text(&out.stderr));
+    let out_frames = frames(&out);
+    let announced = of_type(&out_frames, "coven_call");
+    assert_eq!(announced.len(), 1, "{out_frames:?}");
+    assert_eq!(announced[0]["caller_familiar_id"], "cody");
+    assert_eq!(announced[0]["callee_familiar_id"], "sage");
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["calleeFamiliarId"], "sage");
+    let continued_session = out_frames[0]["session_id"]
+        .as_str()
+        .expect("continued session id")
+        .to_string();
+    assert_eq!(calls[0]["sessionId"], continued_session);
+}
+
+#[test]
 fn a_run_without_a_caller_records_no_call_and_announces_none() {
     let fixture = Fixture::new();
 

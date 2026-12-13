@@ -68,6 +68,72 @@ fn a_running_record_with_a_missing_session_is_reported_unknown() -> Result<()> {
 }
 
 #[test]
+fn list_and_detail_reconcile_calls_without_creating_a_missing_store() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let call_id = call_to(home, "offline-session")?;
+    let unlinked_call_id =
+        crate::coven_calls::emit_running(home, "nova", "sage", "Unlinked", None)?;
+    let closed_call_id =
+        crate::coven_calls::emit_running(home, "nova", "sage", "Closed", Some("done-session"))?;
+    crate::coven_calls::emit_terminal(
+        home,
+        &closed_call_id,
+        crate::coven_calls::CovenCallStatus::Completed,
+        "2026-12-13T10:00:00Z",
+        None,
+    )?;
+    let expected = {
+        let conn = store::open_store(&store_path(home))?;
+        crate::coven_calls::report_calls(
+            home,
+            &conn,
+            crate::coven_calls::CallFilter::default(),
+        )?
+    };
+    std::fs::remove_file(store_path(home))?;
+
+    let list = get_json(home, "/api/v1/coven-calls")?;
+    let detail = get_json(home, &format!("/api/v1/coven-calls/{call_id}"))?;
+    let unlinked_detail = get_json(home, &format!("/api/v1/coven-calls/{unlinked_call_id}"))?;
+
+    for call in [&list["calls"][0], &detail["call"]] {
+        assert_eq!(call["status"], "unknown", "{call}");
+        assert_eq!(call["statusSource"], "session", "{call}");
+        assert!(call.get("endedAt").is_none(), "{call}");
+    }
+    assert_eq!(unlinked_detail["call"]["status"], "running");
+    assert!(unlinked_detail["call"].get("statusSource").is_none());
+    assert_eq!(list["calls"], serde_json::to_value(expected)?);
+    assert!(
+        !store_path(home).exists(),
+        "offline reads must not create a store"
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_calls_remain_readable_when_the_store_cannot_be_opened() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let call_id = crate::coven_calls::emit_running(home, "nova", "sage", "Done", None)?;
+    crate::coven_calls::emit_terminal(
+        home,
+        &call_id,
+        crate::coven_calls::CovenCallStatus::Completed,
+        "2026-12-13T10:00:00Z",
+        None,
+    )?;
+    std::fs::create_dir(store_path(home))?;
+
+    let list = get_json(home, "/api/v1/coven-calls")?;
+
+    assert_eq!(list["calls"][0]["id"], call_id);
+    assert_eq!(list["calls"][0]["status"], "completed");
+    Ok(())
+}
+
+#[test]
 fn the_list_filters_by_session_and_by_familiar() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();

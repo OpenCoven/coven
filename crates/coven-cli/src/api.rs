@@ -1423,10 +1423,8 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ("GET", "/coven-calls") => {
             let session_id = query.and_then(|q| decoded_query_param(q, "sessionId"));
             let familiar_id = query.and_then(|q| decoded_query_param(q, "familiarId"));
-            let conn = store::open_store(&store_path(coven_home))?;
-            let calls = crate::coven_calls::report_calls(
+            let calls = report_coven_calls(
                 coven_home,
-                &conn,
                 crate::coven_calls::CallFilter {
                     session_id: session_id.as_deref(),
                     familiar_id: familiar_id.as_deref(),
@@ -1444,10 +1442,8 @@ fn handle_request_with_runtime_authority_and_automation_time(
         }
         ("GET", path) if path.starts_with("/coven-calls/") => {
             let call_id = path.trim_start_matches("/coven-calls/");
-            let conn = store::open_store(&store_path(coven_home))?;
-            let calls = crate::coven_calls::report_calls(
+            let calls = report_coven_calls(
                 coven_home,
-                &conn,
                 crate::coven_calls::CallFilter {
                     call_id: Some(call_id),
                     ..Default::default()
@@ -5062,6 +5058,45 @@ struct OverviewDto {
     average_skill_score: u32,
     research_iterations: u32,
     last_research_delta: i32,
+}
+
+fn report_coven_calls(
+    coven_home: &Path,
+    filter: crate::coven_calls::CallFilter<'_>,
+) -> Result<Vec<crate::coven_calls::CovenCallRecord>> {
+    let mut calls = crate::coven_calls::load_calls(coven_home)?;
+    calls.retain(|call| {
+        filter.call_id.is_none_or(|id| call.id == id)
+            && filter
+                .session_id
+                .is_none_or(|id| call.session_id.as_deref() == Some(id))
+            && filter
+                .familiar_id
+                .is_none_or(|id| call.caller_familiar_id == id || call.callee_familiar_id == id)
+    });
+
+    if !calls
+        .iter()
+        .any(|call| call.status == "running" && call.session_id.is_some())
+    {
+        return Ok(calls);
+    }
+
+    let Some(conn) = store::open_existing_store_read_only(&store_path(coven_home))? else {
+        // With no session store, linked running calls follow report_calls'
+        // missing-session outcome. Calls without a session link and closed
+        // calls are left exactly as stored.
+        for call in &mut calls {
+            if call.status == "running" && call.session_id.is_some() {
+                call.status = "unknown".to_string();
+                call.ended_at = None;
+                call.status_source = Some("session".to_string());
+            }
+        }
+        return Ok(calls);
+    };
+
+    crate::coven_calls::report_calls(coven_home, &conn, filter)
 }
 
 fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiResponse> {

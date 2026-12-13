@@ -177,6 +177,39 @@ fn frames(o: &Output) -> Vec<Value> {
 }
 
 #[test]
+fn delegated_engine_stream_records_text_delta_as_call_artifact() {
+    let f = Fixture::new();
+    let state = f.0.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("familiars.toml"),
+        "[[familiar]]\nid = \"cody\"\ndisplay_name = \"Cody\"\nrole = \"Code\"\ndescription = \"Builds.\"\n\
+         [[familiar]]\nid = \"sage\"\ndisplay_name = \"Sage\"\nrole = \"Research\"\ndescription = \"Reads.\"\n",
+    )
+    .unwrap();
+    let output = f
+        .command()
+        .args([
+            "run",
+            "coven-code",
+            "--stream-json",
+            "--familiar",
+            "sage",
+            "--caller-familiar",
+            "cody",
+            "--",
+            "work",
+        ])
+        .output_serialized()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(state.join("cave-coven-calls.json")).unwrap()).unwrap();
+    assert_eq!(ledger["calls"][0]["status"], "completed");
+    assert_eq!(ledger["calls"][0]["artifact"], "fixture output");
+}
+
+#[test]
 fn transcript_prefill_and_ignored_frames_do_not_require_query_receipts() {
     use std::io::Write;
     let prefill = json!({"role":"assistant","content":"prefill ".repeat(1024)});

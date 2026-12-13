@@ -3,8 +3,7 @@
 // Every time one familiar dispatches a task to another, `emit_running`
 // appends a record to `~/.coven/cave-coven-calls.json`. When the callee
 // session ends, `settle_session` closes the record by `sessionId` with the
-// session's outcome, `endedAt` and the result. The interactive chat closes
-// its own records by call id with `emit_terminal`. A closed record is never
+// session's outcome, `endedAt` and the result. A closed record is never
 // rewritten.
 //
 // A session can end without anyone settling its call (a killed launcher, a
@@ -232,6 +231,7 @@ pub fn emit_running_from(
 /// already closed is left as it is.
 ///
 /// Returns an error if no record with `call_id` exists.
+#[cfg(test)]
 pub fn emit_terminal(
     coven_home: &Path,
     call_id: &str,
@@ -711,17 +711,37 @@ struct ReplyScan {
 impl ReplyScan {
     fn line(&mut self, line: &str) {
         match reply(line) {
+            Some(Reply::User) => {
+                self.finished = None;
+                self.current = None;
+            }
             Some(Reply::Assistant(text)) => self.current = Some(text),
+            Some(Reply::TextDelta(text)) => {
+                let current = self.current.get_or_insert_with(String::new);
+                let mut end = text
+                    .len()
+                    .min(TAP_LINE_MAX_BYTES.saturating_sub(current.len()));
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                current.push_str(&text[..end]);
+            }
             // A result frame ends a turn. Its own text is that turn's reply,
             // or else the assistant text of the same turn. A turn that
             // reported neither has no reply: an earlier turn's is not its.
-            Some(Reply::Result(text)) => self.finished = text.or(self.current.take()),
+            Some(Reply::Result(text)) => {
+                self.finished = text
+                    .or(self.current.take())
+                    .filter(|text| !text.trim().is_empty());
+            }
             None => {}
         }
     }
 
     fn reply(self) -> Option<String> {
-        self.current.or(self.finished)
+        self.current
+            .filter(|text| !text.trim().is_empty())
+            .or(self.finished)
     }
 }
 
@@ -787,16 +807,42 @@ impl<W: io::Write> io::Write for ReplyTap<W> {
 }
 
 enum Reply {
+    /// The start of a new top-level turn.
+    User,
     /// The end of a turn, with the reply the frame carries, if any.
     Result(Option<String>),
     /// Assistant text, never empty.
     Assistant(String),
+    /// A streamed piece of the current turn's reply.
+    TextDelta(String),
 }
 
 fn reply(line: &str) -> Option<Reply> {
     let frame: serde_json::Value = serde_json::from_str(line).ok()?;
     let said = |text: &str| (!text.trim().is_empty()).then(|| text.to_string());
+    let top_level = frame
+        .get("parent_tool_use_id")
+        .is_none_or(serde_json::Value::is_null);
     match frame.get("type")?.as_str()? {
+        "user"
+            if top_level
+                && !frame
+                    .get("message")
+                    .and_then(|message| message.get("content"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block.get("type").and_then(serde_json::Value::as_str)
+                                == Some("tool_result")
+                        })
+                    }) =>
+        {
+            Some(Reply::User)
+        }
+        "text_delta" if top_level => frame
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(|text| Reply::TextDelta(text.to_owned())),
         "result" => Some(Reply::Result(
             frame
                 .get("result")
@@ -804,11 +850,7 @@ fn reply(line: &str) -> Option<Reply> {
                 .and_then(said),
         )),
         // A subagent's frame describes another conversation.
-        "assistant"
-            if frame
-                .get("parent_tool_use_id")
-                .is_none_or(serde_json::Value::is_null) =>
-        {
+        "assistant" if top_level => {
             let blocks = frame.get("message")?.get("content")?.as_array()?;
             let text: Vec<&str> = blocks
                 .iter()
@@ -1641,6 +1683,59 @@ mod tests {
         settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
 
         assert_eq!(home.stored(&call_id).artifact, None);
+    }
+
+    #[test]
+    fn an_unfinished_later_turn_does_not_inherit_an_earlier_result() {
+        use std::io::Write as _;
+        let home = Home::new();
+        home.session("sess-1", "failed");
+        let call_id = home.call("sess-1");
+        let frames = result_frame(Some("First turn answer."))
+            + "{\"type\":\"user\",\"message\":{\"content\":\"next\"}}\n"
+            + &tool_only_assistant_frame();
+        home.output("sess-1", &frames);
+        let tapped = TappedReply::default();
+        tapped.tap(Vec::new()).write_all(frames.as_bytes()).unwrap();
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(home.stored(&call_id).artifact, None);
+        assert_eq!(tapped.take(), None);
+    }
+
+    #[test]
+    fn text_deltas_form_the_coven_code_reply() {
+        use std::io::Write as _;
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        let frames = "{\"type\":\"system\",\"subtype\":\"init\"}\n\
+                      {\"type\":\"text_delta\",\"text\":\"fixture \"}\n\
+                      {\"type\":\"text_delta\",\"text\":\"output\"}\n\
+                      {\"type\":\"result\",\"subtype\":\"success\",\"num_turns\":1}\n";
+        home.output("sess-1", frames);
+        let tapped = TappedReply::default();
+        tapped.tap(Vec::new()).write_all(frames.as_bytes()).unwrap();
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("fixture output")
+        );
+        assert_eq!(tapped.take().as_deref(), Some("fixture output"));
+    }
+
+    #[test]
+    fn tool_results_do_not_start_a_new_user_turn() {
+        let mut scan = ReplyScan::default();
+        scan.line(&assistant_frame("Current answer."));
+        scan.line(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+        );
+        scan.line(&result_frame(None));
+        assert_eq!(scan.reply().as_deref(), Some("Current answer."));
     }
 
     /// A turn whose result frame carries no text still has the assistant

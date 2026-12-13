@@ -1733,6 +1733,7 @@ nothing to stdout:
 | `unknown_familiar` | The callee is not declared in `familiars.toml`. |
 | `unknown_parent_session` | `--parent-session` names no session in the local store. |
 | `parent_session_familiar_mismatch` | The parent session belongs to a familiar other than the caller. |
+| `continue_familiar_mismatch` | A continued session's familiar differs from the callee named for this call. |
 | `call_record_failed` | The ledger could not be written or the call could not be announced. The session already exists: it is marked `failed`, the harness is not started, and a stream that has begun ends with an error `result` event. |
 
 `--parent-session` without `--caller-familiar`, and `--caller-familiar` with
