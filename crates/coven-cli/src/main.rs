@@ -5012,6 +5012,7 @@ fn launch_patch_session(request: &patch::PatchRequest) -> Result<String> {
         labels: Vec::new(),
         visibility: None,
     });
+    let _session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
     store::insert_session(&conn, &record)?;
     let metadata = serde_json::json!({
         "patchTarget": request.repo.repo_name,
@@ -6024,7 +6025,14 @@ pub(crate) fn exit_checks_failed() -> ! {
 /// Exit with the failed session's exit code so scripts can gate on
 /// `coven run ... && next-step`. The ledger has already recorded the failure
 /// and, on stream paths, the JSONL result event has already been emitted.
-fn exit_with_session_code(exit_code: i32, stream_json: bool) -> ! {
+fn exit_with_session_code(
+    exit_code: i32,
+    stream_json: bool,
+    owner: store::direct_owner::Owner,
+) -> ! {
+    // process::exit skips destructors. The terminal result is already durable,
+    // so discard the marker here as on a normal return.
+    drop(owner);
     if !stream_json {
         eprintln!("session failed (exit code {exit_code})");
     }
@@ -6408,6 +6416,10 @@ fn run_session(
             .unwrap_or_else(|| source.id.clone())
     });
 
+    // Direct ownership is per ledger row, independent of the engine history
+    // lock below. Take it before any of the insertion paths can publish the row.
+    let session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
+
     // Held until this process exits, so a later start sees this run as live.
     let mut _fresh_owner = None;
     let engine_claim = if selected_harness.id == engine::ENGINE_HARNESS_ID {
@@ -6751,7 +6763,7 @@ fn run_session(
             store::archive_session(&conn, &record.id, &archived_at)?;
         }
         if is_error && exit_code != 0 {
-            exit_with_session_code(exit_code, true);
+            exit_with_session_code(exit_code, true, session_owner);
         }
         return Ok(());
     }
@@ -6925,7 +6937,7 @@ fn run_session(
                 .exit_code
                 .filter(|code| *code != 0)
                 .unwrap_or(1);
-            exit_with_session_code(exit_code, true);
+            exit_with_session_code(exit_code, true, session_owner);
         }
         return Ok(());
     }
@@ -7045,7 +7057,7 @@ fn run_session(
                 }
             }
             if let Some(code) = result.exit_code.filter(|code| *code != 0) {
-                exit_with_session_code(code, stream_json);
+                exit_with_session_code(code, stream_json, session_owner);
             }
             Ok(())
         }

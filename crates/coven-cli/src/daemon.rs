@@ -3341,13 +3341,13 @@ fn recover_orphaned_afs_mounts(coven_home: &Path) {
 /// TTL before a `created` row with no live owner is declared dead (#342).
 /// Generous on purpose: `coven run` writes the store directly, so a launch
 /// can be legitimately mid-registration while the daemon boots or serves —
-/// a blanket sweep would clobber it, an age check cannot.
+/// so the sweep checks direct ownership in addition to age.
 pub const STALE_CREATED_TTL_SECS: i64 = 600;
 
 /// Companion to [`recover_orphaned_sessions`] for the other unowned state:
 /// rows a dead `coven run` left in `created` (registered, never launched —
 /// fork exhaustion, missing adapter, crash). Nothing owns such a row, so no
-/// exit path will ever fail it; only age proves it dead.
+/// exit path will ever fail it. A live direct owner still wins after the TTL.
 pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Result<usize> {
     let conn = crate::store::open_store(&coven_home.join("coven.sqlite3"))?;
     let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS)).nanos_z();
