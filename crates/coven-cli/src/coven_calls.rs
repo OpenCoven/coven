@@ -1478,13 +1478,17 @@ mod tests {
     #[test]
     fn writers_on_several_threads_lose_no_record() {
         const THREADS: usize = 8;
-        const PER_THREAD: usize = 25;
+        // Test overlapping writers, not the throughput of synced rewrites.
+        const PER_THREAD: usize = 2;
         let dir = tempfile::tempdir().unwrap();
+        let start = std::sync::Barrier::new(THREADS);
         let ids: Vec<String> = std::thread::scope(|scope| {
             let writers: Vec<_> = (0..THREADS)
                 .map(|thread| {
                     let home = dir.path();
+                    let start = &start;
                     scope.spawn(move || {
+                        start.wait();
                         (0..PER_THREAD)
                             .map(|n| {
                                 emit_running(home, "nova", "sage", &format!("{thread}-{n}"), None)
