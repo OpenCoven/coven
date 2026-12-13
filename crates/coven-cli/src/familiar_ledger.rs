@@ -475,7 +475,6 @@ fn revisions(conn: &Connection, root_id: &str) -> Result<Vec<RevisionRecord>> {
 }
 
 /// One revision by id.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer.
 pub(crate) fn revision(conn: &Connection, revision_id: &str) -> Result<Option<RevisionRecord>> {
     conn.query_row(
         &format!("SELECT {REVISION_COLUMNS} FROM familiar_ledger_revisions WHERE revision_id = ?1"),
@@ -487,7 +486,6 @@ pub(crate) fn revision(conn: &Connection, revision_id: &str) -> Result<Option<Re
 }
 
 /// The live root answering to `roster_id`, and its latest revision.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer (slice 3).
 pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<LedgerHead>> {
     ensure_familiar_ledger_schema(conn)?;
     let Some(root) = live_root(conn, roster_id)? else {
@@ -500,7 +498,6 @@ pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<Led
 /// The Familiar Contract trusted-ledger observation of `root_id` at
 /// `observed_at`: `{generation, headRevisionId, status, observedAt,
 /// revokedAt?}`, read in one statement so its fields agree.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer (slice 3).
 pub(crate) fn observation(
     conn: &Connection,
     root_id: &str,
@@ -533,7 +530,6 @@ pub(crate) fn observation(
 
 /// Whether the familiar's current declarations still match `head`. The issuer
 /// refuses a binding when they do not, so the owner must adopt them first.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer (slice 3).
 pub(crate) fn head_is_current(coven_home: &Path, head: &LedgerHead) -> Result<bool> {
     let declarations = match read_declarations(coven_home, &head.root.roster_id)? {
         Ok(declarations) => declarations,
