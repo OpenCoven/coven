@@ -74,14 +74,13 @@ impl Observer {
     pub(super) fn start(home: &Path, status: &DaemonStatus, deadline: LifecycleDeadline) -> Self {
         let home = home.to_path_buf();
         let expected = Failure::ALL.map(|failure| failure.record(status));
-        Self::with_reader(
-            move || read_failure(&home, &expected).ok().flatten(),
-            deadline,
-        )
+        let read = move || read_failure(&home, &expected).ok().flatten();
+        Self::with_readers(read.clone(), read, deadline)
     }
 
-    fn with_reader(
+    fn with_readers(
         mut read: impl FnMut() -> Option<Failure> + Send + 'static,
+        _fresh: impl FnOnce() -> Option<Failure> + Send + 'static,
         deadline: LifecycleDeadline,
     ) -> Self {
         let (failure_tx, failure_rx) = mpsc::sync_channel(1);
@@ -301,13 +300,14 @@ mod tests {
             let (release_tx, release_rx) = mpsc::channel();
             let (finished_tx, finished_rx) = mpsc::channel();
             let deadline = LifecycleDeadline::after(Duration::from_secs(30))?;
-            let observer = Observer::with_reader(
+            let observer = Observer::with_readers(
                 move || {
                     entered_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     finished_tx.send(()).unwrap();
                     Some(Failure::MobileConfiguration)
                 },
+                || None,
                 deadline,
             );
             entered_rx.recv_timeout(Duration::from_secs(30))?;
@@ -394,12 +394,57 @@ mod tests {
     }
 
     #[test]
+    fn startup_failure_survives_reset_while_the_polling_read_is_stalled() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().to_owned();
+        let attempt = status(123, "reset-attempt");
+        let expected = Failure::ALL.map(|failure| failure.record(&attempt));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let deadline = LifecycleDeadline::after(Duration::from_secs(30))?;
+        let observer = Observer::with_readers(
+            move || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                finished_tx.send(()).unwrap();
+                None
+            },
+            move || read_failure(&home, &expected).ok().flatten(),
+            deadline,
+        );
+        entered_rx.recv_timeout(Duration::from_secs(30))?;
+        // The child records the classified failure before unwinding its socket.
+        let message = Failure::MobileConfiguration.record(&attempt);
+        fs::write(
+            daemon_recovery_log_path(temp.path()),
+            format!("[synthetic] {message}\n"),
+        )?;
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        let error = observer
+            .enrich::<()>(Err(reset.into()), deadline)
+            .unwrap_err();
+        release_tx.send(())?;
+        finished_rx.recv_timeout(Duration::from_secs(30))?;
+        assert_eq!(error.to_string(), Failure::MobileConfiguration.guidance());
+        assert_eq!(
+            error
+                .root_cause()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        Ok(())
+    }
+
+    #[test]
     fn startup_failure_wake_requests_another_read_instead_of_cancelling() -> Result<()> {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let (observed_tx, observed_rx) = mpsc::channel();
         let mut first = true;
-        let observer = Observer::with_reader(
+        let observer = Observer::with_readers(
             move || {
                 if first {
                     first = false;
@@ -411,6 +456,7 @@ mod tests {
                     Some(Failure::MobileConfiguration)
                 }
             },
+            || None,
             LifecycleDeadline::after(Duration::from_secs(30))?,
         );
         entered_rx.recv_timeout(Duration::from_secs(30))?;
@@ -444,7 +490,7 @@ mod tests {
         let finished = Finished(finished_tx);
         let reads = Arc::new(AtomicUsize::new(0));
         let worker_reads = Arc::clone(&reads);
-        let observer = Observer::with_reader(
+        let observer = Observer::with_readers(
             move || {
                 let _keep = &finished;
                 worker_reads.fetch_add(1, Ordering::SeqCst);
@@ -452,6 +498,7 @@ mod tests {
                 release_rx.recv().unwrap();
                 None
             },
+            || None,
             LifecycleDeadline::after(Duration::from_secs(30))?,
         );
         entered_rx.recv_timeout(Duration::from_secs(30))?;
