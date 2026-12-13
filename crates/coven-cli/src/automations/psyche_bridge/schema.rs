@@ -29,21 +29,25 @@ pub(super) enum Generation {
 pub(super) enum Adjunct {
     /// Owner stop fences for exact sessionless attempts.
     Stop,
+    /// Authenticated host terminations that confirm a stop of a running worker.
+    Termination,
 }
 
 impl Adjunct {
-    const ALL: [Self; 1] = [Self::Stop];
+    const ALL: [Self; 2] = [Self::Stop, Self::Termination];
 
     /// The exact table every object of this adjunct belongs to.
     fn table(self) -> &'static str {
         match self {
             Self::Stop => "automation_psyche_stops_v1",
+            Self::Termination => "automation_psyche_terminations_v1",
         }
     }
 
     fn ddl(self) -> &'static str {
         match self {
             Self::Stop => super::stop::SCHEMA,
+            Self::Termination => super::stop::TERMINATION_SCHEMA,
         }
     }
 }
@@ -129,6 +133,12 @@ fn layout(conn: &Connection) -> Result<Layout> {
     // An adjunct is only ever installed after the recovery tables it relies on.
     ensure!(
         generation != Generation::Base || adjuncts == [false; Adjunct::ALL.len()],
+        "unsupported Psyche bridge schema fingerprint"
+    );
+    // A termination only ever confirms a retained stop.
+    let [stop, termination] = adjuncts;
+    ensure!(
+        stop || !termination,
         "unsupported Psyche bridge schema fingerprint"
     );
     Ok(Layout {

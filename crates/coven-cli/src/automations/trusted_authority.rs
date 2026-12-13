@@ -611,6 +611,33 @@ impl<'a> TrustedAuthority<'a> {
         Ok(permit)
     }
 
+    /// Stop of the one running worker admitted with `nonce`. It is the admission envelope
+    /// without the dependency, in its own profile and signature domain, so neither an
+    /// admission permit nor a stop of another entry stands in for it.
+    pub(super) fn psyche_worker_stop(
+        &self,
+        invocation: &Value,
+        nonce: &str,
+        execution: &str,
+        role: &str,
+        assignment: &str,
+    ) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::WORKER_STOP,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "executionId":execution,"role":role,"assignmentDigest":assignment,
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-worker-stop:v1")?;
+        Ok(permit)
+    }
+
     /// Signs `value` in place with the `dispatch-authority` key under
     /// `domain`, as the contract's integrity rule reads it.
     pub(super) fn seal(&self, value: &mut Value, domain: &[u8]) -> Result<()> {
