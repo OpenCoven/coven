@@ -184,6 +184,9 @@ impl DirectApplyPause {
 }
 
 #[cfg(test)]
+static DIRECT_APPLY_PAUSE_FIXTURE: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 struct DirectApplyPauseGuard {
     key: (PathBuf, String),
     pause: std::sync::Arc<DirectApplyPause>,
@@ -34167,6 +34170,29 @@ tier = 1
             .cloned()
             .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn direct_apply_pause_reserves_the_fixture_until_cleanup() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let pause = set_direct_apply_pause(first.path(), "sage");
+        // Releasing a paused worker still leaves its test responsible for
+        // joining it and checking the audit. Probe from another thread so
+        // the result never depends on a delay or a recursive lock attempt.
+        pause.release();
+        let busy = std::thread::spawn(|| {
+            matches!(
+                DIRECT_APPLY_PAUSE_FIXTURE.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+        .join()
+        .unwrap();
+        drop(pause);
+        assert!(busy, "a second fixture could overlap the first");
+        let _next = set_direct_apply_pause(second.path(), "sage");
+        Ok(())
     }
 
     #[test]
