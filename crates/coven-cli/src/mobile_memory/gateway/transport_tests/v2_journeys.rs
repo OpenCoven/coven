@@ -42,6 +42,7 @@ use std::sync::Condvar;
 
 #[cfg(unix)]
 mod daemon_process;
+mod unlinkability;
 
 const BOOTSTRAP: &str = "/api/v1/mobile/transport/bootstrap";
 const DEVICE: &str = "/api/v1/mobile/device";
