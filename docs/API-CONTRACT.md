@@ -1998,6 +1998,10 @@ admission. Their error envelopes are returned as-is. When such a refusal hits
 the very first turn, the just-created pointer is removed again, so the next
 turn is a clean first turn rather than a mismatch.
 
+The daemon requests workspace memory before each fresh launch (`conversation: "init"`). This includes the first turn, the first turn after a reset or rollover, and the fresh retry after an unbound stale resume. Admission currently refuses these requests (#1137). The daemon logs the scope and `chat_context_admission_unavailable` once per refusal. The prompt retains its one-line identity preamble and the response stays unchanged.
+
+Live input and resumed conversations skip this request. A stale continuation bound to a reply returns HTTP 409 `continuation_unavailable` without rotating the conversation or requesting workspace memory.
+
 Turn, reset, and rollover are serialized per `scope`: each holds an
 exclusive lock (`$COVEN_HOME/main-session-locks/`) for its whole
 read → launch or rotate → bind sequence, so two requests for the same Home

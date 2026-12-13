@@ -406,6 +406,17 @@ impl Request {
     }
 }
 
+/// A main session asking to be primed from its familiar's workspace when it
+/// starts a conversation.
+///
+/// The request has no trusted Familiar verifier, ledger observation or
+/// qualified adapter profile behind it, so it is refused like every explicit
+/// intent. The `Infallible` success type keeps that a compile-time fact: a
+/// caller cannot be handed admitted context until this signature changes.
+pub(crate) fn admit_main_session_priming() -> Result<Infallible, Rejection> {
+    Err(Rejection::Unavailable)
+}
+
 struct UniqueObject(BTreeMap<String, Box<RawValue>>);
 
 impl<'de> Deserialize<'de> for UniqueObject {
@@ -831,6 +842,16 @@ mod tests {
                 Some(Rejection::ImplicitReferences)
             ));
         }
+    }
+
+    #[test]
+    fn chat_context_admission_main_session_priming_is_refused_as_unavailable() {
+        let refusal = admit_main_session_priming().unwrap_err();
+        assert!(matches!(refusal, Rejection::Unavailable));
+        assert_eq!(
+            refusal.to_string(),
+            "chat_context_admission_unavailable: Trusted Familiar authority and a qualified context profile are unavailable; nothing was admitted."
+        );
     }
 
     #[test]

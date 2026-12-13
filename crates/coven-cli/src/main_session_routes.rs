@@ -281,7 +281,18 @@ pub(crate) fn turn(
     runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
 ) -> Result<ApiResponse> {
-    turn_inner(coven_home, body, runtime, authority, None)
+    turn_inner(
+        coven_home,
+        body,
+        runtime,
+        authority,
+        None,
+        &mut log_priming_refusal,
+    )
+}
+
+fn log_priming_refusal(line: &str) {
+    eprintln!("{line}");
 }
 
 /// What a continuation by reply reference is bound to (coven#1962). A bound
@@ -307,7 +318,14 @@ pub(crate) fn continue_bound_turn(
     bound: &BoundContinuation<'_>,
 ) -> Result<ApiResponse> {
     let body = json!({ "scope": scope, "prompt": prompt }).to_string();
-    turn_inner(coven_home, Some(&body), runtime, authority, Some(bound))
+    turn_inner(
+        coven_home,
+        Some(&body),
+        runtime,
+        authority,
+        Some(bound),
+        &mut log_priming_refusal,
+    )
 }
 
 fn turn_inner(
@@ -316,6 +334,7 @@ fn turn_inner(
     runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
     bound: Option<&BoundContinuation<'_>>,
+    report: &mut dyn FnMut(&str),
 ) -> Result<ApiResponse> {
     let payload = match parse_optional_body(body) {
         Ok(payload) => payload,
@@ -526,6 +545,16 @@ fn turn_inner(
     // The scope gate spans both attempts, but no database transaction spans a launch.
     drop(conn);
     loop {
+        if conversation_mode == "init" {
+            // A fresh conversation is where the familiar would be primed from
+            // its workspace. Admission decides that, and it admits nothing
+            // yet, so the launch below is unchanged: the harness gets the
+            // one-line identity preamble and the refusal goes to the log.
+            let Err(refusal) = crate::chat_context_admission::admit_main_session_priming();
+            report(&format!(
+                "coven daemon: main session `{scope}` starts a conversation without workspace memory: {refusal}"
+            ));
+        }
         let mut launch = json!({
             "projectRoot": project_root,
             "harness": record.harness,
@@ -1024,6 +1053,151 @@ description = "Builds and debugs."
         );
         assert_eq!(status, 201, "{body}");
         body
+    }
+
+    /// One turn through the reporting entry point, returning the priming
+    /// refusals it logged.
+    fn turn_logging(h: &Home, body: Value) -> (u16, Value, Vec<String>) {
+        let mut lines = Vec::new();
+        let response = turn_inner(
+            &h.home,
+            Some(&body.to_string()),
+            &h.runtime,
+            RequestAuthority::OwnerLocalIpc,
+            None,
+            &mut |line| lines.push(line.to_string()),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&response.body).unwrap_or(Value::Null);
+        (response.status, value, lines)
+    }
+
+    const PRIMING_REFUSAL: &str = "coven daemon: main session `instance:main` starts a conversation without workspace memory: chat_context_admission_unavailable: Trusted Familiar authority and a qualified context profile are unavailable; nothing was admitted.";
+
+    #[test]
+    fn a_fresh_conversation_asks_admission_logs_the_refusal_and_launches_unchanged() {
+        let h = home();
+        let (status, body, lines) =
+            turn_logging(&h, json!({ "prompt": "hello", "projectRoot": h.root }));
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["conversation"], "init");
+        assert_eq!(lines, [PRIMING_REFUSAL]);
+        // Nothing was admitted, so the launch carries the caller's prompt and
+        // the familiar's identity exactly as before.
+        let launches = h.runtime.launches.borrow();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(launches[0].prompt, "hello");
+        assert_eq!(launches[0].familiar_id.as_deref(), Some("nova"));
+    }
+
+    #[test]
+    fn a_priming_refusal_names_the_scope_that_started() {
+        let h = home();
+        let (status, body, lines) = turn_logging(
+            &h,
+            json!({ "scope": "familiar:cody:main", "prompt": "hi", "projectRoot": h.root, "familiarId": "cody" }),
+        );
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("main session `familiar:cody:main`"));
+        assert!(lines[0].contains("chat_context_admission_unavailable"));
+    }
+
+    #[test]
+    fn the_first_turn_after_a_reset_asks_admission_again() {
+        let h = home();
+        first_turn(&h);
+        let (status, body) = call(&h, "POST", "/api/v1/main-session/reset", None);
+        assert_eq!(status, 200, "{body}");
+        let (status, body, lines) = turn_logging(&h, json!({ "prompt": "fresh start" }));
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["conversation"], "init");
+        assert_eq!(lines, [PRIMING_REFUSAL]);
+    }
+
+    #[test]
+    fn a_turn_piped_into_the_live_conversation_asks_nothing() {
+        let h = home();
+        first_turn(&h);
+        let (status, body, lines) = turn_logging(&h, json!({ "prompt": "and again" }));
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["mode"], "input");
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_resumed_conversation_asks_nothing() {
+        let h = home();
+        let first = first_turn(&h);
+        set_status(&h, first["session"]["id"].as_str().unwrap(), "exited");
+        let (status, body, lines) = turn_logging(&h, json!({ "prompt": "back again" }));
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["conversation"], "resume");
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_stale_resume_that_rotates_asks_admission_for_the_fresh_conversation() {
+        let h = home();
+        let first = first_turn(&h);
+        set_status(&h, first["session"]["id"].as_str().unwrap(), "completed");
+        h.runtime.startup_outcomes.borrow_mut().extend([
+            crate::main_session_start::StartupOutcome::Stale,
+            crate::main_session_start::StartupOutcome::Ready(Uuid::new_v4().to_string()),
+        ]);
+        let (status, body, lines) = turn_logging(&h, json!({ "prompt": "keep this prompt" }));
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["conversation"], "init");
+        assert_eq!(lines, [PRIMING_REFUSAL]);
+    }
+
+    #[test]
+    fn stale_bound_resume_refuses_without_priming_or_rotation() {
+        let h = home();
+        let first = first_turn(&h);
+        set_status(&h, first["session"]["id"].as_str().unwrap(), "completed");
+        let conn = store::open_store(&store_path(&h.home)).unwrap();
+        let pointer = || {
+            main_session::get_main_session(&conn, "instance:main")
+                .unwrap()
+                .unwrap()
+        };
+        let original = pointer();
+        h.runtime
+            .startup_outcomes
+            .borrow_mut()
+            .push_back(crate::main_session_start::StartupOutcome::Stale);
+        let response = turn_inner(
+            &h.home,
+            Some(r#"{"prompt":"continue"}"#),
+            &h.runtime,
+            RequestAuthority::OwnerLocalIpc,
+            Some(&BoundContinuation {
+                conversation_id: &original.conversation_id,
+                familiar_id: original.familiar_id.as_deref(),
+                harness: &original.harness,
+            }),
+            &mut |line| panic!("bound resume requested priming: {line}"),
+        )
+        .unwrap();
+        let body: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(response.status, 409, "{body}");
+        assert_eq!(body["error"]["code"], "continuation_unavailable");
+        assert_eq!(
+            body["error"]["details"]["reason"],
+            "conversation_not_resumable"
+        );
+        assert_eq!(pointer().conversation_id, original.conversation_id);
+        assert_eq!(h.runtime.launches.borrow().len(), 2);
+    }
+
+    #[test]
+    fn a_turn_refused_before_any_launch_asks_nothing() {
+        let h = home();
+        let (status, body, lines) = turn_logging(&h, json!({ "prompt": "hello" }));
+        assert_eq!(status, 400, "{body}");
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(h.runtime.launches.borrow().is_empty());
     }
 
     fn set_status(h: &Home, session_id: &str, status: &str) {
