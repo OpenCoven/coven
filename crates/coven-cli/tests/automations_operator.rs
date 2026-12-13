@@ -243,7 +243,81 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
             })
             .collect()
     };
+    assert_eq!(held(snapshot()?), held(before.clone()));
+    // A fresh request against settled work must be rejected by the daemon,
+    // while an identical request after this command succeeds must replay.
+    let cancel = |run: &str, reason: &str| {
+        Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args([
+                "automations",
+                "cancel",
+                run,
+                "--expected-state",
+                "running",
+                "--reason",
+                reason,
+                "--json",
+            ])
+            .env("COVEN_HOME", &home)
+            .output_serialized()
+    };
+    let stale = cancel("run-1", "private diagnostic sentinel")?;
+    assert!(!stale.status.success());
+    assert!(stale.stdout.is_empty());
+    let error = String::from_utf8(stale.stderr)?;
+    assert!(
+        error.contains("already settled") && error.contains("failed"),
+        "{error}"
+    );
+    assert!(!error.contains("cancelled") && !error.contains("sentinel"));
     assert_eq!(held(snapshot()?), held(before));
+
+    // A held running run has a failed attempt and no live session to kill.
+    conn.execute_batch("INSERT INTO automation_occurrences
+        (id, automation_id, automation_revision, scheduled_for, kind, state, attempt, lease_owner,
+         lease_expires_at, created_at, updated_at)
+        SELECT 'o-held', id, revision, '2026-10-19T00:00:00Z', 'manual', 'claimed', 1,
+            'private diagnostic sentinel', '2099-01-01T00:00:00Z', '2026-10-19T00:00:00Z',
+            '2026-10-19T00:00:00Z' FROM automation_definitions WHERE id = 'inspection';
+        INSERT INTO automation_runs
+        (id, automation_id, automation_revision, occurrence_id, runtime, status, started_at, timeout_at)
+        SELECT 'r-held', automation_id, automation_revision, id, 'coven-code', 'running',
+            '2026-10-19T00:00:00Z', '2099-01-01T00:00:00Z' FROM automation_occurrences WHERE id = 'o-held';
+        INSERT INTO automation_attempts
+        (id, run_id, occurrence_id, attempt_number, adoption_key, occurrence_fence_generation,
+            dispatch_generation, state, failure_class, retry_classification, not_before, opened_at, settled_at, state_reason)
+        VALUES ('a-held', 'r-held', 'o-held', 1, 'held-private-key', 1, 1,
+            'failed', 'runtime_error', 'initial', '2026-10-19T00:00:00Z', '2026-10-19T00:00:00Z',
+            '2026-10-19T00:00:01Z', 'private diagnostic sentinel');")?;
+    let first = cancel("r-held", "private diagnostic sentinel")?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&first.stdout)?,
+        json!({
+            "schemaVersion":"coven.automations.cancel.v1", "runId":"r-held", "status":"cancelled"
+        })
+    );
+    let replay = cancel("r-held", "private diagnostic sentinel")?;
+    assert!(replay.status.success());
+    assert_eq!(first.stdout, replay.stdout);
+    assert!(first.stderr.is_empty() && replay.stderr.is_empty());
+    let changed = cancel("r-held", "different")?;
+    assert!(!changed.status.success());
+    assert!(String::from_utf8(changed.stderr)?.contains("same reason"));
+    let view = Command::new(env!("CARGO_BIN_EXE_coven"))
+        .args(["automations", "run", "r-held", "--json"])
+        .env("COVEN_HOME", &home)
+        .output_serialized()?;
+    assert!(view.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&view.stdout)?["run"]["status"],
+        "cancelled"
+    );
+
     let raw: String = conn.query_row(
         "SELECT log_json FROM automation_runs WHERE id = 'run-1'",
         [],
@@ -315,6 +389,7 @@ fn inspection_refuses_unavailable_daemon_without_creating_home() {
     let home = temp.path().join("missing-home");
     for args in [
         vec!["status", "--json"],
+        vec!["cancel", "r-held", "--expected-state", "running"],
         vec!["occurrence", "occurrence-1", "--json"],
         vec!["run", "run-1", "--json"],
         vec!["attempts", "run-1", "--json"],
@@ -382,6 +457,7 @@ fn inspection_help_exposes_reads_without_initializing_state() {
         "explain",
         "Preview the slots the planner would consider",
         "Retry a run held after a failure",
+        "Cancel a running automation",
         "conformance",
     ] {
         assert!(help.contains(command), "missing {command}");
@@ -550,4 +626,43 @@ fn schedule_refuses_bad_arguments_before_reaching_a_daemon() {
         assert!(!stderr.contains("owner-local"), "{args:?}: {stderr}");
         assert!(!home.exists(), "schedule created home: {args:?}");
     }
+}
+
+#[test]
+fn cancel_validates_the_run_confirmation_and_reason_before_ipc() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("missing-home");
+    let reason = "é".repeat(501);
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args(["automations", "cancel"])
+            .args(args)
+            .env("COVEN_HOME", &home)
+            .output_serialized()
+            .unwrap()
+    };
+    for args in [
+        vec!["run-1"],
+        vec!["run-1", "--expected-state", "failed"],
+        vec!["bad run", "--expected-state", "running"],
+        vec!["run-1", "--expected-state", "running", "--reason", &reason],
+    ] {
+        let output = command(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("owner-local daemon unavailable"));
+    }
+    let valid = command(&[
+        "run-1",
+        "--expected-state",
+        "running",
+        "--reason",
+        &"é".repeat(500),
+    ]);
+    assert_eq!(valid.status.code(), Some(1));
+    assert!(String::from_utf8(valid.stderr)
+        .unwrap()
+        .contains("owner-local"));
+    assert!(!home.exists());
 }
