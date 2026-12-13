@@ -147,6 +147,9 @@ pub fn probe_version(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_launch_context(&mut command, request);
+    // A probe can run beside other daemon launches. Keep their descriptors
+    // out of the child without changing the probe's managed process group.
+    crate::child_descriptors::seal_inherited_descriptors(&mut command);
     let mut process = spawn_managed(&mut command)?;
     let stdout = process
         .child
