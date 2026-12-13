@@ -30,6 +30,12 @@ pub fn default_db_path() -> PathBuf {
     default_memory_dir().join("archival.sqlite3")
 }
 
+/// Metadata stores the Unix second containing the instant. Jiff truncates
+/// toward zero, so a fractional pre-epoch timestamp needs the prior second.
+fn ingestion_second(at: jiff::Timestamp) -> i64 {
+    at.as_second() - i64::from(at.subsec_nanosecond() < 0)
+}
+
 /// A single memory document record
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MemoryDoc {
