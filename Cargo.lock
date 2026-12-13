@@ -1020,7 +1020,7 @@ dependencies = [
 [[package]]
 name = "coven-threads-core"
 version = "0.3.0"
-source = "git+https://github.com/OpenCoven/coven-threads?rev=9484d5b65e1fbac695c293858e10635521fe819f#9484d5b65e1fbac695c293858e10635521fe819f"
+source = "git+https://github.com/OpenCoven/coven-threads?rev=5a4f2321419b079ce97f822b7ed3bf97d7b25017#5a4f2321419b079ce97f822b7ed3bf97d7b25017"
 dependencies = [
  "blake3",
  "serde",
