@@ -692,6 +692,10 @@ fn final_assistant_text(conn: &rusqlite::Connection, session_id: &str) -> Result
             scan.line(&line);
         }
     }
+    // The session has ended, so EOF terminates any remaining output line.
+    for line in lines.feed(r#"{"data":"\n"}"#) {
+        scan.line(&line);
+    }
     Ok(scan.reply())
 }
 
