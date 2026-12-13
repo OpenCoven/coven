@@ -181,7 +181,7 @@ fn o4_query_rejects_modified_cross_selector_and_cross_authority_cursor() -> anyh
         Err(ResolutionError::Invalid("cursor"))
     );
     other = state.clone();
-    other.cursor_key = [0; 32];
+    other.cursor_key[0] ^= 1;
     assert_eq!(
         super::cursor::decode_cursor(&other, &request.selector, &cursor),
         Err(ResolutionError::Invalid("cursor"))

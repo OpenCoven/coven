@@ -120,7 +120,7 @@ mod tests {
     fn authenticated_malformed_positions_and_wrong_aad_are_refused() {
         let state = AuthorityState {
             id: "11111111-1111-4111-8111-111111111111".to_owned(),
-            cursor_key: [9; 32],
+            cursor_key: rand::random(),
             continuity_ready: true,
         };
         let selector = BindingSelector {
