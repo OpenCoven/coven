@@ -130,14 +130,14 @@ pub(crate) fn run(query: &Query<'_>, as_json: bool) -> Result<()> {
 
 /// The stream a query names. The feed has one id, which the operator does not
 /// type; every other kind needs the id of the thing whose events it holds.
-fn stream(query: &Query<'_>) -> Option<Stream> {
-    let id = match (query.stream, query.id) {
+fn stream(kind: StreamArg, id: Option<&str>) -> Option<Stream> {
+    let id = match (kind, id) {
         (StreamArg::Feed, None) => "all",
         (StreamArg::Feed, Some(_)) | (_, None) => return None,
         (_, Some(id)) => id,
     };
     let stream = Stream {
-        kind: query.stream.kind(),
+        kind: kind.kind(),
         id: id.to_owned(),
     };
     // The daemon's own parser decides what a stream id may be.
@@ -147,6 +147,10 @@ fn stream(query: &Query<'_>) -> Option<Stream> {
     accepted.then_some(stream)
 }
 
+pub(crate) fn valid_stream(kind: StreamArg, id: Option<&str>) -> bool {
+    stream(kind, id).is_some()
+}
+
 fn is_time(value: &str) -> bool {
     value.len() <= 64
         && serde_json::from_value::<Timestamp>(json!(value)).is_ok()
@@ -154,7 +158,7 @@ fn is_time(value: &str) -> bool {
 }
 
 fn request(query: &Query<'_>) -> Result<Value> {
-    let stream = stream(query).ok_or_else(|| anyhow!(ARGUMENTS_INVALID))?;
+    let stream = stream(query.stream, query.id).ok_or_else(|| anyhow!(ARGUMENTS_INVALID))?;
     if !(1..=1000).contains(&query.limit)
         || (query.after.is_some() && query.from.is_some())
         || query.after.is_some_and(|after| after > CURSOR_MAX)
@@ -180,6 +184,7 @@ fn known_refusal(status: u16, body: &[u8]) -> Option<&'static str> {
         return None;
     }
     match (status, body["error"]["code"].as_str()?) {
+        (404, "NOT_FOUND") => Some("automation event stream not found"),
         (410, "CURSOR_EXPIRED") => Some(
             "the cursor is older than the events the daemon still holds; start again with \
              `--from <time>` or without `--after`",
@@ -208,7 +213,7 @@ fn project(response: &Value, query: &Query<'_>) -> Result<Page> {
     let page: WirePage =
         serde_json::from_value(response["result"].clone()).map_err(|_| invalid())?;
     let limit = usize::from(query.limit);
-    if Some(&page.stream) != stream(query).as_ref()
+    if Some(&page.stream) != stream(query.stream, query.id).as_ref()
         || query.after.is_some_and(|after| page.after != Some(after))
         || page.after.is_some_and(|after| after > CURSOR_MAX)
         || page.next_after.is_some_and(|next| next > CURSOR_MAX)
@@ -808,11 +813,191 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_the_daemon_has_never_seen_reads_as_empty() {
+    fn unknown_streams_fail_without_writing_checkpoints() {
         let (_temp, conn) = store();
-        let page = read(&conn, &of(StreamArg::Run, "no-such-run"));
-        assert_eq!(page["events"], json!([]));
-        assert_eq!(page["nextAfter"], Value::Null);
+        conn.execute_batch("INSERT INTO automation_event_checkpoints
+            (checkpoint, stream_kind, stream_id, after_sequence, issued_at, expires_at)
+            VALUES ('orphan', 'run', 'missing', -1, '2025-01-01T00:00:00Z', '2025-01-02T00:00:00Z')").unwrap();
+        let before = tables(&conn);
+        for query in [
+            of(StreamArg::Automation, "missing"),
+            of(StreamArg::Occurrence, "routine-a"),
+            Query {
+                after: Some(3),
+                ..of(StreamArg::Run, "missing")
+            },
+            Query {
+                from: Some("2026-09-01T09:00:00Z"),
+                ..of(StreamArg::Run, "missing")
+            },
+        ] {
+            let (status, response) = route_action(
+                request(&query).unwrap(),
+                &conn,
+                &crate::api::NoopSessionRuntime,
+            );
+            assert_eq!(status, 404);
+            assert_eq!(
+                known_refusal(status, &serde_json::to_vec(&response).unwrap()),
+                Some("automation event stream not found")
+            );
+            assert!(serde_json::to_value(response).unwrap()["result"].is_null());
+            assert_eq!(tables(&conn), before);
+        }
+    }
+
+    #[test]
+    fn not_found_requires_the_expected_action_and_status() {
+        let body = |action| {
+            serde_json::to_vec(
+                &json!({"action":action, "error":{"code":"NOT_FOUND","message":"private-path"}}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            known_refusal(404, &body(ACTION)),
+            Some("automation event stream not found")
+        );
+        assert_eq!(known_refusal(400, &body(ACTION)), None);
+        assert_eq!(known_refusal(404, &body("other")), None);
+    }
+
+    fn seed_entities(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "INSERT INTO automation_occurrences
+                (id, automation_id, automation_revision, definition_digest, scheduled_for,
+                 kind, state, attempt, created_at, updated_at)
+             SELECT 'occ-1', id, revision, definition_digest,
+                    '2026-09-01T09:00:00.000Z', 'scheduled', 'planned', 1,
+                    '2026-09-01T09:00:00.000Z', '2026-09-01T09:00:00.000Z'
+             FROM automation_definitions WHERE id = 'routine-a';
+             INSERT INTO automation_runs
+                (id, automation_id, automation_revision, definition_digest, occurrence_id,
+                 runtime, status, started_at, timeout_at)
+             SELECT 'run-1', automation_id, automation_revision,
+                    definition_digest, id, 'coven-code', 'running',
+                    '2026-09-01T09:00:00.000Z', NULL
+             FROM automation_occurrences WHERE id = 'occ-1';",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn run_and_occurrence_pages_end_at_their_own_cursors() {
+        let (_temp, conn) = store();
+        seed_entities(&conn);
+        for query in [
+            of(StreamArg::Occurrence, "occ-1"),
+            of(StreamArg::Run, "run-1"),
+        ] {
+            let page = read(&conn, &query);
+            assert_eq!(ids(&page).len(), 1);
+            assert_eq!(page["nextAfter"], 0);
+            let tail = read(
+                &conn,
+                &Query {
+                    after: Some(0),
+                    ..query
+                },
+            );
+            assert_eq!(tail["events"], json!([]));
+            assert_eq!(tail["nextAfter"], 0);
+        }
+    }
+
+    #[test]
+    fn legacy_entities_without_history_are_known_before_their_first_event() {
+        let (_temp, conn) = store();
+        // Simulate rows predating transition triggers. The event migration
+        // deliberately does not invent transitions for these entities.
+        conn.execute_batch(
+            "DROP TRIGGER automation_occurrence_transition_created;
+                            DROP TRIGGER automation_run_transition_created;",
+        )
+        .unwrap();
+        seed_entities(&conn);
+        let raw = crate::automations::store::get_definition(&conn, "routine-a")
+            .unwrap()
+            .unwrap()
+            .definition_json;
+        let mut definition: crate::automations::definition::RoutineDefinition =
+            serde_json::from_str(&raw).unwrap();
+        definition.id = "older".to_owned();
+        crate::automations::store::insert_definition(&conn, &definition).unwrap();
+        for query in [
+            of(StreamArg::Automation, "older"),
+            of(StreamArg::Occurrence, "occ-1"),
+            of(StreamArg::Run, "run-1"),
+        ] {
+            let page = read(&conn, &query);
+            assert_eq!(page["events"], json!([]));
+            assert_eq!(page["nextAfter"], Value::Null);
+        }
+    }
+
+    #[test]
+    fn an_empty_or_retained_stream_head_is_known_and_still_enforces_retention() {
+        let (_temp, conn) = store();
+        conn.execute_batch(
+            "INSERT INTO automation_event_stream_heads
+                (stream_kind, stream_id, next_sequence, earliest_sequence, updated_at)
+            VALUES ('run', 'empty', 0, 0, '2026-01-01T00:00:00Z'),
+                   ('run', 'retained', 5, 5, '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        let empty = read(
+            &conn,
+            &Query {
+                from: Some("2030-01-01T00:00:00Z"),
+                ..of(StreamArg::Run, "empty")
+            },
+        );
+        assert_eq!(empty["events"], json!([]));
+        assert_eq!(empty["nextAfter"], Value::Null);
+        let retained = of(StreamArg::Run, "retained");
+        let tail = read(
+            &conn,
+            &Query {
+                after: Some(4),
+                ..retained
+            },
+        );
+        assert_eq!(tail["events"], json!([]));
+        assert_eq!(tail["nextAfter"], 4);
+        let (status, response) = route_action(
+            request(&Query {
+                after: Some(3),
+                ..retained
+            })
+            .unwrap(),
+            &conn,
+            &crate::api::NoopSessionRuntime,
+        );
+        assert_eq!(status, 410);
+        assert_eq!(response.error.unwrap()["code"], "CURSOR_EXPIRED");
+    }
+
+    #[test]
+    fn invalid_queries_still_fail_validation_and_subscriptions_can_precede_events() {
+        let (_temp, conn) = store();
+        let stream = json!({"kind":"run","id":"pending"});
+        for payload in [
+            json!({"action":ACTION,"stream":stream,"after":1,"from":"2026-09-01T00:00:00Z"}),
+            json!({"action":ACTION,"stream":{"kind":"feed","id":"pending"}}),
+        ] {
+            let (status, response) = route_action(payload, &conn, &crate::api::NoopSessionRuntime);
+            assert_eq!(status, 400);
+            assert_eq!(response.error.unwrap()["code"], "VALIDATION_FAILED");
+        }
+        let mut subscribe =
+            json!({"action":"coven.automations.events.subscribe.v1","stream":stream});
+        let (status, response) =
+            route_action(subscribe.clone(), &conn, &crate::api::NoopSessionRuntime);
+        assert_eq!(status, 200);
+        subscribe["checkpoint"] = response.result.unwrap()["checkpoint"].clone();
+        let (status, response) = route_action(subscribe, &conn, &crate::api::NoopSessionRuntime);
+        assert_eq!(status, 200);
+        assert_eq!(response.result.unwrap()["events"], json!([]));
     }
 
     /// Every table's rows, to tell which tables a read changed.
@@ -850,9 +1035,26 @@ mod tests {
     #[test]
     fn a_read_changes_no_table_but_the_daemons_checkpoint_ledger() {
         let (_temp, conn) = store();
+        conn.execute_batch(
+            "WITH RECURSIVE expired(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM expired WHERE n < 102)
+             INSERT INTO automation_event_checkpoints
+             SELECT 'old-' || n, 'feed', 'all', -1, '2024-12-31T00:00:00Z',
+                    strftime('%Y-%m-%dT%H:%M:%fZ', '2025-01-01', '+' || n || ' minutes')
+             FROM expired;
+             INSERT INTO automation_event_checkpoints VALUES
+             ('recent', 'feed', 'all', -1, 'yesterday', strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')),
+             ('live', 'feed', 'all', -1, 'today', strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 day'));"
+        ).unwrap();
         let before = tables(&conn);
         read(&conn, &FEED);
-        read(&conn, &of(StreamArg::Automation, "routine-a"));
+        let counts: (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*), SUM(checkpoint IN ('old-101','old-102','recent','live')),
+                    SUM(checkpoint LIKE 'ecp%' AND unixepoch(expires_at) - unixepoch(issued_at) = 86400)
+             FROM automation_event_checkpoints",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(counts, (5, 4, 1));
         let after = tables(&conn);
         let changed: Vec<&String> = before
             .keys()

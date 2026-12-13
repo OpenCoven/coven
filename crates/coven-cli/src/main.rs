@@ -184,6 +184,17 @@ struct Cli {
 
 impl Cli {
     fn validate(self) -> std::result::Result<Self, clap::Error> {
+        if let Some(Command::Automations {
+            command: AutomationsCommand::Events { stream, id, .. },
+        }) = &self.command
+        {
+            if !automations::events_cli::valid_stream(*stream, id.as_deref()) {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::ValueValidation,
+                    "automations events requires a valid --id for automation, occurrence or run and no --id for feed",
+                ));
+            }
+        }
         if let Some(Command::Memory {
             command: Some(memory_command),
             json,
@@ -7763,10 +7774,21 @@ mod tests {
     fn automations_events_parses_a_page_request_and_refuses_bad_arguments() {
         let events = |args: &[&str]| {
             Cli::try_parse_from(["coven", "automations", "events"].iter().chain(args))
+                .and_then(Cli::validate)
                 .map(|_| ())
                 .map_err(|error| error.kind())
         };
         assert_eq!(events(&[]), Ok(()));
+        for args in [
+            &["--id", "all"][..],
+            &["--stream", "feed", "--id", "all"],
+            &["--stream", "automation"],
+            &["--stream", "occurrence"],
+            &["--stream", "run"],
+            &["--stream", "run", "--id", "a\rb"],
+        ] {
+            assert!(events(args).is_err(), "{args:?}");
+        }
         assert_eq!(
             events(&["--stream", "run", "--id", "run-1", "--after", "7", "--limit", "1000"]),
             Ok(())

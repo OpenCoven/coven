@@ -126,6 +126,7 @@ pub enum EventStoreError {
     StreamOutOfOrder { expected: u64, actual: u64 },
     CursorExpired { expired_at: String },
     CheckpointNotFound,
+    StreamNotFound,
     InvalidRead(String),
 }
 
@@ -137,6 +138,7 @@ impl EventStoreError {
             Self::StreamOutOfOrder { .. } => "STREAM_OUT_OF_ORDER",
             Self::CursorExpired { .. } => "CURSOR_EXPIRED",
             Self::CheckpointNotFound => "CHECKPOINT_NOT_FOUND",
+            Self::StreamNotFound => "STREAM_NOT_FOUND",
             Self::InvalidRead(_) => "VALIDATION_FAILED",
             Self::Sqlite(_) | Self::Contract(_) => "INTERNAL",
         }
@@ -171,6 +173,7 @@ impl fmt::Display for EventStoreError {
                     "automation event checkpoint expired at {expired_at}"
                 )
             }
+            Self::StreamNotFound => formatter.write_str("automation event stream not found"),
             Self::CheckpointNotFound => {
                 formatter.write_str("automation event checkpoint not found")
             }
@@ -583,6 +586,53 @@ pub fn read_events(
     limit: usize,
     issued_at: &str,
 ) -> Result<EventPage, EventStoreError> {
+    read_page(
+        conn,
+        (stream_kind, stream_id),
+        StreamPolicy::AllowMissing,
+        after,
+        from,
+        limit,
+        issued_at,
+    )
+}
+
+/// A one-shot read requires an existing stream. Subscriptions can start
+/// before the first event, including when resuming an earlier checkpoint.
+pub(crate) fn read_existing_events(
+    conn: &Connection,
+    stream_kind: &str,
+    stream_id: &str,
+    after: Option<u64>,
+    from: Option<&str>,
+    limit: usize,
+    issued_at: &str,
+) -> Result<EventPage, EventStoreError> {
+    read_page(
+        conn,
+        (stream_kind, stream_id),
+        StreamPolicy::RequireExisting,
+        after,
+        from,
+        limit,
+        issued_at,
+    )
+}
+
+enum StreamPolicy {
+    RequireExisting,
+    AllowMissing,
+}
+
+fn read_page(
+    conn: &Connection,
+    (stream_kind, stream_id): (&str, &str),
+    policy: StreamPolicy,
+    after: Option<u64>,
+    from: Option<&str>,
+    limit: usize,
+    issued_at: &str,
+) -> Result<EventPage, EventStoreError> {
     if after.is_some() && from.is_some() {
         return Err(EventStoreError::InvalidRead(
             "automation event read accepts `after` or `from`, not both".to_owned(),
@@ -599,9 +649,11 @@ pub fn read_events(
             "the global automation feed uses stream id `all`".to_owned(),
         ));
     }
-    let resolved_after = if let Some(after) = after {
-        i64::try_from(after)
-            .map_err(|error| EventStoreError::Contract(anyhow::Error::new(error)))?
+    let cursor = if let Some(after) = after {
+        Some(
+            i64::try_from(after)
+                .map_err(|error| EventStoreError::Contract(anyhow::Error::new(error)))?,
+        )
     } else if let Some(from) = from {
         let from_millis = timestamp_millis(from)?;
         let first = if global_feed {
@@ -627,37 +679,44 @@ pub fn read_events(
             )
             .optional()?
         };
-        first.map_or_else(
-            || {
-                if global_feed {
-                    conn.query_row(
-                        "SELECT COALESCE(MAX(feed_position) - 1, -1) FROM automation_events",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(EventStoreError::from)
-                } else {
-                    stream_head(conn, stream_kind, stream_id).map(|head| {
-                        head.map_or(-1, |sequence| i64::try_from(sequence).unwrap_or(i64::MAX))
-                    })
-                }
-            },
-            |sequence| Ok(sequence - 1),
-        )?
+        first.map(|sequence| sequence - 1)
     } else {
-        -1
+        Some(-1)
     };
 
-    if let Some(earliest_sequence) = conn
+    let head = conn
         .query_row(
-            "SELECT earliest_sequence
-             FROM automation_event_stream_heads
+            "SELECT earliest_sequence, next_sequence FROM automation_event_stream_heads
              WHERE stream_kind = ?1 AND stream_id = ?2",
             params![stream_kind, stream_id],
-            |row| row.get::<_, i64>(0),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
-        .optional()?
-    {
+        .optional()?;
+    if matches!(policy, StreamPolicy::RequireExisting) && !global_feed && head.is_none() {
+        // Legacy entities can predate event capture. A checkpoint alone
+        // does not prove existence: older reads issued one for any ID.
+        let sql = match stream_kind {
+            "automation" => "SELECT EXISTS(SELECT 1 FROM automation_definitions WHERE id = ?1)",
+            "occurrence" => "SELECT EXISTS(SELECT 1 FROM automation_occurrences WHERE id = ?1)",
+            "run" => "SELECT EXISTS(SELECT 1 FROM automation_runs WHERE id = ?1)",
+            _ => return Err(EventStoreError::StreamNotFound),
+        };
+        if !conn.query_row(sql, [stream_id], |row| row.get::<_, bool>(0))? {
+            return Err(EventStoreError::StreamNotFound);
+        }
+    }
+    let resolved_after = match cursor {
+        Some(sequence) => sequence,
+        None if global_feed => conn.query_row(
+            "SELECT COALESCE(MAX(feed_position) - 1, -1) FROM automation_events",
+            [],
+            |row| row.get(0),
+        )?,
+        // No event reached the requested timestamp. A zero-length stream
+        // starts at -1, which the unsigned append head cannot represent.
+        None => head.map_or(-1, |(_, next)| next - 1),
+    };
+    if let Some((earliest_sequence, _)) = head {
         if resolved_after + 1 < earliest_sequence {
             return Err(EventStoreError::CursorExpired {
                 expired_at: issued_at.to_owned(),

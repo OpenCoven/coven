@@ -131,6 +131,19 @@ fn real_daemon_event_pages_join_and_stay_minimized() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    let empty = page(root.path(), &home, &["--json"])?;
+    assert_eq!(empty["events"], json!([]));
+    for extra in [vec![], vec!["--json"]] {
+        let mut args = vec!["--stream", "run", "--id", "private-unknown-run"];
+        args.extend(extra);
+        let output = events(root.path(), &home, &args)?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr)?.trim(),
+            "Error: automation event stream not found"
+        );
+    }
     // Paused routines: each commits one event and gives the scheduler nothing
     // to plan, so the feed holds still while it is read.
     for id in ["routine-a", "routine-b", "routine-c"] {

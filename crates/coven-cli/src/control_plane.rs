@@ -1091,7 +1091,7 @@ pub(crate) fn route_action_at(
                     action,
                     origin,
                     intent_id,
-                    crate::automations::contract::events::read_events(
+                    crate::automations::contract::events::read_existing_events(
                         conn,
                         &kind,
                         &id,
@@ -1660,7 +1660,7 @@ fn automation_event_store_result(
             let code = match error.code() {
                 "CURSOR_EXPIRED" => ErrorCode::CursorExpired,
                 "STREAM_OUT_OF_ORDER" => ErrorCode::StreamOutOfOrder,
-                "CHECKPOINT_NOT_FOUND" => ErrorCode::NotFound,
+                "CHECKPOINT_NOT_FOUND" | "STREAM_NOT_FOUND" => ErrorCode::NotFound,
                 "VALIDATION_FAILED" => ErrorCode::ValidationFailed,
                 "DUPLICATE_EVENT_ID" | "INTERNAL" => ErrorCode::Internal,
                 _ => ErrorCode::Internal,

@@ -752,6 +752,12 @@ one, requires owner-local IPC before action validation.
 This transport gate does not supply a trusted Runtime Authority adapter or enable
 any currently refused execution command or SDK mutation phase.
 
+### Automations event reads
+
+`coven.automations.events.read.v1` accepts the global feed (`feed` with ID `all`) or a specific automation, occurrence or run. If the ID is unknown for the requested kind, the daemon returns `404 NOT_FOUND` without issuing or pruning checkpoints. A matching stream head or entity identifies a known stream even when no events remain. A checkpoint alone does not establish identity. A known stream with no matching events returns an empty page unless retention has passed the requested cursor, in which case the response is `410 CURSOR_EXPIRED`.
+
+A successful page issues a 24-hour checkpoint and can prune up to 100 checkpoints that expired more than seven days ago. No other table changes. Subscriptions can still start before the first event.
+
 ### Automations doctor observations
 
 `coven.automations.doctor.v1` is an owner-local diagnostic read. It returns a

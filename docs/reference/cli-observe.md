@@ -125,8 +125,7 @@ Principal-scoped reads and the remaining operator surface are still tracked by
 
 ### Event history
 
-`coven automations events` pages through the events the daemon has committed,
-oldest first. It needs the same running daemon on owner-local IPC:
+`coven automations events` pages through the events the daemon has committed, oldest first. It requires a running daemon over owner-local IPC.
 
 ```sh
 coven automations events --json
@@ -134,15 +133,9 @@ coven automations events --after 41 --limit 50 --json
 coven automations events --stream run --id <run-id> --from 2026-09-01T09:00:00Z
 ```
 
-Without `--stream` it reads the feed: every stream's events in the order the
-daemon committed them. `--stream automation`, `occurrence` or `run` reads one
-stream and needs `--id`; the feed takes no `--id`. `--after <cursor>` returns
-the events after that cursor. `--from <time>` starts at the first event
-recorded at or after an RFC 3339 time. The two cannot be combined. `--limit`
-is 1 to 1000 and defaults to 100.
+Without `--stream` it reads the feed, which contains every stream's events in the order the daemon committed them. `--stream automation`, `occurrence` or `run` reads one stream and needs `--id`. The feed takes no `--id`. `--after <cursor>` returns the events after that cursor. `--from <time>` starts at the first event recorded at or after an RFC 3339 time. The two cannot be combined. `--limit` is 1 to 1000 and defaults to 100.
 
-With `--json` the output is one document with
-`schemaVersion: "coven.automations.events.v1"`:
+With `--json` the command prints one document with `schemaVersion: "coven.automations.events.v1"`.
 
 | Field | Meaning |
 | --- | --- |
@@ -152,28 +145,15 @@ With `--json` the output is one document with
 | `nextAfter` | the cursor to pass as `--after` for the next page; `null` while the stream holds no events |
 | `pageFull` | the page holds `--limit` events, so more may follow |
 
-Without `--json` the same page prints as one line per event (sequence, recorded
-time, stream, event kind) and ends with the next cursor.
+Without `--json` the same page prints as one line per event (sequence, recorded time, stream, event kind) and ends with the next cursor.
 
-Take the cursor from `nextAfter`. An event's `sequence` is its position in its
-own stream, and on the feed the cursor counts feed positions instead, so the
-two differ there.
+Take the cursor from `nextAfter`. An event's `sequence` is its position in its own stream, and on the feed the cursor counts feed positions instead, so the two differ there.
 
-An event's payload, summary, producer and causation are not shown, so adoption
-keys and failure text stay in the daemon. The command checks each page against
-the request before printing it, and refuses a page for another stream or one
-whose cursor does not follow its events.
+An event's payload, summary, producer and causation are not shown, so adoption keys and failure text stay in the daemon. The command checks each page against the request before printing it, and refuses a page for another stream or one whose cursor does not follow its events.
 
-Three behaviors to know:
+An unknown stream fails with a fixed message and a nonzero exit. A known stream with no matching events returns an empty page. For a cursor older than the retained events, start again with `--from` or omit `--after`.
 
-- A stream the daemon has never seen reads as an empty page and exits
-  successfully. The daemon does not tell an unknown id from a stream with no
-  events yet.
-- A cursor older than the events the daemon still holds fails with a message to
-  start again with `--from` or without `--after`.
-- Each read records one checkpoint row in the daemon's store, which the daemon
-  prunes after it expires. The read changes no routine, occurrence, run or
-  event.
+A successful read records a resume checkpoint valid for 24 hours. It can also prune up to 100 checkpoints that expired more than seven days ago. All other tables stay unchanged.
 
 ### Schedule preview
 
