@@ -9,7 +9,7 @@ description: "The OpenCoven public roadmap for CastCodes as the primary public w
 
 # OpenCoven public roadmap
 
-_Last updated: 2026-12-06 (Coven shipped and active work). Product snapshot: 2026-05-26. Threads checkpoint: 2026-10-01._
+**Status: Active public roadmap** — _last updated 2026-12-13 (Coven shipped and active work). Product snapshot: 2026-05-26. Threads checkpoint: 2026-10-01._
 
 The [open-work ledger](plans/open-work.md) maps every open plan and epic to
 its open issues, what is already on `main`, the next unblocked step, and who
@@ -116,7 +116,7 @@ Shipped:
 - Session browser and rituals: **Rejoin**, **View Log**, **Summon**, **Archive**, **Sacrifice**.
 - Scriptable and human session output: `coven sessions`, `--plain`, and `--all`.
 - Same-user local IPC API for CastCodes and advanced local clients: `$COVEN_HOME/coven.sock` on Unix-like platforms and an owner-only per-profile named pipe on Windows.
-- Versioned `coven.daemon.v1` API contract with named apiVersion, machine-readable capabilities, structured errors, and monotonic event cursors. See [`docs/API-CONTRACT.md`](/API-CONTRACT).
+- Versioned `coven.daemon.v1` API contract with named apiVersion, machine-readable capabilities, structured errors, and monotonic event cursors. See [`docs/API-CONTRACT.md`](API-CONTRACT.md).
 - Compatibility tests for the external OpenClaw bridge against versioned daemon responses.
 - First-run recovery hints for missing Codex, Claude Code, or GitHub Copilot CLIs.
 - Real CLI smoke coverage for daemon restart, attach replay, kill, archive, summon, and sacrifice flows.
@@ -154,33 +154,49 @@ Shipped in v0.5.1 and v0.5.2 (published 2026-11-28 and 2026-11-29):
 - Coven Code engine pin 0.9.3 (#1816).
 - In v0.5.2: a stopped run's engine history can continue (#1859), the relay manager never cancels a pairing worker past the host proof (#1840), the optional duplicate-daemon scan is bounded under the lifecycle lock (#1851), and stored RFC 3339 timestamps are written through one facade (#1841).
 
-On `main` since v0.5.2, not yet in a release:
+Shipped in v0.5.3 (published 2026-12-11):
 
-- An owner-only grants file that extends the Claude scoped-write sandbox (#1853).
-- The audited Noise mobile transport dependency graph, restored after two advisories (#1880).
-- Owner-local authenticated Psyche execution bound to one recoverable attempt, with event-stream resume and missions bound to their original attempt (#1881, #1884, #1889, #1891, #1893).
-- Recovery of veto windows from committed replay inputs, and settlement of proven orphaned windows after their deadline (#1876, #1894).
-- Archival search keeps each document with its score (#1898).
+- Experimental opt-in recipe for Google's Antigravity CLI (`agy`) and `coven adapter models` discovery (#1946, #1986).
+- Owner-only grants file extending the Claude scoped-write sandbox (#1853).
+- Threads `0.3.0` integration with owner-only outcome-unknown close (#1951).
+- Budgeted resume over pre-v1 engine histories (#1938) and Coven Code updater selection aligned with the active CLI engine (#1703).
+- Preserved document scores in archival search (#1898), scoped maintenance evidence for worktree retirement (#1948), and extended Psyche attempt binding, exact cancellation, verifier failure settlement, and role catalog v1 (#1881, #1884, #1885, #1889, #1891, #1893, #1923, #1981).
+- Security dependency updates to `serde_json` 1.0.157 and `jsonschema` 0.65.0 (#1965).
+
+On `main` since v0.5.3, not yet in a release:
+
+- Opt-in native Rust TUI (`coven tui --native` / `COVEN_NATIVE_TUI=1`), daemon-attributed native chat and scoped review (`crates/coven-workspace`), and scoped synthetic Messages reader (`crates/coven-messages-reader`) (#2000, #2021, #2054).
+- Verifiable familiar reply attribution and continuation (`coven.reply_attribution.v1`, #1963, #1978).
+- Automations operator commands: `coven automations events`, `schedule --dry-run`, `reconcile --dry-run`, and `cancel` (#1922, #1983, #1984, #2065).
+- Psyche O4 adoption resolution over owner IPC (#2060, #2072), role catalog v2 (#1999), authenticated owner stop after worker entry (#2049), retained checker evidence (#2073), and Doctor familiar-order validation (#2022).
+- Castle root workspace-overlap refusal on Unix (#1929) and short-lived child descriptor hygiene (#1936).
+- Sequential relay connect budgets across resolved addresses (#2057) and Threads human-approval / no-veto restart tests (#2037, #2066).
 
 Now:
 
-- **Native Automations v1:** durable local scheduling exists; trusted
+- **Native Automations v1:** durable local scheduling and all four operator diagnostic/control commands are on `main`; trusted
   production authority, launched-run receipts, and full certification remain
   gated. See the [source readiness map](roadmaps/coven-automations-readiness.md)
   for executable audit evidence and dependency-ordered work under #854.
+- **Native Coven TUI and workspace** (#1994, #2012): opt-in native Rust TUI and
+  scoped review workspace are on `main`; building out the familiar workspace
+  ahead of retiring the Coven Code engine (#1997).
+- **Verifiable familiar reply attribution** (#1962): `coven.reply_attribution.v1`
+  is on `main`; desktop and mobile client qualification (#1972) and read/input
+  access-check decisions (#1973) remain open.
 - **Trusted-device reconnection and recovery** (#787, #788): private LAN
-  discovery with relay fallback, multi-Coven unlinkability, and
-  push-assisted approval are the open steps.
-- **Castle folder sync** (#1805): the daemon-owned sync and named Castles
-  shipped in v0.5.1; the remaining acceptance stays open on the issue, and
-  #1901 adds refusal of roots that overlap a familiar workspace.
-- **Psyche** (#1238): a Coven-native Rust agent with Telegram support. The
-  Coven side owes the real-daemon authority conformance in #1230; the
-  Telegram work belongs to OpenCoven/psyche.
+  discovery with relay fallback (#1529), multi-Coven unlinkability (#1530), and
+  push-assisted approval (#1531) are the open steps.
+- **Castle folder sync** (#1901, #2003): Unix workspace-overlap refusal landed
+  (#1929); Windows folder-identity comparison (#2003) and identity-file sync
+  refusal (#1901) remain open.
+- **Psyche** (#1238): a Coven-native Rust agent with Telegram support. O4
+  adoption resolution landed (#2060); the Coven side still owes the full
+  real-daemon authority conformance packet in #1230.
 - **Autonomous issue-to-PR delivery** (#1442, #1444): the maintainer skill
   and publication preflight are on `main`; managed-environment pilots wait
   on a Codex Cloud environment.
-- Keep the versioned daemon API contract and CastCodes integration work aligned. See [`docs/API-CONTRACT.md`](/API-CONTRACT).
+- Keep the versioned daemon API contract and CastCodes integration work aligned. See [`docs/API-CONTRACT.md`](API-CONTRACT.md).
 - Keep the public docs aligned with the actual CLI/API surface.
 
 Next:
@@ -189,8 +205,8 @@ Next:
   [open-work ledger](plans/open-work.md), which replaces the earlier goal of
   turning the MVP checklist into issues.
 - **Delivery preflight:** the [allocator-aware handoff](https://github.com/OpenCoven/coven/pull/1819) is on `main`. Live managed Cloud publication and blocked-handoff acceptance stay on [#1452](https://github.com/OpenCoven/coven/issues/1452).
-- **Runtime reliability:** the [macOS capability-probe fixture flake](https://github.com/OpenCoven/coven/issues/1814) failed two of the last three pushes to `main`; its fix is in review. Phase markers for the [familiar-edit audit synchronization flake](https://github.com/OpenCoven/coven/issues/1811) are on `main`. The same macOS spawn race was reproduced in the daemon and awaits an owner choice ([#1844](https://github.com/OpenCoven/coven/issues/1844)). Preserve the production probe deadline and capture the worker stage before changing test synchronization.
-- **Dependencies:** continue the owner-approved move from `chrono` to `jiff` at its second slice ([#1798](https://github.com/OpenCoven/coven/issues/1798)), and clear the remaining Dependabot alerts in the OpenClaw bridge package ([#1912](https://github.com/OpenCoven/coven/issues/1912)).
+- **Runtime reliability:** short-lived child descriptor hygiene landed ([#1936](https://github.com/OpenCoven/coven/pull/1936)); the setup-probe cleanup follow-up remains under [#1844](https://github.com/OpenCoven/coven/issues/1844), and macOS piped-lifecycle row 11 verification continues under [#1067](https://github.com/OpenCoven/coven/issues/1067).
+- **Dependencies:** continue the owner-approved move from `chrono` to `jiff` across stacked slices ([#1798](https://github.com/OpenCoven/coven/issues/1798)).
 - **Claude scope admission:** the [denied-hardlink repair](https://github.com/OpenCoven/coven/pull/1813) has landed in source. The original installed Cave and Claude journey still needs separately authorized qualification under [#1792](https://github.com/OpenCoven/coven/issues/1792).
 
 Later:
