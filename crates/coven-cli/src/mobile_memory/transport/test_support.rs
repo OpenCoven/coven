@@ -49,12 +49,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CapturingIo<S> {
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        // The peer can receive these bytes before poll_write returns. Exclude
+        // snapshots until the accepted prefix is recorded. Hold the lock for
+        // one nonblocking poll only, never across a wait for readiness.
+        let mut capture = this.capture.lock().unwrap();
         let result = Pin::new(&mut this.inner).poll_write(cx, bytes);
         if let Poll::Ready(Ok(written)) = &result {
-            this.capture
-                .lock()
-                .unwrap()
-                .extend_from_slice(&bytes[..*written]);
+            capture.extend_from_slice(&bytes[..*written]);
         }
         result
     }
@@ -256,6 +257,70 @@ pub(crate) fn assert_bytes_exclude(captured: &[u8], markers: &[(&str, Vec<u8>)])
         assert!(
             !captured.windows(marker.len()).any(|part| part == marker),
             "captured relay bytes contain {name}"
+        );
+    }
+}
+
+#[test]
+fn relay_capture_cannot_show_a_stale_snapshot_after_peer_receipt() {
+    use std::sync::{mpsc, TryLockError};
+
+    // Hold the inner write after making its prefix visible to the peer,
+    // before returning its byte count to CapturingIo. No scheduler timing
+    // is needed to observe the gap between delivery and publication.
+    struct PausedWrite {
+        received: mpsc::SyncSender<Vec<u8>>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl AsyncWrite for PausedWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.received.send(bytes[..6].to_vec()).unwrap();
+            self.release.recv().unwrap();
+            Poll::Ready(Ok(6))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+            unreachable!()
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            unreachable!()
+        }
+    }
+
+    let capture = Capture::default();
+    let (received, peer) = mpsc::sync_channel(0);
+    let (resume, release) = mpsc::sync_channel(0);
+    let mut io = CapturingIo {
+        inner: PausedWrite { received, release },
+        capture: Arc::clone(&capture),
+    };
+    let writer = thread::spawn(move || {
+        let mut cx = TaskContext::from_waker(std::task::Waker::noop());
+        Pin::new(&mut io).poll_write(&mut cx, b"marker-unwritten")
+    });
+    let delivered = peer.recv().unwrap();
+    let snapshot = match capture.try_lock() {
+        Ok(bytes) => Some(bytes.clone()),
+        Err(TryLockError::WouldBlock) => None,
+        Err(TryLockError::Poisoned(_)) => panic!("capture poisoned"),
+    };
+    resume.send(()).unwrap();
+    assert!(matches!(writer.join().unwrap(), Poll::Ready(Ok(6))));
+    assert_eq!(delivered, b"marker");
+    assert_eq!(*capture.lock().unwrap(), delivered);
+    if let Some(bytes) = snapshot {
+        assert_eq!(
+            bytes, delivered,
+            "snapshot returned stale bytes after receipt"
         );
     }
 }
