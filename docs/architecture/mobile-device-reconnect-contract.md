@@ -109,6 +109,8 @@ Counters never wrap. If `k+1` or `c+W` would overflow `u64`, the pairing require
 
 Coven listens on at most `W` rooms per pairing, per transport, per endpoint. At the current 32-pairing worker cap that is 128 rooms on one endpoint, or 512 across four endpoints. The global listener cap is 512 rooms per Coven installation across all endpoints. It is configurable downward only. Past the cap, Coven refuses new listeners instead of evicting ones it already holds. The existing connect budget and jittered backoff still apply to handshakes. Concurrent joins are correlatable by the relay; this falls within the existing no-traffic-analysis-anonymity boundary. The challenge lifetime is a 30-second monotonic deadline.
 
+Both legacy and counter relay workers use one 10-second deadline for DNS resolution, TCP connection, TLS and WebSocket upgrade. Workers try resolved addresses in order. Each attempt gets the remaining time divided by the number of untried addresses, including the current one. An early failure leaves unused time for later attempts. The last address gets the entire remaining budget. This [address fallback rule](https://github.com/OpenCoven/coven/issues/1913#issuecomment-7653722726) leaves the separate challenge deadline and retry backoff unchanged.
+
 ### Recovery, rotation and rollback
 
 Recovery is **direct-channel only**:
