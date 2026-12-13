@@ -984,6 +984,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "coven-messages-reader"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "coven-relay"
 version = "0.1.0"
 dependencies = [
