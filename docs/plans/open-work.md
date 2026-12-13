@@ -74,7 +74,7 @@ Issues outside these plans are listed under [Standalone issues](#standalone-issu
 | #1744 Mobile transport extraction for Chat | extraction boundary, dependency closure and ABI shape posted 2026-12-06 | Review the checkpoint; then move code |
 | #1765 Pairing worker cancelled mid-handshake | owner chose to change it (2026-11-27); fix and ordering test on `main` (#1840) | Two leftovers in its 2026-12-06 checkpoint (a stale README example, a tolerated lost room in the journey tests); then **owner** closes |
 | #1855 v2 window room not reopened within 15 s | recurred once on `main` `b956a8cd` after #1862; did not reproduce on 2026-12-06 | Hosted cause unknown; #1913 records one sufficient cause |
-| #1913 Relay connect budget spent on the first address | found by injection, not seen in production | **Owner:** choose among its three options |
+| #1913 Relay connect budget spent on the first address | [Owner chose sequential shares on 2026-12-12](https://github.com/OpenCoven/coven/issues/1913#issuecomment-7653722726) | Verify fallback with a silent first address in both relay workers. Investigate #1855 separately. |
 
 **Not covered by any issue:** an independent review of the cryptographic profile; physical Wi-Fi, cellular and NAT switching beyond #1682; and an explicit decision on sender-constrained resumption tokens, which were deliberately not shipped.
 
