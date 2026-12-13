@@ -2961,13 +2961,9 @@ mod tests {
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
         let now = Utc::now();
-        let mut nonce = [0u8; 32];
-        rand::rngs::OsRng
-            .try_fill_bytes(&mut nonce)
-            .expect("os rng should be available for test nonce generation");
         let invitation = state
             .pairing
-            .begin_pairing(nonce, now + PAIRING_LIFETIME)
+            .begin_pairing(rand::random(), now + PAIRING_LIFETIME)
             .unwrap();
         let enrolled = state
             .pairing
