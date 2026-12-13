@@ -76,6 +76,19 @@ fn create_request(
 }
 
 fn submit_definition(home: &Home, def: Value) {
+    // Activation pins the folder's checkout enrollment (#1833).
+    let project = Path::new(def["cwd"].as_str().unwrap());
+    if crate::projects::resolve_root(&home.conn, project)
+        .unwrap()
+        .is_none()
+    {
+        crate::projects::create(&home.conn, "Digest project", project).unwrap();
+    }
+    submit_unenrolled(home, def);
+}
+
+/// The definition as its owner submits it, with no enrollment made for it.
+fn submit_unenrolled(home: &Home, def: Value) {
     let (_, r) = route_action_with_authority(
         json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:digest:1"}),
         &home.conn,
@@ -83,6 +96,54 @@ fn submit_definition(home: &Home, def: Value) {
         CommandAuthority::OwnerLocal,
     );
     assert!(r.accepted, "{:?}", r.reason);
+}
+
+#[test]
+fn a_routine_whose_folder_was_never_enrolled_is_refused_with_the_instruction() {
+    let home = Home::new();
+    home.register("register:digest:1");
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(INPUT), "public").unwrap();
+    submit_unenrolled(&home, digest_definition(project.path(), "ACTIVE"));
+    let refusal = |key: &str| {
+        let error = run(request(key), &home.conn, home.path(), host).unwrap_err();
+        let refused = error.downcast_ref::<Refused>().expect("a typed refusal");
+        (refused.0, refused.1)
+    };
+    // Where owner-local host admission exists, the refusal names the Project
+    // and how to recover. A platform without it refuses every fresh dispatch
+    // before it reads a grant. On both, nothing below may launch or reserve.
+    let expected = if cfg!(unix) {
+        (ErrorCode::AuthorityRequired, DISPATCH_REFUSED_FOR_PROJECT)
+    } else {
+        (ErrorCode::CapabilityUnsupported, HOST_PLATFORM_UNSUPPORTED)
+    };
+    assert_eq!(refusal("dispatch:unenrolled:1"), expected);
+    // Enrolling the folder afterwards does not turn the earlier activation
+    // into a grant for the new enrollment.
+    crate::projects::create(&home.conn, "Enrolled later", project.path()).unwrap();
+    assert_eq!(refusal("dispatch:unenrolled:2"), expected);
+    // Nothing was reserved and the host was never entered.
+    assert_eq!(home.count("automation_attempts"), 0);
+    assert!(!home.path().join("observed").exists());
+}
+
+#[test]
+fn project_refusals_carry_exactly_the_fixed_recovery_instructions() {
+    use crate::automations::trusted_authority::{MISSION_PROJECT_RECOVERY, PROJECT_RECOVERY};
+    assert_eq!(
+        DISPATCH_REFUSED_FOR_PROJECT,
+        format!("{DISPATCH_REFUSED} {PROJECT_RECOVERY}")
+    );
+    assert_eq!(
+        DISPATCH_REFUSED_FOR_MISSION_PROJECT,
+        format!("{DISPATCH_REFUSED} {MISSION_PROJECT_RECOVERY}")
+    );
+    assert_eq!(
+        PROTECTED_REFUSED_FOR_PROJECT,
+        format!("Current protected authority refused. {PROJECT_RECOVERY}")
+    );
+    assert_eq!(dispatch_refusal("anything else"), DISPATCH_REFUSED);
 }
 
 #[test]
@@ -1262,6 +1323,87 @@ mod recovery_cases {
         assert_code(
             protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap_err(),
             ErrorCode::AuthorityRequired,
+        );
+    }
+
+    #[test]
+    fn protected_parent_is_refused_once_its_checkout_enrollment_is_retired() {
+        let (home, project) = setup();
+        run(request(KEY), &home.conn, home.path(), host).unwrap();
+        let packet = required_packet(&home.conn, KEY).unwrap();
+        let binding = &packet["executionBinding"];
+        let (definition, _) = definition_at_revision(&home.conn, "digest", 1).unwrap();
+        protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap();
+        // The signed context names the minted identifiers of the enrollment.
+        let root = crate::projects::resolve_root(&home.conn, project.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(binding["contextProjection"]["projectId"], root.project_id);
+        assert_eq!(
+            binding["contextProjection"]["workspaceId"],
+            root.workspace_id
+        );
+        // A relocation keeps the Project and retires that enrollment, even
+        // when the folder has not moved.
+        crate::projects::relocate(
+            &home.conn,
+            &root.project_id,
+            &root.workspace_id,
+            project.path(),
+        )
+        .unwrap();
+        let error =
+            protected::parent_context(&home.conn, home.path(), binding, &definition).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Refused>().map(|r| (r.0, r.1)),
+            Some((ErrorCode::AuthorityRequired, PROTECTED_REFUSED_FOR_PROJECT))
+        );
+    }
+
+    /// A proposal has no parent binding, so the decision's own check is the
+    /// only one that holds it to its routine's enrollment.
+    #[test]
+    fn a_protected_proposal_is_refused_once_its_checkout_enrollment_is_retired() {
+        let (home, project) = setup();
+        let owner = crate::automations::owner_grants::owner_principal_id(
+            &home.conn,
+            &Utc::now().millis_z(),
+        )
+        .unwrap();
+        let mut def = digest_definition(project.path(), "ACTIVE");
+        def["id"] = json!("propose");
+        def["authority"] = json!({"actionType":"state.migrate","riskClass":"R3","capabilities":["state.mutate"],"scopes":[marker_scope(&owner,"propose")],"proposalSafe":true,"psycheRequest":{"profile":PROTECTED_PROFILE,"operation":"record-fixture-marker"}});
+        let (_, created) = route_action_with_authority(
+            json!({"action":"coven.automations.definition.create.v1","definition":def,"adoptionKey":"setup:propose:1"}),
+            &home.conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert!(created.accepted, "{:?}", created.reason);
+        let prepare = |key: &str| {
+            protected::execute(
+                &json!({"action":"coven.automations.psyche.protected.prepare.v1","profile":PROTECTED_PROFILE,"automationId":"propose","expectedRevision":1,"adoptionKey":key}),
+                &home.conn,
+            )
+        };
+        assert_eq!(
+            prepare("draft:propose:1").unwrap()["status"],
+            "proposal_only"
+        );
+        let root = crate::projects::resolve_root(&home.conn, project.path())
+            .unwrap()
+            .unwrap();
+        crate::projects::relocate(
+            &home.conn,
+            &root.project_id,
+            &root.workspace_id,
+            project.path(),
+        )
+        .unwrap();
+        let error = prepare("draft:propose:2").unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Refused>().map(|r| (r.0, r.1)),
+            Some((ErrorCode::AuthorityRequired, PROTECTED_REFUSED_FOR_PROJECT))
         );
     }
 

@@ -80,6 +80,14 @@ fn denied() -> anyhow::Error {
         "Current protected authority refused.",
     )
 }
+/// Refused because the routine's checkout enrollment is missing, retired
+/// or not the one its activation was made for.
+fn denied_for_project() -> anyhow::Error {
+    refused(
+        ErrorCode::AuthorityRequired,
+        super::PROTECTED_REFUSED_FOR_PROJECT,
+    )
+}
 fn missing() -> anyhow::Error {
     refused(ErrorCode::NotFound, "Unknown protected request.")
 }
@@ -324,11 +332,16 @@ pub(super) fn parent_context(
         TimeDelta::minutes(5),
     )?
     .map_err(|_| denied())?;
-    if binding["contextProjection"]["projectId"]
-        != super::super::trusted_authority::opaque_id("project", cwd)
-        || binding["contextProjection"]["workspaceId"]
-            != super::super::trusted_authority::opaque_id("workspace", cwd)
-        || binding["principal"]["principalId"] != owner.principal_id
+    // The parent must have been issued for the checkout this activation
+    // still names: the same Project and the same live enrollment.
+    let checkout = owner_grants::granted_checkout(conn, &owner.grant, Path::new(cwd))?
+        .ok_or_else(denied_for_project)?;
+    if binding["contextProjection"]["projectId"] != checkout.project_id
+        || binding["contextProjection"]["workspaceId"] != checkout.workspace_id
+    {
+        return Err(denied_for_project());
+    }
+    if binding["principal"]["principalId"] != owner.principal_id
         || binding["familiar"]["familiarRootId"] != familiar.root.root_id
         || familiar.head.status != "active"
         || binding["familiar"]["identityRevisionId"] != familiar.head.revision_id
@@ -416,7 +429,13 @@ fn prepare(
     let binding = parent.as_ref().map(|p| &p["packet"]["executionBinding"]);
     let decided = authority
         .protected_decision(&definition, &request, binding)
-        .map_err(|_| denied())?;
+        .map_err(|error| {
+            if error.to_string() == crate::automations::trusted_authority::PROJECT_RECOVERY {
+                denied_for_project()
+            } else {
+                denied()
+            }
+        })?;
     let (response, event) = if let Some(p) = parent {
         let binding = &p["packet"]["executionBinding"];
         if decided.request["familiar"]["id"] != binding["familiar"]["familiarRootId"] {

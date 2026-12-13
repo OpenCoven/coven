@@ -1,5 +1,21 @@
 use std::path::{Path, PathBuf};
 
+/// The owner's harness configuration and credential folders and files,
+/// relative to their home. The reader refuses each, and anything beneath.
+pub(crate) const OWNER_PROTECTED: &[&str] = &[
+    ".aws",
+    ".claude",
+    ".claude.json",
+    ".codex",
+    ".config/claude",
+    ".config/gh",
+    ".docker",
+    ".gemini",
+    ".gnupg",
+    ".netrc",
+    ".ssh",
+];
+
 pub fn canonical_project_root(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(normalize_canonical_path(path.canonicalize()?))
 }

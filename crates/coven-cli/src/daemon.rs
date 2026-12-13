@@ -281,11 +281,11 @@ enum EnvelopeLaunch {
     /// An envelope whose arguments alone contain the harness: one of
     /// `runtime_envelope::LAUNCHABLE`.
     Args(&'static crate::automations::runtime_envelope::RuntimeEnvelope),
-    /// The scoped read envelope, admitted by `trusted_launch::prepare` under
+    /// The scoped read envelope, admitted by `trusted_launch::prepare_for_spawn` under
     /// the store gate. It runs in its empty launch folder with exactly its
     /// own environment.
     #[cfg(unix)]
-    Scoped(Box<crate::automations::scoped_read::admission::Prepared>),
+    Scoped(Box<crate::automations::trusted_launch::PreparedWorkload>),
 }
 
 /// One registration the liveness sweep follows. Holding the registration
@@ -736,14 +736,13 @@ impl LiveSessionRuntime {
     }
 
     /// Admits a scoped read launch for `projection` through
-    /// `trusted_launch::prepare`, on the daemon's own store connection. Any
-    /// refusal fails before anything starts.
+    /// `trusted_launch::prepare_for_spawn` on the daemon's own store connection.
     #[cfg(unix)]
     fn prepare_scoped_launch(
         &self,
         launch: &SessionLaunch,
         projection: &crate::automations::authority_projection::AutomationAuthorityConsumerProjection,
-    ) -> Result<crate::automations::scoped_read::admission::Prepared> {
+    ) -> Result<crate::automations::trusted_launch::PreparedWorkload> {
         use crate::automations::contract::authority::AuthorityProfileErrorCode;
         let refused = |code, detail: String| {
             anyhow::Error::new(crate::api::RuntimeAuthorityLaunchRefused { code, detail })
@@ -778,7 +777,7 @@ impl LiveSessionRuntime {
             owner_home: owner_home.as_deref(),
             deadline: run_deadline(&conn, projection.attempt_id.as_str()),
         };
-        crate::automations::trusted_launch::prepare(&conn, &scoped, chrono::Utc::now())
+        crate::automations::trusted_launch::prepare_for_spawn(&conn, &scoped, chrono::Utc::now())
             .map_err(|refusal| refused(refusal.code(), refusal.to_string()))
     }
 
@@ -1342,7 +1341,7 @@ impl SessionRuntime for LiveSessionRuntime {
                 return Err(unsupported());
             }
             // The scoped read envelope never starts from its arguments: only
-            // `trusted_launch::prepare` admits it, under the store gate.
+            // `trusted_launch::prepare_for_spawn` admits it, under the store gate.
             #[cfg(unix)]
             Some(projection)
                 if crate::automations::runtime_envelope::by_descriptor_digest(
@@ -1676,7 +1675,11 @@ impl LiveSessionRuntime {
                     launch.model.as_deref(),
                 )?,
                 #[cfg(unix)]
-                EnvelopeLaunch::Scoped(prepared) => {
+                EnvelopeLaunch::Scoped(workload) => {
+                    anyhow::ensure!(
+                        launch.launch_mode == crate::harness::HarnessLaunchMode::NonInteractive,
+                        "a scoped read launch must use noninteractive pipes"
+                    );
                     // Its environment is exactly the envelope's: no writer
                     // capability joins it.
                     anyhow::ensure!(
@@ -1685,12 +1688,12 @@ impl LiveSessionRuntime {
                     );
                     let command = pty_runner::build_scoped_harness_command(
                         &launch.harness,
-                        &prepared,
+                        &workload.prepared,
                         &launch.prompt,
                         familiar_ctx.as_ref(),
                         launch.model.as_deref(),
                     )?;
-                    scoped = Some(*prepared);
+                    scoped = Some(*workload);
                     command
                 }
             }
@@ -1796,7 +1799,7 @@ impl LiveSessionRuntime {
         mut ownership_established: Option<&mut dyn FnMut() -> Result<()>>,
         strict_containment: bool,
         wrap_stderr: bool,
-        #[cfg(unix)] scoped: Option<crate::automations::scoped_read::admission::Prepared>,
+        #[cfg(unix)] scoped: Option<crate::automations::trusted_launch::PreparedWorkload>,
     ) -> Result<()> {
         let (observer, registration) =
             self.observer_for_session_with_writer(launch.id.clone(), writer);
@@ -1804,9 +1807,10 @@ impl LiveSessionRuntime {
         // exit, kill or shutdown finishes it, and a launch that fails before
         // then drops it, which closes the channel and removes the folder.
         #[cfg(unix)]
-        if let Some(prepared) = scoped {
-            registration.hold_scoped(prepared);
-        }
+        let spawn_authority = scoped.map(|workload| {
+            registration.hold_scoped(workload.prepared);
+            workload.startup
+        });
         let startup = self
             .main_session_starts
             .lock()
@@ -1899,12 +1903,21 @@ impl LiveSessionRuntime {
             && (strict_containment || cfg!(windows) || launch.harness == "codex")
         {
             let (piped, _provisional_killer) = launch_admission.spawn_owned(|publish| {
-                let piped = pty_runner::spawn_piped_with_status_observer(
-                    &command,
-                    observer,
-                    wrap_stderr,
-                    status_observer,
-                )?;
+                let spawn = || {
+                    pty_runner::spawn_piped_with_status_observer(
+                        &command,
+                        observer,
+                        wrap_stderr,
+                        status_observer,
+                    )
+                };
+                #[cfg(unix)]
+                let piped = match spawn_authority {
+                    Some(authority) => authority.spawn(spawn),
+                    None => spawn(),
+                }?;
+                #[cfg(not(unix))]
+                let piped = spawn()?;
                 let killer: Box<dyn RuntimeKiller> = Box::new(piped.cancellation_handle());
                 publish(killer)?;
                 Ok(piped)

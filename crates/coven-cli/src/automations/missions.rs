@@ -407,6 +407,9 @@ pub(crate) struct DispatchGrant {
     pub familiar_root_id: String,
     pub familiar_revision_id: String,
     pub scopes: Vec<Value>,
+    /// The checkout enrollment the submit was made for, if the folder had
+    /// one then.
+    pub workspace_id: Option<String>,
 }
 
 impl DispatchGrant {
@@ -435,6 +438,7 @@ impl DispatchGrant {
             request_digest: self.request_digest.clone(),
             principal_id: self.principal_id.clone(),
             granted_at: self.submitted_at.clone(),
+            workspace_id: self.workspace_id.clone(),
         }
     }
 }
@@ -446,11 +450,15 @@ pub(crate) fn dispatch_grant(
     automation_id: &str,
 ) -> anyhow::Result<Option<DispatchGrant>> {
     use anyhow::Context;
-    let row: Option<[Option<String>; 8]> = conn
+    super::owner_grants::ensure_owner_grants_schema(conn)?;
+    let row: Option<[Option<String>; 9]> = conn
         .query_row(
-            "SELECT principal_id, adoption_key, request_digest, submitted_at, valid_until,
-                    familiar_root_id, familiar_revision_id, scopes_json
-             FROM automation_missions WHERE automation_id = ?1",
+            "SELECT m.principal_id, m.adoption_key, m.request_digest, m.submitted_at,
+                    m.valid_until, m.familiar_root_id, m.familiar_revision_id, m.scopes_json,
+                    e.workspace_id
+             FROM automation_missions AS m
+             LEFT JOIN automation_mission_project_enrollments AS e USING (automation_id)
+             WHERE m.automation_id = ?1",
             [automation_id],
             |row| {
                 Ok([
@@ -462,13 +470,14 @@ pub(crate) fn dispatch_grant(
                     row.get(5)?,
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 ])
             },
         )
         .optional()
         .context("failed to read the mission's grant")?;
     let Some(
-        [Some(principal_id), Some(adoption_key), Some(request_digest), Some(submitted_at), Some(valid_until), Some(familiar_root_id), Some(familiar_revision_id), scopes_json],
+        [Some(principal_id), Some(adoption_key), Some(request_digest), Some(submitted_at), Some(valid_until), Some(familiar_root_id), Some(familiar_revision_id), scopes_json, workspace_id],
     ) = row
     else {
         anyhow::ensure!(row.is_none(), "the mission's grant is incomplete");
@@ -489,6 +498,7 @@ pub(crate) fn dispatch_grant(
         familiar_root_id,
         familiar_revision_id,
         scopes,
+        workspace_id,
     }))
 }
 
@@ -1255,6 +1265,20 @@ fn claim_in(
         ],
     )
     .map_err(|error| format!("failed to record the mission: {error}"))?;
+    // The submit is the owner's grant for the checkout enrolled now. An
+    // unenrolled folder records nothing and its dispatch is refused.
+    if let Some(root) = super::owner_grants::enrolled_checkout(conn, &cwd)
+        .map_err(|error| format!("failed to read the checkout enrollment: {error:#}"))?
+    {
+        super::owner_grants::ensure_owner_grants_schema(conn)
+            .map_err(|error| format!("failed to prepare the enrollment record: {error:#}"))?;
+        conn.execute(
+            "INSERT INTO automation_mission_project_enrollments(automation_id, workspace_id)
+             VALUES (?1, ?2)",
+            params![mission_id, root.workspace_id],
+        )
+        .map_err(|error| format!("failed to pin the mission's checkout enrollment: {error}"))?;
+    }
     let view = mission_view(conn, &mission_id)?.ok_or("the recorded mission is not readable")?;
     Ok(Ok(json!({
         "missionId": mission_id,
@@ -3533,6 +3557,155 @@ mod tests {
                 for table in ["automation_runs", "automation_attempts", "sessions"] {
                     assert_eq!(fixture.home.count(table), 0, "{table}");
                 }
+            }
+        }
+
+        /// Why a mission's occurrence failed, as stored.
+        fn failure_of(fixture: &Fixture, mission_id: &str) -> String {
+            fixture
+                .home
+                .conn
+                .query_row(
+                    "SELECT occurrence.failure_reason FROM automation_occurrences AS occurrence
+                     JOIN automation_missions AS mission ON mission.occurrence_id = occurrence.id
+                     WHERE mission.mission_id = ?1",
+                    [mission_id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+
+        /// A second folder holding the same granted note as the fixture's
+        /// project, so only its enrollment differs.
+        fn second_checkout(fixture: &Fixture) -> std::path::PathBuf {
+            let folder = fixture.outside.join("checkout");
+            std::fs::create_dir_all(folder.join("notes")).unwrap();
+            std::fs::write(folder.join("notes/today.md"), "granted notes").unwrap();
+            folder
+        }
+
+        #[test]
+        fn a_mission_for_a_folder_that_is_not_an_enrolled_checkout_launches_nothing() {
+            let fixture = Fixture::new();
+            let runtime = fixture.runtime();
+            let folder = second_checkout(&fixture);
+            let at = real_now();
+            let key = "adopt:mission:unenrolled";
+            let mut submit = body(&fixture, key, at);
+            submit["project"]["cwd"] = json!(folder.display().to_string());
+            committed(submit_on(&fixture, &runtime, submit, at));
+            let mission_id = mission_id_for(key);
+            assert_eq!(
+                state(&view_at(&fixture, &mission_id)),
+                ("unavailable", Some("authority_unavailable"), true)
+            );
+            let reason = failure_of(&fixture, &mission_id);
+            assert!(
+                reason.contains(crate::automations::trusted_authority::MISSION_PROJECT_RECOVERY)
+                    && !reason.contains(folder.to_str().unwrap()),
+                "{reason}"
+            );
+            assert_eq!(fixture.threads_rows(), (0, 0, 0));
+            assert_eq!(launched(&runtime), 0);
+            assert_eq!(
+                fixture.home.count("automation_mission_project_enrollments"),
+                0
+            );
+
+            // The same folder, enrolled before the owner submits, is served:
+            // only the enrollment differed.
+            crate::projects::create(&fixture.home.conn, "Second checkout", &folder).unwrap();
+            let key = "adopt:mission:enrolled";
+            let mut submit = body(&fixture, key, at);
+            submit["project"]["cwd"] = json!(folder.display().to_string());
+            committed(submit_on(&fixture, &runtime, submit, at));
+            assert_eq!(
+                state(&view_at(&fixture, &mission_id_for(key))),
+                ("running", None, false)
+            );
+            assert_eq!(launched(&runtime), 1);
+            let enrolled = crate::projects::resolve_root(&fixture.home.conn, &folder)
+                .unwrap()
+                .unwrap();
+            let launches = runtime.launched.lock().unwrap();
+            assert_eq!(
+                launches[0].projection.project_id.as_str(),
+                enrolled.project_id
+            );
+            assert_eq!(
+                launches[0].projection.workspace_id.as_str(),
+                enrolled.workspace_id
+            );
+        }
+
+        #[test]
+        fn a_mission_is_held_to_the_enrollment_its_submit_was_made_for() {
+            type Change = fn(&Fixture, &std::path::Path);
+            let cases: [(&str, bool, Change); 2] = [
+                // Enrolling the folder after the owner submitted does not
+                // turn that submit into a grant for the new enrollment.
+                ("enrolled-later", false, |fixture, folder| {
+                    crate::projects::create(&fixture.home.conn, "Enrolled later", folder).unwrap();
+                }),
+                // A relocation retires the enrollment the submit named, even
+                // when the folder itself has not changed.
+                ("re-enrolled", true, |fixture, folder| {
+                    let conn = &fixture.home.conn;
+                    let root = crate::projects::resolve_root(conn, folder)
+                        .unwrap()
+                        .unwrap();
+                    crate::projects::relocate(conn, &root.project_id, &root.workspace_id, folder)
+                        .unwrap();
+                }),
+            ];
+            for (name, enrolled_at_submit, change) in cases {
+                let fixture = Fixture::new();
+                let runtime = fixture.runtime();
+                let folder = second_checkout(&fixture);
+                if enrolled_at_submit {
+                    crate::projects::create(&fixture.home.conn, "At submit", &folder).unwrap();
+                }
+                let at = real_now();
+                let key = format!("adopt:mission:{name}");
+                let mut submit = body(&fixture, &key, at);
+                submit["project"]["cwd"] = json!(folder.display().to_string());
+                let request: MissionSubmitPayload =
+                    serde_json::from_value(flat_payload(&submit)).unwrap();
+                let transaction = rusqlite::Transaction::new_unchecked(
+                    &fixture.home.conn,
+                    TransactionBehavior::Immediate,
+                )
+                .unwrap();
+                claim_in(&transaction, &key, &"b".repeat(64), &request, at)
+                    .unwrap()
+                    .unwrap();
+                transaction.commit().unwrap();
+                let mission_id = mission_id_for(&key);
+                assert_eq!(
+                    fixture.home.count("automation_mission_project_enrollments"),
+                    i64::from(enrolled_at_submit),
+                    "{name}"
+                );
+
+                change(&fixture, &folder);
+                launch_mission(&fixture.home.conn, &runtime, &mission_id, &mut || {
+                    at + Duration::seconds(1)
+                })
+                .unwrap();
+                assert_eq!(
+                    state(&view_at(&fixture, &mission_id)),
+                    ("unavailable", Some("authority_unavailable"), true),
+                    "{name}"
+                );
+                let reason = failure_of(&fixture, &mission_id);
+                assert!(
+                    reason
+                        .contains(crate::automations::trusted_authority::MISSION_PROJECT_RECOVERY)
+                        && !reason.contains(folder.to_str().unwrap()),
+                    "{name}: {reason}"
+                );
+                assert_eq!(launched(&runtime), 0, "{name}");
+                assert_eq!(fixture.threads_rows(), (0, 0, 0), "{name}");
             }
         }
 

@@ -35,6 +35,9 @@ def main():
         key = profile["KEY"]
         db_path = home.home / "coven.sqlite3"
         with home.running() as original_pid:
+            # The fixture's provision step activates a routine for this checkout.
+            profile["invoke"]([coven, "project", "create", "--name", "Events", "--root", home.project],
+                              env=home.env, cwd=home.root)
             home.provision()
             counts = [home.count()]
             result = home.action(home.dispatch)["result"]

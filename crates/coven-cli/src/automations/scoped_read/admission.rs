@@ -180,6 +180,7 @@ pub(crate) enum AdmissionError {
     },
     /// The grant or the project folder cannot be served.
     Grant(Refusal),
+    ProjectMismatch,
     Setup(anyhow::Error),
 }
 
@@ -227,6 +228,7 @@ impl fmt::Display for AdmissionError {
                 "the grant cannot be served over this project folder ({})",
                 refusal.code()
             ),
+            Self::ProjectMismatch => write!(f, "the directory opened by the reader differs from the authorized enrollment"),
             Self::Setup(error) => write!(f, "could not prepare the launch: {error:#}"),
         }
     }
@@ -252,6 +254,7 @@ pub(crate) struct Request<'a> {
     pub scopes: &'a [Value],
     /// The project folder the scopes are relative to.
     pub project: &'a Path,
+    pub checkout: &'a crate::projects::ResolvedRoot,
     /// The owner's home, whose harness folders are protected.
     pub owner_home: Option<&'a Path>,
     /// When the run ends, if it has a deadline.
@@ -287,7 +290,7 @@ impl Prepared {
 }
 
 /// Admits and prepares one launch. Only the automations module calls it: the
-/// daemon's one caller is `trusted_launch::prepare`, which supplies the
+/// daemon's one caller is `trusted_launch::prepare_for_spawn`, which supplies the
 /// store gate.
 pub(in crate::automations) fn prepare(
     request: Request<'_>,
@@ -319,6 +322,9 @@ pub(in crate::automations) fn prepare(
         service.policy,
     )
     .map_err(AdmissionError::Grant)?;
+    if !reader.matches_checkout(request.checkout)? {
+        return Err(AdmissionError::ProjectMismatch);
+    }
     let limits = Limits {
         operation: service.operation_time,
         deadline: request.deadline,
@@ -620,6 +626,14 @@ impl IsolatedLaunch {
 }
 
 #[cfg(test)]
+pub(super) fn test_checkout(home: &Path, root: &Path) -> crate::projects::ResolvedRoot {
+    let conn =
+        crate::store::open_store_from_initialized_template(&crate::api::store_path(home)).unwrap();
+    crate::projects::create(&conn, "Scoped read checkout", root).unwrap();
+    crate::projects::resolve_root(&conn, root).unwrap().unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
@@ -781,6 +795,7 @@ mod tests {
         coven_home: PathBuf,
         project: PathBuf,
         program: PathBuf,
+        checkout: crate::projects::ResolvedRoot,
     }
 
     impl Setup {
@@ -793,7 +808,9 @@ mod tests {
             fs::write(project.join("notes/today.md"), "granted notes").unwrap();
             credential::store(&coven_home, "sk-ant-test-capture-only").unwrap();
             let program = fake_claude(base, version);
+            let checkout = test_checkout(&coven_home, &project);
             Self {
+                checkout,
                 scratch,
                 coven_home,
                 project,
@@ -813,6 +830,7 @@ mod tests {
                 relay: Path::new("/usr/local/bin/coven"),
                 scopes,
                 project: &self.project,
+                checkout: &self.checkout,
                 owner_home: None,
                 deadline: None,
             }
@@ -1141,9 +1159,11 @@ mod tests {
         let owner = base.join("users/owner");
         fs::create_dir_all(owner.join("work/notes")).unwrap();
         fs::write(owner.join("work/notes/today.md"), "granted notes").unwrap();
-        let attempt = |project: &Path| {
+        let work = test_checkout(&setup.coven_home, &owner.join("work"));
+        let attempt = |project: &Path, checkout| {
             let mut request = setup.request(&CLAUDE_R0_SCOPED_READ, &scopes);
             request.project = project;
+            request.checkout = checkout;
             request.owner_home = Some(&owner);
             prepare(request, Box::new(Open))
         };
@@ -1153,20 +1173,20 @@ mod tests {
             &base.join("users"),
             &owner.join("work/.."),
         ] {
-            match attempt(project) {
+            match attempt(project, &setup.checkout) {
                 Err(AdmissionError::ProjectUnsupported(_)) => {}
                 other => panic!("{} was {:?}", project.display(), other.map(|_| ())),
             }
         }
-        // A folder beneath the home is a project.
-        attempt(&owner.join("work"))
+        // A folder beneath the home is a project, under its own enrollment.
+        attempt(&owner.join("work"), &work)
             .expect("a folder in the home")
             .finish();
         // So is a folder outside it.
-        attempt(&setup.project)
+        attempt(&setup.project, &setup.checkout)
             .expect("a folder elsewhere")
             .finish();
-        let error = attempt(&owner).err().unwrap();
+        let error = attempt(&owner, &setup.checkout).err().unwrap();
         assert!(
             error.to_string().contains("not a project folder"),
             "{error}"

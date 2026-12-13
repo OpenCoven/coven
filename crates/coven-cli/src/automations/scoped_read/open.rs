@@ -376,6 +376,23 @@ impl ScopedReader {
         })
     }
 
+    #[cfg(unix)]
+    pub(crate) fn matches_checkout(
+        &self,
+        checkout: &crate::projects::ResolvedRoot,
+    ) -> anyhow::Result<bool> {
+        let Some(project) = self
+            .roots
+            .iter()
+            .find(|root| root.kind == RootKind::Project)
+        else {
+            return Ok(false);
+        };
+        // Fingerprint the actual retained handle. Reopening the spelling here
+        // would leave a replacement race between authorization and the reader.
+        Ok(checkout.matches_directory(&project.dir.try_clone()?.into_std_file())?)
+    }
+
     /// Serves one request.
     pub(crate) fn serve(&mut self, request: &Value) -> Result<Response, Refusal> {
         self.serve_with(request, &mut |_| {})
@@ -580,7 +597,7 @@ mod platform {
     pub(super) struct BoundRoot {
         pub kind: RootKind,
         path: PathBuf,
-        dir: Dir,
+        pub(super) dir: Dir,
         identity: Identity,
         mount: Option<u64>,
     }

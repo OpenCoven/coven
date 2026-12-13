@@ -772,7 +772,7 @@ fn token_value(
 }
 
 /// A private Coven home with one familiar, registered and then revised, and
-/// a project directory outside it.
+/// an enrolled project directory outside it.
 fn fixture(home: &Path, projects: &Path, first_at: DateTime<Utc>) -> Result<Fixture, &'static str> {
     crate::daemon::ensure_private_coven_home(home).map_err(failed)?;
     let conn = crate::store::open_store(&home.join("coven.sqlite3")).map_err(failed)?;
@@ -833,6 +833,8 @@ fn fixture(home: &Path, projects: &Path, first_at: DateTime<Utc>) -> Result<Fixt
 
     let project = projects.join("project");
     std::fs::create_dir_all(&project).map_err(failed)?;
+    // A mission launches only for an enrolled checkout (#1833).
+    crate::projects::create(&conn, "Conformance project", &project).map_err(failed)?;
     let path = |path: &Path| path.display().to_string();
     Ok(Fixture {
         home: home.to_path_buf(),

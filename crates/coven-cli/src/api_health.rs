@@ -48,6 +48,8 @@ fn build_identity(descriptor: &str) -> &str {
 #[serde(rename_all = "camelCase")]
 pub struct HealthCapabilities {
     #[serde(default)]
+    pub projects_v1: bool,
+    #[serde(default)]
     pub host_sync: bool,
     pub sessions: bool,
     pub events: bool,
@@ -176,6 +178,7 @@ pub(crate) fn health_response_for_authority(
         api_version: COVEN_API_NAMED_VERSION.to_string(),
         coven_version: coven_version().to_string(),
         capabilities: HealthCapabilities {
+            projects_v1: authority == RequestAuthority::OwnerLocalIpc,
             host_sync: authority == RequestAuthority::OwnerLocalIpc,
             sessions: true,
             events: true,
@@ -324,6 +327,9 @@ mod tests {
         assert_eq!(tcp["capabilities"]["sessionClaudeWriteScope"], json!(false));
         assert_eq!(owner["capabilities"]["hostSync"], json!(true));
         assert_eq!(tcp["capabilities"]["hostSync"], json!(false));
+        assert_eq!(owner["capabilities"]["projectsV1"], json!(true));
+        assert_eq!(tcp["capabilities"]["projectsV1"], json!(false));
+        tcp["capabilities"]["projectsV1"] = json!(true);
         assert_eq!(owner["capabilities"]["afsCommitReceipt"], json!(true));
         assert_eq!(tcp["capabilities"]["afsCommitReceipt"], json!(false));
         tcp["capabilities"]["afsCommitReceipt"] = json!(true);
@@ -342,6 +348,7 @@ mod tests {
         let owner_local = health_response_for_authority(None, RequestAuthority::OwnerLocalIpc);
         let tcp = health_response_for_authority(None, RequestAuthority::Tcp);
         let mut expected_tcp = owner_local.clone();
+        expected_tcp.capabilities.projects_v1 = false;
         expected_tcp.capabilities.host_sync = false;
         assert!(owner_local.capabilities.afs_commit_receipt);
         expected_tcp.capabilities.afs_commit_receipt = false;

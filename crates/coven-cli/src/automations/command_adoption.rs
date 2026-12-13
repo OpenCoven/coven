@@ -490,6 +490,7 @@ pub fn execute_definition_command(
                 adoption_key.as_str(),
                 request_digest,
                 &effective_adopted_at,
+                &record.definition_json,
             )?;
         }
     }

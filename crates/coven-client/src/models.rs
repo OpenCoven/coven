@@ -17,6 +17,8 @@ pub struct Health {
 #[serde(rename_all = "camelCase")]
 pub struct HealthCapabilities {
     #[serde(default)]
+    pub projects_v1: bool,
+    #[serde(default)]
     pub sessions: bool,
     #[serde(default)]
     pub events: bool,

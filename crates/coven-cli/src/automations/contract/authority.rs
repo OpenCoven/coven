@@ -245,6 +245,10 @@ impl AuthorityProfileError {
     pub const fn code(&self) -> AuthorityProfileErrorCode {
         self.code
     }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
 }
 
 impl fmt::Display for AuthorityProfileError {
