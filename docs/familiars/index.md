@@ -13,7 +13,7 @@ description: "Familiars are OpenCoven's product layer above the Coven runtime: p
 
 <Columns>
   <Card title="What is a familiar?" href="/familiars/what-is-a-familiar" icon="sparkles">
-    The product concept layered above the technical [harness](/harnesses) concept.
+    The product concept layered above the technical [harness](../harnesses/index.md) concept.
   </Card>
   <Card title="Naming and voice" href="/familiars/naming-and-voice" icon="quote">
     Names, voices, and the brand promise of personal-not-pretending-human agents.
@@ -38,8 +38,8 @@ A familiar can swap harnesses. A harness does not know which familiar it is serv
 
 ## What every familiar has
 
-- **A name and voice** — see [Naming and voice](/familiars/naming-and-voice).
-- **Memory** — working, persistent, episodic, semantic. See [Memory](/memory).
+- **A name and voice** — see [Naming and voice](naming-and-voice.md).
+- **Memory** — working, persistent, episodic, semantic. See [Memory](../memory/index.md).
 - **Tools** — exec, apply-patch, web-fetch, plus skills and plugins.
 - **Identity** — a stable handle across sessions, devices, and harness swaps.
 - **A role** — the slot a familiar occupies in a workflow.
@@ -84,7 +84,7 @@ The familiar identity outlives any single session. Coven only requires that **ea
 
 ## Related
 
-- [Memory overview](/memory)
-- [Sessions](/sessions)
-- [Rituals](/rituals) — archive, summon, sacrifice
-- [Brand](/reference/brand) — naming, voice, mark
+- [Memory overview](../memory/index.md)
+- [Sessions](../sessions/index.md)
+- [Rituals](../rituals/index.md) — archive, summon, sacrifice
+- [Brand](../reference/brand.md) — naming, voice, mark
