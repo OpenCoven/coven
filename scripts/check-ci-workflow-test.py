@@ -55,6 +55,7 @@ WINDOWS_RUST_ROUTE = (
     "if: ${{ github.event_name != 'pull_request'"
     " && needs.changes.outputs.rust == 'true' }}"
 )
+MACOS_RUST_JOBS = ('rust-test-macos', 'threads-test-macos')
 WINDOWS_RUST_JOBS = ('rust-test-windows', 'relay-test-windows', 'threads-test-windows')
 
 THREADS_FEATURE_COMMAND = (
@@ -138,7 +139,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
     def test_full_macos_workspace_suite_stays_push_only(self) -> None:
         # macOS runners bill at ~10x Linux; the workspace suite is push-only by
         # design and the PR-scoped job above exists so that split can hold.
-        for name in ('rust-test-macos', 'threads-test-macos'):
+        for name in MACOS_RUST_JOBS:
             with self.subTest(job=name):
                 self.assertIn(
                     "if: ${{ github.event_name == 'push' && needs.changes.outputs.rust == 'true' }}",
@@ -220,11 +221,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
                 self.assertIn(f"\n    {WINDOWS_RUST_ROUTE}\n", job)
                 self.assertEqual(len(re.findall(r'^    if: ', job, re.MULTILINE)), 1)
                 self.assertIn(f"\n      - {name}\n", ci_job_block('pr-gate'))
-        gate = ci_job_block('pr-gate')
-        script = textwrap.dedent(gate.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
-        always = ('changes', 'policy-guard', 'automations-protocol-bundle', 'automations-authority-profile-bundle')
-        linux = ('native-audit-linux', 'rust-test-linux')
-        cases = [
+        self.assert_rust_gate_results(WINDOWS_RUST_JOBS, [
             ('pull_request', 'true', 'skipped', True),
             ('pull_request', 'true', 'failure', False),
             ('merge_group', 'true', 'success', True),
@@ -234,24 +231,51 @@ class CheckCiWorkflowTests(unittest.TestCase):
             ('push', 'true', 'skipped', False),
             ('merge_group', 'false', 'skipped', True),
             ('push', 'false', 'skipped', True),
-        ]
-        for event, rust, windows_result, accepted in cases:
-            for skipped_job in WINDOWS_RUST_JOBS:
-                with self.subTest(event=event, rust=rust, windows=windows_result, job=skipped_job):
-                    jobs = {name: {'result': 'success'} for name in always + linux + WINDOWS_RUST_JOBS}
+        ])
+
+    def test_macos_rust_jobs_are_required_only_on_rust_pushes(self) -> None:
+        self.assert_rust_gate_results(MACOS_RUST_JOBS, [
+            ('pull_request', 'true', 'skipped', True),
+            ('merge_group', 'true', 'skipped', True),
+            ('push', 'false', 'skipped', True),
+            ('push', 'true', 'success', True),
+            ('push', 'true', 'skipped', False),
+            ('push', 'true', 'cancelled', False),
+            ('push', 'true', 'failure', False),
+        ])
+
+    def assert_rust_gate_results(self, selected_jobs, cases) -> None:
+        gate = ci_job_block('pr-gate')
+        script = textwrap.dedent(gate.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        always = ('changes', 'policy-guard', 'automations-protocol-bundle', 'automations-authority-profile-bundle')
+        linux = ('native-audit-linux', 'rust-test-linux')
+        for event, rust, outcome, accepted in cases:
+            for job in selected_jobs:
+                with self.subTest(event=event, rust=rust, outcome=outcome, job=job):
+                    jobs = {name: {'result': 'success'} for name in always + linux + WINDOWS_RUST_JOBS + MACOS_RUST_JOBS}
                     jobs['changes']['outputs'] = {'rust': rust, 'npm_packaging': 'false'}
                     jobs['npm-onboarding-pr'] = {'result': 'skipped'}
                     jobs['npm-onboarding-queue'] = {'result': 'skipped'}
                     jobs['npm-onboarding-main'] = {'result': 'success' if event == 'push' else 'skipped'}
-                    if windows_result != 'success':
-                        jobs[skipped_job] = {'result': windows_result}
+                    if outcome != 'success':
+                        jobs[job] = {'result': outcome}
                     result = subprocess.run(
                         [sys.executable, '-c', script], capture_output=True, text=True,
                         env={**os.environ, 'JOB_RESULTS': json.dumps(jobs), 'GITHUB_EVENT_NAME': event},
                     )
                     self.assertEqual(result.returncode == 0, accepted, result.stderr)
                     if not accepted:
-                        self.assertIn(f'{skipped_job}={windows_result}', result.stderr)
+                        self.assertIn(f'{job}={outcome}', result.stderr)
+
+    def test_macos_relay_runs_once_even_if_threads_fails(self) -> None:
+        job = ci_job_block('threads-test-macos')
+        self.assertEqual(job.count('cargo test --locked -p coven-relay'), 1)
+        self.assertIn(
+            '\n      - name: Run the relay suite\n'
+            '        if: ${{ !cancelled() }}\n'
+            '        run: cargo test --locked -p coven-relay --no-fail-fast\n',
+            job,
+        )
 
     def test_macos_workspace_shards_reuse_the_windows_predicate(self) -> None:
         # The macOS workspace suite outgrew its 30-minute hang guard as one job
@@ -264,7 +288,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('name: Rust tests (macOS, ${{ matrix.shard }})', macos)
         self.assertIn('\n      fail-fast: false\n', macos)
         self.assertIn(
-            '\n      - run: cargo test --workspace --locked --no-fail-fast -- ${{ matrix.test-args }}\n',
+            '\n      - run: cargo test --workspace --locked --no-fail-fast --exclude coven-relay -- ${{ matrix.test-args }}\n',
             macos,
         )
         self.assertEqual(macos.count('run: cargo test'), 1)
