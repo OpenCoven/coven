@@ -163,6 +163,8 @@ fn only_host_upgrades_count_even_when_a_record_contains_a_room_marker() {
     let deadline = Instant::now() + HANDSHAKE_BUDGET;
     device.send(marker.as_bytes(), deadline).unwrap();
     assert_eq!(host.receive(deadline).unwrap(), marker.as_bytes());
+    // Receiving can precede the relay recording its write; the pong follows it.
+    host.fixture_registration_barrier().unwrap();
     // The unmasked forwarded frame really is in the raw capture.
     assert!(relay
         .captured()
