@@ -2374,7 +2374,7 @@ fn output_observer_with_cleanup(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if *closed {
                 eprintln!(
-                    "coven daemon: discarded output observed after exit barrier"
+                    "coven daemon: discarded output observed after exit barrier for a session"
                 );
                 return;
             }
@@ -2409,9 +2409,7 @@ fn output_observer_with_cleanup(
             }
             if let Some(writer) = exit_writer.as_ref() {
                 if let Err(error) = writer.record_exit(&exit_session_id, result) {
-                    eprintln!(
-                        "coven daemon: failed to persist exit: {error:#}"
-                    );
+                    eprintln!("coven daemon: failed to persist exit: {error:#}");
                 }
             }
             drop(closed);
