@@ -3384,6 +3384,8 @@ Each refusal has `ok: false` and an `error` object containing `code`, `message` 
 
 Retain adoptions, reservations, exclusions, authority metadata and discovery entries indefinitely across restart, archive, summon and event pruning. No evidence release, expiry or pruning is supported. Maintain one authoritative writer lineage. Stop older writers and reconcile outstanding work before migration. The writer-format check blocks older adoption writes but cannot contain a process already past commit. Any preexisting O3 row, including an unkeyed historical reservation alone, permanently withholds O4 readiness for the migrated store. The stored evidence and discovery index survive, but no public O4 read or mutation can resolve that lineage. Restart and owner reconciliation do not clear this quarantine.
 
+Migration validates retained identities before publishing the new authority. An invalid binding, a missing session or a disagreement between the adoption and the session stops initialization. Preserve the original database and WAL for owner investigation. No automatic repair, deletion or replacement is attempted.
+
 A copied id cannot detect rollback, lost WAL or a writable fork. Before starting any restored or copied store, isolate it and place an `adoption-resolution.quarantine` marker in its Coven home. Keep outstanding routes blocked for explicit owner reconciliation. Never use matching copied ids to clear uncertainty. Mixed-version operation, writable clones and downgrade are unsupported.
 
 O5 cancellation, O6 artifact binding, complete O7 crash recovery and the full O8 denial profile remain separate. O4 grants no delegation authority, identity rebind, graph traversal or production child dispatch.
