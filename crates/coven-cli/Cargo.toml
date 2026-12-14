@@ -55,7 +55,7 @@ required-features = ["threads-test-clock"]
 [dependencies]
 coven-workspace = { path = "../coven-workspace", version = "0.1.0" }
 # Rust Castle reconciliation and the independently runnable authenticated peer.
-coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "e455ee4e41d4add8baf0da12488c4817ccd65a8f", version = "0.1.0" }
+coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "ce25a672f825099050985a05f815333c55c93cdf", version = "0.1.0" }
 coven-afs = { path = "../coven-afs", version = "0.1.0" }
 coven-client = { package = "opencoven-coven-client", path = "../coven-client", version = "0.1.0" }
 anyhow = "1"

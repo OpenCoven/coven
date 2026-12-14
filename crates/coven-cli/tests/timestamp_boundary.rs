@@ -33,26 +33,15 @@ fn no_direct_wire_conversions_outside_the_facade() {
 }
 
 #[test]
-fn workspace_crates_do_not_reintroduce_chrono() {
-    // Inspect resolved package names so renamed and workspace-inherited
-    // dependencies count. The pinned upstream Host still needs Chrono.
+fn resolved_graph_does_not_reintroduce_chrono() {
+    // Check resolved names to include renamed, target-specific and transitive dependencies.
     let lock: toml::Table = toml::from_str(include_str!("../../../Cargo.lock"))
         .unwrap_or_else(|error| panic!("unable to parse Cargo.lock: {}", error.message()));
     for package in lock["package"].as_array().unwrap() {
-        if package.get("source").is_some() {
-            continue;
-        }
-        if let Some(dependencies) = package.get("dependencies") {
-            for dep in dependencies.as_array().unwrap() {
-                assert!(
-                    !matches!(
-                        dep.as_str().unwrap().split_whitespace().next(),
-                        Some("chrono" | "chrono-tz")
-                    ),
-                    "{} depends on {dep}",
-                    package["name"]
-                );
-            }
-        }
+        let name = package["name"].as_str().unwrap();
+        assert!(
+            !matches!(name, "chrono" | "chrono-tz"),
+            "Cargo.lock includes {name}"
+        );
     }
 }

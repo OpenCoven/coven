@@ -578,17 +578,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "iana-time-zone",
- "num-traits",
- "windows-link 0.2.1",
-]
-
-[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -928,14 +917,14 @@ dependencies = [
 [[package]]
 name = "coven-host"
 version = "0.1.0"
-source = "git+https://github.com/OpenCoven/coven-host?rev=e455ee4e41d4add8baf0da12488c4817ccd65a8f#e455ee4e41d4add8baf0da12488c4817ccd65a8f"
+source = "git+https://github.com/OpenCoven/coven-host?rev=ce25a672f825099050985a05f815333c55c93cdf#ce25a672f825099050985a05f815333c55c93cdf"
 dependencies = [
  "anyhow",
  "axum",
- "chrono",
  "fs2",
  "hyper",
  "hyper-util",
+ "jiff",
  "libc",
  "reqwest",
  "rusqlite 0.42.0",
