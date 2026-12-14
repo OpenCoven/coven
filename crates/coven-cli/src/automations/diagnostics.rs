@@ -217,7 +217,7 @@ pub fn scheduler_status(conn: &Connection, now: DateTime<Utc>) -> Result<Schedul
     let oldest_eligible_age_ms = oldest_eligible_at
         .as_deref()
         .map(|scheduled_for| -> Result<i64> {
-            let scheduled_for = DateTime::parse_from_rfc3339(scheduled_for)
+            let scheduled_for = crate::timestamp::parse_rfc3339(scheduled_for)
                 .context("oldest eligible occurrence has invalid scheduled_for")?
                 .with_timezone(&Utc);
             Ok(now
@@ -269,9 +269,9 @@ pub fn scheduler_status(conn: &Connection, now: DateTime<Utc>) -> Result<Schedul
         .optional()
         .context("failed to read the last automations scheduler pass")?;
     if let Some(pass) = last_pass.as_mut() {
-        let scheduled_at = DateTime::parse_from_rfc3339(&pass.scheduled_at)
+        let scheduled_at = crate::timestamp::parse_rfc3339(&pass.scheduled_at)
             .context("scheduler pass has invalid scheduled_at")?;
-        let started_at = DateTime::parse_from_rfc3339(&pass.started_at)
+        let started_at = crate::timestamp::parse_rfc3339(&pass.started_at)
             .context("scheduler pass has invalid started_at")?;
         pass.start_lag_ms = started_at
             .signed_duration_since(scheduled_at)

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -997,7 +997,7 @@ pub fn begin(ws: &Path, track: &str, from_run_json: bool, ack_unreviewed: bool) 
             json!({ "noise_hash": noise.eval_set_hash, "current_hash": set.hash }),
         );
     }
-    let age_days = DateTime::parse_from_rfc3339(&noise.measured_at)
+    let age_days = crate::timestamp::parse_rfc3339(&noise.measured_at)
         .map(|dt| {
             Utc::now()
                 .signed_duration_since(dt.with_timezone(&Utc))
@@ -1568,7 +1568,7 @@ fn finish_decision(l: &Layout, ctx: &IterationContext, pending: &Finalization) -
     let decision_path = dir.join(DECISION_FILE);
     let trace_path = l.ws.join(TRACES_DIR).join(format!(
         "{}-{}-{}.md",
-        DateTime::parse_from_rfc3339(&d.decided_at)?.format("%Y-%m-%d"),
+        crate::timestamp::parse_rfc3339(&d.decided_at)?.format("%Y-%m-%d"),
         l.track,
         d.iteration
     ));

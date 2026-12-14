@@ -426,7 +426,7 @@ pub(crate) fn decide(
             // A run without a deadline has none to pass.
             let deadline_open = match timeout_at {
                 Some(timeout_at) => {
-                    DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
+                    crate::timestamp::parse_rfc3339(timeout_at).map_err(|error| {
                         format!("run `{run_id}` has an invalid timeout: {error}")
                     })? > now
                 }

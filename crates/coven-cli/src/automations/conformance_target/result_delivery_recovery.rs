@@ -341,7 +341,7 @@ fn settled_record_refuses_change(
 }
 
 fn case_matches(case: &Case) -> Result<(bool, Value), &'static str> {
-    let base = DateTime::parse_from_rfc3339(BASE)
+    let base = crate::timestamp::parse_rfc3339(BASE)
         .map_err(|_| FAILED)?
         .with_timezone(&Utc);
     let home = scheduler_conformance_tempdir()?;

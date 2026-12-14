@@ -278,7 +278,7 @@ fn bounded(value: String, max_bytes: usize, field: &str) -> Result<String> {
 }
 
 fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
+    crate::timestamp::parse_rfc3339(value)
         .map(|timestamp| timestamp.with_timezone(&Utc))
         .context("invalid mobile timestamp in domain response")
 }

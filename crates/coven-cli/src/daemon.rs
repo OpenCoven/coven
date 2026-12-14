@@ -1146,7 +1146,7 @@ fn run_deadline(conn: &rusqlite::Connection, attempt_id: &str) -> Option<Instant
         .ok()
         .flatten()
         .flatten()?;
-    let timeout_at = chrono::DateTime::parse_from_rfc3339(&timeout_at).ok()?;
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at).ok()?;
     let remaining = (timeout_at.with_timezone(&chrono::Utc) - chrono::Utc::now())
         .to_std()
         .unwrap_or(Duration::ZERO);

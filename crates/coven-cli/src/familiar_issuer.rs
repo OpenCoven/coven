@@ -169,8 +169,8 @@ pub(crate) fn issue_in(
     request: &BindingRequest<'_>,
     now: DateTime<Utc>,
 ) -> Result<std::result::Result<IssuedBinding, IssueRefusal>> {
-    let now = chrono::DurationRound::duration_trunc(now, TimeDelta::milliseconds(1))
-        .context("binding time cannot be represented")?;
+    let now =
+        crate::timestamp::truncate_millis(now).context("binding time cannot be represented")?;
     ensure_familiar_bindings_schema(conn)?;
     let key =
         authority_keys::existing_signing_key(conn, coven_home, AuthorityKeyRole::FamiliarBinding)?
@@ -221,7 +221,7 @@ pub(crate) fn issue_in(
     authenticate(conn, &binding["authentication"], &binding_digest, now)?;
     if let Some(predecessor) = binding["familiar"]["lineageEvidence"].get("predecessor") {
         let transition = &predecessor["transition"];
-        let signed_at = DateTime::parse_from_rfc3339(&head.head.recorded_at)
+        let signed_at = crate::timestamp::parse_rfc3339(&head.head.recorded_at)
             .context("revision time is RFC 3339")?
             .with_timezone(&Utc);
         authenticate(

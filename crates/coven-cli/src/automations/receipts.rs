@@ -651,7 +651,7 @@ fn validate_receipt_index(
 }
 
 fn validate_event_index(event: &EventEnvelope, stored: &StoredEventEvidence) -> Result<()> {
-    let recorded_at_millis = chrono::DateTime::parse_from_rfc3339(event.recorded_at.as_str())
+    let recorded_at_millis = crate::timestamp::parse_rfc3339(event.recorded_at.as_str())
         .context("invalid stored automation receipt event time")?
         .timestamp_millis();
     anyhow::ensure!(

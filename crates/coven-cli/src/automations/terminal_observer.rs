@@ -28,7 +28,7 @@
 
 use crate::timestamp::Rfc3339;
 use anyhow::{Context, Result};
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -249,9 +249,8 @@ pub(crate) fn observe(
     observation: &TerminalObservation<'_>,
     now: DateTime<Utc>,
 ) -> Result<RuntimeTerminalEvidence> {
-    let now = now
-        .duration_trunc(TimeDelta::milliseconds(1))
-        .context("observation time cannot be represented")?;
+    let now =
+        crate::timestamp::truncate_millis(now).context("observation time cannot be represented")?;
     let unknown = |reason: &str| json!({ "state": "unknown", "reasonCode": reason });
     let (side_effects, capabilities, result, delivery) = match observation.stream {
         None => (

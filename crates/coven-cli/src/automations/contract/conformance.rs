@@ -250,7 +250,7 @@ fn matches_timestamp(value: &str) -> bool {
         && bytes.iter().enumerate().all(|(index, byte)| {
             matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 23) || byte.is_ascii_digit()
         })
-        && DateTime::parse_from_rfc3339(value).is_ok()
+        && crate::timestamp::parse_rfc3339(value).is_ok()
 }
 
 fn matches_signature(value: &str) -> bool {
@@ -273,7 +273,7 @@ validated_text!(ConformanceSignature, matches_signature);
 
 impl ConformanceTimestamp {
     fn as_datetime(&self) -> Result<DateTime<Utc>, ConformanceResultError> {
-        DateTime::parse_from_rfc3339(self.as_str())
+        crate::timestamp::parse_rfc3339(self.as_str())
             .map(|value| value.with_timezone(&Utc))
             .map_err(|_| ConformanceResultError::SchemaInvalid)
     }

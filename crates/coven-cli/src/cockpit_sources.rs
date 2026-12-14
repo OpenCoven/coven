@@ -2329,7 +2329,7 @@ description = "..."
         let entry = scan_memory(temp.path())?.remove(0);
 
         assert!(entry.updated_at_iso.ends_with('Z'));
-        assert!(chrono::DateTime::parse_from_rfc3339(&entry.updated_at_iso).is_ok());
+        assert!(crate::timestamp::parse_rfc3339(&entry.updated_at_iso).is_ok());
         assert_eq!(entry.privacy_classification, None);
         assert_eq!(entry.reveal_required, None);
         assert_eq!(entry.verification_state, "unknown");

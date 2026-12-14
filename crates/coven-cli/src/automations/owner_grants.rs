@@ -262,7 +262,7 @@ pub(crate) fn authorize_scheduled_dispatch(
             revision,
         }));
     };
-    let issued_at = chrono::DurationRound::duration_trunc(now, TimeDelta::milliseconds(1))
+    let issued_at = crate::timestamp::truncate_millis(now)
         .context("authorization time cannot be represented")?;
     Ok(Ok(OwnerAuthorization {
         principal_id: grant.principal_id.clone(),
@@ -286,8 +286,7 @@ pub(crate) fn one_run_authorization(
     not_after: DateTime<Utc>,
 ) -> Result<Option<OwnerAuthorization>> {
     let truncate = |at: DateTime<Utc>| {
-        chrono::DurationRound::duration_trunc(at, TimeDelta::milliseconds(1))
-            .context("authorization time cannot be represented")
+        crate::timestamp::truncate_millis(at).context("authorization time cannot be represented")
     };
     let issued_at = truncate(now)?;
     let valid_until = (issued_at + validity).min(truncate(not_after)?);

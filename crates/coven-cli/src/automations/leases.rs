@@ -71,7 +71,7 @@ pub(crate) fn classify_expiry(
     let parsed = (value.len() <= 64)
         .then_some(value)
         .and_then(|value| std::str::from_utf8(value).ok())
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .and_then(|value| crate::timestamp::parse_rfc3339(value).ok())
         .map(|value| value.with_timezone(&Utc));
     match parsed {
         Some(value) => (
@@ -299,7 +299,7 @@ pub(crate) fn read(
         ),
     };
     let after = current.map(|cursor| position(cursor, filter)).transpose()?;
-    let now = DateTime::parse_from_rfc3339(observed_at)
+    let now = crate::timestamp::parse_rfc3339(observed_at)
         .map_err(|_| ReadError::Store)?
         .with_timezone(&Utc);
     let transaction = conn.unchecked_transaction().map_err(|_| ReadError::Store)?;

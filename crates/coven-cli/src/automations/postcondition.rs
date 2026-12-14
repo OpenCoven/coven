@@ -352,7 +352,7 @@ pub(crate) fn check_run(
     let Some(Ok(started_at)) = started_at
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .map(DateTime::parse_from_rfc3339)
+        .map(crate::timestamp::parse_rfc3339)
     else {
         return unmet("the run's start time could not be read");
     };

@@ -611,11 +611,7 @@ fn mission_ending_with(fixture: &Fixture, stream: &[String]) -> (LiveSessionRunt
     let capture = capture_printing(fixture, stream);
     let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
         .with_scoped_harness(fixture.program.clone());
-    let now = chrono::DurationRound::duration_trunc(
-        chrono::Utc::now(),
-        chrono::TimeDelta::milliseconds(1),
-    )
-    .unwrap();
+    let now = crate::timestamp::truncate_millis(chrono::Utc::now()).unwrap();
     let head = fixture.home.head();
     let key = "adopt:mission:live";
     let answer = missions::execute_mission_submit(
@@ -632,7 +628,7 @@ fn mission_ending_with(fixture: &Fixture, stream: &[String]) -> (LiveSessionRunt
             "task": { "statement": "Summarize the notes.", "prompt": "Summarise the notes." },
             "limits": { "timeoutMinutes": 10 },
             "validUntil": (now + chrono::TimeDelta::minutes(10))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                .millis_z(),
         }),
         now,
     )
@@ -931,8 +927,7 @@ fn a_run_whose_authority_ends_while_it_runs_reads_nothing_and_never_succeeds() {
                 .unwrap();
         }),
         ("run timed out", |fixture| {
-            let past = (chrono::Utc::now() - chrono::TimeDelta::seconds(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let past = (chrono::Utc::now() - chrono::TimeDelta::seconds(1)).millis_z();
             fixture
                 .home
                 .conn

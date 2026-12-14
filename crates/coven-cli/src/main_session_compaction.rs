@@ -257,7 +257,7 @@ fn sql_tokens(tokens: u64) -> i64 {
 }
 
 fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(value)
+    Ok(crate::timestamp::parse_rfc3339(value)
         .with_context(|| format!("invalid main-session compaction timestamp {value}"))?
         .with_timezone(&Utc))
 }
@@ -1006,7 +1006,7 @@ mod tests {
     }
 
     fn at(minutes: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-18T12:00:00Z")
+        crate::timestamp::parse_rfc3339("2026-10-18T12:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
             + Duration::minutes(minutes)

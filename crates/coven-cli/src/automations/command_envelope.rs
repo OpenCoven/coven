@@ -389,7 +389,7 @@ fn stable_run_control(
         let first_committed_at = match first_committed_at {
             Ok(at)
                 if super::contract::types::Timestamp::new(at.clone()).is_ok()
-                    && chrono::DateTime::parse_from_rfc3339(&at).is_ok() =>
+                    && crate::timestamp::parse_rfc3339(&at).is_ok() =>
             {
                 at
             }
@@ -442,7 +442,7 @@ fn validate_cancellation_adoption(
         )
         .map_err(|error| format!("missing terminal cancellation adoption: {error}"))?;
     if super::contract::types::Timestamp::new(at.clone()).is_err()
-        || chrono::DateTime::parse_from_rfc3339(&at).is_err()
+        || crate::timestamp::parse_rfc3339(&at).is_err()
     {
         return Err("terminal cancellation adoption has an invalid timestamp".to_owned());
     }

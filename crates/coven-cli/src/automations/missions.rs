@@ -332,7 +332,7 @@ fn waiting_mission(conn: &Connection, mission_id: &str) -> Result<Option<Waiting
             occurrence_id,
             root_id,
             revision_id,
-            valid_until: DateTime::parse_from_rfc3339(&valid_until)
+            valid_until: crate::timestamp::parse_rfc3339(&valid_until)
                 .map_err(|error| {
                     format!("mission `{mission_id}` has an invalid validUntil: {error}")
                 })?
@@ -483,7 +483,7 @@ pub(crate) fn dispatch_grant(
         adoption_key,
         request_digest,
         submitted_at,
-        valid_until: DateTime::parse_from_rfc3339(&valid_until)
+        valid_until: crate::timestamp::parse_rfc3339(&valid_until)
             .context("the mission's validUntil is invalid")?
             .with_timezone(&Utc),
         familiar_root_id,
@@ -1078,7 +1078,7 @@ fn claim_in(
 ) -> Result<Result<Value, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
 
-    let Ok(valid_until) = DateTime::parse_from_rfc3339(request.valid_until.as_str()) else {
+    let Ok(valid_until) = crate::timestamp::parse_rfc3339(request.valid_until.as_str()) else {
         return refuse(
             ErrorCode::ValidationFailed,
             "validUntil is not an RFC 3339 instant".to_owned(),
@@ -1650,7 +1650,7 @@ fn cancellation(
 
 /// A timestamp the mission's records store.
 fn instant(text: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(text)
+    crate::timestamp::parse_rfc3339(text)
         .map(|instant| instant.with_timezone(&Utc))
         .map_err(|error| format!("a mission record holds an invalid timestamp: {error}"))
 }
@@ -3201,16 +3201,12 @@ mod tests {
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
 
-        use chrono::{DurationRound, TimeDelta};
-
         use super::*;
         use crate::automations::cancel_commands::execute_occurrence_cancel;
         use crate::automations::trusted_launch::test_support::{scope, Fixture, RecordingRuntime};
 
         fn real_now() -> DateTime<Utc> {
-            Utc::now()
-                .duration_trunc(TimeDelta::milliseconds(1))
-                .unwrap()
+            crate::timestamp::truncate_millis(Utc::now()).unwrap()
         }
 
         fn body(fixture: &Fixture, key: &str, at: DateTime<Utc>) -> Value {

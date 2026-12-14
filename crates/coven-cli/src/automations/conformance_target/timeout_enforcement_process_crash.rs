@@ -243,7 +243,7 @@ fn validate(case: &Case) -> Result<(), &'static str> {
 }
 
 fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
+    Ok(crate::timestamp::parse_rfc3339(BASE)
         .map_err(|_| FAILED)?
         .with_timezone(&Utc))
 }

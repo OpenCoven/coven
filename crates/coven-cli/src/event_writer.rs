@@ -1001,7 +1001,7 @@ fn record_exit(
                 "failed" => TerminalOutcome::Failed,
                 _ => TerminalOutcome::Ambiguous,
             };
-            let observed_at = chrono::DateTime::parse_from_rfc3339(created_at)
+            let observed_at = crate::timestamp::parse_rfc3339(created_at)
                 .map_or_else(|_| chrono::Utc::now(), |at| at.with_timezone(&chrono::Utc));
             crate::automations::terminal_observer::record(
                 conn,

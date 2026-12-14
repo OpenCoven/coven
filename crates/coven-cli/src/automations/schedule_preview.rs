@@ -122,7 +122,7 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 fn parse_time(value: &str, field: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(value)
+    crate::timestamp::parse_rfc3339(value)
         .map(|instant| instant.with_timezone(&Utc))
         .map_err(|_| format!("`{field}` must be an RFC 3339 timestamp"))
 }
@@ -325,7 +325,7 @@ fn routine_rows(
         .then(|| verified_revision(record, &definition).ok())
         .flatten()
         .zip(
-            DateTime::parse_from_rfc3339(created_at)
+            crate::timestamp::parse_rfc3339(created_at)
                 .ok()
                 .map(|created| created.with_timezone(&Utc)),
         );

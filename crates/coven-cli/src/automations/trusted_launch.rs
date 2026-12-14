@@ -340,7 +340,7 @@ pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use chrono::{DurationRound, TimeDelta, Utc};
+    use chrono::{TimeDelta, Utc};
     use serde_json::{json, Value};
 
     use crate::api::{NoopSessionRuntime, SessionLaunch, SessionRuntime};
@@ -448,9 +448,7 @@ pub(crate) mod test_support {
         /// daemon, as the scheduler does: a real `scheduled` occurrence.
         pub(crate) fn schedule(&self, id: &str) -> String {
             let conn = &self.home.conn;
-            let now = Utc::now()
-                .duration_trunc(TimeDelta::milliseconds(1))
-                .unwrap();
+            let now = crate::timestamp::truncate_millis(Utc::now()).unwrap();
             // The routine was created a moment ago, so no slot of its daily
             // schedule is due yet: date its revision two days back, as if it
             // had been active since, so the latest slot is.
@@ -517,9 +515,7 @@ pub(crate) mod test_support {
             &self,
             runtime: R,
         ) -> (crate::automations::runner::DispatchReport, R) {
-            let now = Utc::now()
-                .duration_trunc(TimeDelta::milliseconds(1))
-                .unwrap();
+            let now = crate::timestamp::truncate_millis(Utc::now()).unwrap();
             let report = crate::automations::runner::dispatch_claimed_occurrences_with_clock(
                 &self.home.conn,
                 &runtime,

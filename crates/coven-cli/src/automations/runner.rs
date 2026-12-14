@@ -120,7 +120,7 @@ pub(crate) fn recover_restart_containment(
     let now_iso = now.millis_z();
     let mut recovered = 0;
     for (session_id, created_at, occurrence_kind, lease_owner) in candidates {
-        let created_at = DateTime::parse_from_rfc3339(&created_at)
+        let created_at = crate::timestamp::parse_rfc3339(&created_at)
             .map_err(|error| {
                 format!(
                     "automation session `{session_id}` has invalid created_at during containment recovery: {error}"
@@ -530,7 +530,7 @@ fn persist_launch_with_clock(
                 |row| row.get(0),
             )
             .map_err(|error| format!("failed to read retry run timeout: {error}"))?;
-        let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+        let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
             .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
             .with_timezone(&Utc);
         if timeout_at <= now {
@@ -2993,7 +2993,7 @@ fn expired_waiting_retry_run(
     let Some((run_id, timeout_at)) = candidate else {
         return Ok(None);
     };
-    let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
         .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
         .with_timezone(&Utc);
     Ok((timeout_at <= now).then_some(run_id))
@@ -3119,7 +3119,7 @@ pub(crate) fn enforce_run_timeouts_with_observer(
         for row in mapped {
             let (run_id, occurrence_id, timeout_at) =
                 row.map_err(|error| format!("failed to read retry timeout row: {error}"))?;
-            let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+            let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
                 .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
                 .with_timezone(&Utc);
             if timeout_at <= now {
@@ -3165,7 +3165,7 @@ pub(crate) fn enforce_run_timeouts_with_observer(
         for row in mapped {
             let (run_id, session_id, timeout_at, automation_id) =
                 row.map_err(|error| format!("failed to read automation timeout row: {error}"))?;
-            let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+            let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
                 .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
                 .with_timezone(&Utc);
             if timeout_at <= now {
@@ -3225,7 +3225,7 @@ pub(crate) fn enforce_run_timeout(
     let Some((session_id, timeout_at, automation_id)) = candidate else {
         return Ok(None);
     };
-    let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
         .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
         .with_timezone(&Utc);
     if timeout_at > now {
@@ -3314,7 +3314,7 @@ fn parse_stop_fence_lease(
     let lease = std::str::from_utf8(lease).map_err(|_| {
         format!("run `{run_id}` has an unreadable stop lease: execution_expires_at is not UTF-8")
     })?;
-    DateTime::parse_from_rfc3339(lease)
+    crate::timestamp::parse_rfc3339(lease)
         .map(|expires_at| StopFenceLease {
             stored: lease.to_owned(),
             expires_at: expires_at.with_timezone(&Utc),
@@ -3832,7 +3832,7 @@ fn deadline_rule_reaches(
     fenced_session: &str,
     timeout_at: Option<&str>,
 ) -> Result<bool, String> {
-    if !timeout_at.is_some_and(|timeout_at| DateTime::parse_from_rfc3339(timeout_at).is_ok()) {
+    if !timeout_at.is_some_and(|timeout_at| crate::timestamp::parse_rfc3339(timeout_at).is_ok()) {
         return Ok(false);
     }
     conn.query_row(
@@ -4464,7 +4464,7 @@ pub(crate) fn settle_finished_runs_with(
         let deadline = timeout_at
             .as_deref()
             .map(|timeout_at| {
-                DateTime::parse_from_rfc3339(timeout_at)
+                crate::timestamp::parse_rfc3339(timeout_at)
                     .map(|timeout_at| timeout_at.with_timezone(&Utc))
                     .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))
             })
@@ -4512,10 +4512,10 @@ pub(crate) fn settle_finished_runs_with(
                 && match (timeout_at.as_deref(), terminal_at.as_deref()) {
                     (Some(timeout_at), Some(terminal_at)) => {
                         let timeout_at =
-                            DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
+                            crate::timestamp::parse_rfc3339(timeout_at).map_err(|error| {
                                 format!("run `{run_id}` has invalid timeout_at: {error}")
                             })?;
-                        let terminal_at = DateTime::parse_from_rfc3339(terminal_at).map_err(|error| {
+                        let terminal_at = crate::timestamp::parse_rfc3339(terminal_at).map_err(|error| {
                     format!("session for run `{run_id}` has invalid terminal timestamp: {error}")
                 })?;
                         terminal_at >= timeout_at
@@ -4583,7 +4583,7 @@ pub(crate) fn settle_finished_runs_with(
             let settled_at = attempt_settled_at.as_deref().ok_or_else(|| {
                 format!("ambiguous attempt for run `{run_id}` has no settlement timestamp")
             })?;
-            DateTime::parse_from_rfc3339(settled_at)
+            crate::timestamp::parse_rfc3339(settled_at)
                 .map_err(|error| {
                     format!("ambiguous attempt for run `{run_id}` has invalid settled_at: {error}")
                 })?
@@ -6968,7 +6968,7 @@ mod tests {
             .remove(0)
             .timeout_at
             .expect("running automation has a timeout");
-        DateTime::parse_from_rfc3339(&timeout_at)
+        crate::timestamp::parse_rfc3339(&timeout_at)
             .unwrap()
             .with_timezone(&Utc)
     }
@@ -11298,7 +11298,7 @@ mod tests {
         assert_eq!(attempts[0].1, "failed");
         assert_eq!(attempts[0].2.as_deref(), Some("runtime_unavailable"));
         assert_eq!(attempts[1].1, "adopted");
-        let retry_at = DateTime::parse_from_rfc3339(&attempts[1].3)
+        let retry_at = crate::timestamp::parse_rfc3339(&attempts[1].3)
             .unwrap()
             .with_timezone(&Utc);
         assert!(retry_at > now);
@@ -11495,7 +11495,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            DateTime::parse_from_rfc3339(&not_before)
+            crate::timestamp::parse_rfc3339(&not_before)
                 .unwrap()
                 .with_timezone(&Utc),
             failure_at + chrono::Duration::seconds(60)
@@ -12224,8 +12224,8 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let first_started = DateTime::parse_from_rfc3339(&started[0]).unwrap();
-        let second_started = DateTime::parse_from_rfc3339(&started[1]).unwrap();
+        let first_started = crate::timestamp::parse_rfc3339(&started[0]).unwrap();
+        let second_started = crate::timestamp::parse_rfc3339(&started[1]).unwrap();
         assert!(
             second_started - first_started >= chrono::Duration::milliseconds(20),
             "serial launches shared or truncated their dispatch timestamp: {started:?}"
@@ -13577,9 +13577,7 @@ mod tests {
             crate::automations::owner_grants::CommandAuthority::OwnerLocal,
         );
         assert!(status == 200 && response.accepted, "{response:?}");
-        let now =
-            chrono::DurationRound::duration_trunc(Utc::now(), chrono::TimeDelta::milliseconds(1))
-                .unwrap();
+        let now = crate::timestamp::truncate_millis(Utc::now()).unwrap();
         assert!(crate::automations::occurrences::insert_claimed_occurrence(
             &fixture.home.conn,
             "occurrence.plain-1",

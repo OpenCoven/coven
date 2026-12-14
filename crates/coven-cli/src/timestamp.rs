@@ -1,4 +1,4 @@
-//! The one place stored and wire RFC 3339 timestamps are printed (#1798).
+//! Stored and wire RFC 3339 timestamps and their precision rules (#1798).
 //!
 //! Timestamps are persisted and compared as strings, and SQLite reads them
 //! back with `strftime` and `julianday`, so every writer must keep producing
@@ -21,8 +21,39 @@
 //! `+00:00`, not `Z`. Those writers must not be "normalized" to `Z`: that
 //! would change stored values and digests.
 
-use chrono::{DateTime, SecondsFormat, TimeZone};
+use chrono::{DateTime, DurationRound, FixedOffset, SecondsFormat, TimeZone, Utc};
 use std::fmt::Display;
+
+/// Strict wire parser. Preserve the offset for consumers that compare the
+/// original local date or require a particular spelling of UTC. Derived
+/// fields historically use the more permissive FromStr grammar.
+pub(crate) fn parse_rfc3339(value: &str) -> Result<DateTime<FixedOffset>, chrono::ParseError> {
+    DateTime::parse_from_rfc3339(value)
+}
+
+/// Floor to stored precision before making an authority decision. Keep a
+/// failed conversion observable to callers that reject out-of-range values.
+pub(crate) fn truncate_millis(
+    value: DateTime<Utc>,
+) -> Result<DateTime<Utc>, chrono::RoundingError> {
+    value.duration_trunc(chrono::TimeDelta::milliseconds(1))
+}
+
+/// Adoption accepts only the four canonical UTC precisions, even when a
+/// different timestamp spelling would identify the same instant.
+pub(crate) fn is_canonical_utc(value: &str) -> bool {
+    parse_rfc3339(value).is_ok_and(|time| {
+        value.ends_with('Z')
+            && [
+                SecondsFormat::Secs,
+                SecondsFormat::Millis,
+                SecondsFormat::Micros,
+                SecondsFormat::Nanos,
+            ]
+            .iter()
+            .any(|precision| time.to_rfc3339_opts(*precision, true) == value)
+    })
+}
 
 /// Byte-stable RFC 3339 printers for every stored timestamp shape.
 pub(crate) trait Rfc3339 {
@@ -170,5 +201,107 @@ mod tests {
         assert_eq!(parse(&time.rfc3339_offset()), time);
         assert_eq!(parse(&time.millis_z()), at(123_000_000));
         assert_eq!(parse(&time.secs_z()), at(0));
+    }
+
+    #[test]
+    fn wire_parser_preserves_precision_offsets_and_leaps() {
+        for (input, expected) in [
+            ("0000-01-01T00:00:00Z", "0000-01-01T00:00:00Z"),
+            ("9999-12-31T23:59:59Z", "9999-12-31T23:59:59Z"),
+            (
+                "1970-01-01 05:30:00.1234567899+05:30",
+                "1970-01-01T00:00:00.123456789Z",
+            ),
+            ("1969-12-31t23:59:59.5z", "1969-12-31T23:59:59.500Z"),
+            ("1970-01-01T00:00:00-00:00", "1970-01-01T00:00:00Z"),
+            ("1970-01-01T00:00:00+23:59", "1969-12-31T00:01:00Z"),
+            ("1970-01-01T00:00:00−01:00", "1970-01-01T01:00:00Z"),
+            ("2017-01-01T00:59:60.12+01:00", "2016-12-31T23:59:60.120Z"),
+        ] {
+            let parsed = super::parse_rfc3339(input).unwrap();
+            assert_eq!(parsed.with_timezone(&Utc).auto_z(), expected, "{input}");
+        }
+        for bad in [
+            "2026-01-01T01:02Z",
+            "20260101T010203Z",
+            "2026-01-01T01:02:03",
+            "2026-01-01T01:02:03+00",
+            "2026-01-01T01:02:03+0000",
+            "2026-01-01T01:02:03+24:00",
+            "2026-01-01T01:02:03+00:60",
+            "2026-01-01T01:02:03,1Z",
+            "2026-01-01T01:02:03.Z",
+            "2026-01-01T01:02:03Z[UTC]",
+            "+002026-01-01T01:02:03Z",
+            "2026-02-29T12:00:00Z",
+            "2026-01-01T01:02:61Z",
+            "2026-01-01T24:00:00Z",
+            " 2026-01-01T01:02:03Z",
+            "2026-01-01T01:02:03Z ",
+        ] {
+            assert!(super::parse_rfc3339(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stored_milliseconds_floor_before_epoch_and_keep_the_range_check() {
+        let utc = |s| super::parse_rfc3339(s).unwrap().with_timezone(&Utc);
+        let before = utc("1969-12-31T23:59:59.999999999Z");
+        let truncated = super::truncate_millis(before).unwrap();
+        assert_eq!(truncated.auto_z(), "1969-12-31T23:59:59.999Z");
+        assert_eq!(truncated.timestamp_millis(), -1);
+        assert_eq!(
+            super::truncate_millis(utc("1970-01-01T00:00:00.000999Z"))
+                .unwrap()
+                .timestamp_millis(),
+            0
+        );
+        assert!(super::truncate_millis(utc("2262-04-11T23:47:16.854775807Z")).is_ok());
+        assert!(super::truncate_millis(utc("2262-04-11T23:47:16.854775808Z")).is_err());
+        assert!(super::truncate_millis(utc("1677-09-21T00:12:43.145224191Z")).is_err());
+    }
+
+    #[test]
+    fn only_canonical_precisions_are_adopted() {
+        for suffix in ["Z", ".000Z", ".000000Z", ".000000000Z"] {
+            assert!(super::is_canonical_utc(&format!(
+                "2000-02-29T12:34:56{suffix}"
+            )));
+        }
+        for suffix in ["z", ".0Z", ".0000Z", ".0000000000Z", "+00:00"] {
+            assert!(!super::is_canonical_utc(&format!(
+                "2000-02-29T12:34:56{suffix}"
+            )));
+        }
+    }
+
+    #[test]
+    fn stored_mobile_status_and_canonical_digest_survive_sqlite() {
+        use crate::automations::contract::canonical_json::{canonicalize, sha256_digest};
+        use crate::mobile_memory::enrollment::IntroductionStatus;
+
+        // A previously serialized status has three fractional digits, even
+        // for an exact half second. A shorter spelling changes its digest.
+        const RECORD: &str = r#"{"id":"00000000-0000-4000-8000-000000000001","state":"expired","expiresAt":"2026-01-02T00:00:00.500Z","deviceId":null,"approvalsReceived":0,"approvalsRequired":1,"attestation":"unattested_device"}"#;
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE saved (record TEXT, expires_at TEXT);")
+            .unwrap();
+        db.execute(
+            "INSERT INTO saved VALUES (?1, json_extract(?1, '$.expiresAt'))",
+            [RECORD],
+        )
+        .unwrap();
+        let stored: String = db.query_row(
+            "SELECT record FROM saved WHERE expires_at > ?1 AND julianday(expires_at) = julianday(?2) AND strftime('%f', expires_at) = '00.500'",
+            [super::parse_rfc3339("2026-01-02T00:00:00Z").unwrap().millis_z(), "2026-01-01T19:00:00.500-05:00".to_owned()],
+            |row| row.get(0)
+        ).unwrap();
+        let status: IntroductionStatus = serde_json::from_str(&stored).unwrap();
+        assert_eq!(serde_json::to_string(&status).unwrap(), RECORD);
+        assert_eq!(canonicalize(&status).unwrap(), br#"{"approvalsReceived":0,"approvalsRequired":1,"attestation":"unattested_device","deviceId":null,"expiresAt":"2026-01-02T00:00:00.500Z","id":"00000000-0000-4000-8000-000000000001","state":"expired"}"#);
+        assert_eq!(
+            sha256_digest(&status).unwrap(),
+            "e0fa857acd02566cfaa2f2350bddbdb949939c7aaa17da3a3d88f801c1bf275e"
+        );
     }
 }

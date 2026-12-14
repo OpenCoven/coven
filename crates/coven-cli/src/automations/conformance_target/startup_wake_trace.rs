@@ -341,7 +341,7 @@ mod tests {
         }
         impl AutomationClock for ControlledClock {
             fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
-                chrono::DateTime::parse_from_rfc3339("2099-09-03T12:00:00Z")
+                crate::timestamp::parse_rfc3339("2099-09-03T12:00:00Z")
                     .unwrap()
                     .with_timezone(&chrono::Utc)
             }

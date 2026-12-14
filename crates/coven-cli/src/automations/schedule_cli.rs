@@ -147,7 +147,7 @@ struct RowDto {
 }
 
 fn instant(text: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(text)
+    crate::timestamp::parse_rfc3339(text)
         .ok()
         .map(|instant| instant.with_timezone(&Utc))
 }
@@ -190,7 +190,10 @@ fn project(response: &Value, request: &Value) -> Result<PreviewDto> {
         );
         let slot = row.slot.as_deref().map(instant);
         let in_window = matches!(slot, Some(Some(slot)) if slot >= from && slot < to);
-        let local = row.local_slot.as_deref().map(DateTime::parse_from_rfc3339);
+        let local = row
+            .local_slot
+            .as_deref()
+            .map(crate::timestamp::parse_rfc3339);
         let fenced = row.disposition == Disposition::AlreadyPlanned;
         if !valid_id(&row.automation_id)
             || only.is_some_and(|id| id != row.automation_id)

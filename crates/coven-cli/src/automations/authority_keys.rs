@@ -684,10 +684,7 @@ fn public_key_der_hex(key_pair: &Ed25519KeyPair) -> String {
 /// precision first, so returned records equal the persisted ones and window
 /// comparisons agree with the stored `CHECK`.
 fn persisted(value: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    use chrono::DurationRound;
-    value
-        .duration_trunc(chrono::TimeDelta::milliseconds(1))
-        .context("authority key time cannot be stored")
+    crate::timestamp::truncate_millis(value).context("authority key time cannot be stored")
 }
 
 fn timestamp(value: DateTime<Utc>) -> String {
@@ -695,7 +692,7 @@ fn timestamp(value: DateTime<Utc>) -> String {
 }
 
 fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(value)
+    Ok(crate::timestamp::parse_rfc3339(value)
         .with_context(|| format!("authority key timestamp `{value}` is invalid"))?
         .with_timezone(&Utc))
 }

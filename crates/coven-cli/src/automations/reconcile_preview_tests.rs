@@ -160,7 +160,7 @@ fn fixture(shape: Shape) -> (tempfile::TempDir, Connection, String, DateTime<Utc
                             |row| row.get(0),
                         )
                         .unwrap();
-                    DateTime::parse_from_rfc3339(&expires).unwrap().to_utc()
+                    crate::timestamp::parse_rfc3339(&expires).unwrap().to_utc()
                         + chrono::TimeDelta::seconds(1)
                 }
                 _ => at,

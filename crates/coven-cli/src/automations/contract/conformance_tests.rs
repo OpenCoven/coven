@@ -38,7 +38,7 @@ const KEY_ID: &str = "fixture-release-key";
 type MutationCase = (&'static str, fn(&mut Value), ConformanceResultError);
 
 fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-09-10T13:00:00.000Z")
+    crate::timestamp::parse_rfc3339("2026-09-10T13:00:00.000Z")
         .expect("fixed test timestamp")
         .with_timezone(&Utc)
 }

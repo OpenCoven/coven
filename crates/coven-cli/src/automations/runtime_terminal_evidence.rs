@@ -596,7 +596,7 @@ fn exact_stored_match(
         && stored.evidence_digest == evidence.integrity.value.as_str()
         && stored.classification == classification.as_str()
         && stored.produced_at == evidence.produced_at.as_str()
-        && chrono::DateTime::parse_from_rfc3339(&stored.received_at).is_ok()
+        && crate::timestamp::parse_rfc3339(&stored.received_at).is_ok()
         && stored.canonical_json == canonical
 }
 
@@ -2252,10 +2252,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        chrono::DateTime::parse_from_rfc3339(&received_at).unwrap();
+        crate::timestamp::parse_rfc3339(&received_at).unwrap();
         assert!(
             chrono::Utc.with_ymd_and_hms(2026, 9, 3, 12, 30, 0).unwrap()
-                <= chrono::DateTime::parse_from_rfc3339(&received_at)
+                <= crate::timestamp::parse_rfc3339(&received_at)
                     .unwrap()
                     .with_timezone(&chrono::Utc)
         );

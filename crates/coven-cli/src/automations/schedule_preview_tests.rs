@@ -12,7 +12,7 @@ use crate::automations::occurrences::{
 use crate::automations::store::insert_definition_at;
 
 fn at(text: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(text)
+    crate::timestamp::parse_rfc3339(text)
         .unwrap()
         .with_timezone(&Utc)
 }
@@ -176,9 +176,9 @@ fn slot_advance_preview_equals_the_occurrences_planning_creates_pass_by_pass() {
             &conn,
             &request(
                 None,
-                &from.to_rfc3339(),
-                &to.to_rfc3339(),
-                &from.to_rfc3339(),
+                &from.rfc3339_offset(),
+                &to.rfc3339_offset(),
+                &from.rfc3339_offset(),
             ),
             from,
         );
@@ -212,7 +212,12 @@ fn late_pass_preview_equals_the_one_occurrence_a_single_pass_creates() {
         // The daemon's clock is at `from`; the next pass happens at `to`.
         let preview = found(
             &conn,
-            &request(None, &from.to_rfc3339(), &to.to_rfc3339(), &to.to_rfc3339()),
+            &request(
+                None,
+                &from.rfc3339_offset(),
+                &to.rfc3339_offset(),
+                &to.rfc3339_offset(),
+            ),
             from,
         );
         let would_plan = slots_with(&preview, Disposition::WouldPlan);
@@ -799,8 +804,8 @@ fn the_control_action_answers_with_the_preview_and_typed_refusals() {
     let now = Utc::now();
     let (status, response) = route(json!({
         "action": ACTION,
-        "from": now.to_rfc3339(),
-        "to": (now + Duration::days(3)).to_rfc3339(),
+        "from": now.rfc3339_offset(),
+        "to": (now + Duration::days(3)).rfc3339_offset(),
         "id": "routine",
     }));
     assert_eq!(status, 200, "{response}");
@@ -821,8 +826,8 @@ fn the_control_action_answers_with_the_preview_and_typed_refusals() {
 
     let window = json!({
         "action": ACTION,
-        "from": now.to_rfc3339(),
-        "to": (now + Duration::days(1)).to_rfc3339(),
+        "from": now.rfc3339_offset(),
+        "to": (now + Duration::days(1)).rfc3339_offset(),
         "id": "missing",
     });
     let (status, response) = route(window);

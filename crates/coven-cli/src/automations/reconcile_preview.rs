@@ -353,7 +353,7 @@ fn findings(
 
 /// Whether `now` is still before the stored instant `at`.
 fn before(at: &str, now: DateTime<Utc>) -> Result<bool, String> {
-    DateTime::parse_from_rfc3339(at)
+    crate::timestamp::parse_rfc3339(at)
         .map(|at| now < at)
         .map_err(|error| format!("a stored instant is invalid: {error}"))
 }

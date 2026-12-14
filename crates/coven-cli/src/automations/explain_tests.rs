@@ -242,7 +242,7 @@ fn planning_at_each_reported_slot_schedules_exactly_the_explained_routines() {
     // `active_definition_ids` admits routines whose revision metadata
     // planning then rejects, so only a planning pass is compared.
     // The production planning page, run at the reported slot.
-    let at = DateTime::parse_from_rfc3339(&slots[0].1).unwrap();
+    let at = crate::timestamp::parse_rfc3339(&slots[0].1).unwrap();
     crate::automations::occurrences::tick_planning(&conn, at.with_timezone(&Utc)).unwrap();
     let mut statement = conn
         .prepare(

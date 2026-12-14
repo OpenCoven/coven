@@ -837,7 +837,7 @@ fn plan_in(
                     )
                     .map_err(|error| format!("failed to read cancellation deadline: {error}"))?;
                 let expired = timeout_at
-                    .map(|value| DateTime::parse_from_rfc3339(&value))
+                    .map(|value| crate::timestamp::parse_rfc3339(&value))
                     .transpose()
                     .map_err(|error| format!("invalid cancellation deadline: {error}"))?
                     .is_some_and(|deadline| deadline <= now);
@@ -925,7 +925,7 @@ fn plan_in(
                 )
                 .map_err(|error| format!("failed to read held cancellation deadline: {error}"))?;
             let deadline_open = timeout_at
-                .map(|value| DateTime::parse_from_rfc3339(&value))
+                .map(|value| crate::timestamp::parse_rfc3339(&value))
                 .transpose()
                 .map_err(|error| format!("invalid held cancellation deadline: {error}"))?
                 .is_some_and(|deadline| deadline > now);
@@ -1906,7 +1906,7 @@ mod tests {
             )
             .unwrap();
             let waiting = format!("attempt-{run_id}-2");
-            let deadline = DateTime::parse_from_rfc3339(&state(
+            let deadline = crate::timestamp::parse_rfc3339(&state(
                 &conn,
                 "SELECT timeout_at FROM automation_runs WHERE id = ?1",
                 run_id,

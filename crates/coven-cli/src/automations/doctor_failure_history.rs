@@ -34,7 +34,7 @@ fn text(bytes: Option<Vec<u8>>, maximum: usize) -> Option<String> {
 }
 
 fn instant(bytes: Option<Vec<u8>>) -> Option<DateTime<FixedOffset>> {
-    let value = DateTime::parse_from_rfc3339(&text(bytes, 64)?).ok()?;
+    let value = crate::timestamp::parse_rfc3339(&text(bytes, 64)?).ok()?;
     u64::try_from(value.timestamp_millis())
         .ok()
         .filter(|value| *value <= MAX_SAFE)?;

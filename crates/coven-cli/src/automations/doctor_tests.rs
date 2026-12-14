@@ -108,7 +108,7 @@ fn report_rejects_a_non_boolean_leader_presence() {
 fn last_successful_pass_survives_a_later_failed_pass() {
     use crate::automations::diagnostics::{record_scheduler_pass, SchedulerPassRecord};
     let (root, conn) = fixture();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
     let leadership =
@@ -314,7 +314,7 @@ fn stale_scheduler_cannot_overwrite_success_history() {
 #[test]
 fn malformed_success_metadata_preserves_independent_observations() {
     let (root, conn) = fixture();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
     let leadership =
@@ -449,7 +449,7 @@ fn retry_exhaustion_summary_counts_histories_and_preserves_private_details() {
 #[test]
 fn pass_start_lag_uses_instants_and_isolates_invalid_timestamps() {
     let (root, conn) = fixture();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
     let observed_at = now + chrono::Duration::seconds(2);
@@ -557,7 +557,7 @@ fn pass_start_lag_uses_instants_and_isolates_invalid_timestamps() {
 #[test]
 fn due_planned_count_includes_unclaimable_history_but_excludes_future_and_claimed() {
     let (_root, conn) = fixture();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
         .unwrap()
         .with_timezone(&Utc);
     for (id, automation, at, state) in [
@@ -625,7 +625,7 @@ fn invalid_eligible_timestamp_preserves_independent_report_categories() {
         ["2026-10-18T00:00:01.000Z\0PRIVATE-DOCTOR-SCHEDULE"],
     )
     .unwrap();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
         .unwrap()
         .with_timezone(&Utc);
     let before = conn.total_changes();
@@ -660,7 +660,7 @@ fn invalid_eligible_timestamp_preserves_independent_report_categories() {
 #[test]
 fn lease_expiry_summary_partitions_exact_deadline_offsets_and_invalid_metadata() {
     let (_root, conn) = fixture();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
         .unwrap()
         .with_timezone(&Utc);
     for (id, state, expiry) in [
@@ -775,7 +775,7 @@ fn recorded_fence_counts_mismatches_without_granting_authority_or_hiding_unknown
             .unwrap();
         }
     }
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
         .unwrap()
         .with_timezone(&Utc);
     let before = conn.total_changes();
@@ -2218,7 +2218,7 @@ fn missing_claim_generation_keeps_recorded_leadership_and_lease_evidence() {
     conn.execute_batch("DROP TABLE main.automation_occurrences;
         CREATE TABLE main.automation_occurrences(id TEXT,automation_id TEXT,state TEXT,scheduled_for TEXT,lease_owner TEXT,lease_expires_at TEXT);
         INSERT INTO main.automation_occurrences VALUES('one','one','claimed','2026-10-18T00:00:00.000Z','daemon','2026-10-18T00:00:30.000Z');").unwrap();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
         .unwrap()
         .with_timezone(&Utc);
     let before = conn.total_changes();
@@ -2552,7 +2552,7 @@ fn eligibility_prerequisites_preserve_independent_queue_and_lease_observations()
             }
             conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
             let before = conn.total_changes();
-            let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+            let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
                 .unwrap()
                 .with_timezone(&Utc);
             let report = inspect(&conn, now).unwrap_or_else(|error| {
@@ -2658,7 +2658,7 @@ fn eligibility_uses_main_for_every_transitive_relation() {
             _ => unreachable!(),
         }
         let before = conn.total_changes();
-        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
             .unwrap()
             .with_timezone(&Utc);
         let report = inspect(&conn, now).unwrap_or_else(|error| panic!("{table}: {error}"));
@@ -2716,7 +2716,7 @@ fn missing_schedule_keeps_queue_states_and_independent_lease_evidence() {
                 ALTER TABLE temp.automation_occurrences ADD COLUMN scheduled_for TEXT;
                 UPDATE temp.automation_occurrences SET scheduled_for='2026-10-18T00:00:00.000Z';").unwrap();
         }
-        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
             .unwrap()
             .with_timezone(&Utc);
         let before = conn.total_changes();
@@ -3183,7 +3183,7 @@ fn lease_prerequisites_preserve_independent_expiry_state_and_authority_evidence(
                         CREATE TEMP TABLE automation_scheduler_authority(id INTEGER,generation INTEGER,owner_id TEXT);
                         INSERT INTO temp.automation_scheduler_authority VALUES(1,999,'PRIVATE_SHADOW_OWNER');").unwrap();
                 }
-                let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02.000Z")
+                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
                     .unwrap()
                     .with_timezone(&Utc);
                 let before = conn.total_changes();
@@ -3402,7 +3402,7 @@ fn eligibility_read_budget_preserves_independent_counts_without_materializing_in
             }
             conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
             let before = conn.total_changes();
-            let now = DateTime::parse_from_rfc3339("2026-10-18T00:01:00Z")
+            let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
                 .unwrap()
                 .with_timezone(&Utc);
             let report = inspect(&conn, now)
@@ -3586,7 +3586,7 @@ fn malformed_active_definitions_cannot_be_reported_as_an_empty_or_partial_eligib
                         DELETE FROM temp.automation_retry_state;").unwrap();
                     }
                     let before = conn.total_changes();
-                    let now = DateTime::parse_from_rfc3339("2026-10-18T00:01:00Z")
+                    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
                         .unwrap()
                         .with_timezone(&Utc);
                     let report = inspect(&conn, now)
@@ -3675,7 +3675,7 @@ fn invalid_occurrence_states_cannot_be_reported_as_empty_or_partial_queue_counts
                 }
                 conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
                 let before = conn.total_changes();
-                let now = DateTime::parse_from_rfc3339("2026-10-18T00:01:00Z")
+                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
                     .unwrap()
                     .with_timezone(&Utc);
                 let report = inspect(&conn, now)
@@ -3757,7 +3757,7 @@ fn all_canonical_occurrence_states_remain_readable_despite_invalid_temp_shadows(
     )
     .unwrap();
     let before = conn.total_changes();
-    let now = DateTime::parse_from_rfc3339("2026-10-18T00:01:00Z")
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
         .unwrap()
         .with_timezone(&Utc);
     let report = inspect(&conn, now).unwrap();
@@ -3818,7 +3818,7 @@ fn checkpoint_expiry_observations_are_bounded_private_partitioned_and_read_only(
             INSERT INTO temp.automation_event_checkpoints VALUES('PRIVATE_SHADOW','2099-01-01T00:00:00Z');").unwrap();
         }
         let before = conn.total_changes();
-        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02Z")
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z")
             .unwrap()
             .with_timezone(&Utc);
         let report = inspect(&conn, now).unwrap();
@@ -3905,7 +3905,7 @@ fn checkpoint_sources_compose_with_each_missing_event_relation_without_inventing
                     INSERT INTO temp.automation_event_checkpoints VALUES('PRIVATE_SHADOW','2099-01-01T00:00:00Z');").unwrap();
                 }
                 let before = conn.total_changes();
-                let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02Z")
+                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z")
                     .unwrap()
                     .with_timezone(&Utc);
                 let report = inspect(&conn, now).unwrap();
@@ -4025,7 +4025,7 @@ fn checkpoint_retention_observations_follow_canonical_cursor_boundaries_privatel
             CREATE TEMP TABLE automation_event_checkpoints AS SELECT * FROM main.automation_event_checkpoints WHERE 0;").unwrap();
         }
         let before = conn.total_changes();
-        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:02Z")
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z")
             .unwrap()
             .with_timezone(&Utc);
         let report = inspect(&conn, now).unwrap();
