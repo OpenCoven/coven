@@ -3589,7 +3589,7 @@ pub fn ingest_external_transcript(
 
     if truncated {
         eprintln!(
-            "warning: ingest_external_transcript: session {session_id} transcript truncated at \
+            "warning: ingest_external_transcript: transcript truncated at \
              {TRANSCRIPT_INGEST_LINE_LIMIT} lines / {TRANSCRIPT_INGEST_BYTE_LIMIT} bytes \
              ({count} chunks indexed)"
         );
