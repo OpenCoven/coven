@@ -21,6 +21,9 @@
 //! `+00:00`, not `Z`. Those writers must not be "normalized" to `Z`: that
 //! would change stored values and digests.
 
+mod instant;
+pub use instant::UtcTime;
+
 use chrono::{DateTime, DurationRound, FixedOffset, SecondsFormat, TimeZone, Utc};
 use std::fmt::Display;
 

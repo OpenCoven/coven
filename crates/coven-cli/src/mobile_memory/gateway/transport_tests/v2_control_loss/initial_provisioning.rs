@@ -306,7 +306,7 @@ fn unacknowledged_initial_generation_burns_on_authority_change_and_stale_deliver
         let lost_ack = request(&f, &ack_body(&first_ack));
         let id = f.pairing.device_id;
         let current = f.state.registry.authorization_record(id).unwrap().unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let grant = current
             .grant
             .reissue(
@@ -315,7 +315,7 @@ fn unacknowledged_initial_generation_burns_on_authority_change_and_stale_deliver
                 current.grant.restrictions.clone(),
                 current.grant.minimum_assurance,
                 now,
-                now + chrono::Duration::days(30),
+                now + jiff::SignedDuration::from_hours(30 * 24),
             )
             .unwrap();
         let grant_id = grant.id.to_string();

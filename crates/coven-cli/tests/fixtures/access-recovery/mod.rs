@@ -30,7 +30,7 @@ fn policy() -> IntroductionPolicy {
 
 struct Fixture {
     home: tempfile::TempDir,
-    now: DateTime<Utc>,
+    now: UtcTime,
     root: SigningKey,
     destination: SigningKey,
     authority: AccessRecoveryAuthority,
@@ -39,7 +39,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let root = SigningKey::from_slice(&[11; 32]).unwrap();
         let store = OwnerPolicyStore::open(home.path(), AUDIENCE).unwrap();
         let proposal = PolicyProposal {
@@ -48,7 +48,7 @@ impl Fixture {
             policy: policy(),
             nonce: [4; 32],
             issued_at: now,
-            expires_at: now + chrono::Duration::seconds(60),
+            expires_at: now + jiff::SignedDuration::from_secs(60),
         };
         let action = store.install_action(&public(&root), &proposal).unwrap();
         store
@@ -85,7 +85,7 @@ impl Fixture {
             self.now,
         )
         .unwrap();
-        grant.expires_at = Some(self.now + chrono::Duration::hours(1));
+        grant.expires_at = Some(self.now + jiff::SignedDuration::from_hours(1));
         AccessRecoveryRequest {
             version: 1,
             audience: AUDIENCE,
@@ -98,7 +98,7 @@ impl Fixture {
             grant,
             nonce: [9; 32],
             issued_at: self.now,
-            expires_at: self.now + chrono::Duration::seconds(120),
+            expires_at: self.now + jiff::SignedDuration::from_secs(120),
         }
     }
 
@@ -264,7 +264,7 @@ fn tampered_expired_or_out_of_policy_recoveries_fail_closed() {
         .is_err());
 
     let mut long = fixture.request();
-    long.grant.expires_at = Some(fixture.now + chrono::Duration::days(2));
+    long.grant.expires_at = Some(fixture.now + jiff::SignedDuration::from_hours(2 * 24));
     let (d, r) = fixture.signatures(&long, &fixture.root);
     assert!(fixture
         .authority
@@ -296,7 +296,7 @@ fn a_policy_change_retires_an_unused_root_signature() {
         policy: tighter,
         nonce: [5; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let action = store.replace_action(&proposal).unwrap();
     store

@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -75,7 +75,7 @@ impl IntroductionState {
 pub struct IntroductionStatus {
     pub id: Uuid,
     pub state: IntroductionState,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
     pub device_id: Option<Uuid>,
     pub approvals_received: usize,
     pub approvals_required: usize,
@@ -108,8 +108,8 @@ pub struct MobileIntroductionApproval {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MobileStepUpProof {
     pub challenge: String,
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
     pub requested_assurance: RequestedAssurance,
     pub signature: String,
 }
@@ -233,7 +233,7 @@ impl IntroductionLedger {
     pub(super) fn admit(
         &self,
         envelope: IntroductionEnvelope,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IntroductionStatus> {
         let authority = self.authority()?;
         authority.admit_transcript(&envelope.request, &envelope.destination_signature, now)?;
@@ -296,7 +296,7 @@ impl IntroductionLedger {
         Ok(status)
     }
 
-    pub(super) fn status(&self, id: Uuid, now: DateTime<Utc>) -> Result<IntroductionStatus> {
+    pub(super) fn status(&self, id: Uuid, now: UtcTime) -> Result<IntroductionStatus> {
         let mut entries = self.entries()?;
         expire(&mut entries, now);
         Ok(entries
@@ -305,7 +305,7 @@ impl IntroductionLedger {
             .status(id))
     }
 
-    pub(super) fn cancel(&self, id: Uuid, now: DateTime<Utc>) -> Result<IntroductionStatus> {
+    pub(super) fn cancel(&self, id: Uuid, now: UtcTime) -> Result<IntroductionStatus> {
         let mut entries = self.entries()?;
         expire(&mut entries, now);
         let entry = entries.get_mut(&id).context("introduction not found")?;
@@ -319,7 +319,7 @@ impl IntroductionLedger {
     pub(super) fn pending_for(
         &self,
         introducer: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<Vec<PendingIntroductionView>> {
         let mut entries = self.entries()?;
         expire(&mut entries, now);
@@ -356,7 +356,7 @@ impl IntroductionLedger {
         id: Uuid,
         introducer: Uuid,
         approval: MobileIntroductionApproval,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IntroductionStatus> {
         let mut entries = self.entries()?;
         expire(&mut entries, now);
@@ -450,7 +450,7 @@ impl IntroductionLedger {
     }
 }
 
-fn expire(entries: &mut HashMap<Uuid, TrackedIntroduction>, now: DateTime<Utc>) {
+fn expire(entries: &mut HashMap<Uuid, TrackedIntroduction>, now: UtcTime) {
     for entry in entries.values_mut() {
         if entry.state == IntroductionState::AwaitingApproval
             && now >= entry.envelope.request.expires_at()
@@ -640,7 +640,7 @@ pub fn run_introduce(_envelope_path: &Path, _assume_yes: bool) -> Result<()> {
     bail!("trusted-device introduction requires the Unix owner socket")
 }
 
-fn timestamp(value: DateTime<Utc>) -> String {
+fn timestamp(value: UtcTime) -> String {
     value.millis_z()
 }
 

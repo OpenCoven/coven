@@ -87,7 +87,7 @@ fn install(fixture: &Threshold) -> SigningKey {
         policy: fixture.policy.clone(),
         nonce: [4; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let action = store.install_action(&public(&root), &proposal).unwrap();
     store
@@ -116,7 +116,7 @@ fn registration(fixture: &Threshold, authenticator: &Authenticator) -> PasskeyRe
         ),
         nonce: [33; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(120),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(120),
     }
 }
 
@@ -177,7 +177,7 @@ fn returning_to_an_old_root_does_not_resurrect_its_retired_passkey() {
             policy: head.policy,
             nonce: [nonce; 32],
             issued_at: fixture.now,
-            expires_at: fixture.now + chrono::Duration::seconds(60),
+            expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
         let bytes = policy
             .rotation_action(&public(next), &proposal)
@@ -763,7 +763,7 @@ fn a_zero_counter_passkey_still_requires_a_device_and_cannot_replay_a_consumed_n
         fixture.now,
     )
     .unwrap();
-    replay.grant.expires_at = Some(fixture.now + chrono::Duration::hours(1));
+    replay.grant.expires_at = Some(fixture.now + jiff::SignedDuration::from_hours(1));
     let signature = sign(&destination, &replay.possession_bytes().unwrap());
     let device = fixture.genuine(&authority, &replay, 0);
     let assertion = authenticator.get(&action_challenge(&replay.action().unwrap()).unwrap());
@@ -819,7 +819,7 @@ fn rotating_the_owner_root_retires_passkey_registrations() {
         policy: head.policy,
         nonce: [34; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let bytes = store
         .rotation_action(&public(&new_root), &proposal)
@@ -891,7 +891,7 @@ fn policy_replacement_keeps_a_factor_but_reinstallation_retires_it() {
         policy: tightened,
         nonce: [93; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let action = policy.replace_action(&proposal).unwrap();
     policy
@@ -920,7 +920,7 @@ fn policy_replacement_keeps_a_factor_but_reinstallation_retires_it() {
         policy: fixture.policy.clone(),
         nonce: [94; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let action = policy.install_action(&public(&root), &proposal).unwrap();
     policy

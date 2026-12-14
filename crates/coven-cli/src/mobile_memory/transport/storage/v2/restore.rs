@@ -183,7 +183,7 @@ pub(crate) fn check_application(
             let host = VerifyingKey::from_sec1_bytes(&generation.material.host_key)?;
             check_installed_host(home, &host)?;
             let material = snapshot(generation, &host)?;
-            authority::check_current(registry, &material.material.pairing, true, Utc::now())?;
+            authority::check_current(registry, &material.material.pairing, true, UtcTime::now())?;
         }
     }
     Ok(())

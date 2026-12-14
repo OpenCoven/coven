@@ -389,7 +389,7 @@ fn new_generation(
         registry,
         &snapshot(&value, host.verifying_key())?.material.pairing,
         true,
-        Utc::now(),
+        UtcTime::now(),
     )?;
     Ok(value)
 }
@@ -432,7 +432,7 @@ fn prepare_current_pending(
                 registry,
                 &snapshot(pending, host.verifying_key())?.material.pairing,
                 true,
-                Utc::now(),
+                UtcTime::now(),
             );
         }
         let burned = pending.generation;
@@ -477,7 +477,7 @@ pub fn prepare_direct(
             .as_ref()
             .context("missing pending handover")?;
         let material = snapshot(pending, host.verifying_key())?;
-        authority::check_current(registry, &material.material.pairing, true, Utc::now())?;
+        authority::check_current(registry, &material.material.pairing, true, UtcTime::now())?;
         restore::check_handover(
             home,
             id,
@@ -515,7 +515,7 @@ pub fn acknowledge_direct(
             registry,
             &snapshot(generation, host.verifying_key())?.material.pairing,
             true,
-            Utc::now(),
+            UtcTime::now(),
         )?;
         let target_generation = generation.generation;
         let target_epoch = generation.material.revocation_epoch;
@@ -552,7 +552,7 @@ pub fn load(
         registry,
         &value.material.pairing,
         is_direct(transport),
-        Utc::now(),
+        UtcTime::now(),
     )?;
     Ok(Some(value))
 }
@@ -581,7 +581,7 @@ pub fn refresh_proof(
             pairing_matches(&current.material.pairing, pairing),
             "routing pairing changed"
         );
-        authority::check_current(registry, pairing, is_direct(transport), Utc::now())?;
+        authority::check_current(registry, pairing, is_direct(transport), UtcTime::now())?;
         ensure!(
             current.generation == hint.generation,
             "routing generation changed"
@@ -606,7 +606,7 @@ pub fn check_channel(
     restore::check_application(home, registry, pairing.device_id)?;
     registry.ensure_running()?;
     check_installed_host(home, &pairing.host_key)?;
-    authority::check_current(registry, pairing, is_direct(transport), Utc::now())?;
+    authority::check_current(registry, pairing, is_direct(transport), UtcTime::now())?;
     let stored = read(
         &home
             .join("mobile")
@@ -715,7 +715,7 @@ fn consume_inner(
             registry,
             &current.material.pairing,
             is_direct(transport),
-            Utc::now(),
+            UtcTime::now(),
         )?;
         ensure!(
             std::time::Instant::now() < deadline,
@@ -746,7 +746,7 @@ pub fn resync_direct(
         check_installed_host(home, host.verifying_key())?;
         let mut stored = read(path, id)?.context("routing material unavailable")?;
         let current = snapshot(active(&stored)?, host.verifying_key())?;
-        authority::check_current(registry, &current.material.pairing, true, Utc::now())?;
+        authority::check_current(registry, &current.material.pairing, true, UtcTime::now())?;
         ensure!(
             generation == current.generation,
             "routing generation changed"
@@ -828,7 +828,7 @@ pub fn recover_direct(
             registry,
             &snapshot(pending, host.verifying_key())?.material.pairing,
             true,
-            Utc::now(),
+            UtcTime::now(),
         )?;
         restore::check_handover(
             home,

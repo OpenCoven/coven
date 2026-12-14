@@ -191,7 +191,7 @@ fn rich_case() -> Case {
     record.public_key_x963 = public.clone();
     record.display_name = "Synthetic second restore phone".into();
     let grant =
-        DeviceGrant::for_device(record.id, &public, record.scopes.clone(), Utc::now()).unwrap();
+        DeviceGrant::for_device(record.id, &public, record.scopes.clone(), UtcTime::now()).unwrap();
     c.f.registry.register_with_grant(record, grant).unwrap();
     let second_id = Uuid::from_u128(6);
     let handover = prepare_direct(c.f.home.path(), &c.f.registry, &c.f.host, second_id).unwrap();
@@ -216,12 +216,12 @@ fn rich_case() -> Case {
                     .as_bytes(),
             ),
             assurance_class: AssuranceClass::BiometricOnly,
-            enrolled_at: Utc::now(),
+            enrolled_at: UtcTime::now(),
         },
     )
     .unwrap();
-    keys.revoke(second_id, Utc::now()).unwrap();
-    c.f.registry.revoke(second_id, Utc::now()).unwrap();
+    keys.revoke(second_id, UtcTime::now()).unwrap();
+    c.f.registry.revoke(second_id, UtcTime::now()).unwrap();
     c.authority = c.authority.with_file_name("rich-latest.json");
     export::export_authority(c.f.home.path(), &c.authority).unwrap();
     c
@@ -249,7 +249,7 @@ fn check_rich_authority(c: &Case, home: &Path) {
 fn exercise(revoked: bool, rich: bool) {
     let mut c = if rich { rich_case() } else { case() };
     if revoked {
-        c.f.registry.revoke(c.f.id, Utc::now()).unwrap();
+        c.f.registry.revoke(c.f.id, UtcTime::now()).unwrap();
         let latest = c.authority.with_file_name("latest.json");
         export::export_authority(c.f.home.path(), &latest).unwrap();
         c.authority = latest;

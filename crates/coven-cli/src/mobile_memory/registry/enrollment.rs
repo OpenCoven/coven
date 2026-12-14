@@ -329,7 +329,7 @@ mod tests {
 
     fn device(seed: u8) -> GrantedDeviceRecord {
         let key = p256::SecretKey::from_slice(&[seed; 32]).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let record = DeviceRecord {
             id: Uuid::new_v4(),
             display_name: format!("Journal peer {seed}"),
@@ -536,7 +536,7 @@ mod tests {
                         &cut.after_keys,
                     ))
                     .unwrap();
-                    keys[0].revoked_at = Some(Utc::now());
+                    keys[0].revoked_at = Some(UtcTime::now());
                     let bytes =
                         serde_json::to_vec(&serde_json::json!({"version": 1, "keys": keys}))
                             .unwrap();
@@ -572,7 +572,7 @@ mod tests {
         assert!(cut
             .registry
             .authorization_keys
-            .revoke(prior_id, Utc::now())
+            .revoke(prior_id, UtcTime::now())
             .is_err());
         assert_eq!(fs::read(cut.keys_path()).unwrap(), before);
         assert!(path(&cut.registry.path).unwrap().exists());
@@ -618,7 +618,7 @@ mod tests {
         let registry = DeviceRegistry::load(home.path()).unwrap();
         let target = device(106);
         let mut key = key_for(&target);
-        key.enrolled_at += chrono::Duration::seconds(1);
+        key.enrolled_at += jiff::SignedDuration::from_secs(1);
         let expected = key.enrolled_at;
         registry
             .register_with_grant_and_authorization(target.device.clone(), target.grant, Some(key))

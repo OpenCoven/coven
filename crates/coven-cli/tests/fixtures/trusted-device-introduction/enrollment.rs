@@ -23,7 +23,7 @@ fn sign(key: &SigningKey, bytes: &[u8]) -> String {
 
 pub(in crate::mobile_memory) struct Fixture {
     pub(in crate::mobile_memory) home: tempfile::TempDir,
-    pub(in crate::mobile_memory) now: DateTime<Utc>,
+    pub(in crate::mobile_memory) now: UtcTime,
     pub(in crate::mobile_memory) root: SigningKey,
     pub(in crate::mobile_memory) source: SigningKey,
     pub(in crate::mobile_memory) step_up: SigningKey,
@@ -46,10 +46,10 @@ fn policy() -> IntroductionPolicy {
 
 impl Fixture {
     pub(in crate::mobile_memory) fn new() -> Self {
-        Self::new_at(DateTime::from_timestamp(1_800_000_000, 0).unwrap())
+        Self::new_at(UtcTime::from_timestamp(1_800_000_000, 0).unwrap())
     }
 
-    pub(in crate::mobile_memory) fn new_at(now: DateTime<Utc>) -> Self {
+    pub(in crate::mobile_memory) fn new_at(now: UtcTime) -> Self {
         let home = tempfile::tempdir().unwrap();
         let root = SigningKey::from_slice(&[11; 32]).unwrap();
         let source = SigningKey::from_slice(&[1; 32]).unwrap();
@@ -59,7 +59,7 @@ impl Fixture {
         let scopes = vec![DeviceScope::MemoryRead, DeviceScope::DeviceAdmin];
         let mut grant =
             DeviceGrant::for_device(source_id, &public(&source), scopes.clone(), now).unwrap();
-        grant.expires_at = Some(now + chrono::Duration::days(2));
+        grant.expires_at = Some(now + jiff::SignedDuration::from_hours(2 * 24));
         DeviceRegistry::load(home.path())
             .unwrap()
             .register_with_grant_and_authorization(
@@ -87,7 +87,7 @@ impl Fixture {
             policy: policy(),
             nonce: [4; 32],
             issued_at: now,
-            expires_at: now + chrono::Duration::seconds(60),
+            expires_at: now + jiff::SignedDuration::from_secs(60),
         };
         let action = store.install_action(&public(&root), &proposal).unwrap();
         store
@@ -106,7 +106,7 @@ impl Fixture {
             now,
         )
         .unwrap();
-        destination_grant.expires_at = Some(now + chrono::Duration::hours(1));
+        destination_grant.expires_at = Some(now + jiff::SignedDuration::from_hours(1));
         let request = IntroductionRequest {
             version: 1,
             audience: AUDIENCE,
@@ -121,7 +121,7 @@ impl Fixture {
             grant: destination_grant,
             nonce: [9; 32],
             issued_at: now,
-            expires_at: now + chrono::Duration::seconds(120),
+            expires_at: now + jiff::SignedDuration::from_secs(120),
         };
         let envelope = IntroductionEnvelope {
             destination_signature: sign(&destination, &request.possession_bytes().unwrap()),
@@ -422,7 +422,7 @@ fn expiry_cancellation_and_policy_replacement_fail_closed() {
         policy: tighter,
         nonce: [5; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let action = store.replace_action(&proposal).unwrap();
     store

@@ -329,7 +329,7 @@ fn serve(
     let mut connection = state
         .connections
         .begin(transport::connection::Transport::Relay)?;
-    let slot = u64::try_from(Utc::now().timestamp())? / storage::SLOT_SECONDS;
+    let slot = u64::try_from(UtcTime::now().timestamp())? / storage::SLOT_SECONDS;
     let (room, credential) = material.rendezvous(slot, false)?;
     let deadline = Instant::now() + CONNECT_BUDGET;
     let cancellation = control.attempt()?;
