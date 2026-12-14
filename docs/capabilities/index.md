@@ -46,6 +46,6 @@ Unknown action ids fail closed. Adding a new capability is the only way to surfa
 
 ## Related
 
-- [Control plane](/concepts/control-plane)
-- [API: capabilities endpoint](/reference/api-capabilities)
-- [API: actions endpoint](/reference/api-actions)
+- [Control plane](../concepts/control-plane.md)
+- [API: capabilities endpoint](../reference/api-capabilities.md)
+- [API: actions endpoint](../reference/api-actions.md)

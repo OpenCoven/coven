@@ -10,8 +10,9 @@ source_adjacent_reason: "Owns the producer program dependency and acceptance gra
 
 # Coven Automations v1 delivery roadmap
 
-_Last synchronized: 2026-10-05. This is a reviewed GitHub snapshot, not live
-runtime status or production certification._
+**Status: Active snapshot (2026-10-05)** — _reviewed GitHub snapshot, not live
+runtime status or production certification. For live issue-level status see
+[open-work.md](../plans/open-work.md) and [#854](https://github.com/OpenCoven/coven/issues/854)._
 
 The program is **OpenCoven/coven#854**. Each implementation or consumer outcome
 has its own issue in the owning repository. #859 records historical tracker

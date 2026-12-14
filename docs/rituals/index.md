@@ -55,8 +55,8 @@ named-pipe-capable local integration requests
 
 ## Related
 
-- [Session lifecycle](/sessions/lifecycle)
-- [CLI: coven kill](/reference/cli-kill)
-- [CLI: coven archive](/reference/cli-archive)
-- [CLI: coven summon](/reference/cli-summon)
-- [CLI: coven sacrifice](/reference/cli-sacrifice)
+- [Session lifecycle](../sessions/lifecycle.md)
+- [CLI: coven kill](../reference/cli-kill.md)
+- [CLI: coven archive](../reference/cli-archive.md)
+- [CLI: coven summon](../reference/cli-summon.md)
+- [CLI: coven sacrifice](../reference/cli-sacrifice.md)
