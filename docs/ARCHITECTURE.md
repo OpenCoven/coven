@@ -12,7 +12,8 @@ description: "Coven runtime topology: the Rust daemon, CLI, TUI, comux, and Open
 > The canonical public overview is
 > [Architecture](https://docs.opencoven.ai/docs/guide/architecture). This file
 > remains beside the code for crate ownership, dependency direction, and
-> source-adjacent authority details.
+> source-adjacent authority details. For a crate-by-crate and module-by-module
+> navigation guide, see [Codebase map](architecture/codebase-map.md).
 
 Coven is a local-first harness substrate. The Rust CLI/daemon is the authority layer; clients such as the CLI TUI, comux, and the optional OpenClaw plugin are presentation/integration layers.
 
