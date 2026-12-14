@@ -25,4 +25,4 @@ The daemon accepts same-user local IPC: a filesystem-permission-protected Unix
 socket on Unix-like hosts or an owner-only named pipe on Windows. It does not
 bind TCP by default.
 
-See [Architecture](/concepts/architecture) for the full picture and [Authority boundary](/concepts/authority-boundary) for trust rules.
+See [Architecture](architecture.md) for the full picture and [Authority boundary](authority-boundary.md) for trust rules.

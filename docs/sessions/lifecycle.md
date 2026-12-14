@@ -78,7 +78,7 @@ Content-Type: application/json
 }
 ```
 
-For the unbound socket path, the daemon inserts a new row as `running` before launching the runtime; a successful request returns `201 SessionRecord`, while a launch failure transitions that new row from `running` to `failed`. The new row shares a prior conversation's grouping only when the caller explicitly supplies the same `conversationId`; a resume hint alone does not derive it. The prior row is unchanged. A new direct CLI `coven run` inserts a `created` row, transitions it to `running` only when direct execution activates, and launches the harness. CLI continuation follows the same created-to-running activation path on a fresh sibling row while preserving the selected row exactly. A detached CLI run records the row but spawns no harness and establishes no runtime ownership, so it remains `created`. When an activated harness exits, the direct CLI persists its result, normally `completed` on success, on the new row. The Rust authority layer validates `projectRoot` and `cwd` on each entry path before spawning the PTY. See [Authority boundary](/concepts/authority-boundary).
+For the unbound socket path, the daemon inserts a new row as `running` before launching the runtime; a successful request returns `201 SessionRecord`, while a launch failure transitions that new row from `running` to `failed`. The new row shares a prior conversation's grouping only when the caller explicitly supplies the same `conversationId`; a resume hint alone does not derive it. The prior row is unchanged. A new direct CLI `coven run` inserts a `created` row, transitions it to `running` only when direct execution activates, and launches the harness. CLI continuation follows the same created-to-running activation path on a fresh sibling row while preserving the selected row exactly. A detached CLI run records the row but spawns no harness and establishes no runtime ownership, so it remains `created`. When an activated harness exits, the direct CLI persists its result, normally `completed` on success, on the new row. The Rust authority layer validates `projectRoot` and `cwd` on each entry path before spawning the PTY. See [Authority boundary](../concepts/authority-boundary.md).
 
 Adopted `POST /api/v1/adopted-sessions` instead commits a `created` row and
 its launch adoption in one transaction before runtime work. Runtime ownership
@@ -151,11 +151,11 @@ There is no ledger migration. Rows without a lock file retain the previous recov
 
 While it runs, the daemon repeats the `running` check for the sessions it launched. A session whose harness has been gone for two minutes without a recorded exit becomes `orphaned`. That holds whether the session left the live registry or, on Unix, its process group disappeared. A restart is no longer the only way out of a phantom `running` row.
 
-See [Orphan recovery](/daemon/orphan-recovery).
+See [Orphan recovery](../daemon/orphan-recovery.md).
 
 ## Related
 
-- [Events](/sessions/events)
-- [comux JSON sessions](/sessions/comux-json)
-- [Rituals](/rituals)
-- [CLI: coven sessions](/reference/cli-sessions)
+- [Events](events.md)
+- [comux JSON sessions](comux-json.md)
+- [Rituals](../rituals/index.md)
+- [CLI: coven sessions](../reference/cli-sessions.md)

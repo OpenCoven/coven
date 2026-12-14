@@ -178,14 +178,24 @@ pub(crate) fn install_with(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755))?;
     }
-    verify_candidate(&extracted, version)
+    publish_candidate(&engine_root, &extracted, version)
+}
+
+fn publish_candidate(
+    engine_root: &Path,
+    extracted: &Path,
+    version: &str,
+) -> Result<(PathBuf, InstallOutcome)> {
+    verify_candidate(extracted, version)
         .context("downloaded engine failed validation; previous engine remains selected")?;
+    let dest_dir = engine_root.join(version);
+    let dest = dest_dir.join(crate::engine::ENGINE_BIN_NAME);
     std::fs::create_dir_all(&dest_dir)?;
-    std::fs::rename(&extracted, &dest)
+    std::fs::rename(extracted, &dest)
         .context("could not replace engine; close sessions using this version and retry")?;
 
     // Publish only after the candidate is verified and in its version directory.
-    activate(&engine_root, version)?;
+    activate(engine_root, version)?;
     Ok((dest, InstallOutcome::Installed))
 }
 
@@ -195,13 +205,13 @@ fn verify_candidate(binary: &Path, version: &str) -> Result<()> {
     {
         bail!("engine candidate is not a regular executable");
     }
-    let (status, stdout) = crate::engine::probe_stdout(
+    let (status, stdout) = crate::engine::probe_stdout_diagnostic(
         binary,
         &["--version"],
         std::time::Instant::now() + crate::engine::PROBE_TIMEOUT,
         16 * 1024,
     )
-    .context("engine version probe unavailable")?;
+    .map_err(|phase| anyhow::anyhow!("engine version probe {phase}"))?;
     if !status.success() {
         bail!("engine version probe exited nonzero");
     }
@@ -249,6 +259,35 @@ fn is_sha256_hex(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn candidate_probe_reports_only_the_failure_phase() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("private-candidate");
+        activate(dir.path(), "0.9.3").unwrap();
+        let pointer = dir.path().join("current");
+        for (script, expected) in [
+            ("#!/missing-private-interpreter\n", "launch failed"),
+            ("#!/bin/sh\nexec sleep 30\n", "deadline expired"),
+            (
+                "#!/bin/sh\nprintf '%17000s' private-output\n",
+                "output limit exceeded",
+            ),
+            ("#!/bin/sh\necho private-output; exit 9\n", "exited nonzero"),
+        ] {
+            std::fs::write(&candidate, script).unwrap();
+            std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let error = publish_candidate(dir.path(), &candidate, "1.2.3").unwrap_err();
+            assert_eq!(std::fs::read_to_string(&pointer).unwrap(), "0.9.3");
+            assert!(!dir.path().join("1.2.3").exists());
+            assert_eq!(format!("{error:#}"), format!("downloaded engine failed validation; previous engine remains selected: engine version probe {expected}"));
+        }
+        std::fs::write(&candidate, "#!/bin/sh\necho coven-code 1.2.3\n").unwrap();
+        publish_candidate(dir.path(), &candidate, "1.2.3").unwrap();
+        assert_eq!(std::fs::read_to_string(pointer).unwrap(), "1.2.3");
+    }
 
     #[test]
     fn artifact_name_is_a_platform_archive() {

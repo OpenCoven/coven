@@ -37,6 +37,10 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify distributed Chat compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-chat-release.py "$GITHUB_REF_NAME"
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
@@ -281,6 +285,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      - name: Recheck distributed Chat compatibility before npm publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-chat-release.py "$GITHUB_REF_NAME"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version

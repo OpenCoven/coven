@@ -2381,10 +2381,10 @@ fn output_observer_with_cleanup(
                 match writer.record_output(&output_session_id, text) {
                     Ok(true) => {}
                     Ok(false) => eprintln!(
-                        "coven daemon: event writer is pressured; raw output for session `{output_session_id}` was rejected"
+                        "coven daemon: event writer is pressured; raw output was rejected"
                     ),
                     Err(error) => eprintln!(
-                        "coven daemon: event writer failed while recording output for session `{output_session_id}`: {error:#}"
+                        "coven daemon: event writer failed while recording output: {error:#}"
                     ),
                 }
             }
@@ -2408,9 +2408,7 @@ fn output_observer_with_cleanup(
             }
             if let Some(writer) = exit_writer.as_ref() {
                 if let Err(error) = writer.record_exit(&exit_session_id, result) {
-                    eprintln!(
-                        "coven daemon: failed to persist exit for session `{exit_session_id}`: {error:#}"
-                    );
+                    eprintln!("coven daemon: failed to persist exit: {error:#}");
                 }
             }
             drop(closed);

@@ -13,6 +13,18 @@ The release is **driven by a signed git tag**. No `workflow_dispatch`, no manual
 
 Source package versions stay `0.0.0` in the repo. The published version comes from the tag name (`v0.0.17` → `0.0.17`) and is stamped into the wrapper and native packages at publish time by `scripts/publish-npm.mjs`.
 
+## Qualify desktop compatibility before signing
+
+The CLI release owner checks out the exact proposed commit and runs `python3 scripts/check-chat-release.py "$TAG" --describe` with Python 3.11+ and authenticated GitHub CLI read access. This prints the contract for the candidate, the most recently published stable Chat and the most recently published Chat preview when available. It includes the Threads revision, daemon protocol and engine lock digest. Description alone grants no approval.
+
+The Chat maintainer qualifies the packaged desktops against this candidate on disposable profiles. Record platform builds and checksums, fresh onboarding, previous and current databases, a populated migration and reopening by each distributed client, matching and stale daemons, engine selection, conflicting CLI paths and conversation continuity after restart. Include the active installer pins, support diagnostics and offline recovery. A client which explicitly stops before opening an incompatible runtime needs a tested compatible fallback. A failure such as the 0.5.2 reader rejecting a 0.5.3 audit store blocks qualification.
+
+If a reader cannot reopen the resulting store, ship a compatible reader and daemon transition first. Keep writers on the existing format until supported consumers can read the new format. Communicate the minimum client, restart and backup requirements and downgrade limits before enabling writes. Never roll back a migrated database by installing an older binary. Pause distribution and prepare a forward fix if the transition fails.
+
+After successful tests, submit a reviewed JSON file to OpenCoven/chat main under `docs/cli-qualification/<full-cli-commit>.json`. Set `contract` to the entire printed object, `evidence` to the GitHub issue, PR or Actions run URL holding the results, and `passed` to an object with boolean true for each of `migration`, `daemon`, `engine`, `onboarding` and `continuity`. Reviewers verify the linked evidence. Automation verifies the reference format and exact contract, and cannot assess the substance of a human report.
+
+Run `python3 scripts/check-chat-release.py "$TAG"` from the same commit before signing. Missing records, unavailable GitHub metadata or drift stop the npm release gate, npm publication and GitHub release verification. Requalify changed inputs through Chat review before retrying. If npm has already published, retain its immutable versions and follow the existing GitHub reconciliation process. Each subsequent Chat installer pin change still requires independent asset and desktop qualification.
+
 ## One-time setup (per package, per fresh npm publisher)
 
 ### Bootstrap a new native package

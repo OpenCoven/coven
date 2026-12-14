@@ -734,12 +734,12 @@ mod tests {
         let result = parse_spell(":codex fix this").unwrap();
         assert!(
             !matches!(result, CastIntent::FamiliarSpell { .. }),
-            ":codex should not produce FamiliarSpell; got: {result:?}"
+            ":codex should not produce FamiliarSpell"
         );
         let result2 = parse_spell(":claude write a test").unwrap();
         assert!(
             !matches!(result2, CastIntent::FamiliarSpell { .. }),
-            ":claude should not produce FamiliarSpell; got: {result2:?}"
+            ":claude should not produce FamiliarSpell"
         );
     }
 
