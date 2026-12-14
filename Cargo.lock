@@ -959,10 +959,10 @@ name = "coven-memory"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "dirs-next",
  "fastembed",
+ "jiff",
  "libc",
  "rusqlite 0.43.0",
  "serde",
