@@ -25,6 +25,13 @@ use crate::{
 pub(crate) mod direct_owner;
 mod durability;
 mod schema;
+
+/// Use the initialization classifier and reference guard in one caller-owned read snapshot.
+pub(crate) fn inspect_audit_schema(conn: &Connection) -> Result<String> {
+    let state = schema::load_ward_audit_schema_state(conn)?;
+    schema::ensure_no_dangling_ward_audit_references(conn, "compatibility check")?;
+    Ok(state)
+}
 pub(crate) use durability::{barrier as durable_barrier, transaction as durable_transaction};
 
 // Keep these public paths stable for callers while schema owns the defaults.

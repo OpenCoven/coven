@@ -112,6 +112,10 @@ Start with:
 - [Memory](https://docs.opencoven.ai/docs/memory-models)
 - [Troubleshooting](https://docs.opencoven.ai/docs/reference/troubleshooting) — or run `coven doctor` first
 
+If an upgrade leaves Coven unable to open its database, run `coven doctor --compatibility --json` before retrying. This reports the CLI, engine, daemon negotiation and audit schema without initializing or migrating the store. A successful exit means the report was produced. Check `wardAudit.state` and `daemon.state` separately. A migration requires a compatible writer. If the schema is unknown, damaged or inconsistent, keep the profile intact and contact support. For a busy store, retry after active work finishes.
+
+The diagnostic checks write-ahead log databases using a private temporary snapshot of up to 1 GiB. It reports `snapshot_limit` for larger snapshots and `journal_present` for a nonempty rollback journal. Neither result establishes compatibility.
+
 This repository keeps only documentation that must evolve with the source. Start with the four-bucket **[repository docs index](docs/index.md)** to separate live contracts, active plans, and archived history:
 
 | Local document | Why it remains here |
