@@ -33,7 +33,8 @@ SCHEMA = "coven.psyche-qualification.v1"
 SHA = re.compile(r"[0-9a-f]{40}")
 PROFILE = "profiles/authenticated-automation"
 COVEN_BINS = ("coven",)
-PSYCHE_BINS = ("psyche", "psyche-digest-worker", "psyche-verifier-worker", "psyche-fault-worker")
+PSYCHE_BINS = ("psyche", "psyche-digest-worker", "psyche-verifier-worker")
+PSYCHE_EXAMPLES = ("psyche-fault-worker",)
 # The matched earlier pair each route replays against: the pre-opt-in digest pair, the pair before
 # event pages, and the readers that knew the first protected profile.
 PREDECESSORS = ("digest", "events", "protected")
@@ -127,9 +128,10 @@ class Builder:
             raise Refusal(f"{path} has local changes; remove it to rebuild")
         return path
 
-    def build(self, repository: str, revision: str, package: str, bins) -> dict:
+    def build(self, repository: str, revision: str, package: str, bins, examples=()) -> dict:
         path = self.clone(repository, revision)
         outputs = {name: path / "target" / "debug" / name for name in bins}
+        outputs.update({name: path / "target" / "debug" / "examples" / name for name in examples})
         stamp = path / "target" / "debug" / ".qualified-build"
         if not (stamp.is_file() and stamp.read_text() == revision and all(p.is_file() for p in outputs.values())):
             env = toolchain_env()
@@ -138,6 +140,8 @@ class Builder:
             command = [self.cargo, "build", "--locked", "-p", package]
             for name in bins:
                 command += ["--bin", name]
+            for name in examples:
+                command += ["--example", name]
             done = subprocess.run(command, cwd=path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             if done.returncode or not all(p.is_file() for p in outputs.values()):
                 tail = done.stderr.decode(errors="replace").strip().splitlines()[-3:]
@@ -247,7 +251,7 @@ def identity(build: dict) -> dict:
 
 def qualify(record: dict, coven_revision: str, builder: Builder, only, timeout: int, logs: Path | None = None) -> dict:
     coven = builder.build("coven", coven_revision, "coven-cli", COVEN_BINS)
-    psyche = builder.build("psyche", record["psyche"]["revision"], "psyche-cli", PSYCHE_BINS)
+    psyche = builder.build("psyche", record["psyche"]["revision"], "psyche-cli", PSYCHE_BINS, PSYCHE_EXAMPLES)
     previous = {}
     for name, pair in record["predecessors"].items():
         previous[name] = (builder.build("coven", pair["coven"], "coven-cli", COVEN_BINS),

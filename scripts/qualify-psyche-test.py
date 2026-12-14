@@ -56,7 +56,7 @@ class Record(unittest.TestCase):
 
 
 FAKE_CARGO = """#!/bin/sh
-# Stand-in for cargo: writes one executable per --bin that records the commit it was built at.
+# Stand-in for cargo: writes one executable per --bin or --example that records the commit it was built at.
 echo "$PWD $*" >> "{log}"
 [ -f fail-build ] && {{ echo "error: could not compile" >&2; exit 101; }}
 mkdir -p target/debug
@@ -64,6 +64,10 @@ while [ $# -gt 0 ]; do
   if [ "$1" = "--bin" ]; then
     printf '#!/bin/sh\\n# %s %s %s\\n' "$2" "$(git rev-parse HEAD)" "${{COVEN_BUILD_COMMIT:-none}}" > "target/debug/$2"
     chmod +x "target/debug/$2"; shift
+  elif [ "$1" = "--example" ]; then
+    mkdir -p target/debug/examples
+    printf '#!/bin/sh\\n# %s %s %s\\n' "$2" "$(git rev-parse HEAD)" "${{COVEN_BUILD_COMMIT:-none}}" > "target/debug/examples/$2"
+    chmod +x "target/debug/examples/$2"; shift
   fi
   shift
 done
@@ -133,7 +137,7 @@ class Drive(unittest.TestCase):
         self.assertTrue(report["qualified"] and report["complete"])
         self.assertEqual(report["coven"]["revision"], self.new_coven)
         self.assertEqual(report["psyche"]["revision"], self.new_psyche)
-        self.assertEqual(set(report["psyche"]["sha256"]), set(driver.PSYCHE_BINS))
+        self.assertEqual(set(report["psyche"]["sha256"]), set(driver.PSYCHE_BINS + driver.PSYCHE_EXAMPLES))
         self.assertEqual(report["predecessors"]["digest"]["coven"]["revision"], self.old_coven)
         names = [route["route"] for route in report["routes"]]
         self.assertEqual(names, ["digest", "events", "pair", "pair-lost-ack", "protected", "protected-expiry"]
@@ -159,6 +163,11 @@ class Drive(unittest.TestCase):
         self.assertIn(f"coven {self.new_coven} {self.new_coven}", built, "Coven embeds its own commit")
         previous = (work / f"psyche-{self.old_psyche[:12]}/target/debug/psyche").read_text()
         self.assertIn(f"psyche {self.old_psyche} none", previous)
+        fault = work / f"psyche-{self.new_psyche[:12]}/target/debug/examples/psyche-fault-worker"
+        self.assertTrue(fault.is_file(), "the diagnostic worker is a Cargo example, not a bin target")
+        current_build = next(line for line in self.log.read_text().splitlines()
+                             if f"psyche-{self.new_psyche[:12]}" in line)
+        self.assertIn("--example psyche-fault-worker", current_build)
 
     def test_a_finished_build_is_reused_and_a_moved_or_edited_clone_is_refused(self):
         self.qualify(only=["digest"])
@@ -235,7 +244,7 @@ class Drive(unittest.TestCase):
         self.assertEqual(seen["checker-mismatch"][-3:], ["--expectation", "mismatch", "--lose-dispatch-ack"])
         self.assertEqual(seen["stop-between"][-2:], ["--case", "between"])
         self.assertEqual(seen["timeout-timeout"][-4:],
-                         ["--fault-worker", f"{psyche_bin}/psyche-fault-worker", "--case", "timeout"])
+                         ["--fault-worker", f"{psyche_bin}/examples/psyche-fault-worker", "--case", "timeout"])
         self.assertNotIn("--fault-worker", seen["timeout-ambiguous"])
         self.assertEqual(seen["timeout-ambiguous"][-2:], ["--case", "ambiguous"])
         self.assertEqual(seen["role-pair"][-2:], ["--case", "pair"])
