@@ -45,7 +45,7 @@ decomposition plan of the largest authority modules, see
 | --- | --- |
 | `npm/coven/` & `npm/coven-platform-template/` | Published `@opencoven/cli` universal npm wrapper and platform-package manifest template (`optionalDependencies` dispatch) |
 | `packages/openclaw-coven/` | Opt-in `@opencoven/coven` OpenClaw ACP runtime plugin bridging OpenClaw to the local Coven daemon over IPC |
-| `packages/channels/` | `@coven/channels` Discord and Telegram connector adapters |
+| `packages/channels/` | `@opencoven/channels` Discord and Telegram connector adapters |
 | `packages/cli/` | Legacy pre-`npm/coven` CLI wrapper scaffold (retained pending doc-guard and brand-asset consolidation; `npm/coven` is the published wrapper) |
 | `conformance/` | Independent Automations conformance and audit runner (`conformance/automations/runner/`) |
 | `spec/` & `specs/` | Normative wire/policy specs (`spec/`) and subsystem specifications/research (`specs/`) |
@@ -55,16 +55,13 @@ decomposition plan of the largest authority modules, see
 
 ## Navigating `crates/coven-cli/src/`
 
-`coven-cli` is a binary crate (`src/main.rs` with no `lib.rs`, ~103 top-level
-modules). Several core files remain large while `#806` extracts cohesive
-submodules; in each large file, inline `#[cfg(test)]` suites account for half or
-more of the total line count.
+`coven-cli` is a binary crate with `src/main.rs` as its entry point. The table separates production code from inline tests and shows which submodules have moved into their own files under #806.
 
 ### Largest modules and where to look
 
 | Area | Primary files | Production vs. tests & extracted submodules |
 | --- | --- | --- |
-| **CLI entry & dispatch** | `src/main.rs`, `src/help.rs`, `src/observe.rs`, `src/setup/`, `src/missions_cli.rs`, `src/familiar_cli.rs`, `src/host_cli.rs`, `src/eval_loop_cli.rs` | `main.rs` holds Clap command definitions and top-level dispatch (`#[cfg(test)]` starts near the last third). Setup flows live in `src/setup/`. |
+| **CLI entry & dispatch** | `src/main.rs`, `src/runtime_compatibility.rs`, `src/help.rs`, `src/observe.rs`, `src/setup/`, `src/missions_cli.rs`, `src/familiar_cli.rs`, `src/host_cli.rs`, `src/eval_loop_cli.rs` | `main.rs` holds Clap command definitions and top-level dispatch (`#[cfg(test)]` starts near the last third). Setup flows live in `src/setup/`. |
 | **Local HTTP-over-IPC API** | `src/api.rs`, `src/api/`, `src/api_routes.rs`, `src/api_response.rs`, `src/api_health.rs`, `src/control_plane.rs`, `src/main_session_routes.rs`, `src/reply_attribution_routes.rs` | `api.rs` routes requests via `handle_request*` / `handle_daemon_request` (production handlers occupy the first ~17k lines; inline unit tests make up the remaining ~34k lines). Proposal preflight, documents, decision origins, revisions, apply intents, owner-outcome-unknown, and window recovery are extracted under `src/api/`. |
 | **Daemon lifecycle & transport** | `src/daemon.rs`, `src/daemon/startup_failure.rs`, `src/hub.rs`, `src/state_lock.rs`, `src/child_descriptors.rs` | `daemon.rs` owns `LiveSessionRuntime`, daemon status/socket/named-pipe paths, startup/stop/restart, orphan and stale-folder recovery, Unix socket and Windows named-pipe `serve_forever` loops (production occupies the first ~8k lines; inline tests occupy ~10k lines). |
 | **SQLite persistence** | `src/store.rs`, `src/store/`, `src/durable_fs.rs`, `src/proposal_store.rs`, `src/proposal_store/` | `store.rs` owns session/event/route/adoption persistence (production occupies the first ~5.3k lines; inline tests occupy ~7.6k lines). Schema initialization, durability helpers, and direct-owner checks are extracted under `src/store/`. |
