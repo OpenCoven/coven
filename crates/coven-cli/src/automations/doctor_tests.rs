@@ -1,4 +1,5 @@
 use super::*;
+use crate::timestamp::UtcTime;
 
 fn fixture() -> (tempfile::TempDir, Connection) {
     let root = tempfile::tempdir().unwrap();
@@ -33,7 +34,7 @@ fn needs_running_runs(table: &str, column: Option<&str>) -> bool {
 #[test]
 fn missing_pass_is_not_measured_zero_duration_or_failure() {
     let (_root, conn) = fixture();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     for category in [Category::LastSuccessfulPass, Category::PlanningStartLag] {
         let observation = report
             .observations
@@ -57,7 +58,7 @@ fn missing_pass_is_not_measured_zero_duration_or_failure() {
 #[test]
 fn report_rejects_a_gap_from_another_category() {
     let (_root, conn) = fixture();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report.observations[0].gaps = vec![Gap::ReceiptIntegrityNotVerified];
     assert!(
         report.validate().is_err(),
@@ -68,7 +69,7 @@ fn report_rejects_a_gap_from_another_category() {
 #[test]
 fn report_rejects_a_next_step_from_another_category() {
     let (_root, conn) = fixture();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report.observations[0].next_step = NextStep::ReviewAuthorityGate;
     assert!(
         report.validate().is_err(),
@@ -79,7 +80,7 @@ fn report_rejects_a_next_step_from_another_category() {
 #[test]
 fn report_rejects_missing_required_queue_facts() {
     let (_root, conn) = fixture();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report
         .observations
         .iter_mut()
@@ -96,7 +97,7 @@ fn report_rejects_missing_required_queue_facts() {
 #[test]
 fn report_rejects_a_non_boolean_leader_presence() {
     let (_root, conn) = fixture();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report.observations[0].facts.insert(Fact::LeaderAssigned, 2);
     assert!(
         report.validate().is_err(),
@@ -108,26 +109,24 @@ fn report_rejects_a_non_boolean_leader_presence() {
 fn last_successful_pass_survives_a_later_failed_pass() {
     use crate::automations::diagnostics::{record_scheduler_pass, SchedulerPassRecord};
     let (root, conn) = fixture();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z").unwrap();
     let leadership =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
-    let succeeded_at = now + chrono::Duration::milliseconds(25);
+    let succeeded_at = now + jiff::SignedDuration::from_millis(25);
     for (offset, status, error_class) in [
         (0, "succeeded", None),
         (1, "failed", Some("store_unavailable")),
     ] {
-        let scheduled = now + chrono::Duration::seconds(offset);
+        let scheduled = now + jiff::SignedDuration::from_secs(offset);
         record_scheduler_pass(
             &conn,
             &leadership.fence(),
             &SchedulerPassRecord {
                 trigger: "wake",
                 scheduled_at: scheduled,
-                started_at: scheduled + chrono::Duration::milliseconds(10),
-                finished_at: scheduled + chrono::Duration::milliseconds(25),
+                started_at: scheduled + jiff::SignedDuration::from_millis(10),
+                finished_at: scheduled + jiff::SignedDuration::from_millis(25),
                 duration_ms: 15,
                 status,
                 error_class,
@@ -141,7 +140,8 @@ fn last_successful_pass_survives_a_later_failed_pass() {
         .unwrap();
     }
     let report =
-        serde_json::to_value(inspect(&conn, now + chrono::Duration::seconds(2)).unwrap()).unwrap();
+        serde_json::to_value(inspect(&conn, now + jiff::SignedDuration::from_secs(2)).unwrap())
+            .unwrap();
     let observation = report["observations"]
         .as_array()
         .unwrap()
@@ -159,7 +159,7 @@ fn last_successful_pass_survives_a_later_failed_pass() {
 fn record_fixture_pass(
     conn: &Connection,
     fence: &crate::automations::leadership::SchedulerFence,
-    at: DateTime<Utc>,
+    at: UtcTime,
     succeeded: bool,
 ) -> Result<()> {
     crate::automations::diagnostics::record_scheduler_pass(
@@ -169,7 +169,7 @@ fn record_fixture_pass(
             trigger: "wake",
             scheduled_at: at,
             started_at: at,
-            finished_at: at + chrono::Duration::milliseconds(25),
+            finished_at: at + jiff::SignedDuration::from_millis(25),
             duration_ms: 25,
             status: if succeeded { "succeeded" } else { "failed" },
             error_class: if succeeded {
@@ -186,7 +186,7 @@ fn record_fixture_pass(
     )
 }
 
-fn success_observation(conn: &Connection, at: DateTime<Utc>) -> serde_json::Value {
+fn success_observation(conn: &Connection, at: UtcTime) -> serde_json::Value {
     let report = serde_json::to_value(inspect(conn, at).unwrap()).unwrap();
     report["observations"]
         .as_array()
@@ -200,7 +200,7 @@ fn success_observation(conn: &Connection, at: DateTime<Utc>) -> serde_json::Valu
 #[test]
 fn successful_pass_is_durable_on_a_fresh_connection() {
     let (root, conn) = fixture();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let leadership =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
@@ -208,15 +208,15 @@ fn successful_pass_is_durable_on_a_fresh_connection() {
     record_fixture_pass(
         &conn,
         &leadership.fence(),
-        now + chrono::Duration::seconds(1),
+        now + jiff::SignedDuration::from_secs(1),
         false,
     )
     .unwrap();
     let reopened = crate::store::open_store(&root.path().join("coven.sqlite3")).unwrap();
-    let observation = success_observation(&reopened, now + chrono::Duration::seconds(2));
+    let observation = success_observation(&reopened, now + jiff::SignedDuration::from_secs(2));
     assert_eq!(
         observation["facts"]["last_successful_pass_finished_at_millis"],
-        (now + chrono::Duration::milliseconds(25)).timestamp_millis()
+        (now + jiff::SignedDuration::from_millis(25)).timestamp_millis()
     );
     assert_eq!(observation["facts"]["latest_pass_succeeded"], 0);
     assert!(observation["gaps"].as_array().unwrap().is_empty());
@@ -225,7 +225,7 @@ fn successful_pass_is_durable_on_a_fresh_connection() {
 #[test]
 fn initialization_backfills_only_a_known_success_and_is_idempotent() {
     let (root, conn) = fixture();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let leadership =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
@@ -236,10 +236,10 @@ fn initialization_backfills_only_a_known_success_and_is_idempotent() {
     crate::store::initialize_store(&path).unwrap();
     crate::store::initialize_store(&path).unwrap();
     let reopened = crate::store::open_store(&path).unwrap();
-    let observation = success_observation(&reopened, now + chrono::Duration::seconds(1));
+    let observation = success_observation(&reopened, now + jiff::SignedDuration::from_secs(1));
     assert_eq!(
         observation["facts"]["last_successful_pass_finished_at_millis"],
-        (now + chrono::Duration::milliseconds(25)).timestamp_millis()
+        (now + jiff::SignedDuration::from_millis(25)).timestamp_millis()
     );
     let rows: i64 = reopened
         .query_row(
@@ -254,7 +254,7 @@ fn initialization_backfills_only_a_known_success_and_is_idempotent() {
 #[test]
 fn initialization_does_not_invent_success_from_a_failed_latest_pass() {
     let (root, conn) = fixture();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let leadership =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
@@ -262,7 +262,7 @@ fn initialization_does_not_invent_success_from_a_failed_latest_pass() {
     conn.execute_batch("DROP TABLE automation_scheduler_last_successful_pass")
         .unwrap();
     crate::store::initialize_store(&root.path().join("coven.sqlite3")).unwrap();
-    let observation = success_observation(&conn, now + chrono::Duration::seconds(1));
+    let observation = success_observation(&conn, now + jiff::SignedDuration::from_secs(1));
     assert!(observation["facts"]
         .get("last_successful_pass_finished_at_millis")
         .is_none());
@@ -278,7 +278,7 @@ fn doctor_does_not_migrate_a_missing_success_projection() {
     conn.execute_batch("DROP TABLE automation_scheduler_last_successful_pass")
         .unwrap();
     let before = conn.total_changes();
-    inspect(&conn, Utc::now()).unwrap().validate().unwrap();
+    inspect(&conn, UtcTime::now()).unwrap().validate().unwrap();
     assert_eq!(conn.total_changes(), before);
     let tables: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'automation_scheduler_last_successful_pass'", [], |row| row.get(0)).unwrap();
     assert_eq!(tables, 0);
@@ -288,7 +288,7 @@ fn doctor_does_not_migrate_a_missing_success_projection() {
 #[test]
 fn stale_scheduler_cannot_overwrite_success_history() {
     let (root, conn) = fixture();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let first =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
@@ -298,25 +298,29 @@ fn stale_scheduler_cannot_overwrite_success_history() {
     let second = crate::automations::leadership::SchedulerLeadership::acquire(
         root.path(),
         &conn,
-        now + chrono::Duration::seconds(1),
+        now + jiff::SignedDuration::from_secs(1),
     )
     .unwrap();
-    let at = now + chrono::Duration::seconds(2);
+    let at = now + jiff::SignedDuration::from_secs(2);
     record_fixture_pass(&conn, &second.fence(), at, true).unwrap();
-    assert!(record_fixture_pass(&conn, &stale, now + chrono::Duration::seconds(3), true).is_err());
-    let observation = success_observation(&conn, now + chrono::Duration::seconds(4));
+    assert!(record_fixture_pass(
+        &conn,
+        &stale,
+        now + jiff::SignedDuration::from_secs(3),
+        true
+    )
+    .is_err());
+    let observation = success_observation(&conn, now + jiff::SignedDuration::from_secs(4));
     assert_eq!(
         observation["facts"]["last_successful_pass_finished_at_millis"],
-        (at + chrono::Duration::milliseconds(25)).timestamp_millis()
+        (at + jiff::SignedDuration::from_millis(25)).timestamp_millis()
     );
 }
 
 #[test]
 fn malformed_success_metadata_preserves_independent_observations() {
     let (root, conn) = fixture();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z").unwrap();
     let leadership =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
@@ -382,7 +386,7 @@ fn retry_exhaustion_summary_counts_histories_and_preserves_private_details() {
         ).unwrap();
     }
     let before = conn.total_changes();
-    let report = serde_json::to_value(inspect(&conn, Utc::now()).unwrap()).unwrap();
+    let report = serde_json::to_value(inspect(&conn, UtcTime::now()).unwrap()).unwrap();
     let failure = report["observations"]
         .as_array()
         .unwrap()
@@ -404,7 +408,7 @@ fn retry_exhaustion_summary_counts_histories_and_preserves_private_details() {
     )
     .unwrap();
     let before_invalid = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     report.validate().unwrap();
     let mut forged = report.clone();
     forged
@@ -449,10 +453,8 @@ fn retry_exhaustion_summary_counts_histories_and_preserves_private_details() {
 #[test]
 fn pass_start_lag_uses_instants_and_isolates_invalid_timestamps() {
     let (root, conn) = fixture();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    let observed_at = now + chrono::Duration::seconds(2);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:00Z").unwrap();
+    let observed_at = now + jiff::SignedDuration::from_secs(2);
     let leadership =
         crate::automations::leadership::SchedulerLeadership::acquire(root.path(), &conn, now)
             .unwrap();
@@ -462,8 +464,8 @@ fn pass_start_lag_uses_instants_and_isolates_invalid_timestamps() {
         &crate::automations::diagnostics::SchedulerPassRecord {
             trigger: "wake",
             scheduled_at: now,
-            started_at: now + chrono::Duration::milliseconds(1250),
-            finished_at: now + chrono::Duration::milliseconds(1275),
+            started_at: now + jiff::SignedDuration::from_millis(1250),
+            finished_at: now + jiff::SignedDuration::from_millis(1275),
             duration_ms: 25,
             status: "succeeded",
             error_class: None,
@@ -557,9 +559,7 @@ fn pass_start_lag_uses_instants_and_isolates_invalid_timestamps() {
 #[test]
 fn due_planned_count_includes_unclaimable_history_but_excludes_future_and_claimed() {
     let (_root, conn) = fixture();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
     for (id, automation, at, state) in [
         ("older", "same", "2026-10-18T00:00:00.000Z", "planned"),
         ("latest", "same", "2026-10-18T00:00:01.000Z", "planned"),
@@ -625,9 +625,7 @@ fn invalid_eligible_timestamp_preserves_independent_report_categories() {
         ["2026-10-18T00:00:01.000Z\0PRIVATE-DOCTOR-SCHEDULE"],
     )
     .unwrap();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
     let before = conn.total_changes();
     let report =
         inspect(&conn, now).expect("invalid queue metadata must not hide independent categories");
@@ -660,9 +658,7 @@ fn invalid_eligible_timestamp_preserves_independent_report_categories() {
 #[test]
 fn lease_expiry_summary_partitions_exact_deadline_offsets_and_invalid_metadata() {
     let (_root, conn) = fixture();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
     for (id, state, expiry) in [
         ("active", "claimed", Some("2026-10-18T00:00:03.000Z")),
         ("equal", "running", Some("2026-10-18T00:00:02.000Z")),
@@ -775,9 +771,7 @@ fn recorded_fence_counts_mismatches_without_granting_authority_or_hiding_unknown
             .unwrap();
         }
     }
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
     let before = conn.total_changes();
     let report = serde_json::to_value(inspect(&conn, now).unwrap()).unwrap();
     let lease = report["observations"]
@@ -849,7 +843,7 @@ fn recorded_authority_rejects_malformed_owners_and_fabricated_zero() {
     ] {
         conn.execute("UPDATE automation_scheduler_authority SET owner_id=CAST(?1 AS TEXT), generation=2 WHERE id=1", rusqlite::params![owner]).unwrap();
         let before = conn.total_changes();
-        let report = inspect(&conn, Utc::now()).unwrap();
+        let report = inspect(&conn, UtcTime::now()).unwrap();
         report.validate().unwrap();
         for category in [Category::Leadership, Category::LeasesFences] {
             let observation = report
@@ -871,7 +865,7 @@ fn recorded_authority_rejects_malformed_owners_and_fabricated_zero() {
         rusqlite::params!["x".repeat(512)],
     )
     .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let observation = report
         .observations
         .iter()
@@ -887,7 +881,7 @@ fn recorded_authority_rejects_malformed_owners_and_fabricated_zero() {
         [],
     )
     .unwrap();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report.validate().unwrap();
     let observation = report
         .observations
@@ -903,7 +897,7 @@ fn recorded_authority_rejects_malformed_owners_and_fabricated_zero() {
     );
     conn.execute("DELETE FROM automation_scheduler_authority WHERE id=1", [])
         .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let observation = report
         .observations
         .iter()
@@ -921,7 +915,7 @@ fn recorded_fence_mismatches_cannot_exceed_lease_bearing_total() {
         [],
     )
     .unwrap();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     let observation = report
         .observations
         .iter_mut()
@@ -949,7 +943,7 @@ fn recorded_authority_invalid_generations_preserve_other_observations() {
     ] {
         conn.execute("UPDATE automation_scheduler_authority SET owner_id='PRIVATE-OWNER', generation=?1 WHERE id=1", rusqlite::params![value]).unwrap();
         let before = conn.total_changes();
-        let report = inspect(&conn, Utc::now()).unwrap();
+        let report = inspect(&conn, UtcTime::now()).unwrap();
         report.validate().unwrap();
         for category in [Category::Leadership, Category::LeasesFences] {
             let observation = report
@@ -975,7 +969,7 @@ fn recorded_authority_invalid_generations_preserve_other_observations() {
 fn recorded_contract_migration_is_historical_bounded_and_read_only() {
     let (_root, conn) = fixture();
     let before = conn.total_changes();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report.validate().unwrap();
     let store = report
         .observations
@@ -1012,7 +1006,7 @@ fn recorded_contract_migration_is_historical_bounded_and_read_only() {
             )
             .unwrap();
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now()).unwrap();
+            let report = inspect(&conn, UtcTime::now()).unwrap();
             report.validate().unwrap();
             let store = report
                 .observations
@@ -1049,7 +1043,7 @@ fn recorded_contract_migration_is_historical_bounded_and_read_only() {
             rusqlite::params![value],
         )
         .unwrap();
-        let report = inspect(&conn, Utc::now()).unwrap();
+        let report = inspect(&conn, UtcTime::now()).unwrap();
         let store = report
             .observations
             .iter()
@@ -1060,7 +1054,7 @@ fn recorded_contract_migration_is_historical_bounded_and_read_only() {
     }
     conn.execute("DELETE FROM automation_contract_migrations", [])
         .unwrap();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter_mut()
@@ -1133,7 +1127,7 @@ fn invalid_latest_pass_fields_do_not_hide_independent_categories() {
         conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
             .unwrap();
         let before = conn.total_changes();
-        let mut report = inspect(&conn, Utc::now()).unwrap();
+        let mut report = inspect(&conn, UtcTime::now()).unwrap();
         report.validate().unwrap();
         let observation = report
             .observations
@@ -1163,7 +1157,7 @@ fn invalid_latest_pass_fields_do_not_hide_independent_categories() {
             report.validate().is_err(),
             "invalid pass metadata admitted a fabricated zero"
         );
-        let report = inspect(&conn, Utc::now()).unwrap();
+        let report = inspect(&conn, UtcTime::now()).unwrap();
         assert!(report
             .observations
             .iter()
@@ -1193,7 +1187,7 @@ fn invalid_latest_pass_fields_do_not_hide_independent_categories() {
 fn schema_presence_reports_missing_index_without_claiming_semantic_integrity() {
     let (_root, conn) = fixture();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter()
@@ -1206,7 +1200,7 @@ fn schema_presence_reports_missing_index_without_claiming_semantic_integrity() {
     conn.execute("DROP INDEX idx_automation_definitions_updated_at", [])
         .unwrap();
     let before = conn.total_changes();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter_mut()
@@ -1228,7 +1222,7 @@ fn schema_presence_reports_missing_index_without_claiming_semantic_integrity() {
         [],
     )
     .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter()
@@ -1537,7 +1531,7 @@ fn schema_form_findings_reach_report_without_exposing_definitions() {
     conn.execute_batch("DROP INDEX idx_automation_definitions_updated_at;
         CREATE INDEX idx_automation_definitions_updated_at ON automation_definitions(status) /*PRIVATE_SCHEMA_TEXT*/;").unwrap();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter()
@@ -1587,7 +1581,7 @@ fn schema_additions_are_counted_without_querying_private_names() {
         CREATE INDEX PRIVATE_extra_index ON automation_definitions(status);
         CREATE TRIGGER PRIVATE_extra_trigger AFTER INSERT ON automation_definitions BEGIN SELECT 1; END;").unwrap();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter()
@@ -1605,7 +1599,7 @@ fn schema_additions_are_counted_without_querying_private_names() {
 #[test]
 fn schema_report_rejects_overlapping_failure_counts() {
     let (_root, conn) = fixture();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     let store = report
         .observations
         .iter_mut()
@@ -1631,7 +1625,7 @@ fn missing_success_history_table_keeps_independent_doctor_observations() {
         .unwrap();
     let before = conn.total_changes();
     let report =
-        inspect(&conn, Utc::now()).expect("missing history must not erase the schema finding");
+        inspect(&conn, UtcTime::now()).expect("missing history must not erase the schema finding");
     let history = report
         .observations
         .iter()
@@ -1667,7 +1661,7 @@ fn missing_migration_ledger_is_unavailable_not_absent_or_zero() {
         .unwrap();
     let before = conn.total_changes();
     let report =
-        inspect(&conn, Utc::now()).expect("missing ledger must preserve independent findings");
+        inspect(&conn, UtcTime::now()).expect("missing ledger must preserve independent findings");
     let store = report
         .observations
         .iter()
@@ -1719,7 +1713,7 @@ fn missing_projection_columns_preserve_independent_observations() {
         ))
         .unwrap();
         let before = conn.total_changes();
-        let report = inspect(&conn, Utc::now())
+        let report = inspect(&conn, UtcTime::now())
             .expect("missing columns must not erase independent findings");
         let unavailable = report
             .observations
@@ -1786,7 +1780,7 @@ fn event_counts_preserve_each_available_main_relation() {
             conn.execute_batch(&format!("CREATE TEMP TABLE {table}(PRIVATE_text TEXT); INSERT INTO temp.{table} VALUES('PRIVATE_EVENT_SHADOW');")).unwrap();
         }
         let before = conn.total_changes();
-        let report = inspect(&conn, Utc::now())
+        let report = inspect(&conn, UtcTime::now())
             .expect("missing event relation must preserve independent facts");
         let event = report
             .observations
@@ -1867,8 +1861,8 @@ fn unavailable_receipts_do_not_hide_delivery_counts_or_read_temp_shadows() {
         }
         conn.execute_batch("CREATE TEMP TABLE automation_receipts(PRIVATE_value TEXT); INSERT INTO temp.automation_receipts VALUES('PRIVATE_RECEIPT_SHADOW');").unwrap();
         let before = conn.total_changes();
-        let report =
-            inspect(&conn, Utc::now()).expect("missing receipts must retain delivery observations");
+        let report = inspect(&conn, UtcTime::now())
+            .expect("missing receipts must retain delivery observations");
         let delivery = report
             .observations
             .iter()
@@ -1931,7 +1925,7 @@ fn missing_pass_duration_preserves_status_and_independent_lag() {
                 UPDATE temp.automation_scheduler_last_pass SET status='failed',duration_ms=999,started_at='2026-10-18T00:00:01.000Z';").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("missing duration column must not erase status or lag");
             let status = report
                 .observations
@@ -2002,7 +1996,7 @@ fn missing_lag_columns_preserve_duration_and_all_concurrent_gaps() {
                     INSERT INTO temp.automation_scheduler_last_pass VALUES(1,'failed',999,'2026-10-18T00:00:00.000Z','2026-10-18T00:00:01.000Z');").unwrap();
                 }
                 let before = conn.total_changes();
-                let report = inspect(&conn, Utc::now())
+                let report = inspect(&conn, UtcTime::now())
                     .expect("missing lag columns must retain independent observations");
                 let status = report
                     .observations
@@ -2074,7 +2068,7 @@ fn unavailable_pass_status_preserves_independent_history_and_planning() {
                         [if history == "valid" { "2026-10-18T00:00:00.025Z" } else { "PRIVATE_INVALID_HISTORY" }]).unwrap();
                 }
                 let before = conn.total_changes();
-                let report = inspect(&conn, Utc::now())
+                let report = inspect(&conn, UtcTime::now())
                     .expect("missing status prerequisites must preserve independent diagnostics");
                 let status = report
                     .observations
@@ -2167,7 +2161,7 @@ fn unavailable_authority_projection_preserves_independent_lease_counts() {
                     INSERT INTO temp.automation_scheduler_authority VALUES(1,999,'PRIVATE_SHADOW_OWNER');").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("unavailable authority must not abort independent categories");
             let leadership = report
                 .observations
@@ -2218,9 +2212,7 @@ fn missing_claim_generation_keeps_recorded_leadership_and_lease_evidence() {
     conn.execute_batch("DROP TABLE main.automation_occurrences;
         CREATE TABLE main.automation_occurrences(id TEXT,automation_id TEXT,state TEXT,scheduled_for TEXT,lease_owner TEXT,lease_expires_at TEXT);
         INSERT INTO main.automation_occurrences VALUES('one','one','claimed','2026-10-18T00:00:00.000Z','daemon','2026-10-18T00:00:30.000Z');").unwrap();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
     let before = conn.total_changes();
     let report =
         inspect(&conn, now).expect("claim query prerequisites must not erase authority metadata");
@@ -2282,7 +2274,7 @@ fn unavailable_delivery_state_preserves_receipt_count_and_concurrent_gaps() {
                     INSERT INTO temp.automation_receipts VALUES('PRIVATE_SHADOW_RECEIPT');").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("unavailable delivery state must retain independent receipt evidence");
             let delivery = report
                 .observations
@@ -2363,7 +2355,7 @@ fn failure_class_prerequisites_are_independent_of_failed_attempt_counts() {
                     INSERT INTO temp.automation_attempts VALUES('PRIVATE_SHADOW','shadow','failed',NULL,'launch_refused');").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("missing failure class must preserve failed-attempt observations");
             let failures = report
                 .observations
@@ -2432,7 +2424,7 @@ fn missing_retry_counters_preserve_quarantine_and_ignore_temp_histories() {
                     INSERT INTO temp.automation_retry_state VALUES('shadow','2026-10-18T00:00:00.000Z',999,'PRIVATE_RETRY_SHADOW');").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("missing retry counters must retain independent quarantine evidence");
             let failures = report
                 .observations
@@ -2552,9 +2544,7 @@ fn eligibility_prerequisites_preserve_independent_queue_and_lease_observations()
             }
             conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
             let before = conn.total_changes();
-            let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-                .unwrap()
-                .with_timezone(&Utc);
+            let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
             let report = inspect(&conn, now).unwrap_or_else(|error| {
                 panic!("{table} {missing_column:?} shadow={shadow}: {error}")
             });
@@ -2658,9 +2648,7 @@ fn eligibility_uses_main_for_every_transitive_relation() {
             _ => unreachable!(),
         }
         let before = conn.total_changes();
-        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
         let report = inspect(&conn, now).unwrap_or_else(|error| panic!("{table}: {error}"));
         let queue = report
             .observations
@@ -2697,7 +2685,7 @@ fn eligibility_prerequisite_projection_executes_the_canonical_reader() {
     }
     let before = conn.total_changes();
     assert_eq!(
-        super::super::occurrences::eligible_occurrence_count(&conn, Utc::now()).unwrap(),
+        super::super::occurrences::eligible_occurrence_count(&conn, UtcTime::now()).unwrap(),
         0
     );
     assert_eq!(conn.total_changes(), before);
@@ -2716,9 +2704,7 @@ fn missing_schedule_keeps_queue_states_and_independent_lease_evidence() {
                 ALTER TABLE temp.automation_occurrences ADD COLUMN scheduled_for TEXT;
                 UPDATE temp.automation_occurrences SET scheduled_for='2026-10-18T00:00:00.000Z';").unwrap();
         }
-        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
         let before = conn.total_changes();
         let report = inspect(&conn, now)
             .expect("missing schedule must retain independent state and lease observations");
@@ -2776,7 +2762,7 @@ fn missing_schedule_keeps_queue_states_and_independent_lease_evidence() {
 #[test]
 fn queue_count_subsets_are_validated_without_inventing_missing_counts() {
     let (_root, conn) = fixture();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     for (planned, due, eligible) in [(0, 1, 0), (0, 0, 1), (2, 0, 1)] {
         let mut forged = report.clone();
         let queue = forged
@@ -2856,7 +2842,7 @@ fn unavailable_quarantine_preserves_attempts_and_exact_concurrent_history_gaps()
                     INSERT INTO temp.automation_retry_state VALUES('shadow','2026-10-18T00:00:00.000Z',999,'PRIVATE_SHADOW_QUARANTINE');").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("unavailable quarantine must preserve independent attempt/history facts");
             let failures = report
                 .observations
@@ -2976,7 +2962,7 @@ fn unavailable_attempt_state_preserves_independent_retry_and_refusal_facts() {
                             INSERT INTO temp.automation_retry_state VALUES('shadow','2026-10-18T00:00:00.000Z',999);").unwrap();
                     }
                     let before = conn.total_changes();
-                    let report = inspect(&conn, Utc::now()).expect(
+                    let report = inspect(&conn, UtcTime::now()).expect(
                         "missing attempt state must preserve independent retry/refusal evidence",
                     );
                     let failures = report
@@ -3183,9 +3169,7 @@ fn lease_prerequisites_preserve_independent_expiry_state_and_authority_evidence(
                         CREATE TEMP TABLE automation_scheduler_authority(id INTEGER,generation INTEGER,owner_id TEXT);
                         INSERT INTO temp.automation_scheduler_authority VALUES(1,999,'PRIVATE_SHADOW_OWNER');").unwrap();
                 }
-                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z")
-                    .unwrap()
-                    .with_timezone(&Utc);
+                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02.000Z").unwrap();
                 let before = conn.total_changes();
                 let report = inspect(&conn, now).unwrap_or_else(|error| {
                     panic!("missing={missing},authority={authority},shadow={shadow}: {error}")
@@ -3402,9 +3386,7 @@ fn eligibility_read_budget_preserves_independent_counts_without_materializing_in
             }
             conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
             let before = conn.total_changes();
-            let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
-                .unwrap()
-                .with_timezone(&Utc);
+            let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z").unwrap();
             let report = inspect(&conn, now)
                 .expect("oversized eligibility inputs must preserve independent observations");
             let queue = report
@@ -3586,9 +3568,7 @@ fn malformed_active_definitions_cannot_be_reported_as_an_empty_or_partial_eligib
                         DELETE FROM temp.automation_retry_state;").unwrap();
                     }
                     let before = conn.total_changes();
-                    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
-                        .unwrap()
-                        .with_timezone(&Utc);
+                    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z").unwrap();
                     let report = inspect(&conn, now)
                         .expect("invalid definition must retain independently readable categories");
                     let queue = report
@@ -3675,9 +3655,7 @@ fn invalid_occurrence_states_cannot_be_reported_as_empty_or_partial_queue_counts
                 }
                 conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
                 let before = conn.total_changes();
-                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc);
+                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z").unwrap();
                 let report = inspect(&conn, now)
                     .expect("invalid occurrence state must preserve independent categories");
                 let queue = report
@@ -3757,9 +3735,7 @@ fn all_canonical_occurrence_states_remain_readable_despite_invalid_temp_shadows(
     )
     .unwrap();
     let before = conn.total_changes();
-    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339("2026-10-18T00:01:00Z").unwrap();
     let report = inspect(&conn, now).unwrap();
     let queue = report
         .observations
@@ -3818,9 +3794,7 @@ fn checkpoint_expiry_observations_are_bounded_private_partitioned_and_read_only(
             INSERT INTO temp.automation_event_checkpoints VALUES('PRIVATE_SHADOW','2099-01-01T00:00:00Z');").unwrap();
         }
         let before = conn.total_changes();
-        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z").unwrap();
         let report = inspect(&conn, now).unwrap();
         let event = report
             .observations
@@ -3905,9 +3879,7 @@ fn checkpoint_sources_compose_with_each_missing_event_relation_without_inventing
                     INSERT INTO temp.automation_event_checkpoints VALUES('PRIVATE_SHADOW','2099-01-01T00:00:00Z');").unwrap();
                 }
                 let before = conn.total_changes();
-                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z")
-                    .unwrap()
-                    .with_timezone(&Utc);
+                let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z").unwrap();
                 let report = inspect(&conn, now).unwrap();
                 let event = report
                     .observations
@@ -4025,9 +3997,7 @@ fn checkpoint_retention_observations_follow_canonical_cursor_boundaries_privatel
             CREATE TEMP TABLE automation_event_checkpoints AS SELECT * FROM main.automation_event_checkpoints WHERE 0;").unwrap();
         }
         let before = conn.total_changes();
-        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = crate::timestamp::parse_rfc3339("2026-10-18T00:00:02Z").unwrap();
         let report = inspect(&conn, now).unwrap();
         let event = report
             .observations
@@ -4210,7 +4180,7 @@ fn checkpoint_cursor_and_retention_prerequisites_preserve_independent_evidence()
                     INSERT INTO temp.automation_event_stream_heads VALUES('run','PRIVATE_STREAM',0,1);").unwrap();
                 }
                 let before = conn.total_changes();
-                let report = inspect(&conn, Utc::now()).unwrap();
+                let report = inspect(&conn, UtcTime::now()).unwrap();
                 let event = report
                     .observations
                     .iter()
@@ -4348,7 +4318,7 @@ fn ambiguous_stream_heads_do_not_multiply_checkpoints_or_hide_independent_observ
                 CREATE TEMP TABLE automation_event_checkpoints AS SELECT * FROM main.automation_event_checkpoints WHERE 0;").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now())
+            let report = inspect(&conn, UtcTime::now())
                 .expect("ambiguous head metadata must preserve independent observations");
             let event = report
                 .observations
@@ -4404,7 +4374,7 @@ fn bounded_event_sequence_checks_detect_gaps_future_rows_and_orphans_without_pay
             UPDATE temp.automation_event_stream_heads SET next_sequence=100;").unwrap();
         }
         let before = conn.total_changes();
-        let report = inspect(&conn, Utc::now()).unwrap();
+        let report = inspect(&conn, UtcTime::now()).unwrap();
         let event = report
             .observations
             .iter()
@@ -4451,7 +4421,7 @@ fn sequence_report_rejects_future_rows_without_a_mismatched_stream() {
         CREATE TABLE main.automation_events(stream_kind,stream_id,sequence);
         INSERT INTO main.automation_event_stream_heads VALUES('run','PRIVATE_STREAM',0,0);
         INSERT INTO main.automation_events VALUES('run','PRIVATE_STREAM',0);").unwrap();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     let event = report
         .observations
         .iter_mut()
@@ -4473,7 +4443,7 @@ fn sequence_report_rejects_complete_observations_beyond_scan_caps() {
         (Fact::StoredEvents, sequences::MAX_EVENTS as u64 + 1),
     ] {
         let (_root, conn) = fixture();
-        let mut report = inspect(&conn, Utc::now()).unwrap();
+        let mut report = inspect(&conn, UtcTime::now()).unwrap();
         let event = report
             .observations
             .iter_mut()
@@ -4679,7 +4649,7 @@ fn sequence_prerequisites_cannot_be_supplied_by_temp_and_preserve_checkpoint_fac
                 CREATE TEMP TABLE automation_events(stream_kind,stream_id,sequence);").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now()).unwrap();
+            let report = inspect(&conn, UtcTime::now()).unwrap();
             let event = report
                 .observations
                 .iter()
@@ -4746,7 +4716,7 @@ fn sequence_invalid_and_budget_reports_preserve_counts_and_checkpoint_scope() {
                 VALUES('PRIVATE_TOKEN','run','head-0',-1,'2026-10-18T00:00:00Z','2099-01-01T00:00:00Z');").unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now()).unwrap();
+            let report = inspect(&conn, UtcTime::now()).unwrap();
             let event = report
                 .observations
                 .iter()
@@ -4823,7 +4793,7 @@ fn malformed_delivery_states_preserve_receipts_without_partial_delivery_counts()
                     CREATE TEMP TABLE automation_receipts(id); INSERT INTO temp.automation_receipts VALUES('PRIVATE_RECEIPT');").unwrap();
                 }
                 let before = conn.total_changes();
-                let report = inspect(&conn, Utc::now()).unwrap();
+                let report = inspect(&conn, UtcTime::now()).unwrap();
                 let delivery = report
                     .observations
                     .iter()
@@ -4881,7 +4851,7 @@ fn valid_delivery_states_include_null_and_ignore_temp_substitutes() {
         INSERT INTO main.automation_runs VALUES(NULL),('pending'),('pending'),('failed'),('delivered');
         CREATE TEMP TABLE automation_runs(delivery_state); INSERT INTO temp.automation_runs VALUES('PRIVATE_INVALID');").unwrap();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let delivery = report
         .observations
         .iter()
@@ -4901,7 +4871,7 @@ fn valid_delivery_states_include_null_and_ignore_temp_substitutes() {
     report.validate().unwrap();
     conn.execute_batch("INSERT INTO main.automation_runs VALUES('PENDING')")
         .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let delivery = report
         .observations
         .iter()
@@ -4951,7 +4921,7 @@ fn receipt_link_findings_detect_nonreciprocal_metadata_without_payload_reads() {
             CREATE TEMP TABLE automation_runs(id,receipt_id,delivery_state); CREATE TEMP TABLE automation_receipts(id,run_id);
             INSERT INTO temp.automation_runs VALUES('PRIVATE_RUN','PRIVATE_RECEIPT','failed');")).unwrap();
         let before = conn.total_changes();
-        let report = inspect(&conn, Utc::now()).unwrap();
+        let report = inspect(&conn, UtcTime::now()).unwrap();
         let delivery = report
             .observations
             .iter()
@@ -4987,7 +4957,7 @@ fn receipt_link_report_rejects_observed_links_when_receipt_store_is_missing() {
         let (_root, conn) = fixture();
         conn.execute_batch("DROP TABLE main.automation_receipts")
             .unwrap();
-        let mut report = inspect(&conn, Utc::now()).unwrap();
+        let mut report = inspect(&conn, UtcTime::now()).unwrap();
         let delivery = report
             .observations
             .iter_mut()
@@ -5099,7 +5069,7 @@ fn receipt_link_report_rejects_observed_links_beyond_receipt_scan_cap() {
         vec![Gap::ReceiptLinksInconsistent],
     ] {
         let (_root, conn) = fixture();
-        let mut report = inspect(&conn, Utc::now()).unwrap();
+        let mut report = inspect(&conn, UtcTime::now()).unwrap();
         let delivery = report
             .observations
             .iter_mut()
@@ -5124,7 +5094,7 @@ fn receipt_link_report_rejects_delivery_subsets_beyond_run_scan_cap() {
     ] {
         for (failed, pending) in [(257, 0), (0, 257), (128, 129)] {
             let (_root, conn) = fixture();
-            let mut report = inspect(&conn, Utc::now()).unwrap();
+            let mut report = inspect(&conn, UtcTime::now()).unwrap();
             let delivery = report
                 .observations
                 .iter_mut()
@@ -5159,7 +5129,7 @@ fn database_geometry_observes_main_freelist_without_claiming_disk_capacity() {
         .unwrap();
     assert!(free > 0, "fixture must contain reusable pages");
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let storage = report
         .observations
         .iter()
@@ -5183,7 +5153,7 @@ fn database_geometry_observes_main_freelist_without_claiming_disk_capacity() {
 #[test]
 fn database_geometry_rejects_incompatible_dto_sizes_partitions_and_derived_bytes() {
     let (_root, conn) = fixture();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     for (fact, value) in [
         (Fact::PageSizeBytes, 0),
         (Fact::PageSizeBytes, 511),
@@ -5234,7 +5204,7 @@ fn database_geometry_rejects_incompatible_dto_sizes_partitions_and_derived_bytes
 fn filesystem_capacity_has_a_separate_sample_without_paths_or_capacity_guarantees() {
     let (root, conn) = fixture();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let storage = report
         .observations
         .iter()
@@ -5260,7 +5230,7 @@ fn filesystem_capacity_has_a_separate_sample_without_paths_or_capacity_guarantee
 #[test]
 fn filesystem_capacity_gap_requires_the_omitted_pair_and_preserves_geometry() {
     let (_root, conn) = fixture();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     for gap in [
         Gap::FilesystemCapacityUnavailable,
         Gap::FilesystemCapacityMetadataInvalid,
@@ -5330,7 +5300,7 @@ fn filesystem_capacity_gap_requires_the_omitted_pair_and_preserves_geometry() {
 #[test]
 fn in_memory_capacity_is_unknown_without_hiding_database_geometry() {
     let conn = Connection::open_in_memory().unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let storage = report
         .observations
         .iter()
@@ -5385,7 +5355,7 @@ fn null_and_nontext_pass_timestamps_preserve_independent_categories() {
                     INSERT INTO temp.automation_scheduler_last_successful_pass VALUES(1,'2026-10-18T00:00:02Z');").unwrap();
                 }
                 let before = conn.total_changes();
-                let report = inspect(&conn, Utc::now())
+                let report = inspect(&conn, UtcTime::now())
                     .expect("malformed pass timestamp must remain a category finding");
                 let category = if table == "automation_scheduler_last_pass" {
                     Category::PlanningStartLag
@@ -5451,7 +5421,7 @@ fn latest_pass_status_requires_exact_text_despite_column_collation() {
                 .unwrap();
             }
             let before = conn.total_changes();
-            let report = inspect(&conn, Utc::now()).unwrap();
+            let report = inspect(&conn, UtcTime::now()).unwrap();
             let pass = report
                 .observations
                 .iter()
@@ -5508,7 +5478,7 @@ fn malformed_attempt_metadata_withholds_only_affected_counts() {
                         INSERT INTO temp.automation_attempts VALUES('shadow','shadow','failed',NULL,'launch_refused');").unwrap();
                 }
                 let before = conn.total_changes();
-                let report = inspect(&conn, Utc::now()).unwrap();
+                let report = inspect(&conn, UtcTime::now()).unwrap();
                 let failures = report
                     .observations
                     .iter()
@@ -5586,7 +5556,7 @@ fn canonical_attempt_metadata_and_concurrent_invalid_gaps_are_closed() {
     }
     conn.execute_batch("INSERT INTO main.automation_attempts VALUES(9,9,'succeeded',NULL,NULL);")
         .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let failures = report
         .observations
         .iter()
@@ -5606,7 +5576,7 @@ fn canonical_attempt_metadata_and_concurrent_invalid_gaps_are_closed() {
         CREATE TABLE main.automation_retry_state(consecutive_exhaustions);
         INSERT INTO main.automation_retry_state VALUES(-1);").unwrap();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let failures = report
         .observations
         .iter()
@@ -5683,7 +5653,7 @@ fn wal_sidecar_metadata_is_observed_without_reading_or_changing_it() {
     let path = std::path::PathBuf::from(sidecar);
     let before = std::fs::metadata(&path).unwrap().len();
     let changes = conn.total_changes();
-    let report = serde_json::to_value(inspect(&conn, Utc::now()).unwrap()).unwrap();
+    let report = serde_json::to_value(inspect(&conn, UtcTime::now()).unwrap()).unwrap();
     let storage = report["observations"]
         .as_array()
         .unwrap()
@@ -5711,7 +5681,7 @@ fn absent_wal_sidecar_report_is_sampled_zero_without_store_initialization() {
     let root = tempfile::tempdir().unwrap();
     let conn = Connection::open(root.path().join("PRIVATE_empty.sqlite3")).unwrap();
     let before = conn.total_changes();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let storage = report
         .observations
         .iter()
@@ -5731,7 +5701,7 @@ fn absent_wal_sidecar_report_is_sampled_zero_without_store_initialization() {
 #[test]
 fn wal_sidecar_fact_group_and_concurrent_gaps_are_closed() {
     let (_root, conn) = fixture();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let fields = [
         Fact::DatabaseWalSidecarPresent,
         Fact::DatabaseWalSidecarBytesEstimate,
@@ -5840,7 +5810,7 @@ fn retained_scheduled_planning_delay_is_separate_from_pass_and_runtime_start() {
         ('early', 'a', '2026-10-18T01:00:00Z', 'scheduled', '2026-10-18T00:59:59Z', '2026-10-18T01:00:00Z'),
         ('late', 'b', '2026-10-18T02:00:00+01:00', 'scheduled', '2026-10-18T01:00:00.250Z', '2026-10-18T01:00:01Z'),
         ('manual', 'c', '2026-10-18T00:00:00Z', 'manual', '2026-10-18T02:00:00Z', '2026-10-18T02:00:00Z');").unwrap();
-    let report = serde_json::to_value(inspect(&conn, Utc::now()).unwrap()).unwrap();
+    let report = serde_json::to_value(inspect(&conn, UtcTime::now()).unwrap()).unwrap();
     let planning = report["observations"]
         .as_array()
         .unwrap()
@@ -5865,7 +5835,7 @@ fn retained_scheduled_planning_delay_is_separate_from_pass_and_runtime_start() {
 #[test]
 fn planning_measurement_dto_is_atomic_bounded_and_independent_of_pass_scope() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     let category = |report: &mut Report| {
         report
             .observations
@@ -5927,7 +5897,7 @@ fn planning_measurement_dto_is_atomic_bounded_and_independent_of_pass_scope() {
         "ALTER TABLE automation_occurrences RENAME COLUMN created_at TO missing_created_at",
     )
     .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let planning = report
         .observations
         .iter()
@@ -5954,7 +5924,7 @@ fn planning_measurement_dto_is_atomic_bounded_and_independent_of_pass_scope() {
 #[test]
 fn completed_planning_scan_bounds_independent_occurrence_subsets() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     for variant in 0..3 {
         let mut report = original.clone();
         if variant == 0 {
@@ -6048,7 +6018,7 @@ fn retained_failure_history_counts_after_success_without_claiming_a_strict_strea
         ('c0','PRIVATE-HISTORY-C','2026-10-18T00:00:00Z','succeeded','2026-10-18T00:00:00Z','2026-10-18T00:00:00Z'),
         ('c1','PRIVATE-HISTORY-C','2026-10-18T00:00:01Z','failed','2026-10-18T00:00:00Z','2026-10-18T00:00:00Z');").unwrap();
     let before = conn.total_changes();
-    let report = serde_json::to_value(inspect(&conn, Utc::now()).unwrap()).unwrap();
+    let report = serde_json::to_value(inspect(&conn, UtcTime::now()).unwrap()).unwrap();
     let failures = report["observations"]
         .as_array()
         .unwrap()
@@ -6074,7 +6044,7 @@ fn retained_failure_history_counts_after_success_without_claiming_a_strict_strea
 #[test]
 fn completed_failure_history_rejects_disjoint_and_empty_cohort_contradictions() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     for variant in 0..5 {
         let mut report = original.clone();
         if variant <= 1 {
@@ -6171,7 +6141,7 @@ fn completed_failure_history_rejects_disjoint_and_empty_cohort_contradictions() 
 #[test]
 fn failure_history_dto_groups_and_missing_source_preserve_independent_facts() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     for variant in 0..9 {
         let mut report = original.clone();
         let history = report
@@ -6250,7 +6220,7 @@ fn failure_history_dto_groups_and_missing_source_preserve_independent_facts() {
         "ALTER TABLE automation_occurrences RENAME COLUMN automation_id TO missing_automation_id",
     )
     .unwrap();
-    let report = inspect(&conn, Utc::now()).unwrap();
+    let report = inspect(&conn, UtcTime::now()).unwrap();
     let history = report
         .observations
         .iter()
@@ -6273,7 +6243,7 @@ fn failure_history_dto_groups_and_missing_source_preserve_independent_facts() {
 #[test]
 fn failed_history_and_claimed_subsets_share_the_total_occurrence_cap() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     for lease_available in [false, true] {
         let mut report = original.clone();
         let queue = report
@@ -6358,7 +6328,7 @@ fn leases_fences(report: &mut Report) -> &mut Observation {
 #[test]
 fn stop_fences_are_counted_by_lease_without_their_identities() {
     let (_root, conn) = fixture();
-    let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 10, 22, 9, 0, 0).unwrap();
+    let now = UtcTime::from_ymd_hms(2026, 10, 22, 9, 0, 0).unwrap();
     conn.execute_batch(
         "INSERT INTO automation_stop_fences
             (run_id, session_id, owner, operation_key, acquired_at, execution_expires_at) VALUES
@@ -6409,7 +6379,7 @@ fn stop_fences_are_counted_by_lease_without_their_identities() {
 #[test]
 fn stop_fence_facts_are_whole_or_replaced_by_their_gap() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     let stop_facts = [
         Fact::StopFences,
         Fact::ActiveStopFences,
@@ -6501,7 +6471,7 @@ fn running_runs_separate_ended_sessions_and_retry_holds_without_identities() {
     )
     .unwrap();
     let before = conn.total_changes();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE"));
     assert_eq!(conn.total_changes(), before);
     report.validate().unwrap();
@@ -6520,7 +6490,7 @@ fn running_runs_separate_ended_sessions_and_retry_holds_without_identities() {
     // the occurrence counts are still read.
     conn.execute_batch("PRAGMA foreign_keys=OFF; DROP TABLE sessions; PRAGMA foreign_keys=ON")
         .unwrap();
-    let mut report = inspect(&conn, Utc::now()).unwrap();
+    let mut report = inspect(&conn, UtcTime::now()).unwrap();
     report.validate().unwrap();
     let queue = queue_of(&mut report);
     assert!(RUN_FACTS.iter().all(|fact| !queue.facts.contains_key(fact)));
@@ -6537,7 +6507,7 @@ fn running_runs_separate_ended_sessions_and_retry_holds_without_identities() {
 #[test]
 fn running_run_facts_are_bounded_subsets_or_replaced_by_their_gap() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     for variant in 0..8 {
         let mut report = original.clone();
         let queue = queue_of(&mut report);
@@ -6614,7 +6584,7 @@ const CANCELLATION_FACTS: [Fact; 4] = [
 #[test]
 fn pending_cancellations_are_counted_by_lease_without_their_identities() {
     let (_root, conn) = fixture();
-    let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 10, 22, 9, 0, 0).unwrap();
+    let now = UtcTime::from_ymd_hms(2026, 10, 22, 9, 0, 0).unwrap();
     for (n, state, expires) in [
         (1, "requested", "2026-10-22T09:00:30Z"),
         (2, "stopping", "2026-10-22T09:00:00Z"),
@@ -6679,7 +6649,7 @@ fn pending_cancellations_are_counted_by_lease_without_their_identities() {
 #[test]
 fn both_stop_ownership_gaps_keep_their_order() {
     let (_root, conn) = fixture();
-    let original = inspect(&conn, Utc::now()).unwrap();
+    let original = inspect(&conn, UtcTime::now()).unwrap();
     let stop_facts = [
         Fact::StopFences,
         Fact::ActiveStopFences,
@@ -6752,7 +6722,7 @@ fn stop_ownership_gaps_follow_every_lease_scope() {
              PRAGMA foreign_keys=ON",
         )
         .unwrap();
-        let mut report = inspect(&conn, Utc::now()).unwrap();
+        let mut report = inspect(&conn, UtcTime::now()).unwrap();
         report
             .validate()
             .unwrap_or_else(|error| panic!("{occurrences} {authority}: {error}"));

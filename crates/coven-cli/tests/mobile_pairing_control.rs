@@ -86,7 +86,7 @@ fn run_pairing_control(
                 json!({
                     "id": "11111111-1111-4111-8111-111111111111",
                     "terminalOutput": "Fixture invitation",
-                    "expiresAt": chrono::Utc::now() + chrono::Duration::minutes(5),
+                    "expiresAt": format!("{:.9}", jiff::Timestamp::now() + jiff::SignedDuration::from_mins(5)),
                 }),
             )
         } else if path.ends_with("/status") {

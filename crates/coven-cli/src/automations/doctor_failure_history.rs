@@ -1,8 +1,8 @@
 //! Retained failures after latest retained success; not a strict terminal streak.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
 
 use anyhow::{ensure, Result};
-use chrono::{DateTime, FixedOffset};
 use rusqlite::Connection;
 
 use super::super::contract::types::{AutomationId, OccurrenceState};
@@ -33,7 +33,7 @@ fn text(bytes: Option<Vec<u8>>, maximum: usize) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn instant(bytes: Option<Vec<u8>>) -> Option<DateTime<FixedOffset>> {
+fn instant(bytes: Option<Vec<u8>>) -> Option<UtcTime> {
     let value = crate::timestamp::parse_rfc3339(&text(bytes, 64)?).ok()?;
     u64::try_from(value.timestamp_millis())
         .ok()
@@ -56,8 +56,7 @@ pub(super) fn inspect(conn: &Connection) -> Result<Measurement> {
          FROM main.automation_occurrences LIMIT 257",
     )?;
     let mut rows = statement.query([])?;
-    let mut histories =
-        BTreeMap::<AutomationId, Vec<(DateTime<FixedOffset>, OccurrenceState)>>::new();
+    let mut histories = BTreeMap::<AutomationId, Vec<(UtcTime, OccurrenceState)>>::new();
     let mut total = 0;
     while let Some(row) = rows.next()? {
         if total == MAX_ROWS {

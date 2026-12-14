@@ -3,10 +3,10 @@
 //! deadline. The parent restarts the daemon's scheduler inside the timeout's
 //! stop lease, then runs passes after it. Both launch through no-op runtimes;
 //! no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -242,10 +242,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The enforcement claims the stop
@@ -285,7 +283,7 @@ fn pause_at(boundary: Boundary) -> Option<Pause<'static>> {
 
 /// Claims and launches the routine's 09:00 slot under `home`'s scheduler
 /// leadership, through a no-op runtime. Returns the leadership.
-fn launched(home: &Path, base: DateTime<Utc>) -> Result<SchedulerLeadership, &'static str> {
+fn launched(home: &Path, base: UtcTime) -> Result<SchedulerLeadership, &'static str> {
     let leadership = launch_slot(home, &synthetic_definition(), at(base, CLAIM))?;
     let conn = crate::store::open_store(&crate::api::store_path(home)).map_err(|_| FAILED)?;
     if run(&conn)? != Run::Running {
@@ -300,7 +298,7 @@ fn launched(home: &Path, base: DateTime<Utc>) -> Result<SchedulerLeadership, &'s
 pub(super) fn claim_slot(
     home: &Path,
     definition: &Value,
-    claim_at: DateTime<Utc>,
+    claim_at: UtcTime,
 ) -> Result<SchedulerLeadership, &'static str> {
     let conn = &crate::store::open_store(&crate::api::store_path(home)).map_err(|_| FAILED)?;
     let definition = RoutineDefinition::from_json(definition).map_err(|_| INVALID)?;
@@ -326,7 +324,7 @@ pub(super) fn claim_slot(
 pub(super) fn launch_slot(
     home: &Path,
     definition: &Value,
-    claim_at: DateTime<Utc>,
+    claim_at: UtcTime,
 ) -> Result<SchedulerLeadership, &'static str> {
     let leadership = claim_slot(home, definition, claim_at)?;
     let conn = &crate::store::open_store(&crate::api::store_path(home)).map_err(|_| FAILED)?;
@@ -621,7 +619,7 @@ struct Restarted {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Restarted, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Restarted, &'static str> {
     // One runtime confirms every stop and counts it, with every launch, for
     // the restart and each pass.
     let runtime = CountingRuntime::default();

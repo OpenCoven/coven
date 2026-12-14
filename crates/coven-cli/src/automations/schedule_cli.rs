@@ -2,8 +2,8 @@
 //! the daemon's `schedule.preview.v1` (coven#1908). Never opens the store or
 //! starts a daemon, and never prints daemon error text.
 
+use crate::timestamp::UtcTime;
 use anyhow::{anyhow, bail, Result};
-use chrono::{DateTime, Utc};
 use coven_client::{DaemonClient, DaemonEndpoint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,7 +23,7 @@ pub(crate) struct Args<'a> {
 }
 
 pub(crate) fn run(args: &Args<'_>, as_json: bool) -> Result<()> {
-    let request = request(args, Utc::now())?;
+    let request = request(args, UtcTime::now())?;
     let home = crate::paths::coven_home_dir()
         .map_err(|_| anyhow!("cannot resolve Coven home for the schedule preview"))?;
     let endpoint = DaemonEndpoint::discover(home).map_err(|_| {
@@ -68,7 +68,7 @@ pub(crate) fn run(args: &Args<'_>, as_json: bool) -> Result<()> {
 /// The request, checked with the daemon's own rules against this machine's
 /// clock before anything is sent. The messages are this command's, not the
 /// daemon's.
-fn request(args: &Args<'_>, now: DateTime<Utc>) -> Result<Value> {
+fn request(args: &Args<'_>, now: UtcTime) -> Result<Value> {
     let mut request = json!({"action": ACTION, "from": args.from, "to": args.to});
     if let Some(id) = args.automation {
         request["id"] = json!(id);
@@ -146,10 +146,8 @@ struct RowDto {
     occurrence_revision: Option<u64>,
 }
 
-fn instant(text: &str) -> Option<DateTime<Utc>> {
-    crate::timestamp::parse_rfc3339(text)
-        .ok()
-        .map(|instant| instant.with_timezone(&Utc))
+fn instant(text: &str) -> Option<UtcTime> {
+    crate::timestamp::parse_rfc3339(text).ok()
 }
 
 /// Accepts only the preview this command asked for, with the fields the
@@ -263,7 +261,7 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> UtcTime {
         instant("2027-01-04T00:00:00Z").unwrap()
     }
 

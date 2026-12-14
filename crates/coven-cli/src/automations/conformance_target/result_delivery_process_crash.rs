@@ -1,10 +1,10 @@
 //! Disposable result-delivery crash fixtures: a worker process discharges one
 //! settled run's result and is killed at a delivery boundary. No runtime
 //! launch, inbox turn or release claim.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -127,10 +127,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Hidden worker: its input cannot choose a database. Every invocation creates

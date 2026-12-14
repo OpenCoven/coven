@@ -1,5 +1,6 @@
 //! Durable authority and append-only O4 evidence. No runtime or policy decisions.
 
+use crate::timestamp::UtcTime;
 use rusqlite::{functions::FunctionFlags, params, Connection, OptionalExtension};
 use uuid::Uuid;
 
@@ -892,7 +893,7 @@ pub fn return_or_fence(
             return Err(ResolutionError::Busy.into());
         }
         use crate::timestamp::Rfc3339;
-        let now = chrono::Utc::now().nanos_z();
+        let now = UtcTime::now().nanos_z();
         let resolution = commit_absent_fence(&conn, request, &now)?;
         #[cfg(all(test, unix))]
         crate::adoption_resolution::faults::pause(

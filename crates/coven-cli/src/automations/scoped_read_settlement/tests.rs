@@ -2,10 +2,10 @@
 //! (#1606).
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::io::{self, Cursor, Write};
 use std::time::Duration;
 
-use chrono::Utc;
 use rusqlite::Connection;
 use serde_json::json;
 
@@ -101,7 +101,7 @@ fn withheld(sequence: u64) -> Operation {
 }
 
 fn close(conn: &Connection, channel: &str, operations: &[Operation]) {
-    record(conn, ATTEMPT, channel, operations, Utc::now()).unwrap();
+    record(conn, ATTEMPT, channel, operations, UtcTime::now()).unwrap();
 }
 
 /// A stream showing `calls` service tool calls, each answered.
@@ -474,9 +474,13 @@ fn dispatched() -> (Fixture, StoreGate) {
     let fixture = Fixture::new();
     fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
     let (_run, launched) = fixture.dispatch("notes");
-    let held = launch_scopes(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-        .expect("the dispatched attempt is authorized")
-        .held;
+    let held = launch_scopes(
+        &fixture.home.conn,
+        &fixture.launch(&launched),
+        UtcTime::now(),
+    )
+    .expect("the dispatched attempt is authorized")
+    .held;
     let gate = StoreGate::open(fixture.home.path(), held, Duration::from_millis(100), None)
         .expect("the gate opens");
     (fixture, gate)
@@ -495,8 +499,12 @@ fn a_launch_through_its_channel_records_a_close_that_reconciles() {
     let fixture = Fixture::new();
     fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
     let (_run, launched) = fixture.dispatch("notes");
-    let prepared = prepare(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-        .expect("the launch is admitted");
+    let prepared = prepare(
+        &fixture.home.conn,
+        &fixture.launch(&launched),
+        UtcTime::now(),
+    )
+    .expect("the launch is admitted");
     let results = read_through(prepared, &[read("notes/today.md"), read("note.txt")]);
     assert_eq!(results[0].0["content"], GRANTED);
     assert_eq!(results[1].0["refusal"], "scope_missing");
@@ -517,8 +525,12 @@ fn a_launch_no_relay_reached_records_an_empty_close() {
     let fixture = Fixture::new();
     fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
     let (_run, launched) = fixture.dispatch("notes");
-    let prepared = prepare(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-        .expect("the launch is admitted");
+    let prepared = prepare(
+        &fixture.home.conn,
+        &fixture.launch(&launched),
+        UtcTime::now(),
+    )
+    .expect("the launch is admitted");
     prepared.finish();
     assert_eq!(
         reconcile(&fixture.home.conn, &attempt_of(&fixture), None).unwrap(),
@@ -552,7 +564,7 @@ fn a_crash_after_commit_leaves_the_attempt_unreconciled_and_restart_invents_noth
     let prepared = prepare_with_gate(
         &fixture.home.conn,
         &fixture.launch(&launched),
-        Utc::now(),
+        UtcTime::now(),
         move |authorized| {
             Ok(Box::new(Crashing(StoreGate::open(
                 &home,
@@ -575,7 +587,7 @@ fn a_crash_after_commit_leaves_the_attempt_unreconciled_and_restart_invents_noth
 
     // The next daemon starts and recovers the session: it opens no channel,
     // adopts none and writes no close, so the attempt stays unreconciled.
-    let restarted = Utc::now().millis_z();
+    let restarted = UtcTime::now().millis_z();
     crate::daemon::recover_orphaned_sessions(fixture.home.path(), &restarted).unwrap();
     crate::daemon::recover_stale_scoped_read_channels(fixture.home.path());
     assert_eq!(
@@ -694,8 +706,12 @@ fn closes_hold_no_content_path_pattern_or_name() {
     .unwrap();
     fixture.create("notes", r0(vec![scope("notes/deep", true)]), "ACTIVE");
     let (_run, launched) = fixture.dispatch("notes");
-    let prepared = prepare(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-        .expect("the launch is admitted");
+    let prepared = prepare(
+        &fixture.home.conn,
+        &fixture.launch(&launched),
+        UtcTime::now(),
+    )
+    .expect("the launch is admitted");
     let results = read_through(
         prepared,
         &[

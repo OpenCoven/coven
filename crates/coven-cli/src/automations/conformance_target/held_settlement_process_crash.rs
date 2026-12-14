@@ -4,10 +4,10 @@
 //! deadline passes. The parent restarts the daemon's scheduler, then runs
 //! passes after the deadline. Both launch through no-op runtimes; no runtime
 //! process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -231,10 +231,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The session's failure commits on its
@@ -532,7 +530,7 @@ struct Restarted {
 fn recover(
     home: &Path,
     path: &Path,
-    base: DateTime<Utc>,
+    base: UtcTime,
     stage: Stage,
 ) -> Result<Restarted, &'static str> {
     // One runtime counts every stop and launch for the restart and each pass.

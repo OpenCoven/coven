@@ -42,11 +42,11 @@
 //! ledger state it was decided against.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
 
@@ -501,7 +501,7 @@ pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<Led
 pub(crate) fn observation(
     conn: &Connection,
     root_id: &str,
-    observed_at: DateTime<Utc>,
+    observed_at: UtcTime,
 ) -> Result<Option<Value>> {
     ensure_familiar_ledger_schema(conn)?;
     conn.query_row(
@@ -572,7 +572,7 @@ pub(crate) fn route(
     conn: &Connection,
     coven_home: &Path,
     authority: CommandAuthority,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> (u16, ControlActionResponse) {
     let action = payload
         .get("action")
@@ -643,7 +643,7 @@ fn execute(
     coven_home: &Path,
     action: &str,
     payload: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Outcome> {
     let adoption_key = match required_text(payload, "adoptionKey") {
         Ok(key) => key.to_owned(),
@@ -765,7 +765,7 @@ struct Command<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
     payload: &'a Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
     adoption_key: &'a str,
     request_digest: &'a str,
 }
@@ -1282,7 +1282,7 @@ fn get(conn: &Connection, payload: &Value) -> Result<std::result::Result<Value, 
 
 /// The millisecond UTC form both the Familiar Contract and Coven's authority
 /// timestamps accept.
-fn timestamp(at: DateTime<Utc>) -> String {
+fn timestamp(at: UtcTime) -> String {
     at.millis_z()
 }
 
@@ -1298,7 +1298,6 @@ fn random_hex() -> Result<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     const WARD: &str = "principal_key_fingerprint = \"SHA256:abc\"\nprotected_surface = [\"SOUL.md\"]\n\n[[surface]]\npath = \"SOUL.md\"\ntier = 0\n";
 
@@ -1406,10 +1405,10 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn at(seconds: i64) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 3, 21, 0, 0).unwrap()
-            + chrono::TimeDelta::seconds(seconds)
-            + chrono::TimeDelta::microseconds(400)
+    pub(crate) fn at(seconds: i64) -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 3, 21, 0, 0).unwrap()
+            + jiff::SignedDuration::from_secs(seconds)
+            + jiff::SignedDuration::from_micros(400)
     }
 
     pub(crate) fn revision_id(result: &Value) -> String {

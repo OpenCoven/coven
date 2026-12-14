@@ -1,4 +1,5 @@
 use super::*;
+use crate::timestamp::UtcTime;
 use crate::{
     api::NoopSessionRuntime, control_plane::route_action_with_authority,
     familiar_ledger::tests::Home,
@@ -342,7 +343,7 @@ fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
         home.path(),
         &owner.key_id,
         "retired for restart test",
-        Utc::now(),
+        UtcTime::now(),
     )
     .unwrap();
     let replay = run(request(key), &reopened, home.path(), host).unwrap();
@@ -449,7 +450,7 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
-    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
     let packet = crate::store::durable_transaction(&home.conn, || {
         reserve(
             &home.conn,
@@ -511,7 +512,7 @@ fn first_reservation_rolls_back_its_schema_with_the_attempt() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
-    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
     let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
         reserve(
             &home.conn,
@@ -676,12 +677,12 @@ fn legacy_psyche_harness_still_plans_and_launches_manually() {
         CommandAuthority::OwnerLocal,
     );
     assert!(response.accepted);
-    let now = Utc::now();
+    let now = UtcTime::now();
     let planned = occurrences::plan_latest_due_occurrence(
         &home.conn,
         &definition,
         now,
-        now + TimeDelta::hours(25),
+        now + jiff::SignedDuration::from_hours(25),
     )
     .unwrap();
     assert!(matches!(planned, occurrences::PlanOutcome::Planned(_)));
@@ -769,9 +770,9 @@ fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovisio
     let home = Home::new();
     let role = AuthorityKeyRole::DispatchAuthority;
     let initial =
-        authority_keys::current_signing_key(&home.conn, home.path(), role, Utc::now()).unwrap();
+        authority_keys::current_signing_key(&home.conn, home.path(), role, UtcTime::now()).unwrap();
     let id = initial.record().key_id.clone();
-    let at = initial.record().valid_from + TimeDelta::seconds(1);
+    let at = initial.record().valid_from + jiff::SignedDuration::from_secs(1);
     authority_keys::rotate_signing_key(&home.conn, home.path(), role, at).unwrap();
     let inspect = || {
         run(
@@ -790,7 +791,7 @@ fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovisio
     assert_eq!(retired["validUntil"], at.millis_z());
     assert!(retired["revokedAt"].is_null());
     assert_eq!(changes, home.conn.total_changes());
-    let revoked = at + TimeDelta::seconds(1);
+    let revoked = at + jiff::SignedDuration::from_secs(1);
     authority_keys::revoke_key(
         &home.conn,
         home.path(),
@@ -881,7 +882,7 @@ mod recovery_cases {
     }
 
     fn reserve_only(home: &Home) -> Value {
-        authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+        authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
         crate::store::durable_transaction(&home.conn, || {
             reserve(
                 &home.conn,
@@ -1155,7 +1156,7 @@ mod recovery_cases {
         let attempt = &p["invocation"]["attemptId"];
         let key = "exact-stop:legacy";
         let original = crate::automations::cancel_commands::execute_attempt_cancel(&home.conn,&NoopSessionRuntime,
-            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),Utc::now()).unwrap();
+            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),UtcTime::now()).unwrap();
         assert!(
             matches!(original,crate::automations::cancel_commands::CancelExecution::Rejected(err) if err.code()==ErrorCode::CancelPending)
         );
@@ -1342,7 +1343,7 @@ mod recovery_cases {
         let (home, project) = setup();
         let owner = crate::automations::owner_grants::owner_principal_id(
             &home.conn,
-            &Utc::now().millis_z(),
+            &UtcTime::now().millis_z(),
         )
         .unwrap();
         let mut def = digest_definition(project.path(), "ACTIVE");
@@ -1524,7 +1525,7 @@ mod recovery_cases {
                 if let HostOperation::Adopt(conn, delivery_started) = mode {
                     let permit = recovery::commit_issuance(conn, home, p, &fresh_host_nonce())?;
                     let id = permit["authentication"]["keyId"].as_str().unwrap();
-                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
                     if revoke {
                         authority_keys::revoke_key(conn, home, id, "incident", at)?;
                     } else {
@@ -1585,7 +1586,7 @@ mod recovery_cases {
             let id = out["packet"]["invocation"]["authentication"]["keyId"]
                 .as_str()
                 .unwrap();
-            let at = Utc::now() + TimeDelta::milliseconds(1);
+            let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
             authority_keys::rotate_signing_key(
                 &home.conn,
                 home.path(),
@@ -1603,7 +1604,7 @@ mod recovery_cases {
                     home.path(),
                     id,
                     "historical compromise",
-                    at + TimeDelta::milliseconds(1),
+                    at + jiff::SignedDuration::from_millis(1),
                 )
                 .unwrap();
                 let report = reconcile(&home.conn, home.path());
@@ -1691,7 +1692,7 @@ fn event_subscription_commits_only_a_contiguous_authenticated_prefix() {
     let stream = json!({"attemptId":inv["attemptId"],"producerInstance":inv["producerInstance"],"invocationKey":key,
         "requestDigest":inv["requestDigest"],"executionId":execution});
     let id = digest(&stream).unwrap();
-    let epoch = Utc::now().timestamp() / 86400;
+    let epoch = UtcTime::now().timestamp() / 86400;
     let page = |after: u8, last: u8, more: bool| {
         let kinds = ["reserved", "result_available", "receipt_verified"];
         let events = (after + 1..=last)
@@ -2360,7 +2361,7 @@ mod pair_outcomes {
         let key_id = accepted["packet"]["invocation"]["authentication"]["keyId"]
             .as_str()
             .unwrap();
-        let at = Utc::now() + TimeDelta::milliseconds(1);
+        let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
         authority_keys::rotate_signing_key(
             &home.conn,
             home.path(),
@@ -2381,7 +2382,7 @@ mod pair_outcomes {
             home.path(),
             key_id,
             "compromised",
-            at + TimeDelta::milliseconds(1),
+            at + jiff::SignedDuration::from_millis(1),
         )
         .unwrap();
         let revoked = run(reconcile(), &home.conn, home.path(), |_, _, _| {
@@ -2945,7 +2946,7 @@ mod pair_outcomes {
                 );
                 // The lane permit is no host permit, in name or in signature domain.
                 let mut retagged = permit.clone();
-                TrustedAuthority::new(&home.conn, home.path(), Utc::now())
+                TrustedAuthority::new(&home.conn, home.path(), UtcTime::now())
                     .seal(&mut retagged, b"opencoven:coven-psyche-host-admission:v1")
                     .unwrap();
                 assert_ne!(retagged["integrity"], permit["integrity"]);
@@ -3220,7 +3221,7 @@ mod pair_outcomes {
             permit["authentication"]["keyId"],
             invocation["authentication"]["keyId"]
         );
-        let authority = TrustedAuthority::new(&home.conn, home.path(), Utc::now());
+        let authority = TrustedAuthority::new(&home.conn, home.path(), UtcTime::now());
         let mut resealed = permit.clone();
         authority
             .seal(&mut resealed, b"opencoven:coven-psyche-worker-stop:v1")
@@ -3741,7 +3742,7 @@ mod pair_outcomes {
                     let id = packet["invocation"]["authentication"]["keyId"]
                         .as_str()
                         .unwrap();
-                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
                     if revoke {
                         authority_keys::revoke_key(&conn, home.path(), id, "incident", at).unwrap();
                     } else {

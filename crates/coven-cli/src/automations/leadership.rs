@@ -1,8 +1,8 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use rusqlite::{params, Connection, TransactionBehavior};
 
@@ -54,11 +54,7 @@ pub(crate) struct SchedulerLeadership {
 }
 
 impl SchedulerLeadership {
-    pub(crate) fn acquire(
-        coven_home: &Path,
-        conn: &Connection,
-        now: DateTime<Utc>,
-    ) -> Result<Self> {
+    pub(crate) fn acquire(coven_home: &Path, conn: &Connection, now: UtcTime) -> Result<Self> {
         crate::daemon::ensure_windows_supervised_or_private_coven_home(coven_home)?;
         let lock_path = scheduler_lock_path(coven_home);
         let lock = crate::state_lock::open_lock_file(&lock_path)?;
@@ -145,7 +141,7 @@ fn scheduler_lock_path(coven_home: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
+    use crate::timestamp::UtcTime;
 
     use super::SchedulerLeadership;
 
@@ -156,7 +152,7 @@ mod tests {
         crate::store::initialize_store(&home.join("coven.sqlite3")).unwrap();
         let first_conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         let second_conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 12, 0, 0).unwrap();
 
         let _first = SchedulerLeadership::acquire(home, &first_conn, now).unwrap();
         let error = SchedulerLeadership::acquire(home, &second_conn, now)
@@ -177,7 +173,7 @@ mod tests {
         let home = temp.path();
         crate::store::initialize_store(&home.join("coven.sqlite3")).unwrap();
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 12, 0, 0).unwrap();
 
         let first = SchedulerLeadership::acquire(home, &conn, now).unwrap();
         let first_fence = first.fence();
@@ -186,7 +182,8 @@ mod tests {
         drop(first);
 
         let second =
-            SchedulerLeadership::acquire(home, &conn, now + chrono::Duration::seconds(1)).unwrap();
+            SchedulerLeadership::acquire(home, &conn, now + jiff::SignedDuration::from_secs(1))
+                .unwrap();
         let second_fence = second.fence();
 
         assert_eq!(second_fence.generation(), 2);
@@ -200,7 +197,7 @@ mod tests {
         let home = temp.path();
         crate::store::initialize_store(&home.join("coven.sqlite3")).unwrap();
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 12, 0, 0).unwrap();
         let mut leadership = SchedulerLeadership::acquire(home, &conn, now).unwrap();
         let fence = leadership.fence();
 
@@ -209,7 +206,8 @@ mod tests {
 
         drop(leadership);
         let mut successor =
-            SchedulerLeadership::acquire(home, &conn, now + chrono::Duration::seconds(1)).unwrap();
+            SchedulerLeadership::acquire(home, &conn, now + jiff::SignedDuration::from_secs(1))
+                .unwrap();
         conn.execute(
             "UPDATE automation_scheduler_authority
              SET owner_id = 'new-owner', generation = generation + 1

@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashSet;
 use std::error::Error;
 use std::ffi::OsString;
@@ -751,8 +752,9 @@ impl MemoryRoot {
                 let updated_at = modified
                     .map(relative_time)
                     .unwrap_or_else(|| "—".to_string());
-                let modified_utc: chrono::DateTime<chrono::Utc> =
-                    modified.unwrap_or(SystemTime::UNIX_EPOCH).into();
+                let modified_utc = modified
+                    .and_then(UtcTime::from_system)
+                    .unwrap_or(UtcTime::from_jiff(jiff::Timestamp::UNIX_EPOCH));
                 let updated_at_iso = modified_utc.secs_z();
                 records.push(MemoryRecord {
                     id,
@@ -982,7 +984,7 @@ pub fn memory_overview(coven_home: &Path) -> Result<MemoryOverviewDto> {
         .map(|record| record.updated_at_iso.as_str())
         .max()
         .map(str::to_string);
-    let generated_at = chrono::Utc::now().secs_z();
+    let generated_at = UtcTime::now().secs_z();
 
     Ok(MemoryOverviewDto {
         generated_at: generated_at.clone(),

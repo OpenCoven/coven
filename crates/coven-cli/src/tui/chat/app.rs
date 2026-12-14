@@ -3,6 +3,7 @@
 
 use super::workspace::ChatWorkspace;
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -2584,7 +2585,7 @@ impl App {
                     } else {
                         crate::coven_calls::CovenCallStatus::Failed
                     };
-                    let ended_at = chrono::Utc::now().millis_z();
+                    let ended_at = UtcTime::now().millis_z();
                     if let Err(_err) = crate::coven_calls::emit_terminal(
                         home,
                         &call_id,
@@ -2620,7 +2621,7 @@ impl App {
                 if let (Some(call_id), Some(home)) =
                     (self.active_call_id.take(), self.coven_home.as_deref())
                 {
-                    let ended_at = chrono::Utc::now().millis_z();
+                    let ended_at = UtcTime::now().millis_z();
                     if let Err(_err) = crate::coven_calls::emit_terminal(
                         home,
                         &call_id,
@@ -2715,7 +2716,10 @@ impl App {
             return;
         }
 
-        let filename = format!("chat-{}.md", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let filename = format!(
+            "chat-{}.md",
+            jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+        );
         let path = export_dir.join(&filename);
 
         let mut content = String::from("# Coven Chat Export\n\n");
@@ -3027,7 +3031,7 @@ fn doctor_harness_inventory(
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 fn timestamp_now() -> String {
-    chrono::Local::now().format("%H:%M").to_string()
+    crate::timestamp::local_clock(UtcTime::now(), "%H:%M")
 }
 
 fn current_project_label() -> String {

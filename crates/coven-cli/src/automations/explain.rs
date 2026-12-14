@@ -11,8 +11,8 @@
 //! validation text, lease owners and authority profiles do not.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -797,7 +797,7 @@ const MAX_STORED_TIME: usize = 64;
 /// receipt's file name stays well inside every platform's limit.
 const MAX_RECEIPT_ID: usize = 200;
 
-pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result<Lookup> {
+pub(crate) fn explain(conn: &Connection, id: &str, now: UtcTime) -> Result<Lookup> {
     // A deferred transaction: every read below comes from one snapshot, and
     // dropping it writes nothing.
     let snapshot = conn
@@ -875,9 +875,7 @@ pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
         (Some(Ok((latest, revision_updated_at))), Some(definition))
             if !quarantined && definition.status == RoutineStatus::Active =>
         {
-            let created = crate::timestamp::parse_rfc3339(&created_at)
-                .map(|created| created.with_timezone(&Utc))
-                .unwrap_or(now);
+            let created = crate::timestamp::parse_rfc3339(&created_at).unwrap_or(now);
             let cursor = planning_cursor(created.max(*revision_updated_at), *latest);
             let due = latest_due_slot_after(definition, cursor, now)
                 .map_err(|_| anyhow!("the routine schedule could not be evaluated"))?;
@@ -924,11 +922,7 @@ pub(crate) fn explain(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
 /// already exists the slot counts as fenced and nothing is created; when
 /// another occurrence holds the routine's slot, planning fails the routine,
 /// which keeps it from claiming.
-fn planned_slot(
-    conn: &Connection,
-    id: &str,
-    slot: DateTime<Utc>,
-) -> Result<(bool, Option<DateTime<Utc>>)> {
+fn planned_slot(conn: &Connection, id: &str, slot: UtcTime) -> Result<(bool, Option<UtcTime>)> {
     let (fenced, taken) = conn
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM main.automation_occurrences WHERE id = ?1),
@@ -949,9 +943,9 @@ fn work(
     conn: &Connection,
     id: &str,
     admitted: bool,
-    due_slot: Option<DateTime<Utc>>,
+    due_slot: Option<UtcTime>,
     generation: Option<i64>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(Vec<WorkItem>, bool)> {
     let admitted: Vec<&str> = if admitted { vec![id] } else { Vec::new() };
     let admitted =
@@ -1046,7 +1040,7 @@ fn work(
             String::from_utf8(stored).ok().and_then(|stored| {
                 crate::timestamp::parse_rfc3339(&stored)
                     .ok()
-                    .map(|deadline| (deadline.with_timezone(&Utc), stored))
+                    .map(|deadline| (deadline, stored))
             })
         });
         let expired = matches!(&deadline, Some(Some((deadline, _))) if *deadline <= now);
@@ -1083,8 +1077,7 @@ fn work(
         let launch_read = parses(launched) && contains(receipt, contained);
         let fence_expiry = fence_expiry
             .and_then(|expiry| String::from_utf8(expiry).ok())
-            .and_then(|expiry| crate::timestamp::parse_rfc3339(&expiry).ok())
-            .map(|expiry| expiry.with_timezone(&Utc));
+            .and_then(|expiry| crate::timestamp::parse_rfc3339(&expiry).ok());
         let fence_expired = fence_expiry.is_some_and(|expiry| expiry <= now);
         let fenced_step = fence_owner
             .and(match fence_reach {
@@ -1329,7 +1322,7 @@ fn condition(code: Code, next_step: NextStep) -> Condition {
 fn canonical(stored: &str) -> Option<String> {
     crate::timestamp::parse_rfc3339(stored)
         .ok()
-        .map(|instant| instant.with_timezone(&Utc).millis_z())
+        .map(|instant| instant.millis_z())
 }
 
 /// Failure classes are snake_case tokens; the free-form reason beside them is

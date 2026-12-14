@@ -1,4 +1,6 @@
 //! Bounded conformance observations; no provider values, paths or raw errors.
+#[cfg(test)]
+use crate::timestamp::UtcTime;
 use std::fmt::Write as _;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
@@ -340,10 +342,8 @@ mod tests {
             release: Mutex<std::sync::mpsc::Receiver<()>>,
         }
         impl AutomationClock for ControlledClock {
-            fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
-                crate::timestamp::parse_rfc3339("2099-09-03T12:00:00Z")
-                    .unwrap()
-                    .with_timezone(&chrono::Utc)
+            fn now_utc(&self) -> UtcTime {
+                crate::timestamp::parse_rfc3339("2099-09-03T12:00:00Z").unwrap()
             }
             fn monotonic_now(&self) -> MonotonicInstant {
                 self.system.monotonic_now()

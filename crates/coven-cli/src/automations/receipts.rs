@@ -5,10 +5,10 @@
 #![allow(dead_code)]
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use serde_json::Value;
@@ -65,7 +65,7 @@ fn build_authority_receipt(
     receipt_id: &str,
     binding: &AutomationExecutionBinding,
     familiar_id: &str,
-    produced_at: DateTime<Utc>,
+    produced_at: UtcTime,
     observation: ReceiptObservation,
 ) -> Result<AutomationReceipt> {
     let produced_at = Timestamp::new(produced_at.millis_z())?;
@@ -119,7 +119,7 @@ pub(crate) fn build_no_launch_receipt(
     receipt_id: &str,
     binding: &AutomationExecutionBinding,
     familiar_id: &str,
-    produced_at: DateTime<Utc>,
+    produced_at: UtcTime,
 ) -> Result<AutomationReceipt> {
     build_authority_receipt(
         receipt_id,
@@ -186,7 +186,7 @@ pub(crate) fn build_launched_receipt(
     binding: &AutomationExecutionBinding,
     familiar_id: &str,
     evidence: &RuntimeTerminalEvidence,
-    produced_at: DateTime<Utc>,
+    produced_at: UtcTime,
 ) -> Result<AutomationReceipt> {
     let RuntimeSideEffects::Observed { maximum_class, .. } = evidence.side_effects else {
         anyhow::bail!("a launched receipt requires observed side effects");
@@ -252,7 +252,7 @@ pub(super) fn build_psyche_receipt(
     receipt_id: &str,
     binding: &AutomationExecutionBinding,
     familiar_id: &str,
-    at: DateTime<Utc>,
+    at: UtcTime,
     result: &serde_json::Value,
     failure: Option<(&'static str, &'static str)>,
 ) -> Result<AutomationReceipt> {
@@ -1549,7 +1549,7 @@ pub(super) mod tests {
     use crate::automations::store::insert_definition;
     use crate::store::initialize_store;
     use crate::timestamp::Rfc3339;
-    use chrono::{DateTime, Utc};
+    use crate::timestamp::UtcTime;
     use rusqlite::Connection;
     use serde_json::{json, Value};
     use std::path::PathBuf;
@@ -1560,7 +1560,7 @@ pub(super) mod tests {
         store_path: PathBuf,
         conn: Connection,
         definition_digest: String,
-        produced_at: DateTime<Utc>,
+        produced_at: UtcTime,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1617,7 +1617,7 @@ pub(super) mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let opened_at = Utc::now();
+        let opened_at = UtcTime::now();
         insert_claimed_occurrence(
             &conn,
             "occurrence-daily-1",
@@ -1641,7 +1641,7 @@ pub(super) mod tests {
                  WHERE id = 'occurrence-daily-1'",
                 rusqlite::params![
                     attempt_occurrence_id,
-                    (opened_at + chrono::Duration::seconds(1)).nanos_z(),
+                    (opened_at + jiff::SignedDuration::from_secs(1)).nanos_z(),
                 ],
             )
             .unwrap();
@@ -1656,7 +1656,7 @@ pub(super) mod tests {
                 session_id: None,
                 familiar_id: Some("charm"),
                 runtime: "coven-code",
-                timeout_at: opened_at + chrono::Duration::minutes(30),
+                timeout_at: opened_at + jiff::SignedDuration::from_mins(30),
             },
             opened_at,
         )
@@ -1679,11 +1679,11 @@ pub(super) mod tests {
                 "automation:run-daily-1:1",
                 authority_extension_json,
                 opened_at.millis_z(),
-                (opened_at + chrono::Duration::seconds(5)).millis_z(),
+                (opened_at + jiff::SignedDuration::from_secs(5)).millis_z(),
             ],
         )
         .unwrap();
-        let produced_at = opened_at + chrono::Duration::seconds(5);
+        let produced_at = opened_at + jiff::SignedDuration::from_secs(5);
         record_run_finish(
             &conn,
             "run-daily-1",

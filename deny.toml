@@ -16,7 +16,7 @@ yanked = "deny"
 # unmaintained, not vulnerable, and reports no safe upgrade. Keep this scoped
 # here until turbovec/faer/tokenizers move off paste or we replace that stack.
 #
-# coven-cli, coven-memory and the pinned coven-host still use chrono.
+# Only the pinned coven-host still uses chrono (OpenCoven/coven-host#44).
 # RUSTSEC-2026-0543 marks all versions unmaintained. Remove this exception
 # once the stored timestamp migration in #1798 clears the resolved graph.
 ignore = [

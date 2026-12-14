@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashSet;
 use std::env::VarError;
 use std::ffi::{OsStr, OsString};
@@ -13,7 +14,6 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::Utc;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use uuid::Uuid;
 
@@ -3215,7 +3215,7 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     // so they become searchable. This is a one-time cost per session: once
     // `transcript_indexed_at` is set the ingest function is a no-op.
     let coven_home = coven_home_dir()?;
-    let now = chrono::Utc::now().nanos_z();
+    let now = UtcTime::now().nanos_z();
     let mut ingest_warned = false;
     match store::list_uningest_external_sessions(&conn) {
         Ok(pending) => {
@@ -6338,7 +6338,7 @@ fn run_session(
     let coven_home = coven_home_dir()?;
     let store_path = coven_store_path()?;
     let conn = store::open_store(&store_path)?;
-    let now = Utc::now().nanos_z();
+    let now = UtcTime::now().nanos_z();
 
     // Expand @path / @T-<id> / @@search refs before dispatching to the harness.
     // Keep the original `prompt` for session title and human-facing output so titles
@@ -7565,7 +7565,7 @@ fn joined_prompt(prompt_args: &[String]) -> Result<String> {
 }
 
 pub(crate) fn current_timestamp() -> String {
-    Utc::now().nanos_z()
+    UtcTime::now().nanos_z()
 }
 
 fn session_title(title: Option<&str>, prompt: &str) -> String {

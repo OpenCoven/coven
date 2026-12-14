@@ -5,8 +5,8 @@
 //! anchor, so updates mutate in place while the id stays stable.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -186,7 +186,7 @@ pub(crate) fn ensure_mission_columns(conn: &Connection) -> Result<()> {
 }
 
 fn now_iso() -> String {
-    Utc::now().millis_z()
+    UtcTime::now().millis_z()
 }
 
 pub(crate) fn monotonic_definition_timestamp(

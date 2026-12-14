@@ -8,10 +8,10 @@
 //! parent restarts the daemon's scheduler, the owner sends the same request
 //! again, and passes after the backoff must launch nothing. Every launch goes
 //! through a no-op runtime; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -354,10 +354,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(crate::timestamp::parse_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The slot's launch commits first, and
@@ -439,7 +437,7 @@ impl Request {
         &self,
         conn: &Connection,
         runtime: &dyn crate::api::SessionRuntime,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<CancelExecution, String> {
         match self.scene {
             Scene::Waiting => {
@@ -454,7 +452,7 @@ impl Request {
 
 /// The answer that withdrew the waiting retry at `cancelled_at`, naming the
 /// store's occurrence, run and retry.
-fn withdrawn(conn: &Connection, cancelled_at: DateTime<Utc>) -> Result<Value, &'static str> {
+fn withdrawn(conn: &Connection, cancelled_at: UtcTime) -> Result<Value, &'static str> {
     let (occurrence_id, run_id, attempt_id): (String, String, String) = conn
         .query_row(
             "SELECT r.occurrence_id, r.id, a.id
@@ -803,8 +801,8 @@ fn reissue(
     conn: &Connection,
     runtime: &CountingRuntime,
     request: &Request,
-    now: DateTime<Utc>,
-    answered_at: DateTime<Utc>,
+    now: UtcTime,
+    answered_at: UtcTime,
 ) -> Result<Answer, &'static str> {
     let before = snapshot(conn)?;
     let execution = request.send(conn, runtime, now).map_err(|_| REFUSED)?;
@@ -881,7 +879,7 @@ struct Restarted {
 fn recover(
     home: &Path,
     path: &Path,
-    base: DateTime<Utc>,
+    base: UtcTime,
     boundary: Boundary,
 ) -> Result<Restarted, &'static str> {
     let scene = boundary.scene();

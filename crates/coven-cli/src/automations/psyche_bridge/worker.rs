@@ -7,6 +7,7 @@
 //! Nothing is stored. The host permit's durable issuance already leaves entry uncertain
 //! until the host is observed, and a refused lane does not narrow that.
 use super::*;
+use crate::timestamp::UtcTime;
 use std::cell::{Cell, RefCell};
 
 /// The two lanes in dependency order, under the two-lane names. A role catalog's first
@@ -141,8 +142,8 @@ fn authorize(conn: &Connection, home: &Path, packet: &Value) -> Result<()> {
     let until = packet["executionBinding"]["authorization"]["validUntil"]
         .as_str()
         .context("missing authority deadline")?
-        .parse::<chrono::DateTime<Utc>>()?;
-    ensure!(Utc::now() < until, "authorization window closed");
+        .parse::<UtcTime>()?;
+    ensure!(UtcTime::now() < until, "authorization window closed");
     recovery::require_original_signer(conn, home, packet)
 }
 
@@ -255,7 +256,7 @@ pub(super) fn admit(
         "worker assignment differs from the signed enrollment"
     );
     authorize(&gate, home, packet)?;
-    let permit = TrustedAuthority::new(&gate, home, Utc::now()).psyche_worker_admission(
+    let permit = TrustedAuthority::new(&gate, home, UtcTime::now()).psyche_worker_admission(
         &packet["invocation"],
         request.nonce,
         request.execution,
@@ -335,7 +336,7 @@ fn prepare_stop<'c>(
         "worker stop needs the issued host permit"
     );
     recovery::require_original_signer(&gate, home, packet)?;
-    let permit = TrustedAuthority::new(&gate, home, Utc::now()).psyche_worker_stop(
+    let permit = TrustedAuthority::new(&gate, home, UtcTime::now()).psyche_worker_stop(
         &packet["invocation"],
         &lane.nonce,
         &lane.execution,

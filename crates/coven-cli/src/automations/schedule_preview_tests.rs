@@ -1,6 +1,6 @@
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -11,10 +11,8 @@ use crate::automations::occurrences::{
 };
 use crate::automations::store::insert_definition_at;
 
-fn at(text: &str) -> DateTime<Utc> {
-    crate::timestamp::parse_rfc3339(text)
-        .unwrap()
-        .with_timezone(&Utc)
+fn at(text: &str) -> UtcTime {
+    crate::timestamp::parse_rfc3339(text).unwrap()
 }
 
 fn definition(id: &str, status: &str, rrule: &str, timezone: &str) -> RoutineDefinition {
@@ -52,7 +50,7 @@ fn request(id: Option<&str>, from: &str, to: &str, observed_at: &str) -> Preview
     }
 }
 
-fn found(conn: &Connection, request: &PreviewRequest, now: DateTime<Utc>) -> Preview {
+fn found(conn: &Connection, request: &PreviewRequest, now: UtcTime) -> Preview {
     match preview(conn, request, now).unwrap() {
         Lookup::Found(preview) => preview,
         Lookup::NotFound => panic!("not found"),
@@ -70,12 +68,7 @@ fn slots_with(preview: &Preview, disposition: Disposition) -> BTreeSet<String> {
 }
 
 /// Scheduled occurrences the store holds inside `[from, to)`.
-fn planned_in(
-    conn: &Connection,
-    id: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> BTreeSet<String> {
+fn planned_in(conn: &Connection, id: &str, from: UtcTime, to: UtcTime) -> BTreeSet<String> {
     let mut statement = conn
         .prepare(
             "SELECT scheduled_for FROM automation_occurrences
@@ -136,16 +129,11 @@ const CASES: &[(&str, &str, &str, &str)] = &[
 fn seeded(
     rrule: &str,
     timezone: &str,
-    from: DateTime<Utc>,
-) -> (
-    tempfile::TempDir,
-    Connection,
-    RoutineDefinition,
-    DateTime<Utc>,
-) {
+    from: UtcTime,
+) -> (tempfile::TempDir, Connection, RoutineDefinition, UtcTime) {
     let (temp, conn) = store();
     let definition = definition("routine", "ACTIVE", rrule, timezone);
-    let created = from - Duration::days(1);
+    let created = from - jiff::SignedDuration::from_hours(24);
     insert_definition_at(&conn, &definition, &created.millis_z()).unwrap();
     (temp, conn, definition, created)
 }
@@ -194,7 +182,7 @@ fn slot_advance_preview_equals_the_occurrences_planning_creates_pass_by_pass() {
         let mut clock = from;
         while clock < to {
             plan_latest_due_occurrence(&conn, &definition, created, clock).unwrap();
-            clock += Duration::minutes(30);
+            clock += jiff::SignedDuration::from_mins(30);
         }
         assert_eq!(
             planned_in(&conn, "routine", from, to),
@@ -801,11 +789,11 @@ fn the_control_action_answers_with_the_preview_and_typed_refusals() {
             crate::control_plane::route_action(payload, &conn, &crate::api::NoopSessionRuntime);
         (status, serde_json::to_value(response).unwrap())
     };
-    let now = Utc::now();
+    let now = UtcTime::now();
     let (status, response) = route(json!({
         "action": ACTION,
         "from": now.rfc3339_offset(),
-        "to": (now + Duration::days(3)).rfc3339_offset(),
+        "to": (now + jiff::SignedDuration::from_hours(3 * 24)).rfc3339_offset(),
         "id": "routine",
     }));
     assert_eq!(status, 200, "{response}");
@@ -827,7 +815,7 @@ fn the_control_action_answers_with_the_preview_and_typed_refusals() {
     let window = json!({
         "action": ACTION,
         "from": now.rfc3339_offset(),
-        "to": (now + Duration::days(1)).rfc3339_offset(),
+        "to": (now + jiff::SignedDuration::from_hours(24)).rfc3339_offset(),
         "id": "missing",
     });
     let (status, response) = route(window);

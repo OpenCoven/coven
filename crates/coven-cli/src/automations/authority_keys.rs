@@ -30,12 +30,12 @@
 //! Nothing here constructs Runtime Authority or signs a production artifact.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -127,9 +127,9 @@ pub(crate) struct AuthorityKeyRecord {
     pub producer_component: String,
     pub producer_instance_id: String,
     pub public_key_der_hex: String,
-    pub valid_from: DateTime<Utc>,
-    pub valid_until: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub valid_from: UtcTime,
+    pub valid_until: Option<UtcTime>,
+    pub revoked_at: Option<UtcTime>,
     pub revocation_reason: Option<String>,
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn current_signing_key(
     conn: &Connection,
     coven_home: &Path,
     role: AuthorityKeyRole,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RoleSigningKey> {
     let now = persisted(now)?;
     ensure_authority_keys_schema(conn)?;
@@ -255,11 +255,7 @@ pub(crate) fn store_home(conn: &Connection) -> Option<PathBuf> {
 /// this before its launch transaction opens, because the producers inside
 /// that transaction only load keys, and the key store needs transactions of
 /// its own to create them.
-pub(crate) fn ensure_role_keys(
-    conn: &Connection,
-    coven_home: &Path,
-    now: DateTime<Utc>,
-) -> Result<()> {
+pub(crate) fn ensure_role_keys(conn: &Connection, coven_home: &Path, now: UtcTime) -> Result<()> {
     for role in AuthorityKeyRole::ALL {
         current_signing_key(conn, coven_home, role, now)?;
     }
@@ -303,7 +299,7 @@ pub(crate) fn rotate_signing_key(
     conn: &Connection,
     coven_home: &Path,
     role: AuthorityKeyRole,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RoleSigningKey> {
     let now = persisted(now)?;
     ensure_authority_keys_schema(conn)?;
@@ -355,7 +351,7 @@ pub(crate) fn revoke_key(
     coven_home: &Path,
     key_id: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool> {
     ensure!(
         !reason.trim().is_empty(),
@@ -512,7 +508,7 @@ fn create_signing_key(
     conn: &Connection,
     coven_home: &Path,
     role: AuthorityKeyRole,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RoleSigningKey> {
     let random = SystemRandom::new();
     let mut suffix = [0_u8; 16];
@@ -683,18 +679,17 @@ fn public_key_der_hex(key_pair: &Ed25519KeyPair) -> String {
 /// The store keeps millisecond timestamps. Lifecycle times are reduced to that
 /// precision first, so returned records equal the persisted ones and window
 /// comparisons agree with the stored `CHECK`.
-fn persisted(value: DateTime<Utc>) -> Result<DateTime<Utc>> {
+fn persisted(value: UtcTime) -> Result<UtcTime> {
     crate::timestamp::truncate_millis(value).context("authority key time cannot be stored")
 }
 
-fn timestamp(value: DateTime<Utc>) -> String {
+fn timestamp(value: UtcTime) -> String {
     value.millis_z()
 }
 
-fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
-    Ok(crate::timestamp::parse_rfc3339(value)
-        .with_context(|| format!("authority key timestamp `{value}` is invalid"))?
-        .with_timezone(&Utc))
+fn parse_timestamp(value: &str) -> Result<UtcTime> {
+    crate::timestamp::parse_rfc3339(value)
+        .with_context(|| format!("authority key timestamp `{value}` is invalid"))
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
@@ -719,7 +714,6 @@ fn decode_lower_hex(value: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::automations::ed25519_trust::KeyRefusal;
-    use chrono::TimeZone;
 
     // Schema shipped before the owner-principal role; keep this fixture frozen.
     const FOUR_ROLE_SCHEMA_SQL: &str = "
@@ -754,8 +748,8 @@ mod tests {
         (temp, conn)
     }
 
-    fn at(hour: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 3, hour, 0, 0).unwrap()
+    fn at(hour: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 3, hour, 0, 0).unwrap()
     }
 
     fn digest(seed: u8) -> [u8; 32] {
@@ -765,7 +759,7 @@ mod tests {
     fn authenticate(
         keys: &TrustedKeys,
         key: &RoleSigningKey,
-        signed_at: DateTime<Utc>,
+        signed_at: UtcTime,
         seed: u8,
     ) -> Result<(), KeyRefusal> {
         keys.authenticate(
@@ -1334,23 +1328,23 @@ mod tests {
     fn lifecycle_times_are_kept_at_the_stored_precision() {
         let (temp, conn) = store();
         let role = AuthorityKeyRole::DispatchAuthority;
-        let created_at = at(9) + chrono::TimeDelta::microseconds(123_100);
+        let created_at = at(9) + jiff::SignedDuration::from_micros(123_100);
         let key = current_signing_key(&conn, temp.path(), role, created_at).unwrap();
         assert_eq!(
             key.record().valid_from,
-            at(9) + chrono::TimeDelta::milliseconds(123)
+            at(9) + jiff::SignedDuration::from_millis(123)
         );
         // The returned record is exactly what a reload reads back.
         assert_eq!(&key_records(&conn).unwrap()[0], key.record());
         // Within the same stored millisecond, rotation is refused cleanly
         // rather than by the store's window CHECK.
-        let same_millisecond = at(9) + chrono::TimeDelta::microseconds(123_900);
+        let same_millisecond = at(9) + jiff::SignedDuration::from_micros(123_900);
         let refused = rotate_signing_key(&conn, temp.path(), role, same_millisecond).unwrap_err();
         assert!(
             format!("{refused:#}").contains("cannot be rotated before it becomes valid"),
             "{refused:#}"
         );
-        let next_millisecond = at(9) + chrono::TimeDelta::microseconds(124_000);
+        let next_millisecond = at(9) + jiff::SignedDuration::from_micros(124_000);
         let rotated = rotate_signing_key(&conn, temp.path(), role, next_millisecond).unwrap();
         let records = key_records(&conn).unwrap();
         assert_eq!(records[0].valid_until, Some(rotated.record().valid_from));

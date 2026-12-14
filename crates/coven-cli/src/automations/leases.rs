@@ -1,7 +1,7 @@
 //! Bounded, owner-local lease diagnostics. These reads never renew or recover.
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,18 +61,14 @@ pub(crate) enum Expiry {
 }
 
 /// The shared bounded timestamp interpretation used by paging and summaries.
-pub(crate) fn classify_expiry(
-    value: Option<&[u8]>,
-    now: DateTime<Utc>,
-) -> (Option<DateTime<Utc>>, Expiry) {
+pub(crate) fn classify_expiry(value: Option<&[u8]>, now: UtcTime) -> (Option<UtcTime>, Expiry) {
     let Some(value) = value else {
         return (None, Expiry::Missing);
     };
     let parsed = (value.len() <= 64)
         .then_some(value)
         .and_then(|value| std::str::from_utf8(value).ok())
-        .and_then(|value| crate::timestamp::parse_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc));
+        .and_then(|value| crate::timestamp::parse_rfc3339(value).ok());
     match parsed {
         Some(value) => (
             Some(value),
@@ -97,10 +93,7 @@ pub(crate) struct LeaseSummary {
 
 /// The caller owns the coherent read snapshot. No IDs, owner text or history
 /// are selected, and each timestamp is bounded before decoding.
-pub(crate) fn summarize_expiry(
-    conn: &Connection,
-    now: DateTime<Utc>,
-) -> Result<LeaseSummary, ReadError> {
+pub(crate) fn summarize_expiry(conn: &Connection, now: UtcTime) -> Result<LeaseSummary, ReadError> {
     let mut statement = conn
         .prepare(&format!(
             "SELECT substr(CAST(lease_expires_at AS BLOB), 1, 65)
@@ -201,7 +194,7 @@ struct RawLease {
     fence: i64,
 }
 
-fn project(row: RawLease, now: DateTime<Utc>) -> Result<Lease, ReadError> {
+fn project(row: RawLease, now: UtcTime) -> Result<Lease, ReadError> {
     if !valid_id(&row.id) || !valid_id(&row.automation) {
         return Err(ReadError::Store);
     }
@@ -299,9 +292,7 @@ pub(crate) fn read(
         ),
     };
     let after = current.map(|cursor| position(cursor, filter)).transpose()?;
-    let now = crate::timestamp::parse_rfc3339(observed_at)
-        .map_err(|_| ReadError::Store)?
-        .with_timezone(&Utc);
+    let now = crate::timestamp::parse_rfc3339(observed_at).map_err(|_| ReadError::Store)?;
     let transaction = conn.unchecked_transaction().map_err(|_| ReadError::Store)?;
     let mut statement = transaction
         .prepare(&query(filter.is_some(), after.is_some()))
