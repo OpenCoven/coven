@@ -4,9 +4,11 @@ Guidance for **AI agents** (Codex, Claude Code, Hermes, and any Coven familiar)
 opening pull requests against this repo. Humans: your canonical guide is
 [`CONTRIBUTING.md`](CONTRIBUTING.md) — this is the agent-specific layer on top.
 
-> **Read first:** [`README.md`](README.md) for what this repo is, and
+> **Read first:** [`README.md`](README.md) for what this repo is,
 > [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contribution bar (including
-> the "Contributor First 10 Minutes" checkout path).
+> the "Contributor First 10 Minutes" checkout path), and
+> [`docs/index.md`](docs/index.md) for the four-bucket map of live contracts,
+> specs, active plans, and archived records.
 
 ---
 

@@ -457,6 +457,26 @@ mod tests {
         );
     }
 
+    fn assert_definition_change(trace: &StartupWakeTrace, result: Result<bool, &'static str>) {
+        assert!(
+            result == Ok(true),
+            "definition change did not reconcile: {}",
+            trace
+                .failure_report(&result)
+                .as_deref()
+                .unwrap_or("no failure trace")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "phase=scheduler-shutdown-start outcome=not-reached")]
+    fn definition_change_failure_includes_the_scheduler_marker() {
+        let mut trace =
+            StartupWakeTrace::new(StartupReconciliationWakeScenario::DefinitionChangeWake);
+        trace.marker(StartupWakePhase::SchedulerShutdownStart, None);
+        assert_definition_change(&trace, Err("conformance suite execution failed"));
+    }
+
     #[test]
     fn real_definition_change_case_marks_where_the_scheduler_thread_got_to() {
         let vectors: super::super::StartupReconciliationWakeVectorSet = serde_json::from_str(
@@ -468,7 +488,7 @@ mod tests {
         assert_eq!(trace.scenario, "definition-change");
         let home = tempfile::tempdir().unwrap();
         let result = super::super::startup_reconciliation_wake_case_in_home(case, home, &mut trace);
-        assert_eq!(result, Ok(true));
+        assert_definition_change(&trace, result);
         let at = |phase: &str, outcome: &str| {
             trace
                 .records

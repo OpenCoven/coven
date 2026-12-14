@@ -182,18 +182,27 @@ def mission(journey):
 
         inspect = fx["command"]("inspectMissionAttempt", expectedPrincipalId=principal, missionId=mission_id,
                                 attemptId=attempt["attemptId"])
-        # Until the installed Psyche holds the receipt, the read must not claim verification.
-        status, early = home.action_response(inspect)
-        assert status != 200 or early["result"]["verdict"] != "verified", early
-        before = (early.get("error") or {}).get("code") if status != 200 else early["result"]["verdict"]
+        stranger = "principal:coven-local-owner:" + hashlib.sha256(principal.encode()).hexdigest()[:32]
+
+        def check_fence():
+            refusal(home, dict(inspect, expectedPrincipalId=stranger), 404, "NOT_FOUND")
+            refusal(home, dict(inspect, attemptId=attempt["attemptId"] + "0"), 404, "NOT_FOUND")
+
+        def check_pending():
+            check_fence()
+            message = refusal(home, inspect, 422, "ILLEGAL_TRANSITION")
+            assert message == "The installed Psyche has not yet verified this mission receipt.", message
+            assert home.count() == 1
+
+        check_pending()
+        home.daemon("restart")
+        check_pending()
         receipt_id = journey.verify(receipt)
         expected = dict(principalId=principal, missionId=mission_id, attemptId=attempt["attemptId"], verdict="verified",
                         receiptId=receipt_id, report=REPORT,
                         receiptDigest="sha256:" + receipt["baseReceipt"]["integrity"]["value"])
         assert home.action(inspect) == expected
-        stranger = "principal:coven-local-owner:" + hashlib.sha256(principal.encode()).hexdigest()[:32]
-        refusal(home, dict(inspect, expectedPrincipalId=stranger), 404, "NOT_FOUND")
-        refusal(home, dict(inspect, attemptId=attempt["attemptId"] + "0"), 404, "NOT_FOUND")
+        check_fence()
         # The same submission is the same mission: no second occurrence, attempt or host entry.
         assert home.action(body)["missionId"] == mission_id
         home.daemon("restart")
@@ -204,7 +213,7 @@ def mission(journey):
         assert counts == [0, 0, 1, 1], counts
     return dict(journey="mission", envelope=OPERATION, mission=mission_id, occurrence=occurrence,
                 attempt=attempt["attemptId"], receipt=receipt_id, hostCounts=counts, refusedWhenUnadvertised=unadvertised,
-                inspectBeforeHostVerification=before, wrongOwner="NOT_FOUND", wrongAttempt="NOT_FOUND",
+                inspectBeforeHostVerification="ILLEGAL_TRANSITION", wrongOwner="NOT_FOUND", wrongAttempt="NOT_FOUND",
                 replayedSubmission="same_mission")
 
 

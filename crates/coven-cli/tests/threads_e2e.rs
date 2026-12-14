@@ -40,6 +40,11 @@ mod final_commit_cases {
 }
 
 #[cfg(feature = "threads-test-clock")]
+mod final_commit_human_cases {
+    include!("support/threads_final_commit_human_cases.rs");
+}
+
+#[cfg(feature = "threads-test-clock")]
 mod output_auto_cases {
     include!("support/threads_output_auto_cases.rs");
 }

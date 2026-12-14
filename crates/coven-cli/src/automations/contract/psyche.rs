@@ -10,6 +10,8 @@ pub(crate) const PROFILE: &str = "coven.psyche.invocation.v1";
 pub(crate) const HOST_ADMISSION: &str = "coven.psyche.host-admission.v1";
 /// Capability of a host that asks for one admission per worker assignment.
 pub(crate) const WORKER_ADMISSION: &str = "coven.psyche.worker-admission.v1";
+/// The producer's signed stop of one admitted worker, written on the same live channel.
+pub(crate) const WORKER_STOP: &str = "coven.psyche.worker-stop.v1";
 pub(crate) const INPUT: &str = "psyche-input.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -391,6 +393,7 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
     Err("Psyche requires a bounded digest request, an explicit project and familiar, and its exact R0 analysis.read grant".to_owned())
 }
 
+pub(crate) const INVOCATION_DOMAIN: &[u8] = b"opencoven:coven-psyche-invocation:v1";
 pub(crate) const PAIR_PROFILE: &str = "coven.psyche.two-lane-digest.v1";
 pub(crate) const PAIR_VERSION: &str = "sha256-then-verify.1";
 /// Separately enrolled opt-in profile whose verifier can fail against a signed expectation.

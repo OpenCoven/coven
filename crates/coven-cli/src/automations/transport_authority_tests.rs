@@ -26,6 +26,7 @@ const OWNER_LOCAL_READ_ACTIONS: &[&str] = &[
     "coven.automations.occurrence.leases.v1",
     "coven.automations.explain.v1",
     "coven.automations.schedule.preview.v1",
+    "coven.automations.run.reconcile.preview.v1",
     "coven.automations.list",
     "coven.automations.get",
     "coven.automations.definition.list.v1",

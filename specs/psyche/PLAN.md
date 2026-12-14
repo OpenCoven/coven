@@ -20,16 +20,9 @@ append-only O1.1 evidence note. This closes only C-S1 vocabulary and C-S8
 documentation. C-S3-C-S6 and C-S9-C-S12 remain separate work, while G4, G6,
 and production child dispatch remain blocked.
 
-**O2 and O3 complete / O4 pending:** [O2 contract design](./O2_CONTRACT_DESIGN.md)
-records the merged immutable binding and mismatch-correlation implementation
-(PR #732). [O3 request-adoption design](./O3_CONTRACT_DESIGN.md) records the
-merged durable idempotent adoption implementation for bound launch/input plus
-launch attempt uniqueness (PR #753,
-`b15f8f8bae1587601e2627af83f9b9e66c384266`; hosted CI run ID
-`31979839399` concluded successfully after rerun). Lookup/fencing,
-cancellation acknowledgement, scheduler behavior, cross-phase reconciliation,
-and artifact binding remain separate O4-O8 planned work; W5/G4 still require
-the full classified conformance profile.
+**Coven has implemented the O2, O3 and O4 producer contracts.** [O2](./O2_CONTRACT_DESIGN.md) delivered immutable binding and mismatch correlation in PR #732. [O3](./O3_CONTRACT_DESIGN.md) delivered durable idempotent launch and input adoption plus launch attempt uniqueness in #753 (`b15f8f8bae1587601e2627af83f9b9e66c384266`, hosted run `31979839399` succeeded after rerun).
+
+[O4](./O4_CONTRACT_DESIGN.md) landed in [#2060](https://github.com/OpenCoven/coven/pull/2060) at `ca4ff653e20828adeb33fe19549276628640e5a3`. Coven can discover retained launch identities, resolve a pinned adoption or durably exclude its future admission. Missing continuity keeps work blocked. A receipt cannot authorize a replacement or prove termination. Scheduler behavior, O5 cancellation, O6 artifacts, full O7 recovery, the complete O8 denial profile and W5/G4 conformance remain separate. Production child dispatch remains gated on G6.
 
 **Goal:** Build Psyche as the clean-room, local-first, surface-neutral familiar
 runtime for a Coven, with durable intent and orchestration, evidence-first
@@ -38,7 +31,7 @@ independent bounded execution substrate.
 
 **Canonical decision:** [Familiar runtime design](./RUNTIME_DESIGN.md)
 
-**Companions:** [W1 Coven audit](./COVEN_W1_AUDIT.md), [O1 contract design](./O1_CONTRACT_DESIGN.md), [O2 contract design](./O2_CONTRACT_DESIGN.md), [O3 request-adoption design](./O3_CONTRACT_DESIGN.md), [Decision dossier](./DECISION_DOSSIER.md), [Product specification](./PRODUCT.md), [Technical architecture](./TECH.md), [Threat model](./THREAT_MODEL.md), [Telegram parity ledger](./TELEGRAM_PARITY.md), [Coven prerequisites](./COVEN_PREREQUISITES.md)
+**Companions:** [W1 Coven audit](./COVEN_W1_AUDIT.md), [O1 contract design](./O1_CONTRACT_DESIGN.md), [O2 contract design](./O2_CONTRACT_DESIGN.md), [O3 request-adoption design](./O3_CONTRACT_DESIGN.md), [O4 adoption resolution](./O4_CONTRACT_DESIGN.md), [Decision dossier](./DECISION_DOSSIER.md), [Product specification](./PRODUCT.md), [Technical architecture](./TECH.md), [Threat model](./THREAT_MODEL.md), [Telegram parity ledger](./TELEGRAM_PARITY.md), [Coven prerequisites](./COVEN_PREREQUISITES.md)
 
 ## 1. Fixed program decisions
 

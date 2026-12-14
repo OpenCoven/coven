@@ -81,8 +81,7 @@ responsible only for `@opencoven/cli` and its platform binaries.
 4. **Publish.** Only the `publish` job has crates.io authority, through the
    `crates-io-release` environment's `CARGO_REGISTRY_TOKEN`. When that secret
    is absent the job fails closed with an explicit message; a dry run is not
-   a release. A `workflow_dispatch` on an existing tag rehearses steps 1–3
-   without publishing.
+   a release. The workflow does not support manual rehearsals.
 
 Rollback is by patch-forward: a published crate version is never unpublished
 or re-signed. `cargo yank` may mark a version unusable for new resolutions; it

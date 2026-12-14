@@ -279,6 +279,9 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
     "afsCommitReceipt": true,
     "executionBindingContracts": ["psyche.execution_binding.v1"],
     "requestAdoptionContracts": ["psyche.request_adoption.v1"],
+    "adoptionResolutionContracts": [],
+    "adoptionResolutionAuthorityId": null,
+    "adoptionResolutionRetention": null,
     "sessionPolicyContracts": ["coven.session-policy.v1"],
     "replyAttributionContracts": ["coven.reply_attribution.v1"]
   },
@@ -330,9 +333,9 @@ durability.
 
 ### Capability fields
 
-The health example contains all 21 common capability fields.
+The health example contains all 24 common capability fields.
 
-Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 25th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 24 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
@@ -356,6 +359,9 @@ Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-w
 | `afsCommitDryRun` | boolean | AFS commit accepts the side-effect-free `dryRun` contract. |
 | `executionBindingContracts` | string array | Psyche execution-binding contract names this daemon accepts. Currently `["psyche.execution_binding.v1"]`. This remains the additive O2 capability field, including for O2-only bound kill integrations. See [Psyche execution binding contract (`v1`)](#psyche-execution-binding-contract-v1). |
 | `requestAdoptionContracts` | string array | Psyche request-adoption contract names accepted by the dedicated adopted launch/input routes. Currently `["psyche.request_adoption.v1"]`. This O3 value advertises the composite adopted-route contract, including its mandatory per-request exact O2 proof. The bundled adopted client checks this exact value before POST and does not independently gate those methods on `executionBindingContracts`; absence, malformed data, or an unsupported value fails locally without legacy fallback. See [Psyche request-adoption contract (`v1`)](#psyche-request-adoption-contract-v1). |
+| `adoptionResolutionContracts` | string array | A ready owner-local daemon advertises `["psyche.adoption_resolution.v1"]`. The example shows the empty list returned without a ready authority. |
+| `adoptionResolutionAuthorityId` | string or null | Canonical UUID of the ready store authority. Persist it before dispatch. A missing id leaves outstanding requests unresolved. |
+| `adoptionResolutionRetention` | string or null | Exactly `indefinite` for the ready contract. No other value qualifies. |
 | `replyAttributionContracts` | string array | Currently `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. |
 | `lifecycleShutdown` | optional string | Windows only. Currently `"observed-workers-v1"`. Omitted on other platforms and older daemons; see [Windows lifecycle shutdown](#windows-lifecycle-shutdown). |
 
@@ -751,6 +757,12 @@ and `.occurrence.history.v1`. Any other automation action, including an unknown
 one, requires owner-local IPC before action validation.
 This transport gate does not supply a trusted Runtime Authority adapter or enable
 any currently refused execution command or SDK mutation phase.
+
+### Automations event reads
+
+`coven.automations.events.read.v1` accepts the global feed (`feed` with ID `all`) or a specific automation, occurrence or run. If the ID is unknown for the requested kind, the daemon returns `404 NOT_FOUND` without issuing or pruning checkpoints. A matching stream head or entity identifies a known stream even when no events remain. A checkpoint alone does not establish identity. A known stream with no matching events returns an empty page unless retention has passed the requested cursor, in which case the response is `410 CURSOR_EXPIRED`.
+
+A successful page issues a 24-hour checkpoint and can prune up to 100 checkpoints that expired more than seven days ago. No other table changes. Subscriptions can still start before the first event.
 
 ### Automations doctor observations
 
@@ -1401,6 +1413,41 @@ Other unknown action ids return `400` and fail closed:
   "reason": "unknown action `desktop.deleteEverything`"
 }
 ```
+
+### Automations reconcile preview
+
+`coven.automations.run.reconcile.preview.v1` (`{ "runId": "<run-id>" }`) is an owner-local read. It reports what `coven.automations.occurrence.recover.v1` would decide now for one run, and which stored evidence that decision rests on, without deciding (#1909). Over TCP it returns `403 AUTHORITY_REQUIRED` before store access. A request with any field other than `action`, `runId`, `origin` and `intentId`, or a `runId` that is empty, longer than 512 bytes, has leading or trailing whitespace or contains a control character, returns `400 VALIDATION_FAILED`. An unknown run returns `404 NOT_FOUND`, and a store that cannot be read returns `500 INTERNAL` with a fixed message. The answer is the response's event payload `{ "reconcile": … }`. Nothing is published. The preview reads the run's authority profile, any trusted terminal-observer keys it needs, and the evidence and recovery rows in one deferred transaction. It rolls back the transaction without writing anything.
+
+| Field | Meaning |
+| --- | --- |
+| `runId`, `occurrenceId`, `automationId` | the run, its occurrence (or `null`), and its routine |
+| `observedAt` | the daemon clock in canonical millisecond form, used to check the run deadline and stop-fence expiry |
+| `runStatus`, `occurrenceState` | the stored run status and occurrence state |
+| `attempt` | the latest attempt's `number` and `state`, or `null` |
+| `sessionStatus` | that attempt's session status, or `null` |
+| `held` | `true` when the run is `running` and its occurrence is `recovery_required` |
+| `externalEffect` | `"undetermined"` when held, otherwise `null` |
+| `findings` | why a held run is held, in the order below; empty when not held |
+| `determinations` | for each determination, in order `failed_deterministic`, `retry_with_new_attempt`: `{ determination, accepted: true, resultingState }` or `{ determination, accepted: false, refusalCode }` |
+
+`determinations` come from recovery's own decision. For the same snapshot and observation time, the command and preview use the same decision function. An accepted determination leaves `resultingState` (`failed` or `planned`), and a refused one carries the error code the command would return. A later command can see newer evidence. A run whose occurrence the command would act on through another running run, and a run without an occurrence, have an empty list.
+
+The daemon derives `findings` from structured rows and omits the hold's free-text reason.
+
+| Finding | Holds when |
+| --- | --- |
+| `authority_bound` | the run has a Runtime Authority profile; recovery refuses it with `AUTHORITY_REQUIRED` |
+| `terminal_evidence_missing`, `terminal_evidence_unverifiable`, `terminal_evidence_partial`, `terminal_evidence_unknown`, `terminal_evidence_policy_violating`, `scoped_read_withheld`, `scoped_read_unreconciled`, `terminal_evidence_complete` | after `authority_bound`, the verdict settlement reaches on the run's stored terminal evidence, verified with the store's trusted terminal-observer keys. `terminal_evidence_complete` is complete evidence that arrived after the hold, which settlement leaves to the owner |
+| `cancel_pending` | a cancellation of the run is `requested` or `stopping` |
+| `restart_reconciliation_pending` | a plain run's latest attempt is still `dispatching`, `started` or `observing` with no stop fence: the shape a daemon shutdown leaves. Recovery refuses both determinations until startup reconciliation moves the attempt |
+| `attempt_ambiguous` | the latest attempt is `ambiguous` |
+| `session_live`, `session_orphaned` | the attempt's session is `created` or `running`; or `orphaned` |
+| `attempts_exhausted` | the latest attempt is the tenth, the attempts table's bound |
+| `stop_fence_live`, `stop_fence_expired` | a stop fence still owns the run, before or after its execution lease |
+| `deadline_passed` | the run's deadline is at or before `observedAt` |
+| `routine_not_active` | the routine is not `active`, or is tombstoned |
+
+Stored rows record what the daemon observed, never what the ambiguous work did outside it, so a held run's `externalEffect` is always `undetermined`. The preview never recommends a determination. The output carries ids, states and enumerated codes only: no session ids, adoption keys, lease owners, failure text, statements or report content.
 
 ## Claude scoped writes v1
 
@@ -3003,22 +3050,345 @@ exact O2 `executionBinding` proof, which the Rust authority validates along
 with all per-operation admission checks. Capabilities advertise availability;
 they never grant permission or prove a request.
 
-### O4-O8 exclusions
+### O3 boundaries
 
-O3 exposes durable adoption and replay/conflict behavior only:
+O3 provides durable adoption and exact replay. Recovery requires the separately negotiated O4 contract below. Neither contract authorizes automatic redispatch.
 
-- No adoption lookup route or public ledger query exists.
-- No `proven-not-adopted`, `unknown`, fence, or generation disposition exists.
-- No retention expiry, retention/fence release, or pruning mechanism exists.
-- No redispatch or recovery endpoint exists, and ambiguous post-adoption work
-  is never executed automatically.
-- No cancellation acknowledgement is added; kill remains outside adoption.
-- No content-addressed artifact binding is added.
-- No production child dispatch, descendant enumeration, graph traversal, or
-  delegation authorization is added.
+## Psyche adoption resolution contract (`v1`)
 
-Those are later O4-O8 responsibilities. O3 must not be interpreted as shipping
-any of them.
+O4 resolves an exact request or excludes its future admission. All five routes require same-user owner-local IPC and the versioned path. A known binding, key, receipt or health result grants no access. Do not log request bodies, response data, opaque selectors or cursors.
+
+| Method and path | Success | Purpose |
+|---|---|---|
+| `POST /api/v1/adoption-resolution/adopted-sessions` | 201 first, 200 replay | Adopted launch with a required pin. |
+| `POST /api/v1/adoption-resolution/sessions/:id/adopted-input` | 202 first, 200 replay | Adopted input with a required pin. |
+| `POST /api/v1/adoption-resolution/lookup` | 200 | Read one exact retained disposition without dispatch. |
+| `POST /api/v1/adoption-resolution/return-or-fence` | 200 | Return retained evidence or commit a permanent exclusion. |
+| `POST /api/v1/adoption-resolution/query` | 200 | Discover retained launch identities within an exact immutable scope. |
+
+### Negotiate before dispatch
+
+Check `GET /api/v1/health` for exact `apiVersion` first, then boolean `ok`, then exact membership in all three contract arrays, a canonical authority UUID and indefinite retention. The following projection omits unrelated health fields.
+
+#### Ready negotiation
+
+```json
+{
+  "apiVersion": "coven.daemon.v1",
+  "ok": true,
+  "capabilities": {
+    "executionBindingContracts": [
+      "psyche.execution_binding.v1"
+    ],
+    "requestAdoptionContracts": [
+      "psyche.request_adoption.v1"
+    ],
+    "adoptionResolutionContracts": [
+      "psyche.adoption_resolution.v1"
+    ],
+    "adoptionResolutionAuthorityId": "11111111-1111-4111-8111-111111111111",
+    "adoptionResolutionRetention": "indefinite"
+  }
+}
+```
+
+Persist that exact id with the durable request intent before the first execution POST. The OpenClaw client's `negotiateAdoptionResolution` awaits the caller's persistence callback. Use `launchResolvedSession` and `sendResolvedInput` with the saved pin. Each execution body is the existing O3 body plus a required top-level `expectedAuthorityId`. Its success shape is unchanged. Never resample the id after uncertainty, never substitute a legacy path and never retrofit a pin to settle an earlier O3 request. A persistence error or failed negotiation sends zero mutations.
+
+### Pinned execution examples
+
+The following examples use a fresh launch and one input to its returned session. Both routes use the O3 [adopted request and replay rules](#adopted-routes-compatibility-and-responses). The launch returns the current session record on first admission and replay. The request metadata uses camel case and the stored session uses snake case.
+
+#### Pinned launch request
+
+```json
+{
+  "projectRoot": "/workspace",
+  "harness": "codex",
+  "familiarId": "familiar-1",
+  "prompt": "synthetic",
+  "expectedAuthorityId": "11111111-1111-4111-8111-111111111111",
+  "executionBinding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "requestAdoption": {
+    "contract": "psyche.request_adoption.v1",
+    "key": "root",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+}
+```
+
+#### Pinned launch response
+
+```json
+{
+  "id": "22222222-2222-4222-8222-222222222222",
+  "project_root": "/workspace",
+  "harness": "codex",
+  "title": "synthetic",
+  "status": "running",
+  "exit_code": null,
+  "archived_at": null,
+  "created_at": "2026-11-05T12:00:00Z",
+  "updated_at": "2026-11-05T12:00:01Z",
+  "conversation_id": null,
+  "familiar_id": "familiar-1",
+  "execution_binding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "labels": [],
+  "visibility": "private",
+  "external": false,
+  "transcript_path": null
+}
+```
+
+Send the next request to `POST /api/v1/adoption-resolution/sessions/22222222-2222-4222-8222-222222222222/adopted-input`. Replay changes only `replayed` to true and returns HTTP 200.
+
+#### Pinned input request
+
+```json
+{
+  "data": "synthetic\n",
+  "expectedAuthorityId": "11111111-1111-4111-8111-111111111111",
+  "executionBinding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "requestAdoption": {
+    "contract": "psyche.request_adoption.v1",
+    "key": "input-1",
+    "requestDigest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+}
+```
+
+#### Pinned input response
+
+```json
+{
+  "adopted": true,
+  "replayed": false,
+  "delivery": "not_asserted"
+}
+```
+
+### Exact lookup and exclusion
+
+Use the same closed body for lookup and return-or-fence. Reject duplicates at every level, unknown fields and invalid versions. O2 and O3 syntax and byte equality still apply. Expired bindings can identify historical evidence without admitting new work. For launch, require null `sessionId` and equal O2/O3 request digests. For input, set `operation` to `input`, supply the bound session's canonical UUID and use the input's independent digest.
+
+#### Exact request
+
+```json
+{
+  "contract": "psyche.adoption_resolution.v1",
+  "expectedAuthorityId": "11111111-1111-4111-8111-111111111111",
+  "operation": "launch",
+  "sessionId": null,
+  "executionBinding": {
+    "contract": "psyche.execution_binding.v1",
+    "principalRef": "principal",
+    "familiarId": "familiar-1",
+    "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "nodeId": "root",
+    "attemptId": "attempt",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "policyRevision": "policy:1",
+    "expiresAt": "2099-01-01T00:00:00Z",
+    "parent": null,
+    "delegationDigest": null
+  },
+  "requestAdoption": {
+    "contract": "psyche.request_adoption.v1",
+    "key": "root",
+    "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+}
+```
+
+These examples show mutually exclusive outcomes. A healthy empty lookup returns `unknown`. A successful return-or-fence always yields `adopted` or `proven-not-adopted`. Keep the request blocked. A retained adoption proves admission only. A launch may still start while its status is `created`. A retained fence proves exclusion only in the pinned authority lineage.
+
+#### Unknown response
+
+```json
+{
+  "ok": true,
+  "data": {
+    "contract": "psyche.adoption_resolution.v1",
+    "authorityId": "11111111-1111-4111-8111-111111111111",
+    "disposition": "unknown",
+    "adoption": null,
+    "fence": null
+  }
+}
+```
+
+#### Adopted response
+
+```json
+{
+  "ok": true,
+  "data": {
+    "contract": "psyche.adoption_resolution.v1",
+    "authorityId": "11111111-1111-4111-8111-111111111111",
+    "disposition": "adopted",
+    "adoption": {
+      "operation": "launch",
+      "sessionId": "22222222-2222-4222-8222-222222222222",
+      "adoptedAt": "2026-11-05T12:00:00Z",
+      "sessionStatus": "created",
+      "delivery": "not_asserted"
+    },
+    "fence": null
+  }
+}
+```
+
+#### Excluded response
+
+```json
+{
+  "ok": true,
+  "data": {
+    "contract": "psyche.adoption_resolution.v1",
+    "authorityId": "11111111-1111-4111-8111-111111111111",
+    "disposition": "proven-not-adopted",
+    "adoption": null,
+    "fence": {
+      "id": "33333333-3333-4333-8333-333333333333",
+      "committedAt": "2026-11-05T12:00:00Z",
+      "scope": "request-and-attempt"
+    }
+  }
+}
+```
+
+An exact adoption wins without runtime invocation. A changed identity conflicts. An existing exclusion returns the same receipt. Otherwise return-or-fence serializes admission on the O3 key and, for launch, the exact principal/project/graph/node/attempt scope. The final transaction rechecks authority and retained evidence before inserting a fence. Store constraints cover both O3 and O4 writes. A different key cannot bypass an excluded launch attempt. Input requires the exact existing session binding and excludes only the original key with scope `request`. Renaming an input never resolves an uncertain delivery.
+
+A successful fence acknowledgement follows durable commit and the checked filesystem barrier. A lost reply or failed barrier can leave committed evidence. Repeat exact recovery against the original id to repeat the barrier. Store failures never prove absence. Never infer execution containment, terminality, cancellation acknowledgement or permission to replace work from an admission receipt.
+
+### Discover launches
+
+#### Discovery request
+
+```json
+{
+  "contract": "psyche.adoption_resolution.v1",
+  "expectedAuthorityId": "11111111-1111-4111-8111-111111111111",
+  "selector": {
+    "principalRef": "principal",
+    "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "graphId": "graph",
+    "parentSessionId": null
+  },
+  "limit": 1,
+  "cursor": null
+}
+```
+
+#### Discovery response
+
+```json
+{
+  "ok": true,
+  "data": {
+    "contract": "psyche.adoption_resolution.v1",
+    "authorityId": "11111111-1111-4111-8111-111111111111",
+    "items": [
+      {
+        "executionBinding": {
+          "contract": "psyche.execution_binding.v1",
+          "principalRef": "principal",
+          "familiarId": "familiar-1",
+          "familiarSnapshotDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "projectDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "graphId": "graph",
+          "nodeId": "root",
+          "attemptId": "attempt",
+          "requestDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "policyRevision": "policy:1",
+          "expiresAt": "2099-01-01T00:00:00Z",
+          "parent": null,
+          "delegationDigest": null
+        },
+        "requestAdoption": null,
+        "disposition": "unknown",
+        "adoption": null,
+        "fence": null
+      }
+    ],
+    "nextCursor": null
+  }
+}
+```
+
+Require the exact principal, project digest and graph id. A null parent includes every launch in scope. A parent UUID restricts results to direct children with that immutable parent session id. Each item contains exactly the binding, request adoption and the same three disposition/evidence fields. The historical reservation above has no recoverable key. Known launch adoptions and fences carry the complete O3 request object. Input operations and unbound sessions never appear.
+
+Use an integer limit of 1–100. Start with a null cursor, follow `nextCursor` under the same selector and authority until null, and restart to see entries beyond the original high-water mark. The cursor authenticates the authority, selector, high-water and sequence position. Status reflects each page's snapshot. Empty pages never prove non-adoption. Psyche owns coordinator liveness and keeps unresolved routes blocked.
+
+### O4 denials
+
+Each refusal has `ok: false` and an `error` object containing `code`, `message` and `details`. A field refusal uses `{"fields":["<static path>"]}`. No submitted or retained values enter diagnostics. Existing execution admission and transport requirements still apply.
+
+| HTTP | Code | Static message | Details |
+|---|---|---|---|
+| 400 | `adoption_resolution_invalid` | Adoption resolution request is invalid. | Static field path |
+| 400 | `adoption_resolution_unsupported` | Adoption resolution contract is unsupported. | `contract`, `executionBinding.contract` or `requestAdoption.contract` |
+| 403 | `forbidden` | Adoption resolution is not permitted. | null |
+| 409 | `execution_binding_mismatch` | Execution binding does not match the stored session. | First differing O2 field path |
+| 409 | `adoption_resolution_conflict` | Adoption resolution identity conflicts with retained evidence. | `requestAdoption.key` or `executionBinding.attemptId` |
+| 409 | `request_adoption_fenced` | Request admission is durably fenced. | null |
+| 409 | `adoption_resolution_unknown` | Adoption resolution remains unresolved. | null |
+| 409 | `adoption_resolution_authority_lost` | Adoption resolution authority continuity is unavailable. | null |
+| 503 | `adoption_resolution_busy` | Adoption resolution is temporarily unavailable. | null |
+| 500 | `adoption_resolution_store_error` | Adoption resolution evidence could not be read or committed. | null |
+
+### Continuity and retention
+
+Retain adoptions, reservations, exclusions, authority metadata and discovery entries indefinitely across restart, archive, summon and event pruning. No evidence release, expiry or pruning is supported. Maintain one authoritative writer lineage. Stop older writers and reconcile outstanding work before migration. The writer-format check blocks older adoption writes but cannot contain a process already past commit. Any preexisting O3 row, including an unkeyed historical reservation alone, permanently withholds O4 readiness for the migrated store. The stored evidence and discovery index survive, but no public O4 read or mutation can resolve that lineage. Restart and owner reconciliation do not clear this quarantine.
+
+Migration validates retained identities before publishing the new authority. An invalid binding, a missing session or a disagreement between the adoption and the session stops initialization. Preserve the original database and WAL for owner investigation. No automatic repair, deletion or replacement is attempted.
+
+A copied id cannot detect rollback, lost WAL or a writable fork. Before starting any restored or copied store, isolate it and place an `adoption-resolution.quarantine` marker in its Coven home. Keep outstanding routes blocked for explicit owner reconciliation. Never use matching copied ids to clear uncertainty. Mixed-version operation, writable clones and downgrade are unsupported.
+
+O5 cancellation, O6 artifact binding, complete O7 crash recovery and the full O8 denial profile remain separate. O4 grants no delegation authority, identity rebind, graph traversal or production child dispatch.
 
 ## Event record shape and cursor pagination (`v1`)
 
@@ -3897,7 +4267,7 @@ action < "$bridge/stop.json"
 
 A new `CANCEL_PENDING` on this bridge records the owner stop in the same durable transaction as its adoption. Both permit signing and live delivery consult the exact fence under the producer writer lock. A reopened store continues to refuse admission. When the original dispatcher confirms it withheld the permit before issuance, it cancels the correlated attempt, run and occurrence together. Replaying the original stop then returns `cancelled`. Reusing a cancellation key with changed request bytes returns `ADOPTION_REPLAY_MISMATCH`. Rejections retained by older versions keep their original outcome and confer no stop authority. Inspect the reconciliation report and use a fresh cancellation key to request a stop after upgrading.
 
-Reconciliation reports `stop: null` when the store has no exact stop evidence. `requested` means future admission is fenced and the outcome remains pending. `confirmed_no_entry` requires the retained no-delivery confirmation and all three correlated terminal states. `effect_observed` records the independent host result or a verified original receipt. Preserve and settle that original result. Once a receipt exists the cancel route returns `ILLEGAL_TRANSITION`. `evidence_conflict` and `evidence_unavailable` require preserving the original producer and host stores. A missing dispatcher, an old backup or a missing host result cannot confirm cancellation. The producer installs the stop table and its immutable constraints with the first owner stop. An older binary can inspect a pre-upgrade backup in isolation. Retain the upgraded store and its exact-stop history for recovery.
+Reconciliation reports `stop: null` when the store has no exact stop evidence. `requested` means future admission is fenced and the outcome remains pending. `confirmed_no_entry` requires the retained no-delivery confirmation and all three correlated terminal states. `confirmed_terminated` requires the issued host permit, the retained termination of the stopped worker and all three correlated cancelled states (see [Stop a running worker](#stop-a-running-worker)). `effect_observed` records the independent host result or a verified original receipt. Preserve and settle that original result. Once a receipt exists the cancel route returns `ILLEGAL_TRANSITION`. `evidence_conflict` and `evidence_unavailable` require preserving the original producer and host stores. A missing dispatcher, an old backup or a missing host result cannot confirm cancellation. The producer installs the stop table and its immutable constraints with the first owner stop. An older binary can inspect a pre-upgrade backup in isolation. Retain the upgraded store and its exact-stop history for recovery.
 
 #### One admission per worker assignment
 
@@ -3914,6 +4284,20 @@ A stop or a withdrawn grant that commits before a lane is decided refuses that l
 The `coven.psyche.role-catalog.v1` profile runs the same two lanes and uses the same exchange. Its assignment digest also commits `catalogDigest` and `admittedDigest`, and Coven recomputes the admitted set from catalog v1, the signed enrollment and the binding's grant. An enrollment with any worker that is not `unrestricted` has no admitted set, so Coven admits no lane of it. The `coven.psyche.role-catalog.v2` profile uses the same exchange with the role keys `implementer` and `reviewer`.
 
 A host that advertises nothing uses the earlier exchange, in which one host permit covers both workers and the writer lock spans the exchange. An unknown `workerAdmission` value is refused with `CAPABILITY_UNSUPPORTED` before reservation. Worker admission stores nothing, so it changes no schema and an earlier producer can still open the store.
+
+#### Stop a running worker
+
+On this channel the dispatching process can also stop the worker it admitted. While an admitted worker runs, Coven checks for a committed owner stop of the same attempt each time the host is quiet. The stop must be unconfirmed, its `attempt.cancel.v1` request adopted, and the attempt still running with no retained result. Coven then takes the writer lock, rechecks the reservation, the issued host permit and the original signer, and writes one `worker_stop` line. It writes this line unasked, at most once per dispatch, and only for the running lane: after that lane's permit was delivered and before the host's next frame. The line is a signed `coven.psyche.worker-stop.v1` object, the worker admission permit without `dependency`:
+
+```json
+{"profile":"coven.psyche.worker-stop.v1","audience":"psyche.automation.v1","producerInstance":"…","invocationKey":"…","attemptId":"…","requestDigest":"…","bindingDigest":"…","invocationDigest":"sha256:…","executionId":"psyche-execution:…","role":"digest","assignmentDigest":"sha256:…","nonce":"<that worker's own admission challenge nonce>","issuedAt":"…","integrity":{…},"authentication":{…}}
+```
+
+It is signed in the domain `opencoven:coven-psyche-worker-stop:v1`, so neither an admission permit nor a stop for another worker can stand in for it. Its `issuedAt` follows the same format and ten-second freshness as the admission permit. A stop only narrows authority that was already admitted, so it does not need a live grant. The child's stdin stays open until the host reports.
+
+A host that verifies the stop kills that worker and records its termination. It then answers `{"status":"worker_terminated","executionId":"…","role":"…","assignmentDigest":"…"}` and exits with code 4. Only this live answer cancels the stop. It must have exactly these four fields, and they must name the worker this process stopped. In one durable transaction Coven then cancels the attempt, run and occurrence, records the termination in `automation_psyche_terminations_v1` and confirms the stop. The dispatch returns `CANCEL_PENDING`, and replaying the original stop returns `cancelled`. A timeout, a lost or malformed answer, a report for another worker, or any other status leaves the stop `CANCEL_PENDING`. That includes a `worker_terminated` report with any other exit code, or one from a host Coven sent no stop. Reconciliation may report `hostStatus: "worker_terminated"` from a later lookup, but a lookup never confirms a stop. A result the host retained before the stop still wins. Settle it as usual, and the stop then returns `ILLEGAL_TRANSITION`. An earlier host never answers `worker_terminated`, so a stop sent to it confirms nothing.
+
+The producer installs the termination table and its immutable, retained constraints with the first confirmed termination. An earlier producer refuses a store that holds it. Restore the pre-upgrade backup to roll back, and retain the upgraded store for its termination history.
 
 | Reconciliation disposition | Interpretation and next action |
 | --- | --- |

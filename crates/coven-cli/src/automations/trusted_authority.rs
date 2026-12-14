@@ -563,7 +563,7 @@ impl<'a> TrustedAuthority<'a> {
         ] {
             invocation[field] = base[field].clone();
         }
-        self.seal(&mut invocation, b"opencoven:coven-psyche-invocation:v1")?;
+        self.seal(&mut invocation, super::contract::psyche::INVOCATION_DOMAIN)?;
         Ok(invocation)
     }
 
@@ -608,6 +608,33 @@ impl<'a> TrustedAuthority<'a> {
             "nonce":nonce,"issuedAt":self.timestamp(self.now),
         });
         self.seal(&mut permit, b"opencoven:coven-psyche-worker-admission:v1")?;
+        Ok(permit)
+    }
+
+    /// Stop of the one running worker admitted with `nonce`. It is the admission envelope
+    /// without the dependency, in its own profile and signature domain, so neither an
+    /// admission permit nor a stop of another entry stands in for it.
+    pub(super) fn psyche_worker_stop(
+        &self,
+        invocation: &Value,
+        nonce: &str,
+        execution: &str,
+        role: &str,
+        assignment: &str,
+    ) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::WORKER_STOP,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "executionId":execution,"role":role,"assignmentDigest":assignment,
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-worker-stop:v1")?;
         Ok(permit)
     }
 

@@ -571,13 +571,8 @@ fn print_device(device: &DeviceView) {
     println!("Revocation epoch: {}", device.revocation_epoch);
     println!("Attestation: {}", device.attestation.as_str());
     println!(
-        "Authorization key: {:?}{}",
+        "Authorization key: {:?} (redacted)",
         device.authorization_key.status,
-        device
-            .authorization_key
-            .assurance_class
-            .map(|class| format!(" ({})", class.as_str()))
-            .unwrap_or_default()
     );
 }
 

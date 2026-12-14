@@ -374,27 +374,23 @@ fn serve(connection: Connection) -> Result<()> {
     let cancellation = control.attempt()?;
     let addresses = endpoint.resolve(&cancellation, deadline)?;
     trace!(counter, "resolved {addresses:?}");
-    let mut records = None;
-    for address in addresses {
-        let cancellation = control.attempt()?;
-        match websocket::connect_cancellable(
-            &endpoint,
-            address,
-            websocket::Role::Host,
-            &room,
-            &credential,
-            deadline,
-            &cancellation,
-        ) {
-            Ok(connection) => {
-                trace!(counter, "connected {address}");
-                records = Some(connection);
-                break;
+    let records =
+        control.try_addresses(&addresses, deadline, |address, deadline, cancellation| {
+            let result = websocket::connect_cancellable(
+                &endpoint,
+                address,
+                websocket::Role::Host,
+                &room,
+                &credential,
+                deadline,
+                cancellation,
+            );
+            match &result {
+                Ok(_) => trace!(counter, "connected {address}"),
+                Err(error) => trace!(counter, "connect {address} failed: {error:#}"),
             }
-            Err(error) => trace!(counter, "connect {address} failed: {error:#}"),
-        }
-    }
-    let records = records.context("relay endpoints unavailable")?;
+            result
+        })?;
     connection.authenticating()?;
     let mut channel = routing::channel::accept(
         records,

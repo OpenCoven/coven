@@ -481,6 +481,41 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
         errors = module.validate_session_launch_policy_docs(documents)
         self.assertIn(f"{path}: launchPolicy transport boundary is missing", errors)
 
+    def test_o4_wire_examples_require_exact_routes_fields_and_denials(self) -> None:
+        path = "docs/API-CONTRACT.md"
+        docs = self.o3_structure_documents()
+        title = "Psyche adoption resolution contract (`v1`)"
+        section = module.markdown_section(docs[path], title)
+        self.assertIsNotNone(section)
+        self.assertEqual(module.validate_o4_contract(docs[path]), [])
+        for literal in (
+            "/api/v1/adoption-resolution/lookup",
+            "/api/v1/adoption-resolution/return-or-fence",
+            "/api/v1/adoption-resolution/query",
+            "/api/v1/adoption-resolution/adopted-sessions",
+            "/api/v1/adoption-resolution/sessions/:id/adopted-input",
+            '"expectedAuthorityId"', '"executionBinding"', '"requestAdoption"',
+            '"adoptionResolutionRetention"', '"parentSessionId"', '"nextCursor"',
+            '"scope"', '"delivery"', '"authorityId"', '"adoption"', '"fence"',
+            "adoption_resolution_authority_lost", "request_adoption_fenced",
+            "Adoption resolution authority continuity is unavailable.",
+            '"execution_binding"', '"projectRoot"', '"adopted"', '"replayed"',
+            '"principalRef"', '"delegationDigest"', '"requestDigest"', '"policyRevision"',
+            '"not_asserted"', '"request-and-attempt"', '"key"',
+        ):
+            with self.subTest(literal=literal):
+                broken = self.replace_once(section or "", literal, "wrongName")
+                changed = self.replace_once(docs[path], section or "", broken)
+                changed += "\n\n## Unrelated\n\n" + literal + "\n"
+                self.assertTrue(module.validate_o4_contract(changed))
+
+    def test_o4_wire_messages_stay_attached_to_their_denial_codes(self) -> None:
+        doc = self.o3_structure_documents()["docs/API-CONTRACT.md"]
+        first = "Adoption resolution request is invalid."
+        second = "Adoption resolution contract is unsupported."
+        swapped = doc.replace(first, "TEMP").replace(second, first).replace("TEMP", second)
+        self.assertTrue(module.validate_o4_contract(swapped))
+
     def test_every_public_health_example_has_the_exact_capability_set(self) -> None:
         documents = {
             path: (module.ROOT / path).read_text(encoding="utf-8")
@@ -503,7 +538,7 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
             for path in module.SESSION_LAUNCH_POLICY_DOCS
         }
         expected_count = len(module.HEALTH_CAPABILITY_FIELDS)
-        self.assertEqual(expected_count, 21)
+        self.assertEqual(expected_count, 24)
         for path in module.HEALTH_CAPABILITY_COUNT_DOCS:
             with self.subTest(path=path):
                 changed = dict(documents)
@@ -513,6 +548,24 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
                 errors = module.validate_session_launch_policy_docs(changed)
                 self.assertIn(
                     f"{path}: health capability field count is stale", errors
+                )
+
+    def test_o4_common_count_in_canonical_capability_section_cannot_drift(self) -> None:
+        path = "docs/API-CONTRACT.md"
+        documents = {
+            name: (module.ROOT / name).read_text(encoding="utf-8")
+            for name in module.SESSION_LAUNCH_POLICY_DOCS
+        }
+        count = len(module.HEALTH_CAPABILITY_FIELDS)
+        claim = f"The health example contains all {count} common capability fields."
+        for change in ("", claim.replace(str(count), "19"), claim + "\n\n" + claim):
+            with self.subTest(change=change):
+                changed = dict(documents)
+                changed[path] = self.replace_once(changed[path], claim, change)
+                changed[path] += "\n\n### Other section\n\n" + claim + "\n"
+                self.assertIn(
+                    f"{path}: health capability field count is stale",
+                    module.validate_session_launch_policy_docs(changed),
                 )
 
     def test_every_public_capability_list_is_guarded(self) -> None:
@@ -1449,6 +1502,22 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
             '["psyche.request_adoption.v1"]',
             errors,
         )
+
+    def test_common_health_requires_complete_unready_adoption_resolution(self) -> None:
+        for field, invalid in (
+            ("adoptionResolutionContracts", ["psyche.adoption_resolution.v1"]),
+            ("adoptionResolutionAuthorityId", "11111111-1111-4111-8111-111111111111"),
+            ("adoptionResolutionRetention", "indefinite"),
+        ):
+            for value in (self.MISSING, invalid):
+                with self.subTest(field=field, value=value):
+                    changed = self.o3_structure_documents()
+                    self.mutate_health_capability(
+                        changed, "docs/API-CONTRACT.md", "`GET /api/v1/health`", field, value
+                    )
+                    errors = module.validate_o3_document_structures(changed)
+                    expected = f"missing {field}" if value is self.MISSING else f"{field} must equal"
+                    self.assertTrue(any(expected in error for error in errors), errors)
 
     def test_canonical_health_requires_exact_owner_local_session_policy(self) -> None:
         for value in (self.MISSING, [], None, "coven.session-policy.v1",
@@ -2429,11 +2498,11 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
                 changed = self.o3_structure_documents()
                 self.mutate_health_capability(changed, path, heading, "lifecycleShutdown", "observed-workers-v1", request_line=request_line)
                 errors = module.validate_o3_document_structures(changed)
-                self.assertIn(f"{path}: {label} capabilities must contain exactly 21 fields (found 22)", errors)
+                self.assertIn(f"{path}: {label} capabilities must contain exactly 24 fields (found 25)", errors)
 
     def test_windows_optional_capability_notes_reject_omission_and_wrong_contract(self) -> None:
         for path in module.HEALTH_CAPABILITY_LIST_DOCS:
-            for replacement in ("", 'Windows adds the optional 22nd capability field, `lifecycleShutdown: "other"`.'):
+            for replacement in ("", 'Windows adds the optional 25th capability field, `lifecycleShutdown: "other"`.'):
                 with self.subTest(path=path, replacement=replacement):
                     changed = self.o3_structure_documents()
                     note = module.markdown_paragraph(changed[path], "Windows adds the optional")
@@ -2478,7 +2547,7 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
 
     def test_openclaw_optional_windows_dto_count_and_token_are_required(self) -> None:
         path = "packages/openclaw-coven/README.md"
-        for old, new in (("22nd field", "21st field"), ('`lifecycleShutdown: "observed-workers-v1"`', '`lifecycleShutdown: "other"`')):
+        for old, new in (("25th field", "24th field"), ('`lifecycleShutdown: "observed-workers-v1"`', '`lifecycleShutdown: "other"`')):
             with self.subTest(old=old):
                 changed = self.o3_structure_documents()
                 section = module.markdown_section(changed[path], "Version compatibility")

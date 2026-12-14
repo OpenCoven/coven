@@ -83,11 +83,7 @@ python3 scripts/qualify-psyche-retention.py \
   refused, with nothing reserved, until the installed Psyche sets
   `allowRetentionReport`. Then there is one host entry, and the same result and
   receipt after a daemon restart and after the opt-in is withdrawn.
-- `mission`: an owner-submitted retention mission. It is refused until the
-  daemon advertises the envelope (`COVEN_EXPERIMENTAL_RETENTION_MISSIONS=1`).
-  Then there is one occurrence, one attempt and one host entry, read back
-  through `coven.automations.psyche.inspectMissionAttempt.v1` by its owner
-  only.
+- The `mission` journey submits a retention mission as the owner. The daemon refuses it until it advertises the envelope (`COVEN_EXPERIMENTAL_RETENTION_MISSIONS=1`). Once enabled, the mission has one occurrence, one attempt and one host entry. Only the owner can read that attempt through `coven.automations.psyche.inspectMissionAttempt.v1`. When the retained receipt matches Psyche’s result but Psyche has yet to verify it, inspection returns HTTP 422 `ILLEGAL_TRANSITION`. The test repeats the refusal after restart, verifies the receipt explicitly and confirms the same verified report across another restart. Inspection never delivers the receipt or repeats the dispatch. A wrong owner or attempt receives HTTP 404 in both states.
 
 ## The mismatch routes
 
@@ -122,6 +118,26 @@ route prints every code and message, so `--logs` shows what an owner saw.
 A Psyche that is too old for event pages is covered by the `events` route,
 which replays against the earlier pair and expects 422
 `CAPABILITY_UNSUPPORTED`.
+
+## Reopen a retained checker attempt
+
+The separate `scripts/qualify-psyche-checker.py` runner targets the opt-in `coven.psyche.two-lane-digest.v2` profile. Use a trusted checkout of Psyche at `8e5419a5fcc25bbaa6a0b85c0a95c86058d355ba` and matching locked binaries. The general qualification record above still targets the earlier pair.
+
+```sh
+for expectation in match mismatch; do
+  python3 -B scripts/qualify-psyche-checker.py \
+    --profile "$PSYCHE_SOURCE/profiles/authenticated-automation" \
+    --coven "$BIN/coven" --psyche "$BIN/psyche" \
+    --digest "$BIN/psyche-digest-worker" --verifier "$BIN/psyche-verifier-worker" \
+    --expectation "$expectation" --lose-dispatch-ack || exit 1
+done
+```
+
+The runner creates a disposable project and home. It reads the accepted definition, owner grant and exact input before dispatch, compares them with the producer's immutable registration, and independently checks the Psyche reservation, terminal and both workers. The two predecessor checks run first. The original pair contributes one entry per worker. The outcome check adds one more. Restart, incomplete restore, repeated delivery and a paused definition must leave those counts unchanged.
+
+A verified receipt can report a failed check. `checker-history` identifies the terminal verdict, execution, receipt and commitments to the complete packet, terminal, audience and principal, familiar, worker enrollment, artifact and expected digest. These are historical comparisons for OpenCoven/psyche#172. They convey no dispatch authority. An agreement revision, observation boundaries, target revision, dependency vector, freshness policy and current authorization must be independently available before evaluating a maintained outcome. Missing context leaves that assessment unavailable.
+
+For an inconsistent restore, preserve the original producer database, both host ledgers, configuration and historical key evidence together. Reopen a complete matching backup with fresh admission disabled. Never reconstruct missing approvals or register an expectation from the reported result. This change adds no table, route or wire field. Rolling back the producer removes the added correlation checks, so suspend any dependent assessment before rollback.
 
 ## What CI runs
 

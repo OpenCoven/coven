@@ -122,9 +122,8 @@ suites require maintained Python 3.11+ as documented by the Cloud setup scripts.
 The following are explicitly reported as CI-only; local tier success does not
 prove their results:
 
-- Other OS runners: Linux workspace and Threads jobs, macOS feature jobs, the
-  Windows workspace, relay and Threads jobs, and the post-merge macOS workspace
-  job. Full runs only its host suites.
+- The full tier covers only its host. CI also runs Linux workspace and Threads jobs, macOS feature jobs, Windows workspace, relay and Threads jobs, and the post-merge macOS suites.
+- On Rust pushes to main, the two macOS workspace shards exclude `coven-relay`. The Threads job runs the full relay package once without the Threads clock feature, even if a Threads step fails. The gate requires both workspace shards and the combined Threads and relay job to succeed.
 - The Windows Rust jobs do not run on a pull request. They first run when the
   merge queue builds the entry, so a green pull request does not prove Windows.
   A Windows failure removes the entry from the queue; fix it and requeue.

@@ -27,6 +27,7 @@ mod api_routes;
 mod capabilities;
 mod chat_context_admission;
 mod chat_workspace_policy;
+mod child_descriptors;
 mod claude_owner_grants;
 mod claude_policy;
 mod claude_write_scope;
@@ -50,6 +51,7 @@ mod install_conflict;
 #[rustfmt::skip]
 mod reply_attribution;
 mod adoption_gate;
+mod adoption_resolution;
 mod automations;
 mod executor_node;
 mod familiar_cli;
@@ -104,6 +106,7 @@ mod repos_config;
 mod request_authority;
 mod reset;
 mod run_budget;
+mod runtime_compatibility;
 mod session_launch;
 mod session_policy;
 mod settings;
@@ -184,6 +187,17 @@ struct Cli {
 
 impl Cli {
     fn validate(self) -> std::result::Result<Self, clap::Error> {
+        if let Some(Command::Automations {
+            command: AutomationsCommand::Events { stream, id, .. },
+        }) = &self.command
+        {
+            if !automations::events_cli::valid_stream(*stream, id.as_deref()) {
+                return Err(Cli::command().error(
+                    clap::error::ErrorKind::ValueValidation,
+                    "automations events requires a valid --id for automation, occurrence or run and no --id for feed",
+                ));
+            }
+        }
         if let Some(Command::Memory {
             command: Some(memory_command),
             json,
@@ -398,6 +412,12 @@ enum Command {
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
     )]
     Doctor {
+        #[arg(
+            long,
+            requires = "json",
+            help = "Inspect runtime and audit compatibility without initializing the store"
+        )]
+        compatibility: bool,
         #[arg(long, help = "Print checks as JSON (machine-readable)")]
         json: bool,
     },
@@ -1673,6 +1693,30 @@ enum AutomationsCommand {
         #[arg(long)]
         json: bool,
     },
+    #[command(
+        about = "Preview which recovery the stored evidence supports for one held run (--dry-run)"
+    )]
+    Reconcile {
+        run_id: String,
+        /// Required: only the read-only preview exists
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Cancel a running automation through the owner-local daemon")]
+    Cancel {
+        #[arg(value_parser = automations::cancel_cli::parse_run)]
+        run_id: automations::contract::types::RunId,
+        /// Confirm the required state for a new cancellation
+        #[arg(long, value_parser = ["running"])]
+        expected_state: String,
+        /// Record a reason of at most 500 characters
+        #[arg(long, value_parser = automations::cancel_cli::parse_reason)]
+        reason: Option<automations::contract::types::CommandReason>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Retry a run held after a failure, before its deadline")]
     Retry {
         run_id: String,
@@ -1685,6 +1729,29 @@ enum AutomationsCommand {
         /// A note recorded with the new attempt
         #[arg(long)]
         note: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Page through committed events through the owner-local daemon")]
+    Events {
+        /// The stream to read; the feed is every stream's events in commit order
+        #[arg(long, value_enum, default_value = "feed")]
+        stream: automations::events_cli::StreamArg,
+        /// The routine, occurrence or run whose stream to read; not used with the feed
+        #[arg(long)]
+        id: Option<String>,
+        /// Return the events after this cursor, taken from an earlier page
+        #[arg(
+            long,
+            conflicts_with = "from",
+            value_parser = clap::value_parser!(u64).range(..=automations::events_cli::CURSOR_MAX)
+        )]
+        after: Option<u64>,
+        /// Start at the first event recorded at or after this RFC 3339 time
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        limit: u16,
         #[arg(long)]
         json: bool,
     },
@@ -2228,9 +2295,17 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse().validate().unwrap_or_else(|error| error.exit());
+    if matches!(
+        &cli.command,
+        Some(Command::Doctor {
+            compatibility: true,
+            ..
+        })
+    ) {
+        return runtime_compatibility::run();
+    }
     // This diagnostic must not create COVEN_HOME through the shared state lock
-    // or read settings contents during startup. It is deliberately the one
-    // command that runs before normal state initialization.
+    // or read settings contents during startup. Run it before normal state initialization.
     if matches!(&cli.command, Some(Command::Setup { .. })) {
         match run_cli(cli) {
             Ok(()) => return Ok(()),
@@ -2261,12 +2336,15 @@ fn main() -> Result<()> {
                 | AutomationsCommand::ScopedReadRelay
                 | AutomationsCommand::ApiKey { .. }
                 | AutomationsCommand::Leases { .. }
+                | AutomationsCommand::Events { .. }
                 | AutomationsCommand::Status { .. }
                 | AutomationsCommand::Occurrence { .. }
                 | AutomationsCommand::Run { .. }
                 | AutomationsCommand::Attempts { .. }
                 | AutomationsCommand::Explain { .. }
                 | AutomationsCommand::Schedule { .. }
+                | AutomationsCommand::Reconcile { .. }
+                | AutomationsCommand::Cancel { .. }
                 | AutomationsCommand::Retry { .. }
         })
     ) || matches!(
@@ -2405,7 +2483,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         None | Some(Command::Chat) => run_shared_interactive_shell(false),
         Some(Command::Tui { native }) => run_shared_interactive_shell(native),
-        Some(Command::Doctor { json }) => run_doctor(json),
+        Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
             provider,
             verify,
@@ -3114,6 +3192,16 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
+fn redact_session_id(session_id: &str) -> String {
+    let mut chars = session_id.chars();
+    let prefix: String = chars.by_ref().take(8).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     let store_path = coven_store_path()?;
     let conn = store::open_store(&store_path)?;
@@ -3133,7 +3221,8 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
                     // Best-effort: a failure on one session must not abort the search.
                     eprintln!(
                         "warning: run_sessions_search: failed to ingest transcript for session \
-                         {session_id}: {e}"
+                         {}: {e}",
+                        redact_session_id(&session_id)
                     );
                     ingest_warned = true;
                 }
@@ -3169,7 +3258,10 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     for hit in &hits {
         println!(
             "{}  {}  [{}]  {}",
-            hit.created_at, hit.session_id, hit.kind, hit.snippet
+            hit.created_at,
+            redact_session_id(&hit.session_id),
+            hit.kind,
+            hit.snippet
         );
     }
     Ok(())
@@ -5012,6 +5104,7 @@ fn launch_patch_session(request: &patch::PatchRequest) -> Result<String> {
         labels: Vec::new(),
         visibility: None,
     });
+    let _session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
     store::insert_session(&conn, &record)?;
     let metadata = serde_json::json!({
         "patchTarget": request.repo.repo_name,
@@ -5153,6 +5246,17 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             },
             json,
         ),
+        AutomationsCommand::Reconcile {
+            run_id,
+            dry_run,
+            json,
+        } => automations::operator_cli::reconcile(&run_id, dry_run, json),
+        AutomationsCommand::Cancel {
+            run_id,
+            reason,
+            json,
+            ..
+        } => automations::cancel_cli::run(run_id, reason, json),
         AutomationsCommand::Retry {
             run_id,
             prior_attempt,
@@ -5172,6 +5276,23 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
             cursor,
             json,
         } => automations::lease_cli::run(automation_id.as_deref(), limit, cursor.as_deref(), json),
+        AutomationsCommand::Events {
+            stream,
+            id,
+            after,
+            from,
+            limit,
+            json,
+        } => automations::events_cli::run(
+            &automations::events_cli::Query {
+                stream,
+                id: id.as_deref(),
+                after,
+                from: from.as_deref(),
+                limit,
+            },
+            json,
+        ),
         AutomationsCommand::ScopedReadRelay => run_scoped_read_relay(),
         AutomationsCommand::ApiKey { command } => run_api_key_command(command),
         AutomationsCommand::Conformance { command } => match command {
@@ -6024,7 +6145,14 @@ pub(crate) fn exit_checks_failed() -> ! {
 /// Exit with the failed session's exit code so scripts can gate on
 /// `coven run ... && next-step`. The ledger has already recorded the failure
 /// and, on stream paths, the JSONL result event has already been emitted.
-fn exit_with_session_code(exit_code: i32, stream_json: bool) -> ! {
+fn exit_with_session_code(
+    exit_code: i32,
+    stream_json: bool,
+    owner: store::direct_owner::Owner,
+) -> ! {
+    // process::exit skips destructors. The terminal result is already durable,
+    // so discard the marker here as on a normal return.
+    drop(owner);
     if !stream_json {
         eprintln!("session failed (exit code {exit_code})");
     }
@@ -6408,6 +6536,10 @@ fn run_session(
             .unwrap_or_else(|| source.id.clone())
     });
 
+    // Direct ownership is per ledger row, independent of the engine history
+    // lock below. Take it before any of the insertion paths can publish the row.
+    let session_owner = store::direct_owner::claim(&coven_home, &record.id)?;
+
     // Held until this process exits, so a later start sees this run as live.
     let mut _fresh_owner = None;
     let engine_claim = if selected_harness.id == engine::ENGINE_HARNESS_ID {
@@ -6751,7 +6883,7 @@ fn run_session(
             store::archive_session(&conn, &record.id, &archived_at)?;
         }
         if is_error && exit_code != 0 {
-            exit_with_session_code(exit_code, true);
+            exit_with_session_code(exit_code, true, session_owner);
         }
         return Ok(());
     }
@@ -6925,7 +7057,7 @@ fn run_session(
                 .exit_code
                 .filter(|code| *code != 0)
                 .unwrap_or(1);
-            exit_with_session_code(exit_code, true);
+            exit_with_session_code(exit_code, true, session_owner);
         }
         return Ok(());
     }
@@ -7045,7 +7177,7 @@ fn run_session(
                 }
             }
             if let Some(code) = result.exit_code.filter(|code| *code != 0) {
-                exit_with_session_code(code, stream_json);
+                exit_with_session_code(code, stream_json, session_owner);
             }
             Ok(())
         }
@@ -7591,11 +7723,17 @@ mod tests {
         }
         assert!(matches!(
             Cli::parse_from(["coven", "doctor"]).command,
-            Some(Command::Doctor { json: false })
+            Some(Command::Doctor {
+                json: false,
+                compatibility: false
+            })
         ));
         assert!(matches!(
             Cli::parse_from(["coven", "doctor", "--json"]).command,
-            Some(Command::Doctor { json: true })
+            Some(Command::Doctor {
+                json: true,
+                compatibility: false
+            })
         ));
         assert!(matches!(
             Cli::parse_from(["coven", "config", "paths", "--json"]).command,
@@ -7704,6 +7842,60 @@ mod tests {
             })
         ));
         assert!(Cli::try_parse_from(["coven", "reset", "--apply", "--dry-run"]).is_err());
+    }
+
+    #[test]
+    fn automations_events_parses_a_page_request_and_refuses_bad_arguments() {
+        let events = |args: &[&str]| {
+            Cli::try_parse_from(["coven", "automations", "events"].iter().chain(args))
+                .and_then(Cli::validate)
+                .map(|_| ())
+                .map_err(|error| error.kind())
+        };
+        assert_eq!(events(&[]), Ok(()));
+        for args in [
+            &["--id", "all"][..],
+            &["--stream", "feed", "--id", "all"],
+            &["--stream", "automation"],
+            &["--stream", "occurrence"],
+            &["--stream", "run"],
+            &["--stream", "run", "--id", "a\rb"],
+        ] {
+            assert!(events(args).is_err(), "{args:?}");
+        }
+        assert_eq!(
+            events(&["--stream", "run", "--id", "run-1", "--after", "7", "--limit", "1000"]),
+            Ok(())
+        );
+        assert_eq!(
+            events(&["--from", "2026-09-01T09:00:00Z", "--limit", "1", "--json"]),
+            Ok(())
+        );
+        assert_eq!(
+            events(&["--after", "7", "--from", "2026-09-01T09:00:00Z"]),
+            Err(clap::error::ErrorKind::ArgumentConflict)
+        );
+        for args in [
+            ["--limit", "0"],
+            ["--limit", "1001"],
+            ["--after", "9007199254740992"],
+        ] {
+            assert_eq!(
+                events(&args),
+                Err(clap::error::ErrorKind::ValueValidation),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            events(&["--stream", "private"]),
+            Err(clap::error::ErrorKind::InvalidValue)
+        );
+        let help = <Cli as clap::CommandFactory>::command()
+            .find_subcommand_mut("automations")
+            .unwrap()
+            .render_help()
+            .to_string();
+        assert!(help.contains("  events "), "{help}");
     }
 
     #[test]
@@ -8261,6 +8453,44 @@ mod tests {
             .to_string();
         assert!(!automations.contains("api-key"), "{automations}");
         assert!(!automations.contains("scoped-read-relay"), "{automations}");
+    }
+
+    #[test]
+    fn automations_reconcile_parses_and_runs_only_as_a_dry_run() {
+        for (args, dry_run) in [
+            (&["coven", "automations", "reconcile", "run-1"][..], false),
+            (
+                &[
+                    "coven",
+                    "automations",
+                    "reconcile",
+                    "run-1",
+                    "--dry-run",
+                    "--json",
+                ][..],
+                true,
+            ),
+        ] {
+            let Some(Command::Automations {
+                command:
+                    AutomationsCommand::Reconcile {
+                        run_id,
+                        dry_run: parsed,
+                        ..
+                    },
+            }) = Cli::parse_from(args).command
+            else {
+                panic!("{args:?} did not parse as reconcile");
+            };
+            assert_eq!((run_id.as_str(), parsed), ("run-1", dry_run));
+        }
+        let error = run_automations_command(AutomationsCommand::Reconcile {
+            run_id: "run-1".to_owned(),
+            dry_run: false,
+            json: true,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("--dry-run"), "{error}");
     }
 
     #[test]

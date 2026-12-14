@@ -1,9 +1,13 @@
 {
-  "policy_sha256": "04a142ff99eba3176d17effa1259e61939cab89496da398b801081684901df49",
+  "policy_sha256": "8efd00a09312cc0c010700b355b8ad7c4fa7923ed0712c6f90fdd0eb3fab8891",
   "commands": [
     [
       "python3",
       "scripts/check-coven-privacy-test.py"
+    ],
+    [
+      "python3",
+      "scripts/check-chat-release-test.py"
     ],
     [
       "python3",

@@ -43,6 +43,9 @@ pub(crate) enum WakeReason {
 }
 
 pub(crate) trait AutomationClock: Send + Sync {
+    #[cfg(test)]
+    fn scheduler_phase(&self, _phase: &'static str) {}
+
     fn now_utc(&self) -> chrono::DateTime<chrono::Utc>;
     fn monotonic_now(&self) -> MonotonicInstant;
     fn sleep_until_or_wake(
@@ -281,7 +284,11 @@ pub(super) fn process_automations_pass_with_scheduler(
     )
     .context("automations scheduler pass duration exceeds supported range")?;
     let store_path = crate::api::store_path(coven_home);
+    #[cfg(test)]
+    clock.scheduler_phase("diagnostics-store-opening");
     let conn = crate::store::open_store(&store_path)?;
+    #[cfg(test)]
+    clock.scheduler_phase("diagnostics-store-open");
     match result {
         Ok(report) => {
             let record = super::diagnostics::SchedulerPassRecord {
@@ -361,8 +368,12 @@ fn process_automations_pass_inner(
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> std::result::Result<CompletedAutomationPass, FailedAutomationPass> {
     let store_path = crate::api::store_path(coven_home);
+    #[cfg(test)]
+    clock.scheduler_phase("pass-store-opening");
     let conn = crate::store::open_store(&store_path)
         .map_err(|error| FailedAutomationPass { tick: None, error })?;
+    #[cfg(test)]
+    clock.scheduler_phase("pass-store-open");
     let now = clock.now_utc();
     if let Some(fence) = scheduler_fence {
         let current = fence
@@ -685,7 +696,11 @@ pub(crate) fn start_automations_scheduler_with_clock(
     let registration = register_scheduler_wake(coven_home, Arc::downgrade(&wake))?;
 
     let store_path = crate::api::store_path(coven_home);
+    #[cfg(test)]
+    clock.scheduler_phase("startup-store-opening");
     let conn = crate::store::open_store(&store_path)?;
+    #[cfg(test)]
+    clock.scheduler_phase("startup-store-open");
     let recovery_now = clock.now_utc();
     let leadership =
         super::leadership::SchedulerLeadership::acquire(coven_home, &conn, recovery_now)?;
@@ -699,6 +714,8 @@ pub(crate) fn start_automations_scheduler_with_clock(
     let thread = std::thread::Builder::new()
         .name("coven-automations-scheduler".into())
         .spawn(move || {
+            #[cfg(test)]
+            clock.scheduler_phase("scheduler-thread-started");
             let _registration = registration;
             let mut leadership = leadership;
             let fence = leadership.fence();
@@ -719,6 +736,8 @@ pub(crate) fn start_automations_scheduler_with_clock(
                     &format!("automations startup tick failed: {error:#}"),
                 );
             }
+            #[cfg(test)]
+            clock.scheduler_phase("first-pass-finished");
             if !thread_wake.is_shutdown() {
                 run_automations_scheduler_after_startup(
                     &home,
@@ -1079,11 +1098,15 @@ mod tests {
 
     struct ControlledShutdownClock {
         now: chrono::DateTime<Utc>,
-        wait_started: SyncSender<()>,
+        phases: std::sync::mpsc::Sender<(&'static str, Instant)>,
         release: Mutex<Receiver<()>>,
     }
 
     impl AutomationClock for ControlledShutdownClock {
+        fn scheduler_phase(&self, phase: &'static str) {
+            let _ = self.phases.send((phase, Instant::now()));
+        }
+
         fn now_utc(&self) -> chrono::DateTime<Utc> {
             self.now
         }
@@ -1098,9 +1121,63 @@ mod tests {
             _wake: &AutomationWakeSignal,
             _observed_generation: u64,
         ) -> WakeReason {
-            let _ = self.wait_started.send(());
+            self.scheduler_phase("clock-wait");
             let _ = self.release.lock().unwrap().recv();
             WakeReason::Shutdown
+        }
+    }
+
+    fn wait_for_controlled_clock(
+        phases: Receiver<(&'static str, Instant)>,
+        started: Instant,
+        guard: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + guard;
+        let mut observed = Vec::new();
+        loop {
+            match phases.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(("clock-wait", _)) => return Ok(()),
+                Ok((phase, at)) => observed.push((phase, at.duration_since(started))),
+                Err(error) => {
+                    let reason = match error {
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "scheduler exited before clock wait"
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "scheduler readiness guard expired"
+                        }
+                    };
+                    anyhow::bail!(
+                        "{reason} after {:?}; phases: {observed:?}",
+                        started.elapsed()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn controlled_clock_reports_early_exit_and_stalled_phase_separately() {
+        for exited in [true, false] {
+            let started = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(("pass-store-opening", Instant::now())).unwrap();
+            if exited {
+                drop(tx);
+            }
+            // A zero guard deterministically inspects the already queued phase.
+            let message = wait_for_controlled_clock(rx, started, Duration::ZERO)
+                .unwrap_err()
+                .to_string();
+            let expected = if exited {
+                "scheduler exited"
+            } else {
+                "guard expired"
+            };
+            assert!(
+                message.contains(expected) && message.contains("pass-store-opening"),
+                "{message}"
+            );
         }
     }
 
@@ -1108,11 +1185,12 @@ mod tests {
     fn strict_scheduler_shutdown_reports_a_join_deadline() {
         let temp = tempfile::tempdir().unwrap();
         crate::daemon::ensure_private_coven_home(temp.path()).unwrap();
-        let (wait_started_tx, wait_started_rx) = sync_channel(1);
+        let started = Instant::now();
+        let (phases, observed) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = sync_channel(1);
         let clock = Arc::new(ControlledShutdownClock {
             now: Utc.with_ymd_and_hms(2026, 9, 1, 10, 0, 0).unwrap(),
-            wait_started: wait_started_tx,
+            phases,
             release: Mutex::new(release_rx),
         });
         let mut handle = start_automations_scheduler_with_clock(
@@ -1121,9 +1199,9 @@ mod tests {
             clock,
         )
         .unwrap();
-        wait_started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("scheduler should reach its wait");
+        // Initialization includes a real store and first pass. Only guard against
+        // a wedged worker here; the blocked join below is the deadline under test.
+        wait_for_controlled_clock(observed, started, Duration::from_secs(60)).unwrap();
 
         let error = handle
             .shutdown_and_join_until(Instant::now() + Duration::from_millis(25))

@@ -1,16 +1,16 @@
 ---
-source_adjacent_reason: "Proposes producer-owned adoption lookup and admission fencing against Coven's O2/O3 storage and runtime boundaries."
+source_adjacent_reason: "Defines the approved producer-owned O4 adoption lookup and admission fencing contract against Coven's O2/O3 storage and runtime boundaries."
 ---
 
 # Psyche O4 Adoption Lookup and Fence Contract Design
 
-**Status:** Proposed. No maintainer approval, implementation, conformance result, or downstream unblock is asserted. Endpoint names, capability spelling, response shapes, and the choices below are proposals for review.
+**Status:** Design approved at PR #1627 revision `f1209c3e1f9606e55da90d7b329124be3dd14485`, with approval and subsequent implementation authorization recorded on [#1629](https://github.com/OpenCoven/coven/issues/1629). Producer implementation landed through [#2060](https://github.com/OpenCoven/coven/pull/2060) at `ca4ff653e20828adeb33fe19549276628640e5a3`. The verified head was `3285c7bedf77c10902d3427adb68f77e152b679b`. The [delivery receipt](https://github.com/OpenCoven/coven/issues/1629#issuecomment-7674316769) records the protected checks and the local artifact and fault report manifest digest. This evidence does not establish G1b, G4, G6 or #1237 readiness. The approved wire, denial, retention, and authority choices below are unchanged.
 
-**Tracker:** [Coven #1230](https://github.com/OpenCoven/coven/issues/1230). A dedicated O4 owning issue has been requested there; creation awaits maintainer agreement. Accountable decision owner: @BunsDev. A claim coordinates writes and does not assign durable implementation ownership.
+**Tracker:** [Coven #1629](https://github.com/OpenCoven/coven/issues/1629), under [#1230](https://github.com/OpenCoven/coven/issues/1230). Accountable decision owner: @BunsDev. A claim coordinates writes and does not assign durable implementation ownership.
 
-**Baseline:** Coven `6b5caaec`, with O2 implemented through #732 and O3 through #753/#754. Read this alongside [O3](./O3_CONTRACT_DESIGN.md), [W1 audit §8](./COVEN_W1_AUDIT.md#8-accepted-gap-dependency-order), [Coven prerequisites](./COVEN_PREREQUISITES.md), and the current [API contract](../../docs/API-CONTRACT.md). The API contract's O4-O8 exclusions remain accurate until a separately approved implementation lands.
+**Baseline:** Coven `6b5caaec`, with O2 implemented through #732 and O3 through #753/#754. Read this alongside [O3](./O3_CONTRACT_DESIGN.md), [W1 audit §8](./COVEN_W1_AUDIT.md#8-accepted-gap-dependency-order), [Coven prerequisites](./COVEN_PREREQUISITES.md), and the current [API contract](../../docs/API-CONTRACT.md). The API contract now documents O4. O5–O7 and the complete O8 denial profile remain separate.
 
-**Scope:** O4 only: lookup, explicit unknown/non-adoption proof, authoritative return-or-fence, immutable-binding query, and compatible retention for C-S5, C-S6, C-M6, and C-M7. O8 denial behavior is specified alongside this primitive. This proposal neither defines nor replaces `coven.familiar.identityRebind.v1`. [psyche#12 ADR 1](https://github.com/OpenCoven/psyche/issues/12#issuecomment-7117320214) replaces that action through an explicit old-to-current mapping, kept in [IDENTITY_REBIND_MAPPING.md](./IDENTITY_REBIND_MAPPING.md); O4 supplies evidence for some of its Coven rows once implemented.
+O4 covers lookup, explicit unknown/non-adoption proof, authoritative return-or-fence, immutable-binding query, and compatible retention for C-S5, C-S6, C-M6, and C-M7. O8 denial behavior is specified alongside this primitive. This proposal neither defines nor replaces `coven.familiar.identityRebind.v1`. [psyche#12 ADR 1](https://github.com/OpenCoven/psyche/issues/12#issuecomment-7117320214) replaces that action through an explicit old-to-current mapping, kept in [IDENTITY_REBIND_MAPPING.md](./IDENTITY_REBIND_MAPPING.md). O4 supplies Coven evidence for H6 and H9. H19 still requires the separate ADR 3 issuer.
 
 ## 1. Purpose and existing boundary
 
@@ -26,7 +26,7 @@ O4 lets an authorized local caller retrieve retained adoption evidence without r
 | Read-only lookup plus durable exclusion serialized with O3 admission | Recommended: preserves O3 records and gives a concrete non-adoption proof only after competing admission is excluded. Existing adopted work is returned, never silently classified as fenced or stopped. |
 | Make O4 perform cancellation, identity migration, and replacement dispatch | Rejected for this scope: requires O5 terminal acknowledgement, O7 recovery, and unresolved cross-repository decisions. |
 
-The recommended approach and all concrete names below are the author's proposal, not a recorded maintainer choice. Use dedicated routes, a separately negotiated O4 contract, append-only fence evidence, permanent retention in this version, and no fence release or automatic redispatch. Reuse O2 byte equality and O3 global-key/attempt identity without interpreting graph, familiar, principal, or delegation meaning.
+The approach and concrete names below were approved at PR #1627 revision `f1209c3e1f9606e55da90d7b329124be3dd14485`; #1629 records the decision and subsequent implementation authorization. Use dedicated routes, a separately negotiated O4 contract, append-only fence evidence, permanent retention in this version, and no fence release or automatic redispatch. Reuse O2 byte equality and O3 global-key/attempt identity without interpreting graph, familiar, principal, or delegation meaning.
 
 ## 3. Proposed wire contract
 
@@ -153,7 +153,7 @@ For nested O2/O3 syntax errors, map to `adoption_resolution_invalid` with only t
 
 ## 9. Required test-first verification matrix
 
-These are acceptance requirements for a later approved implementation plan, not executed tests. Preserve unchanged real/fake consumer assertions. Deterministic barriers and subprocess readiness signals should select race/crash boundaries; timing-only sleeps and local state guesses are insufficient.
+These are acceptance requirements for the approved implementation plan. The table itself asserts no executed result; retain exact implementation and verification receipts on #1629. Preserve unchanged real/fake consumer assertions. Deterministic barriers and subprocess readiness signals should select race/crash boundaries; timing-only sleeps and local state guesses are insufficient.
 
 | Area / row | Required evidence |
 |---|---|
@@ -176,13 +176,13 @@ The final evidence packet must retain source SHA, real daemon artifact digest, n
 | 2026-10-20 #1230 matrix obligation | O4 contribution / remaining owner |
 |---|---|
 | Client-intent idempotency/adoption lookup | C-S5 read-only exact lookup and retained non-adoption proof; C-S6 durable admission exclusion. Coven contract/storage owns this proposal; O3 remains delivered replay/conflict substrate. |
-| Pre-existing adoption unknown before rebind | C-S6 returns an existing adoption or excludes an absent one; C-M7 applies the same rules to children. Already adopted execution still needs authoritative containment. O4 alone asserts no rebind equivalence; its rows in the [ADR 1 mapping](./IDENTITY_REBIND_MAPPING.md) (H6, H9, H19) stay open until #1629 lands with tests. |
+| Pre-existing adoption unknown before rebind | C-S6 returns an existing adoption or excludes an absent one. C-M7 applies the same rules to children. Already adopted execution still needs authoritative containment. O4 alone asserts no rebind equivalence. The [ADR 1 mapping](./IDENTITY_REBIND_MAPPING.md) records H6 and H9 producer evidence. H19 remains open. |
 | Termination/stall during adoption and blocked routes | O4 race/crash denials plus C-M6 discovery provide evidence; O5 and O7 must complete cancellation and recovery. Psyche preserves route/lane blocking. |
 | Capability present but denied | O8's O4-specific taxonomy plus the real consumer side-effect/fallback assertions; does not satisfy every authorization/profile denial. |
 
-| Remaining artifact or decision | Accountable boundary / next approval |
+| Artifact or decision | Accountable boundary / next approval |
 |---|---|
-| Dedicated O4 issue and approval of this design | Coven maintainer @BunsDev on #1230; no issue creation agreement or design approval is inferred. |
+| Dedicated O4 issue and design approval | Completed planning delivery: #1629 records the user approval, design PR #1627 merged as `95edda1c37e2da4d656f39ae25f38ec36d09539d`, and plan PR #1630 merged as `aa68f73ced5c921c59d4ffb9ffa989c6b13941ce`. Runtime and conformance acceptance remain separate. |
 | O5 per-session cancellation acknowledgement / unresolved disposition design | Coven runtime/storage contract owner; Psyche coordinator owns descendant aggregation. @BunsDev coordinates assignment through #1230. |
 | O6 input/output content-addressed artifact/result binding design | Psyche metadata owner and Coven protected-resource owner, coordinated by @BunsDev through #1230 and psyche#12. |
 | O7 crash/restart design across O2–O6 | Coven storage/runtime and Psyche recovery owners after O5/O6 contracts; assignment coordinated by @BunsDev. |

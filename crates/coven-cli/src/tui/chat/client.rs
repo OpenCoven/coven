@@ -668,6 +668,47 @@ fn session_title(prompt: &str) -> String {
     }
 }
 
+// Retention tests use a real bound session and the same validated input
+// adoption writer as the store. A placeholder binding is not a valid row.
+#[cfg(test)]
+pub(super) fn insert_retained_input(
+    conn: &rusqlite::Connection,
+    mut session: store::SessionRecord,
+) -> Result<store::SessionRecord> {
+    let binding = crate::execution_binding::ExecutionBinding {
+        contract: crate::execution_binding::CONTRACT.to_owned(),
+        principal_ref: "principal:operator".to_owned(),
+        familiar_id: "sage".to_owned(),
+        familiar_snapshot_digest: format!("sha256:{}", "a".repeat(64)),
+        project_digest: format!("sha256:{}", "b".repeat(64)),
+        graph_id: "graph-1".to_owned(),
+        node_id: "node-1".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+        request_digest: format!("sha256:{}", "c".repeat(64)),
+        policy_revision: "policy:1".to_owned(),
+        expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        parent: None,
+        delegation_digest: None,
+    };
+    session.familiar_id = Some(binding.familiar_id.clone());
+    session.execution_binding = Some(binding.clone());
+    store::insert_session(conn, &session)?;
+    let request = crate::request_adoption::RequestAdoption {
+        contract: crate::request_adoption::CONTRACT.to_owned(),
+        key: "input-key".to_owned(),
+        request_digest: format!("sha256:{}", "d".repeat(64)),
+    };
+    store::insert_input_adoption(
+        conn,
+        "retained-input",
+        &session.id,
+        &request,
+        &binding,
+        &session.created_at,
+    )?;
+    Ok(session)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1578,9 +1619,9 @@ mod tests {
         const DENIAL: &str = "session adoption evidence is retained; sacrifice is unavailable until an approved retention/fence contract resolves it";
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
-        store::insert_session(
+        insert_retained_input(
             &conn,
-            &store::SessionRecord {
+            store::SessionRecord {
                 id: "session-1".to_string(),
                 project_root: "/repo".to_string(),
                 harness: "codex".to_string(),
@@ -1598,17 +1639,6 @@ mod tests {
                 external: false,
                 transcript_path: None,
             },
-        )?;
-        conn.execute(
-            "INSERT INTO request_adoptions (
-                id, adoption_key, contract, operation, request_digest, session_id,
-                execution_binding_json, adopted_at
-             ) VALUES (
-                'retained-input', 'input-key', 'psyche.request_adoption.v1', 'input',
-                'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-                'session-1', '{}', '2026-08-16T00:00:00Z'
-             )",
-            [],
         )?;
         drop(conn);
         let mut client = DaemonChatClient::with_coven_home(home.path().to_path_buf());

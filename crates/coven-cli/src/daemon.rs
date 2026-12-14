@@ -263,6 +263,7 @@ pub struct LiveSessionRuntime {
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
+    adoption_resolution: Option<crate::adoption_resolution::ResolutionHealth>,
     sessions: Arc<Mutex<HashMap<String, LiveSessionHandle>>>,
     main_session_starts: Mutex<HashMap<String, Arc<crate::main_session_start::StartupMonitor>>>,
     shutting_down: AtomicBool,
@@ -685,10 +686,15 @@ impl LiveSessionRuntime {
 
     pub fn try_with_coven_home(coven_home: PathBuf) -> Result<Self> {
         let event_writer = crate::event_writer::EventWriter::start(coven_home.clone())?;
+        // The ready event writer retains its initialized connection throughout
+        // service, including WAL reader state. Health uses only this immutable
+        // snapshot; each request still checks durable continuity itself.
+        let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
+            adoption_resolution,
             sessions: Arc::default(),
             main_session_starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
@@ -1519,6 +1525,10 @@ impl SessionRuntime for LiveSessionRuntime {
             .as_ref()
             .map(crate::event_writer::EventWriter::health)
     }
+
+    fn adoption_resolution_health(&self) -> Option<crate::adoption_resolution::ResolutionHealth> {
+        self.adoption_resolution.clone()
+    }
 }
 
 impl LiveSessionRuntime {
@@ -2151,6 +2161,10 @@ impl LiveSessionRuntime {
                 input
                     .write_all(data.as_bytes())
                     .context("failed to write input to live session")?;
+                #[cfg(all(test, unix))]
+                crate::adoption_resolution::faults::pause(
+                    crate::adoption_resolution::faults::FaultBoundary::DuringInputDelivery,
+                );
                 input
                     .flush()
                     .context("failed to flush live session input")?;
@@ -2360,7 +2374,7 @@ fn output_observer_with_cleanup(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if *closed {
                 eprintln!(
-                    "coven daemon: discarded output observed after exit barrier for session `{output_session_id}`"
+                    "coven daemon: discarded output observed after exit barrier for a session"
                 );
                 return;
             }
@@ -2368,10 +2382,10 @@ fn output_observer_with_cleanup(
                 match writer.record_output(&output_session_id, text) {
                     Ok(true) => {}
                     Ok(false) => eprintln!(
-                        "coven daemon: event writer is pressured; raw output for session `{output_session_id}` was rejected"
+                        "coven daemon: event writer is pressured; raw output was rejected"
                     ),
                     Err(error) => eprintln!(
-                        "coven daemon: event writer failed while recording output for session `{output_session_id}`: {error:#}"
+                        "coven daemon: event writer failed while recording output: {error:#}"
                     ),
                 }
             }
@@ -2395,9 +2409,7 @@ fn output_observer_with_cleanup(
             }
             if let Some(writer) = exit_writer.as_ref() {
                 if let Err(error) = writer.record_exit(&exit_session_id, result) {
-                    eprintln!(
-                        "coven daemon: failed to persist exit for session `{exit_session_id}`: {error:#}"
-                    );
+                    eprintln!("coven daemon: failed to persist exit: {error:#}");
                 }
             }
             drop(closed);
@@ -3341,13 +3353,13 @@ fn recover_orphaned_afs_mounts(coven_home: &Path) {
 /// TTL before a `created` row with no live owner is declared dead (#342).
 /// Generous on purpose: `coven run` writes the store directly, so a launch
 /// can be legitimately mid-registration while the daemon boots or serves —
-/// a blanket sweep would clobber it, an age check cannot.
+/// so the sweep checks direct ownership in addition to age.
 pub const STALE_CREATED_TTL_SECS: i64 = 600;
 
 /// Companion to [`recover_orphaned_sessions`] for the other unowned state:
 /// rows a dead `coven run` left in `created` (registered, never launched —
 /// fork exhaustion, missing adapter, crash). Nothing owns such a row, so no
-/// exit path will ever fail it; only age proves it dead.
+/// exit path will ever fail it. A live direct owner still wins after the TTL.
 pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Result<usize> {
     let conn = crate::store::open_store(&coven_home.join("coven.sqlite3"))?;
     let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS)).nanos_z();
