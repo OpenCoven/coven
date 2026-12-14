@@ -50,7 +50,6 @@ with the change.
    | `protected-close-*` (seven cases) | Psyche `qualify_protected_close.py` |
    | `retention-operation`, `retention-mission` | Coven `scripts/qualify-psyche-retention.py` |
    | `mismatch-digest`, `mismatch-unpinned`, `mismatch-newer-host` | Coven `scripts/qualify-psyche-mismatch.py` |
-   | `project-mismatch` | Psyche `qualify_project_mismatch.py` |
    | `outcome-match`, `outcome-mismatch`, `outcome-lost-ack` | Psyche `qualify_outcome.py` |
    | `checker-match`, `checker-mismatch` | Coven `scripts/qualify-psyche-checker.py` |
    | `stop-before`, `stop-between`, `stop-race` | Psyche `qualify_stop.py` |
@@ -68,6 +67,8 @@ with the change.
 A route that exits 0 without printing an observation does not qualify.
 `--only <route>` reruns one route and marks the report incomplete. `--logs
 <directory>` keeps each route's output.
+
+The recorded Psyche tree also contains `qualify_project_mismatch.py`, but the driver does not run it until the recorded Coven producer advertises `projectsV1`. That profile first enrolls its disposable checkout through `coven project create`; on a producer without Projects it deliberately skips enrollment, so replacing the unenrolled path cannot be a valid `ProjectMismatch` control.
 
 | Exit | Meaning |
 | --- | --- |

@@ -221,7 +221,6 @@ def routes(coven: dict, psyche: dict, before: dict):
     for case in MISMATCH_CASES:
         yield (f"mismatch-{case}", coven["source"] / "scripts" / "qualify-psyche-mismatch.py",
                ["--profile", profile / "qualify_installed.py", *pair, "--only", case])
-    yield "project-mismatch", profile / "qualify_project_mismatch.py", pair
     for case in OUTCOME_CASES:
         arguments = [*pair, *workers, "--expectation", "mismatch" if case == "lost-ack" else case]
         if case == "lost-ack":

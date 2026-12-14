@@ -144,7 +144,6 @@ class Drive(unittest.TestCase):
                          + [f"protected-close-{case}" for case in driver.CLOSE_CASES]
                          + ["retention-operation", "retention-mission"]
                          + [f"mismatch-{case}" for case in driver.MISMATCH_CASES]
-                         + ["project-mismatch"]
                          + [f"outcome-{case}" for case in driver.OUTCOME_CASES]
                          + [f"checker-{case}" for case in driver.CHECKER_CASES]
                          + [f"stop-{case}" for case in driver.STOP_CASES]
@@ -225,8 +224,8 @@ class Drive(unittest.TestCase):
     def test_current_pair_routes_receive_exact_profile_workers_and_case_arguments(self):
         self.logs = self.root / "current-logs"
         self.logs.mkdir()
-        selected = ["project-mismatch", "outcome-lost-ack", "checker-mismatch", "stop-between",
-                    "timeout-timeout", "timeout-ambiguous", "role-pair", "role-interrupt-lost-ack"]
+        selected = ["outcome-lost-ack", "checker-mismatch", "stop-between", "timeout-timeout",
+                    "timeout-ambiguous", "role-pair", "role-interrupt-lost-ack"]
         report = driver.qualify(self.record, self.new_coven, self.builder, selected, 60, self.logs)
         self.assertTrue(report["qualified"])
         work = self.root / "work"
@@ -235,8 +234,7 @@ class Drive(unittest.TestCase):
         profile = str(work / f"psyche-{self.new_psyche[:12]}/{driver.PROFILE}")
         seen = {route["route"]: json.loads((self.logs / f"{route['route']}.stdout").read_text().splitlines()[0])["args"]
                 for route in report["routes"]}
-        self.assertEqual(seen["project-mismatch"], ["--coven", current, "--psyche", f"{psyche_bin}/psyche"])
-        for name in selected[1:]:
+        for name in selected:
             self.assertEqual(seen[name][seen[name].index("--coven") + 1], current)
             self.assertEqual(seen[name][seen[name].index("--psyche") + 1], f"{psyche_bin}/psyche")
         self.assertEqual(seen["outcome-lost-ack"][-3:], ["--expectation", "mismatch", "--lose-dispatch-ack"])
@@ -319,7 +317,7 @@ class Drive(unittest.TestCase):
         self.assertEqual((done.returncode, report["qualified"], report["complete"]), (0, True, True), done.stderr)
         self.assertEqual(report["coven"]["revision"], head)
         self.assertEqual(report["psyche"]["revision"], self.new_psyche)
-        self.assertEqual(len(report["routes"]), 36)
+        self.assertEqual(len(report["routes"]), 35)
         self.assertTrue((self.root / "cli-logs" / "retention-mission.stdout").is_file())
 
     def test_command_line_refuses_uncommitted_changes_and_reports_a_failed_route(self):
