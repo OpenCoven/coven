@@ -1642,7 +1642,7 @@ mod tests {
             assert_complete(harness.confirm_device(&pending.phrase), false);
 
             let live_id = Uuid::from_u128(2);
-            let live_nonce = [11; 32];
+            let live_nonce = random::<[u8; 32]>();
             harness
                 .manager
                 .begin_pairing_with_id(
