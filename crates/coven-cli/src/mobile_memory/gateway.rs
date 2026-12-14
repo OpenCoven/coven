@@ -3010,8 +3010,7 @@ mod tests {
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
         let now = Utc::now();
-        let mut pairing_nonce_seed = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut pairing_nonce_seed);
+        let pairing_nonce_seed: [u8; 32] = rand::random();
         let invitation = state
             .pairing
             .begin_pairing(pairing_nonce_seed, now + PAIRING_LIFETIME)
