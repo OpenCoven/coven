@@ -348,15 +348,11 @@ mod tests {
     #[test]
     fn system_time_preserves_the_instant_on_both_sides_of_the_epoch() {
         use std::time::{Duration, UNIX_EPOCH};
+        // Windows SystemTime counts 100 ns ticks. Exercise one tick on either side.
+        let tick = Duration::from_nanos(100);
         for (system, expected) in [
-            (
-                UNIX_EPOCH - Duration::from_nanos(1),
-                "1969-12-31T23:59:59.999999999Z",
-            ),
-            (
-                UNIX_EPOCH + Duration::from_nanos(1),
-                "1970-01-01T00:00:00.000000001Z",
-            ),
+            (UNIX_EPOCH - tick, "1969-12-31T23:59:59.999999900Z"),
+            (UNIX_EPOCH + tick, "1970-01-01T00:00:00.000000100Z"),
         ] {
             assert_eq!(UtcTime::from_system(system).unwrap().auto_z(), expected);
         }
