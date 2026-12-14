@@ -15,13 +15,8 @@ yanked = "deny"
 # (`turbovec -> faer`, plus fastembed/tokenizers). RUSTSEC-2024-0436 marks it
 # unmaintained, not vulnerable, and reports no safe upgrade. Keep this scoped
 # here until turbovec/faer/tokenizers move off paste or we replace that stack.
-#
-# Only the pinned coven-host still uses chrono (OpenCoven/coven-host#44).
-# RUSTSEC-2026-0543 marks all versions unmaintained. Remove this exception
-# once the stored timestamp migration in #1798 clears the resolved graph.
 ignore = [
     "RUSTSEC-2024-0436",
-    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
