@@ -1,7 +1,8 @@
 //! Read-only sources. Documents never enter a chat input, command or model request.
 use crate::{clean, review::Record, Scope};
 use reqwest::{blocking::Client, redirect, Url};
-use scraper::Html;
+mod document;
+pub use document::BlockKind;
 use std::{io::Read, sync::mpsc, time::Duration};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -60,6 +61,7 @@ fn address(raw: &str, base: Option<&Url>) -> Result<Url> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
+    pub kind: BlockKind,
     pub text: String,
     pub link: Option<Url>,
 }
@@ -88,63 +90,11 @@ impl Page {
             self.shortened = true;
         }
         self.items.push(Item {
+            kind: BlockKind::Paragraph,
             text: excerpt,
             link,
         });
         true
-    }
-    fn parse(url: Url, html: &str) -> Result<Self> {
-        if html.len() as u64 > LIMIT {
-            return Err("Page too large");
-        }
-        let doc = Html::parse_document(html);
-        let mut page = Page {
-            origin: url.to_string(),
-            ..Page::default()
-        };
-        'items: for node in doc.tree.nodes() {
-            let Some(text) = node.value().as_text() else {
-                continue;
-            };
-            let mut link = None;
-            for (depth, parent) in node.ancestors().enumerate() {
-                if depth >= 64 {
-                    page.shortened = true;
-                    continue 'items;
-                }
-                if let Some(el) = parent.value().as_element() {
-                    if el.attr("hidden").is_some()
-                        || matches!(
-                            el.name(),
-                            "script"
-                                | "style"
-                                | "noscript"
-                                | "head"
-                                | "template"
-                                | "iframe"
-                                | "form"
-                                | "svg"
-                                | "object"
-                        )
-                    {
-                        continue 'items;
-                    }
-                    if el.name() == "a" {
-                        link = el
-                            .attr("href")
-                            .and_then(|h| address(h, Some(&url)).ok())
-                            .filter(|u| u != &url);
-                    }
-                }
-            }
-            if !page.add(text, link) {
-                break;
-            }
-        }
-        if page.items.is_empty() {
-            return Err("No readable text");
-        }
-        Ok(page)
     }
     fn fetch(url: Url) -> Result<Self> {
         let client = Client::builder()

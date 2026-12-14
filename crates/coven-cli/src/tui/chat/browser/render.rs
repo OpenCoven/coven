@@ -1,0 +1,527 @@
+mod document;
+use super::*;
+use crate::theme::{
+    ratatui_color as color, ratatui_style as ink, BORDER_DIM, DANGER, PRIMARY,
+    PRIMARY_STRONG as ACCENT, SCROLL_TRACK, SUCCESS, SURFACE, SURFACE_STRONG, TEXT,
+    TEXT_DIM as DIM,
+};
+pub(super) use document::DocumentLayout;
+use ratatui::{
+    layout::{Constraint, Layout, Margin},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Sparkline, Wrap},
+    Frame,
+};
+use unicode_width::UnicodeWidthStr;
+
+fn strong() -> Style {
+    ink(ACCENT).add_modifier(Modifier::BOLD)
+}
+fn line(f: &mut Frame, rect: Rect, text: impl Into<String>, style: Style) {
+    f.render_widget(Paragraph::new(text.into()).style(style), rect);
+}
+fn row(area: Rect, offset: u16) -> Rect {
+    Rect::new(
+        area.x,
+        area.y + offset.min(area.height),
+        area.width,
+        u16::from(offset < area.height),
+    )
+}
+fn fill(f: &mut Frame, rect: Rect, surface: crate::theme::Rgb) {
+    let bg = color(surface);
+    if bg != ratatui::style::Color::Reset {
+        f.buffer_mut().set_style(rect, Style::default().bg(bg));
+    }
+}
+fn selected() -> Style {
+    ink(TEXT)
+        .bg(color(SCROLL_TRACK))
+        .add_modifier(Modifier::BOLD)
+}
+
+impl Browser {
+    fn buttons(&mut self, f: &mut Frame, area: Rect, items: &[(char, &str)], active: Option<char>) {
+        let mut x = area.x;
+        for &(key, text) in items {
+            let width = text.width() as u16 + 2;
+            if x + width > area.right() {
+                break;
+            }
+            let r = Rect::new(x, area.y, width, 1);
+            let style = if active == Some(key) {
+                ink(SURFACE)
+                    .bg(color(PRIMARY))
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                ink(DIM)
+            };
+            line(f, r, format!(" {text} "), style);
+            self.hits.push((r, Hit::Key(K::Char(key))));
+            x += width + 1;
+        }
+    }
+
+    pub(in crate::tui::chat) fn render(&mut self, f: &mut Frame, active: bool) {
+        self.hits.clear();
+        let area = f.area();
+        fill(f, area, SURFACE);
+        if area.width < 32 || area.height < 12 {
+            line(f, area, "Need 32×12 · Esc chat", strong());
+            return;
+        }
+        let w = area.width;
+        let tab = self.tab();
+        let wide = w >= 100;
+        let roomy = area.height >= 32 && tab != Tab::Docs;
+        let [top, address, body, actions, prompt, status] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(if roomy { 3 } else { 1 }),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        fill(f, top, SURFACE_STRONG);
+        fill(f, actions, SURFACE_STRONG);
+        let prompt = if roomy {
+            let block = Block::bordered().border_style(ink(BORDER_DIM));
+            let inner = block.inner(prompt);
+            f.render_widget(block, prompt);
+            inner
+        } else {
+            prompt
+        };
+        line(
+            f,
+            top,
+            " ✦ coven ",
+            ink(PRIMARY).add_modifier(Modifier::BOLD),
+        );
+        let labels = ["Run", "OS", "List", "Log", "AI", "Web", "Live", "?"];
+        let mut buttons = Vec::new();
+        for (i, (_, name)) in TABS.iter().enumerate() {
+            let name = if w >= 98 {
+                *name
+            } else if w >= 69 {
+                labels[i]
+            } else {
+                ""
+            };
+            buttons.push(if name.is_empty() {
+                format!("{}", i + 1)
+            } else {
+                format!("{} {name}", i + 1)
+            });
+        }
+        let refs = buttons
+            .iter()
+            .enumerate()
+            .map(|(i, v)| ((b'1' + i as u8) as char, v.as_str()))
+            .collect::<Vec<_>>();
+        let mut rest = top;
+        rest.x += 10;
+        rest.width -= 10;
+        self.buttons(f, rest, &refs, Some((b'1' + tab.index() as u8) as char));
+        let provenance = match tab {
+            Tab::Release | Tab::Compare | Tab::Source | Tab::Tasks => "SAMPLE · run #482",
+            Tab::Page if self.state.generated.as_ref().is_some_and(|d| d.imported) => {
+                "CHAT · unverified"
+            }
+            Tab::Page => "LOCAL · generated draft",
+            Tab::Docs => "READ ONLY",
+            Tab::Sessions => "DAEMON · snapshot",
+            Tab::Help => "CONTROLS",
+        };
+        let path = format!("coven://{}", tab.name().to_ascii_lowercase());
+        line(
+            f,
+            address,
+            format!(" {path}  ·  {provenance}"),
+            ink(DIM).bg(color(SURFACE)),
+        );
+        let body = body.inner(Margin::new(
+            if wide { 3 } else { 1 },
+            u16::from(area.height >= 29),
+        ));
+        if tab == Tab::Docs && !self.reader.items().is_empty() {
+            self.document(f, body);
+        } else if tab == Tab::Help {
+            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 1–8 open a tab\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nPages, checkmarks and bookmarks last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+        } else {
+            self.content(f, body)
+        }
+        let items: &[(char, &str)] = match tab {
+            Tab::Docs => &[
+                ('d', "D Coven"),
+                ('o', "O Open"),
+                ('f', "F Find"),
+                ('l', "L Link"),
+                ('n', "N Section"),
+                ('p', "P Pin"),
+                ('b', "B Pins"),
+                ('[', "[ Back"),
+                (']', "] Next"),
+            ],
+            Tab::Page => &[
+                ('i', "I Chat list"),
+                ('g', "G Generate"),
+                ('e', "E Revise"),
+                ('u', "U Undo"),
+                ('?', "Help"),
+            ],
+            Tab::Sessions => &[('r', "R Refresh"), ('g', "G New page"), ('o', "O Open")],
+            _ => &[
+                ('f', "F Blockers"),
+                ('c', "C Compare"),
+                ('t', "T Checklist"),
+                ('a', "A All"),
+                ('h', "H Chart"),
+                ('u', "U Undo"),
+                ('o', "O Open"),
+            ],
+        };
+        self.buttons(f, actions, items, None);
+        if let Some(mode) = self.mode {
+            let prefix = format!(" {} › ", mode.label());
+            let mut tail = self.input.as_str();
+            while prefix.width() + tail.width() >= prompt.width as usize {
+                tail = &tail[tail.chars().next().unwrap().len_utf8()..]
+            }
+            line(
+                f,
+                prompt,
+                format!("{prefix}{tail}"),
+                strong().bg(color(SURFACE_STRONG)),
+            );
+            f.set_cursor_position((prompt.x + (prefix.width() + tail.width()) as u16, prompt.y));
+        } else {
+            let tip = if self.job.is_some() {
+                " Generating locally…  Esc cancel"
+            } else if self.reader.busy() {
+                " Reading document…  Esc cancel"
+            } else {
+                ""
+            };
+            if tip.is_empty() && tab == Tab::Docs {
+                let text = self
+                    .reader
+                    .items()
+                    .get(self.reader.index())
+                    .and_then(|item| item.link.as_ref())
+                    .map_or_else(
+                        || {
+                            if self.reader.items().is_empty() {
+                                " D Coven docs   Enter Ratatui".to_owned()
+                            } else {
+                                format!(
+                                    " ¶ {} of {}   ·   {} links",
+                                    self.reader.index() + 1,
+                                    self.reader.items().len(),
+                                    self.reader
+                                        .items()
+                                        .iter()
+                                        .filter(|i| i.link.is_some())
+                                        .count()
+                                )
+                            }
+                        },
+                        |url| format!(" ↗ {url}"),
+                    );
+                line(f, prompt, text, ink(ACCENT).bg(color(SURFACE)));
+            } else if tip.is_empty() {
+                let items: &[(char, &str)] = if w < 68 {
+                    &[('g', "G Generate"), ('/', "/ Filter"), ('?', "? Help")]
+                } else {
+                    &[
+                        ('g', "✦ G Generate"),
+                        ('i', "I Chat list"),
+                        ('/', "/ Filter sample"),
+                        ('o', "O Open address"),
+                        ('?', "? Help"),
+                    ]
+                };
+                self.buttons(f, prompt, items, Some('g'));
+            } else {
+                line(f, prompt, tip, strong().bg(color(SURFACE_STRONG)));
+            }
+        }
+        let hint = if !self.notice.is_empty() {
+            &self.notice
+        } else if active {
+            " Session active · Ctrl+C Stop · F2 chat"
+        } else if tab == Tab::Docs {
+            if w < 64 {
+                " ↑↓ Read  Enter Follow  Esc Chat"
+            } else {
+                " ↑↓ Read   Enter Follow   [ ] History   Home/End   Esc Chat   ? Help"
+            }
+        } else if w < 64 {
+            " ↑↓ Enter · <> More · Esc chat"
+        } else {
+            " ↑↓ Select  Enter Open  ← → Back/Next  < > Scroll  Esc Chat  Ctrl+D Exit"
+        };
+        line(f, status, hint, ink(DIM));
+    }
+    fn text(&mut self, f: &mut Frame, area: Rect, text: &str) {
+        let p = Paragraph::new(text)
+            .style(ink(TEXT))
+            .wrap(Wrap { trim: false });
+        let max = p
+            .line_count(area.width)
+            .saturating_sub(area.height as usize) as u16;
+        self.scroll = self.scroll.min(max);
+        f.render_widget(p.scroll((self.scroll, 0)), area);
+        if max > 0 {
+            line(
+                f,
+                Rect::new(area.right() - 1, area.bottom() - 1, 1, 1),
+                if self.scroll == max { "‹" } else { "›" },
+                strong(),
+            );
+        }
+    }
+    fn content(&mut self, f: &mut Frame, body: Rect) {
+        let tab = self.tab();
+        let i = self.state.pos.index;
+        let title = match tab {
+            Tab::Release => "Release review".into(),
+            Tab::Compare => "Platform comparison".into(),
+            Tab::Tasks => format!(
+                "Follow-up checklist   {}/{} done",
+                self.state
+                    .tasks
+                    .iter()
+                    .filter(|&&j| self.state.checked[j])
+                    .count(),
+                self.state.tasks.len()
+            ),
+            Tab::Source => "Source logs · Enter adds a task".into(),
+            Tab::Page => self
+                .state
+                .generated
+                .as_ref()
+                .map_or_else(|| "Create a page".into(), |d| d.page.title.clone()),
+            Tab::Docs => "Document reader".into(),
+            Tab::Sessions => format!("Daemon sessions · {} shown", self.sessions.len()),
+            Tab::Help => return,
+        };
+        line(
+            f,
+            row(body, 0),
+            title,
+            ink(TEXT).add_modifier(Modifier::BOLD),
+        );
+        let mut offset = if body.height >= 22 { 2 } else { 1 };
+        if tab == Tab::Release && self.state.chart && body.height >= 12 {
+            let h = if body.height >= 20 { 6 } else { 3 };
+            let r = Rect::new(body.x, body.y + offset, body.width, h);
+            let [left, right] = Layout::horizontal([
+                Constraint::Length(if body.width < 60 { 15 } else { 24 }),
+                Constraint::Min(1),
+            ])
+            .areas(r);
+            line(f, row(left, 0), "6 / 8 passed", ink(SUCCESS));
+            line(f, row(left, 1), "2 failed", ink(DANGER));
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled("▰▰▰▰▰▰", ink(SUCCESS)),
+                    Span::styled("▰▰", ink(DANGER)),
+                ]),
+                row(left, 2),
+            );
+            line(
+                f,
+                row(right, 0),
+                if right.width >= 30 {
+                    "Run duration · 32 runs · 6m 42s"
+                } else {
+                    "Duration · 6m42"
+                },
+                ink(DIM),
+            );
+            let plot = Rect::new(right.x, right.y + 1, right.width, h - 1);
+            let width = plot.width as usize;
+            let values = (0..width)
+                .map(|x| {
+                    let bucket = ((x + 1) * 32 - 1) / width;
+                    if width >= 64 && x + 1 < width && (x + 1) * 32 / width != x * 32 / width {
+                        0
+                    } else {
+                        sample::RUNS[bucket]
+                    }
+                })
+                .collect::<Vec<_>>();
+            f.render_widget(
+                Sparkline::default()
+                    .data(&values)
+                    .max(465)
+                    .style(ink(ACCENT)),
+                plot,
+            );
+            offset += h + u16::from(body.height >= 20);
+        } else if tab == Tab::Compare {
+            for os in ["macOS", "Linux", "Windows"] {
+                let count = CHECKS.iter().filter(|c| c.os == os).count();
+                let pass = CHECKS.iter().filter(|c| c.os == os && c.passed).count();
+                let blocks = 12 * pass / count;
+                line(
+                    f,
+                    row(body, offset),
+                    format!(
+                        "{os:<8} {}{} {pass}/{count}",
+                        "█".repeat(blocks),
+                        "░".repeat(12 - blocks)
+                    ),
+                    ink(if pass == count { SUCCESS } else { ACCENT }),
+                );
+                offset += 1;
+            }
+        }
+        let ids = self.ids();
+        let focus = i;
+        let subtitle = match tab {
+            Tab::Release | Tab::Compare => format!(
+                "{} check{} · {} · {}",
+                ids.len(),
+                if ids.len() == 1 { "" } else { "s" },
+                self.state.pos.os.unwrap_or("All systems"),
+                match self.state.pos.filter {
+                    Some(true) => "Passed",
+                    Some(false) => "Failed",
+                    None => "All",
+                }
+            ),
+            Tab::Tasks => "Space toggles · sample results stay unchanged".into(),
+            Tab::Docs => "Enter follows links · [ ] history".into(),
+            Tab::Page => "Unverified · Space toggles tasks".into(),
+            _ => "↑↓ Select · < > Scroll details".into(),
+        };
+        let rest = Rect::new(body.x, body.y + offset, body.width, body.height - offset);
+        if ids.is_empty() {
+            let info = match tab {
+                Tab::Page => "Press I to import a Markdown list from chat, or G to generate locally.\n\nTry: Build a packing checklist for a weekend in Kyoto.\n\nThe optional local model can combine notes, checkboxes and percentage bars. E revises the result.",
+                Tab::Sessions => "No session records. R refreshes the snapshot.\nEsc returns to chat.",
+                Tab::Docs => "D opens https://docs.opencoven.ai/docs\nEnter opens https://ratatui.rs/\nO opens an approved public document, e.g. https://docs.rs/ratatui/\n\nText and links only. Documents stay out of prompts.",
+                _ => "No matching checks. Press A to show all."
+            };
+            self.text(f, rest, info);
+            return;
+        }
+        let (list, info) = if body.width >= 98 {
+            let [a, b] =
+                Layout::horizontal([Constraint::Percentage(56), Constraint::Min(1)]).areas(rest);
+            (a, b)
+        } else {
+            let [a, b] = Layout::vertical([
+                Constraint::Min(2),
+                Constraint::Length((rest.height / 2).clamp(2, 6)),
+            ])
+            .areas(rest);
+            (a, b)
+        };
+        line(f, row(list, 0), subtitle, ink(DIM));
+        let stride = if list.height >= 17 && ids.len() <= 10 {
+            2
+        } else {
+            1
+        };
+        let room = (list.height.saturating_sub(1) as usize).div_ceil(stride);
+        let top = ids
+            .iter()
+            .position(|&id| id == focus)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .saturating_sub(room);
+        for (j, &id) in ids.iter().skip(top).take(room).enumerate() {
+            let target = row(list, (j * stride) as u16 + 1);
+            let (label, tint) = match tab {
+                Tab::Page => {
+                    let d = self.state.generated.as_ref().unwrap();
+                    let r = &d.page.rows[id];
+                    let prefix = match r.kind {
+                        Kind::Task => {
+                            if d.checked[id] {
+                                "[x]".into()
+                            } else {
+                                "[ ]".into()
+                            }
+                        }
+                        Kind::Note => " • ".into(),
+                        Kind::Percent(n) => format!(
+                            "{n:>3}% {}{}",
+                            "█".repeat(n as usize / 10),
+                            "░".repeat(10 - n as usize / 10)
+                        ),
+                    };
+                    (format!("{prefix}  {}", r.label), TEXT)
+                }
+                Tab::Sessions => (self.sessions[id].label.clone(), TEXT),
+                Tab::Tasks => (
+                    format!(
+                        "[{}] {} · {}",
+                        if self.state.checked[id] { "x" } else { " " },
+                        CHECKS[id].name,
+                        CHECKS[id].os
+                    ),
+                    if self.state.checked[id] {
+                        SUCCESS
+                    } else {
+                        TEXT
+                    },
+                ),
+                _ => {
+                    let c = &CHECKS[id];
+                    let status = if c.passed { "✓ Passed" } else { "× Failed" };
+                    let label = if list.width >= 51 {
+                        format!("{:<20} {:<8} {:>6}  {status}", c.name, c.os, c.duration)
+                    } else {
+                        format!(
+                            "{} {:<18} {}",
+                            if c.passed { "✓" } else { "×" },
+                            c.name,
+                            c.os
+                        )
+                    };
+                    (label, if c.passed { SUCCESS } else { DANGER })
+                }
+            };
+            let (mark, style) = if id == focus {
+                ("›", selected())
+            } else {
+                (" ", ink(tint))
+            };
+            line(f, target, format!("{mark} {label}"), style);
+            self.hits.push((target, Hit::Row(id)));
+        }
+        let text = match tab {
+            Tab::Page => {
+                let r = &self.state.generated.as_ref().unwrap().page.rows[i];
+                format!("{}\n{}", r.label, r.detail)
+            }
+            Tab::Sessions => self.sessions[i].detail.clone(),
+            Tab::Tasks => CHECKS[i].task.to_owned(),
+            _ => {
+                let c = &CHECKS[i];
+                format!(
+                    "{} · {} · {}\n{}\n\n{}",
+                    c.name, c.os, c.duration, c.log, c.task
+                )
+            }
+        };
+        let border = if list.y == info.y {
+            Borders::LEFT
+        } else {
+            Borders::TOP
+        };
+        let block = Block::default()
+            .style(Style::default().bg(color(SURFACE_STRONG)))
+            .borders(border)
+            .border_style(ink(SCROLL_TRACK));
+        let inner = block.inner(info).inner(Margin::new(1, 0));
+        f.render_widget(block, info);
+        self.text(f, inner, &text);
+    }
+}
