@@ -93,7 +93,10 @@ class Drive(unittest.TestCase):
         self.script(self.coven / "scripts/qualify-psyche-events.py", "events")
         self.script(self.coven / "scripts/qualify-psyche-retention.py", "retention")
         self.script(self.coven / "scripts/qualify-psyche-mismatch.py", "mismatch")
-        for name in ("qualify_installed", "qualify_pair", "qualify_protected", "qualify_protected_close"):
+        self.script(self.coven / "scripts/qualify-psyche-checker.py", "checker")
+        for name in ("qualify_installed", "qualify_pair", "qualify_protected", "qualify_protected_close",
+                     "qualify_project_mismatch", "qualify_outcome", "qualify_stop", "qualify_timeout",
+                     "qualify_role", "qualify_role_interrupt"):
             self.script(self.psyche / driver.PROFILE / f"{name}.py", name)
         self.old_coven, self.old_psyche = self.commit(self.coven, "old"), self.commit(self.psyche, "old")
         self.mid_coven, self.mid_psyche = self.commit(self.coven, "mid"), self.commit(self.psyche, "mid")
@@ -136,7 +139,14 @@ class Drive(unittest.TestCase):
         self.assertEqual(names, ["digest", "events", "pair", "pair-lost-ack", "protected", "protected-expiry"]
                          + [f"protected-close-{case}" for case in driver.CLOSE_CASES]
                          + ["retention-operation", "retention-mission"]
-                         + [f"mismatch-{case}" for case in driver.MISMATCH_CASES])
+                         + [f"mismatch-{case}" for case in driver.MISMATCH_CASES]
+                         + ["project-mismatch"]
+                         + [f"outcome-{case}" for case in driver.OUTCOME_CASES]
+                         + [f"checker-{case}" for case in driver.CHECKER_CASES]
+                         + [f"stop-{case}" for case in driver.STOP_CASES]
+                         + [f"timeout-{case}" for case in driver.TIMEOUT_CASES]
+                         + [f"role-{case}" for case in driver.ROLE_CASES]
+                         + [f"role-interrupt-{case}" for case in driver.ROLE_INTERRUPT_CASES])
         for route in report["routes"]:
             self.assertEqual((route["exit"], route["observations"]), (0, 2), route)
             self.assertEqual(route["hostCounts"], [{"workerDispatchCounts": [0, 1, 1]}, {"workerEntries": [1, 1]}],
@@ -203,6 +213,34 @@ class Drive(unittest.TestCase):
                 self.assertEqual(args[args.index("--verifier") + 1], f"{psyche}/psyche-verifier-worker")
         self.assertEqual(seen["protected-close-rollback"][:2], ["--case", "rollback"])
 
+    def test_current_pair_routes_receive_exact_profile_workers_and_case_arguments(self):
+        self.logs = self.root / "current-logs"
+        self.logs.mkdir()
+        selected = ["project-mismatch", "outcome-lost-ack", "checker-mismatch", "stop-between",
+                    "timeout-timeout", "timeout-ambiguous", "role-pair", "role-interrupt-lost-ack"]
+        report = driver.qualify(self.record, self.new_coven, self.builder, selected, 60, self.logs)
+        self.assertTrue(report["qualified"])
+        work = self.root / "work"
+        current = str(work / f"coven-{self.new_coven[:12]}/target/debug/coven")
+        psyche_bin = str(work / f"psyche-{self.new_psyche[:12]}/target/debug")
+        profile = str(work / f"psyche-{self.new_psyche[:12]}/{driver.PROFILE}")
+        seen = {route["route"]: json.loads((self.logs / f"{route['route']}.stdout").read_text().splitlines()[0])["args"]
+                for route in report["routes"]}
+        self.assertEqual(seen["project-mismatch"], ["--coven", current, "--psyche", f"{psyche_bin}/psyche"])
+        for name in selected[1:]:
+            self.assertEqual(seen[name][seen[name].index("--coven") + 1], current)
+            self.assertEqual(seen[name][seen[name].index("--psyche") + 1], f"{psyche_bin}/psyche")
+        self.assertEqual(seen["outcome-lost-ack"][-3:], ["--expectation", "mismatch", "--lose-dispatch-ack"])
+        self.assertEqual(seen["checker-mismatch"][:2], ["--profile", profile])
+        self.assertEqual(seen["checker-mismatch"][-3:], ["--expectation", "mismatch", "--lose-dispatch-ack"])
+        self.assertEqual(seen["stop-between"][-2:], ["--case", "between"])
+        self.assertEqual(seen["timeout-timeout"][-4:],
+                         ["--fault-worker", f"{psyche_bin}/psyche-fault-worker", "--case", "timeout"])
+        self.assertNotIn("--fault-worker", seen["timeout-ambiguous"])
+        self.assertEqual(seen["timeout-ambiguous"][-2:], ["--case", "ambiguous"])
+        self.assertEqual(seen["role-pair"][-2:], ["--case", "pair"])
+        self.assertEqual(seen["role-interrupt-lost-ack"][-2:], ["--case", "lost-ack"])
+
     def test_a_failing_route_does_not_qualify_and_later_routes_still_run(self):
         self.script(self.psyche / driver.PROFILE / "qualify_pair.py", "pair", "sys.exit('worker entered twice')")
         self.record["psyche"]["revision"] = self.commit(self.psyche, "regression")
@@ -217,6 +255,23 @@ class Drive(unittest.TestCase):
         (self.psyche / driver.PROFILE / "qualify_installed.py").write_text("pass\n")
         self.record["psyche"]["revision"] = self.commit(self.psyche, "silent")
         self.assertFalse(self.qualify(only=["digest"])["qualified"])
+
+    def test_parent_python_optimize_cannot_disable_route_assertions(self):
+        self.script(self.psyche / driver.PROFILE / "qualify_installed.py", "digest",
+                    "assert False, 'route assertions remain enabled'")
+        self.record["psyche"]["revision"] = self.commit(self.psyche, "assertion control")
+        before = os.environ.get("PYTHONOPTIMIZE")
+        os.environ["PYTHONOPTIMIZE"] = "1"
+        try:
+            report = self.qualify(only=["digest"])
+        finally:
+            if before is None:
+                os.environ.pop("PYTHONOPTIMIZE", None)
+            else:
+                os.environ["PYTHONOPTIMIZE"] = before
+        self.assertFalse(report["qualified"])
+        self.assertEqual(report["routes"][0]["exit"], 1)
+        self.assertIn("route assertions remain enabled", report["routes"][0]["error"])
 
     def test_refused_before_any_route_runs(self):
         with self.assertRaisesRegex(driver.Refusal, "unknown route: nonsense"):
@@ -255,7 +310,7 @@ class Drive(unittest.TestCase):
         self.assertEqual((done.returncode, report["qualified"], report["complete"]), (0, True, True), done.stderr)
         self.assertEqual(report["coven"]["revision"], head)
         self.assertEqual(report["psyche"]["revision"], self.new_psyche)
-        self.assertEqual(len(report["routes"]), 18)
+        self.assertEqual(len(report["routes"]), 36)
         self.assertTrue((self.root / "cli-logs" / "retention-mission.stdout").is_file())
 
     def test_command_line_refuses_uncommitted_changes_and_reports_a_failed_route(self):

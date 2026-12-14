@@ -33,12 +33,18 @@ SCHEMA = "coven.psyche-qualification.v1"
 SHA = re.compile(r"[0-9a-f]{40}")
 PROFILE = "profiles/authenticated-automation"
 COVEN_BINS = ("coven",)
-PSYCHE_BINS = ("psyche", "psyche-digest-worker", "psyche-verifier-worker")
+PSYCHE_BINS = ("psyche", "psyche-digest-worker", "psyche-verifier-worker", "psyche-fault-worker")
 # The matched earlier pair each route replays against: the pre-opt-in digest pair, the pair before
 # event pages, and the readers that knew the first protected profile.
 PREDECESSORS = ("digest", "events", "protected")
 CLOSE_CASES = ("expiry", "expiry-race", "withdrawal", "approval", "race", "issued", "rollback")
 MISMATCH_CASES = ("digest", "unpinned", "newer-host")
+OUTCOME_CASES = ("match", "mismatch", "lost-ack")
+CHECKER_CASES = ("match", "mismatch")
+STOP_CASES = ("before", "between", "race")
+TIMEOUT_CASES = ("timeout", "ambiguous")
+ROLE_CASES = ("pair", "before", "between", "race")
+ROLE_INTERRUPT_CASES = ("before", "control", "lost-ack")
 
 
 class Refusal(Exception):
@@ -157,10 +163,13 @@ def counts(value, found):
 
 def run_route(name: str, script: Path, arguments, timeout: int, logs: Path | None = None) -> dict:
     started = time.monotonic()
-    # Assertions carry the checks in several route scripts, so never pass -O.
+    # Assertions carry the checks in several route scripts. A caller's environment must not
+    # silently disable them even though this command itself never passes -O.
     command = [sys.executable, "-B", script, *arguments]
+    env = toolchain_env()
+    env.pop("PYTHONOPTIMIZE", None)
     try:
-        done = run(command, cwd=script.parent, timeout=timeout, env=toolchain_env())
+        done = run(command, cwd=script.parent, timeout=timeout, env=env)
         code, out, err = done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired as expired:
         code, out, err = None, expired.stdout or b"", expired.stderr or b""
@@ -208,6 +217,27 @@ def routes(coven: dict, psyche: dict, before: dict):
     for case in MISMATCH_CASES:
         yield (f"mismatch-{case}", coven["source"] / "scripts" / "qualify-psyche-mismatch.py",
                ["--profile", profile / "qualify_installed.py", *pair, "--only", case])
+    yield "project-mismatch", profile / "qualify_project_mismatch.py", pair
+    for case in OUTCOME_CASES:
+        arguments = [*pair, *workers, "--expectation", "mismatch" if case == "lost-ack" else case]
+        if case == "lost-ack":
+            arguments.append("--lose-dispatch-ack")
+        yield f"outcome-{case}", profile / "qualify_outcome.py", arguments
+    for case in CHECKER_CASES:
+        yield (f"checker-{case}", coven["source"] / "scripts" / "qualify-psyche-checker.py",
+               ["--profile", profile, *pair, *workers, "--expectation", case, "--lose-dispatch-ack"])
+    for case in STOP_CASES:
+        yield f"stop-{case}", profile / "qualify_stop.py", [*pair, *workers, "--case", case]
+    for case in TIMEOUT_CASES:
+        arguments = [*pair, *workers]
+        if case == "timeout":
+            arguments += ["--fault-worker", exe(psyche, "psyche-fault-worker")]
+        yield f"timeout-{case}", profile / "qualify_timeout.py", [*arguments, "--case", case]
+    for case in ROLE_CASES:
+        yield f"role-{case}", profile / "qualify_role.py", [*pair, *workers, "--case", case]
+    for case in ROLE_INTERRUPT_CASES:
+        yield (f"role-interrupt-{case}", profile / "qualify_role_interrupt.py",
+               [*pair, *workers, "--case", case])
 
 
 def identity(build: dict) -> dict:

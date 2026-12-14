@@ -50,6 +50,13 @@ with the change.
    | `protected-close-*` (seven cases) | Psyche `qualify_protected_close.py` |
    | `retention-operation`, `retention-mission` | Coven `scripts/qualify-psyche-retention.py` |
    | `mismatch-digest`, `mismatch-unpinned`, `mismatch-newer-host` | Coven `scripts/qualify-psyche-mismatch.py` |
+   | `project-mismatch` | Psyche `qualify_project_mismatch.py` |
+   | `outcome-match`, `outcome-mismatch`, `outcome-lost-ack` | Psyche `qualify_outcome.py` |
+   | `checker-match`, `checker-mismatch` | Coven `scripts/qualify-psyche-checker.py` |
+   | `stop-before`, `stop-between`, `stop-race` | Psyche `qualify_stop.py` |
+   | `timeout-timeout`, `timeout-ambiguous` | Psyche `qualify_timeout.py` |
+   | `role-pair`, `role-before`, `role-between`, `role-race` | Psyche `qualify_role.py` |
+   | `role-interrupt-before`, `role-interrupt-control`, `role-interrupt-lost-ack` | Psyche `qualify_role_interrupt.py` |
 
    Psyche's scripts are taken from the recorded Psyche commit and Coven's from
    the Coven commit under test.
@@ -121,7 +128,7 @@ which replays against the earlier pair and expects 422
 
 ## Reopen a retained checker attempt
 
-The separate `scripts/qualify-psyche-checker.py` runner targets the opt-in `coven.psyche.two-lane-digest.v2` profile. Use a trusted checkout of Psyche at `8e5419a5fcc25bbaa6a0b85c0a95c86058d355ba` and matching locked binaries. The general qualification record above still targets the earlier pair.
+The `checker-match` and `checker-mismatch` routes run `scripts/qualify-psyche-checker.py` against the exact pair pinned by the general qualification record. Both deliberately lose the dispatch acknowledgement before reopening the retained attempt. The standalone command remains useful for focused diagnosis.
 
 ```sh
 for expectation in match mismatch; do
