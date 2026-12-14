@@ -16,7 +16,7 @@ use std::{
 const INVALID: &str = "Layout refused";
 const UNAVAILABLE: &str = "Local model unavailable";
 const STALE: &str = "Evidence or layout changed";
-const MODEL: &str = "gpt-oss:20b";
+pub(crate) const MODEL: &str = "gpt-oss:20b";
 const TIMEOUT: Duration = Duration::from_secs(90);
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -136,7 +136,15 @@ impl Vocabulary {
     }
 }
 
-fn send(port: u16, request: Value) -> Result<String> {
+pub(crate) fn port() -> Result<u16> {
+    std::env::var("COVEN_WORKSPACE_OLLAMA_PORT")
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|p| *p >= 1024)
+        .ok_or("Set a private local model port")
+}
+
+pub(crate) fn send(port: u16, request: Value) -> Result<String> {
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
@@ -197,11 +205,7 @@ pub(crate) struct Pending {
 }
 impl Pending {
     pub fn start(board: &Board, instruction: &str) -> Result<Self> {
-        let port = std::env::var("COVEN_WORKSPACE_OLLAMA_PORT")
-            .ok()
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|p| *p >= 1024)
-            .ok_or("Set a private local model port")?;
+        let port = port()?;
         let vocab = Vocabulary::new(board);
         let body = vocab.request(instruction)?;
         let (tx, rx) = mpsc::channel();

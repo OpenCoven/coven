@@ -407,6 +407,11 @@ enum Command {
             help = "Open Coven's native terminal UI without the Coven Code engine"
         )]
         native: bool,
+        #[arg(
+            long,
+            help = "Start in the native terminal browser (F2 switches to chat)"
+        )]
+        browser: bool,
     },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
@@ -2481,8 +2486,8 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) => run_shared_interactive_shell(false),
-        Some(Command::Tui { native }) => run_shared_interactive_shell(native),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false, false),
+        Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
             provider,
@@ -3267,9 +3272,10 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_shared_interactive_shell(explicit_native: bool) -> Result<()> {
-    let native =
-        explicit_native || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
+fn run_shared_interactive_shell(explicit_native: bool, browser: bool) -> Result<()> {
+    let native = browser
+        || explicit_native
+        || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
     let stdin_is_terminal = io::stdin().is_terminal();
     let stdout_is_terminal = io::stdout().is_terminal();
 
@@ -3289,7 +3295,7 @@ fn run_shared_interactive_shell(explicit_native: bool) -> Result<()> {
     }
 
     if native {
-        return tui::chat::run_chat();
+        return tui::chat::start(browser);
     }
 
     match coven_code_binary() {
@@ -9014,7 +9020,10 @@ mod tests {
         let cli = Cli::parse_from(["coven", "tui"]);
 
         match cli.command {
-            Some(Command::Tui { native: false }) => {}
+            Some(Command::Tui {
+                native: false,
+                browser: false,
+            }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
     }
@@ -9023,7 +9032,25 @@ mod tests {
     fn cli_accepts_native_tui_opt_in() {
         let cli = Cli::parse_from(["coven", "tui", "--native"]);
 
-        assert!(matches!(cli.command, Some(Command::Tui { native: true })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                native: true,
+                browser: false
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_accepts_terminal_browser_without_engine() {
+        let cli = Cli::parse_from(["coven", "tui", "--browser"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                browser: true,
+                native: false
+            })
+        ));
     }
 
     #[test]
