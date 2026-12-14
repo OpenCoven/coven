@@ -4,6 +4,9 @@ source_adjacent_reason: "Retains producer-owned contracts, acceptance, or histor
 
 # Native Automations readiness
 
+**Status: Active readiness map** — _for current issue-level delivery state see
+[open-work.md](../plans/open-work.md) and [#854](https://github.com/OpenCoven/coven/issues/854)._
+
 Coven has a durable native scheduler, but it is not yet certified for
 identity-bound unattended automation. Use this source-adjacent map to separate
 implemented safeguards, executable audit coverage, and the remaining release

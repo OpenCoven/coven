@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+#[path = "../src/child_descriptors.rs"]
+mod child_descriptors;
 #[path = "../src/setup/mod.rs"]
 mod setup;
 
@@ -2864,5 +2866,34 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
             transcript.lock().expect("transcript lock")
         );
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn version_probe_refuses_to_run_when_descriptor_cleanup_fails() -> Result<()> {
+    use child_descriptors::{SweepFault, SWEEP_FAULT};
+    use std::os::fd::AsRawFd;
+
+    let held = tempfile::tempfile()?;
+    let request = LaunchRequest {
+        executable: "/bin/echo".into(),
+        args: vec!["claude 1.2.3".into()],
+        current_dir: None,
+        env_overrides: Vec::new(),
+    };
+    let probe =
+        || setup::process::probe_version(&request, ProviderId::Claude, Duration::from_secs(2));
+    let previous = SWEEP_FAULT.with(|cell| {
+        cell.replace(SweepFault {
+            #[cfg(target_os = "linux")]
+            close_range_unavailable: true,
+            mark_fails: Some(held.as_raw_fd()),
+        })
+    });
+    let result = probe();
+    SWEEP_FAULT.with(|cell| cell.set(previous));
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+    assert_eq!(probe()?.as_deref(), Some("1.2.3"));
     Ok(())
 }

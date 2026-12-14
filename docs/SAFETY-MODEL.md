@@ -68,7 +68,7 @@ Coven's current auth solution is a same-user local access model, not a network a
 - The external OpenClaw plugin performs Unix-socket trust-anchor validation for its current Unix integration before connecting, but Rust-side private `COVEN_HOME` ownership and permission checks remain a hardening priority.
 - Do not expose the raw local IPC API through localhost TCP, a browser page, a remote bridge, or a mobile pairing flow without a separate explicit auth design.
 
-The detailed contract lives in [Authentication and local access](/AUTH).
+The detailed contract lives in [Authentication and local access](AUTH.md).
 
 ## Core rules
 

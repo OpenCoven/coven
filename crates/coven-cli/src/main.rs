@@ -27,6 +27,7 @@ mod api_routes;
 mod capabilities;
 mod chat_context_admission;
 mod chat_workspace_policy;
+mod child_descriptors;
 mod claude_owner_grants;
 mod claude_policy;
 mod claude_write_scope;
@@ -105,6 +106,7 @@ mod repos_config;
 mod request_authority;
 mod reset;
 mod run_budget;
+mod runtime_compatibility;
 mod session_launch;
 mod session_policy;
 mod settings;
@@ -410,6 +412,12 @@ enum Command {
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
     )]
     Doctor {
+        #[arg(
+            long,
+            requires = "json",
+            help = "Inspect runtime and audit compatibility without initializing the store"
+        )]
+        compatibility: bool,
         #[arg(long, help = "Print checks as JSON (machine-readable)")]
         json: bool,
     },
@@ -2287,9 +2295,17 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse().validate().unwrap_or_else(|error| error.exit());
+    if matches!(
+        &cli.command,
+        Some(Command::Doctor {
+            compatibility: true,
+            ..
+        })
+    ) {
+        return runtime_compatibility::run();
+    }
     // This diagnostic must not create COVEN_HOME through the shared state lock
-    // or read settings contents during startup. It is deliberately the one
-    // command that runs before normal state initialization.
+    // or read settings contents during startup. Run it before normal state initialization.
     if matches!(&cli.command, Some(Command::Setup { .. })) {
         match run_cli(cli) {
             Ok(()) => return Ok(()),
@@ -2467,7 +2483,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     match cli.command {
         None | Some(Command::Chat) => run_shared_interactive_shell(false),
         Some(Command::Tui { native }) => run_shared_interactive_shell(native),
-        Some(Command::Doctor { json }) => run_doctor(json),
+        Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
             provider,
             verify,
@@ -7707,11 +7723,17 @@ mod tests {
         }
         assert!(matches!(
             Cli::parse_from(["coven", "doctor"]).command,
-            Some(Command::Doctor { json: false })
+            Some(Command::Doctor {
+                json: false,
+                compatibility: false
+            })
         ));
         assert!(matches!(
             Cli::parse_from(["coven", "doctor", "--json"]).command,
-            Some(Command::Doctor { json: true })
+            Some(Command::Doctor {
+                json: true,
+                compatibility: false
+            })
         ));
         assert!(matches!(
             Cli::parse_from(["coven", "config", "paths", "--json"]).command,

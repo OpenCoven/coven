@@ -131,7 +131,7 @@ pub(crate) fn render_plan_intro(plan: &CastPlan) -> String {
     render_plan_intro_with_mode(plan, theme::mode())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn render_plan_intro_plain(plan: &CastPlan) -> String {
     render_plan_intro_with_mode(plan, TerminalMode::NoColor)
 }
@@ -189,7 +189,7 @@ pub(crate) fn render_outcome(outcome: &CastOutcome) -> String {
     render_outcome_with_mode(outcome, theme::mode())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn render_outcome_plain(outcome: &CastOutcome) -> String {
     render_outcome_with_mode(outcome, TerminalMode::NoColor)
 }
@@ -232,7 +232,7 @@ pub(crate) fn render_quest_handoff(quest: &Quest, next_index: usize) -> String {
     render_quest_handoff_with_mode(quest, next_index, theme::mode())
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn render_quest_handoff_plain(quest: &Quest, next_index: usize) -> String {
     render_quest_handoff_with_mode(quest, next_index, TerminalMode::NoColor)
 }

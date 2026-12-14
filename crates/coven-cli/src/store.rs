@@ -25,11 +25,16 @@ use crate::{
 pub(crate) mod direct_owner;
 mod durability;
 mod schema;
+
+/// Use the initialization classifier and reference guard in one caller-owned read snapshot.
+pub(crate) fn inspect_audit_schema(conn: &Connection) -> Result<String> {
+    let state = schema::load_ward_audit_schema_state(conn)?;
+    schema::ensure_no_dangling_ward_audit_references(conn, "compatibility check")?;
+    Ok(state)
+}
 pub(crate) use durability::{barrier as durable_barrier, transaction as durable_transaction};
 
-// Keep these public paths stable for callers while schema owns the defaults.
-#[allow(unused_imports)]
-pub use schema::{DEFAULT_WARD_AUDIT_CAPACITY_BYTES, WARD_AUDIT_WAL_LIMIT_BYTES};
+pub use schema::WARD_AUDIT_WAL_LIMIT_BYTES;
 
 const MAINTENANCE_LAST_PRUNE_KEY: &str = "maintenance_last_prune_at";
 const MAINTENANCE_LAST_CHECKPOINT_KEY: &str = "maintenance_last_checkpoint_at";
@@ -2855,7 +2860,6 @@ where
         .transpose()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_request_adoption_by_key(
     conn: &Connection,
     adoption_key: &str,
@@ -2863,7 +2867,6 @@ pub(crate) fn load_request_adoption_by_key(
     load_request_adoption(conn, "adoption_key = ?1", [adoption_key])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_launch_adoption_by_scope(
     conn: &Connection,
     binding: &crate::execution_binding::ExecutionBinding,
@@ -2913,7 +2916,6 @@ pub(crate) fn load_request_adoption_by_id(
 // rather than propagated. Adding context on top would not be enough: the
 // original message would still render in the debug/`{:#}` chain, so the
 // source error is discarded, not wrapped.
-#[cfg_attr(not(test), allow(dead_code))]
 fn replay_resolution(
     conn: &Connection,
     record: RequestAdoptionRecord,
@@ -2934,7 +2936,6 @@ fn replay_resolution(
 // Distinct scope from a *different* key colliding with an in-flight launch
 // attempt (see `load_launch_adoption_by_scope`), which stays reported at
 // `executionBinding.attemptId`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn keyed_adoption_mismatch(
     record: &RequestAdoptionRecord,
     operation: RequestAdoptionOperation,
@@ -2985,7 +2986,7 @@ fn launch_adoption_key_miss_test_hook() {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn resolve_launch_adoption(
     conn: &Connection,
     request: &crate::request_adoption::RequestAdoption,
@@ -3041,7 +3042,7 @@ pub fn resolve_launch_adoption_with_authority(
     Ok(AdoptionResolution::Absent)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn resolve_input_adoption(
     conn: &Connection,
     session_id: &str,
@@ -3107,7 +3108,6 @@ fn exclusion_admission_resolution(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn validated_adoption_binding_json(
     conn: &Connection,
     session_id: &str,
@@ -3136,7 +3136,6 @@ fn validated_adoption_binding_json(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_launch_adoption(
     conn: &Connection,
     adoption_id: &str,
@@ -3176,7 +3175,6 @@ pub fn insert_launch_adoption(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_input_adoption(
     conn: &Connection,
     adoption_id: &str,
@@ -4621,7 +4619,7 @@ pub fn get_sensitive_artifact(
     .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn count_sensitive_artifacts(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT COUNT(*) FROM sensitive_artifacts", [], |row| {
         row.get(0)

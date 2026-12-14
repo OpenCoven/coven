@@ -40,11 +40,6 @@ pub(crate) use quest::{
     CAST_QUEST_PHASE_COMPLETED_KIND, CAST_QUEST_PHASE_EDITED_KIND, CAST_QUEST_PHASE_SKIPPED_KIND,
     CAST_QUEST_PHASE_STARTED_KIND, CAST_QUEST_STARTED_KIND, PHASE_PROMPT_HINT,
 };
-// `compose_sub_prompt` and `QuestHandoff` are exercised by the in-module
-// test suite; they remain in the public crate surface so a future async /
-// detached-quest UX can read them without further plumbing.
-#[allow(unused_imports)]
-pub(crate) use quest::{compose_sub_prompt, QuestHandoff};
 pub(crate) use render::{
     render_cast_frame_for_terminal, render_outcome, render_plan_intro, render_quest_handoff,
 };

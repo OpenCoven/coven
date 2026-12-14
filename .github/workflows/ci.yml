@@ -80,6 +80,7 @@ jobs:
         with:
           node-version-file: .node-version
       - run: python scripts/check-coven-privacy-test.py
+      - run: python3 scripts/check-chat-release-test.py
       - run: python scripts/check-secrets-test.py
       - run: python3 scripts/check-api-contract-docs-test.py
       - run: python3 scripts/check-api-contract-docs.py

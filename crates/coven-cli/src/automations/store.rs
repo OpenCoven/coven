@@ -388,7 +388,7 @@ pub fn insert_definition_at(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn update_definition(
     conn: &Connection,
     definition: &RoutineDefinition,
