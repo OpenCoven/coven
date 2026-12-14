@@ -252,7 +252,7 @@ fn record(conn: &Connection, key: &str) -> Result<Option<Record>> {
     .transpose()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn check_proposal_row_shapes(conn: &Connection, key: &str) {
     for response in [
         json!({"status":"unknown","proposal":{}}),

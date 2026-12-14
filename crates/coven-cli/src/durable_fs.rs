@@ -468,7 +468,7 @@ fn marker_already_removed(marker: &File) -> bool {
             std::mem::size_of_val(&info) as u32,
         )
     };
-    ok != 0 && (u8::from(info.DeletePending) != 0 || info.NumberOfLinks == 0)
+    ok != 0 && (info.DeletePending != 0 || info.NumberOfLinks == 0)
 }
 
 #[cfg(windows)]

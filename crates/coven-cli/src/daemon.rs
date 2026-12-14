@@ -273,7 +273,7 @@ pub struct LiveSessionRuntime {
     liveness: Mutex<HashMap<String, TrackedRegistration>>,
     /// The harness a test's scoped read launches run, in place of the one
     /// `PATH` resolves.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     scoped_harness: Option<PathBuf>,
 }
 
@@ -700,13 +700,13 @@ impl LiveSessionRuntime {
             shutting_down: AtomicBool::new(false),
             launch_gate: Arc::default(),
             liveness: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             scoped_harness: None,
         })
     }
 
     /// Runs scoped read launches with `harness`, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_scoped_harness(mut self, harness: PathBuf) -> Self {
         self.scoped_harness = Some(harness);
         self
@@ -2504,9 +2504,10 @@ fn ensure_socket_path_fits(coven_home: &Path) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonIpcPlatform {
+    // Each variant is constructed only under its own cfg and in tests; the
+    // enum keeps the pipe-vs-socket rule exercised on every platform.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Unix,
-    // Constructed only under cfg(windows) and in tests; the enum keeps the
-    // pipe-vs-socket rule exercised on every platform.
     #[cfg_attr(not(windows), allow(dead_code))]
     Windows,
 }
@@ -2848,7 +2849,7 @@ pub fn background_server_spec(
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 pub fn start_background_server(
     coven_home: &Path,
     current_exe: &Path,
@@ -3369,13 +3370,13 @@ pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Re
 pub fn write_status(coven_home: &Path, status: &DaemonStatus) -> Result<()> {
     #[cfg(windows)]
     {
-        return write_windows_status(
+        write_windows_status(
             coven_home,
             status,
             std::env::var_os("COVEN_WINDOWS_STATUS_STAGING_DIR"),
             std::env::var_os("COVEN_WINDOWS_STATUS_STAGING_SUPERVISOR_SID"),
             std::env::var_os("OPENCOVEN_WINDOWS_BOOTSTRAP_ROOT"),
-        );
+        )
     }
     #[cfg(not(windows))]
     {
@@ -3567,7 +3568,7 @@ fn validate_windows_external_status_configuration(
     configured_supervisor_sid: Option<std::ffi::OsString>,
     configured_bootstrap_root: Option<std::ffi::OsString>,
 ) -> Result<()> {
-    ensure_same_windows_status_volume(coven_home, &staging_directory)?;
+    ensure_same_windows_status_volume(coven_home, staging_directory)?;
     let supervisor_sid = configured_supervisor_sid
         .filter(|value| !value.is_empty())
         .context("COVEN_WINDOWS_STATUS_STAGING_SUPERVISOR_SID is required with external staging")?;
@@ -3589,7 +3590,7 @@ fn validate_windows_external_status_configuration(
         }
     }
     validate_windows_supervised_status_directory(coven_home, &supervisor_sid, false, false)?;
-    validate_windows_supervised_status_directory(&staging_directory, &supervisor_sid, true, true)?;
+    validate_windows_supervised_status_directory(staging_directory, &supervisor_sid, true, true)?;
     Ok(())
 }
 
@@ -3782,7 +3783,7 @@ pub fn read_status(coven_home: &Path) -> Result<Option<DaemonStatus>> {
             return Ok(None);
         };
         let status = parse_daemon_status(&json)?;
-        return Ok(Some(status));
+        Ok(Some(status))
     }
 
     #[cfg(not(windows))]
@@ -4137,6 +4138,52 @@ impl SystemDaemonStartController {
             Err(error) => format!("child=observation-error kind={:?}", error.kind()),
         }
     }
+
+    /// The startup health wait that `wait_for_running_daemon` enriches with
+    /// startup-failure diagnostics.
+    fn await_running_daemon(
+        &self,
+        coven_home: &Path,
+        status: &DaemonStatus,
+        deadline: LifecycleDeadline,
+    ) -> Result<Option<DaemonStatus>> {
+        #[cfg(unix)]
+        {
+            if !unix_status_matches_selected_home(coven_home, status) {
+                return Ok(None);
+            }
+            loop {
+                let remaining = deadline.remaining("waiting for Coven daemon startup health")?;
+                if let Some(live) = unix_authenticated_daemon_status(coven_home, status, remaining)?
+                {
+                    return Ok(Some(live));
+                }
+                let remaining = deadline.remaining("waiting for Coven daemon startup health")?;
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = coven_home;
+            wait_for_windows_running_daemon_with_identity_probe_until(
+                status,
+                deadline,
+                |pipe_name, deadline| {
+                    Ok(daemon_status_from_windows_pipe_until(pipe_name, deadline)?
+                        .and_then(|live| resolved_windows_daemon_status(status, &live)))
+                },
+            )
+            .map(Some)
+            .with_context(|| self.child_observation())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = coven_home;
+            let _ = status;
+            let _ = deadline;
+            Ok(Some(status.clone()))
+        }
+    }
 }
 
 impl DaemonStartController for SystemDaemonStartController {
@@ -4175,47 +4222,7 @@ impl DaemonStartController for SystemDaemonStartController {
         deadline: LifecycleDeadline,
     ) -> Result<Option<DaemonStatus>> {
         let diagnostics = startup_failure::Observer::start(coven_home, status, deadline);
-        let result = (|| {
-            #[cfg(unix)]
-            {
-                if !unix_status_matches_selected_home(coven_home, status) {
-                    return Ok(None);
-                }
-                loop {
-                    let remaining =
-                        deadline.remaining("waiting for Coven daemon startup health")?;
-                    if let Some(live) =
-                        unix_authenticated_daemon_status(coven_home, status, remaining)?
-                    {
-                        return Ok(Some(live));
-                    }
-                    let remaining =
-                        deadline.remaining("waiting for Coven daemon startup health")?;
-                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
-                }
-            }
-            #[cfg(windows)]
-            {
-                let _ = coven_home;
-                wait_for_windows_running_daemon_with_identity_probe_until(
-                    status,
-                    deadline,
-                    |pipe_name, deadline| {
-                        Ok(daemon_status_from_windows_pipe_until(pipe_name, deadline)?
-                            .and_then(|live| resolved_windows_daemon_status(status, &live)))
-                    },
-                )
-                .map(Some)
-                .with_context(|| self.child_observation())
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = coven_home;
-                let _ = status;
-                let _ = deadline;
-                Ok(Some(status.clone()))
-            }
-        })();
+        let result = self.await_running_daemon(coven_home, status, deadline);
         diagnostics.enrich(result, deadline)
     }
 }
@@ -6895,7 +6902,12 @@ fn cancel_active_tcp_connection(active: &Mutex<std::collections::HashMap<u64, Tc
 #[derive(Clone, Copy)]
 enum HostGuard<'a> {
     Disabled,
-    Loopback { allowed_hosts: &'a [String] },
+    // Outside tests only the unix TCP transport constructs this; other
+    // targets still match on it so the dispatch rules stay shared.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Loopback {
+        allowed_hosts: &'a [String],
+    },
 }
 
 /// Proof that a request was accepted on the daemon's owner-gated local IPC
@@ -6944,6 +6956,9 @@ mod owner_ipc_proof_tests {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleControl {
+    // Outside tests only the unix TCP transport constructs this; other
+    // targets still match on it so the dispatch rules stay shared.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Disabled,
     OwnerLocal,
 }

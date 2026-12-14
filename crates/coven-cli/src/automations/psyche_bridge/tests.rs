@@ -93,6 +93,7 @@ fn create(home: &Home, project: &Path, status: &str) {
     submit_definition(home, digest_definition(project, status));
 }
 
+#[cfg(unix)]
 fn create_request(
     home: &Home,
     project: &Path,

@@ -78,12 +78,15 @@ fn anchor(dir: &Path, name: &str) -> Result<Value> {
 pub(super) fn enroll(conn: &Connection, home: &Path, pending: &Value) -> Result<()> {
     let dir = directory(home, pending)?;
     let root = dir.parent().ok_or_else(ambiguous)?;
-    let mut permissions = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let permissions = {
         use std::os::unix::fs::DirBuilderExt;
+        let mut permissions = fs::DirBuilder::new();
         permissions.mode(0o700);
-    }
+        permissions
+    };
+    #[cfg(not(unix))]
+    let permissions = fs::DirBuilder::new();
     if !root.exists() {
         permissions.create(root)?;
         fs::File::open(home)?.sync_all()?;

@@ -4,6 +4,7 @@ use super::super::{
     transport::{storage, Pairing},
 };
 use super::*;
+#[cfg(unix)]
 use crate::timestamp::Rfc3339;
 use p256::{
     ecdsa::{signature::Signer, Signature, SigningKey},
