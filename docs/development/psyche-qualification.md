@@ -24,7 +24,7 @@ routes replay against:
 | Pair | Used by |
 | --- | --- |
 | `digest` | `protected` and `protected-expiry`, as the pair from before protected steps |
-| `events` | `events`, as the pair from before event pages |
+| `events` | `events`; the earlier issuer must refuse the current store, while the earlier Psyche host must negotiate event pages under the current issuer |
 | `protected` | the seven `protected-close-*` routes, as readers of the first protected profile |
 
 Every revision is a full commit. Update the record in the same change that
@@ -123,9 +123,7 @@ message names an unsupported profile even when the cause is the pin. Both are
 recorded on [#1928](https://github.com/OpenCoven/coven/issues/1928). The
 route prints every code and message, so `--logs` shows what an owner saw.
 
-A Psyche that is too old for event pages is covered by the `events` route,
-which replays against the earlier pair and expects 422
-`CAPABILITY_UNSUPPORTED`.
+A Psyche that is too old for event pages is covered by the `events` route, which runs that earlier Psyche host under the current issuer and expects 422 `CAPABILITY_UNSUPPORTED`. The recorded earlier issuer is also executed against the stopped current-generation store, where it must fail with the exact `unsupported ward_audit schema fingerprint` refusal. The route never asks that issuer to reopen a store initialized by a newer issuer.
 
 ## Reopen a retained checker attempt
 

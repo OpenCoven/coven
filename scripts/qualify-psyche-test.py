@@ -2,6 +2,7 @@
 """Tests for the one-command Psyche qualification driver, against disposable repositories."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -11,11 +12,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("qualify-psyche.py")
 spec = importlib.util.spec_from_file_location("qualify_psyche", SCRIPT)
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
+
+EVENT_SCRIPT = Path(__file__).with_name("qualify-psyche-events.py")
+event_spec = importlib.util.spec_from_file_location("qualify_psyche_events", EVENT_SCRIPT)
+events = importlib.util.module_from_spec(event_spec)
+event_spec.loader.exec_module(events)
 
 A, B, C, D, E, F, G = (letter * 40 for letter in "abcdef0")
 
@@ -53,6 +60,64 @@ class Record(unittest.TestCase):
         for message, text in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(driver.Refusal, message):
                 driver.load_record(text)
+
+
+class EventPredecessors(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.current_coven = self.root / "current-coven"
+        self.previous_coven = self.root / "previous-coven"
+        self.previous_psyche = self.root / "previous-psyche"
+        for path in (self.current_coven, self.previous_coven, self.previous_psyche):
+            path.write_text("fixture")
+
+    def test_historical_issuer_must_report_the_exact_current_store_refusal(self):
+        home = type("Home", (), {"env": {"COVEN_HOME": str(self.root)}, "root": self.root})()
+        refused = subprocess.CompletedProcess([], 1, b"", b"Error: unsupported ward_audit schema fingerprint\n")
+        with mock.patch.object(events.subprocess, "run", return_value=refused) as run:
+            self.assertEqual(events.historical_issuer_refusal(home, self.previous_coven),
+                             "unsupported ward_audit schema fingerprint")
+        run.assert_called_once_with([self.previous_coven, "daemon", "serve"], env=home.env, cwd=home.root,
+                                    capture_output=True, timeout=15, check=False)
+        for result in (subprocess.CompletedProcess([], 0, b"", b""),
+                       subprocess.CompletedProcess([], 1, b"", b"another failure")):
+            with self.subTest(result=result), mock.patch.object(events.subprocess, "run", return_value=result), \
+                    self.assertRaises(AssertionError):
+                events.historical_issuer_refusal(home, self.previous_coven)
+
+    def test_predecessor_check_never_starts_the_historical_issuer_on_the_current_home(self):
+        current_coven, result = self.current_coven, {"executionId": "psyche-execution:fixture"}
+
+        class Home:
+            coven = current_coven
+            bridge = self.root / "bridge"
+
+            @contextmanager
+            def running(inner):
+                self.assertEqual(inner.coven, current_coven)
+                yield
+
+            def action(inner, command, expected=None):
+                if expected == 422:
+                    return "CAPABILITY_UNSUPPORTED"
+                if command == "dispatch":
+                    return {"result": result}
+                raise AssertionError(command)
+
+            def count(inner):
+                return 1
+
+        Home.bridge.mkdir()
+        profile = {"write_private": mock.Mock(), "digest": mock.Mock(return_value="sha256:legacy")}
+        with mock.patch.object(events, "historical_issuer_refusal",
+                               return_value="unsupported ward_audit schema fingerprint") as refusal:
+            observed = events.qualify_predecessors(Home(), self.previous_coven, self.previous_psyche, current_coven,
+                                                   profile, {"action": "events"}, "dispatch", result)
+        refusal.assert_called_once()
+        self.assertEqual(observed, ("unsupported ward_audit schema fingerprint", True))
+        profile["write_private"].assert_called_once()
 
 
 FAKE_CARGO = """#!/bin/sh
