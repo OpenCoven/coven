@@ -1340,6 +1340,25 @@ fn fresh_intake_retry_after_missing_reply_returns_the_same_replacement() -> Resu
         fixture.restart_daemon()?;
         let retried = fixture.request("POST", route, Some(&payload))?;
         anyhow::ensure!(retried.status == 202 && retried.body["proposalId"] == first.body["proposalId"] && retried.body["idempotent"] == true, "intake retry created a second replacement: first={first:?}, retry={retried:?}");
+        let replacement = first.body["proposalId"].as_str().context("replacement id")?;
+        anyhow::ensure!(replacement != original);
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        // Retrying intake does not supersede the held original or tick the replacement.
+        let held: bool = fixture.store()?.query_row(
+            "SELECT visibility_interrupted FROM coven_window_replay WHERE proposal_id=?1",
+            [&original], |row| row.get(0),
+        )?;
+        anyhow::ensure!(held, "the original lost its visibility hold");
+        let submissions: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_submitted'",
+            [replacement], |row| row.get(0),
+        )?;
+        anyhow::ensure!(submissions == 1, "the retry must reuse one submission");
+        assert_retained_pending(fixture, &original, "open_unverified", 0)?;
+        write_evidence(fixture, "retry", &json!({
+            "original": original, "visibility_interrupted": held,
+            "replacement": replacement, "retry": retried.body,
+        }))?;
         Ok(())
     })
 }
