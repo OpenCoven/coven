@@ -1633,7 +1633,7 @@ pub(crate) fn latest_due_slot_after(
     let mut walk = cursor.max(now - chrono::Duration::days(15));
     let mut latest: Option<DateTime<Utc>> = None;
 
-    while let Some(next) = next_due(&definition.rrule, definition.timezone, walk)? {
+    while let Some(next) = next_due(&definition.rrule, &definition.timezone, walk)? {
         if next <= walk {
             return Err("schedule did not advance while finding the latest due slot".to_string());
         }
@@ -2226,6 +2226,38 @@ mod tests {
     /// stay past the routine's creation.
     fn real_now() -> DateTime<Utc> {
         Utc::now()
+    }
+
+    #[test]
+    fn persisted_pacific_alias_keeps_one_fence_per_morning_across_restart() {
+        let (temp, conn) = temp_store();
+        let mut routine = definition("pacific", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
+        routine.timezone = serde_json::from_value(json!("Canada/Pacific")).unwrap();
+        let stored =
+            super::super::store::insert_definition_at(&conn, &routine, "2026-10-31T15:00:00.000Z")
+                .unwrap();
+        drop(conn);
+        for (month, day) in [(10, 31), (11, 1), (11, 2)] {
+            let instant = Utc.with_ymd_and_hms(2026, month, day, 16, 0, 0).unwrap();
+            let path = temp.path().join("store.sqlite");
+            let conn = crate::store::open_store(&path).unwrap();
+            let reloaded = super::super::store::get_definition(&conn, "pacific")
+                .unwrap()
+                .unwrap();
+            assert_eq!(reloaded.definition_digest, stored.definition_digest);
+            assert_eq!(reloaded.definition_json, stored.definition_json);
+            let report = tick_planning(&conn, instant).unwrap();
+            assert_eq!(report.planned.len(), 1, "{instant}");
+            assert_eq!(
+                report.planned[0],
+                scheduled_occurrence_id("pacific", instant)
+            );
+            drop(conn);
+            let reopened = crate::store::open_store(&path).unwrap();
+            let retry = tick_planning(&reopened, instant + chrono::Duration::hours(1)).unwrap();
+            assert!(retry.planned.is_empty());
+            assert_eq!(retry.already_fenced, 1);
+        }
     }
 
     #[test]
