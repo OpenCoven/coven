@@ -2398,6 +2398,16 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Names only the outcome class: an accepted value is the serialized
+    /// status record, which a failure message must not print.
+    fn lifecycle_outcome(result: &Result<String, ClientError>) -> &'static str {
+        match result {
+            Ok(_) => "accepted",
+            Err(ClientError::Discovery(_)) => "discovery error",
+            Err(_) => "other error",
+        }
+    }
+
     #[test]
     fn lifecycle_legacy_status_allows_only_an_unavailable_same_profile_pipe() {
         let coven_home = Path::new(r"C:\CovenTest\Profile");
@@ -2467,7 +2477,8 @@ mod tests {
         );
         assert!(
             matches!(invalid_health, Err(ClientError::Discovery(_))),
-            "invalid legacy health identity did not fail closed: {invalid_health:?}"
+            "invalid legacy health identity did not fail closed: {}",
+            lifecycle_outcome(&invalid_health)
         );
 
         for ambiguous in [
@@ -2483,7 +2494,8 @@ mod tests {
             );
             assert!(
                 matches!(result, Err(ClientError::Discovery(_))),
-                "ambiguous legacy lifecycle identity did not fail closed: {result:?}"
+                "ambiguous legacy lifecycle identity did not fail closed: {}",
+                lifecycle_outcome(&result)
             );
         }
     }
