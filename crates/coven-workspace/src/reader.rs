@@ -74,6 +74,7 @@ struct Page {
     readme: Vec<Item>,
     branch: String,
     numbered: bool,
+    colors: Vec<Vec<github::Highlight>>,
     shortened: bool,
     index: usize,
 }

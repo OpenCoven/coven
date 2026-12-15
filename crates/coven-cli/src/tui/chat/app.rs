@@ -488,7 +488,7 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
-            browser: Default::default(),
+            browser: super::browser::Browser::for_home(coven_home.as_deref()),
             workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
@@ -864,7 +864,8 @@ impl App {
         self.scroll_offset = 0;
         self.last_bottom = 0;
         self.workspace = Default::default();
-        self.browser = Default::default();
+        self.browser.save_positions();
+        self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -888,7 +889,8 @@ impl App {
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
         self.workspace = Default::default();
-        self.browser = Default::default();
+        self.browser.save_positions();
+        self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -904,6 +906,7 @@ impl App {
     /// call multiple times — `kill_all_stream_sessions` is idempotent on
     /// an empty map.
     pub(super) fn shutdown(&mut self) {
+        self.browser.save_positions();
         self.kill_all_stream_sessions();
     }
 
@@ -1413,7 +1416,8 @@ impl App {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.workspace = Default::default();
-                    self.browser = Default::default();
+                    self.browser.save_positions();
+                    self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }

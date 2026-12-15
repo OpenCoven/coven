@@ -113,6 +113,79 @@ fn valid_branch(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || "-._/".contains(c))
 }
 
+// Use the token classes GitHub already rendered. Style is advisory and
+// never changes source text. Offsets refer to sanitized UTF-8, without the gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Token {
+    Comment,
+    Literal,
+    Keyword,
+    Symbol,
+    Number,
+}
+
+#[derive(Debug, Clone)]
+pub struct Highlight {
+    pub bytes: std::ops::Range<usize>,
+    pub style_kind: Token,
+}
+
+fn source_line(cell: scraper::ElementRef<'_>) -> (String, Vec<Highlight>, bool) {
+    let mut line = String::new();
+    let mut colors = Vec::new();
+    for text in cell.descendants().filter(|node| node.value().is_text()) {
+        let mut style_kind = None;
+        let mut hidden = false;
+        for ancestor in text
+            .ancestors()
+            .take(32)
+            .filter_map(scraper::ElementRef::wrap)
+        {
+            if ancestor == cell {
+                break;
+            }
+            if matches!(ancestor.value().name(), "script" | "style" | "template")
+                || ancestor.attr("hidden").is_some()
+            {
+                hidden = true;
+                break;
+            }
+            style_kind = style_kind.or_else(|| {
+                ancestor.value().classes().find_map(|class| match class {
+                    "pl-c" => Some(Token::Comment),
+                    "pl-s" | "pl-s1" | "pl-pds" => Some(Token::Literal),
+                    "pl-k" | "pl-kos" | "pl-storage" => Some(Token::Keyword),
+                    "pl-en" | "pl-ent" | "pl-v" | "pl-smi" | "pl-s3" => Some(Token::Symbol),
+                    "pl-c1" | "pl-c2" => Some(Token::Number),
+                    _ => None,
+                })
+            });
+        }
+        if hidden {
+            continue;
+        }
+        let start = line.len();
+        let chunk = clean(&text.value().as_text().unwrap().replace('\t', "    ")).replace('\n', "");
+        line.push_str(&chunk);
+        if let Some(style_kind) = style_kind.filter(|_| start < line.len() && colors.len() < 256) {
+            colors.push(Highlight {
+                bytes: start..line.len(),
+                style_kind,
+            });
+        }
+        if line.len() > 4096 {
+            break;
+        }
+    }
+    let end = line.char_indices().nth(1024).map(|(i, _)| i);
+    if let Some(end) = end {
+        line.truncate(end);
+        colors.retain(|c| c.bytes.end <= end);
+        line.push('…');
+    }
+    (line, colors, end.is_some())
+}
+
 fn parse(url: &Url, html: &str) -> Result<Page> {
     let doc = Html::parse_document(html);
     let branch = doc
@@ -178,13 +251,9 @@ fn parse(url: &Url, html: &str) -> Result<Page> {
                 page.shortened = true;
                 break;
             }
-            let text =
-                clean(&cell.text().collect::<String>().replace('\t', "    ")).replace('\n', "");
-            let mut line: String = text.chars().take(1024).collect();
-            if line.len() < text.len() {
-                line.push('…');
-                page.shortened = true;
-            }
+            let (line, colors, cut) = source_line(cell);
+            page.shortened |= cut;
+            page.colors.push(colors);
             page.items.push(Item {
                 kind: BlockKind::Code,
                 text: format!("{n:>4}  {line}"),
@@ -260,7 +329,7 @@ impl Explorer {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static ACTIVE: AtomicUsize = AtomicUsize::new(0);
             ACTIVE
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     (n < 4).then_some(n + 1)
                 })
                 .map_err(|_| "Previous downloads still finishing")?;
@@ -289,6 +358,12 @@ impl Explorer {
     }
     pub fn numbered(&self) -> bool {
         self.reader.page().is_some_and(|p| p.numbered)
+    }
+    pub fn highlights(&self, index: usize) -> &[Highlight] {
+        self.reader
+            .page()
+            .and_then(|p| p.colors.get(index))
+            .map_or(&[], Vec::as_slice)
     }
     pub fn shortened(&self) -> bool {
         self.reader.page().is_some_and(|p| p.shortened)
@@ -525,10 +600,12 @@ mod tests {
     #[test]
     fn source_preserves_indentation_tokens_and_blank_lines() {
         let url = Url::parse("https://github.com/a/b/blob/dev/lib.rs").unwrap();
-        let p = parse(&url, r#"<div data-testid="code-cell" data-line-number="1">  <span>let</span> x = &lt;T&gt;;</div>
+        let p = parse(&url, r#"<div data-testid="code-cell" data-line-number="1">  <span class="pl-k">let</span> x = &lt;T&gt;;<script>ignore</script></div>
         <div data-testid="code-cell" data-line-number="2"></div>"#).unwrap();
         assert_eq!(p.items[0].text, "   1    let x = <T>;");
         assert_eq!(p.items[1].text, "   2  ");
+        assert_eq!(p.colors[0][0].bytes, 2..5);
+        assert_eq!(p.colors[0][0].style_kind, Token::Keyword);
         assert!(parse(&url, "<script>unavailable</script>").is_err());
     }
 }

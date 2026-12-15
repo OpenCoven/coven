@@ -1,5 +1,6 @@
 mod document;
 mod project;
+mod source;
 use super::*;
 use crate::theme::{
     ratatui_color as color, ratatui_style as ink, BORDER_DIM, DANGER, PRIMARY,
@@ -153,29 +154,49 @@ impl Browser {
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 0–8 open a tab\nGitHub · O Organization/Repo · Enter browse · R README · F find · [ ] history · W open in system browser\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nPages, checkmarks and bookmarks last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 0–8 open a tab\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nGitHub saves local bookmarks and history. Other pages last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
         let items: &[(char, &str)] = match tab {
-            Tab::GitHub if self.github.reader().items().is_empty() => {
-                &[('o', "O Repository"), ('w', "W Browser"), ('?', "? Help")]
+            Tab::GitHub if self.project_view.library_index.is_some() => {
+                &[('b', "B Close"), ('o', "O Open")]
             }
+            Tab::GitHub if self.github.failed() => &[
+                ('t', "T Retry"),
+                ('w', "W Browser"),
+                ('o', "O Open"),
+                ('[', "[ Back"),
+            ],
+            Tab::GitHub if self.github.current().is_none() => &[
+                ('o', "O Open"),
+                ('b', "B Library"),
+                ('w', "W Browser"),
+                ('?', "? Help"),
+            ],
             Tab::GitHub if self.github.directory() => &[
                 ('o', "O Repo"),
-                ('w', "W Browser"),
-                ('f', "F Find"),
+                ('/', "/ Filter"),
                 ('r', "R README"),
-                ('[', "[ Back"),
-                (']', "] Next"),
+                ('v', "V Branch"),
+                ('p', "P Save"),
+                ('b', "B Library"),
+                ('w', "W Web"),
+                ('f', "F Find"),
                 ('?', "? Help"),
             ],
             Tab::GitHub => &[
-                ('o', "O Repository"),
-                ('w', "W Browser"),
                 ('f', "F Find"),
-                ('[', "[ Back"),
-                (']', "] Next"),
+                if self.github.numbered() {
+                    (':', ": Line")
+                } else {
+                    ('[', "[ Back")
+                },
+                ('p', "P Save"),
+                ('b', "B Library"),
+                ('w', "W Web"),
+                ('o', "O Open"),
+                ('v', "V Branch"),
                 ('?', "? Help"),
             ],
             Tab::Docs => &[
@@ -232,7 +253,17 @@ impl Browser {
                 ""
             };
             if tip.is_empty() && tab == Tab::GitHub {
-                line(f, prompt, format!(" ↗ {}", self.project_url()), ink(ACCENT));
+                let label = if self.project_view.library_index.is_some() {
+                    " Enter opens · Delete removes · Esc closes".to_string()
+                } else {
+                    format!(" ↗ {}", self.project_url())
+                };
+                line(
+                    f,
+                    prompt,
+                    project::short(&label, prompt.width as usize),
+                    ink(ACCENT),
+                );
             } else if tip.is_empty() && tab == Tab::Docs {
                 let text = self
                     .reader
@@ -284,7 +315,7 @@ impl Browser {
             if w < 64 {
                 " ↑↓ Move  Enter Open  Esc Chat"
             } else {
-                " ↑↓ Move   Enter Open   [ ] History   Esc Chat   Ctrl+D Exit"
+                " ↑↓ Move   Enter Open   ⌫ Parent   [ ] History   ← Files   Esc Chat   ? Help"
             }
         } else if tab == Tab::Docs {
             if w < 64 {
