@@ -72,6 +72,8 @@ struct Page {
     local: Option<Record>,
     items: Vec<Item>,
     readme: Vec<Item>,
+    branch: String,
+    numbered: bool,
     shortened: bool,
     index: usize,
 }

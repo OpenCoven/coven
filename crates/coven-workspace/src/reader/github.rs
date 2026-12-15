@@ -5,14 +5,40 @@ use scraper::{Html, Selector};
 use std::{collections::HashSet, str::FromStr};
 
 #[derive(Clone, Debug)]
-pub struct Project(Url);
+pub struct Project(Url, Option<usize>);
+
+const INVALID: &str = "Expected Organization/Repo or GitHub tree/blob URL";
+
+impl Project {
+    pub fn url(&self) -> &str {
+        self.0.as_str()
+    }
+    pub fn line(&self) -> Option<usize> {
+        self.1
+    }
+}
 
 impl FromStr for Project {
     type Err = &'static str;
 
     fn from_str(name: &str) -> Result<Self> {
-        let invalid = "Expected Organization/Repo";
-        let (owner, repo) = name.split_once('/').ok_or(invalid)?;
+        // Check raw segments before URL parsing can normalize dot paths.
+        let (name, line) = if let Some((name, fragment)) = name.split_once("#L") {
+            let line = fragment
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(INVALID)?;
+            (name, Some(line))
+        } else {
+            (name, None)
+        };
+        let full = name.strip_prefix("https://github.com/");
+        let (owner, rest) = full.unwrap_or(name).split_once('/').ok_or(INVALID)?;
+        let (repo, route) = rest.split_once('/').unwrap_or((rest, ""));
+        if full.is_none() && rest.contains('/') {
+            return Err(INVALID);
+        }
         if !(1..=39).contains(&owner.len())
             || owner.starts_with('-')
             || owner.ends_with('-')
@@ -25,11 +51,19 @@ impl FromStr for Project {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
         {
-            return Err(invalid);
+            return Err(INVALID);
         }
-        Url::parse(&format!("https://github.com/{name}"))
-            .map(Self)
-            .map_err(|_| invalid)
+        let root =
+            Url::parse(&format!("https://github.com/{owner}/{repo}")).map_err(|_| INVALID)?;
+        if line.is_some() && !route.starts_with("blob/") {
+            return Err(INVALID);
+        }
+        let url = if route.is_empty() {
+            root
+        } else {
+            entry_url(&root, &format!("/{owner}/{repo}/{route}")).ok_or(INVALID)?
+        };
+        Ok(Self(url, line))
     }
 }
 
@@ -43,7 +77,8 @@ fn entry_url(base: &Url, path: &str) -> Option<Url> {
     if !path.starts_with('/')
         || path.contains("//")
         || path.contains(['?', '#', '\\'])
-        || path.chars().any(char::is_control)
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+        || path.ends_with('/')
         || ["%2f", "%5c", "%2e", "%00"]
             .iter()
             .any(|s| lower.contains(s))
@@ -55,18 +90,39 @@ fn entry_url(base: &Url, path: &str) -> Option<Url> {
     let mut root = base.path_segments()?;
     if !parts.next()?.eq_ignore_ascii_case(root.next()?)
         || !parts.next()?.eq_ignore_ascii_case(root.next()?)
-        || !matches!(parts.next()?, "tree" | "blob")
-        || parts.next()?.is_empty()
-        || parts.next()?.is_empty()
+        || match parts.next()? {
+            "tree" => parts.next()?.is_empty(),
+            "blob" => parts.next()?.is_empty() || parts.next()?.is_empty(),
+            _ => true,
+        }
     {
         return None;
     }
     base.join(path).ok()
 }
 
+fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.contains("..")
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with('.'))
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-._/".contains(c))
+}
+
 fn parse(url: &Url, html: &str) -> Result<Page> {
     let doc = Html::parse_document(html);
+    let branch = doc
+        .select(&Selector::parse("button[id^=ref-picker-repos-header-ref-selector]").unwrap())
+        .next()
+        .map(|b| b.text().collect::<String>())
+        .filter(|s| valid_branch(s))
+        .unwrap_or_default();
     let mut page = Page {
+        branch,
         origin: url.to_string(),
         ..Page::default()
     };
@@ -100,14 +156,16 @@ fn parse(url: &Url, html: &str) -> Result<Page> {
         .select(&Selector::parse("article.markdown-body").unwrap())
         .next()
     {
-        if let Ok(md) = Page::from_element(url, article, false) {
+        if let Ok(mut md) = Page::from_element(url, article, false) {
             if blob {
+                md.branch = page.branch;
                 return Ok(md);
             }
             page.readme = md.items;
         }
     }
     if blob {
+        page.numbered = true;
         let code = Selector::parse("[data-testid=code-cell][data-line-number]").unwrap();
         for cell in doc.select(&code) {
             let Some(n) = cell
@@ -116,7 +174,7 @@ fn parse(url: &Url, html: &str) -> Result<Page> {
             else {
                 continue;
             };
-            if page.items.len() == 4000 {
+            if n as usize != page.items.len() + 1 || page.items.len() == 4000 {
                 page.shortened = true;
                 break;
             }
@@ -144,7 +202,8 @@ fn parse(url: &Url, html: &str) -> Result<Page> {
 pub struct Explorer {
     reader: Reader,
     // Retain a failed target for explicit handoff to the signed-in browser.
-    target: Option<Url>,
+    target: Option<Project>,
+    folder: Option<usize>,
 }
 
 impl Explorer {
@@ -169,17 +228,166 @@ impl Explorer {
     pub fn url(&self) -> Option<&str> {
         self.target
             .as_ref()
-            .map(Url::as_str)
+            .map(Project::url)
             .or_else(|| self.reader.page().map(|p| p.origin.as_str()))
     }
-    fn load(&mut self, url: Url) -> Result<()> {
-        self.reader
-            .load(url.clone(), |url| parse(&url, &Page::fetch_html(&url)?))?;
-        self.target = Some(url);
+    pub fn open(&mut self, project: Project) -> Result<()> {
+        if self.reader.busy() {
+            return Err("Esc cancels current request");
+        }
+        let url = project.0.clone();
+        // Reuse the bounded history for traversals. A reload explicitly bypasses it.
+        if let Some(cached) = self
+            .reader
+            .pages
+            .iter()
+            .rev()
+            .find(|p| p.origin == url.as_str())
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Ok(cached.clone()));
+            self.reader.pending = Some(rx);
+        } else {
+            self.fetch(url)?;
+        }
+        self.target = Some(project);
         Ok(())
     }
-    pub fn open(&mut self, project: Project) -> Result<()> {
-        self.load(project.0)
+    fn fetch(&mut self, url: Url) -> Result<()> {
+        self.reader.load(url, |url| {
+            // Dropping a cancelled receiver discards the result. Bound the
+            // outstanding connections even across rapid cancel/reopen cycles.
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+            ACTIVE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    (n < 4).then_some(n + 1)
+                })
+                .map_err(|_| "Previous downloads still finishing")?;
+            let result = Page::fetch_html(&url).and_then(|html| parse(&url, &html));
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            result
+        })
+    }
+    pub fn reload(&mut self) -> Result<()> {
+        let project = match self.target.clone() {
+            Some(p) => p,
+            None => self.current().ok_or(REFUSED)?.parse::<Project>()?,
+        };
+        self.fetch(project.0.clone())?;
+        self.target = Some(project);
+        Ok(())
+    }
+    pub fn current(&self) -> Option<&str> {
+        self.reader.page().map(|p| p.origin.as_str())
+    }
+    pub fn failed(&self) -> bool {
+        self.target.is_some() && !self.reader.busy()
+    }
+    pub fn branch(&self) -> &str {
+        self.reader.page().map_or("", |p| &p.branch)
+    }
+    pub fn numbered(&self) -> bool {
+        self.reader.page().is_some_and(|p| p.numbered)
+    }
+    pub fn shortened(&self) -> bool {
+        self.reader.page().is_some_and(|p| p.shortened)
+    }
+    pub fn root(&self) -> Option<&str> {
+        let path = self.path()?;
+        let (_, tail) = path.split_once('/')?;
+        Some(
+            tail.split_once('/')
+                .map_or(path, |(_, rest)| &path[..path.len() - rest.len() - 1]),
+        )
+    }
+    // A ref may itself contain slashes. Only split at a branch verified by
+    // GitHub's visible selector. Never guess the end of a branch name.
+    pub fn relative(&self) -> Option<&str> {
+        let path = self.path()?.strip_prefix(self.root()?)?;
+        if path.is_empty() {
+            return Some("");
+        }
+        let (_, rest) = path.strip_prefix('/')?.split_once('/')?;
+        let suffix = rest.strip_prefix(self.branch())?;
+        if suffix.is_empty() {
+            Some("")
+        } else {
+            suffix.strip_prefix('/')
+        }
+    }
+    pub fn switch_branch(&mut self, branch: &str) -> Result<()> {
+        if !valid_branch(branch) {
+            return Err("Invalid branch name");
+        }
+        let root = self.root().ok_or(REFUSED)?;
+        self.open(format!("https://github.com/{root}/tree/{branch}").parse()?)
+    }
+    pub fn parent(&mut self) -> Result<()> {
+        let root = self.root().ok_or(REFUSED)?;
+        let branch = self.branch();
+        let Some(relative) = self.relative() else {
+            return self.open(root.parse()?);
+        };
+        if relative.is_empty() {
+            return Err("Already at repository root");
+        }
+        let dir = relative.rsplit_once('/').map(|(d, _)| d);
+        let mut address = format!("https://github.com/{root}/tree/{branch}");
+        if let Some(dir) = dir {
+            address.push('/');
+            address.push_str(dir);
+        } else if let Some(cached) = self
+            .reader
+            .pages
+            .iter()
+            .rev()
+            .find(|p| p.origin == format!("https://github.com/{root}") && p.branch == branch)
+        {
+            address.clone_from(&cached.origin);
+        }
+        self.open(address.parse()?)
+    }
+    pub fn select(&mut self, index: usize) {
+        if let Some(p) = self.reader.pages.get_mut(self.reader.current) {
+            p.index = index.min(p.items.len().saturating_sub(1));
+        }
+    }
+    pub fn go_line(&mut self, n: usize) -> Result<()> {
+        if !self.numbered() || n == 0 || n > self.reader.items().len() {
+            return Err("Line outside source preview");
+        }
+        self.select(n - 1);
+        Ok(())
+    }
+    // Keep file browsing local to a directory the user has actually opened.
+    pub fn listing(&self) -> &[Item] {
+        if self.directory() {
+            return self.reader.items();
+        }
+        self.folder
+            .and_then(|id| self.reader.pages.get(id))
+            .map_or(&[], |p| p.items.as_slice())
+    }
+    fn locate_folder(&self) -> Option<usize> {
+        if self.directory() {
+            return None;
+        }
+        let here = self.current()?;
+        self.reader.pages.iter().rposition(|p| {
+            p.items.first().is_some_and(|i| i.link.is_some())
+                && p.items
+                    .iter()
+                    .any(|i| i.link.as_ref().is_some_and(|u| u.as_str() == here))
+        })
+    }
+    pub fn open_entry(&mut self, index: usize) -> Result<()> {
+        let link = self
+            .listing()
+            .get(index)
+            .and_then(|i| i.link.clone())
+            .ok_or(REFUSED)?;
+        self.open(Project(link, None))
     }
     pub fn open_readme(&mut self) -> Result<()> {
         let index = self
@@ -201,12 +409,15 @@ impl Explorer {
             .get(self.reader.index())
             .and_then(|i| i.link.clone())
             .ok_or(REFUSED)?;
-        self.load(link)
+        self.open(Project(link, None))
     }
     pub fn poll(&mut self) -> Option<Result<()>> {
         let result = self.reader.poll()?;
         if result.is_ok() {
-            self.target = None;
+            self.folder = self.locate_folder();
+            if let Some(line) = self.target.take().and_then(|p| p.1) {
+                return Some(self.go_line(line));
+            }
         }
         Some(result)
     }
@@ -221,6 +432,7 @@ impl Explorer {
     pub fn history(&mut self, d: isize) {
         if self.target.take().is_none() {
             self.reader.history(d);
+            self.folder = self.locate_folder();
         }
     }
     pub fn step(&mut self, d: isize) {
@@ -318,5 +530,70 @@ mod tests {
         assert_eq!(p.items[0].text, "   1    let x = <T>;");
         assert_eq!(p.items[1].text, "   2  ");
         assert!(parse(&url, "<script>unavailable</script>").is_err());
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    #[test]
+    fn check_canonical_routes_before_normalization() {
+        for route in [
+            "https://github.com/o/r/blob/main/x#L0",
+            "https://other.test/o/r",
+            "https://github.com/o/r/tree/a/../b",
+            "https://github.com/o/r/pulls",
+            "https://github.com/o/r/tree/%2F",
+            "https://github.com/o/r/tree/d?x",
+            "o/r#L1",
+        ] {
+            assert!(route.parse::<Project>().is_err(), "{route}");
+        }
+        for branch in ["", "..", "release//3", "a?b", "a%20b", "abc#"] {
+            assert!(!valid_branch(branch));
+        }
+        let p = "https://github.com/o/r/blob/fix/ui/src/test.rs#L2"
+            .parse::<Project>()
+            .unwrap();
+        assert_eq!(p.line(), Some(2));
+        assert!(!p.url().contains('#'));
+    }
+    #[test]
+    fn branch_with_slash_cached_parent_line_anchor_and_failure() {
+        let mut e = Explorer::default();
+        let branch = r#"<button id="ref-picker-repos-header-ref-selector">fix/ui</button>"#;
+        let dir = "https://github.com/o/r/tree/fix/ui/src"
+            .parse::<Project>()
+            .unwrap();
+        let file = "https://github.com/o/r/blob/fix/ui/src/a.rs#L2"
+            .parse::<Project>()
+            .unwrap();
+        let rows = r#"<table aria-labelledby="folders-and-files"><tr><td><a title="a.rs" href="/o/r/blob/fix/ui/src/a.rs">a.rs</a></td></tr></table>"#;
+        let source = r#"<div data-testid="code-cell" data-line-number="1">A</div><div data-testid="code-cell" data-line-number="2">B</div>"#;
+        e.reader
+            .push(parse(&dir.0, &format!("{branch}{rows}")).unwrap());
+        e.reader
+            .push(parse(&file.0, &format!("{branch}{source}")).unwrap());
+        e.open(file.clone()).unwrap();
+        assert_eq!(e.poll(), Some(Ok(())));
+        assert_eq!(e.reader.index(), 1);
+        assert_eq!(e.relative(), Some("src/a.rs"));
+        assert_eq!(e.listing().len(), 1);
+        e.parent().unwrap();
+        assert_eq!(e.poll(), Some(Ok(())));
+        assert_eq!(e.current(), Some(dir.url()));
+        e.open_entry(0).unwrap();
+        assert!(e.cancel());
+        assert_eq!(e.poll(), None);
+        assert_eq!(e.current(), Some(dir.url()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        e.reader.pending = Some(rx);
+        e.target = Some(file.clone());
+        tx.send(Err("no preview")).unwrap();
+        assert_eq!(e.poll(), Some(Err("no preview")));
+        assert_eq!(e.url(), Some(file.url()));
+        assert_eq!(e.current(), Some(dir.url()));
+        e.history(-1);
+        assert_eq!(e.url(), Some(dir.url()));
     }
 }
