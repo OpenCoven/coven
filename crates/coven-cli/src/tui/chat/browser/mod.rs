@@ -1,11 +1,15 @@
 //! Native pages live inside the existing chat event loop. Only explicit
 //! generation can use a local model. The sample, reader and session projections
 //! never enter a prompt, and document text is never interpreted as a command.
+mod github;
 mod render;
 mod sample;
 use coven_workspace::{
     page::{Kind, Page, Row},
-    reader::Reader,
+    reader::{
+        github::{Explorer, Project},
+        Reader,
+    },
 };
 use crossterm::event::{Event, KeyCode as K, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::layout::Rect;
@@ -15,6 +19,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     #[default]
+    GitHub,
     Release,
     Compare,
     Tasks,
@@ -24,7 +29,8 @@ enum Tab {
     Sessions,
     Help,
 }
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
+    (Tab::GitHub, "GitHub"),
     (Tab::Release, "Release"),
     (Tab::Compare, "Compare"),
     (Tab::Tasks, "Checklist"),
@@ -87,6 +93,7 @@ impl Default for State {
 enum Mode {
     Ask,
     Address,
+    Project,
     Find,
     Generate,
     Edit,
@@ -96,6 +103,7 @@ impl Mode {
         match self {
             Self::Ask => "Filter",
             Self::Address => "Open",
+            Self::Project => "GitHub",
             Self::Find => "Find",
             Self::Generate => "Local AI",
             Self::Edit => "Edit · local AI",
@@ -122,6 +130,8 @@ pub(super) struct Browser {
     input: String,
     notice: String,
     reader: Reader,
+    github: Explorer,
+    suggestion: usize,
     sessions: Vec<Row>,
     job: Option<Receiver<Reply>>,
     hits: Vec<(Rect, Hit)>,
@@ -180,8 +190,13 @@ impl Browser {
     fn go(&mut self, tab: Tab) {
         let mut pos = self.state.pos;
         if tab != pos.tab
-            && (matches!(tab, Tab::Page | Tab::Sessions | Tab::Docs | Tab::Help)
-                || matches!(pos.tab, Tab::Page | Tab::Sessions | Tab::Docs | Tab::Help))
+            && (matches!(
+                tab,
+                Tab::Page | Tab::Sessions | Tab::Docs | Tab::GitHub | Tab::Help
+            ) || matches!(
+                pos.tab,
+                Tab::Page | Tab::Sessions | Tab::Docs | Tab::GitHub | Tab::Help
+            ))
         {
             pos.index = 0;
         }
@@ -215,6 +230,16 @@ impl Browser {
         }
     }
     fn step(&mut self, d: isize) {
+        if self.tab() == Tab::GitHub {
+            if self.github.reader().items().is_empty() {
+                self.suggestion = self
+                    .suggestion
+                    .saturating_add_signed(d)
+                    .min(github::SUGGESTIONS.len() - 1);
+            }
+            self.github.step(d);
+            return;
+        }
         if self.tab() == Tab::Docs {
             self.reader.step(d);
             return;
@@ -274,9 +299,17 @@ impl Browser {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        self.reader.busy() || self.job.is_some()
+        self.github.reader().busy() || self.reader.busy() || self.job.is_some()
     }
     pub(super) fn poll(&mut self) -> bool {
+        if let Some(result) = self.github.poll() {
+            self.doc_top = 0;
+            self.notice = result
+                .err()
+                .map(|e| format!("{e} · W opens GitHub in browser"))
+                .unwrap_or_default();
+            return true;
+        }
         if let Some(result) = self.reader.poll() {
             self.doc_top = 0;
             self.notice = result.err().unwrap_or_default().into();
@@ -302,7 +335,11 @@ impl Browser {
         true
     }
     pub(super) fn cancel(&mut self) -> bool {
-        if self.mode.take().is_some() || self.reader.cancel() || self.job.take().is_some() {
+        if self.mode.take().is_some()
+            || self.github.cancel()
+            || self.reader.cancel()
+            || self.job.take().is_some()
+        {
             self.input.clear();
             self.notice = "Cancelled".into();
             true
@@ -321,13 +358,16 @@ impl Browser {
             Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
             Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
             Mode::Edit => "Local model · revise the current generated page",
-            Mode::Address => "coven://release or approved HTTPS docs",
+            Mode::Address => "Organization/Repo, coven://release or approved HTTPS docs",
+            Mode::Project => "Organization/Repo · Enter opens public HTML",
             Mode::Find => "Search the current document",
         }
         .into()
     }
     fn submit(&mut self, mode: Mode, line: &str) {
         match mode {
+            Mode::Project => self.project_input(line),
+            Mode::Address if line.parse::<Project>().is_ok() => self.project_input(line),
             Mode::Address => {
                 if let Some(tab) = TABS
                     .iter()
@@ -337,6 +377,9 @@ impl Browser {
                 } else {
                     self.open_url(line)
                 }
+            }
+            Mode::Find if self.tab() == Tab::GitHub => {
+                self.notice = self.github.find(line).err().unwrap_or("Match").into()
             }
             Mode::Find => self.notice = self.reader.find(line).err().unwrap_or("Match").into(),
             Mode::Ask => self.command(line),
@@ -428,6 +471,16 @@ impl Browser {
     }
     fn activate(&mut self) {
         let i = self.state.pos.index;
+        if self.tab() == Tab::GitHub {
+            if self.github.reader().items().is_empty() {
+                self.project_input(github::SUGGESTIONS[self.suggestion]);
+            } else if self.github.directory() {
+                self.notice = self.github.follow().err().unwrap_or_default().into();
+            } else {
+                self.step(1);
+            }
+            return;
+        }
         if self.tab() == Tab::Docs {
             if self.reader.items().is_empty() {
                 self.open_url("https://ratatui.rs/")
@@ -505,7 +558,19 @@ impl Browser {
                         Hit::Row(i) => {
                             if !self.busy() {
                                 self.scroll = 0;
-                                if self.tab() == Tab::Docs {
+                                if self.tab() == Tab::GitHub {
+                                    let here = if self.github.reader().items().is_empty() {
+                                        self.suggestion
+                                    } else {
+                                        self.github.reader().index()
+                                    };
+                                    self.step(i as isize - here as isize);
+                                    if self.github.directory()
+                                        || self.github.reader().items().is_empty()
+                                    {
+                                        self.activate();
+                                    }
+                                } else if self.tab() == Tab::Docs {
                                     let here = self.reader.index();
                                     if i == here
                                         && self
@@ -574,9 +639,12 @@ impl Browser {
             return;
         }
         self.scroll = 0;
+        if self.tab() == Tab::GitHub && self.project_key(key) {
+            return;
+        }
         match key {
             K::Esc | K::F(2) | K::Char('q') => self.open = false,
-            K::Char(c @ '1'..='8') => self.go(TABS[c as usize - '1' as usize].0),
+            K::Char(c @ '0'..='8') => self.go(TABS[c as usize - '0' as usize].0),
             K::Char('?') => self.go(Tab::Help),
             K::Tab => self.go(TABS[(self.tab().index() + 1) % TABS.len()].0),
             K::BackTab => self.go(TABS[(self.tab().index() + TABS.len() - 1) % TABS.len()].0),

@@ -15,6 +15,7 @@ fn draw(b: &mut Browser, w: u16, h: u16) -> String {
 #[test]
 fn sample_history_filters_and_undo_keep_evidence_separate() {
     let mut b = Browser::default();
+    b.key(K::Char('1'));
     b.key(K::Char('/'));
     b.event(Event::Paste("Show Linux blockers".into()));
     b.key(K::Enter);
@@ -101,7 +102,7 @@ fn sessions_and_reader_fail_closed() {
     let mut b = Browser::default();
     b.submit(Mode::Address, "http://127.0.0.1/");
     assert!(!b.busy());
-    assert_eq!(b.tab(), Tab::Release);
+    assert_eq!(b.tab(), Tab::GitHub);
     b.go(Tab::Sessions);
     b.load_sessions(None);
     assert!(b.sessions.is_empty());
@@ -161,4 +162,26 @@ fn browser_paints_the_canvas_and_chrome_using_theme_tokens() {
     assert!(buffer[(11, 0)]
         .modifier
         .contains(ratatui::style::Modifier::UNDERLINED));
+}
+
+#[test]
+fn github_picker_is_idle_until_explicit_open() {
+    let mut b = Browser::default();
+    assert_eq!(b.tab(), Tab::GitHub);
+    assert!(draw(&mut b, 80, 24).contains("Organization/Repo"));
+    b.key(K::Down);
+    assert_eq!(b.project_url(), "https://github.com/zed-industries/gpui");
+    b.key(K::End);
+    b.key(K::Home);
+    assert_eq!(b.project_url(), "https://github.com/OpenCoven/coven");
+    b.key(K::Char('O'));
+    b.event(Event::Paste("a/b/../../".into()));
+    b.key(K::Enter);
+    assert!(b.notice.contains("Organization/Repo"));
+    assert!(!b.busy());
+    b.key(K::Char('6'));
+    assert_eq!(b.tab(), Tab::Docs);
+    b.key(K::Char('0'));
+    assert_eq!(b.tab(), Tab::GitHub);
+    assert!(!b.busy());
 }

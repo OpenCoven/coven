@@ -960,6 +960,8 @@ impl App {
                 self.browser.open = true;
                 if arg == "reply" {
                     self.import_page();
+                } else if !arg.is_empty() {
+                    self.browser.project_input(arg);
                 }
                 SlashCommandResult::Handled
             }

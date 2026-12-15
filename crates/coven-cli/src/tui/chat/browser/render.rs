@@ -1,4 +1,5 @@
 mod document;
+mod project;
 use super::*;
 use crate::theme::{
     ratatui_color as color, ratatui_style as ink, BORDER_DIM, DANGER, PRIMARY,
@@ -74,7 +75,7 @@ impl Browser {
         let w = area.width;
         let tab = self.tab();
         let wide = w >= 100;
-        let roomy = area.height >= 32 && tab != Tab::Docs;
+        let roomy = area.height >= 32 && !matches!(tab, Tab::Docs | Tab::GitHub);
         let [top, address, body, actions, prompt, status] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -100,32 +101,33 @@ impl Browser {
             " ✦ coven ",
             ink(PRIMARY).add_modifier(Modifier::BOLD),
         );
-        let labels = ["Run", "OS", "List", "Log", "AI", "Web", "Live", "?"];
+        let labels = ["Git", "Run", "OS", "List", "Log", "AI", "Web", "Live", "?"];
         let mut buttons = Vec::new();
         for (i, (_, name)) in TABS.iter().enumerate() {
-            let name = if w >= 98 {
+            let name = if w >= 110 {
                 *name
-            } else if w >= 69 {
+            } else if w >= 76 {
                 labels[i]
             } else {
                 ""
             };
             buttons.push(if name.is_empty() {
-                format!("{}", i + 1)
+                i.to_string()
             } else {
-                format!("{} {name}", i + 1)
+                format!("{i} {name}")
             });
         }
         let refs = buttons
             .iter()
             .enumerate()
-            .map(|(i, v)| ((b'1' + i as u8) as char, v.as_str()))
+            .map(|(i, v)| ((b'0' + i as u8) as char, v.as_str()))
             .collect::<Vec<_>>();
         let mut rest = top;
         rest.x += 10;
         rest.width -= 10;
-        self.buttons(f, rest, &refs, Some((b'1' + tab.index() as u8) as char));
+        self.buttons(f, rest, &refs, Some((b'0' + tab.index() as u8) as char));
         let provenance = match tab {
+            Tab::GitHub => "PUBLIC HTML · READ ONLY",
             Tab::Release | Tab::Compare | Tab::Source | Tab::Tasks => "SAMPLE · run #482",
             Tab::Page if self.state.generated.as_ref().is_some_and(|d| d.imported) => {
                 "CHAT · unverified"
@@ -146,14 +148,36 @@ impl Browser {
             if wide { 3 } else { 1 },
             u16::from(area.height >= 29),
         ));
-        if tab == Tab::Docs && !self.reader.items().is_empty() {
+        if tab == Tab::GitHub {
+            self.project(f, body);
+        } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 1–8 open a tab\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nPages, checkmarks and bookmarks last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 0–8 open a tab\nGitHub · O Organization/Repo · Enter browse · R README · F find · [ ] history · W open in system browser\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nPages, checkmarks and bookmarks last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
         let items: &[(char, &str)] = match tab {
+            Tab::GitHub if self.github.reader().items().is_empty() => {
+                &[('o', "O Repository"), ('w', "W Browser"), ('?', "? Help")]
+            }
+            Tab::GitHub if self.github.directory() => &[
+                ('o', "O Repo"),
+                ('w', "W Browser"),
+                ('f', "F Find"),
+                ('r', "R README"),
+                ('[', "[ Back"),
+                (']', "] Next"),
+                ('?', "? Help"),
+            ],
+            Tab::GitHub => &[
+                ('o', "O Repository"),
+                ('w', "W Browser"),
+                ('f', "F Find"),
+                ('[', "[ Back"),
+                (']', "] Next"),
+                ('?', "? Help"),
+            ],
             Tab::Docs => &[
                 ('d', "D Coven"),
                 ('o', "O Open"),
@@ -200,12 +224,16 @@ impl Browser {
         } else {
             let tip = if self.job.is_some() {
                 " Generating locally…  Esc cancel"
+            } else if self.github.reader().busy() {
+                " Reading GitHub…  Esc cancel"
             } else if self.reader.busy() {
                 " Reading document…  Esc cancel"
             } else {
                 ""
             };
-            if tip.is_empty() && tab == Tab::Docs {
+            if tip.is_empty() && tab == Tab::GitHub {
+                line(f, prompt, format!(" ↗ {}", self.project_url()), ink(ACCENT));
+            } else if tip.is_empty() && tab == Tab::Docs {
                 let text = self
                     .reader
                     .items()
@@ -252,6 +280,12 @@ impl Browser {
             &self.notice
         } else if active {
             " Session active · Ctrl+C Stop · F2 chat"
+        } else if tab == Tab::GitHub {
+            if w < 64 {
+                " ↑↓ Move  Enter Open  Esc Chat"
+            } else {
+                " ↑↓ Move   Enter Open   [ ] History   Esc Chat   Ctrl+D Exit"
+            }
         } else if tab == Tab::Docs {
             if w < 64 {
                 " ↑↓ Read  Enter Follow  Esc Chat"
@@ -306,7 +340,7 @@ impl Browser {
                 .map_or_else(|| "Create a page".into(), |d| d.page.title.clone()),
             Tab::Docs => "Document reader".into(),
             Tab::Sessions => format!("Daemon sessions · {} shown", self.sessions.len()),
-            Tab::Help => return,
+            Tab::GitHub | Tab::Help => return,
         };
         line(
             f,
