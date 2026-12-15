@@ -2,9 +2,12 @@
 """Bound cooperative task allocation; never delete existing work to meet a cap."""
 import argparse
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import subprocess
 import sys
 
@@ -82,6 +85,7 @@ def create(args):
         subprocess.run(['git', 'rev-parse', '--verify', start + '^{commit}'], check=True, stdout=subprocess.DEVNULL)
         check(inventory(), creating=True)
         subprocess.run(['git', 'worktree', 'add', '--no-track', '-b', args.branch, str(destination), start], check=True)
+        print(f'Retain evidence only under {EVIDENCE / str(args.issue)}. Use temporary storage for builds.')
         print(f'Created issue-{args.issue} task worktree. Enter it, then run: coven claim acquire issue-{args.issue}')
 
 
@@ -136,10 +140,78 @@ def publish(args):
         print(f'Push accepted for {branch} at {head}; verify hosted CI and protected delivery separately.')
 
 
+EVIDENCE = Path.home() / '.local/share/opencoven/evidence/coven'
+ISSUE_BYTES = 25 * 1024**2
+TOTAL_BYTES = 500 * 1024**2
+
+
+def evidence_path(issue):
+    if issue <= 0:
+        raise ValueError('issue must be a positive GitHub issue number')
+    directory = EVIDENCE / str(issue)
+    for path in (EVIDENCE, directory):
+        if path.is_symlink():
+            raise ValueError(f'refusing evidence symlink: {path}')
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if path.stat().st_mode & 0o077:
+            raise ValueError(f'evidence directory must be private: {path}')
+    return directory
+
+
+def retention_status(number):
+    try:
+        record = json.loads(subprocess.check_output(
+            ['gh', 'api', f'repos/OpenCoven/coven/issues/{number}'], timeout=20))
+        if record['number'] != int(number) or 'pull_request' in record:
+            return 'hold: unexpected issue'
+        if record['state'] != 'closed' or record['state_reason'] != 'completed':
+            return 'hold: incomplete'
+        closed = datetime.fromisoformat(record['closed_at'].replace('Z', '+00:00'))
+        if datetime.now(timezone.utc) - closed >= timedelta(days=30):
+            return 'review'
+        return 'hold: recently closed'
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, AttributeError):
+        return 'hold: unavailable'
+
+
+def evidence_inventory(review=False):
+    # Never follow links or infer deletion authority from age or size.
+    common = Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    siblings = sorted(p.name for p in common.parent.parent.iterdir()
+                      if re.fullmatch(r'coven-[0-9]+-evidence', p.name))
+    if EVIDENCE.is_symlink():
+        raise ValueError('refusing evidence root symlink')
+    entries = {}
+    total = 0
+    for path in sorted(EVIDENCE.iterdir()) if EVIDENCE.exists() else []:
+        size = 0
+        links = 0
+        pending = [path]
+        while pending:
+            item = pending.pop()
+            info = item.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(item.iterdir())
+            elif stat.S_ISREG(info.st_mode):
+                size += info.st_size
+            else:
+                links += 1
+        total += size
+        row = {'bytes': size, 'over_budget': size > ISSUE_BYTES, 'skipped_special': links}
+        if review:
+            eligible = not links and path.is_dir() and re.fullmatch(r'[1-9][0-9]*', path.name)
+            row['disposition'] = retention_status(path.name) if eligible else 'hold: inspect manually'
+        entries[path.name] = row
+    return {'legacy_siblings': siblings, 'entries': entries, 'bytes': total,
+            'over_budget': total > TOTAL_BYTES, 'issue_limit': ISSUE_BYTES, 'total_limit': TOTAL_BYTES}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('inventory')
+    commands.add_parser('evidence-path').add_argument('--issue', type=int, required=True)
+    commands.add_parser('evidence-prune').add_argument('--dry-run', action='store_true', required=True)
     commands.add_parser('check')
     allocation = commands.add_parser('create')
     allocation.add_argument('--issue', type=int, required=True)
@@ -151,7 +223,11 @@ def main():
     publication.add_argument('--reason')
     args = parser.parse_args()
     try:
-        if args.command in ('create', 'publish'):
+        if args.command == 'evidence-path':
+            print(evidence_path(args.issue))
+        elif args.command == 'evidence-prune':
+            print(json.dumps(evidence_inventory(review=True), indent=2))
+        elif args.command in ('create', 'publish'):
             if args.issue <= 0:
                 raise ValueError('issue must be a positive GitHub issue number')
             if args.command == 'create':
@@ -160,7 +236,10 @@ def main():
                 publish(args)
         else:
             counts = inventory()
-            print(json.dumps({'counts': counts, 'limits': LIMITS}, indent=2))
+            report = {'counts': counts, 'limits': LIMITS}
+            if args.command == 'inventory':
+                report['evidence'] = evidence_inventory()
+            print(json.dumps(report, indent=2))
             if args.command == 'check':
                 check(counts)
     except (ValueError, subprocess.CalledProcessError, OSError) as error:

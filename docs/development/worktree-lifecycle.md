@@ -10,6 +10,23 @@ Run `python3 scripts/task-worktree.py inventory` at session start and after deli
 
 The inventory also reports `stray remote refs`: remote-tracking refs under `refs/remotes/<namespace>/` whose namespace is neither `origin` nor a configured remote, meaning one with a `remote.<name>.url`. Their limit is 0. A default fetch or prune of a configured remote does not reconcile them, so they accumulate unseen and crowd every branch picker. A custom refspec that maps a configured remote into another namespace still produces stray refs. A configured non-origin remote such as `upstream` is not stray, and its refs do not count toward the origin budget. `check` and `create` refuse while any stray ref exists; existing work and `publish` are unaffected.
 
+## Local issue evidence
+
+Use the same private issue directory from every worktree. Keep each attempt in a fresh subdirectory to protect earlier results. Never create sibling `coven-<N>-evidence` directories.
+
+```sh
+evidence=$(python3 scripts/task-worktree.py evidence-path --issue 42) || exit 1
+attempt=$(mktemp -d "$evidence/attempt.XXXXXXXX") || exit 1
+python3 scripts/task-worktree.py inventory
+python3 scripts/task-worktree.py evidence-prune --dry-run
+```
+
+Inventory reports legacy sibling names alongside the main checkout and logical file bytes under `~/.local/share/opencoven/evidence/coven/`. Review usage above 25 MiB per issue or 500 MiB total. These soft limits never block allocation. Links and special files are skipped and reported.
+
+Keep first failures, reproduction steps and patches, exact revisions, summaries, hashes and unique recovery material. Use temporary storage for builds and scratch clones. After verified delivery, remove your reproducible binaries and disposable scratch data once you have checked for unique work, active use and outstanding acceptance requirements. Record the disposition and any remaining owner or blocker on the issue without publishing private paths.
+
+After merge, rerun inventory and the dry run. The latter reads GitHub issue state through `gh api` and flags completed issues for review 30 days after closure. It never deletes anything. Check current ownership, claims, processes, linked work, acceptance and recovery needs before pruning. Preserve unresolved or unique evidence regardless of age or size. Hold anything with uncertain status for owner review.
+
 ## Allocate
 
 Inspect open PRs and `coven claim status`, fetch current main, then allocate through the shared helper:
