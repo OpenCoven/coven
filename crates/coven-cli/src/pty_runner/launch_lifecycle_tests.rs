@@ -217,6 +217,16 @@ fn pty_probe(root: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn detached_pty_drains_short_lived_child_before_reporting_exit() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    for _ in 0..16 {
+        pty_probe(root.path())?;
+    }
+    Ok(())
+}
+
 fn plain_probe(sealed: bool) -> anyhow::Result<()> {
     let (program, args) = probe_command();
     let mut cmd = if sealed {
@@ -257,6 +267,8 @@ fn sustained_launch_qualification() -> anyhow::Result<()> {
         .arg(root)
         .status()?
         .success());
+    // Separate the first CSV record from libtest's test-name prefix.
+    println!();
     let mut baseline = 0;
     for i in 0..105 {
         let mut cases = [

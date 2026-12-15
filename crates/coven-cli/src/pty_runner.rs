@@ -5749,6 +5749,9 @@ fn spawn_detached_with_observer_and_timeout(
     let mut child = slave
         .spawn_command(command.to_command_builder())
         .with_context(|| format!("failed to spawn harness `{}`", command.program()))?;
+    // Darwin can discard unread output on the last slave close before
+    // the reader is scheduled. Keep our endpoint in the concurrent waiter.
+    #[cfg(not(target_os = "macos"))]
     drop(slave);
 
     let mut reader = master
@@ -5807,6 +5810,10 @@ fn spawn_detached_with_observer_and_timeout(
         child_exit_state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok();
+        // Release the slave before publishing exit so the reader can see
+        // EOF. Waiting for the reader first would deadlock the two threads.
+        #[cfg(target_os = "macos")]
+        drop(slave);
         drop(_master);
         let _ = child_exit_tx.send(result);
     });
