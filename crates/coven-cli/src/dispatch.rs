@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS dispatch_reservations (
     familiar_id TEXT NOT NULL,
     permission TEXT NOT NULL,
     project_root TEXT NOT NULL,
+    root_identity TEXT,
     reserved_at TEXT NOT NULL,
     released_at TEXT
 );
@@ -130,20 +131,34 @@ pub(crate) fn invalid_request(message: &str) -> Result<ApiResponse> {
     api_error(400, "invalid_request", message, None)
 }
 
-fn permission_unsupported(harness: &str, permission: &str) -> Result<ApiResponse> {
+fn permission_unsupported(
+    harness: &str,
+    permission: &str,
+    launch_mode: &str,
+) -> Result<ApiResponse> {
     api_error(
         400,
         "dispatch_permission_unsupported",
-        "The harness cannot enforce the requested permission. Nothing was reserved or started.",
-        Some(json!({ "harness": harness, "permission": permission })),
+        "The harness cannot enforce the requested permission in this launch mode. Nothing was reserved or started.",
+        Some(json!({ "harness": harness, "permission": permission, "launchMode": launch_mode })),
     )
 }
+
+/// Joins a reservation to the session it was written with. A session row
+/// carries its dispatch's timestamp, so a later row that reuses the id of a
+/// deleted dispatched session (ids are caller-chosen on external
+/// registration) inherits neither the hold nor the attribution.
+const OWN_SESSION_JOIN: &str =
+    "JOIN sessions s ON s.id = r.session_id AND s.created_at = r.reserved_at";
 
 /// The dispatch attribution of `session_id`, if a dispatch launched it.
 pub(crate) fn attribution(conn: &Connection, session_id: &str) -> Result<Option<Attribution>> {
     conn.query_row(
-        "SELECT request_id, caller_familiar_id, permission, reserved_at, released_at
-         FROM dispatch_reservations WHERE session_id = ?1",
+        &format!(
+            "SELECT r.request_id, r.caller_familiar_id, r.permission, r.reserved_at, r.released_at
+             FROM dispatch_reservations r {OWN_SESSION_JOIN}
+             WHERE r.session_id = ?1"
+        ),
         params![session_id],
         |row| {
             Ok(Attribution {
@@ -167,12 +182,22 @@ struct DirId {
     file: u128,
 }
 
+impl DirId {
+    /// The form stored with a reservation, so a held directory is still
+    /// recognized after it is renamed.
+    fn encode(self) -> String {
+        format!("{:x}:{:x}", self.volume, self.file)
+    }
+}
+
 #[cfg(unix)]
 fn dir_id(path: &Path) -> Option<DirId> {
     use std::os::unix::fs::MetadataExt;
 
     let metadata = std::fs::metadata(path).ok()?;
-    metadata.is_dir().then(|| DirId {
+    // Inode 0 is what a filesystem without stable inodes reports; it
+    // identifies nothing.
+    (metadata.is_dir() && metadata.ino() != 0).then(|| DirId {
         volume: metadata.dev(),
         file: u128::from(metadata.ino()),
     })
@@ -251,6 +276,11 @@ impl RootKey {
     /// the other. Paths are compared first; identities then catch a second
     /// spelling of the same directory or of a containing one.
     fn conflicts_with(&self, other: &Path) -> bool {
+        // A launch path stores a canonical root, but an externally
+        // registered session stores the path as it was given, which may be
+        // a link into another directory.
+        let resolved = crate::project::canonical_project_root(other).ok();
+        let other = resolved.as_deref().unwrap_or(other);
         if other == self.canonical
             || self.canonical.starts_with(other)
             || other.starts_with(&self.canonical)
@@ -263,6 +293,14 @@ impl RootKey {
         self.id
             .is_some_and(|id| identity_chain(other).contains(&id))
     }
+
+    /// Whether this root conflicts with a held one. The identity recorded at
+    /// reservation time still finds the held directory, and anything inside
+    /// it, after the directory has been renamed.
+    fn conflicts_with_hold(&self, held_root: &Path, held_identity: Option<&str>) -> bool {
+        self.conflicts_with(held_root)
+            || held_identity.is_some_and(|held| self.chain.iter().any(|id| id.encode() == held))
+    }
 }
 
 /// The session holding a root that conflicts with a new dispatch.
@@ -271,28 +309,43 @@ struct Holder {
     request_id: Option<String>,
 }
 
-fn conflicting_holder(conn: &Connection, root: &RootKey) -> Result<Option<Holder>> {
+/// A root a dispatched session holds now.
+struct Hold {
+    session_id: String,
+    request_id: String,
+    project_root: String,
+    identity: Option<String>,
+}
+
+/// Every hold in force, oldest first, leaving out `except`'s own.
+fn active_holds(conn: &Connection, except: Option<&str>) -> Result<Vec<Hold>> {
     let mut holds = conn.prepare(&format!(
-        "SELECT r.session_id, r.request_id, r.project_root
-         FROM dispatch_reservations r
-         JOIN sessions s ON s.id = r.session_id
+        "SELECT r.session_id, r.request_id, r.project_root, r.root_identity
+         FROM dispatch_reservations r {OWN_SESSION_JOIN}
          WHERE r.released_at IS NULL AND s.status IN ({ACTIVE_DISPATCH_STATUSES})
+           AND (?1 IS NULL OR r.session_id <> ?1)
          ORDER BY r.reserved_at, r.session_id"
     ))?;
     let holds = holds
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+        .query_map(params![except], |row| {
+            Ok(Hold {
+                session_id: row.get(0)?,
+                request_id: row.get(1)?,
+                project_root: row.get(2)?,
+                identity: row.get(3)?,
+            })
         })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (session_id, request_id, project_root) in holds {
-        if root.conflicts_with(Path::new(&project_root)) {
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("failed to read dispatch reservations")?;
+    Ok(holds)
+}
+
+fn conflicting_holder(conn: &Connection, root: &RootKey) -> Result<Option<Holder>> {
+    for hold in active_holds(conn, None)? {
+        if root.conflicts_with_hold(Path::new(&hold.project_root), hold.identity.as_deref()) {
             return Ok(Some(Holder {
-                session_id,
-                request_id: Some(request_id),
+                session_id: hold.session_id,
+                request_id: Some(hold.request_id),
             }));
         }
     }
@@ -362,35 +415,21 @@ pub(crate) fn ensure_root_unreserved(
     if !matches!(record.status.as_str(), "created" | "running") {
         return Ok(());
     }
-    let mut holds = conn.prepare(&format!(
-        "SELECT r.session_id, r.request_id, r.project_root
-         FROM dispatch_reservations r
-         JOIN sessions s ON s.id = r.session_id
-         WHERE r.released_at IS NULL AND s.status IN ({ACTIVE_DISPATCH_STATUSES})
-           AND r.session_id <> ?1
-         ORDER BY r.reserved_at, r.session_id"
-    ))?;
-    let holds = holds
-        .query_map(params![record.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let holds = active_holds(conn, Some(&record.id))?;
     if holds.is_empty() {
         return Ok(());
     }
     // Launch paths store a canonical root already; canonicalizing again
     // covers the ones that store the path as it was given.
     let given = Path::new(&record.project_root);
-    let root = RootKey::new(std::fs::canonicalize(given).unwrap_or_else(|_| given.to_path_buf()));
-    for (session_id, request_id, project_root) in holds {
-        if root.conflicts_with(Path::new(&project_root)) {
+    let root = RootKey::new(
+        crate::project::canonical_project_root(given).unwrap_or_else(|_| given.to_path_buf()),
+    );
+    for hold in holds {
+        if root.conflicts_with_hold(Path::new(&hold.project_root), hold.identity.as_deref()) {
             return Err(RootReserved {
-                session_id,
-                request_id,
+                session_id: hold.session_id,
+                request_id: hold.request_id,
             }
             .into());
         }
@@ -599,9 +638,47 @@ pub(crate) fn launch(
     let Some(launch_mode) = parse_launch_mode(&request.launch_mode) else {
         return invalid_request("launchMode must be `interactive`, `nonInteractive`, or `stream`.");
     };
+    // An unknown mode, and read-only for an interactive launch, are decided
+    // by the request alone, so they are refused before the store is opened.
+    let unsupported =
+        || permission_unsupported(&request.harness, &request.permission, &request.launch_mode);
     let Some(permission) = parse_permission(&request.permission) else {
-        return permission_unsupported(&request.harness, &request.permission);
+        return unsupported();
     };
+    // An interactive session's own input can leave the harness's read-only
+    // mode (approve a plan, switch modes, grant an escalation), so the
+    // daemon cannot hold it there.
+    if permission == Permission::ReadOnly && launch_mode == HarnessLaunchMode::Interactive {
+        return unsupported();
+    }
+    // The digest covers the request's members as sent, in a fixed order,
+    // so a retry is recognized whatever has happened to its root, familiars
+    // or harness since.
+    let digest = sha256_hex(
+        serde_json::to_string(&(
+            &request.request_id,
+            &request.caller_familiar_id,
+            &request.familiar_id,
+            &request.project_root,
+            &request.permission,
+            &request.harness,
+            &request.launch_mode,
+            &request.model,
+            &request.prompt,
+            &request.title,
+        ))
+        .context("failed to serialize dispatch request digest")?
+        .as_bytes(),
+    );
+    let mut conn = store::open_store(&crate::api::store_path(coven_home))?;
+    // Answer a repeated request before anything about the present is
+    // checked, and before the maintenance gate: a caller asking whether its
+    // launch happened is owed that answer after the worktree is gone and
+    // during maintenance too.
+    if let Some(response) = replay_response(&conn, &request.request_id, &digest)? {
+        return Ok(response);
+    }
+
     // A configured harness is required before its sandbox mapping can be
     // read; an unknown one keeps the ordinary launch's `invalid_request`.
     let spec = match session_launch::validate_harness(
@@ -612,7 +689,7 @@ pub(crate) fn launch(
         Err(error) => return invalid_request(&error.to_string()),
     };
     if spec.sandbox_args(permission).is_empty() {
-        return permission_unsupported(&request.harness, &request.permission);
+        return unsupported();
     }
     let paths = match session_launch::resolve_launch_paths(Path::new(&request.project_root), None) {
         Ok(paths) => paths,
@@ -633,32 +710,6 @@ pub(crate) fn launch(
     };
     if caller == familiar {
         return invalid_request("callerFamiliarId and familiarId must name different familiars.");
-    }
-    // The digest covers what was admitted, in a fixed order, so a retried
-    // request is recognized by content rather than by its byte spelling.
-    let digest = sha256_hex(
-        serde_json::to_string(&(
-            &request.request_id,
-            &caller,
-            &familiar,
-            &project_root,
-            permission.as_str(),
-            &request.harness,
-            &request.launch_mode,
-            model,
-            &request.prompt,
-            title,
-        ))
-        .context("failed to serialize dispatch request digest")?
-        .as_bytes(),
-    );
-
-    let mut conn = store::open_store(&crate::api::store_path(coven_home))?;
-    // Answer a repeated request before taking the maintenance gate: a caller
-    // asking whether its launch happened is owed that answer during
-    // maintenance too.
-    if let Some(response) = replay_response(&conn, &request.request_id, &digest)? {
-        return Ok(response);
     }
 
     let launch = SessionLaunch {
@@ -717,8 +768,8 @@ pub(crate) fn launch(
         tx.execute(
             "INSERT INTO dispatch_reservations (
                 session_id, request_id, request_digest, caller_familiar_id, familiar_id,
-                permission, project_root, reserved_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                permission, project_root, root_identity, reserved_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 record.id,
                 dispatch.request_id,
@@ -727,6 +778,7 @@ pub(crate) fn launch(
                 familiar,
                 dispatch.permission,
                 record.project_root,
+                root.id.map(DirId::encode),
                 dispatch.reserved_at,
             ],
         )
@@ -799,7 +851,7 @@ pub(crate) fn release(conn: &Connection, session_id: &str, now: &str) -> Result<
         .query_row(
             "SELECT s.status, r.released_at
              FROM dispatch_reservations r
-             JOIN sessions s ON s.id = r.session_id
+             JOIN sessions s ON s.id = r.session_id AND s.created_at = r.reserved_at
              WHERE r.session_id = ?1",
             params![session_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -959,12 +1011,12 @@ description = "Builds."
                 "UPDATE sessions SET status = ?2 WHERE id = ?1",
                 params![session_id, status],
             )?;
-            assert_eq!(changed, 1, "session {session_id} exists");
+            assert_eq!(changed, 1, "the session exists");
             Ok(())
         }
 
-        fn insert_ordinary_session(&self, id: &str, root: &str, status: &str) -> Result<()> {
-            let record = session_launch::new_session_record(session_launch::NewSessionParams {
+        fn record(&self, id: &str, root: &str, status: &str) -> store::SessionRecord {
+            session_launch::new_session_record(session_launch::NewSessionParams {
                 id: id.to_owned(),
                 project_root: root.to_owned(),
                 harness: "codex".to_owned(),
@@ -976,8 +1028,11 @@ description = "Builds."
                 execution_binding: None,
                 labels: Vec::new(),
                 visibility: None,
-            });
-            store::insert_session(&self.conn()?, &record)
+            })
+        }
+
+        fn insert_ordinary_session(&self, id: &str, root: &str, status: &str) -> Result<()> {
+            store::insert_session(&self.conn()?, &self.record(id, root, status))
         }
 
         /// `POST /api/v1/sessions`, the ordinary daemon launch, with a
@@ -1192,7 +1247,7 @@ description = "Builds."
         assert_eq!(error_code(&response), "dispatch_permission_unsupported");
         assert_eq!(
             body(&response)["error"]["details"],
-            json!({ "harness": "codex", "permission": "write" })
+            json!({ "harness": "codex", "permission": "write", "launchMode": "nonInteractive" })
         );
         assert!(launches.is_empty());
         assert!(!crate::api::store_path(&fixture.home()).exists());
@@ -1403,8 +1458,7 @@ description = "Builds."
         assert_eq!(first.status, 201, "{}", first.body);
         assert_eq!(launches.len(), 1);
 
-        // Member order and spelling of the root do not make it a different
-        // request.
+        // Member order does not make it a different request.
         let mut reordered = serde_json::Map::new();
         for (key, value) in request.as_object().expect("object").iter().rev() {
             reordered.insert(key.clone(), value.clone());
@@ -1523,9 +1577,10 @@ description = "Builds."
     }
 
     #[test]
-    fn every_session_insert_is_checked_whichever_path_makes_it() -> Result<()> {
+    fn the_store_refuses_an_active_session_row_in_a_held_root() -> Result<()> {
         // `coven run`, patch sessions and automation runs insert their row
-        // through the store directly rather than through an API route.
+        // with this store function rather than through an API route. This
+        // proves the function they share, not each of those entry points.
         let fixture = Fixture::new()?;
         let root = fixture.root("repo")?;
         let root_text = root.to_string_lossy().into_owned();
@@ -1830,5 +1885,213 @@ description = "Builds."
             .find(|command| command.get_name() == "dispatch")
             .expect("dispatch command");
         assert!(dispatch.is_hide_set());
+    }
+
+    #[test]
+    fn read_only_is_refused_for_a_launch_whose_own_input_could_leave_it() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let mut request = fixture.request("req-1", &root);
+        request["launchMode"] = json!("interactive");
+
+        let (refused, launches) = fixture.send(&request)?;
+        assert_eq!(refused.status, 400, "{}", refused.body);
+        assert_eq!(error_code(&refused), "dispatch_permission_unsupported");
+        assert_eq!(
+            body(&refused)["error"]["details"],
+            json!({ "harness": "codex", "permission": "read-only", "launchMode": "interactive" })
+        );
+        assert!(launches.is_empty());
+        assert_eq!(fixture.session_count()?, 0);
+
+        // Full access has nothing to escalate to, so it may be interactive.
+        request["permission"] = json!("full");
+        let (admitted, _) = fixture.send(&request)?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retry_is_answered_after_its_root_is_gone() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("worktree")?;
+        let request = fixture.request("req-1", &root);
+        let (first, _) = fixture.send(&request)?;
+        fixture.set_status(&session_id(&first), "completed")?;
+        std::fs::remove_dir_all(&root)?;
+
+        let (replay, launches) = fixture.send(&request)?;
+        assert_eq!(replay.status, 200, "{}", replay.body);
+        assert_eq!(session_id(&replay), session_id(&first));
+        assert!(launches.is_empty());
+
+        // A new request for the missing root is still an invalid one.
+        let (invalid, _) = fixture.send(&fixture.request("req-2", &root))?;
+        assert_eq!(invalid.status, 400, "{}", invalid.body);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_or_above_a_held_root_conflicts_however_it_was_stored() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("workspace/repo")?;
+        fixture.root("workspace/repo/packages/app")?;
+        let links = fixture.root("links")?;
+        let into = links.join("into");
+        let above = links.join("above");
+        std::os::unix::fs::symlink(root.join("packages/app"), &into)?;
+        std::os::unix::fs::symlink(root.parent().expect("workspace"), &above)?;
+
+        // An externally registered session stores its root as given. A
+        // dispatch into the directory that link leads into, or out of, must
+        // still see it.
+        for (index, link) in [&into, &above].into_iter().enumerate() {
+            let id = format!("external-{index}");
+            let registered = fixture.register_external(&id, link)?;
+            assert_eq!(registered.status, 201, "{}", registered.body);
+            let stored = store::get_session(&fixture.conn()?, &id)?.expect("external session");
+            assert_eq!(Path::new(&stored.project_root), link.as_path());
+
+            let (refused, _) = fixture.send(&fixture.request(&format!("req-{index}"), &root))?;
+            assert_eq!(refused.status, 409, "{}", refused.body);
+            assert_eq!(
+                body(&refused)["error"]["details"],
+                json!({ "sessionId": id })
+            );
+            fixture.set_status(&id, "completed")?;
+        }
+
+        // And the other way round: with the root held, a launch named by
+        // either link is refused.
+        let (held, _) = fixture.send(&fixture.request("req-held", &root))?;
+        let holder = session_id(&held);
+        for (index, link) in [&into, &above].into_iter().enumerate() {
+            fixture.assert_reserved(&fixture.post_session(link)?, &holder, "req-held");
+            fixture.assert_reserved(
+                &fixture.register_external(&format!("later-{index}"), link)?,
+                &holder,
+                "req-held",
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_root_is_still_held_after_it_is_renamed() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        fixture.root("repo/packages/app")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+
+        let moved = fixture.temp.path().join("moved");
+        std::fs::rename(&root, &moved)?;
+
+        // The session's process is still working in that directory. Its old
+        // path names nothing now, so only the recorded identity finds it.
+        fixture.assert_reserved(&fixture.post_session(&moved)?, &holder, "req-1");
+        fixture.assert_reserved(
+            &fixture.post_session(&moved.join("packages/app"))?,
+            &holder,
+            "req-1",
+        );
+        let (refused, _) = fixture.send(&fixture.request("req-2", &moved))?;
+        fixture.assert_reserved(&refused, &holder, "req-1");
+        Ok(())
+    }
+
+    #[test]
+    fn a_reused_session_id_inherits_no_hold_and_no_attribution() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let other = fixture.root("other")?;
+        let request = fixture.request("req-1", &root);
+        let (first, _) = fixture.send(&request)?;
+        let id = session_id(&first);
+        fixture.set_status(&id, "completed")?;
+        store::sacrifice_session(&fixture.conn()?, &id)?;
+
+        // External registration lets the caller choose the id.
+        let registered = fixture.register_external(&id, &other)?;
+        assert_eq!(registered.status, 201, "{}", registered.body);
+        let read = crate::api::handle_request(
+            "GET",
+            &format!("/api/v1/sessions/{id}"),
+            &fixture.home(),
+            None,
+        )?;
+        assert_eq!(body(&read)["status"], "running");
+        assert!(body(&read).get("dispatch").is_none(), "{}", read.body);
+
+        // The old reservation does not come back to life on the old root.
+        let (admitted, _) = fixture.send(&fixture.request("req-2", &root))?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        assert!(release(&fixture.conn()?, &id, "2026-12-15T12:00:00Z").is_err());
+        // The original request still cannot launch twice.
+        let (gone, launches) = fixture.send(&request)?;
+        assert_eq!(error_code(&gone), "dispatch_request_conflict");
+        assert!(launches.is_empty());
+        Ok(())
+    }
+
+    /// Admission is decided under the store's write lock. A launch that
+    /// arrives while another admission is uncommitted waits for it and then
+    /// sees it. A check made outside the lock would read nothing, wait only
+    /// for its own write, and admit both.
+    #[test]
+    fn a_launch_waits_for_an_admission_in_progress_and_then_sees_it() -> Result<()> {
+        // A dispatch is being admitted; an ordinary launch arrives.
+        let fixture = std::sync::Arc::new(Fixture::new()?);
+        let root = fixture.root("repo")?;
+        let root_text = root.to_string_lossy().into_owned();
+        let conn = fixture.conn()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let held = fixture.record("held", &root_text, "running");
+        store::insert_session(&tx, &held)?;
+        tx.execute(
+            "INSERT INTO dispatch_reservations (
+                session_id, request_id, request_digest, caller_familiar_id, familiar_id,
+                permission, project_root, reserved_at
+             ) VALUES ('held', 'req-held', 'digest', 'nova', 'cody', 'read-only', ?1, ?2)",
+            params![root_text, held.created_at],
+        )?;
+        let waiting = {
+            let (fixture, root) = (fixture.clone(), root.clone());
+            std::thread::spawn(move || fixture.post_session(&root))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tx.commit()?;
+        let refused = waiting.join().expect("launch thread")?;
+        fixture.assert_reserved(&refused, "held", "req-held");
+
+        // An ordinary launch is being admitted; a dispatch arrives.
+        let fixture = std::sync::Arc::new(Fixture::new()?);
+        let root = fixture.root("repo")?;
+        let root_text = root.to_string_lossy().into_owned();
+        let conn = fixture.conn()?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        store::insert_session(&tx, &fixture.record("ordinary", &root_text, "running"))?;
+        let waiting = {
+            let (fixture, root) = (fixture.clone(), root.clone());
+            std::thread::spawn(move || {
+                fixture
+                    .send(&fixture.request("req-1", &root))
+                    .map(|(response, launches)| (response, launches.len()))
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tx.commit()?;
+        let (refused, launched) = waiting.join().expect("dispatch thread")?;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        assert_eq!(
+            body(&refused)["error"]["details"],
+            json!({ "sessionId": "ordinary" })
+        );
+        assert_eq!(launched, 0);
+        Ok(())
     }
 }

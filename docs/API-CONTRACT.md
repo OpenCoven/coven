@@ -476,7 +476,7 @@ API errors use the following stable envelope. Clients must branch on `error.code
 | `main_session_not_found` | 404 | No main-session pointer exists for the requested scope; send a first turn with `projectRoot`. |
 | `main_session_mismatch` | 409 | A turn named a `harness`, `familiarId`, or `projectRoot` that differs from the existing pointer. `details.fields` lists them; reset to change them. |
 | `main_session_project_root_missing` | 409 | The pointer predates project roots and cannot relaunch; reset it with `projectRoot`. |
-| `dispatch_permission_unsupported` | 400 | A dispatch named an unknown permission, or one its harness cannot enforce. `details.harness` and `details.permission` echo the request. Nothing was reserved or started. |
+| `dispatch_permission_unsupported` | 400 | A dispatch named an unknown permission, one its harness cannot enforce, or `read-only` for an interactive launch. `details.harness`, `details.permission` and `details.launchMode` echo the request. Nothing was reserved or started. |
 | `project_root_reserved` | 409 | The canonical project root conflicts with a root a dispatch holds, or, for a dispatch, with any active session. `details.sessionId` names the holder; `details.requestId` is present when the holder was dispatched. Returned by the dispatch route and by every route that starts a session. Nothing was reserved or started. |
 | `dispatch_request_conflict` | 409 | A dispatch reused a `requestId` with a different request, or its original session no longer exists. `details.requestId` echoes it. Nothing is launched. |
 
@@ -1684,10 +1684,17 @@ The daemon builds the harness's sandbox arguments from the adapter's declared
 mapping. Nothing in the request reaches them, and the
 `COVEN_CLAUDE_BYPASS_PERMISSIONS` opt-in adds no second permission flag to a
 dispatched launch. A mode is supported only for an adapter that declares a
-mapping for it: the bundled `codex`, `claude`, `coven-code` and `copilot` do. An
-unknown mode, or a harness that cannot apply it, returns
-`400 dispatch_permission_unsupported` with `details.harness` and
-`details.permission`. The launch is never run unrestricted instead.
+mapping for it: the bundled `codex`, `claude`, `coven-code` and `copilot` do.
+
+`read-only` is refused for `launchMode: "interactive"`. An interactive
+session's own input can leave the harness's read-only mode (approve a plan,
+switch modes, grant an escalation), so the daemon could not hold it there.
+`nonInteractive` and `stream` launches take `read-only`; `full` takes any mode.
+
+An unknown mode, a harness that cannot apply it, or a launch mode it cannot be
+held in returns `400 dispatch_permission_unsupported` with `details.harness`,
+`details.permission` and `details.launchMode`. The launch is never run
+unrestricted instead.
 
 `read-only` is the harness's own read-only mode, the same one
 `coven run --permission read-only` selects (Claude plan mode, the Codex
@@ -1699,8 +1706,11 @@ it is not OS-verified containment.
 Two roots conflict when they are the same directory or one contains the other.
 Canonical paths are compared first. Directory identity (device and inode on
 Unix, volume serial and file id on Windows) then catches a second spelling of
-the same directory or of a containing one. Sibling directories do not conflict,
-including sibling git worktrees of one checkout.
+the same directory or of a containing one. A session whose root was stored as
+it was given, as external registration does, is resolved before it is compared,
+so a link into or above a root counts. A reservation also records its root's
+identity, so a held directory that is renamed is still held. Sibling
+directories do not conflict, including sibling git worktrees of one checkout.
 
 A dispatch is refused with `409 project_root_reserved` when its root conflicts
 with:
@@ -1725,10 +1735,13 @@ While a dispatch holds a root, every other way of starting a session there is
 refused. `POST /api/v1/sessions`, `POST /api/v1/adopted-sessions`,
 `POST /api/v1/sessions/external` and `POST /api/v1/main-session/turn` return
 `409 project_root_reserved` with the same details and record nothing; a refused
-adopted launch leaves its adoption key unused. `coven run`, patch sessions and
-automation runs fail with the same message and start nothing. The check runs
-where the session row is inserted, in the same transaction, so a launch path
-cannot skip it. With no active reservation it is one read and these paths
+adopted launch leaves its adoption key unused.
+`POST /api/v1/adoption-resolution/adopted-sessions` returns the same status and
+code with no details, as that route does for every refusal. `coven run` and
+patch sessions fail with a message naming the holder and start nothing. An
+automation occurrence is settled as failed before launch, with the reason in
+the scheduler's report. The check runs where the session row is inserted, in
+the same transaction, so a launch path cannot skip it. With no active reservation it is one read and these paths
 behave exactly as before; sessions that were not dispatched still never hold a
 root against each other.
 
@@ -1770,9 +1783,12 @@ already settled reports that it no longer holds its root.
 | `423` | `maintenance_locked`, `maintenance_state_invalid` or `maintenance_gate_unavailable` | As for an ordinary launch. |
 | `500` | `launch_failed` | The session row is marked `failed`, which releases the root. `details.sessionId` names it. |
 
-A request is recognized as the same by its admitted content: `requestId`, both
-familiars, the canonical root, the permission, harness, launch mode, model,
-prompt and title. Member order and the spelling of the root do not matter.
+A request is recognized as the same by its members as sent: `requestId`, both
+familiars, the root, the permission, harness, launch mode, model, prompt and
+title. Member order does not matter. A repeated request is answered before
+anything about the present is checked, so a retry still returns its session
+after the root, a familiar or the harness has been removed. The same
+`requestId` with a different spelling of the root is a different request.
 
 A dispatched session's record carries one extra member, on this route and on
 `GET /api/v1/sessions/:id`:
@@ -1790,6 +1806,10 @@ A dispatched session's record carries one extra member, on this route and on
 
 `dispatch.releasedAt` is present only after the owner released the root of an
 orphaned session.
+
+The attribution belongs to the session the dispatch created. A later session
+that reuses the id of a deleted dispatched session, which external registration
+allows, has no `dispatch` member and holds nothing.
 
 A session that was not dispatched has no `dispatch` member, and its record is
 byte-for-byte what it was before this route existed.

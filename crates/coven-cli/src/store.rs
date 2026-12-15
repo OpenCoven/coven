@@ -2205,8 +2205,11 @@ pub fn get_scheduler_loop_state(
 }
 
 /// Runs `insert` for `record` unless a dispatch holds its project root
-/// (#2095). The check and the insert share one write transaction: the
-/// caller's when there is one, otherwise an `IMMEDIATE` one opened here.
+/// (#2095). The check and the insert share one transaction: the caller's
+/// when there is one, otherwise an `IMMEDIATE` one opened here. Every caller
+/// that brings its own opens it `IMMEDIATE`; a deferred one would stay
+/// correct, because SQLite refuses to upgrade a read that another writer has
+/// since overtaken, but it would fail instead of waiting.
 /// `Existing::Kept` is the idempotent insert, which leaves a row that is
 /// already there alone and so has nothing to refuse.
 fn admit_session<T>(

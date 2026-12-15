@@ -509,6 +509,43 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_enforced_read_only_launch_gets_the_read_only_policy_file() {
+        // A dispatch carries its permission as a launch policy rather than
+        // as the `permission` option (#2095). It must select the same file.
+        let home = tempfile::tempdir().unwrap();
+        let file = |policy: &crate::harness::LaunchPolicy| {
+            super::additions(
+                Target::Claude,
+                home.path(),
+                None,
+                HarnessLaunchOptions {
+                    launch_policy: Some(policy),
+                    ..HarnessLaunchOptions::default()
+                },
+            )
+            .unwrap()
+            .args[3]
+                .clone()
+        };
+        let directory = home.path().join("policy");
+        assert_eq!(
+            file(&crate::harness::LaunchPolicy::EnforcedPermission(
+                Permission::ReadOnly
+            )),
+            directory
+                .join("claude-settings-read-only.json")
+                .to_str()
+                .unwrap()
+        );
+        assert_eq!(
+            file(&crate::harness::LaunchPolicy::EnforcedPermission(
+                Permission::Full
+            )),
+            directory.join("claude-settings.json").to_str().unwrap()
+        );
+    }
+
+    #[test]
     fn the_operators_mcp_servers_are_named_only_when_the_config_defines_some() {
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join(".claude.json");
