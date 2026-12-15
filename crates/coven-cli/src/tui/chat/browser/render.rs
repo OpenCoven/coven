@@ -131,7 +131,25 @@ impl Browser {
         let mut rest = top;
         rest.x += 10;
         rest.width -= 10;
-        self.buttons(f, rest, &refs, Some((b'0' + tab.index() as u8) as char));
+        if w < 45 {
+            for i in 0..TABS.len() {
+                let r = Rect::new(rest.x + i as u16 * 2, rest.y, 2, 1);
+                line(
+                    f,
+                    r,
+                    i.to_string(),
+                    if i == tab.index() {
+                        selected()
+                    } else {
+                        ink(DIM)
+                    },
+                );
+                self.hits
+                    .push((r, Hit::Key(K::Char((b'0' + i as u8) as char))));
+            }
+        } else {
+            self.buttons(f, rest, &refs, Some((b'0' + tab.index() as u8) as char));
+        }
         let provenance = match tab {
             Tab::GitHub => "PUBLIC HTML · READ ONLY",
             Tab::Release | Tab::Compare | Tab::Source | Tab::Tasks => "SAMPLE · run #482",
@@ -329,7 +347,7 @@ impl Browser {
             " Session active · Ctrl+C Stop · F2 chat"
         } else if tab == Tab::GitHub {
             if w < 64 {
-                " ↑↓ Move  Enter Open  Esc Chat"
+                " ↑↓ Move  ⌫ Up  ? Help  Esc Chat"
             } else {
                 " ↑↓ Move   Enter Open   ⌫ Parent   [ ] History   ← Files   Esc Chat   ? Help"
             }
@@ -396,6 +414,18 @@ impl Browser {
             ink(TEXT).add_modifier(Modifier::BOLD),
         );
         let mut offset = if body.height >= 22 { 2 } else { 1 };
+        if let Some(source) = self.source().filter(|_| tab == Tab::Page) {
+            let path = source.excerpt.url.trim_start_matches("https://github.com/");
+            let r = row(body, 1);
+            line(
+                f,
+                r,
+                format!(" ↗ {}", project::short(path, body.width as usize - 4)),
+                ink(ACCENT),
+            );
+            self.hits.push((r, Hit::Key(K::Char('s'))));
+            offset = if body.height >= 16 { 3 } else { 2 };
+        }
         if tab == Tab::Release && self.state.chart && body.height >= 12 {
             let h = if body.height >= 20 { 6 } else { 3 };
             let r = Rect::new(body.x, body.y + offset, body.width, h);
@@ -480,13 +510,9 @@ impl Browser {
             Tab::Page if self.source().is_some() => {
                 let source = self.source().unwrap();
                 format!(
-                    "S Source · {} · {} · {}",
+                    "S Source · {} · {}",
                     source.purpose.label(),
-                    source.excerpt.label,
-                    project::short(
-                        source.excerpt.url.trim_start_matches("https://github.com/"),
-                        body.width.saturating_sub(42) as usize
-                    )
+                    source.excerpt.label
                 )
             }
             Tab::Page => "Unverified · Space toggles tasks".into(),

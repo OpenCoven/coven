@@ -59,7 +59,10 @@ impl Browser {
         self.anchor = None;
         let restore = self.project_view.restore.take();
         if self.github.failed() {
-            self.notice = format!("{} · T retry · W browser", result.unwrap_err());
+            self.notice = format!(
+                "{} · T retry · W browser",
+                result.err().unwrap_or("Unavailable")
+            );
             return;
         }
         self.project_view.tree = None;
@@ -183,6 +186,21 @@ impl Browser {
         }
     }
     pub(super) fn project_key(&mut self, key: K) -> bool {
+        if self.github.failed()
+            && !matches!(
+                key,
+                K::Char('w' | 't' | 'o' | '[' | ']' | 'b' | '0'..='8' | '?' | 'q')
+                    | K::Enter
+                    | K::Backspace
+                    | K::Esc
+                    | K::F(2)
+                    | K::Tab
+                    | K::BackTab
+            )
+        {
+            self.notice = "T retry · W browser · Esc return".into();
+            return true;
+        }
         match key {
             K::Char('x') => self.select_source(),
             K::Char('a')

@@ -183,7 +183,12 @@ impl Browser {
                 }
             )
         } else {
-            format!("  {} files  ·  {}", entries.len(), filter)
+            format!(
+                "  {} {}  ·  {}",
+                entries.len(),
+                if entries.len() == 1 { "file" } else { "files" },
+                filter
+            )
         };
         line(
             f,
