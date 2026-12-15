@@ -256,6 +256,48 @@ fn resources() -> io::Result<usize> {
     std::fs::read_dir("/dev/fd")?.try_fold(0, |n, entry| entry.map(|_| n + 1))
 }
 
+// Isolate command construction, ConPTY allocation and the complete launcher.
+// Run these controls in their own process, before the measured trials.
+#[cfg(windows)]
+#[test]
+#[ignore = "manual native handle qualification, requires an isolated process"]
+fn windows_pty_resource_phases() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    for phase in ["builder", "console", "child", "detached"] {
+        for i in 0..12 {
+            let before = resources()?;
+            match phase {
+                "builder" => drop(portable_pty::CommandBuilder::new("cmd.exe")),
+                "console" => {
+                    let pair = portable_pty::native_pty_system().openpty(super::terminal_size())?;
+                    drop(pair);
+                }
+                "child" => {
+                    let pair = portable_pty::native_pty_system().openpty(super::terminal_size())?;
+                    let (program, args) = probe_command();
+                    let mut command = portable_pty::CommandBuilder::new(program);
+                    command.args(args);
+                    command.cwd(root.path());
+                    let mut child = pair.slave.spawn_command(command)?;
+                    drop(pair.slave);
+                    let mut reader = pair.master.try_clone_reader()?;
+                    let drain = thread::spawn(move || io::copy(&mut reader, &mut io::sink()));
+                    let result = child.wait()?;
+                    drop(pair.master);
+                    drain.join().unwrap()?;
+                    anyhow::ensure!(result.success());
+                }
+                "detached" => pty_probe(root.path())?,
+                _ => unreachable!(),
+            }
+            println!("handles,{phase},{i},{before},{}", resources()?);
+        }
+        thread::sleep(Duration::from_secs(1));
+        println!("settled,{phase},{}", resources()?);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "manual native launch qualification, run alone with --exact --ignored --nocapture"]
 fn sustained_launch_qualification() -> anyhow::Result<()> {

@@ -104,12 +104,8 @@ def main():
     with tempfile.TemporaryDirectory() as home:
         env = dict(os.environ, COVEN_HOME=home)
         run_test(bins["coven"], SUITE+"concurrent_strict_children_observe_independent_eof_and_cancellation", env)
-        for trial in range(2):
-            idle = sys.platform == "darwin" and idle_sample()
-            print("trial", trial, "macOS idle eligible", idle, flush=True)
-            raw = run_test(bins["coven"], SUITE+"sustained_launch_qualification", env, True)
-            for row in summary(raw):
-                print(json.dumps(row), flush=True)
+        if os.name == "nt":
+            run_test(bins["coven"], SUITE+"windows_pty_resource_phases", env, True)
         run_test(bins["process_supervisor"], "supervisor_owner_eof_terminates_and_reaps_descendants", env)
         # Separate profiles in each fixture, with simultaneous requests within
         # the Unix session test. Repeat to exercise teardown and recreation.
@@ -130,6 +126,12 @@ def main():
                          "main_session_native_conversation_survives_real_daemon_restart",
                          "daemon_stop_terminates_live_piped_session_descendants"]:
                 run_test(bins["smoke"], name, env)
+        for trial in range(2):
+            idle = sys.platform == "darwin" and idle_sample()
+            print("trial", trial, "macOS idle eligible", idle, flush=True)
+            raw = run_test(bins["coven"], SUITE+"sustained_launch_qualification", env, True)
+            for row in summary(raw):
+                print(json.dumps(row), flush=True)
 
 
 if __name__ == "__main__":
