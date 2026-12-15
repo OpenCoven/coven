@@ -49,7 +49,7 @@ use crate::{
     privacy, project, session_launch, store, ward,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub use crate::api_health::coven_version;
 pub(crate) use crate::api_health::health_response_for_authority;
 use crate::api_health::HealthResponse;

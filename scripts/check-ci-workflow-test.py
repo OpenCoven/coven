@@ -89,6 +89,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
     def test_ci_contains_expected_jobs(self) -> None:
         for job_name in [
             'rust-lint-linux',
+            'rust-lint-windows',
             'native-audit-linux',
             'rust-test-linux',
             'threads-test-linux',
@@ -131,6 +132,22 @@ class CheckCiWorkflowTests(unittest.TestCase):
             'restricted_runtime: ${{ steps.classify.outputs.restricted_runtime }}',
             ci_job_block('changes'),
         )
+
+    def test_windows_lint_runs_on_pull_requests_and_gates_them(self) -> None:
+        # #1961: the Linux lint job never compiles cfg(windows) code and the
+        # Windows Rust legs skip pull requests, so this is the only check that
+        # keeps the documented clippy gate passing on Windows before merge.
+        job = ci_job_block('rust-lint-windows')
+        self.assertIn("name: Rust lint (Windows)", job)
+        self.assertIn("if: ${{ needs.changes.outputs.rust == 'true' }}", job)
+        self.assertNotIn("github.event_name", job)
+        self.assertIn('runs-on: windows-latest', job)
+        self.assertIn(
+            'cargo clippy --locked --workspace --all-targets -- -D warnings',
+            job,
+        )
+        self.assertNotIn('continue-on-error:', job)
+        self.assertIn('\n      - rust-lint-windows\n', ci_job_block('pr-gate'))
 
     def test_bootstrap_matrix_is_required_when_routed_and_preserves_safe_evidence(self) -> None:
         job = ci_job_block('bootstrap-contract')

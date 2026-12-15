@@ -1,7 +1,9 @@
 //! Filesystem permission hardening for local archival memory state.
 
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 /// Ensure the directory that will contain sensitive archival memory files is private.
 #[cfg(unix)]
