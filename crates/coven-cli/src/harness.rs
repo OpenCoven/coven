@@ -7529,9 +7529,24 @@ mod tests {
                 (id, Permission::ReadOnly) if id == crate::engine::ENGINE_HARNESS_ID => {
                     vec!["--permission-mode", "plan"]
                 }
+                ("copilot", Permission::Full) => vec!["--allow-all"],
+                ("copilot", Permission::ReadOnly) => {
+                    vec!["--deny-tool", "write", "--deny-tool", "shell"]
+                }
                 _ => return None,
             })
         };
+        // Every bundled adapter's arguments are pinned here, so a new one
+        // cannot be dispatched to before its mapping has been looked at.
+        for spec in &specs {
+            for permission in [Permission::Full, Permission::ReadOnly] {
+                assert!(
+                    expected(&spec.id, permission).is_some(),
+                    "{} has no pinned dispatch arguments",
+                    spec.id
+                );
+            }
+        }
         for spec in &specs {
             for permission in [Permission::Full, Permission::ReadOnly] {
                 let policy = LaunchPolicy::EnforcedPermission(permission);

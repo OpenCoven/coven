@@ -1134,6 +1134,13 @@ description = "Builds."
         )?;
         assert_eq!(read.status, 200);
         assert_eq!(body(&read)["dispatch"], created["dispatch"]);
+
+        // Coven Calls records who delegated to whom, for which session.
+        let calls = crate::coven_calls::load_calls(&fixture.home())?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].caller_familiar_id, "nova");
+        assert_eq!(calls[0].callee_familiar_id, "cody");
+        assert_eq!(calls[0].session_id.as_deref(), Some(launch.id.as_str()));
         Ok(())
     }
 
