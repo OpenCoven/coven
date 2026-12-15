@@ -66,8 +66,18 @@ pub enum HarnessLaunchMode {
 /// to broaden an interactive or unsupported launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaunchPolicy {
-    UnattendedWorkspaceWrite { add_dirs: Vec<String> },
+    UnattendedWorkspaceWrite {
+        add_dirs: Vec<String>,
+    },
     ClaudeScopedWrite(crate::claude_write_scope::ClaudeWriteScope),
+    /// A permission the daemon enforces for a dispatched familiar (#2095).
+    ///
+    /// Unlike the interactive `permission` option, which is a warned no-op
+    /// for a harness that declares no sandbox mapping, this policy fails the
+    /// launch when the harness cannot apply the mode. It also keeps the
+    /// `COVEN_CLAUDE_BYPASS_PERMISSIONS` opt-in from adding a second,
+    /// contradictory `--permission-mode`.
+    EnforcedPermission(Permission),
 }
 
 impl LaunchPolicy {
@@ -166,6 +176,15 @@ pub struct HarnessLaunchOptions<'a> {
 impl<'a> HarnessLaunchOptions<'a> {
     fn normalized_model(self) -> Option<&'a str> {
         self.model.map(str::trim).filter(|m| !m.is_empty())
+    }
+
+    /// The permission this launch runs under: the enforced policy when there
+    /// is one, otherwise the requested option.
+    pub(crate) fn effective_permission(self) -> Option<Permission> {
+        match self.launch_policy {
+            Some(LaunchPolicy::EnforcedPermission(permission)) => Some(*permission),
+            _ => self.permission,
+        }
     }
 
     pub(crate) fn claude_effort(self) -> Option<&'static str> {
@@ -2364,7 +2383,14 @@ fn command_parts_with_specs(
         !scoped_write || (spec.id == "claude" && spec.source == "bundled"),
         "writeScope requires the bundled Claude adapter"
     );
-    let claude_bypass_enabled = claude_bypass_enabled && !scoped_write;
+    let enforced_permission = match options.launch_policy {
+        Some(LaunchPolicy::EnforcedPermission(permission)) => Some(*permission),
+        _ => None,
+    };
+    // An enforced permission is the only permission flag the harness may
+    // receive: the environment's bypass opt-in must not add another.
+    let claude_bypass_enabled =
+        claude_bypass_enabled && !scoped_write && enforced_permission.is_none();
 
     // Model selection forwards to the harness's native flag as a normal option
     // ahead of the prompt positional. Adapters that declare no model mechanism
@@ -2377,9 +2403,23 @@ fn command_parts_with_specs(
     // the prompt positional, mirroring model selection. Harnesses that declare
     // no sandbox mechanism yield no args (the run layer warns); `None` leaves
     // the harness at its default (equivalent to `Full`).
-    let sandbox_args: Vec<String> = match options.permission {
-        Some(p) => spec.sandbox_args(p),
-        None => Vec::new(),
+    let sandbox_args: Vec<String> = match (enforced_permission, options.permission) {
+        (Some(permission), requested) => {
+            anyhow::ensure!(
+                requested.is_none() && options.add_dirs.is_empty(),
+                "an enforced permission cannot be combined with separate permission or add-dir options"
+            );
+            let args = spec.sandbox_args(permission);
+            anyhow::ensure!(
+                !args.is_empty(),
+                "harness `{}` declares no way to enforce permission `{}`",
+                spec.id,
+                permission.as_str()
+            );
+            args
+        }
+        (None, Some(p)) => spec.sandbox_args(p),
+        (None, None) => Vec::new(),
     };
     // Additional trusted directories forward as repeated native add-dir flags
     // ahead of the prompt positional, mirroring model selection. Harnesses
@@ -2575,6 +2615,11 @@ fn launch_policy_args(
     let Some(policy) = options.launch_policy else {
         return Ok(Vec::new());
     };
+    if let LaunchPolicy::EnforcedPermission(_) = policy {
+        // Its arguments are the harness's own sandbox arguments, built with
+        // the adapter spec in `command_parts_with_specs`.
+        return Ok(Vec::new());
+    }
     if let LaunchPolicy::ClaudeScopedWrite(scope) = policy {
         anyhow::ensure!(
             harness_id == "claude" && mode == HarnessLaunchMode::Stream,
@@ -7439,5 +7484,167 @@ mod tests {
             |executable| executable.to_owned(),
         )
         .is_err());
+    }
+
+    /// Builds a command as the daemon does for a dispatched familiar, with
+    /// the environment's Claude bypass opt-in turned on.
+    fn enforced_args(
+        specs: &[HarnessCommandSpec],
+        harness_id: &str,
+        mode: HarnessLaunchMode,
+        options: HarnessLaunchOptions<'_>,
+    ) -> Result<Vec<String>> {
+        command_parts_with_specs(
+            specs,
+            harness_id,
+            "review the change",
+            mode,
+            None,
+            None,
+            options,
+            false,
+            true,
+            |executable| executable.to_string(),
+        )
+        .map(|(_, args)| args)
+    }
+
+    fn contains_run(args: &[String], run: &[String]) -> bool {
+        args.windows(run.len()).any(|window| window == run)
+    }
+
+    #[test]
+    fn an_enforced_permission_builds_each_bundled_adapters_own_sandbox_arguments(
+    ) -> anyhow::Result<()> {
+        let specs = built_in_harness_specs();
+        let expected = |id: &str, permission: Permission| -> Option<Vec<&'static str>> {
+            Some(match (id, permission) {
+                ("codex", Permission::Full) => vec!["--sandbox", "danger-full-access"],
+                ("codex", Permission::ReadOnly) => vec!["--sandbox", "read-only"],
+                ("claude", Permission::Full) => vec!["--permission-mode", "bypassPermissions"],
+                ("claude", Permission::ReadOnly) => vec!["--permission-mode", "plan"],
+                (id, Permission::Full) if id == crate::engine::ENGINE_HARNESS_ID => {
+                    vec!["--permission-mode", "bypass-permissions"]
+                }
+                (id, Permission::ReadOnly) if id == crate::engine::ENGINE_HARNESS_ID => {
+                    vec!["--permission-mode", "plan"]
+                }
+                _ => return None,
+            })
+        };
+        for spec in &specs {
+            for permission in [Permission::Full, Permission::ReadOnly] {
+                let policy = LaunchPolicy::EnforcedPermission(permission);
+                let options = HarnessLaunchOptions {
+                    launch_policy: Some(&policy),
+                    ..Default::default()
+                };
+                let declared = spec.sandbox_args(permission);
+                assert!(!declared.is_empty(), "{} declares a mapping", spec.id);
+                if let Some(expected) = expected(&spec.id, permission) {
+                    assert_eq!(declared, expected, "{}", spec.id);
+                }
+                for mode in [
+                    HarnessLaunchMode::Interactive,
+                    HarnessLaunchMode::NonInteractive,
+                    HarnessLaunchMode::Stream,
+                ] {
+                    let args = enforced_args(&specs, &spec.id, mode, options)?;
+                    assert!(
+                        contains_run(&args, &declared),
+                        "{} {mode:?} {permission:?}: {args:?}",
+                        spec.id
+                    );
+                    // The other mode's arguments are absent, and the bypass
+                    // opt-in added no second permission flag.
+                    let other = spec.sandbox_args(match permission {
+                        Permission::Full => Permission::ReadOnly,
+                        Permission::ReadOnly => Permission::Full,
+                    });
+                    assert!(!contains_run(&args, &other), "{}: {args:?}", spec.id);
+                    // A mapping may repeat its own flag (Copilot denies two
+                    // tools); nothing may add to that count.
+                    let flag = &declared[0];
+                    assert_eq!(
+                        args.iter().filter(|arg| *arg == flag).count(),
+                        declared.iter().filter(|arg| *arg == flag).count(),
+                        "{} {mode:?}: {args:?}",
+                        spec.id
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_enforced_permission_fails_where_the_harness_cannot_apply_it() {
+        let mut specs = built_in_harness_specs();
+        let codex = specs
+            .iter_mut()
+            .find(|spec| spec.id == "codex")
+            .expect("codex is bundled");
+        codex.sandbox = None;
+        let policy = LaunchPolicy::EnforcedPermission(Permission::ReadOnly);
+        let enforced = HarnessLaunchOptions {
+            launch_policy: Some(&policy),
+            ..Default::default()
+        };
+
+        let error = enforced_args(&specs, "codex", HarnessLaunchMode::NonInteractive, enforced)
+            .expect_err("a harness with no sandbox mapping cannot enforce a permission");
+        assert!(
+            error.to_string().contains("declares no way to enforce"),
+            "{error}"
+        );
+
+        // The interactive option keeps its warned no-op for the same harness.
+        let requested = HarnessLaunchOptions {
+            permission: Some(Permission::ReadOnly),
+            ..Default::default()
+        };
+        assert!(enforced_args(
+            &specs,
+            "codex",
+            HarnessLaunchMode::NonInteractive,
+            requested
+        )
+        .is_ok());
+
+        // An enforced permission is the whole policy: nothing rides beside it.
+        let add_dirs = ["/tmp".to_string()];
+        for combined in [
+            HarnessLaunchOptions {
+                permission: Some(Permission::Full),
+                ..enforced
+            },
+            HarnessLaunchOptions {
+                add_dirs: &add_dirs,
+                ..enforced
+            },
+        ] {
+            let error = enforced_args(
+                &specs,
+                "claude",
+                HarnessLaunchMode::NonInteractive,
+                combined,
+            )
+            .expect_err("an enforced permission takes no separate options");
+            assert!(error.to_string().contains("cannot be combined"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_claude_bypass_opt_in_still_applies_without_an_enforced_permission() -> anyhow::Result<()>
+    {
+        let specs = built_in_harness_specs();
+        let args = enforced_args(
+            &specs,
+            "claude",
+            HarnessLaunchMode::NonInteractive,
+            HarnessLaunchOptions::default(),
+        )?;
+        assert_eq!(args[..2], ["--permission-mode", "bypassPermissions"]);
+        Ok(())
     }
 }

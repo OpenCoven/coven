@@ -37,6 +37,7 @@ mod config_paths;
 mod control_plane;
 mod coven_calls;
 mod daemon;
+mod dispatch;
 mod encrypted_artifacts;
 mod engine;
 mod engine_install;

@@ -7076,6 +7076,18 @@ where
         write_api_response(&mut write, &response)?;
         return Ok(HttpStreamOutcome::Complete);
     }
+    if crate::dispatch::is_route(method, path) {
+        // Refuse a dispatch the transport cannot carry before reading its
+        // body, as for a restricted session.
+        let authority = match guard {
+            HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
+            HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
+        };
+        if let Some(response) = crate::dispatch::preflight(authority, headers.content_length)? {
+            write_api_response(&mut write, &response)?;
+            return Ok(HttpStreamOutcome::Complete);
+        }
+    }
     if let Some(max) = max_body_bytes {
         if headers.content_length > max {
             write_payload_too_large(&mut write, max)?;
@@ -13366,6 +13378,56 @@ mod tests {
                     assert_eq!(payload["error"]["code"], code);
                     assert!(payload.get("admission").is_none());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_http_is_refused_over_tcp_before_its_body_is_read() {
+        for path in [
+            "/api/v1/dispatched-sessions",
+            "/dispatched-sessions",
+            "/api/v1/dispatched-sessions?source=cave",
+        ] {
+            // The declared body never arrives: an answer proves it was not
+            // awaited. Over owner-local IPC only an oversize length is
+            // refused this early.
+            for (guard, length, status, code) in [
+                (
+                    HostGuard::Loopback { allowed_hosts: &[] },
+                    512,
+                    "HTTP/1.1 403 Forbidden",
+                    "forbidden",
+                ),
+                (
+                    HostGuard::Disabled,
+                    1_048_577,
+                    "HTTP/1.1 400 Bad Request",
+                    "invalid_request",
+                ),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().join("must-not-exist");
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n"
+                );
+                let mut output = Vec::new();
+                handle_http_stream(
+                    std::io::Cursor::new(request),
+                    &mut output,
+                    &home,
+                    None,
+                    &PolicyUntouchedRuntime,
+                    Some(MAX_SOCKET_BODY_BYTES),
+                    guard,
+                )
+                .unwrap();
+                assert!(!home.exists(), "refused dispatch created store/home");
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.starts_with(status), "{output}");
+                let payload: serde_json::Value =
+                    serde_json::from_str(output.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(payload["error"]["code"], code);
             }
         }
     }

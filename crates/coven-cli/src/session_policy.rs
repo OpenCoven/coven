@@ -65,7 +65,7 @@ struct Refusal<'a> {
 
 // Derived struct deserializers also accept positional arrays. Require maps
 // while retaining serde's duplicate/missing/unknown-field and type validation.
-fn deserialize_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

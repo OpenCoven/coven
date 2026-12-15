@@ -172,7 +172,7 @@ fn additions(
             }
             // Coven passes this harness its permission mode itself, so the
             // file that matches it is known here.
-            let settings = if options.permission == Some(Permission::ReadOnly) {
+            let settings = if options.effective_permission() == Some(Permission::ReadOnly) {
                 read_only_settings
             } else {
                 settings

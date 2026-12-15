@@ -1670,6 +1670,15 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ),
         ("GET", "/sessions") => list_sessions_response(coven_home, query),
         ("POST", "/sessions") => launch_session(coven_home, body, runtime, authority),
+        ("POST", crate::dispatch::ROUTE) => crate::dispatch::launch(
+            coven_home,
+            body,
+            authority,
+            &mut |launch, writer| match writer {
+                Some(writer) => runtime.launch_session_with_writer(launch, writer),
+                None => runtime.launch_session(launch),
+            },
+        ),
         ("GET", "/main-session") => crate::main_session_routes::get_main_session(coven_home, query),
         ("POST", "/main-session/turn") => {
             crate::main_session_routes::turn(coven_home, body, runtime, authority)
@@ -1746,7 +1755,18 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let session_id = path.strip_prefix("/sessions/").unwrap_or(path);
             let conn = store::open_store(&store_path(coven_home))?;
             match store::get_session(&conn, session_id)? {
-                Some(session) => json_response(200, &session),
+                // A dispatched session also reports who dispatched it and
+                // under which permission. Every other record is unchanged.
+                Some(session) => match crate::dispatch::attribution(&conn, &session.id)? {
+                    Some(dispatch) => json_response(
+                        200,
+                        &crate::dispatch::DispatchedSession {
+                            session: &session,
+                            dispatch,
+                        },
+                    ),
+                    None => json_response(200, &session),
+                },
                 None => api_error(
                     404,
                     "session_not_found",
