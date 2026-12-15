@@ -330,6 +330,90 @@ fn root_reserved(holder: &Holder) -> Result<ApiResponse> {
     )
 }
 
+/// An ordinary launch named a root that a dispatch holds. Raised by the
+/// store when the session row is inserted, so no launch path can skip it.
+#[derive(Debug)]
+pub(crate) struct RootReserved {
+    pub(crate) session_id: String,
+    pub(crate) request_id: String,
+}
+
+impl std::fmt::Display for RootReserved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the project root is reserved by dispatched session {} (request {}); nothing was started",
+            self.session_id, self.request_id
+        )
+    }
+}
+
+impl std::error::Error for RootReserved {}
+
+/// Refuses a session entering an active status in a root a dispatch holds.
+///
+/// With no active reservation this is one indexed read and touches no
+/// directory, which is what keeps every launch outside dispatch unchanged.
+/// The caller runs it in the transaction that inserts the row.
+pub(crate) fn ensure_root_unreserved(
+    conn: &Connection,
+    record: &store::SessionRecord,
+) -> Result<()> {
+    if !matches!(record.status.as_str(), "created" | "running") {
+        return Ok(());
+    }
+    let mut holds = conn.prepare(&format!(
+        "SELECT r.session_id, r.request_id, r.project_root
+         FROM dispatch_reservations r
+         JOIN sessions s ON s.id = r.session_id
+         WHERE r.released_at IS NULL AND s.status IN ({ACTIVE_DISPATCH_STATUSES})
+           AND r.session_id <> ?1
+         ORDER BY r.reserved_at, r.session_id"
+    ))?;
+    let holds = holds
+        .query_map(params![record.id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if holds.is_empty() {
+        return Ok(());
+    }
+    // Launch paths store a canonical root already; canonicalizing again
+    // covers the ones that store the path as it was given.
+    let given = Path::new(&record.project_root);
+    let root = RootKey::new(std::fs::canonicalize(given).unwrap_or_else(|_| given.to_path_buf()));
+    for (session_id, request_id, project_root) in holds {
+        if root.conflicts_with(Path::new(&project_root)) {
+            return Err(RootReserved {
+                session_id,
+                request_id,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Turns the store's refusal into `409 project_root_reserved`; any other
+/// outcome passes through untouched.
+pub(crate) fn or_reserved<T>(result: Result<T>) -> Result<std::result::Result<T, ApiResponse>> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) => match error.downcast_ref::<RootReserved>() {
+            Some(reserved) => root_reserved(&Holder {
+                session_id: reserved.session_id.clone(),
+                request_id: Some(reserved.request_id.clone()),
+            })
+            .map(Err),
+            None => Err(error),
+        },
+    }
+}
+
 /// The earlier use of a `requestId`: its session and the digest of the
 /// request that created it.
 fn prior_use(conn: &Connection, request_id: &str) -> Result<Option<(String, String)>> {
@@ -692,6 +776,44 @@ pub(crate) fn launch(
     )
 }
 
+/// Holds `root` with a dispatch that starts nothing, for tests of the launch
+/// paths that must refuse it. Returns the dispatched session's id.
+#[cfg(test)]
+pub(crate) fn hold_for_tests(
+    coven_home: &Path,
+    root: &Path,
+    request_id: &str,
+    caller: &str,
+    familiar: &str,
+) -> Result<String> {
+    let body = json!({
+        "requestId": request_id,
+        "callerFamiliarId": caller,
+        "familiarId": familiar,
+        "projectRoot": root,
+        "permission": "read-only",
+        "harness": "codex",
+        "launchMode": "nonInteractive",
+        "prompt": "Hold the root."
+    });
+    let response = launch(
+        coven_home,
+        Some(&body.to_string()),
+        RequestAuthority::OwnerLocalIpc,
+        &mut |_, _| Ok(()),
+    )?;
+    anyhow::ensure!(
+        response.status == 201,
+        "dispatch was not admitted: {}",
+        response.body
+    );
+    let session: serde_json::Value = serde_json::from_str(&response.body)?;
+    Ok(session["id"]
+        .as_str()
+        .context("dispatched session id")?
+        .to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,6 +922,42 @@ description = "Builds."
                 visibility: None,
             });
             store::insert_session(&self.conn()?, &record)
+        }
+
+        /// `POST /api/v1/sessions`, the ordinary daemon launch, with a
+        /// runtime that starts nothing.
+        fn post_session(&self, root: &Path) -> Result<ApiResponse> {
+            crate::api::handle_request_with_runtime(
+                "POST",
+                "/api/v1/sessions",
+                &self.home(),
+                None,
+                Some(
+                    &json!({ "projectRoot": root, "harness": "codex", "prompt": "hello" })
+                        .to_string(),
+                ),
+                &crate::api::NoopSessionRuntime,
+            )
+        }
+
+        /// `POST /api/v1/sessions/external`, a session started outside the
+        /// daemon registering itself as running.
+        fn register_external(&self, id: &str, root: &Path) -> Result<ApiResponse> {
+            crate::api::handle_request_with_body(
+                "POST",
+                "/api/v1/sessions/external",
+                &self.home(),
+                None,
+                Some(&json!({ "id": id, "projectRoot": root, "harness": "engine" }).to_string()),
+            )
+        }
+
+        fn assert_reserved(&self, response: &ApiResponse, holder: &str, request_id: &str) {
+            assert_eq!(response.status, 409, "{}", response.body);
+            assert_eq!(error_code(response), "project_root_reserved");
+            let details = &body(response)["error"]["details"];
+            assert_eq!(details["sessionId"], holder);
+            assert_eq!(details["requestId"], request_id);
         }
 
         fn session_count(&self) -> Result<i64> {
@@ -1276,6 +1434,176 @@ description = "Builds."
         }
         assert_eq!(launched.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.session_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_launches_into_a_root_a_dispatch_holds_are_refused() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("workspace/repo")?;
+        let nested = fixture.root("workspace/repo/packages/app")?;
+        let containing = fixture.root("workspace")?;
+        let sibling = fixture.root("workspace/other")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+
+        for (index, reserved) in [&root, &nested, &containing].into_iter().enumerate() {
+            let before = fixture.session_count()?;
+            fixture.assert_reserved(&fixture.post_session(reserved)?, &holder, "req-1");
+            fixture.assert_reserved(
+                &fixture.register_external(&format!("external-{index}"), reserved)?,
+                &holder,
+                "req-1",
+            );
+            assert_eq!(fixture.session_count()?, before, "nothing was recorded");
+        }
+
+        // A sibling of the held root is not the dispatch's business.
+        let launched = fixture.post_session(&sibling)?;
+        assert_eq!(launched.status, 201, "{}", launched.body);
+        let registered = fixture.register_external("external-sibling", &sibling)?;
+        assert_eq!(registered.status, 201, "{}", registered.body);
+        Ok(())
+    }
+
+    #[test]
+    fn every_session_insert_is_checked_whichever_path_makes_it() -> Result<()> {
+        // `coven run`, patch sessions and automation runs insert their row
+        // through the store directly rather than through an API route.
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let root_text = root.to_string_lossy().into_owned();
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+
+        for status in ["created", "running"] {
+            let error = fixture
+                .insert_ordinary_session(&format!("direct-{status}"), &root_text, status)
+                .expect_err("an active session in a held root is refused");
+            let reserved = error
+                .downcast_ref::<RootReserved>()
+                .expect("the refusal is typed");
+            assert_eq!(reserved.session_id, holder);
+            assert_eq!(reserved.request_id, "req-1");
+            assert!(error.to_string().contains(&holder), "{error}");
+        }
+        // Rows that are not a running harness session are records, not
+        // launches, and are stored as before.
+        for status in ["completed", "idle", "active"] {
+            fixture.insert_ordinary_session(&format!("record-{status}"), &root_text, status)?;
+        }
+        // The idempotent insert leaves an existing row alone, so it has
+        // nothing to refuse even when that row names the held root.
+        let conn = fixture.conn()?;
+        let mut existing = store::get_session(&conn, "record-completed")?.expect("stored row");
+        existing.status = "running".to_owned();
+        assert!(!store::insert_session_if_absent(&conn, &existing)?);
+        assert_eq!(
+            store::get_session(&conn, "record-completed")?
+                .expect("stored row")
+                .status,
+            "completed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_launches_are_admitted_again_once_the_dispatch_ends() -> Result<()> {
+        for terminal in ["completed", "failed", "cancelled", "killed", "idle"] {
+            let fixture = Fixture::new()?;
+            let root = fixture.root("repo")?;
+            let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+            let holder = session_id(&held);
+            fixture.assert_reserved(&fixture.post_session(&root)?, &holder, "req-1");
+
+            fixture.set_status(&holder, terminal)?;
+            let launched = fixture.post_session(&root)?;
+            assert_eq!(launched.status, 201, "{terminal}: {}", launched.body);
+        }
+
+        // A dispatched session the daemon lost at a restart still holds.
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+        fixture.set_status(&holder, "orphaned")?;
+        fixture.assert_reserved(&fixture.post_session(&root)?, &holder, "req-1");
+        Ok(())
+    }
+
+    #[test]
+    fn with_nothing_reserved_ordinary_launches_are_unchanged() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        // Ordinary sessions never held a root against each other.
+        for _ in 0..2 {
+            let launched = fixture.post_session(&root)?;
+            assert_eq!(launched.status, 201, "{}", launched.body);
+            assert!(body(&launched).get("dispatch").is_none());
+        }
+        let registered = fixture.register_external("external-1", &root)?;
+        assert_eq!(registered.status, 201, "{}", registered.body);
+        let repeated = fixture.register_external("external-1", &root)?;
+        assert_eq!(repeated.status, 200, "{}", repeated.body);
+        // A root that no longer exists is still only a string to the store.
+        fixture.insert_ordinary_session("gone", "/no/such/root", "running")?;
+        let reservations: i64 =
+            fixture
+                .conn()?
+                .query_row("SELECT COUNT(*) FROM dispatch_reservations", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(reservations, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dispatch_and_ordinary_launches_racing_into_one_root_never_both_win() -> Result<()> {
+        for round in 0..6 {
+            let fixture = std::sync::Arc::new(Fixture::new()?);
+            let root = fixture.root("repo")?;
+            // Open the store once so its first-use setup is not part of the race.
+            drop(fixture.conn()?);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+            let dispatch = {
+                let (fixture, root, barrier) = (fixture.clone(), root.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    fixture
+                        .send(&fixture.request("req-race", &root))
+                        .map(|(response, _)| response.status)
+                })
+            };
+            let ordinary: Vec<_> = (0..5)
+                .map(|_| {
+                    let (fixture, root, barrier) = (fixture.clone(), root.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        fixture.post_session(&root).map(|response| response.status)
+                    })
+                })
+                .collect();
+            let dispatched = dispatch.join().expect("dispatch thread")?;
+            let mut admitted = 0;
+            for handle in ordinary {
+                match handle.join().expect("launch thread")? {
+                    201 => admitted += 1,
+                    409 => {}
+                    other => panic!("round {round}: unexpected status {other}"),
+                }
+            }
+            assert!(
+                matches!(dispatched, 201 | 409),
+                "round {round}: unexpected dispatch status {dispatched}"
+            );
+            // Whichever committed first decides: a dispatch excludes every
+            // ordinary launch, and one ordinary launch excludes the dispatch.
+            assert_ne!(
+                dispatched == 201,
+                admitted > 0,
+                "round {round}: dispatch {dispatched}, ordinary launches admitted {admitted}"
+            );
+        }
         Ok(())
     }
 }

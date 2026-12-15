@@ -477,7 +477,7 @@ API errors use the following stable envelope. Clients must branch on `error.code
 | `main_session_mismatch` | 409 | A turn named a `harness`, `familiarId`, or `projectRoot` that differs from the existing pointer. `details.fields` lists them; reset to change them. |
 | `main_session_project_root_missing` | 409 | The pointer predates project roots and cannot relaunch; reset it with `projectRoot`. |
 | `dispatch_permission_unsupported` | 400 | A dispatch named an unknown permission, or one its harness cannot enforce. `details.harness` and `details.permission` echo the request. Nothing was reserved or started. |
-| `project_root_reserved` | 409 | A dispatch's canonical project root conflicts with an active reservation or session. `details.sessionId` names the holder; `details.requestId` is present when the holder was dispatched. Nothing was reserved or started. |
+| `project_root_reserved` | 409 | The canonical project root conflicts with a root a dispatch holds, or, for a dispatch, with any active session. `details.sessionId` names the holder; `details.requestId` is present when the holder was dispatched. Returned by the dispatch route and by every route that starts a session. Nothing was reserved or started. |
 | `dispatch_request_conflict` | 409 | A dispatch reused a `requestId` with a different request, or its original session no longer exists. `details.requestId` echoes it. Nothing is launched. |
 
 ## Capability catalog shape (`v1`)
@@ -1721,9 +1721,19 @@ exactly one is admitted. A reservation is active exactly while its session is:
 exit, kill and a failed start release the root through the session's status,
 with no separate release step.
 
-In this revision only this route consults reservations. An ordinary launch into
-a reserved root is not refused, and writers the daemon cannot see (editors,
-other tools, processes started outside Coven) are never covered.
+While a dispatch holds a root, every other way of starting a session there is
+refused. `POST /api/v1/sessions`, `POST /api/v1/adopted-sessions`,
+`POST /api/v1/sessions/external` and `POST /api/v1/main-session/turn` return
+`409 project_root_reserved` with the same details and record nothing; a refused
+adopted launch leaves its adoption key unused. `coven run`, patch sessions and
+automation runs fail with the same message and start nothing. The check runs
+where the session row is inserted, in the same transaction, so a launch path
+cannot skip it. With no active reservation it is one read and these paths
+behave exactly as before; sessions that were not dispatched still never hold a
+root against each other.
+
+Writers the daemon cannot see (editors, other tools, processes started outside
+Coven) are never covered.
 
 ### Responses
 
