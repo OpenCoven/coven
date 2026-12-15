@@ -936,6 +936,14 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
         #[command(subcommand)]
         command: missions_cli::MissionsCommand,
     },
+    #[command(
+        hide = true,
+        about = "Recover project roots held by dispatched sessions the daemon lost"
+    )]
+    Dispatch {
+        #[command(subcommand)]
+        command: DispatchCommand,
+    },
     #[command(about = "Inspect travel-mode handoff state (read-only)")]
     Travel {
         #[command(subcommand)]
@@ -2252,6 +2260,17 @@ enum MaintenanceCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum DispatchCommand {
+    #[command(
+        about = "Release the project root of a dispatched session that is orphaned and will not settle"
+    )]
+    Release {
+        #[arg(help = "Dispatched session id, or a unique prefix of one")]
+        session_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum HooksCommand {
     #[command(about = "Install pre-commit and pre-push protocol hooks")]
     Install,
@@ -2853,6 +2872,9 @@ fn run_cli(cli: Cli) -> Result<()> {
         Some(Command::Archive { session_id }) => archive_session_command(&session_id),
         Some(Command::Sacrifice { session_id, yes }) => sacrifice_session_command(&session_id, yes),
         Some(Command::Kill { session_id }) => kill_session_command(&session_id),
+        Some(Command::Dispatch {
+            command: DispatchCommand::Release { session_id },
+        }) => release_dispatch_command(&coven_home_dir()?, &session_id),
         Some(Command::Patch {
             name,
             issue,
@@ -7357,6 +7379,29 @@ fn confirm_sacrifice(session_id: &str, yes: bool) -> Result<()> {
 /// the PTY), then let the daemon record the `killed` status and kill event.
 /// Store-only verbs like archive/sacrifice can't do this: killing needs the
 /// live runtime.
+/// `coven dispatch release`: the owner's way out of a hold that will never
+/// settle (#2095). The daemon has no process to ask about an orphaned
+/// session, so only the owner can say its project root is free.
+fn release_dispatch_command(coven_home: &Path, session_ref: &str) -> Result<()> {
+    let conn = store::open_store(&coven_home.join(STORE_FILE_NAME))?;
+    let session = resolve_session_ref(&conn, session_ref)?;
+    match dispatch::release(&conn, &session.id, &current_timestamp())? {
+        dispatch::Release::Released => println!(
+            "released {} held by dispatched session {}",
+            session.project_root, session.id
+        ),
+        dispatch::Release::AlreadyReleased => println!(
+            "dispatched session {} was already released; {} is not held by it",
+            session.id, session.project_root
+        ),
+        dispatch::Release::NotHolding => println!(
+            "dispatched session {} is {} and no longer holds {}",
+            session.id, session.status, session.project_root
+        ),
+    }
+    Ok(())
+}
+
 fn kill_session_command(session_id: &str) -> Result<()> {
     let home = coven_home_dir()?;
     let conn = store::open_store(&home.join(STORE_FILE_NAME))?;

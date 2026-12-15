@@ -776,6 +776,62 @@ pub(crate) fn launch(
     )
 }
 
+/// What the owner's release of a dispatched session's root did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// The session was orphaned and held its root; it no longer does.
+    Released,
+    /// The owner had released it before.
+    AlreadyReleased,
+    /// The session settled on its own, which had already freed the root.
+    NotHolding,
+}
+
+/// Releases the root of an orphaned dispatched session on the owner's word.
+///
+/// An orphaned session is one the daemon lost at a restart or a liveness
+/// sweep. It keeps its root because its process may still be writing, and
+/// nothing settles its status afterwards. A session that is still `created`
+/// or `running` is refused: killing it is what releases a live hold.
+pub(crate) fn release(conn: &Connection, session_id: &str, now: &str) -> Result<Release> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let held: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT s.status, r.released_at
+             FROM dispatch_reservations r
+             JOIN sessions s ON s.id = r.session_id
+             WHERE r.session_id = ?1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .context("failed to read dispatch reservation")?;
+    let Some((status, released_at)) = held else {
+        anyhow::bail!(
+            "session `{session_id}` was not dispatched, so it holds no project root reservation"
+        );
+    };
+    if released_at.is_some() {
+        return Ok(Release::AlreadyReleased);
+    }
+    match status.as_str() {
+        "orphaned" => {
+            tx.execute(
+                "UPDATE dispatch_reservations SET released_at = ?2
+                 WHERE session_id = ?1 AND released_at IS NULL",
+                params![session_id, now],
+            )
+            .context("failed to release dispatch reservation")?;
+            tx.commit()?;
+            Ok(Release::Released)
+        }
+        "created" | "running" => anyhow::bail!(
+            "dispatched session `{session_id}` is still {status}; kill it with `coven kill {session_id}` to release its project root"
+        ),
+        _ => Ok(Release::NotHolding),
+    }
+}
+
 /// Holds `root` with a dispatch that starts nothing, for tests of the launch
 /// paths that must refuse it. Returns the dispatched session's id.
 #[cfg(test)]
@@ -1605,5 +1661,174 @@ description = "Builds."
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_daemon_restart_keeps_a_dispatched_sessions_root_and_attribution() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let other = fixture.root("other")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+        assert_eq!(fixture.post_session(&other)?.status, 201);
+
+        // What the daemon does on startup with the sessions its predecessor
+        // was hosting: both become `orphaned`.
+        let recovered =
+            crate::daemon::recover_orphaned_sessions(&fixture.home(), "2026-12-15T12:00:00Z")?;
+        assert_eq!(recovered, 2);
+
+        // The dispatched session still holds its root, against a dispatch
+        // and against an ordinary launch, and still says who asked for it.
+        let (refused, launches) = fixture.send(&fixture.request("req-2", &root))?;
+        fixture.assert_reserved(&refused, &holder, "req-1");
+        assert!(launches.is_empty());
+        fixture.assert_reserved(&fixture.post_session(&root)?, &holder, "req-1");
+        let read = crate::api::handle_request(
+            "GET",
+            &format!("/api/v1/sessions/{holder}"),
+            &fixture.home(),
+            None,
+        )?;
+        let record = body(&read);
+        assert_eq!(record["status"], "orphaned");
+        assert_eq!(record["dispatch"]["requestId"], "req-1");
+        assert_eq!(record["dispatch"]["callerFamiliarId"], "nova");
+        assert_eq!(record["dispatch"]["permission"], "read-only");
+        assert!(record["dispatch"].get("releasedAt").is_none());
+
+        // Asking again for the same dispatch reports it; nothing relaunches.
+        let (replayed, launches) = fixture.send(&fixture.request("req-1", &root))?;
+        assert_eq!(replayed.status, 200, "{}", replayed.body);
+        assert_eq!(body(&replayed)["status"], "orphaned");
+        assert!(launches.is_empty());
+
+        // The ordinary session the restart orphaned holds nothing.
+        let (admitted, _) = fixture.send(&fixture.request("req-3", &other))?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        Ok(())
+    }
+
+    #[test]
+    fn a_liveness_sweep_leaves_a_dispatched_sessions_root_held() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+
+        // The write the daemon's sweep makes for a session whose process it
+        // can no longer find.
+        assert!(store::mark_session_orphaned_if_running(
+            &fixture.conn()?,
+            &holder,
+            "2026-12-15T12:00:00Z"
+        )?);
+
+        let (refused, _) = fixture.send(&fixture.request("req-2", &root))?;
+        fixture.assert_reserved(&refused, &holder, "req-1");
+        fixture.assert_reserved(&fixture.post_session(&root)?, &holder, "req-1");
+        Ok(())
+    }
+
+    #[test]
+    fn the_owner_releases_an_orphaned_hold_and_the_release_is_recorded() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+        fixture.set_status(&holder, "orphaned")?;
+
+        // The command takes a unique prefix, like the other session commands.
+        crate::release_dispatch_command(&fixture.home(), &holder[..8])?;
+
+        let read = crate::api::handle_request(
+            "GET",
+            &format!("/api/v1/sessions/{holder}"),
+            &fixture.home(),
+            None,
+        )?;
+        let record = body(&read);
+        assert_eq!(record["status"], "orphaned");
+        assert_eq!(record["dispatch"]["requestId"], "req-1");
+        assert!(record["dispatch"]["releasedAt"].is_string(), "{record}");
+
+        // Releasing again changes nothing.
+        let conn = fixture.conn()?;
+        let recorded = record["dispatch"]["releasedAt"].clone();
+        assert_eq!(
+            release(&conn, &holder, "2030-01-01T00:00:00Z")?,
+            Release::AlreadyReleased
+        );
+        assert_eq!(
+            attribution(&conn, &holder)?
+                .expect("attribution")
+                .released_at
+                .map(Value::from),
+            Some(recorded)
+        );
+
+        // The root is free for an ordinary launch and then, once that ends,
+        // for a new dispatch.
+        let launched = fixture.post_session(&root)?;
+        assert_eq!(launched.status, 201, "{}", launched.body);
+        fixture.set_status(&session_id(&launched), "completed")?;
+        let (admitted, _) = fixture.send(&fixture.request("req-2", &root))?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        Ok(())
+    }
+
+    #[test]
+    fn release_is_only_for_a_dispatched_session_the_daemon_lost() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("repo")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+        let conn = fixture.conn()?;
+        let now = "2026-12-15T12:00:00Z";
+
+        // A live session is killed, not released: its hold stays.
+        for status in ["running", "created"] {
+            fixture.set_status(&holder, status)?;
+            let error = release(&conn, &holder, now).expect_err("a live hold is not released");
+            assert!(error.to_string().contains("coven kill"), "{error}");
+            assert!(crate::release_dispatch_command(&fixture.home(), &holder).is_err());
+            let (refused, _) = fixture.send(&fixture.request("req-2", &root))?;
+            fixture.assert_reserved(&refused, &holder, "req-1");
+        }
+
+        // A session that settled had already freed its root.
+        fixture.set_status(&holder, "completed")?;
+        assert_eq!(release(&conn, &holder, now)?, Release::NotHolding);
+        assert!(attribution(&conn, &holder)?
+            .expect("attribution")
+            .released_at
+            .is_none());
+
+        // A session that was not dispatched has nothing to release.
+        fixture.insert_ordinary_session("ordinary", "/no/such/root", "orphaned")?;
+        let error = release(&conn, "ordinary", now).expect_err("not a dispatched session");
+        assert!(error.to_string().contains("was not dispatched"), "{error}");
+        assert!(release(&conn, "no-such-session", now).is_err());
+        assert!(crate::release_dispatch_command(&fixture.home(), "no-such-session").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_release_command_is_parsed_and_stays_out_of_public_help() {
+        use clap::{CommandFactory, Parser};
+
+        let cli = crate::Cli::parse_from(["coven", "dispatch", "release", "abc123"]);
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Dispatch {
+                command: crate::DispatchCommand::Release { ref session_id },
+            }) if session_id == "abc123"
+        ));
+        let root = crate::Cli::command();
+        let dispatch = root
+            .get_subcommands()
+            .find(|command| command.get_name() == "dispatch")
+            .expect("dispatch command");
+        assert!(dispatch.is_hide_set());
     }
 }

@@ -1735,6 +1735,29 @@ root against each other.
 Writers the daemon cannot see (editors, other tools, processes started outside
 Coven) are never covered.
 
+### After a daemon restart
+
+A daemon that restarts marks the sessions its predecessor was hosting
+`orphaned`, and its liveness sweep does the same for a session whose process it
+can no longer find. The daemon keeps no process id, so it cannot tell whether an
+orphaned session is still writing. A dispatched session therefore keeps its
+root while `orphaned`: a dispatch or an ordinary launch into that root is
+refused with `409 project_root_reserved`, the record still carries `dispatch`,
+and a repeated `requestId` still returns it.
+
+Nothing settles an orphaned session on its own. The owner frees the root with
+
+```sh
+coven dispatch release <sessionId>
+```
+
+which records the release time as `dispatch.releasedAt` and leaves the session
+record otherwise unchanged. It runs against the local store, so it is available
+to the owner of the Coven home and to nobody else. It refuses a session that is
+still `created` or `running`, because killing that session is what releases a
+live hold, and it refuses a session that was not dispatched. A session that has
+already settled reports that it no longer holds its root.
+
 ### Responses
 
 | Status | Body | Meaning |
@@ -1764,6 +1787,9 @@ A dispatched session's record carries one extra member, on this route and on
   }
 }
 ```
+
+`dispatch.releasedAt` is present only after the owner released the root of an
+orphaned session.
 
 A session that was not dispatched has no `dispatch` member, and its record is
 byte-for-byte what it was before this route existed.
