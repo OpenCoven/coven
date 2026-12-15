@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashMap;
 use std::io::Write;
 #[cfg(unix)]
@@ -784,7 +785,7 @@ impl LiveSessionRuntime {
             owner_home: owner_home.as_deref(),
             deadline: run_deadline(&conn, projection.attempt_id.as_str()),
         };
-        crate::automations::trusted_launch::prepare(&conn, &scoped, chrono::Utc::now())
+        crate::automations::trusted_launch::prepare(&conn, &scoped, UtcTime::now())
             .map_err(|refusal| refused(refusal.code(), refusal.to_string()))
     }
 
@@ -1146,10 +1147,8 @@ fn run_deadline(conn: &rusqlite::Connection, attempt_id: &str) -> Option<Instant
         .ok()
         .flatten()
         .flatten()?;
-    let timeout_at = chrono::DateTime::parse_from_rfc3339(&timeout_at).ok()?;
-    let remaining = (timeout_at.with_timezone(&chrono::Utc) - chrono::Utc::now())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at).ok()?;
+    let remaining = Duration::try_from(timeout_at - UtcTime::now()).unwrap_or(Duration::ZERO);
     Some(Instant::now() + remaining)
 }
 
@@ -3362,7 +3361,8 @@ pub const STALE_CREATED_TTL_SECS: i64 = 600;
 /// exit path will ever fail it. A live direct owner still wins after the TTL.
 pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Result<usize> {
     let conn = crate::store::open_store(&coven_home.join("coven.sqlite3"))?;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS)).nanos_z();
+    let cutoff =
+        (UtcTime::now() - jiff::SignedDuration::from_secs(STALE_CREATED_TTL_SECS)).nanos_z();
     crate::store::mark_stale_created_sessions_failed(&conn, &cutoff, updated_at)
 }
 
@@ -7063,7 +7063,7 @@ where
                 Ok(body) => crate::session_policy::restricted_response(
                     body.as_deref().map(str::as_bytes),
                     authority,
-                    chrono::Utc::now().timestamp_millis(),
+                    UtcTime::now().timestamp_millis(),
                 )?,
                 Err(error) if error.downcast_ref::<std::string::FromUtf8Error>().is_some() => {
                     crate::session_policy::invalid_request(
@@ -10684,7 +10684,7 @@ mod tests {
                     "created",
                     "running",
                     None,
-                    &chrono::Utc::now().rfc3339_offset(),
+                    &UtcTime::now().rfc3339_offset(),
                 )?;
                 anyhow::ensure!(changed, "created row did not publish running");
                 let _ = published_tx.send(());
@@ -13375,8 +13375,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(include_str!(
             "../../../spec/coven-session-policy/v1/fixtures/request.json"
         ))?;
-        value["expiresAtUnixMs"] =
-            serde_json::json!(chrono::Utc::now().timestamp_millis() + 300_000);
+        value["expiresAtUnixMs"] = serde_json::json!(UtcTime::now().timestamp_millis() + 300_000);
         value["launch"]["title"] = serde_json::json!("caf\u{e9}");
         let compact = value.to_string();
         let padded = format!(" \n{compact}\n ");

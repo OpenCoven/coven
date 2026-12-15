@@ -1,5 +1,7 @@
 //! Identity-bound doctor transport; never opens the store or starts a daemon.
 use super::doctor::{Report, ACTION};
+#[cfg(test)]
+use crate::timestamp::UtcTime;
 use anyhow::{anyhow, bail, Result};
 use coven_client::{DaemonClient, DaemonEndpoint};
 use serde_json::{json, Value};
@@ -60,7 +62,7 @@ mod tests {
         let path = root.path().join("coven.sqlite3");
         crate::store::initialize_store(&path).unwrap();
         let conn = crate::store::open_store(&path).unwrap();
-        let report = super::super::doctor::inspect(&conn, chrono::Utc::now()).unwrap();
+        let report = super::super::doctor::inspect(&conn, UtcTime::now()).unwrap();
         json!({"ok": true, "accepted": true, "status": "completed", "action": ACTION,
             "event": null, "result": report})
     }

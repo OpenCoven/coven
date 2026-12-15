@@ -1,6 +1,6 @@
 //! Owner-local producer for the negotiated Psyche digest operation.
+use crate::timestamp::UtcTime;
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use chrono::{TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -362,7 +362,7 @@ fn run(
                     conn,
                     home,
                     AuthorityKeyRole::DispatchAuthority,
-                    Utc::now(),
+                    UtcTime::now(),
                 )?
                 .record()
                 .clone(),
@@ -468,7 +468,7 @@ fn run(
                                 .any(|operation| operation == Operation::RetentionReport.version())
                         });
                 }
-                authority_keys::ensure_role_keys(conn, home, Utc::now())?;
+                authority_keys::ensure_role_keys(conn, home, UtcTime::now())?;
             }
             let (packet, fresh) = crate::store::durable_transaction(conn, || {
                 let found = match packet(conn, key)? {
@@ -778,7 +778,7 @@ fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
     let decision = binding["threads"]["decisionId"]
         .as_str()
         .context("missing decision")?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let refused_grant = || {
         refused(
             ErrorCode::AuthorityRequired,
@@ -827,12 +827,12 @@ fn host_admission(tx: &Connection, home: &Path, packet: &Value, nonce: &str) -> 
     );
     stop::check(tx, packet)?;
     authorize_host_entry(tx, packet)?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let binding = &packet["executionBinding"];
     let until = binding["authorization"]["validUntil"]
         .as_str()
         .context("missing authority deadline")?
-        .parse::<chrono::DateTime<Utc>>()?;
+        .parse::<UtcTime>()?;
     ensure!(now < until, "authorization window closed");
     recovery::require_original_signer(tx, home, packet)?;
     TrustedAuthority::new(tx, home, now).psyche_host_admission(inv, nonce)
@@ -1089,7 +1089,7 @@ fn reserve(
             "Host did not advertise retention-report.1.",
         ));
     }
-    let now = Utc::now();
+    let now = UtcTime::now();
     let mission: Option<(String, String)> = conn
         .query_row(
             "SELECT occurrence_id,envelope_id FROM automation_missions WHERE automation_id=?1",
@@ -1132,7 +1132,8 @@ fn reserve(
             session_id: None,
             familiar_id: definition.familiar_id.as_deref(),
             runtime: RUNTIME,
-            timeout_at: now + TimeDelta::minutes(i64::from(definition.timeout_minutes)),
+            timeout_at: now
+                + jiff::SignedDuration::from_mins(i64::from(definition.timeout_minutes)),
         },
         now,
     )?;
@@ -1246,7 +1247,7 @@ fn settle(
     let run = binding.base.run_id.as_str();
     let attempt = binding.base.attempt_id.as_str();
     let occurrence = binding.base.occurrence_id.as_str();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let familiar:String=conn.query_row("SELECT familiar_id FROM automation_runs WHERE id=?1 AND status='running' AND runtime='psyche'",[run],|r|r.get(0))?;
     // The caller validated the result against the signed packet, so the terminal state
     // follows from the signed request alone. A failed attempt is never retried: every
@@ -1350,14 +1351,10 @@ fn read_receipt(
     let retained = receipts::read_authorized_receipt(
         conn,
         &id,
-        &TrustedAuthority::new(conn, home, Utc::now()),
+        &TrustedAuthority::new(conn, home, UtcTime::now()),
     )?
     .context("authorized receipt missing")?;
-    let produced = retained
-        .receipt
-        .produced_at
-        .as_str()
-        .parse::<chrono::DateTime<Utc>>()?;
+    let produced = retained.receipt.produced_at.as_str().parse::<UtcTime>()?;
     if produced < record.valid_from || record.valid_until.is_some_and(|end| produced >= end) {
         return Err(unavailable());
     }

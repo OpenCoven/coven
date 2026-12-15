@@ -77,7 +77,7 @@ pub(super) fn serve(
     );
     let signer = p256::ecdsa::SigningKey::from_pkcs8_der(&identity.private_key_der)?;
     state.registry.reload()?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let mut selected = None;
     // The registry enforces its 128-device bound. Inspect every admitted
     // record so an earlier unprovisioned device cannot hide a later pairing.

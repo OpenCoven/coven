@@ -185,6 +185,20 @@ decided when each slot arrives. If the daemon does not advertise the action,
 the command says so and sends nothing. The full rules are in the
 [API contract](../API-CONTRACT.md#automations-schedule-preview).
 
+#### Timezone corrections when upgrading from 2025b rules
+
+The scheduler and preview now use the same bundled 2026f timezone rules on macOS, Linux and Windows. Your saved timezone name stays the same. Check the next few slots with `coven automations schedule --dry-run` before upgrading a time-sensitive routine. A missing local hour is skipped. When an hour repeats, only its first occurrence runs.
+
+| Routine timezone | Change to the UTC schedule |
+| --- | --- |
+| `America/Vancouver`, `Canada/Pacific` | From November 1, 2026, the former winter shift disappears. A 09:00 routine that day runs at 16:00 UTC instead of 17:00 UTC. |
+| `America/Edmonton`, `America/Inuvik`, `America/Yellowknife`, `Canada/Mountain`, `America/Winnipeg`, `America/Rainy_River`, `Canada/Central` | From November 1, 2026, affected winter slots also move one hour earlier. |
+| `America/Havana`, `Cuba` | The November 2026 clock change is removed. Affected slots move one hour earlier until the rules converge in March 2027. |
+| `Africa/Casablanca`, `Africa/El_Aaiun` | From September 20, 2026, affected slots move one hour later as the offset changes to UTC. |
+| `Europe/Chisinau`, `Europe/Tiraspol` | The transition hour changes. For example, 02:00 on March 31, 2024 now maps to 00:00 UTC and 03:00 is skipped. |
+
+Existing occurrence IDs and recorded UTC times are kept. If a routine has already run under the earlier rules, check its history and preview together before resuming it around a changed slot.
+
 ### Retry or cancel a run
 
 These two commands change state through a running owner-local daemon. [`coven automations retry`](cli-automations-retry.md) opens a new attempt for a run held after failure, before its deadline.

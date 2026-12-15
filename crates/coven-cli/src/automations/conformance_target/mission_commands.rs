@@ -31,11 +31,11 @@
 //! - `{{bytes:N}}` is N bytes of text.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -334,9 +334,7 @@ struct Fixture {
 fn case_matches(case: &Case) -> Result<bool, &'static str> {
     let home = scheduler_conformance_tempdir()?;
     let projects = scheduler_conformance_tempdir()?;
-    let first_at = DateTime::parse_from_rfc3339(FIRST_AT)
-        .map_err(failed)?
-        .with_timezone(&Utc);
+    let first_at = crate::timestamp::parse_rfc3339(FIRST_AT).map_err(failed)?;
     let fixture = fixture(home.path(), projects.path(), first_at)?;
     let launching = LaunchingRuntime::new(fixture.home.join("coven.sqlite3"));
     let runtime: &dyn SessionRuntime = match case.runtime {
@@ -348,7 +346,7 @@ fn case_matches(case: &Case) -> Result<bool, &'static str> {
     let mut passed = true;
     for (index, step) in case.steps.iter().enumerate() {
         let minutes = i64::try_from(index).map_err(|_| "conformance vector is invalid")?;
-        let now = first_at + Duration::minutes(minutes);
+        let now = first_at + jiff::SignedDuration::from_mins(minutes);
         let before = durable_state(&fixture.conn)?;
         let (outcome, answer) = send(&fixture, runtime, step, first_at, now)?;
         let after = durable_state(&fixture.conn)?;
@@ -438,8 +436,8 @@ fn send(
     fixture: &Fixture,
     runtime: &dyn SessionRuntime,
     step: &Step,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: UtcTime,
+    now: UtcTime,
 ) -> Result<(Outcome, Value), &'static str> {
     let authority = match step.caller {
         Caller::Owner => CommandAuthority::OwnerLocal,
@@ -467,8 +465,10 @@ fn send(
     let conn = &fixture.conn;
     let executed = match step.command {
         Command::Submit => {
-            let launch_at =
-                now + Duration::minutes(i64::from(step.launch_after_minutes.unwrap_or(0)));
+            let launch_at = now
+                + jiff::SignedDuration::from_mins(i64::from(
+                    step.launch_after_minutes.unwrap_or(0),
+                ));
             execute_mission_submit_launching_at(conn, runtime, authority, body, now, launch_at)
         }
         Command::Get => execute_mission_get(conn, authority, &body),
@@ -498,7 +498,7 @@ fn daemon_step(
     runtime: &dyn SessionRuntime,
     step: &Step,
     mission_id: Option<&str>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<Value>, &'static str> {
     let conn = &fixture.conn;
     let mission_id = match step.command {
@@ -559,7 +559,7 @@ fn end_session(
     conn: &Connection,
     mission_id: &str,
     stream: Stream,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), &'static str> {
     let (attempt_id, session_id): (String, String) = conn
         .query_row(
@@ -711,7 +711,7 @@ impl SessionRuntime for LaunchingRuntime {
 }
 
 /// A copy of `value` with every whole-string token replaced.
-fn resolve(value: &Value, fixture: &Fixture, start: DateTime<Utc>) -> Result<Value, &'static str> {
+fn resolve(value: &Value, fixture: &Fixture, start: UtcTime) -> Result<Value, &'static str> {
     Ok(match value {
         Value::String(text) => match text
             .strip_prefix("{{")
@@ -736,11 +736,7 @@ fn resolve(value: &Value, fixture: &Fixture, start: DateTime<Utc>) -> Result<Val
     })
 }
 
-fn token_value(
-    token: &str,
-    fixture: &Fixture,
-    start: DateTime<Utc>,
-) -> Result<String, &'static str> {
+fn token_value(token: &str, fixture: &Fixture, start: UtcTime) -> Result<String, &'static str> {
     let invalid = "conformance vector is invalid";
     Ok(match token {
         "rootId" => fixture.root_id.clone(),
@@ -766,14 +762,14 @@ fn token_value(
             if !(-1_440..=1_440).contains(&minutes) {
                 return Err(invalid);
             }
-            (start + Duration::minutes(minutes)).millis_z()
+            (start + jiff::SignedDuration::from_mins(minutes)).millis_z()
         }
     })
 }
 
 /// A private Coven home with one familiar, registered and then revised, and
 /// a project directory outside it.
-fn fixture(home: &Path, projects: &Path, first_at: DateTime<Utc>) -> Result<Fixture, &'static str> {
+fn fixture(home: &Path, projects: &Path, first_at: UtcTime) -> Result<Fixture, &'static str> {
     crate::daemon::ensure_private_coven_home(home).map_err(failed)?;
     let conn = crate::store::open_store(&home.join("coven.sqlite3")).map_err(failed)?;
     std::fs::write(
@@ -792,7 +788,7 @@ fn fixture(home: &Path, projects: &Path, first_at: DateTime<Utc>) -> Result<Fixt
     ] {
         std::fs::write(declarations.join(file), text).map_err(failed)?;
     }
-    let ledger = |request: Value, at: DateTime<Utc>| {
+    let ledger = |request: Value, at: UtcTime| {
         let (status, response) =
             crate::familiar_ledger::route(&request, &conn, home, CommandAuthority::OwnerLocal, at);
         (status == 200)
@@ -806,7 +802,7 @@ fn fixture(home: &Path, projects: &Path, first_at: DateTime<Utc>) -> Result<Fixt
             "adoptionKey": "adopt:conformance:register",
             "familiarId": FAMILIAR,
         }),
-        first_at - Duration::minutes(10),
+        first_at - jiff::SignedDuration::from_mins(10),
     )?;
     let stale_revision_id = registered["revision"]["revisionId"]
         .as_str()
@@ -825,7 +821,7 @@ fn fixture(home: &Path, projects: &Path, first_at: DateTime<Utc>) -> Result<Fixt
             "familiarId": FAMILIAR,
             "expectedRevisionId": stale_revision_id,
         }),
-        first_at - Duration::minutes(5),
+        first_at - jiff::SignedDuration::from_mins(5),
     )?;
     let head = crate::familiar_ledger::live_head(&conn, FAMILIAR)
         .map_err(failed)?

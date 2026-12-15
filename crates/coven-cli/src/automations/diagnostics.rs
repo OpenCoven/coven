@@ -1,6 +1,6 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 pub const AUTOMATION_SCHEDULER_DIAGNOSTICS_SCHEMA_SQL: &str = "
@@ -82,9 +82,9 @@ pub struct SchedulerPassStatus {
 
 pub(crate) struct SchedulerPassRecord<'a> {
     pub trigger: &'a str,
-    pub scheduled_at: DateTime<Utc>,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
+    pub scheduled_at: UtcTime,
+    pub started_at: UtcTime,
+    pub finished_at: UtcTime,
     pub duration_ms: i64,
     pub status: &'a str,
     pub error_class: Option<&'a str>,
@@ -186,7 +186,7 @@ pub(crate) fn record_scheduler_pass(
     Ok(())
 }
 
-pub fn scheduler_status(conn: &Connection, now: DateTime<Utc>) -> Result<SchedulerStatus> {
+pub fn scheduler_status(conn: &Connection, now: UtcTime) -> Result<SchedulerStatus> {
     let transaction = conn
         .unchecked_transaction()
         .context("failed to begin automations scheduler status snapshot")?;
@@ -217,13 +217,9 @@ pub fn scheduler_status(conn: &Connection, now: DateTime<Utc>) -> Result<Schedul
     let oldest_eligible_age_ms = oldest_eligible_at
         .as_deref()
         .map(|scheduled_for| -> Result<i64> {
-            let scheduled_for = DateTime::parse_from_rfc3339(scheduled_for)
-                .context("oldest eligible occurrence has invalid scheduled_for")?
-                .with_timezone(&Utc);
-            Ok(now
-                .signed_duration_since(scheduled_for)
-                .num_milliseconds()
-                .max(0))
+            let scheduled_for = crate::timestamp::parse_rfc3339(scheduled_for)
+                .context("oldest eligible occurrence has invalid scheduled_for")?;
+            Ok(now.signed_duration_since(scheduled_for).as_millis().max(0) as i64)
         })
         .transpose()?;
     let queue = SchedulerQueueStatus {
@@ -269,14 +265,14 @@ pub fn scheduler_status(conn: &Connection, now: DateTime<Utc>) -> Result<Schedul
         .optional()
         .context("failed to read the last automations scheduler pass")?;
     if let Some(pass) = last_pass.as_mut() {
-        let scheduled_at = DateTime::parse_from_rfc3339(&pass.scheduled_at)
+        let scheduled_at = crate::timestamp::parse_rfc3339(&pass.scheduled_at)
             .context("scheduler pass has invalid scheduled_at")?;
-        let started_at = DateTime::parse_from_rfc3339(&pass.started_at)
+        let started_at = crate::timestamp::parse_rfc3339(&pass.started_at)
             .context("scheduler pass has invalid started_at")?;
         pass.start_lag_ms = started_at
             .signed_duration_since(scheduled_at)
-            .num_milliseconds()
-            .max(0);
+            .as_millis()
+            .max(0) as i64;
     }
     transaction
         .commit()
@@ -292,7 +288,7 @@ pub fn scheduler_status(conn: &Connection, now: DateTime<Utc>) -> Result<Schedul
     })
 }
 
-fn iso(value: DateTime<Utc>) -> String {
+fn iso(value: UtcTime) -> String {
     value.millis_z()
 }
 
@@ -306,16 +302,16 @@ fn sqlite_count(value: Option<usize>, label: &str) -> Result<Option<i64>> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
+    use crate::timestamp::UtcTime;
 
     use super::{record_scheduler_pass, scheduler_status, SchedulerPassRecord};
 
-    fn pass<'a>(trigger: &'a str, scheduled_at: chrono::DateTime<Utc>) -> SchedulerPassRecord<'a> {
+    fn pass<'a>(trigger: &'a str, scheduled_at: UtcTime) -> SchedulerPassRecord<'a> {
         SchedulerPassRecord {
             trigger,
             scheduled_at,
-            started_at: scheduled_at + chrono::Duration::milliseconds(10),
-            finished_at: scheduled_at + chrono::Duration::milliseconds(25),
+            started_at: scheduled_at + jiff::SignedDuration::from_millis(10),
+            finished_at: scheduled_at + jiff::SignedDuration::from_millis(25),
             duration_ms: 25,
             status: "succeeded",
             error_class: None,
@@ -333,7 +329,7 @@ mod tests {
         let path = temp.path().join("coven.sqlite3");
         crate::store::initialize_store(&path).unwrap();
         let conn = crate::store::open_store(&path).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 12, 0, 0).unwrap();
         let first =
             crate::automations::leadership::SchedulerLeadership::acquire(temp.path(), &conn, now)
                 .unwrap();
@@ -344,27 +340,27 @@ mod tests {
         let second = crate::automations::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
         record_scheduler_pass(
             &conn,
             &second.fence(),
-            &pass("wake", now + chrono::Duration::seconds(1)),
+            &pass("wake", now + jiff::SignedDuration::from_secs(1)),
         )
         .unwrap();
 
         let error = record_scheduler_pass(
             &conn,
             &stale_fence,
-            &pass("deadline", now + chrono::Duration::seconds(2)),
+            &pass("deadline", now + jiff::SignedDuration::from_secs(2)),
         )
         .unwrap_err();
         assert!(
             error.to_string().contains("scheduler fence is stale"),
             "{error:#}"
         );
-        let status = scheduler_status(&conn, now + chrono::Duration::seconds(2)).unwrap();
+        let status = scheduler_status(&conn, now + jiff::SignedDuration::from_secs(2)).unwrap();
         let last_pass = status.last_pass.unwrap();
         assert_eq!(last_pass.generation, second.fence().generation());
         assert_eq!(last_pass.trigger, "wake");

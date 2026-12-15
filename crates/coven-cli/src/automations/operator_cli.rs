@@ -1,6 +1,8 @@
 //! Owner-local, read-only operator views over the daemon's control actions.
 //! Keep diagnostics separate from raw run records, which can contain logs.
 
+#[cfg(test)]
+use crate::timestamp::UtcTime;
 use anyhow::{anyhow, bail, Result};
 use coven_client::{DaemonClient, DaemonEndpoint};
 use serde::{Deserialize, Serialize};
@@ -686,7 +688,7 @@ mod tests {
         let _leadership = crate::automations::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            chrono::Utc::now(),
+            UtcTime::now(),
         )
         .unwrap();
         let view = View::Explain("daily");

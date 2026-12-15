@@ -121,7 +121,7 @@ fn signed(
     body: &[u8],
     step_up: impl FnOnce(&[u8]) -> Vec<(&'static str, String)>,
 ) -> Vec<u8> {
-    let timestamp = Utc::now().timestamp();
+    let timestamp = UtcTime::now().timestamp();
     let nonce = encode(rand::random::<[u8; 32]>());
     let digest = encode(Sha256::digest(body));
     let canonical =
@@ -278,7 +278,7 @@ impl Host {
         let key = SigningKey::from_slice(&[seed; 32]).unwrap();
         let step_up = SigningKey::from_slice(&[seed + 1; 32]).unwrap();
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let public = encode(key.verifying_key().to_sec1_point(false).as_bytes());
         let record = DeviceRecord {
             id,
@@ -543,13 +543,16 @@ impl Host {
 
     /// Current grant binding, as the operator's device authority reports it.
     fn grant(&self, id: Uuid) -> (Uuid, u64) {
-        let view = self.operator.inspect(&id.to_string(), Utc::now()).unwrap();
+        let view = self
+            .operator
+            .inspect(&id.to_string(), UtcTime::now())
+            .unwrap();
         (view.grant_id, view.revocation_epoch)
     }
     /// Operator grant reissue through the device authority, which shares no
     /// registry handle with the runtime.
     fn reissue(&self, id: Uuid, minimum_assurance: AssuranceLevel) {
-        let now = Utc::now();
+        let now = UtcTime::now();
         self.operator
             .reissue_grant(
                 &id.to_string(),
@@ -557,14 +560,16 @@ impl Host {
                     scopes: vec![DeviceScope::MemoryRead],
                     restrictions: DeviceGrantRestrictions::default(),
                     minimum_assurance,
-                    expires_at: now + chrono::Duration::hours(1),
+                    expires_at: now + jiff::SignedDuration::from_hours(1),
                 },
                 now,
             )
             .unwrap();
     }
     fn suspend(&self, id: Uuid) {
-        self.operator.suspend(&id.to_string(), Utc::now()).unwrap();
+        self.operator
+            .suspend(&id.to_string(), UtcTime::now())
+            .unwrap();
     }
     fn resume(&self, id: Uuid) {
         self.operator.resume(&id.to_string()).unwrap();
@@ -574,12 +579,15 @@ impl Host {
             .revoke(
                 &id.to_string(),
                 DeviceRevocationReason::Ordinary,
-                Utc::now(),
+                UtcTime::now(),
             )
             .unwrap();
     }
     fn is_revoked(&self, id: Uuid) -> bool {
-        let view = self.operator.inspect(&id.to_string(), Utc::now()).unwrap();
+        let view = self
+            .operator
+            .inspect(&id.to_string(), UtcTime::now())
+            .unwrap();
         view.status == DeviceLifecycleStatus::Revoked
     }
 }
@@ -677,16 +685,15 @@ impl Phone {
             .unwrap()
             .try_into()
             .unwrap();
-        let expires: DateTime<Utc> = challenge.data()["expiresAt"]
+        let expires: UtcTime = challenge.data()["expiresAt"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
-        let millisecond = |time: DateTime<Utc>| {
-            DateTime::<Utc>::from_timestamp_millis(time.timestamp_millis()).unwrap()
-        };
-        let issued_at = millisecond(Utc::now()) + chrono::Duration::milliseconds(1);
-        while Utc::now() < issued_at {
+        let millisecond =
+            |time: UtcTime| UtcTime::from_timestamp_millis(time.timestamp_millis()).unwrap();
+        let issued_at = millisecond(UtcTime::now()) + jiff::SignedDuration::from_millis(1);
+        while UtcTime::now() < issued_at {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (grant_id, revocation_epoch) = host.grant(self.id);
@@ -715,7 +722,7 @@ impl Phone {
         .canonical_bytes();
         let signature: Signature = self.step_up.sign(&bytes);
         proof.signature = encode(signature.to_der().as_bytes());
-        let text = |time: DateTime<Utc>| time.millis_z();
+        let text = |time: UtcTime| time.millis_z();
         vec![
             ("x-coven-assurance-context", "request".into()),
             ("x-coven-assurance-challenge", encode(proof.challenge)),
@@ -1606,7 +1613,7 @@ fn v1_material_is_refused_after_the_v2_floor_on_both_ingress_paths() {
         .unwrap();
     let legacy = |transport: Transport| {
         let direct = transport == Transport::Direct;
-        let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+        let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
         let (room, credential) = provisioning.rendezvous(slot, direct).unwrap();
         let (server, records) = host.open(transport, &room, &credential);
         (

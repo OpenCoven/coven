@@ -81,8 +81,7 @@ fn project(
         return Err(invalid());
     }
     let page: Page = serde_json::from_value(response["result"].clone()).map_err(|_| invalid())?;
-    let observed =
-        chrono::DateTime::parse_from_rfc3339(&page.observed_at).map_err(|_| invalid())?;
+    let observed = crate::timestamp::parse_rfc3339(&page.observed_at).map_err(|_| invalid())?;
     if page.schema_version != SCHEMA
         || page.observed_at.len() > 64
         || page.leases.len() > usize::from(limit)
@@ -152,7 +151,7 @@ fn project(
         }
         match (&lease.lease_expires_at, &lease.expiry) {
             (Some(value), Expiry::Active | Expiry::Expired) if value.len() <= 64 => {
-                let at = chrono::DateTime::parse_from_rfc3339(value).map_err(|_| invalid())?;
+                let at = crate::timestamp::parse_rfc3339(value).map_err(|_| invalid())?;
                 if (at > observed) != matches!(lease.expiry, Expiry::Active) {
                     return Err(invalid());
                 }

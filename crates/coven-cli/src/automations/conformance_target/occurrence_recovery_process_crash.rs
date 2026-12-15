@@ -3,10 +3,10 @@
 //! handles the owner's `occurrence.recover.v1`. The parent restarts the
 //! daemon's scheduler and sends the same request again. Both launch through
 //! no-op runtimes; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -292,10 +292,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks. A retry opens attempt 2, returns the occurrence to
@@ -357,10 +355,7 @@ impl crate::api::SessionRuntime for UnconfirmedStops {
 /// the owner cancel it through a runtime that never confirms the stop, and
 /// restarts the daemon, which loses the session. Returns the restarted
 /// daemon's leadership and the occurrence's id.
-fn unresolved(
-    home: &Path,
-    base: DateTime<Utc>,
-) -> Result<(SchedulerLeadership, String), &'static str> {
+fn unresolved(home: &Path, base: UtcTime) -> Result<(SchedulerLeadership, String), &'static str> {
     let path = crate::api::store_path(home);
     let conn = &crate::store::open_store(&path).map_err(|_| FAILED)?;
     let claim_at = at(base, CLAIM);
@@ -692,7 +687,7 @@ fn reissue(
     conn: &Connection,
     occurrence_id: &str,
     determination: Determination,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Reissue, &'static str> {
     let execution = execute_occurrence_recovery(conn, request(occurrence_id, determination), now)
         .map_err(|_| REFUSED)?;
@@ -794,7 +789,7 @@ struct Restarted {
 fn recover(
     home: &Path,
     path: &Path,
-    base: DateTime<Utc>,
+    base: UtcTime,
     determination: Determination,
 ) -> Result<Restarted, &'static str> {
     let before_restart = snapshot(&crate::store::open_store(path).map_err(|_| FAILED)?)?;

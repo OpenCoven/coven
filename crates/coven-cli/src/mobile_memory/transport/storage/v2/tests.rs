@@ -22,7 +22,7 @@ impl Fixture {
         let device = SigningKey::from_slice(&[2; 32]).unwrap();
         let registry = DeviceRegistry::load(home.path()).unwrap();
         let id = Uuid::from_u128(5);
-        let now = Utc::now();
+        let now = UtcTime::now();
         let key = URL_SAFE_NO_PAD.encode(device.verifying_key().to_sec1_point(false).as_bytes());
         let record = DeviceRecord {
             id,
@@ -162,7 +162,7 @@ fn host_consumption_survives_reload_rejects_stale_commit_and_rechecks_revocation
     )
     .is_err());
     assert_eq!(f.snapshot().unwrap().floors, [0, 3]);
-    f.registry.revoke(f.id, Utc::now()).unwrap();
+    f.registry.revoke(f.id, UtcTime::now()).unwrap();
     assert!(consume(
         f.home.path(),
         &f.registry,
@@ -486,7 +486,7 @@ fn changed_grant_burns_pending_generation_and_never_reuses_its_seed_or_authority
             .unwrap();
         }
         let record = f.registry.authorization_record(f.id).unwrap().unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let replacement = record
             .grant
             .reissue(
@@ -495,7 +495,7 @@ fn changed_grant_burns_pending_generation_and_never_reuses_its_seed_or_authority
                 record.grant.restrictions.clone(),
                 record.grant.minimum_assurance,
                 now,
-                now + chrono::Duration::hours(1),
+                now + jiff::SignedDuration::from_hours(1),
             )
             .unwrap();
         let replacement_id = replacement.id;
@@ -745,7 +745,7 @@ fn restored_pairing_requires_fresh_generation_and_epoch_ack_before_admission() {
         "old acknowledgment cleared restore boundary"
     );
     let record = f.registry.authorization_record(f.id).unwrap().unwrap();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let replacement = record
         .grant
         .reissue(
@@ -754,7 +754,7 @@ fn restored_pairing_requires_fresh_generation_and_epoch_ack_before_admission() {
             record.grant.restrictions.clone(),
             record.grant.minimum_assurance,
             now,
-            now + chrono::Duration::hours(1),
+            now + jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
     f.registry.replace_grant(f.id, replacement).unwrap();
@@ -881,7 +881,7 @@ fn restore_ack_journal_barrier_failure_aborts_and_both_retained_images_retry_saf
         let journal_path = f.home.path().join("mobile/transport-restore.json");
         let old_journal = fs::read(&journal_path).unwrap();
         let record = f.registry.authorization_record(f.id).unwrap().unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let replacement = record
             .grant
             .reissue(
@@ -890,7 +890,7 @@ fn restore_ack_journal_barrier_failure_aborts_and_both_retained_images_retry_saf
                 record.grant.restrictions.clone(),
                 record.grant.minimum_assurance,
                 now,
-                now + chrono::Duration::hours(1),
+                now + jiff::SignedDuration::from_hours(1),
             )
             .unwrap();
         f.registry.replace_grant(f.id, replacement).unwrap();

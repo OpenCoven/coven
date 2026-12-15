@@ -27,7 +27,7 @@ fn policy() -> IntroductionPolicy {
 
 struct Fixture {
     home: tempfile::TempDir,
-    now: DateTime<Utc>,
+    now: UtcTime,
     old: SigningKey,
     new: SigningKey,
     store: OwnerPolicyStore,
@@ -36,7 +36,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let old = SigningKey::from_slice(&[11; 32]).unwrap();
         let store = OwnerPolicyStore::open(home.path(), AUDIENCE).unwrap();
         let proposal = PolicyProposal {
@@ -45,7 +45,7 @@ impl Fixture {
             policy: policy(),
             nonce: [1; 32],
             issued_at: now,
-            expires_at: now + chrono::Duration::seconds(60),
+            expires_at: now + jiff::SignedDuration::from_secs(60),
         };
         let action = store.install_action(&public(&old), &proposal).unwrap();
         store
@@ -73,7 +73,7 @@ impl Fixture {
             policy,
             nonce: [head.revision as u8 + 20; 32],
             issued_at: self.now,
-            expires_at: self.now + chrono::Duration::seconds(120),
+            expires_at: self.now + jiff::SignedDuration::from_secs(120),
         }
     }
 
@@ -190,7 +190,7 @@ fn recovery_request(
         fixture.now,
     )
     .unwrap();
-    grant.expires_at = Some(fixture.now + chrono::Duration::hours(1));
+    grant.expires_at = Some(fixture.now + jiff::SignedDuration::from_hours(1));
     let request = crate::mobile_memory::recovery::AccessRecoveryRequest {
         version: 1,
         audience: AUDIENCE,
@@ -204,7 +204,7 @@ fn recovery_request(
         // Only uniqueness matters; a fixed value would be a reused nonce.
         nonce: rand::random(),
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(120),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(120),
     };
     (request, destination)
 }

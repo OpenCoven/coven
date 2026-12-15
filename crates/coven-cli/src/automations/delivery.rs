@@ -21,10 +21,10 @@
 //! (coven#857).
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -72,7 +72,7 @@ pub struct DeliveryReport {
     pub warnings: Vec<String>,
 }
 
-fn iso(instant: DateTime<Utc>) -> String {
+fn iso(instant: UtcTime) -> String {
     instant.millis_z()
 }
 
@@ -116,7 +116,7 @@ pub fn deliver_pending_results(
     coven_home: &Path,
     conn: &Connection,
     runtime: Option<&dyn SessionRuntime>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<DeliveryReport> {
     let pending: Vec<String> = conn
         .prepare(
@@ -237,7 +237,7 @@ fn discharge(
     conn: &Connection,
     run_id: &str,
     notice: &NewNotice<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Discharge> {
     anyhow::ensure!(
         conn.is_autocommit(),
@@ -295,7 +295,7 @@ fn fail(
     report: &mut DeliveryReport,
     run_id: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     let changed = conn
         .execute(
@@ -567,11 +567,9 @@ pub(crate) mod tests {
         Some(json!({"kind": "main-session"}))
     }
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-18T09:00:00.000Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + chrono::Duration::seconds(seconds)
+    fn at(seconds: i64) -> UtcTime {
+        crate::timestamp::parse_rfc3339("2026-10-18T09:00:00.000Z").unwrap()
+            + jiff::SignedDuration::from_secs(seconds)
     }
 
     fn start(conn: &Connection, automation_id: &str, run_id: &str) {
@@ -636,8 +634,8 @@ pub(crate) mod tests {
         output: &str,
         status: &str,
         exit_code: Option<i32>,
-    ) -> (String, DateTime<Utc>) {
-        let launched_at = Utc::now();
+    ) -> (String, UtcTime) {
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(&f.conn, &NoopSessionRuntime, routine, launched_at).unwrap();
         let session_id = outcome.session_id.unwrap();
         if !output.is_empty() {
@@ -654,7 +652,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        let finished_at = launched_at + chrono::Duration::seconds(5);
+        let finished_at = launched_at + jiff::SignedDuration::from_secs(5);
         store::update_session_terminal_if_active(
             &f.conn,
             &session_id,
@@ -1244,7 +1242,7 @@ pub(crate) mod tests {
         assert_eq!(run(&f.conn, &run_id).status, "running");
         assert_eq!(run(&f.conn, &run_id).delivery, None);
         // ...and settles failed once the deadline passes with none opened.
-        let after_deadline = finished_at + chrono::Duration::minutes(31);
+        let after_deadline = finished_at + jiff::SignedDuration::from_mins(31);
         settle_finished_runs(&f.conn, after_deadline).unwrap();
         assert_eq!(run(&f.conn, &run_id).status, "failed");
 

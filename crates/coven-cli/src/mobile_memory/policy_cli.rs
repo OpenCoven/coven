@@ -7,9 +7,9 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use serde::Serialize;
@@ -120,7 +120,7 @@ pub fn run_root_change(
         kind,
         &key,
         policy,
-        Utc::now(),
+        UtcTime::now(),
         rand::random(),
         &mut reader,
     )? {
@@ -152,7 +152,14 @@ pub fn run_rotate_root(old_key: &Path, new_key: &Path, assume_yes: bool) -> Resu
         stdin.read_line(&mut line)?;
         Ok(line.trim().to_owned())
     };
-    match apply_root_rotation(&store, &old, &new, Utc::now(), rand::random(), &mut reader)? {
+    match apply_root_rotation(
+        &store,
+        &old,
+        &new,
+        UtcTime::now(),
+        rand::random(),
+        &mut reader,
+    )? {
         Some(head) => {
             println!(
                 "Owner root rotated at policy revision {}; the event is in the mobile audit log.",
@@ -170,7 +177,7 @@ pub(super) fn apply_root_rotation(
     store: &OwnerPolicyStore,
     old: &SigningKey,
     new: &SigningKey,
-    now: DateTime<Utc>,
+    now: UtcTime,
     nonce: [u8; 32],
     reader: &mut impl FnMut(&str) -> Result<String>,
 ) -> Result<Option<InstalledPolicy>> {
@@ -190,7 +197,7 @@ pub(super) fn apply_root_rotation(
         policy: head.policy.clone(),
         nonce,
         issued_at: now,
-        expires_at: now + chrono::Duration::seconds(ROOT_ACTION_SECONDS),
+        expires_at: now + jiff::SignedDuration::from_secs(ROOT_ACTION_SECONDS),
     };
     let action = store.rotation_action(&incoming, &proposal)?;
     let mut review = String::from("Review the exact owner-root rotation:\n");
@@ -244,7 +251,7 @@ pub(super) fn apply_root_change(
     kind: PolicyChangeKind,
     key: &SigningKey,
     policy: IntroductionPolicy,
-    now: DateTime<Utc>,
+    now: UtcTime,
     nonce: [u8; 32],
     reader: &mut impl FnMut(&str) -> Result<String>,
 ) -> Result<Option<InstalledPolicy>> {
@@ -256,7 +263,7 @@ pub(super) fn apply_root_change(
         policy,
         nonce,
         issued_at: now,
-        expires_at: now + chrono::Duration::seconds(ROOT_ACTION_SECONDS),
+        expires_at: now + jiff::SignedDuration::from_secs(ROOT_ACTION_SECONDS),
     };
     let action = match (kind, &current) {
         (PolicyChangeKind::Install, None) => store.install_action(&root, &proposal)?,
@@ -398,7 +405,7 @@ struct ShownPolicy {
     maximum_grant_lifetime_seconds: u32,
     required_assurance: RequestedAssurance,
     maximum_step_up_age_seconds: u32,
-    committed_at: DateTime<Utc>,
+    committed_at: UtcTime,
 }
 
 impl From<&InstalledPolicy> for ShownPolicy {
@@ -485,7 +492,7 @@ fn join(ids: &[Uuid]) -> String {
         .join(", ")
 }
 
-fn timestamp(value: DateTime<Utc>) -> String {
+fn timestamp(value: UtcTime) -> String {
     value.millis_z()
 }
 

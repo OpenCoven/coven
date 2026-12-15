@@ -7,7 +7,6 @@
 use crate::timestamp::Rfc3339;
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::{types::Value as SqlValue, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -156,9 +155,8 @@ fn case_matches(case: &Case) -> Result<bool, &'static str> {
     let store = home.path().join("coven.sqlite3");
     let open =
         || crate::store::open_store(&store).map_err(|_| "conformance suite execution failed");
-    let first_recorded_at = DateTime::parse_from_rfc3339(FIRST_RECORDED_AT)
-        .map_err(|_| "conformance suite execution failed")?
-        .with_timezone(&Utc);
+    let first_recorded_at = crate::timestamp::parse_rfc3339(FIRST_RECORDED_AT)
+        .map_err(|_| "conformance suite execution failed")?;
 
     let mut conn: Connection = open()?;
     let mut responses: Vec<Option<Value>> = Vec::with_capacity(case.steps.len());
@@ -172,7 +170,7 @@ fn case_matches(case: &Case) -> Result<bool, &'static str> {
         };
         let before = durable_state(&conn)?;
         let minutes = i64::try_from(index).map_err(|_| "conformance vector is invalid")?;
-        let recorded_at = (first_recorded_at + Duration::minutes(minutes)).millis_z();
+        let recorded_at = (first_recorded_at + jiff::SignedDuration::from_mins(minutes)).millis_z();
         let (_, response) = command_envelope::route(
             &json!({ "action": command_envelope::ACTION, "envelope": envelope }),
             &conn,

@@ -154,7 +154,7 @@ pub(crate) fn valid_stream(kind: StreamArg, id: Option<&str>) -> bool {
 fn is_time(value: &str) -> bool {
     value.len() <= 64
         && serde_json::from_value::<Timestamp>(json!(value)).is_ok()
-        && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+        && crate::timestamp::parse_rfc3339(value).is_ok()
 }
 
 fn request(query: &Query<'_>) -> Result<Value> {

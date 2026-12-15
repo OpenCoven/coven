@@ -156,7 +156,7 @@ pub fn redact_text_with_config(text: &str, config: &PrivacyConfig) -> String {
     out
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn redact_value(value: &Value) -> Value {
     redact_value_with_config(value, &PrivacyConfig::default())
 }

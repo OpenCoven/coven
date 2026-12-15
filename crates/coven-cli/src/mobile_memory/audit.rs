@@ -3,8 +3,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -120,10 +120,10 @@ pub struct DeviceRotationAuditTransition {
     pub source_revocation_epoch: u64,
     pub replacement_grant_id: Uuid,
     pub replacement_revocation_epoch: u64,
-    pub occurred_at: DateTime<Utc>,
-    pub audited_at: Option<DateTime<Utc>>,
+    pub occurred_at: UtcTime,
+    pub audited_at: Option<UtcTime>,
     #[serde(default)]
-    pub authorization_key_cleanup_completed_at: Option<DateTime<Utc>>,
+    pub authorization_key_cleanup_completed_at: Option<UtcTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,8 +136,8 @@ pub struct DeviceGrantReissueAuditTransition {
     pub previous_revocation_epoch: u64,
     pub replacement_grant_id: Uuid,
     pub replacement_revocation_epoch: u64,
-    pub occurred_at: DateTime<Utc>,
-    pub audited_at: Option<DateTime<Utc>>,
+    pub occurred_at: UtcTime,
+    pub audited_at: Option<UtcTime>,
 }
 
 pub(crate) struct AuditDeliveryReceipt {
@@ -153,7 +153,7 @@ impl AuditDeliveryReceipt {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MobileAuditRecord {
-    timestamp: DateTime<Utc>,
+    timestamp: UtcTime,
     event: MobileAuditEvent,
     #[serde(skip_serializing_if = "Option::is_none")]
     device_id: Option<Uuid>,
@@ -167,7 +167,7 @@ struct MobileAuditRecord {
 
 pub fn append_event(
     coven_home: &Path,
-    timestamp: DateTime<Utc>,
+    timestamp: UtcTime,
     event: MobileAuditEvent,
     device_id: Option<Uuid>,
 ) -> Result<()> {
@@ -230,7 +230,7 @@ pub(crate) fn append_grant_reissue_event(
 pub(super) fn append_policy_event(
     coven_home: &Path,
     transition_id: Uuid,
-    occurred_at: DateTime<Utc>,
+    occurred_at: UtcTime,
     event: MobileAuditEvent,
 ) -> Result<AuditDeliveryReceipt> {
     let _guard = AuditStoreLock::acquire(coven_home)?;
@@ -414,7 +414,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         append_event(
             home.path(),
-            Utc::now(),
+            UtcTime::now(),
             MobileAuditEvent::GatewayStarted,
             None,
         )
@@ -431,7 +431,7 @@ mod tests {
         // This is the actual coarse audit append used by listener startup.
         append_event(
             home.path(),
-            Utc::now(),
+            UtcTime::now(),
             MobileAuditEvent::GatewayStarted,
             None,
         )
@@ -474,7 +474,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         append_event(
             home.path(),
-            Utc::now(),
+            UtcTime::now(),
             MobileAuditEvent::GatewayStarted,
             None,
         )
@@ -491,7 +491,7 @@ mod tests {
             loop {
                 match append_event(
                     home.path(),
-                    Utc::now(),
+                    UtcTime::now(),
                     MobileAuditEvent::GatewayStopped,
                     None,
                 ) {
@@ -534,7 +534,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         append_event(
             home.path(),
-            Utc::now(),
+            UtcTime::now(),
             MobileAuditEvent::GatewayStarted,
             None,
         )
@@ -548,7 +548,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let result = append_event(
                 &worker_home,
-                Utc::now(),
+                UtcTime::now(),
                 MobileAuditEvent::GatewayStopped,
                 None,
             );
@@ -578,7 +578,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         append_event(
             temp.path(),
-            DateTime::from_timestamp(1_785_326_400, 0).unwrap(),
+            UtcTime::from_timestamp(1_785_326_400, 0).unwrap(),
             MobileAuditEvent::AuthenticationRejected,
             Some(Uuid::from_u128(1)),
         )
@@ -608,7 +608,7 @@ mod tests {
         ] {
             append_event(
                 temp.path(),
-                DateTime::from_timestamp(1_785_326_400, 0).unwrap(),
+                UtcTime::from_timestamp(1_785_326_400, 0).unwrap(),
                 event,
                 Some(Uuid::from_u128(1)),
             )
@@ -629,7 +629,7 @@ mod tests {
         let lock_path = mobile.join(".audit.lock");
         let held_lock = crate::state_lock::open_lock_file(&lock_path).unwrap();
         held_lock.lock_exclusive().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let first = DeviceRotationAuditTransition {
             transition_id: Uuid::from_u128(10),
             source_device_id: Uuid::from_u128(1),
@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn transition_retry_discards_only_a_truncated_final_audit_suffix() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         append_event(
             temp.path(),
             now,
@@ -741,7 +741,7 @@ mod tests {
     #[test]
     fn transition_retry_preserves_and_deduplicates_valid_final_record_without_newline() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let path = ensure_private_mobile_dir(temp.path())
             .unwrap()
             .join(AUDIT_FILE);
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn transition_retry_fails_closed_on_middle_corruption_and_preserves_evidence() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         append_event(
             temp.path(),
             now,

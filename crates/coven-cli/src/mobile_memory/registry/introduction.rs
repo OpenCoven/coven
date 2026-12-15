@@ -26,7 +26,7 @@ impl DeviceRegistry {
         &self,
         source_ids: &[Uuid],
         enrollment: PendingEnrollment,
-        now: DateTime<Utc>,
+        now: UtcTime,
         verify: impl FnOnce(&[(DeviceAuthorizationRecord, DeviceAuthorizationKeyRecord)]) -> Result<()>,
     ) -> Result<(DeviceAuthorizationRecord, IntroductionTransition)> {
         let PendingEnrollment {
@@ -111,7 +111,7 @@ impl DeviceRegistry {
     pub(in crate::mobile_memory) fn mark_introduction_audited(
         &self,
         receipt: &AuditDeliveryReceipt,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         let _lock = self.acquire_store_lock()?;
         let mut loaded = read_registry(&self.path)?;
