@@ -60,8 +60,13 @@ def run_test(exe, name, env, ignored=False):
     if sys.platform == "darwin":
         cmd = ["/usr/bin/time", "-l", *cmd]
     start = time.monotonic()
-    result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, timeout=600)
+    print("starting", name, flush=True)
+    try:
+        result = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=600)
+    except subprocess.TimeoutExpired as exc:
+        print((exc.stdout or b"").decode(errors="replace"), flush=True)
+        raise
     print(result.stdout, flush=True)
     print(name, "elapsed seconds", time.monotonic() - start, flush=True)
     result.check_returncode()

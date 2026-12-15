@@ -256,6 +256,40 @@ fn resources() -> io::Result<usize> {
     std::fs::read_dir("/dev/fd")?.try_fold(0, |n, entry| entry.map(|_| n + 1))
 }
 
+// Compare an empty system console without cursor inheritance with the
+// portable-pty console. Only handles created by this fixture are owned here.
+#[cfg(windows)]
+fn empty_system_console() -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{ClosePseudoConsole, CreatePseudoConsole, COORD};
+    let (input, _writer) = io::pipe()?;
+    let (mut reader, output) = io::pipe()?;
+    let mut console = 0;
+    let drain = thread::spawn(move || io::copy(&mut reader, &mut io::sink()));
+    // SAFETY: Both pipe ends stay live during creation. On success we own
+    // exactly one HPCON and close it while its output is still being drained.
+    let result = unsafe {
+        CreatePseudoConsole(
+            COORD { X: 80, Y: 24 },
+            input.as_raw_handle(),
+            output.as_raw_handle(),
+            0,
+            &mut console,
+        )
+    };
+    drop(input);
+    drop(output);
+    if result < 0 {
+        return Err(io::Error::other(format!(
+            "CreatePseudoConsole: {result:#x}"
+        )));
+    }
+    // SAFETY: successful creation above transferred this console to us.
+    unsafe { ClosePseudoConsole(console) };
+    drain.join().unwrap()?;
+    Ok(())
+}
+
 // Isolate command construction, ConPTY allocation and the complete launcher.
 // Run these controls in their own process, before the measured trials.
 #[cfg(windows)]
@@ -263,29 +297,37 @@ fn resources() -> io::Result<usize> {
 #[ignore = "manual native handle qualification, requires an isolated process"]
 fn windows_pty_resource_phases() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    for phase in ["builder", "console", "child", "detached"] {
+    for phase in ["builder", "detached", "system", "child", "console"] {
         for i in 0..12 {
             let before = resources()?;
             match phase {
                 "builder" => drop(portable_pty::CommandBuilder::new("cmd.exe")),
-                "console" => {
+                "system" => empty_system_console()?,
+                "console" | "child" => {
                     let pair = portable_pty::native_pty_system().openpty(super::terminal_size())?;
-                    drop(pair);
-                }
-                "child" => {
-                    let pair = portable_pty::native_pty_system().openpty(super::terminal_size())?;
-                    let (program, args) = probe_command();
-                    let mut command = portable_pty::CommandBuilder::new(program);
-                    command.args(args);
-                    command.cwd(root.path());
-                    let mut child = pair.slave.spawn_command(command)?;
-                    drop(pair.slave);
                     let mut reader = pair.master.try_clone_reader()?;
-                    let drain = thread::spawn(move || io::copy(&mut reader, &mut io::sink()));
-                    let result = child.wait()?;
+                    let writer = super::spawn_shared_pty_writer(pair.master.take_writer()?);
+                    // ConPTY can block waiting for a cursor report. Drain and
+                    // answer queries concurrently even on the no-child path.
+                    let drain = thread::spawn(move || {
+                        let mut reply = |bytes: &'static [u8]| writer.queue_terminal_reply(bytes);
+                        super::drain_detached_pty_output(&mut reader, &mut reply, None);
+                    });
+                    let child = if phase == "child" {
+                        let (program, args) = probe_command();
+                        let mut command = portable_pty::CommandBuilder::new(program);
+                        command.args(args);
+                        command.cwd(root.path());
+                        Some(pair.slave.spawn_command(command)?)
+                    } else {
+                        None
+                    };
+                    drop(pair.slave);
+                    if let Some(mut child) = child {
+                        anyhow::ensure!(child.wait()?.success());
+                    }
                     drop(pair.master);
-                    drain.join().unwrap()?;
-                    anyhow::ensure!(result.success());
+                    drain.join().unwrap();
                 }
                 "detached" => pty_probe(root.path())?,
                 _ => unreachable!(),
