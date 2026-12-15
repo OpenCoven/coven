@@ -1,10 +1,11 @@
 //! Native pages live inside the existing chat event loop. Only explicit
-//! generation can use a local model. The sample, reader and session projections
-//! never enter a prompt, and document text is never interpreted as a command.
+//! generation can use a local model. The only repository input is an explicitly
+//! reviewed excerpt. Document text is never interpreted as a command.
 mod github;
 mod library;
 mod render;
 mod sample;
+mod selection;
 use coven_workspace::{
     page::{Kind, Page, Row},
     reader::{
@@ -61,12 +62,14 @@ struct Document {
     page: Page,
     checked: Vec<bool>,
     imported: bool,
+    source: Option<selection::Source>,
 }
 impl Document {
     fn new(page: Page) -> Self {
         Self {
             checked: vec![false; page.rows.len()],
             imported: false,
+            source: None,
             page,
         }
     }
@@ -144,6 +147,9 @@ pub(super) struct Browser {
     suggestion: usize,
     sessions: Vec<Row>,
     job: Option<Receiver<Reply>>,
+    anchor: Option<usize>,
+    review: Option<selection::Source>,
+    pending_source: Option<selection::Source>,
     hits: Vec<(Rect, Hit)>,
     scroll: u16,
     doc_top: usize,
@@ -322,10 +328,14 @@ impl Browser {
             Ok(v) => v,
         };
         self.job = None;
+        let source = self.pending_source.take();
         match answer {
             Ok(page) => {
                 self.checkpoint();
-                self.state.generated = Some(Document::new(page));
+                self.state.generated = Some(Document {
+                    source,
+                    ..Document::new(page)
+                });
                 self.go(Tab::Page);
                 self.state.pos.index = 0;
                 self.notice = "Generated locally · E revise · U undo".into();
@@ -335,12 +345,16 @@ impl Browser {
         true
     }
     pub(super) fn cancel(&mut self) -> bool {
-        if self.mode.take().is_some()
+        if self.review.take().is_some()
+            || self.mode.take().is_some()
             || self.github.cancel()
             || self.reader.cancel()
             || self.job.take().is_some()
         {
             self.input.clear();
+            self.pending_source = None;
+            self.project_view.restore = None;
+            self.scroll = 0;
             self.notice = "Cancelled".into();
             true
         } else {
@@ -417,7 +431,12 @@ impl Browser {
                         None
                     };
                     match coven_workspace::page::generate(line, previous) {
-                        Ok(rx) => self.job = Some(rx),
+                        Ok(rx) => {
+                            if mode == Mode::Edit {
+                                self.pending_source = self.source().cloned();
+                            }
+                            self.job = Some(rx);
+                        }
                         Err(e) => self.notice = e.into(),
                     }
                 }
@@ -637,6 +656,25 @@ impl Browser {
         }
         if self.busy() {
             return;
+        }
+        if self.review.is_some() {
+            self.review_key(key);
+            return;
+        }
+        if self.tab() == Tab::Page && self.source().is_some() {
+            match key {
+                K::Char('s') => {
+                    self.return_to_source();
+                    return;
+                }
+                K::Char('x') => {
+                    self.review = self.source().cloned();
+                    self.scroll = 0;
+                    self.notice.clear();
+                    return;
+                }
+                _ => {}
+            }
         }
         if let Some(mode) = self.mode {
             match key {

@@ -138,6 +138,9 @@ impl Page {
         {
             return Err(FAILED);
         }
+        Self::read_html(response)
+    }
+    fn read_html(response: impl Read) -> Result<String> {
         let mut bytes = vec![];
         response
             .take(LIMIT + 1)
@@ -368,6 +371,18 @@ mod tests {
     use super::*;
     fn docs() -> Url {
         address("https://docs.rs/item/", None).unwrap()
+    }
+    #[test]
+    fn body_limit_is_enforced_before_parsing_and_despite_missing_length() {
+        let data = vec![b'x'; LIMIT as usize + 8];
+        let mut stream = data.as_slice();
+        assert_eq!(Page::read_html(&mut stream), Err("Page too large"));
+        assert_eq!(stream.len(), 7);
+        assert_eq!(
+            Page::read_html(&data[..LIMIT as usize]).unwrap().len(),
+            LIMIT as usize
+        );
+        assert_eq!(Page::read_html(&[0xff][..]), Err("Expected UTF-8"));
     }
     #[test]
     fn reject_ambient_access_and_path_confusion() {

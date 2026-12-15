@@ -10,7 +10,7 @@ pub(super) struct View {
     pub library_index: Option<usize>,
     pub tree: Option<usize>,
     pub filter: String,
-    restore: Option<usize>,
+    pub restore: Option<usize>,
 }
 
 impl Browser {
@@ -56,6 +56,7 @@ impl Browser {
     pub(super) fn arrived(&mut self, result: Result<(), &'static str>) {
         self.doc_top = 0;
         self.scroll = 0;
+        self.anchor = None;
         let restore = self.project_view.restore.take();
         if self.github.failed() {
             self.notice = format!("{} · T retry · W browser", result.unwrap_err());
@@ -183,6 +184,18 @@ impl Browser {
     }
     pub(super) fn project_key(&mut self, key: K) -> bool {
         match key {
+            K::Char('x') => self.select_source(),
+            K::Char('a')
+                if self.github.current().is_some()
+                    && !self.github.directory()
+                    && self.project_view.tree.is_none() =>
+            {
+                if self.anchor.take().is_none() {
+                    self.anchor = Some(self.github.reader().index());
+                    self.notice = "Range start · move to last row · X review · A clear".into();
+                }
+            }
+            K::Esc if self.anchor.is_some() => self.anchor = None,
             K::Char('o') => self.start(Mode::Project),
             K::Char('/') if !self.github.listing().is_empty() => self.start(Mode::Filter),
             K::Char('/') => self.start(Mode::Project),
@@ -214,6 +227,7 @@ impl Browser {
                 self.record_position();
                 self.project_view.tree = None;
                 self.project_view.filter.clear();
+                self.anchor = None;
                 self.github
                     .history(if key == K::Char(']') { 1 } else { -1 });
                 self.doc_top = 0;

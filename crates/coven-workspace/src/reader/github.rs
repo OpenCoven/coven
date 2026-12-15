@@ -674,3 +674,33 @@ mod route_tests {
         assert_eq!(e.url(), Some(dir.url()));
     }
 }
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use crate::page::Excerpt;
+
+    #[test]
+    fn review_freezes_only_the_requested_lines() {
+        let project = "https://github.com/o/r/blob/dev/lib.rs"
+            .parse::<Project>()
+            .unwrap();
+        let source: String = (1..=45)
+            .map(|n| {
+                format!(r#"<div data-testid="code-cell" data-line-number="{n}">row {n}</div>"#)
+            })
+            .collect();
+        let mut explorer = Explorer::default();
+        explorer.reader.push(parse(&project.0, &source).unwrap());
+        explorer.go_line(7).unwrap();
+        let clip = Excerpt::capture(&explorer, Some(4)).unwrap();
+        assert_eq!(clip.label, "Lines 5–7");
+        assert_eq!(clip.index, 4);
+        assert_eq!(clip.text(), "   5  row 5\n   6  row 6\n   7  row 7\n");
+        explorer.go_line(45).unwrap();
+        assert!(Excerpt::capture(&explorer, Some(0)).is_err());
+        explorer.target = Some(project);
+        assert!(Excerpt::capture(&explorer, None).is_err());
+        assert_eq!(clip.text().lines().count(), 3);
+    }
+}

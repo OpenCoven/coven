@@ -1,5 +1,6 @@
 mod document;
 mod project;
+mod review;
 mod source;
 use super::*;
 use crate::theme::{
@@ -71,6 +72,10 @@ impl Browser {
         fill(f, area, SURFACE);
         if area.width < 32 || area.height < 12 {
             line(f, area, "Need 32×12 · Esc chat", strong());
+            return;
+        }
+        if self.review.is_some() {
+            self.review_panel(f, area);
             return;
         }
         let w = area.width;
@@ -154,7 +159,7 @@ impl Browser {
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 0–8 open a tab\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nGitHub saves local bookmarks and history. Other pages last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 0–8 open a tab\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nGitHub saves local bookmarks and history. Other pages last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
@@ -175,6 +180,7 @@ impl Browser {
                 ('?', "? Help"),
             ],
             Tab::GitHub if self.github.directory() => &[
+                ('x', "X Create"),
                 ('o', "O Repo"),
                 ('/', "/ Filter"),
                 ('r', "R README"),
@@ -186,6 +192,7 @@ impl Browser {
                 ('?', "? Help"),
             ],
             Tab::GitHub => &[
+                ('x', "X Create"),
                 ('f', "F Find"),
                 if self.github.numbered() {
                     (':', ": Line")
@@ -209,6 +216,13 @@ impl Browser {
                 ('b', "B Pins"),
                 ('[', "[ Back"),
                 (']', "] Next"),
+            ],
+            Tab::Page if self.source().is_some() => &[
+                ('s', "S Source"),
+                ('x', "X Excerpt"),
+                ('e', "E Revise"),
+                ('u', "U Undo"),
+                ('g', "G New"),
             ],
             Tab::Page => &[
                 ('i', "I Chat list"),
@@ -309,6 +323,8 @@ impl Browser {
         }
         let hint = if !self.notice.is_empty() {
             &self.notice
+        } else if tab == Tab::GitHub && self.anchor.is_some() {
+            " Range active · X review selection · A clear"
         } else if active {
             " Session active · Ctrl+C Stop · F2 chat"
         } else if tab == Tab::GitHub {
@@ -461,6 +477,18 @@ impl Browser {
             ),
             Tab::Tasks => "Space toggles · sample results stay unchanged".into(),
             Tab::Docs => "Enter follows links · [ ] history".into(),
+            Tab::Page if self.source().is_some() => {
+                let source = self.source().unwrap();
+                format!(
+                    "S Source · {} · {} · {}",
+                    source.purpose.label(),
+                    source.excerpt.label,
+                    project::short(
+                        source.excerpt.url.trim_start_matches("https://github.com/"),
+                        body.width.saturating_sub(42) as usize
+                    )
+                )
+            }
             Tab::Page => "Unverified · Space toggles tasks".into(),
             _ => "↑↓ Select · < > Scroll details".into(),
         };
