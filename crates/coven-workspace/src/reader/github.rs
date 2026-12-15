@@ -260,6 +260,15 @@ fn parse(url: &Url, html: &str) -> Result<Page> {
                 link: None,
             });
         }
+        // GitHub can render just the first thousand rows even when the HTML
+        // is within our byte budget. Only trust its own file-size banner here.
+        let size = Selector::parse("[data-testid=blob-size]").unwrap();
+        let reported = doc.select(&size).next().and_then(|banner| {
+            let summary = banner.text().collect::<String>();
+            let (count, _) = summary.trim().split_once(" lines")?;
+            count.replace(',', "").parse::<usize>().ok()
+        });
+        page.shortened |= reported.is_some_and(|count| count > page.items.len());
     }
     if page.items.is_empty() {
         return Err("No file preview");
@@ -595,6 +604,16 @@ mod tests {
         assert!(!explorer.directory());
         let expected = base.join("/Org/Repo/blob/dev/README.md").unwrap();
         assert_eq!(explorer.url(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn partial_server_render_is_marked_even_below_our_own_cap() {
+        let url = Url::parse("https://github.com/a/b/blob/dev/lib.rs").unwrap();
+        let html = r#"<div data-testid="blob-size"><span>6,594 lines (5951 loc) · 157 KB</span></div>
+            <div data-testid="code-cell" data-line-number="1">test</div>
+            <div data-testid="code-cell" data-line-number="2">test</div>"#;
+        assert!(parse(&url, html).unwrap().shortened);
+        assert!(!parse(&url, &html.replace("6,594", "2")).unwrap().shortened);
     }
 
     #[test]

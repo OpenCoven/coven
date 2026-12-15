@@ -127,15 +127,15 @@ impl Browser {
         } else if self.github.numbered() {
             let n = self.github.reader().index() + 1;
             let total = self.github.reader().items().len();
-            let more = if self.github.shortened() {
-                " · truncated"
+            let suffix = if self.github.shortened() {
+                " · partial · W web".to_owned()
             } else {
-                ""
+                format!("   ·   {}%", n * 100 / total)
             };
             line(
                 f,
                 row(pane, 0),
-                format!("  Line {n} / {total}{more}   ·   {}%", n * 100 / total),
+                format!("  Line {n} / {total}{suffix}"),
                 ink(PRIMARY),
             );
             self.render_source(
