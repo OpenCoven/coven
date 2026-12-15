@@ -1942,8 +1942,40 @@ against its callee session on every read:
   call is reported as recorded.
 
 This covers records written before calls were closed, and a launcher that was
-killed before it could close its call. The file on disk is left as it is;
+killed before it could close its call. The stored record is left as it is;
 there is no command that rewrites old records.
+
+### Where calls are stored
+
+Calls are rows of the Coven store (`coven.sqlite3`). A call is recorded or
+closed when its transaction commits. Every call is kept: there is no retention
+limit, and nothing prunes old calls. Both routes return every call that
+matches, without pagination. Use `sessionId`, `familiarId` or a call id to ask
+for less.
+
+`~/.coven/cave-coven-calls.json` is a transitional copy of the whole history,
+for programs that read the file directly and for an older Coven. Coven
+rewrites it after each call it records or closes. New clients must use the
+routes above.
+
+- **The copy can be behind.** When it cannot be written, the call is still
+  stored and Coven prints a warning. It is written again at the next change or
+  daemon start.
+- **Another program's changes are taken in.** An older Coven writes only the
+  file. Reads include its records at once, and the daemon's next start or the
+  next recorded or closed call stores them. The daemon does this in the
+  background, so a long history does not delay its start. Records are matched by id: a new
+  one is added, and one the store has as `running` can be closed. A closed
+  call is never changed or reopened, and a record missing from the file is not
+  deleted.
+- **A copy that is not valid JSON is an error.** Reads fail and name the file,
+  because it may hold records the store does not. Coven does not overwrite it.
+  New calls are still recorded. Repair the file or move it away.
+- **If the store cannot be opened,** reads answer from the copy as long as no
+  selected call needs its session to say how it ended.
+
+`coven reset --feature metadata` removes calls from the store and moves the
+copy to the backup. `coven reset --feature sessions` alone keeps them.
 
 ### Recording a call from `coven run`
 
@@ -1976,7 +2008,7 @@ nothing to stdout:
 | `unknown_parent_session` | `--parent-session` names no session in the local store. |
 | `parent_session_familiar_mismatch` | The parent session belongs to a familiar other than the caller. |
 | `continue_familiar_mismatch` | A continued session's familiar differs from the callee named for this call. |
-| `call_record_failed` | The ledger could not be written or the call could not be announced. The session already exists: it is marked `failed`, the harness is not started, and a stream that has begun ends with an error `result` event. |
+| `call_record_failed` | The call could not be stored or the call could not be announced. The session already exists: it is marked `failed`, the harness is not started, and a stream that has begun ends with an error `result` event. |
 
 `--parent-session` without `--caller-familiar`, and `--caller-familiar` with
 `--detach`, are usage errors.
