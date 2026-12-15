@@ -30,6 +30,8 @@ def summary(text):
     expected = {(i, case) for i in range(105) for case in CASES}
     if rows.keys() != expected:
         raise ValueError(f"unexpected launch matrix ({len(rows)} rows)")
+    paired = [rows[i, "sealed"][0] - rows[i, "plain"][0] for i in range(5, 105)]
+    print("median paired overhead us", statistics.median(paired), flush=True)
     for case, count in CASES.items():
         values = [rows[i, case][0] for i in range(5, 105)]
         ordered = sorted(values)
@@ -43,7 +45,8 @@ def summary(text):
 
 def idle_sample():
     # Ignore the first iostat snapshot, which covers time since boot.
-    for attempt in range(3):
+    # Allow a busy hosted Mac up to five minutes to settle after compilation.
+    for _ in range(15):
         text = subprocess.check_output(
             ["iostat", "-n", "0", "-c", "21", "-w", "1"], text=True, timeout=60)
         idle = [float(x) for x in re.findall(r"^ *[0-9]+ +[0-9]+ +([0-9]+) +", text, re.M)][1:]
@@ -109,8 +112,13 @@ def main():
     with tempfile.TemporaryDirectory() as home:
         env = dict(os.environ, COVEN_HOME=home)
         run_test(bins["coven"], SUITE+"concurrent_strict_children_observe_independent_eof_and_cancellation", env)
+        run_test(bins["coven"], SUITE+"completed_pty_releases_startup_observer_before_deadline", env)
         if os.name == "nt":
             run_test(bins["coven"], SUITE+"windows_pty_resource_phases", env, True)
+            run_test(bins["coven"], "pty_runner::tests::windows_detached_pty_stub_completes_after_terminal_replies", env)
+            run_test(bins["coven"], "pty_runner::tests::windows_detached_pty_timeout_fails_and_kills_descendant", env)
+        elif sys.platform == "darwin":
+            run_test(bins["coven"], SUITE+"detached_pty_drains_short_lived_child_before_reporting_exit", env)
         run_test(bins["process_supervisor"], "supervisor_owner_eof_terminates_and_reaps_descendants", env)
         # Separate profiles in each fixture, with simultaneous requests within
         # the Unix session test. Repeat to exercise teardown and recreation.

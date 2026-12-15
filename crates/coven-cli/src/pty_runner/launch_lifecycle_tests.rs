@@ -227,6 +227,45 @@ fn detached_pty_drains_short_lived_child_before_reporting_exit() -> anyhow::Resu
     Ok(())
 }
 
+#[test]
+fn completed_pty_releases_startup_observer_before_deadline() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (program, args) = probe_command();
+    let command = super::HarnessCommand {
+        program: program.into(),
+        args,
+        cwd: root.path().to_owned(),
+        stdin_prompt: None,
+        env_overrides: Vec::new(),
+        clear_environment: false,
+    };
+    // Only the output observer owns this sender. A timer that sleeps through
+    // exit retains it (and the cancellation handles) until the full deadline.
+    let (lifetime, released) = mpsc::channel::<()>();
+    let (send, done) = mpsc::channel();
+    let observer = super::DetachedPtyObserver {
+        on_output: Box::new(move |_| {
+            let _keep_alive = &lifetime;
+        }),
+        on_exit: Box::new(move |status| {
+            let _ = send.send(status);
+        }),
+    };
+    let mut session =
+        super::spawn_detached_with_observer_and_timeout(&command, Some(observer), Some(GUARD * 4))?;
+    let status = done.recv_timeout(GUARD).inspect_err(|_| {
+        let _ = session.killer.kill();
+    })?;
+    assert_eq!(status.exit_code, Some(0));
+    drop(session);
+    assert_eq!(
+        released.recv_timeout(Duration::from_secs(2)),
+        Err(mpsc::RecvTimeoutError::Disconnected),
+        "startup timer retained a completed PTY observer"
+    );
+    Ok(())
+}
+
 fn plain_probe(sealed: bool) -> anyhow::Result<()> {
     let (program, args) = probe_command();
     let mut cmd = if sealed {

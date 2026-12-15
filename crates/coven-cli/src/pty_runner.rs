@@ -5761,7 +5761,6 @@ fn spawn_detached_with_observer_and_timeout(
     let shared_writer = spawn_shared_pty_writer(writer);
     let input: Box<dyn Write + Send> = Box::new(shared_writer.clone());
     let killer = shared_pty_killer(child.as_ref());
-    let timeout_killer = killer.clone_killer();
     let process_id = child.process_id();
 
     // 0 = waiting for meaningful output, 1 = output or exit observed,
@@ -5774,12 +5773,17 @@ fn spawn_detached_with_observer_and_timeout(
     });
     let on_output = Arc::new(Mutex::new(on_output));
 
-    if let Some(startup_timeout) = startup_timeout {
+    // A sleeping watchdog retained the job, process and observer for the
+    // full timeout even when the harness exited immediately. Wake it on
+    // either startup signal. The atomic transition still decides the race.
+    let timer = startup_timeout.map(|startup_timeout| {
+        let (wake, cancel) = mpsc::channel();
+        let timeout_killer = killer.clone_killer();
         let timeout_state = Arc::clone(&startup_state);
         let timeout_output = Arc::clone(&on_output);
-        thread::spawn(move || {
-            thread::sleep(startup_timeout);
-            if timeout_state
+        let watchdog = thread::spawn(move || {
+            if matches!(cancel.recv_timeout(startup_timeout), Err(RecvTimeoutError::Timeout))
+                && timeout_state
                 .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -5796,7 +5800,9 @@ fn spawn_detached_with_observer_and_timeout(
                 let _ = timeout_killer.kill();
             }
         });
-    }
+        (wake, watchdog)
+    });
+    let output_wake = timer.as_ref().map(|(wake, _)| wake.clone());
 
     let (child_exit_tx, child_exit_rx) = mpsc::channel();
     let child_exit_state = Arc::clone(&startup_state);
@@ -5815,6 +5821,14 @@ fn spawn_detached_with_observer_and_timeout(
         #[cfg(target_os = "macos")]
         drop(slave);
         drop(_master);
+        if let Some((wake, watchdog)) = timer {
+            let _ = wake.send(());
+            // A timeout winner may still be calling the observer or killing
+            // the tree. Only join a cancelled timer, which cannot call out.
+            if child_exit_state.load(Ordering::Acquire) == 1 {
+                let _ = watchdog.join();
+            }
+        }
         let _ = child_exit_tx.send(result);
     });
 
@@ -5823,10 +5837,14 @@ fn spawn_detached_with_observer_and_timeout(
         let output_callback = Arc::clone(&on_output);
         let mut meaningful_detector = MeaningfulOutputDetector::default();
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
-            if meaningful_detector.push(&chunk) {
-                output_state
+            if meaningful_detector.push(&chunk)
+                && output_state
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .ok();
+                    .is_ok()
+            {
+                if let Some(wake) = &output_wake {
+                    let _ = wake.send(());
+                }
             }
             if let Ok(mut callback) = output_callback.lock() {
                 callback(chunk);
