@@ -1960,8 +1960,8 @@ session is live and before any harness output:
 ```
 
 Without `--stream-json`, the id is printed as `  call:    <id>` beside the
-session. A client can detect support by `coven run --help` listing
-`--caller-familiar`.
+session. These are the only two forms: `coven run` has no `--json` mode. A
+client can detect support by `coven run --help` listing `--caller-familiar`.
 
 Each refusal exits non-zero and ends its stderr message with the code in
 parentheses. All but the last are decided before a session exists and write

@@ -1115,6 +1115,23 @@ mod tests {
             .unwrap();
         }
 
+        /// The marker the event writer stores where it dropped output.
+        fn output_gap(&self, session: &str) {
+            crate::store::insert_event_with_privacy(
+                &self.conn,
+                self.path(),
+                &crate::store::EventRecord {
+                    seq: 0,
+                    id: Uuid::new_v4().to_string(),
+                    session_id: session.to_string(),
+                    kind: "output_truncated".to_string(),
+                    payload_json: serde_json::json!({ "droppedBytes": 1 }).to_string(),
+                    created_at: ENDED.to_string(),
+                },
+            )
+            .unwrap();
+        }
+
         fn call(&self, session: &str) -> String {
             emit_running(self.path(), "nova", "sage", "Research this", Some(session)).unwrap()
         }
@@ -1285,6 +1302,84 @@ mod tests {
             home.stored(&call_id).artifact.as_deref(),
             Some("Whole reply.")
         );
+    }
+
+    #[test]
+    fn a_final_line_that_ends_without_a_newline_is_still_the_result() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &assistant_frame("Looking into it."));
+        home.output("sess-1", assistant_frame("The answer is 42.").trim_end());
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("The answer is 42.")
+        );
+    }
+
+    /// What was dropped may have been a later reply, so the one before the
+    /// gap is not known to be the last.
+    #[test]
+    fn a_reply_followed_by_an_output_gap_is_not_the_result() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &assistant_frame("An earlier answer."));
+        home.output_gap("sess-1");
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        let call = home.stored(&call_id);
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.artifact, None);
+    }
+
+    #[test]
+    fn a_reply_after_an_output_gap_is_the_result() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        home.output("sess-1", &assistant_frame("An earlier answer."));
+        home.output_gap("sess-1");
+        home.output("sess-1", &assistant_frame("The answer is 42."));
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        assert_eq!(
+            home.stored(&call_id).artifact.as_deref(),
+            Some("The answer is 42.")
+        );
+    }
+
+    /// Each stored chunk is redacted on its own, and neither half of this key
+    /// is recognizable. Joining them brings the key back.
+    #[test]
+    fn a_secret_split_across_two_stored_chunks_is_redacted_in_the_artifact() {
+        let home = Home::new();
+        home.session("sess-1", "completed");
+        let call_id = home.call("sess-1");
+        // Built here so no key-shaped literal sits in the source.
+        let secret = format!("sk-ant-{}", "c".repeat(40));
+        let frame = assistant_frame(&format!("Use the key {secret} for the upload."));
+        let (head, tail) = frame.split_at(frame.find(&secret).unwrap() + "sk-a".len());
+        home.output("sess-1", head);
+        home.output("sess-1", tail);
+        assert!(
+            final_assistant_text(&home.conn, "sess-1")
+                .unwrap()
+                .is_some_and(|text| text.contains(&secret)),
+            "the stored chunks must hold the whole key for this test to mean anything"
+        );
+
+        settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+
+        let artifact = home.stored(&call_id).artifact.expect("artifact");
+        assert!(!artifact.contains("sk-ant-"), "{artifact}");
+        assert!(artifact.starts_with("Use the key "), "{artifact}");
+        assert!(artifact.ends_with(" for the upload."), "{artifact}");
     }
 
     #[test]
@@ -1520,22 +1615,35 @@ mod tests {
     #[test]
     fn writers_on_several_threads_lose_no_record() {
         const THREADS: usize = 8;
-        // Test overlapping writers, not the throughput of synced rewrites.
-        const PER_THREAD: usize = 2;
+        const PER_THREAD: usize = 25;
+        // A hang guard, not a latency bound: every write syncs the ledger, so
+        // a slow disk makes an unlucky writer wait past LOCK_WAIT.
+        const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(300);
         let dir = tempfile::tempdir().unwrap();
         let start = std::sync::Barrier::new(THREADS);
+        // A writer refused for waiting too long has not read or written the
+        // ledger, so it may ask again. Any other failure fails the test, and
+        // so does a lost record.
+        let write = |request: &str| {
+            let asked = std::time::Instant::now();
+            loop {
+                match emit_running(dir.path(), "nova", "sage", request, None) {
+                    Ok(id) => return id,
+                    Err(error)
+                        if error.to_string().contains("ledger stayed locked")
+                            && asked.elapsed() < HANG_GUARD => {}
+                    Err(error) => panic!("after {:?}: {error:#}", asked.elapsed()),
+                }
+            }
+        };
         let ids: Vec<String> = std::thread::scope(|scope| {
             let writers: Vec<_> = (0..THREADS)
                 .map(|thread| {
-                    let home = dir.path();
-                    let start = &start;
+                    let (start, write) = (&start, &write);
                     scope.spawn(move || {
                         start.wait();
                         (0..PER_THREAD)
-                            .map(|n| {
-                                emit_running(home, "nova", "sage", &format!("{thread}-{n}"), None)
-                                    .expect("a concurrent write succeeds")
-                            })
+                            .map(|n| write(&format!("{thread}-{n}")))
                             .collect::<Vec<_>>()
                     })
                 })
@@ -1556,6 +1664,7 @@ mod tests {
             assert!(stored.iter().any(|call| call.id == id), "lost call {id}");
         }
     }
+
     #[test]
     fn a_reply_tap_passes_frames_through_and_keeps_the_last_reply() {
         use std::io::Write as _;
