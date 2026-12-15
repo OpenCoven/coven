@@ -6578,6 +6578,9 @@ pub(crate) fn test_macos_process_has_exited(pid: u32) -> std::io::Result<bool> {
 mod process_exit_test;
 
 #[cfg(test)]
+mod launch_lifecycle_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
 
