@@ -288,6 +288,11 @@ impl Browser {
         true
     }
     pub(super) fn project_url(&self) -> String {
+        if self.github.numbered() && !self.github.reader().busy() && !self.github.failed() {
+            if let Some(url) = self.github.current() {
+                return format!("{url}#L{}", self.github.reader().index() + 1);
+            }
+        }
         self.github
             .url()
             .map(str::to_owned)

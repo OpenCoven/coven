@@ -216,6 +216,7 @@ fn live_github_navigation_and_review() {
     }
     assert!(b.github.numbered(), "{}", b.notice);
     assert_eq!(b.github.reader().index(), 1);
+    assert!(b.project_url().ends_with("Cargo.toml#L2"));
     b.key(K::Char('a'));
     b.key(K::Down);
     b.key(K::Char('x'));
@@ -226,6 +227,7 @@ fn live_github_navigation_and_review() {
     for (w, h) in [(32, 12), (54, 18), (80, 24), (140, 40), (228, 70)] {
         assert!(draw(&mut b, w, h).contains("Y Send to local model"));
     }
+    let reviewed = b.review.clone();
     b.key(K::Esc);
     assert!(b.review.is_none() && !b.busy());
     let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
@@ -240,4 +242,25 @@ fn live_github_navigation_and_review() {
         start.elapsed()
     );
     assert!(!b.busy());
+
+    // Simulate a successful reply without submitting anything to a model.
+    b.pending_source = reviewed;
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.job = Some(rx);
+    tx.send(coven_workspace::page::from_reply("- one\n- two"))
+        .unwrap();
+    assert!(b.poll());
+    assert!(b.source().is_some());
+    b.key(K::Char('o'));
+    for ch in "example/sources".chars() {
+        b.key(K::Char(ch));
+    }
+    assert_eq!(b.input, "example/sources");
+    assert!(b.review.is_none() && !b.busy());
+    b.key(K::Esc);
+    b.key(K::Char('x'));
+    assert!(b.review.is_some());
+    b.key(K::Char('s'));
+    assert!(b.poll());
+    assert!(b.project_url().ends_with("Cargo.toml#L2"));
 }

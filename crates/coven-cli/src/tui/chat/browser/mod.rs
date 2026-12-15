@@ -661,21 +661,6 @@ impl Browser {
             self.review_key(key);
             return;
         }
-        if self.tab() == Tab::Page && self.source().is_some() {
-            match key {
-                K::Char('s') => {
-                    self.return_to_source();
-                    return;
-                }
-                K::Char('x') => {
-                    self.review = self.source().cloned();
-                    self.scroll = 0;
-                    self.notice.clear();
-                    return;
-                }
-                _ => {}
-            }
-        }
         if let Some(mode) = self.mode {
             match key {
                 K::Char(c) => self.edit_input(&c.to_string()),
@@ -693,6 +678,21 @@ impl Browser {
                 _ => {}
             }
             return;
+        }
+        if self.tab() == Tab::Page && self.source().is_some() {
+            match key {
+                K::Char('s') => {
+                    self.return_to_source();
+                    return;
+                }
+                K::Char('x') => {
+                    self.review = self.source().cloned();
+                    self.scroll = 0;
+                    self.notice.clear();
+                    return;
+                }
+                _ => {}
+            }
         }
         self.notice.clear();
         if self.tab() == Tab::GitHub && self.project_view.library_index.is_some() {
