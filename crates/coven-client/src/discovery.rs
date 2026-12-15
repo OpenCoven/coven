@@ -1871,7 +1871,7 @@ mod tests {
         );
         assert!(
             matches!(invalid_health, Err(ClientError::Discovery(_))),
-            "invalid legacy health identity did not fail closed: {invalid_health:?}"
+            "invalid legacy health identity did not fail closed"
         );
 
         for ambiguous in [
