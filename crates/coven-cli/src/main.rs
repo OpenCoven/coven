@@ -7406,17 +7406,27 @@ fn attach_session(session_id: &str) -> Result<()> {
     let conn = store::open_store(&store_path)?;
     let session = resolve_session_ref(&conn, session_id)?;
     let session_id = session.id.as_str();
+    let session_id_redacted = {
+        let chars: Vec<char> = session_id.chars().collect();
+        if chars.len() <= 8 {
+            "<redacted>".to_string()
+        } else {
+            let prefix: String = chars[..4].iter().collect();
+            let suffix: String = chars[chars.len() - 4..].iter().collect();
+            format!("{prefix}…{suffix}")
+        }
+    };
 
     eprintln!(
         "attached to session {} ({}, \"{}\", status: {})",
-        session_id, session.harness, session.title, session.status
+        session_id_redacted, session.harness, session.title, session.status
     );
     if session.status == RUNNING_SESSION_STATUS {
         eprintln!("following live output; Ctrl+C detaches (the session keeps running)");
     } else {
         eprintln!(
             "session is not running; replaying its recorded output (resume it with `coven run {} --continue {}`)",
-            session.harness, session_id
+            session.harness, session_id_redacted
         );
     }
 
