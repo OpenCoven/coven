@@ -1,5 +1,6 @@
 //! Filesystem-name metadata only, separate from SQLite snapshot/WAL semantics.
 use super::MAX_SAFE;
+use crate::timestamp::UtcTime;
 use rusqlite::Connection;
 use std::{
     io,
@@ -32,7 +33,7 @@ pub(super) fn inspect(conn: &Connection) -> Observation {
                 bytes: metadata.len(),
             })
         },
-        || chrono::Utc::now().timestamp_millis(),
+        || UtcTime::now().timestamp_millis(),
     )
 }
 

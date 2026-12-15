@@ -6,8 +6,8 @@
 //! values come only from the Coven store — no harness history files.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::definition::RoutineDefinition;
@@ -45,7 +45,7 @@ fn max_iso(
 }
 
 /// Computes the health snapshot for one routine. Reads-only.
-pub fn routine_health(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result<RoutineHealth> {
+pub fn routine_health(conn: &Connection, id: &str, now: UtcTime) -> Result<RoutineHealth> {
     let definition: RoutineDefinition = super::runner::load_definition_for_run(conn, id)
         .map_err(anyhow::Error::msg)?
         .ok_or_else(|| anyhow::anyhow!("no routine with id `{id}`"))?;
@@ -63,7 +63,7 @@ pub fn routine_health(conn: &Connection, id: &str, now: DateTime<Utc>) -> Result
     let next_due_at = if retry_state.is_some() {
         None
     } else {
-        next_due(&definition.rrule, definition.timezone, now)
+        next_due(&definition.rrule, &definition.timezone, now)
             .map_err(|error| anyhow::anyhow!("{error}"))?
             .map(|slot| slot.millis_z())
     };
@@ -162,11 +162,10 @@ mod tests {
     use crate::automations::definition::RoutineDefinition;
     use crate::automations::store::insert_definition;
     use crate::store::initialize_store;
-    use chrono::TimeZone;
     use serde_json::json;
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(y, m, d, h, min, 0).unwrap()
     }
 
     fn definition(id: &str) -> RoutineDefinition {

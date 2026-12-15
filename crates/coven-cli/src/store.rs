@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -10,7 +11,7 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use chrono::{Duration, Utc};
+use jiff::SignedDuration as Duration;
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -5077,7 +5078,7 @@ fn storage_health_with_free_disk(
     let config = privacy::load_with_settings(coven_home, crate::settings::cached())
         .context("failed to load privacy settings for storage health")?;
     let retention_cutoff =
-        retention_cutoff(&Utc::now().nanos_z(), config.log_retention_days.max(1))?;
+        retention_cutoff(&UtcTime::now().nanos_z(), config.log_retention_days.max(1))?;
     parse_rfc3339_utc(&retention_cutoff).context("failed to parse calculated retention cutoff")?;
     let store_path = coven_home.join("coven.sqlite3");
     let conn = open_existing_store_read_only(&store_path)?
@@ -5124,7 +5125,7 @@ fn storage_health_snapshot_from_connection(
     let config = privacy::load_with_settings(coven_home, crate::settings::cached())
         .context("failed to load privacy settings for storage health")?;
     let retention_cutoff =
-        retention_cutoff(&Utc::now().nanos_z(), config.log_retention_days.max(1))?;
+        retention_cutoff(&UtcTime::now().nanos_z(), config.log_retention_days.max(1))?;
     let retention_cutoff = parse_rfc3339_utc(&retention_cutoff)
         .context("failed to parse calculated retention cutoff")?;
     // `MIN(created_at)` is NULL on an empty ledger, so the column type has to be
@@ -5236,17 +5237,14 @@ fn public_maintenance_error(value: Option<String>) -> Option<String> {
 
 fn maintenance_age_seconds(timestamp: Option<&str>) -> Option<u64> {
     let timestamp = timestamp?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
-    (Utc::now() - parsed.with_timezone(&Utc))
-        .to_std()
+    let parsed = crate::timestamp::parse_rfc3339(timestamp).ok()?;
+    std::time::Duration::try_from(UtcTime::now() - parsed)
         .ok()
         .map(|duration| duration.as_secs())
 }
 
-fn parse_rfc3339_utc(timestamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
+fn parse_rfc3339_utc(timestamp: &str) -> Option<UtcTime> {
+    crate::timestamp::parse_rfc3339(timestamp).ok()
 }
 
 fn wal_path(store_path: &Path) -> PathBuf {
@@ -5283,25 +5281,26 @@ fn set_store_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 fn retention_duration(days: u64) -> Result<Duration> {
     let days = i64::try_from(days).context("retention days exceed the supported integer range")?;
-    Duration::try_days(days).context("retention days exceed the supported duration range")
+    let millis = days
+        .checked_mul(86_400_000)
+        .context("retention days exceed the supported duration range")?;
+    Ok(jiff::SignedDuration::from_millis(millis))
 }
 
 pub fn retention_cutoff(now: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(now)
-        .map(|dt| dt.with_timezone(&Utc))
-        .context("invalid retention cutoff timestamp")?;
+    let parsed =
+        crate::timestamp::parse_rfc3339(now).context("invalid retention cutoff timestamp")?;
     let cutoff = parsed
-        .checked_sub_signed(retention_duration(days)?)
+        .checked_sub(retention_duration(days)?)
         .context("retention cutoff timestamp exceeds the supported date range")?;
     Ok(cutoff.nanos_z())
 }
 
 fn retention_expires_at(created_at: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(created_at)
-        .map(|dt| dt.with_timezone(&Utc))
+    let parsed = crate::timestamp::parse_rfc3339(created_at)
         .context("invalid retention expiry timestamp")?;
     let expires_at = parsed
-        .checked_add_signed(retention_duration(days)?)
+        .checked_add(retention_duration(days)?)
         .context("retention expiry timestamp exceeds the supported date range")?;
     Ok(expires_at.nanos_z())
 }
@@ -9013,10 +9012,9 @@ END;
 
         let payload = "x".repeat(2_048);
         let mut pages_at_steady_state = None;
-        let start =
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&Utc);
+        let start = crate::timestamp::parse_rfc3339("2026-01-01T00:00:00Z")?;
         for day in 0..65 {
-            let created_at = (start + Duration::days(day)).nanos_z();
+            let created_at = (start + jiff::SignedDuration::from_hours(day * 24)).nanos_z();
             let conn = open_store(&path)?;
             insert_event(
                 &conn,

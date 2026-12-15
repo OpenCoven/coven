@@ -5,10 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, RwLock};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
@@ -142,8 +142,8 @@ impl AssuranceContextMode {
 pub struct PresentedAssuranceProof {
     pub context_mode: AssuranceContextMode,
     pub challenge: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
     pub requested_assurance: RequestedAssurance,
     pub signature: String,
 }
@@ -177,8 +177,8 @@ pub struct CanonicalAssuranceProof {
     pub context_mode: AssuranceContextMode,
     pub context_digest: [u8; 32],
     pub challenge: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
     pub requested_assurance: RequestedAssurance,
 }
 
@@ -311,11 +311,11 @@ pub fn effective_assurance(
 }
 
 pub fn validate_proof_window(
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-    challenge_expires_at: DateTime<Utc>,
-    action_expires_at: Option<DateTime<Utc>>,
+    issued_at: UtcTime,
+    expires_at: UtcTime,
+    now: UtcTime,
+    challenge_expires_at: UtcTime,
+    action_expires_at: Option<UtcTime>,
 ) -> Result<(), AssuranceError> {
     validate_proof_lifetime(issued_at, expires_at)?;
     if issued_at > now {
@@ -332,12 +332,9 @@ pub fn validate_proof_window(
     Ok(())
 }
 
-fn validate_proof_lifetime(
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-) -> Result<(), AssuranceError> {
+fn validate_proof_lifetime(issued_at: UtcTime, expires_at: UtcTime) -> Result<(), AssuranceError> {
     let lifetime = expires_at.signed_duration_since(issued_at);
-    if lifetime.num_seconds() <= 0 || lifetime.num_seconds() > MAX_ASSURANCE_LIFETIME_SECONDS {
+    if lifetime.as_secs() <= 0 || lifetime.as_secs() > MAX_ASSURANCE_LIFETIME_SECONDS {
         return Err(AssuranceError::InvalidTimeWindow);
     }
     Ok(())
@@ -372,13 +369,13 @@ pub struct VerifiedAssuranceProof {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IssuedAssuranceChallenge {
     pub challenge: [u8; 32],
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssuranceChallengeState {
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,9 +387,9 @@ struct StoredAssuranceChallenge {
     revocation_epoch: u64,
     authorization_key_id: String,
     authorization_key_epoch: u64,
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    spent_at: Option<DateTime<Utc>>,
+    issued_at: UtcTime,
+    expires_at: UtcTime,
+    spent_at: Option<UtcTime>,
 }
 
 impl StoredAssuranceChallenge {
@@ -429,7 +426,7 @@ impl AssuranceChallengeStore {
     pub fn issue(
         &self,
         binding: ChallengeBinding,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge, AssuranceError> {
         validate_challenge_binding(&binding)?;
         let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
@@ -439,7 +436,8 @@ impl AssuranceChallengeStore {
         let mut challenges =
             read_challenges(&self.path).map_err(|_| AssuranceError::StoreUnavailable)?;
         challenges.retain(|challenge| {
-            challenge.expires_at + chrono::Duration::seconds(SPENT_CHALLENGE_RETENTION_SECONDS)
+            challenge.expires_at
+                + jiff::SignedDuration::from_secs(SPENT_CHALLENGE_RETENTION_SECONDS)
                 > now
         });
         if challenges.len() >= MAX_ASSURANCE_CHALLENGES {
@@ -455,7 +453,7 @@ impl AssuranceChallengeStore {
                 break candidate;
             }
         };
-        let expires_at = now + chrono::Duration::seconds(DEFAULT_CHALLENGE_LIFETIME_SECONDS);
+        let expires_at = now + jiff::SignedDuration::from_secs(DEFAULT_CHALLENGE_LIFETIME_SECONDS);
         challenges.push(StoredAssuranceChallenge {
             challenge: URL_SAFE_NO_PAD.encode(challenge),
             device_id: binding.device_id,
@@ -478,7 +476,7 @@ impl AssuranceChallengeStore {
         &self,
         challenge: [u8; 32],
         binding: &ChallengeBinding,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(), AssuranceError> {
         validate_challenge_binding(binding)?;
         let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
@@ -509,7 +507,7 @@ impl AssuranceChallengeStore {
         &self,
         challenge: [u8; 32],
         binding: &ChallengeBinding,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<AssuranceChallengeState, AssuranceError> {
         validate_challenge_binding(binding)?;
         let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
@@ -572,7 +570,7 @@ pub fn verify_and_consume_assurance(
     revocation_epoch: u64,
     proof: &PresentedAssuranceProof,
     context: AssuranceContext<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<VerifiedAssuranceProof, AssuranceError> {
     if key.revoked_at.is_some() {
         return Err(AssuranceError::InvalidEncoding);
@@ -750,8 +748,8 @@ pub struct DeviceAuthorizationKeyRecord {
     pub public_key_x963: String,
     pub subject_key_id: String,
     pub assurance_class: AssuranceClass,
-    pub enrolled_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub enrolled_at: UtcTime,
+    pub revoked_at: Option<UtcTime>,
     pub key_epoch: u64,
 }
 
@@ -759,7 +757,7 @@ pub struct DeviceAuthorizationKeyRecord {
 pub(crate) struct NewAuthorizationKey {
     pub public_key_x963: String,
     pub assurance_class: AssuranceClass,
-    pub enrolled_at: DateTime<Utc>,
+    pub enrolled_at: UtcTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1113,7 +1111,7 @@ impl AuthorizationKeyRegistry {
         Ok(record)
     }
 
-    pub fn revoke(&self, device_id: Uuid, revoked_at: DateTime<Utc>) -> Result<()> {
+    pub fn revoke(&self, device_id: Uuid, revoked_at: UtcTime) -> Result<()> {
         let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
@@ -1400,7 +1398,7 @@ mod tests {
     }
     use super::super::grant::{DeviceActionIntent, DeviceScope, DEVICE_ACTION_VERSION};
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use p256::ecdsa::signature::{Signer, Verifier};
     use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
     use p256::elliptic_curve::sec1::ToSec1Point;
@@ -1413,7 +1411,7 @@ mod tests {
     fn new_key(
         seed: u8,
         assurance_class: AssuranceClass,
-        enrolled_at: DateTime<Utc>,
+        enrolled_at: UtcTime,
     ) -> NewAuthorizationKey {
         NewAuthorizationKey {
             public_key_x963: public_key(seed),
@@ -1440,7 +1438,7 @@ mod tests {
     }
 
     fn action_intent() -> DeviceActionIntent {
-        let issued_at = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let issued_at = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         DeviceActionIntent {
             version: DEVICE_ACTION_VERSION,
             scope: DeviceScope::ToolExecutionApprove,
@@ -1449,7 +1447,7 @@ mod tests {
             effect_digest: URL_SAFE_NO_PAD.encode([7; 32]),
             nonce: URL_SAFE_NO_PAD.encode([8; 32]),
             issued_at,
-            expires_at: issued_at + Duration::seconds(90),
+            expires_at: issued_at + SignedDuration::from_secs(90),
         }
     }
 
@@ -1469,8 +1467,8 @@ mod tests {
     fn presented_proof(
         context_mode: AssuranceContextMode,
         challenge: [u8; 32],
-        issued_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        issued_at: UtcTime,
+        expires_at: UtcTime,
         requested_assurance: RequestedAssurance,
     ) -> PresentedAssuranceProof {
         PresentedAssuranceProof {
@@ -1486,7 +1484,7 @@ mod tests {
     #[test]
     fn authorization_key_rotation_and_revocation_survive_reload() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let device_id = Uuid::from_u128(1);
         let possession_key = public_key(1);
         let registry = AuthorizationKeyRegistry::load(temp.path()).unwrap();
@@ -1504,7 +1502,7 @@ mod tests {
                 new_key(
                     3,
                     AssuranceClass::DeviceCredential,
-                    now + Duration::minutes(1),
+                    now + SignedDuration::from_mins(1),
                 ),
             )
             .unwrap();
@@ -1516,7 +1514,7 @@ mod tests {
         );
 
         registry
-            .revoke(device_id, now + Duration::minutes(2))
+            .revoke(device_id, now + SignedDuration::from_mins(2))
             .unwrap();
         assert!(registry.active(device_id).unwrap().is_none());
         let third = registry
@@ -1526,7 +1524,7 @@ mod tests {
                 new_key(
                     4,
                     AssuranceClass::UserVerification,
-                    now + Duration::minutes(3),
+                    now + SignedDuration::from_mins(3),
                 ),
             )
             .unwrap();
@@ -1536,7 +1534,7 @@ mod tests {
             third.subject_key_id
         );
         registry
-            .revoke(device_id, now + Duration::minutes(4))
+            .revoke(device_id, now + SignedDuration::from_mins(4))
             .unwrap();
         let reloaded = AuthorizationKeyRegistry::load(temp.path()).unwrap();
         let history = reloaded.history(device_id).unwrap();
@@ -1550,7 +1548,7 @@ mod tests {
     #[test]
     fn authorization_key_revocation_is_visible_to_existing_handles() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let device_id = Uuid::from_u128(1);
         let possession_key = public_key(1);
         let first = AuthorizationKeyRegistry::load(temp.path()).unwrap();
@@ -1565,7 +1563,7 @@ mod tests {
 
         let second = AuthorizationKeyRegistry::load(temp.path()).unwrap();
         second
-            .revoke(device_id, now + Duration::seconds(1))
+            .revoke(device_id, now + SignedDuration::from_secs(1))
             .unwrap();
 
         assert!(first.active(device_id).unwrap().is_none());
@@ -1574,7 +1572,7 @@ mod tests {
     #[test]
     fn authorization_registry_rejects_same_key_and_corruption_without_overwrite() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let possession_key = public_key(1);
         let registry = AuthorizationKeyRegistry::load(temp.path()).unwrap();
         assert!(registry
@@ -1602,7 +1600,7 @@ mod tests {
         let path = ensure_private_mobile_dir(temp.path())
             .unwrap()
             .join(AUTHORIZATION_KEYS_FILE);
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let template = DeviceAuthorizationKeyRecord {
             device_id: Uuid::from_u128(1),
             public_key_x963: public_key(2),
@@ -1670,13 +1668,13 @@ mod tests {
 
     #[test]
     fn assurance_proof_binds_request_action_device_and_grant() {
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let request = b"COVEN-MEMORY/1\nGET\n/api/v1/mobile/memory\n1785326400\nnonce\ndigest";
         let request_claims = presented_proof(
             AssuranceContextMode::Request,
             [5; 32],
             now,
-            now + Duration::seconds(60),
+            now + SignedDuration::from_secs(60),
             RequestedAssurance::FreshUserVerification,
         );
         let request_proof = CanonicalAssuranceProof::for_request(
@@ -1722,7 +1720,7 @@ mod tests {
             AssuranceContextMode::Action,
             [5; 32],
             now,
-            now + Duration::seconds(60),
+            now + SignedDuration::from_secs(60),
             RequestedAssurance::FreshUserVerification,
         );
         let action_proof = CanonicalAssuranceProof::for_action(
@@ -1750,24 +1748,24 @@ mod tests {
 
     #[test]
     fn assurance_windows_and_class_ceilings_fail_closed() {
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let intent = action_intent();
         assert_eq!(
             validate_proof_window(
                 now,
-                now + Duration::seconds(121),
+                now + SignedDuration::from_secs(121),
                 now,
-                now + Duration::seconds(121),
+                now + SignedDuration::from_secs(121),
                 None,
             ),
             Err(AssuranceError::InvalidTimeWindow)
         );
         assert_eq!(
             validate_proof_window(
-                now + Duration::seconds(1),
-                now + Duration::seconds(60),
+                now + SignedDuration::from_secs(1),
+                now + SignedDuration::from_secs(60),
                 now,
-                now + Duration::seconds(60),
+                now + SignedDuration::from_secs(60),
                 None,
             ),
             Err(AssuranceError::NotYetValid)
@@ -1784,7 +1782,7 @@ mod tests {
                     AssuranceContextMode::Action,
                     [4; 32],
                     now,
-                    intent.expires_at + Duration::seconds(1),
+                    intent.expires_at + SignedDuration::from_secs(1),
                     RequestedAssurance::FreshBiometric,
                 ),
                 &intent,
@@ -1828,7 +1826,7 @@ mod tests {
     #[test]
     fn challenge_spend_is_persistent_and_single_use_across_restart() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let store = AssuranceChallengeStore::load(temp.path()).unwrap();
         let issued = store.issue(challenge_binding(1), now).unwrap();
         store
@@ -1845,7 +1843,7 @@ mod tests {
     #[test]
     fn challenge_binding_substitution_and_expiry_do_not_spend_valid_challenge() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let store = AssuranceChallengeStore::load(temp.path()).unwrap();
         let issued = store.issue(challenge_binding(1), now).unwrap();
         let mut wrong_device = challenge_binding(1);
@@ -1873,7 +1871,7 @@ mod tests {
             store.consume(
                 expired.challenge,
                 &challenge_binding(1),
-                expired.expires_at + Duration::milliseconds(1),
+                expired.expires_at + SignedDuration::from_millis(1),
             ),
             Err(AssuranceError::ChallengeExpired)
         );
@@ -1882,7 +1880,7 @@ mod tests {
     #[test]
     fn concurrent_challenge_spend_has_exactly_one_winner() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let issued = AssuranceChallengeStore::load(temp.path())
             .unwrap()
             .issue(challenge_binding(1), now)
@@ -1909,7 +1907,7 @@ mod tests {
     #[test]
     fn action_verifier_recomputes_intent_and_consumes_only_exact_valid_proof() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
         let store = AssuranceChallengeStore::load(temp.path()).unwrap();
         let signing_key = SigningKey::from_slice(&[2; 32]).unwrap();
         let public_key_x963 =
@@ -1936,7 +1934,7 @@ mod tests {
             AssuranceContextMode::Action,
             issued.challenge,
             now,
-            now + Duration::seconds(60),
+            now + SignedDuration::from_secs(60),
             RequestedAssurance::FreshBiometric,
         );
         let canonical = CanonicalAssuranceProof::for_action(

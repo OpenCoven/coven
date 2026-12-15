@@ -9,6 +9,7 @@ mod window_recovery;
 use crate::proposal_store::read_scheduler_cursor;
 use crate::proposal_store::{scheduler_candidate_batch, write_scheduler_cursor};
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use proposal_apply_intent::{
     append_proposal_apply_intent, invalid_proposal_apply_intent, load_proposal_apply_intent,
     ProposalApplyingState, ProposalBeforeImage,
@@ -32,7 +33,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use chrono::{Duration, Utc};
 use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1137,7 +1137,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ("POST", "/sessions/restricted") => crate::session_policy::restricted_response(
             body.map(str::as_bytes),
             authority,
-            Utc::now().timestamp_millis(),
+            UtcTime::now().timestamp_millis(),
         ),
         ("POST", "/afs/sessions") => afs_create(coven_home, body),
         ("GET", "/afs/sessions") => afs_list(coven_home),
@@ -1220,7 +1220,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
                     &conn,
                     coven_home,
                     command_authority,
-                    Utc::now(),
+                    UtcTime::now(),
                 );
                 return json_response(status, &response);
             }
@@ -1835,10 +1835,10 @@ fn generate_travel_profile(coven_home: &Path, body: Option<&str>) -> Result<ApiR
         &format!("hub_{}", Uuid::new_v4()),
     )?;
 
-    let now = Utc::now();
+    let now = UtcTime::now();
     let generated_at = now.nanos_z();
-    let expires_at = (now + Duration::seconds(expires_in_seconds)).nanos_z();
-    let stale_after = (now + Duration::seconds(stale_after_seconds)).nanos_z();
+    let expires_at = (now + jiff::SignedDuration::from_secs(expires_in_seconds)).nanos_z();
+    let stale_after = (now + jiff::SignedDuration::from_secs(stale_after_seconds)).nanos_z();
     let profile_id = format!("travel_{}", Uuid::new_v4());
     let source_revision = json!({
         "memoryRevision": format!("mem_{}", Uuid::new_v4()),
@@ -2235,8 +2235,8 @@ fn profile_freshness(profile: &store::TravelProfileRecord) -> &'static str {
 }
 
 fn timestamp_is_past_or_now(timestamp: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
+    crate::timestamp::parse_rfc3339(timestamp)
+        .map(|dt| dt <= UtcTime::now())
         .unwrap_or(true)
 }
 
@@ -2830,7 +2830,7 @@ pub(crate) fn launch_session_with_executor(
     // free of this proof, per the normative launch precedence (§5.1).
     let execution_binding = match payload.get("executionBinding") {
         Some(value) => match crate::execution_binding::parse(value).and_then(|binding| {
-            binding.validate_not_expired(Utc::now())?;
+            binding.validate_not_expired(UtcTime::now())?;
             Ok(binding)
         }) {
             Ok(binding) => Some(binding),
@@ -3360,7 +3360,7 @@ pub(crate) fn launch_adopted_session(
         Ok(launch) => launch,
         Err(error) => return api_error(400, "invalid_request", &error.to_string(), None),
     };
-    if let Err(error) = binding.validate_not_expired(Utc::now()) {
+    if let Err(error) = binding.validate_not_expired(UtcTime::now()) {
         return execution_binding_error(error);
     }
     let familiar_ctx =
@@ -4830,7 +4830,7 @@ pub(crate) fn record_adopted_input(
         return Ok(response);
     }
 
-    if let Err(error) = supplied_binding.validate_not_expired(Utc::now()) {
+    if let Err(error) = supplied_binding.validate_not_expired(UtcTime::now()) {
         return execution_binding_error(error);
     }
     if session.status != "running" {
@@ -16561,7 +16561,7 @@ fn session_action_id<'a>(path: &'a str, suffix: &str) -> &'a str {
 }
 
 pub(crate) fn current_timestamp() -> String {
-    Utc::now().nanos_z()
+    UtcTime::now().nanos_z()
 }
 
 #[cfg(feature = "threads-test-clock")]
@@ -16778,7 +16778,9 @@ fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
         // Another connection claimed this tick.
         return;
     }
-    let cutoff = (Utc::now() - Duration::seconds(crate::daemon::STALE_CREATED_TTL_SECS)).nanos_z();
+    let cutoff = (UtcTime::now()
+        - jiff::SignedDuration::from_secs(crate::daemon::STALE_CREATED_TTL_SECS))
+    .nanos_z();
     let _ = store::mark_stale_created_sessions_failed(conn, &cutoff, &current_timestamp());
 }
 
@@ -17306,7 +17308,7 @@ pub(crate) mod tests {
         let timeout_failures = crate::automations::runner::enforce_run_timeouts(
             &conn,
             runtime.as_ref(),
-            Utc::now() + chrono::Duration::minutes(31),
+            UtcTime::now() + jiff::SignedDuration::from_mins(31),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(
@@ -17431,7 +17433,7 @@ pub(crate) mod tests {
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![
                 run_id,
-                (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset()
+                (UtcTime::now() - jiff::SignedDuration::from_secs(1)).rfc3339_offset()
             ],
         )?;
         drop(conn);
@@ -17516,7 +17518,7 @@ pub(crate) mod tests {
         assert!(crashed.is_err(), "the fixture must simulate a crash");
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
                      SET execution_expires_at = ?2
@@ -17563,7 +17565,7 @@ pub(crate) mod tests {
                 )
                 .unwrap());
                 assert_eq!(
-                    crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+                    crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                         .unwrap()
                         .succeeded,
                     1
@@ -17634,7 +17636,7 @@ pub(crate) mod tests {
 
             let conn = store::open_store(&store_path(temp_dir.path()))?;
             assert_eq!(
-                crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+                crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                     .map_err(anyhow::Error::msg)?,
                 crate::automations::runner::SettlementReport::default(),
                 "pass {pass}"
@@ -17741,7 +17743,7 @@ pub(crate) mod tests {
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?
                 .succeeded,
             1
@@ -17834,10 +17836,10 @@ pub(crate) mod tests {
             &run_id,
             &session_id,
             "cancellation stop outcome was not durably recorded",
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -17863,7 +17865,7 @@ pub(crate) mod tests {
             let reconciled = crate::automations::cancellation::reconcile_expired_cancellations(
                 &conn,
                 &NoopSessionRuntime,
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?;
             assert_eq!(reconciled, i64::from(pass == 0) as usize, "pass {pass}");
@@ -17902,7 +17904,7 @@ pub(crate) mod tests {
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         crate::automations::runner::mark_active_attempts_for_restart_reconciliation(
             &conn,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(store::update_session_terminal_if_active(
@@ -17912,7 +17914,7 @@ pub(crate) mod tests {
             Some(0),
             &current_timestamp(),
         )?);
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -17936,7 +17938,7 @@ pub(crate) mod tests {
             crate::automations::cancellation::reconcile_expired_cancellations(
                 &conn,
                 &NoopSessionRuntime,
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?,
             1
@@ -17990,7 +17992,7 @@ pub(crate) mod tests {
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         crate::automations::runner::mark_active_attempts_for_restart_reconciliation(
             &conn,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(store::update_session_terminal_if_active(
@@ -18006,19 +18008,20 @@ pub(crate) mod tests {
                 &run_id,
                 &session_id,
                 "stop outcome lost before cancellation finalization",
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?;
         }
         if already_ambiguous {
-            let before_expiry = crate::automations::runner::settle_finished_runs(&conn, Utc::now())
-                .map_err(anyhow::Error::msg)?;
+            let before_expiry =
+                crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
+                    .map_err(anyhow::Error::msg)?;
             assert_eq!(
                 before_expiry.failed, 0,
                 "pending cancellation must adopt its recovery outcome before aggregate settlement"
             );
         }
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -18042,7 +18045,7 @@ pub(crate) mod tests {
             crate::automations::cancellation::reconcile_expired_cancellations(
                 &conn,
                 &NoopSessionRuntime,
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?,
             1
@@ -18076,7 +18079,7 @@ pub(crate) mod tests {
                 "adoptionKey": "adopt:retry:unknown-failed-stop", "runId": run_id,
                 "priorAttemptNumber": 1, "priorDisposition": "failed"
             }),
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(matches!(
@@ -18098,7 +18101,7 @@ pub(crate) mod tests {
         };
         assert_eq!(fences(&conn)?, 1, "the unknown stop keeps its fence");
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?
                 .failed,
             1
@@ -18164,7 +18167,7 @@ pub(crate) mod tests {
             Some(1),
             &current_timestamp(),
         )?);
-        crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+        crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
             .map_err(anyhow::Error::msg)?;
         let read_run = || -> rusqlite::Result<(String, String)> {
             conn.query_row(
@@ -18176,7 +18179,7 @@ pub(crate) mod tests {
         };
         let settled = if retry_window { "running" } else { "failed" };
         assert_eq!(read_run()?, (settled.into(), "failed".into()));
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -18186,7 +18189,7 @@ pub(crate) mod tests {
         crate::automations::cancellation::reconcile_expired_cancellations(
             &conn,
             &NoopSessionRuntime,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         let cancellation: String = conn.query_row(
@@ -18285,7 +18288,7 @@ pub(crate) mod tests {
                 "evidenceDetermination": "retry_with_new_attempt",
                 "statement": "The report is idempotent."
             }),
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)
     }
@@ -18296,7 +18299,7 @@ pub(crate) mod tests {
         conn: &rusqlite::Connection,
         adoption_key: &str,
     ) -> anyhow::Result<usize> {
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -18306,16 +18309,16 @@ pub(crate) mod tests {
         let reconciled = crate::automations::cancellation::reconcile_expired_cancellations(
             conn,
             &NoopSessionRuntime,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
-        crate::automations::runner::settle_finished_runs(conn, Utc::now())
+        crate::automations::runner::settle_finished_runs(conn, UtcTime::now())
             .map_err(anyhow::Error::msg)?;
         Ok(reconciled)
     }
 
     fn dispatch_retry(conn: &rusqlite::Connection, run_id: &str) -> anyhow::Result<()> {
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(crate::automations::occurrences::claim_due_occurrence(
             conn,
             "cancellation-target",
@@ -18365,7 +18368,7 @@ pub(crate) mod tests {
             &run_id,
             &attempt_id,
             "cancellation stop outcome was not durably recorded",
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         if session_status == "killed" {
@@ -18513,7 +18516,7 @@ pub(crate) mod tests {
                 &run_id,
                 &attempt_id,
                 "cancellation stop outcome was not durably recorded",
-                Utc::now(),
+                UtcTime::now(),
             )
             .is_err()
         );
@@ -18675,7 +18678,7 @@ pub(crate) mod tests {
             crate::automations::runner::enforce_run_timeouts(
                 &conn,
                 timeout_runtime.as_ref(),
-                Utc::now() + chrono::Duration::minutes(31),
+                UtcTime::now() + jiff::SignedDuration::from_mins(31),
             )
             .map_err(anyhow::Error::msg)
         });
@@ -18810,7 +18813,7 @@ pub(crate) mod tests {
              WHERE adoption_key = ?1 AND state = 'stopping'",
             rusqlite::params![
                 "adopt:cancel:cancellation-target:crash-window",
-                (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset()
+                (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset()
             ],
         )?;
 
@@ -18818,7 +18821,7 @@ pub(crate) mod tests {
         let reconciled = crate::automations::cancellation::reconcile_expired_cancellations(
             &conn,
             &runtime,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert_eq!(
@@ -18878,8 +18881,8 @@ pub(crate) mod tests {
         );
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let reconciled_at = Utc::now();
-        let expired = (reconciled_at - chrono::Duration::seconds(1)).rfc3339_offset();
+        let reconciled_at = UtcTime::now();
+        let expired = (reconciled_at - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -18978,7 +18981,7 @@ pub(crate) mod tests {
         .is_err());
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -19064,7 +19067,7 @@ pub(crate) mod tests {
         let executor_runtime = CountingKillRuntime(calls.clone());
         let executor = std::thread::spawn(move || {
             crate::automations::cancellation::set_stop_fence_clock_test_hook(Some(Box::new(
-                || Utc::now() + chrono::Duration::seconds(31),
+                || UtcTime::now() + jiff::SignedDuration::from_secs(31),
             )));
             crate::automations::cancellation::set_before_stop_fence_test_hook(Some(Box::new(
                 move || {
@@ -19077,8 +19080,8 @@ pub(crate) mod tests {
         paused_rx.recv()?;
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let reconciled_at = Utc::now();
-        let expired = (reconciled_at - chrono::Duration::seconds(1)).rfc3339_offset();
+        let reconciled_at = UtcTime::now();
+        let expired = (reconciled_at - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -19175,7 +19178,7 @@ pub(crate) mod tests {
         paused_rx.recv()?;
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -21719,10 +21722,10 @@ pub(crate) mod tests {
             .as_str()
             .context("cancellation must persist reconciledAt")?;
         assert!(
-            chrono::DateTime::parse_from_rfc3339(requested_at)?
-                <= chrono::DateTime::parse_from_rfc3339(acknowledged_at)?
-                && chrono::DateTime::parse_from_rfc3339(acknowledged_at)?
-                    <= chrono::DateTime::parse_from_rfc3339(reconciled_at)?,
+            crate::timestamp::parse_rfc3339(requested_at)?
+                <= crate::timestamp::parse_rfc3339(acknowledged_at)?
+                && crate::timestamp::parse_rfc3339(acknowledged_at)?
+                    <= crate::timestamp::parse_rfc3339(reconciled_at)?,
             "cancellation lifecycle timestamps must be persisted in requested → acknowledged → reconciled order"
         );
 
@@ -21798,7 +21801,7 @@ pub(crate) mod tests {
             "a completion observed after cancellation must not rewrite its terminal session"
         );
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?,
             crate::automations::runner::SettlementReport::default(),
             "a losing completion observation must not settle the cancelled run again"
@@ -21872,7 +21875,7 @@ pub(crate) mod tests {
             "the first completion observation must terminalize the running session"
         );
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?
                 .succeeded,
             1
@@ -22084,7 +22087,7 @@ pub(crate) mod tests {
         let timeout_failures = crate::automations::runner::enforce_run_timeouts(
             &conn,
             &NoopSessionRuntime,
-            Utc::now() + chrono::Duration::minutes(31),
+            UtcTime::now() + jiff::SignedDuration::from_mins(31),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(
@@ -22098,7 +22101,7 @@ pub(crate) mod tests {
             Some(0),
             &current_timestamp(),
         )?);
-        let settlement = crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+        let settlement = crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
             .map_err(anyhow::Error::msg)?;
         assert_eq!(settlement.failed, 1);
         let reconciled: (String, String, String, Option<String>, Option<String>) = conn.query_row(
@@ -22136,7 +22139,7 @@ pub(crate) mod tests {
     {
         let (temp_dir, run_id, attempt_id, session_id) =
             start_running_automation_for_cancellation()?;
-        let first_due_tick = Utc::now() + chrono::Duration::days(2);
+        let first_due_tick = UtcTime::now() + jiff::SignedDuration::from_hours(2 * 24);
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let definition_status: String = conn.query_row(
             "SELECT status FROM automation_definitions WHERE id = 'cancellation-target'",
@@ -22221,7 +22224,7 @@ pub(crate) mod tests {
         assert_eq!(definition_status, "DISABLED");
         let report = crate::automations::occurrences::tick(
             &conn,
-            first_due_tick + chrono::Duration::days(2),
+            first_due_tick + jiff::SignedDuration::from_hours(2 * 24),
         )?;
         assert!(
             report.planned.is_empty() && report.claimed.is_empty(),
@@ -22357,7 +22360,7 @@ pub(crate) mod tests {
     ) -> anyhow::Result<()> {
         let (temp_dir, run_id, attempt_id, session_id) =
             start_running_automation_for_cancellation()?;
-        let first_due_tick = Utc::now() + chrono::Duration::days(2);
+        let first_due_tick = UtcTime::now() + jiff::SignedDuration::from_hours(2 * 24);
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let before_tombstone = crate::automations::occurrences::tick(&conn, first_due_tick)?;
         assert!(
@@ -22399,7 +22402,7 @@ pub(crate) mod tests {
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let report = crate::automations::occurrences::tick(
             &conn,
-            first_due_tick + chrono::Duration::days(2),
+            first_due_tick + jiff::SignedDuration::from_hours(2 * 24),
         )?;
         assert!(
             report.planned.is_empty() && report.claimed.is_empty(),

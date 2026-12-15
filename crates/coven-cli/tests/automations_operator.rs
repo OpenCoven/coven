@@ -327,10 +327,12 @@ fn inspection_reads_real_daemon_records_without_mutating_them() -> anyhow::Resul
 
     // The weekly slot is several days away, so this disposable daemon cannot
     // dispatch the active fixture during the preview.
-    use chrono::{Datelike, Duration as TimeDelta, Utc};
-    let date = Utc::now().date_naive() + TimeDelta::days(3);
+    let date = jiff::tz::TimeZone::UTC
+        .to_datetime(jiff::Timestamp::now())
+        .date()
+        .checked_add(jiff::Span::new().days(3))?;
     let weekday =
-        ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][date.weekday().num_days_from_monday() as usize];
+        ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][date.weekday().to_monday_zero_offset() as usize];
     let created = client.request_json(
         "POST",
         "/api/v1/actions",

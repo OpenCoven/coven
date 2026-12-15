@@ -25,8 +25,8 @@
 //! (slice 7). Nothing here constructs Runtime Authority; the trusted adapter
 //! (slice 6) maps [`OwnerAuthorization`] into the execution binding.
 
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, TimeDelta, Utc};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -86,8 +86,8 @@ pub(crate) struct OwnerAuthorization {
     pub operation: &'static str,
     pub grant: OwnerGrant,
     pub nonce: String,
-    pub issued_at: DateTime<Utc>,
-    pub valid_until: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub valid_until: UtcTime,
 }
 
 /// Why a scheduled attempt has no owner authorization.
@@ -243,14 +243,14 @@ pub(crate) fn authorize_scheduled_dispatch(
     conn: &Connection,
     automation_id: &str,
     revision: u64,
-    now: DateTime<Utc>,
-    validity: TimeDelta,
+    now: UtcTime,
+    validity: jiff::SignedDuration,
 ) -> Result<std::result::Result<OwnerAuthorization, OwnerAuthorizationRefusal>> {
     // Contract timestamps carry at most milliseconds, so a shorter or
     // fractional window could not be stated without collapsing or shifting it.
     anyhow::ensure!(
-        validity.num_milliseconds() > 0
-            && validity == TimeDelta::milliseconds(validity.num_milliseconds()),
+        validity.as_millis() > 0
+            && validity == jiff::SignedDuration::from_millis_i128(validity.as_millis()),
         "an owner authorization needs a positive, whole-millisecond validity"
     );
     if let Err(refusal) = current_and_active(conn, automation_id, revision)? {
@@ -262,7 +262,7 @@ pub(crate) fn authorize_scheduled_dispatch(
             revision,
         }));
     };
-    let issued_at = chrono::DurationRound::duration_trunc(now, TimeDelta::milliseconds(1))
+    let issued_at = crate::timestamp::truncate_millis(now)
         .context("authorization time cannot be represented")?;
     Ok(Ok(OwnerAuthorization {
         principal_id: grant.principal_id.clone(),
@@ -281,13 +281,12 @@ pub(crate) fn authorize_scheduled_dispatch(
 pub(crate) fn one_run_authorization(
     grant: OwnerGrant,
     operation: &'static str,
-    now: DateTime<Utc>,
-    validity: TimeDelta,
-    not_after: DateTime<Utc>,
+    now: UtcTime,
+    validity: jiff::SignedDuration,
+    not_after: UtcTime,
 ) -> Result<Option<OwnerAuthorization>> {
-    let truncate = |at: DateTime<Utc>| {
-        chrono::DurationRound::duration_trunc(at, TimeDelta::milliseconds(1))
-            .context("authorization time cannot be represented")
+    let truncate = |at: UtcTime| {
+        crate::timestamp::truncate_millis(at).context("authorization time cannot be represented")
     };
     let issued_at = truncate(now)?;
     let valid_until = (issued_at + validity).min(truncate(not_after)?);
@@ -349,7 +348,6 @@ mod tests {
     use super::*;
     use crate::api::NoopSessionRuntime;
     use crate::control_plane::{route_action, route_action_with_authority};
-    use chrono::TimeZone;
     use serde_json::{json, Value};
 
     fn store() -> (tempfile::TempDir, Connection) {
@@ -402,8 +400,9 @@ mod tests {
         .unwrap()
     }
 
-    fn at() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 3, 9, 0, 0).unwrap() + TimeDelta::microseconds(250_400)
+    fn at() -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 3, 9, 0, 0).unwrap()
+            + jiff::SignedDuration::from_micros(250_400)
     }
 
     #[test]
@@ -514,7 +513,14 @@ mod tests {
         );
         assert_eq!(activation_grant(&conn, "owned", 2).unwrap(), None);
         assert_eq!(
-            authorize_scheduled_dispatch(&conn, "owned", 2, at(), TimeDelta::minutes(5)).unwrap(),
+            authorize_scheduled_dispatch(
+                &conn,
+                "owned",
+                2,
+                at(),
+                jiff::SignedDuration::from_mins(5)
+            )
+            .unwrap(),
             Err(OwnerAuthorizationRefusal::NoGrant {
                 automation_id: "owned".to_owned(),
                 revision: 2
@@ -548,12 +554,24 @@ mod tests {
             }),
         );
         lifecycle(&conn, "activate", "adopt:nonce:activate", 1);
-        let first = authorize_scheduled_dispatch(&conn, "owned", 2, at(), TimeDelta::minutes(5))
-            .unwrap()
-            .unwrap();
-        let second = authorize_scheduled_dispatch(&conn, "owned", 2, at(), TimeDelta::minutes(5))
-            .unwrap()
-            .unwrap();
+        let first = authorize_scheduled_dispatch(
+            &conn,
+            "owned",
+            2,
+            at(),
+            jiff::SignedDuration::from_mins(5),
+        )
+        .unwrap()
+        .unwrap();
+        let second = authorize_scheduled_dispatch(
+            &conn,
+            "owned",
+            2,
+            at(),
+            jiff::SignedDuration::from_mins(5),
+        )
+        .unwrap()
+        .unwrap();
         assert_ne!(first.nonce, second.nonce);
         assert!(first.nonce.starts_with("nonce:") && first.nonce.len() == "nonce:".len() + 32);
         assert_eq!(first.operation, SCHEDULED_DISPATCH_OPERATION);
@@ -562,30 +580,35 @@ mod tests {
             activation_grant(&conn, "owned", 2).unwrap().unwrap()
         );
         assert_eq!(first.principal_id, first.grant.principal_id);
-        let truncated =
-            Utc.with_ymd_and_hms(2026, 10, 3, 9, 0, 0).unwrap() + TimeDelta::milliseconds(250);
+        let truncated = UtcTime::from_ymd_hms(2026, 10, 3, 9, 0, 0).unwrap()
+            + jiff::SignedDuration::from_millis(250);
         assert_eq!(
             (first.issued_at, first.valid_until),
-            (truncated, truncated + TimeDelta::minutes(5))
+            (truncated, truncated + jiff::SignedDuration::from_mins(5))
         );
         for invalid in [
-            TimeDelta::zero(),
-            TimeDelta::milliseconds(-1),
-            TimeDelta::microseconds(1),
-            TimeDelta::microseconds(1_500),
+            jiff::SignedDuration::ZERO,
+            jiff::SignedDuration::from_millis(-1),
+            jiff::SignedDuration::from_micros(1),
+            jiff::SignedDuration::from_micros(1_500),
         ] {
             assert!(
                 authorize_scheduled_dispatch(&conn, "owned", 2, at(), invalid).is_err(),
                 "{invalid:?}"
             );
         }
-        let shortest =
-            authorize_scheduled_dispatch(&conn, "owned", 2, at(), TimeDelta::milliseconds(1))
-                .unwrap()
-                .unwrap();
+        let shortest = authorize_scheduled_dispatch(
+            &conn,
+            "owned",
+            2,
+            at(),
+            jiff::SignedDuration::from_millis(1),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             shortest.valid_until - shortest.issued_at,
-            TimeDelta::milliseconds(1)
+            jiff::SignedDuration::from_millis(1)
         );
     }
 
@@ -593,8 +616,14 @@ mod tests {
     fn dispatch_refuses_a_revision_that_is_no_longer_current_and_active() {
         let (_temp, conn) = store();
         let authorize = |revision: u64| {
-            authorize_scheduled_dispatch(&conn, "owned", revision, at(), TimeDelta::minutes(5))
-                .unwrap()
+            authorize_scheduled_dispatch(
+                &conn,
+                "owned",
+                revision,
+                at(),
+                jiff::SignedDuration::from_mins(5),
+            )
+            .unwrap()
         };
         let not_current = |revision: u64, current: Option<u64>| {
             Err(OwnerAuthorizationRefusal::NotCurrent {

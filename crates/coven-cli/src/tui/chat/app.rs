@@ -3,6 +3,7 @@
 
 use super::workspace::ChatWorkspace;
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -230,6 +231,7 @@ pub(super) struct App {
     /// time; `None` whenever we are not responding.
     pub(super) responding_since: Option<Instant>,
     pub(super) last_tick: Instant,
+    pub(super) browser: super::browser::Browser,
     pub(super) workspace: super::workspace::Workspace,
     pub(super) active_session_id: Option<String>,
     pub(super) last_event_seq: Option<i64>,
@@ -244,6 +246,7 @@ pub(super) struct App {
     pub(super) input_history: Vec<String>,
     pub(super) history_index: Option<usize>,
     pending_cast_confirmation: Option<CastPlan>,
+    pub(super) show_diagnostics: bool,
     streaming_mode: StreamingMode,
     pending_agent_buffer: Option<(String, String)>,
     agent_output_mode: AgentOutputMode,
@@ -352,6 +355,14 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/help",
         summary: "Toggle the command palette",
+    },
+    SlashCommand {
+        name: "/browser",
+        summary: "Browse pages in this terminal (F2)",
+    },
+    SlashCommand {
+        name: "/diagnostics",
+        summary: "Toggle full Codex startup warnings",
     },
     SlashCommand {
         name: "/clear",
@@ -477,6 +488,7 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
+            browser: Default::default(),
             workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
@@ -491,6 +503,7 @@ impl App {
             input_history: Vec::new(),
             history_index: None,
             pending_cast_confirmation: None,
+            show_diagnostics: false,
             streaming_mode,
             pending_agent_buffer: None,
             agent_output_mode: AgentOutputMode::Unknown,
@@ -851,6 +864,7 @@ impl App {
         self.scroll_offset = 0;
         self.last_bottom = 0;
         self.workspace = Default::default();
+        self.browser = Default::default();
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -874,6 +888,7 @@ impl App {
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
         self.workspace = Default::default();
+        self.browser = Default::default();
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -941,6 +956,22 @@ impl App {
         let arg = parts.get(1).map(|s| s.trim()).unwrap_or("");
 
         match cmd.as_str() {
+            "/browser" => {
+                self.browser.open = true;
+                if arg == "reply" {
+                    self.import_page();
+                }
+                SlashCommandResult::Handled
+            }
+            "/diagnostics" => {
+                self.show_diagnostics = !self.show_diagnostics;
+                self.push_system_message(if self.show_diagnostics {
+                    "Showing full Codex startup warnings."
+                } else {
+                    "Showing compact Codex startup warnings."
+                });
+                SlashCommandResult::Handled
+            }
             "/help" | "/h" => {
                 self.toggle_help();
                 SlashCommandResult::Handled
@@ -1380,6 +1411,7 @@ impl App {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.workspace = Default::default();
+                    self.browser = Default::default();
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }
@@ -1711,6 +1743,35 @@ impl App {
     fn remove_session_from_list(&mut self, session_id: &str) {
         self.sessions.retain(|session| session.id != session_id);
         self.rebuild_session_overlay_entries();
+    }
+
+    fn import_page(&mut self) {
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, MessageRole::User | MessageRole::Agent));
+        let reply = last
+            .filter(|m| !self.is_responding && matches!(m.role, MessageRole::Agent))
+            .map(|m| {
+                if m.sender.eq_ignore_ascii_case("codex") {
+                    super::render::compact_codex_startup(&m.content)
+                } else {
+                    std::borrow::Cow::Borrowed(m.content.as_str())
+                }
+            });
+        self.browser.import_reply(reply.as_deref());
+    }
+
+    pub(super) fn browse(&mut self, event: crossterm::event::Event) {
+        self.browser.event(event);
+        if self.browser.import {
+            self.import_page();
+        }
+        if self.browser.refresh {
+            self.browser.refresh = false;
+            self.browser.load_sessions(self.client.list_sessions().ok());
+        }
     }
 
     pub(super) fn refresh_sessions(&mut self) {
@@ -2524,7 +2585,7 @@ impl App {
                     } else {
                         crate::coven_calls::CovenCallStatus::Failed
                     };
-                    let ended_at = chrono::Utc::now().millis_z();
+                    let ended_at = UtcTime::now().millis_z();
                     if let Err(_err) = crate::coven_calls::emit_terminal(
                         home,
                         &call_id,
@@ -2560,7 +2621,7 @@ impl App {
                 if let (Some(call_id), Some(home)) =
                     (self.active_call_id.take(), self.coven_home.as_deref())
                 {
-                    let ended_at = chrono::Utc::now().millis_z();
+                    let ended_at = UtcTime::now().millis_z();
                     if let Err(_err) = crate::coven_calls::emit_terminal(
                         home,
                         &call_id,
@@ -2655,7 +2716,10 @@ impl App {
             return;
         }
 
-        let filename = format!("chat-{}.md", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let filename = format!(
+            "chat-{}.md",
+            jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+        );
         let path = export_dir.join(&filename);
 
         let mut content = String::from("# Coven Chat Export\n\n");
@@ -2684,7 +2748,7 @@ impl App {
     }
 
     pub(super) fn tick_timeout(&self) -> Option<Duration> {
-        if self.is_responding || self.workspace.open {
+        if self.is_responding || self.workspace.open || self.browser.busy() {
             return Some(CHAT_TICK_INTERVAL.saturating_sub(self.last_tick.elapsed()));
         }
 
@@ -2714,7 +2778,11 @@ impl App {
             self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
         }
         let session_changed = self.poll_session_events();
-        self.workspace.poll(self.coven_home.as_deref()) || spinner_changed || session_changed
+        let page_changed = self.browser.poll();
+        self.workspace.poll(self.coven_home.as_deref())
+            || page_changed
+            || spinner_changed
+            || session_changed
     }
 
     pub(super) fn insert_char(&mut self, c: char) {
@@ -2963,7 +3031,7 @@ fn doctor_harness_inventory(
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 fn timestamp_now() -> String {
-    chrono::Local::now().format("%H:%M").to_string()
+    crate::timestamp::local_clock(UtcTime::now(), "%H:%M")
 }
 
 fn current_project_label() -> String {
@@ -3002,6 +3070,8 @@ fn is_chat_local_slash(input: &str) -> bool {
     matches!(
         command.as_str(),
         "/help"
+            | "/browser"
+            | "/diagnostics"
             | "/workspace"
             | "/h"
             | "/commands"
@@ -3993,6 +4063,16 @@ mod tests {
             !transcript.contains("Run `coven daemon status`"),
             "daemon status should render inline, not hand the user back to the shell:\n{transcript}"
         );
+    }
+
+    #[test]
+    fn browser_is_local_and_idle_without_io() {
+        let (mut app, _) = app_with_client(RecordingChatClient::default());
+        app.insert_str("/browser");
+        app.handle_input();
+        assert!(app.browser.open);
+        assert!(app.active_session_id.is_none());
+        assert!(app.tick_timeout().is_none());
     }
 
     #[test]

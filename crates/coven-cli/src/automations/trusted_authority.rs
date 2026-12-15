@@ -26,11 +26,11 @@
 //! Only a `permit` dispatches. Approvals are slice 7.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use coven_threads_core::automation_authority::{canonical_digest, verify_dispatch, Domain};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -56,7 +56,7 @@ use super::threads_decisions::{self, Ed25519, ThreadsDecision};
 use crate::familiar_issuer::{self, BindingPurpose, BindingRequest, IssueRefusal, TargetType};
 
 /// How long an attempt's authorization stays valid.
-const VALIDITY: TimeDelta = TimeDelta::minutes(5);
+const VALIDITY: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 const POLICY_ID: &str = "coven-runtime-authority-policy:v1";
 const MANIFEST_ID: &str = "coven-protected-surfaces:v1";
 const PROFILE_VERSION: &str = "1.0.0";
@@ -88,15 +88,13 @@ fn descriptor_digest(descriptor: &Value) -> String {
 pub(crate) struct TrustedAuthority<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
-    now: DateTime<Utc>,
+    now: UtcTime,
     psyche_workers: Option<&'a super::contract::psyche::PairEnrollment>,
 }
 
 impl<'a> TrustedAuthority<'a> {
-    pub(crate) fn new(conn: &'a Connection, coven_home: &'a Path, now: DateTime<Utc>) -> Self {
-        let now = now
-            .duration_trunc(TimeDelta::milliseconds(1))
-            .unwrap_or(now);
+    pub(crate) fn new(conn: &'a Connection, coven_home: &'a Path, now: UtcTime) -> Self {
+        let now = crate::timestamp::truncate_millis(now).unwrap_or(now);
         Self {
             conn,
             coven_home,
@@ -672,7 +670,7 @@ impl<'a> TrustedAuthority<'a> {
         Ok(())
     }
 
-    fn timestamp(&self, value: DateTime<Utc>) -> String {
+    fn timestamp(&self, value: UtcTime) -> String {
         value.millis_z()
     }
 
@@ -1188,7 +1186,7 @@ mod tests {
         let home = Home::new();
         home.register("adopt:ledger:register");
         create(&home, "notes", r0(), "ACTIVE");
-        authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+        authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
         home
     }
 
@@ -1279,7 +1277,7 @@ mod tests {
     fn an_r0_routine_resolves_to_a_binding_the_contract_accepts() {
         let home = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
-        let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
+        let adapter = TrustedAuthority::new(&transaction, home.path(), UtcTime::now());
         let extensions = adapter.resolve(&request(&home, "a")).unwrap();
         let binding = validated(&adapter, &extensions).unwrap();
         assert_eq!(binding["authorization"]["outcome"], json!("permit"));
@@ -1301,7 +1299,7 @@ mod tests {
 
     fn refusal(home: &Home, request: &AutomationAuthorityRequest) -> AuthorityProfileErrorCode {
         let transaction = home.conn.unchecked_transaction().unwrap();
-        let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
+        let adapter = TrustedAuthority::new(&transaction, home.path(), UtcTime::now());
         adapter.resolve(request).unwrap_err().code()
     }
 
@@ -1309,7 +1307,7 @@ mod tests {
     fn an_attempt_is_authorized_once() {
         let home = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
-        let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
+        let adapter = TrustedAuthority::new(&transaction, home.path(), UtcTime::now());
         adapter.resolve(&request(&home, "once")).unwrap();
         assert_eq!(
             adapter.resolve(&request(&home, "once")).unwrap_err().code(),

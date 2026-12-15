@@ -1,6 +1,7 @@
 //! Versioned owner-local proposal and single-use marker admission.
 use super::*;
 use crate::automations::{owner_grants, threads_decisions};
+use crate::timestamp::UtcTime;
 
 pub(super) mod closure;
 const DOMAIN: &[u8] = b"opencoven:coven-psyche-protected-step:v1";
@@ -320,8 +321,8 @@ pub(super) fn parent_context(
         binding["base"]["automationRevision"]
             .as_u64()
             .ok_or_else(denied)?,
-        Utc::now(),
-        TimeDelta::minutes(5),
+        UtcTime::now(),
+        jiff::SignedDuration::from_mins(5),
     )?
     .map_err(|_| denied())?;
     if binding["contextProjection"]["projectId"]
@@ -411,7 +412,7 @@ fn prepare(
         adoption_key: key.to_owned(),
         runtime_id: RUNTIME.to_owned(),
     };
-    let now = Utc::now();
+    let now = UtcTime::now();
     let authority = TrustedAuthority::new(conn, home, now);
     let binding = parent.as_ref().map(|p| &p["packet"]["executionBinding"]);
     let decided = authority
@@ -488,7 +489,7 @@ fn approve(
     {
         return Err(mismatch());
     }
-    let now = Utc::now();
+    let now = UtcTime::now();
     let parent = original(conn, home, row.parent.as_deref().ok_or_else(denied)?)?;
     let decided =
         threads_decisions::valid_at(conn, &row.decision_id, now)?.map_err(|_| denied())?;
@@ -505,7 +506,7 @@ fn approve(
         &row.routine,
         row.revision,
         now,
-        TimeDelta::minutes(5),
+        jiff::SignedDuration::from_mins(5),
     )?
     .map_err(|_| denied())?;
     if decided.request["automation"]["definition_digest"] != format!("sha256:{digest}")
@@ -537,7 +538,7 @@ fn approve(
         return Err(mismatch());
     }
     // Recheck the signed window after all installed preflight reads.
-    let now = Utc::now();
+    let now = UtcTime::now();
     let decided =
         threads_decisions::valid_at(conn, &row.decision_id, now)?.map_err(|_| denied())?;
     let bundle = threads_decisions::protected::consent(conn, home, &decided, &row.event, now)
@@ -581,7 +582,7 @@ fn deliver_consent(
         return Err(mismatch());
     }
     let original = original(&tx, home, row.parent.as_deref().ok_or_else(denied)?)?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let signed = threads_decisions::valid_at(&tx, &row.decision_id, now)?.map_err(|_| denied())?;
     let (definition, digest) = definition_at_revision(&tx, &row.routine, row.revision)?;
     let owner = owner_grants::authorize_scheduled_dispatch(
@@ -589,7 +590,7 @@ fn deliver_consent(
         &row.routine,
         row.revision,
         now,
-        TimeDelta::minutes(5),
+        jiff::SignedDuration::from_mins(5),
     )?
     .map_err(|_| denied())?;
     parent_context(
@@ -612,7 +613,8 @@ fn deliver_consent(
     if packet["profile"] == RECOVERABLE_PROFILE {
         closure::reserve(&tx, home, key, &row, packet, endpoint)?;
         // A delayed reservation acknowledgement never extends the original grant.
-        threads_decisions::valid_at(&tx, &row.decision_id, Utc::now())?.map_err(|_| denied())?;
+        threads_decisions::valid_at(&tx, &row.decision_id, UtcTime::now())?
+            .map_err(|_| denied())?;
     }
     let observed = endpoint.exchange(home, packet, HostOperation::ProtectedStep)?;
     tx.commit()?;
@@ -704,7 +706,7 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
         )
     })?;
     let home = authority_keys::store_home(conn).ok_or_else(denied)?;
-    authority_keys::ensure_role_keys(conn, &home, Utc::now())?;
+    authority_keys::ensure_role_keys(conn, &home, UtcTime::now())?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     ensure_schema(&tx)?;
     tx.execute_batch(DDL)?;

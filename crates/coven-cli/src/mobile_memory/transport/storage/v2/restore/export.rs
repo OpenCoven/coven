@@ -97,7 +97,7 @@ pub(super) struct AuthorityExport {
     pub(super) installation_fingerprint: [u8; 32],
     pub(super) installation_epoch: u64,
     #[zeroize(skip)]
-    pub(super) captured_at: chrono::DateTime<Utc>,
+    pub(super) captured_at: UtcTime,
     pub(super) registry: String,
     pub(super) authorization_keys: String,
     pub(super) policy: PolicyCapture,
@@ -291,7 +291,7 @@ fn capture(home: &Path) -> Result<(Zeroizing<Vec<u8>>, ExportReport, VerifyingKe
                         format_version: 1,
                         installation_fingerprint: host.public_key_fingerprint,
                         installation_epoch: registry.restore_epoch.unwrap_or(0),
-                        captured_at: Utc::now(),
+                        captured_at: UtcTime::now(),
                         registry: URL_SAFE_NO_PAD.encode(registry.encoded.as_slice()),
                         authorization_keys: URL_SAFE_NO_PAD.encode(keys.as_slice()),
                         policy: policy.map_or(PolicyCapture::Absent, |encoded| {
@@ -491,7 +491,7 @@ pub(crate) mod tests {
         let store = OwnerPolicyStore::open(f.home.path(), fingerprint).unwrap();
         let root = SigningKey::from_slice(&[11; 32]).unwrap();
         let public = URL_SAFE_NO_PAD.encode(root.verifying_key().to_sec1_point(false).as_bytes());
-        let now = Utc::now();
+        let now = UtcTime::now();
         let current = store.current().unwrap();
         let revision = current.as_ref().map_or(1, |p| p.revision + 1);
         let proposal = PolicyProposal {
@@ -508,7 +508,7 @@ pub(crate) mod tests {
             },
             nonce: [4 + u8::try_from(revision).unwrap(); 32],
             issued_at: now,
-            expires_at: now + chrono::Duration::seconds(60),
+            expires_at: now + jiff::SignedDuration::from_secs(60),
         };
         let action = if revision == 1 {
             store.install_action(&public, &proposal).unwrap()
@@ -549,14 +549,14 @@ pub(crate) mod tests {
                     public_key_x963: URL_SAFE_NO_PAD
                         .encode(key.verifying_key().to_sec1_point(false).as_bytes()),
                     assurance_class: AssuranceClass::BiometricOnly,
-                    enrolled_at: Utc::now(),
+                    enrolled_at: UtcTime::now(),
                 },
             )
             .unwrap();
         let old_registry = fs::read(f.home.path().join("mobile/devices.json")).unwrap();
         let old_keys = fs::read(f.home.path().join("mobile/authorization-keys.json")).unwrap();
         install_policy(&f);
-        f.registry.revoke(f.id, Utc::now()).unwrap();
+        f.registry.revoke(f.id, UtcTime::now()).unwrap();
         let backup = tempfile::tempdir().unwrap();
         let output = ensure_private_mobile_dir(backup.path())
             .unwrap()

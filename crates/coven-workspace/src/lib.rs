@@ -1,6 +1,7 @@
 //! Read-only familiar workspace. A transcript is an index into the daemon,
 //! never a source of quoted text, authority or proof of execution.
 pub mod board;
+pub mod page;
 pub mod reader;
 pub mod review;
 pub mod view;

@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashSet;
 use std::env::VarError;
 use std::ffi::{OsStr, OsString};
@@ -13,7 +14,6 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::Utc;
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use uuid::Uuid;
 
@@ -273,7 +273,7 @@ fn parse_nonempty_arg(value: &str) -> std::result::Result<String, String> {
 }
 
 fn parse_rfc3339_arg(value: &str) -> std::result::Result<String, String> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    crate::timestamp::parse_rfc3339(value)
         .map(|_| value.to_owned())
         .map_err(|_| "value must be an RFC 3339 timestamp, such as 2027-01-04T09:00:00Z".to_owned())
 }
@@ -411,6 +411,11 @@ enum Command {
             help = "Open Coven's native terminal UI without the Coven Code engine"
         )]
         native: bool,
+        #[arg(
+            long,
+            help = "Start in the native terminal browser (F2 switches to chat)"
+        )]
+        browser: bool,
     },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
@@ -2485,8 +2490,8 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) => run_shared_interactive_shell(false),
-        Some(Command::Tui { native }) => run_shared_interactive_shell(native),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false, false),
+        Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
             provider,
@@ -3214,7 +3219,7 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     // so they become searchable. This is a one-time cost per session: once
     // `transcript_indexed_at` is set the ingest function is a no-op.
     let coven_home = coven_home_dir()?;
-    let now = chrono::Utc::now().nanos_z();
+    let now = UtcTime::now().nanos_z();
     let mut ingest_warned = false;
     match store::list_uningest_external_sessions(&conn) {
         Ok(pending) => {
@@ -3271,9 +3276,10 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_shared_interactive_shell(explicit_native: bool) -> Result<()> {
-    let native =
-        explicit_native || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
+fn run_shared_interactive_shell(explicit_native: bool, browser: bool) -> Result<()> {
+    let native = browser
+        || explicit_native
+        || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
     let stdin_is_terminal = io::stdin().is_terminal();
     let stdout_is_terminal = io::stdout().is_terminal();
 
@@ -3293,7 +3299,7 @@ fn run_shared_interactive_shell(explicit_native: bool) -> Result<()> {
     }
 
     if native {
-        return tui::chat::run_chat();
+        return tui::chat::start(browser);
     }
 
     match coven_code_binary() {
@@ -6336,7 +6342,7 @@ fn run_session(
     let coven_home = coven_home_dir()?;
     let store_path = coven_store_path()?;
     let conn = store::open_store(&store_path)?;
-    let now = Utc::now().nanos_z();
+    let now = UtcTime::now().nanos_z();
 
     // Expand @path / @T-<id> / @@search refs before dispatching to the harness.
     // Keep the original `prompt` for session title and human-facing output so titles
@@ -7563,7 +7569,7 @@ fn joined_prompt(prompt_args: &[String]) -> Result<String> {
 }
 
 pub(crate) fn current_timestamp() -> String {
-    Utc::now().nanos_z()
+    UtcTime::now().nanos_z()
 }
 
 fn session_title(title: Option<&str>, prompt: &str) -> String {
@@ -9018,7 +9024,10 @@ mod tests {
         let cli = Cli::parse_from(["coven", "tui"]);
 
         match cli.command {
-            Some(Command::Tui { native: false }) => {}
+            Some(Command::Tui {
+                native: false,
+                browser: false,
+            }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
     }
@@ -9027,7 +9036,25 @@ mod tests {
     fn cli_accepts_native_tui_opt_in() {
         let cli = Cli::parse_from(["coven", "tui", "--native"]);
 
-        assert!(matches!(cli.command, Some(Command::Tui { native: true })));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                native: true,
+                browser: false
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_accepts_terminal_browser_without_engine() {
+        let cli = Cli::parse_from(["coven", "tui", "--browser"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                browser: true,
+                native: false
+            })
+        ));
     }
 
     #[test]

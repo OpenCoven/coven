@@ -22,7 +22,7 @@ fn sign(key: &SigningKey, bytes: &[u8]) -> String {
 
 struct Fixture {
     home: tempfile::TempDir,
-    now: DateTime<Utc>,
+    now: UtcTime,
     root: SigningKey,
     device: SigningKey,
     step_up: SigningKey,
@@ -46,7 +46,7 @@ fn base_policy(device_id: Uuid) -> IntroductionPolicy {
 impl Fixture {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let root = SigningKey::from_slice(&[11; 32]).unwrap();
         let device = SigningKey::from_slice(&[1; 32]).unwrap();
         let step_up = SigningKey::from_slice(&[2; 32]).unwrap();
@@ -54,7 +54,7 @@ impl Fixture {
         let scopes = vec![DeviceScope::MemoryRead, DeviceScope::DeviceAdmin];
         let mut grant =
             DeviceGrant::for_device(device_id, &public(&device), scopes.clone(), now).unwrap();
-        grant.expires_at = Some(now + chrono::Duration::days(2));
+        grant.expires_at = Some(now + jiff::SignedDuration::from_hours(2 * 24));
         DeviceRegistry::load(home.path())
             .unwrap()
             .register_with_grant_and_authorization(
@@ -100,7 +100,7 @@ impl Fixture {
             policy,
             nonce: [revision as u8 + 40; 32],
             issued_at: self.now,
-            expires_at: self.now + chrono::Duration::seconds(120),
+            expires_at: self.now + jiff::SignedDuration::from_secs(120),
         }
     }
 
@@ -395,11 +395,11 @@ fn tampered_expired_or_foreign_approvals_fail_closed() {
         .replace(
             &proposal,
             &approval,
-            fixture.now - chrono::Duration::seconds(1)
+            fixture.now - jiff::SignedDuration::from_secs(1)
         )
         .is_err());
     let mut long = proposal.clone();
-    long.expires_at = long.issued_at + chrono::Duration::seconds(301);
+    long.expires_at = long.issued_at + jiff::SignedDuration::from_secs(301);
     // Over-long windows cannot even be encoded for signing, and a signature
     // over the in-window action does not transfer to the long one.
     assert!(fixture

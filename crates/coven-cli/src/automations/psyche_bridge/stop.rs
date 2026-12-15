@@ -1,6 +1,7 @@
 //! Owner cancellation of one immutable, sessionless Psyche attempt.
 use super::*;
 use crate::automations::cancel_commands::{CancelExecution, TerminalAdoption};
+use crate::timestamp::UtcTime;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE automation_psyche_stops_v1(
@@ -163,7 +164,7 @@ pub(in crate::automations) fn request(
     conn: &Connection,
     packet: &Value,
     key: &str,
-    now: chrono::DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution> {
     let (attempt, run, occurrence, receipt) = state(conn, packet)?;
     if attempt != "started" || run != "running" || occurrence != "running" || receipt.is_some() {
@@ -257,7 +258,7 @@ pub(super) fn acknowledge_withheld(conn: &Connection, packet: &Value) -> Result<
         attempt == "started" && run == "running" && occurrence == "running" && receipt.is_none(),
         "exact attempt changed before no-entry confirmation"
     );
-    let now = Utc::now();
+    let now = UtcTime::now();
     cancel(
         conn,
         packet,
@@ -269,12 +270,7 @@ pub(super) fn acknowledge_withheld(conn: &Connection, packet: &Value) -> Result<
 
 /// Settles the exact attempt, its occurrence and its run as cancelled, in the caller's
 /// durable transaction.
-fn cancel(
-    conn: &Connection,
-    packet: &Value,
-    reason: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<()> {
+fn cancel(conn: &Connection, packet: &Value, reason: &str, now: UtcTime) -> Result<()> {
     let inv = &packet["invocation"];
     let at = now.millis_z();
     let changed = conn.execute(
@@ -348,7 +344,7 @@ pub(super) fn acknowledge_terminated(
         if !super::recovery::is_issued(conn, packet)? {
             return Ok(false);
         }
-        let now = Utc::now();
+        let now = UtcTime::now();
         let at = now.millis_z();
         cancel(
             conn,

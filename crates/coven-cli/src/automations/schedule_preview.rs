@@ -10,13 +10,13 @@
 //! snapshot and writes nothing. Only ids, times, revisions and enumerated
 //! codes leave; prompts, digests and failure text stay in the store.
 
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::definition::{RoutineDefinition, RoutineStatus, RoutineTimezone};
+use super::definition::{RoutineDefinition, RoutineStatus};
 use super::occurrences::{
     latest_due_slot_after, latest_scheduled_slot, planning_cursor, scheduled_occurrence_id,
     stored_definition, verified_revision, ACTIVE_STATUS,
@@ -60,15 +60,15 @@ struct WireRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreviewRequest {
     pub(crate) id: Option<String>,
-    pub(crate) from: DateTime<Utc>,
-    pub(crate) to: DateTime<Utc>,
-    pub(crate) observed_at: DateTime<Utc>,
+    pub(crate) from: UtcTime,
+    pub(crate) to: UtcTime,
+    pub(crate) observed_at: UtcTime,
     pub(crate) limit: usize,
 }
 
 /// Validates a request against the daemon's clock. Every reason is fixed
 /// text that names a field, never an input value.
-pub(crate) fn parse_request(payload: &Value, now: DateTime<Utc>) -> Result<PreviewRequest, String> {
+pub(crate) fn parse_request(payload: &Value, now: UtcTime) -> Result<PreviewRequest, String> {
     let wire: WireRequest = serde_json::from_value(payload.clone()).map_err(|_| {
         "schedule preview requires `from` and `to` and accepts only `id`, `observedAt` \
          and `limit`"
@@ -79,7 +79,7 @@ pub(crate) fn parse_request(payload: &Value, now: DateTime<Utc>) -> Result<Previ
     if to <= from {
         return Err("`to` must be after `from`".to_owned());
     }
-    if to - from > Duration::days(MAX_WINDOW_DAYS) {
+    if to - from > jiff::SignedDuration::from_hours(MAX_WINDOW_DAYS * 24) {
         return Err(format!(
             "the window may span at most {MAX_WINDOW_DAYS} days, the planner's search window"
         ));
@@ -121,9 +121,8 @@ pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_ID_LEN && !id.chars().any(char::is_control) && id.trim() == id
 }
 
-fn parse_time(value: &str, field: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|instant| instant.with_timezone(&Utc))
+fn parse_time(value: &str, field: &str) -> Result<UtcTime, String> {
+    crate::timestamp::parse_rfc3339(value)
         .map_err(|_| format!("`{field}` must be an RFC 3339 timestamp"))
 }
 
@@ -199,11 +198,7 @@ fn routine_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRow> {
 }
 
 /// Previews `request` against the store at `now`, the daemon's clock.
-pub(crate) fn preview(
-    conn: &Connection,
-    request: &PreviewRequest,
-    now: DateTime<Utc>,
-) -> Result<Lookup> {
+pub(crate) fn preview(conn: &Connection, request: &PreviewRequest, now: UtcTime) -> Result<Lookup> {
     // A deferred transaction: every read below comes from one snapshot, and
     // dropping it writes nothing.
     let snapshot = conn
@@ -266,7 +261,7 @@ pub(crate) fn preview(
 
     // Keep the existing millisecond spelling when exact. The CLI compares
     // instants, so rounding either bound can invalidate even an empty preview.
-    let preview_time = |instant: DateTime<Utc>| {
+    let preview_time = |instant: UtcTime| {
         if instant.timestamp_subsec_nanos().is_multiple_of(1_000_000) {
             instant.millis_z()
         } else {
@@ -289,7 +284,7 @@ fn routine_rows(
     quarantined: bool,
     created_at: &str,
     request: &PreviewRequest,
-    observed_at: DateTime<Utc>,
+    observed_at: UtcTime,
     budget: usize,
 ) -> Result<Vec<Row>> {
     let skip = |disposition| -> Result<Vec<Row>> {
@@ -324,11 +319,7 @@ fn routine_rows(
     let planning = (definition.id == record.id)
         .then(|| verified_revision(record, &definition).ok())
         .flatten()
-        .zip(
-            DateTime::parse_from_rfc3339(created_at)
-                .ok()
-                .map(|created| created.with_timezone(&Utc)),
-        );
+        .zip(crate::timestamp::parse_rfc3339(created_at).ok());
     let Some(((digest, revision_updated_at), created)) = planning else {
         return skip(Disposition::SkippedDefinitionUnavailable);
     };
@@ -346,9 +337,9 @@ fn routine_rows(
     let mut rows = Vec::new();
     // `next_due` returns the first slot strictly after its cursor, so start
     // one millisecond early to include a slot at `from`.
-    let mut walk = request.from - Duration::milliseconds(1);
+    let mut walk = request.from - jiff::SignedDuration::from_millis(1);
     while rows.len() < budget {
-        let Ok(next) = next_due(&definition.rrule, definition.timezone, walk) else {
+        let Ok(next) = next_due(&definition.rrule, &definition.timezone, walk) else {
             return skip(Disposition::SkippedDefinitionUnavailable);
         };
         let Some(slot) = next.filter(|slot| *slot < request.to) else {
@@ -375,7 +366,7 @@ fn routine_rows(
             automation_id: record.id.clone(),
             revision: record.revision,
             slot: Some(slot.millis_z()),
-            local_slot: Some(local_slot(&definition, slot)),
+            local_slot: Some(local_slot(&definition, slot).map_err(anyhow::Error::msg)?),
             disposition,
             occurrence_revision: fenced.and_then(|revision| u64::try_from(revision).ok()),
             occurrence_id: fenced.map(|_| occurrence_id),
@@ -385,13 +376,10 @@ fn routine_rows(
 }
 
 /// The slot as wall-clock time in the routine's timezone, with its offset.
-fn local_slot(definition: &RoutineDefinition, slot: DateTime<Utc>) -> String {
-    const FORMAT: &str = "%Y-%m-%dT%H:%M:%S%:z";
-    match definition.timezone {
-        RoutineTimezone::Iana(timezone) => slot.with_timezone(&timezone).format(FORMAT),
-        RoutineTimezone::Utc | RoutineTimezone::Local => slot.format(FORMAT),
-    }
-    .to_string()
+fn local_slot(definition: &RoutineDefinition, slot: UtcTime) -> Result<String, String> {
+    let local =
+        super::schedule::schedule_second(slot)?.to_zoned_datetime(definition.timezone.zone()?);
+    Ok(local.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string())
 }
 
 #[cfg(test)]

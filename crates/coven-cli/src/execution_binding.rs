@@ -5,9 +5,9 @@
 //! interprets field meaning. See `specs/psyche/O2_CONTRACT_DESIGN.md`.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -150,10 +150,8 @@ pub(crate) fn valid_digest(value: &str) -> bool {
 /// (`YYYY-MM-DDTHH:MM:SSZ`): fractional seconds and non-`Z` offsets are
 /// rejected by round-tripping the parsed instant back through the same
 /// canonical formatting and comparing byte-for-byte.
-fn parse_expiry(value: &str) -> Option<DateTime<Utc>> {
-    let parsed = DateTime::parse_from_rfc3339(value)
-        .ok()?
-        .with_timezone(&Utc);
+fn parse_expiry(value: &str) -> Option<UtcTime> {
+    let parsed = crate::timestamp::parse_rfc3339(value).ok()?;
     (parsed.secs_z() == value).then_some(parsed)
 }
 
@@ -237,7 +235,7 @@ impl ExecutionBinding {
     /// Errors with `Expired` when `expiresAt` is less than or equal to
     /// `now` (elapsed is inclusive of the boundary instant). Called by the
     /// launch route (issue #728 Task 3) and the bound input route (Task 4).
-    pub fn validate_not_expired(&self, now: DateTime<Utc>) -> Result<(), ValidationError> {
+    pub fn validate_not_expired(&self, now: UtcTime) -> Result<(), ValidationError> {
         let expires_at = parse_expiry(&self.expires_at).ok_or(ValidationError::Invalid {
             path: "executionBinding.expiresAt",
         })?;
@@ -342,7 +340,6 @@ impl ExecutionBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use serde_json::json;
 
     fn digest(byte: char) -> String {
@@ -771,7 +768,7 @@ mod tests {
         let mut value = root_value();
         value["expiresAt"] = json!("2030-06-15T12:00:00Z");
         let binding = parse(&value).expect("should parse");
-        let boundary = Utc.with_ymd_and_hms(2030, 6, 15, 12, 0, 0).unwrap();
+        let boundary = UtcTime::from_ymd_hms(2030, 6, 15, 12, 0, 0).unwrap();
 
         assert_eq!(
             binding.validate_not_expired(boundary),
@@ -781,7 +778,7 @@ mod tests {
             "exact boundary instant should be elapsed"
         );
         assert_eq!(
-            binding.validate_not_expired(boundary + chrono::Duration::seconds(1)),
+            binding.validate_not_expired(boundary + jiff::SignedDuration::from_secs(1)),
             Err(ValidationError::Expired {
                 path: "executionBinding.expiresAt"
             }),
@@ -789,7 +786,7 @@ mod tests {
         );
         assert!(
             binding
-                .validate_not_expired(boundary - chrono::Duration::seconds(1))
+                .validate_not_expired(boundary - jiff::SignedDuration::from_secs(1))
                 .is_ok(),
             "an instant before expiry should not be elapsed"
         );

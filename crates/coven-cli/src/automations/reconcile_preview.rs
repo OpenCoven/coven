@@ -20,7 +20,7 @@
 //! what the daemon observed, never what the ambiguous work did outside it,
 //! and the preview never suggests a retry.
 
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -67,11 +67,7 @@ pub(crate) fn run_id_field(payload: &Value) -> Result<String, String> {
 /// with the store's trusted terminal-observer keys, as settlement does. Like
 /// settlement, it reads the keys only for such a run: a run's authority
 /// profile never changes, and a plain run's preview does not depend on them.
-pub(crate) fn preview(
-    conn: &Connection,
-    run_id: &str,
-    now: DateTime<Utc>,
-) -> Result<Lookup, String> {
+pub(crate) fn preview(conn: &Connection, run_id: &str, now: UtcTime) -> Result<Lookup, String> {
     preview_with_key_loader(conn, run_id, now, observer_keys)
 }
 
@@ -86,7 +82,7 @@ fn observer_keys(conn: &Connection) -> Result<TrustedKeys, String> {
 fn preview_with_key_loader(
     conn: &Connection,
     run_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
     load_keys: impl FnOnce(&Connection) -> Result<TrustedKeys, String>,
 ) -> Result<Lookup, String> {
     // Pin the profile, observer keys and evidence to the same snapshot.
@@ -120,7 +116,7 @@ pub(crate) fn preview_with(
     conn: &Connection,
     run_id: &str,
     verifier: &dyn RuntimeTerminalEvidenceVerifier,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Lookup, String> {
     with_snapshot(conn, |snapshot| preview_in(snapshot, run_id, verifier, now))
 }
@@ -152,7 +148,7 @@ fn preview_in(
     conn: &Connection,
     run_id: &str,
     verifier: &dyn RuntimeTerminalEvidenceVerifier,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Lookup, String> {
     let run: Option<RunRow> = conn
         .query_row(
@@ -238,7 +234,7 @@ fn determinations(
     conn: &Connection,
     occurrence_id: &str,
     run_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Vec<Value>, String> {
     let inputs = recovery_inputs(conn, occurrence_id)?;
     if let Ok(inputs) = &inputs {
@@ -279,7 +275,7 @@ fn findings(
     run: &RunRow,
     attempt: Option<&(i64, String, Option<String>)>,
     verifier: &dyn RuntimeTerminalEvidenceVerifier,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Vec<&'static str>, String> {
     let mut findings = Vec::new();
     let authority_bound = run.authority_profile.is_some();
@@ -352,8 +348,8 @@ fn findings(
 }
 
 /// Whether `now` is still before the stored instant `at`.
-fn before(at: &str, now: DateTime<Utc>) -> Result<bool, String> {
-    DateTime::parse_from_rfc3339(at)
+fn before(at: &str, now: UtcTime) -> Result<bool, String> {
+    crate::timestamp::parse_rfc3339(at)
         .map(|at| now < at)
         .map_err(|error| format!("a stored instant is invalid: {error}"))
 }
