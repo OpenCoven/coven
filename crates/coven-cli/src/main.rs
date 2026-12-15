@@ -396,6 +396,10 @@ struct ChatWorkspaceArgs {
     chat_input_directory: Option<PathBuf>,
 }
 
+// clap parses one `Command` per process, so its size costs nothing. The
+// `Run` variant crosses clippy's 200-byte gap only on Windows, where `PathBuf`
+// is larger; boxing it would reshape every match for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]

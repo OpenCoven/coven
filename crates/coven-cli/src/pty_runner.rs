@@ -968,6 +968,7 @@ struct PostExitTestGate {
 impl PostExitTestGate {
     const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
+    #[cfg(unix)]
     fn new(readers: usize) -> Arc<Self> {
         Arc::new(Self {
             readers,
@@ -4485,7 +4486,7 @@ fn normalize_native_stream_line<W: Write>(
     Ok(budget_completed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn stream_harness_with_program<W: Write>(
     program: &str,
     cwd: &Path,
@@ -4508,7 +4509,7 @@ fn stream_harness_with_program<W: Write>(
     .map(|exit| exit.exit_code)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_program_and_env<W: Write>(
     program: &str,
@@ -4842,7 +4843,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_claude_args<W: Write>(
     program: &str,
@@ -4869,7 +4870,7 @@ fn stream_harness_with_claude_args<W: Write>(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_claude_args_and_permission_bypass<W: Write>(
     program: &str,
@@ -8487,7 +8488,7 @@ mod tests {
         };
 
         let mut session = spawn_detached_with_observer_and_timeout(
-            &command,
+            command,
             Some(observer),
             // Native CI can schedule ConPTY terminal replies several seconds
             // apart under load. This path must complete all four query/reply
@@ -8501,14 +8502,14 @@ mod tests {
                 let _ = session.killer.kill();
                 anyhow::bail!(
                     "{error}; trace: {:?}; observed: {:?}",
-                    std::fs::read_to_string(&trace_file),
+                    std::fs::read_to_string(trace_file),
                     String::from_utf8_lossy(&captured.lock().unwrap())
                 );
             }
         };
 
         let observed = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-        let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
+        let trace = std::fs::read_to_string(trace_file).unwrap_or_default();
         assert_eq!(
             result.status, "completed",
             "result: {result:?}; observed output: {observed:?}; trace: {trace:?}"

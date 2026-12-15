@@ -34,6 +34,7 @@ trait SerializedSpawn {
     fn output_serialized(&mut self) -> io::Result<std::process::Output>;
     /// `status()` with its default (inherited stdio), spawned under the lock
     /// and waited on outside it.
+    #[cfg(unix)]
     fn status_serialized(&mut self) -> io::Result<std::process::ExitStatus>;
 }
 
@@ -50,6 +51,7 @@ impl SerializedSpawn for Command {
             .wait_with_output()
     }
 
+    #[cfg(unix)]
     fn status_serialized(&mut self) -> io::Result<std::process::ExitStatus> {
         self.spawn_serialized()?.wait()
     }

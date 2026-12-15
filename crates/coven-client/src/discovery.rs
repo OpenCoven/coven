@@ -1187,6 +1187,602 @@ const fn windows_pipe_client_flags() -> u32 {
     0x0010_0000 | 0x0001_0000
 }
 
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn validate_windows_daemon_pipe_name(pipe_name: &str) -> Result<(), ClientError> {
+    let deadline = std::time::Instant::now()
+        .checked_add(WINDOWS_DISCOVERY_TIMEOUT)
+        .ok_or_else(|| ClientError::Discovery("daemon discovery deadline overflowed".to_owned()))?;
+    validate_windows_daemon_pipe_name_until(pipe_name, deadline)
+}
+
+#[cfg(windows)]
+fn validate_windows_daemon_pipe_name_until(
+    pipe_name: &str,
+    deadline: std::time::Instant,
+) -> Result<(), ClientError> {
+    if !is_coven_daemon_pipe_name(pipe_name) {
+        return Err(ClientError::Discovery(
+            "unsupported Coven daemon pipe name".to_owned(),
+        ));
+    }
+    validate_owner_only_windows_pipe_until(pipe_name, deadline)
+}
+
+#[cfg(windows)]
+fn validate_owner_only_windows_pipe_until(
+    pipe_name: &str,
+    deadline: std::time::Instant,
+) -> Result<(), ClientError> {
+    use std::ffi::OsStr;
+
+    let pipe_path = format!(r"\\.\pipe\{pipe_name}");
+    validate_owner_only_windows_named_pipe_until(
+        OsStr::new(&pipe_path),
+        "Coven daemon pipe",
+        deadline,
+    )
+}
+
+#[cfg(windows)]
+fn validate_owner_only_windows_named_pipe_until(
+    object_path: &std::ffi::OsStr,
+    object_label: &str,
+    deadline: std::time::Instant,
+) -> Result<(), ClientError> {
+    use std::{
+        os::windows::{
+            ffi::OsStrExt,
+            io::{AsRawHandle, FromRawHandle},
+        },
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT,
+            INVALID_HANDLE_VALUE,
+        },
+        Storage::FileSystem::{CreateFileW, OPEN_EXISTING, READ_CONTROL},
+    };
+
+    let mut object_path: Vec<u16> = object_path
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    loop {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| windows_pipe_security_timeout(object_label))?;
+        let handle = unsafe {
+            CreateFileW(
+                object_path.as_mut_ptr(),
+                READ_CONTROL,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                windows_pipe_client_flags(),
+                ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            let file = unsafe { std::fs::File::from_raw_handle(handle) };
+            return validate_owner_only_windows_pipe_handle(file.as_raw_handle());
+        }
+        let source = std::io::Error::last_os_error();
+        let code = source.raw_os_error();
+        if code != Some(ERROR_PIPE_BUSY as i32) {
+            return Err(ClientError::Discovery(format!(
+                "cannot inspect owner-only {object_label}: {source}"
+            )));
+        }
+
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| windows_pipe_security_timeout(object_label))?;
+        let wait_millis = finite_windows_security_wait_millis(remaining)
+            .ok_or_else(|| windows_pipe_security_timeout(object_label))?;
+        if unsafe {
+            windows_sys::Win32::System::Pipes::WaitNamedPipeW(object_path.as_ptr(), wait_millis)
+        } == 0
+        {
+            let wait_error = std::io::Error::last_os_error();
+            if wait_error.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32)
+                || std::time::Instant::now() >= deadline
+            {
+                return Err(windows_pipe_security_timeout(object_label));
+            }
+            let wait_code = wait_error.raw_os_error();
+            if wait_code != Some(ERROR_PIPE_BUSY as i32)
+                && wait_code != Some(ERROR_FILE_NOT_FOUND as i32)
+                && wait_code != Some(ERROR_PATH_NOT_FOUND as i32)
+            {
+                return Err(ClientError::Discovery(format!(
+                    "cannot inspect owner-only {object_label}: {wait_error}"
+                )));
+            }
+            std::thread::sleep(
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(1)),
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_pipe_security_timeout(object_label: &str) -> ClientError {
+    ClientError::Discovery(format!("timed out inspecting owner-only {object_label}"))
+}
+
+#[cfg(windows)]
+fn validate_owner_only_windows_owner_and_dacl(
+    owner: windows_sys::Win32::Security::PSID,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    object_label: &str,
+) -> Result<(), ClientError> {
+    use windows_sys::Win32::Security::EqualSid;
+
+    if owner.is_null() || dacl.is_null() {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} does not expose an owner-only security descriptor"
+        )));
+    }
+
+    let current_user = current_process_user_sid()?;
+    let owner_is_current_user = unsafe { EqualSid(owner, current_user.as_ptr()) != 0 };
+    let dacl_is_owner_only = exact_owner_only_windows_dacl(dacl, object_label)?;
+    if !owner_is_current_user || !dacl_is_owner_only {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} is not owned by the current user with an owner-only DACL"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn exact_owner_only_windows_dacl(
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    object_label: &str,
+) -> Result<bool, ClientError> {
+    use std::{mem::size_of, ptr};
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, GetAce, GetAclInformation, ACL, ACL_SIZE_INFORMATION,
+    };
+
+    let mut acl_size = ACL_SIZE_INFORMATION::default();
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut acl_size as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+    } {
+        return Err(ClientError::Discovery(format!(
+            "cannot inspect {object_label} access rules"
+        )));
+    }
+    if acl_size.AceCount != 1 {
+        return Ok(false);
+    }
+
+    let mut ace = ptr::null_mut();
+    if unsafe { GetAce(dacl, 0, &mut ace) == 0 } || ace.is_null() {
+        return Err(ClientError::Discovery(format!(
+            "cannot read {object_label} access rule"
+        )));
+    }
+    let acl_bytes = usize::try_from(acl_size.AclBytesInUse).map_err(|_| {
+        ClientError::Discovery(format!("{object_label} ACL size was not representable"))
+    })?;
+    if acl_bytes < size_of::<ACL>() {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} ACL was smaller than its header"
+        )));
+    }
+    let acl_start = dacl.cast::<u8>() as usize;
+    let acl_end = acl_start
+        .checked_add(acl_bytes)
+        .ok_or_else(|| ClientError::Discovery(format!("{object_label} ACL bounds overflowed")))?;
+    let acl_header_end = acl_start.checked_add(size_of::<ACL>()).ok_or_else(|| {
+        ClientError::Discovery(format!("{object_label} ACL header bounds overflowed"))
+    })?;
+    let ace_start = ace.cast::<u8>() as usize;
+    let ace_header_end = ace_start.checked_add(4).ok_or_else(|| {
+        ClientError::Discovery(format!("{object_label} ACE header bounds overflowed"))
+    })?;
+    if ace_start < acl_header_end || ace_header_end > acl_end {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} ACE header was outside its ACL"
+        )));
+    }
+    let header = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), 4) };
+    let ace_size = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    let ace_end = ace_start
+        .checked_add(ace_size)
+        .ok_or_else(|| ClientError::Discovery(format!("{object_label} ACE bounds overflowed")))?;
+    if ace_size < 4 || ace_end > acl_end {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} ACE size exceeded its ACL"
+        )));
+    }
+    let ace_bytes = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), ace_size) };
+    let rule = match parse_windows_access_allowed_ace(ace_bytes) {
+        Ok(rule) => rule,
+        Err(WindowsAceParseError::Unsupported) => return Ok(false),
+        Err(WindowsAceParseError::Malformed) => {
+            return Err(ClientError::Discovery(format!(
+                "{object_label} access rule was malformed"
+            )))
+        }
+    };
+    Ok(owner_only_pipe_security_is_valid(true, &[rule]))
+}
+
+#[cfg(windows)]
+fn classify_windows_status_file_handle(
+    file: &std::fs::File,
+    object_label: &str,
+) -> Result<WindowsStatusFileSecurity, ClientError> {
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr;
+    use windows_sys::Win32::Security::{
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+        EqualSid, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+
+    let mut owner = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(ClientError::Discovery(format!(
+            "cannot inspect {object_label}: Windows error {status}"
+        )));
+    }
+    let _descriptor = LocalAllocation(descriptor);
+    if owner.is_null() || dacl.is_null() {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} did not expose an owner and DACL"
+        )));
+    }
+    let current_user = current_process_user_sid()?;
+    if unsafe { EqualSid(owner, current_user.as_ptr()) } == 0 {
+        return Err(ClientError::Discovery(format!(
+            "{object_label} is not owned by the current user"
+        )));
+    }
+    if exact_owner_only_windows_dacl(dacl, object_label)? {
+        Ok(WindowsStatusFileSecurity::Hardened)
+    } else {
+        Ok(WindowsStatusFileSecurity::LegacyCurrentOwner)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_owner_only_windows_pipe_handle(
+    handle: std::os::windows::io::RawHandle,
+) -> Result<(), ClientError> {
+    use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
+
+    validate_owner_only_windows_handle(handle, SE_KERNEL_OBJECT, "connected Coven daemon pipe")
+}
+
+#[cfg(windows)]
+fn validate_owner_only_windows_handle(
+    handle: std::os::windows::io::RawHandle,
+    object_type: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
+    object_label: &str,
+) -> Result<(), ClientError> {
+    use std::ptr;
+    use windows_sys::Win32::Security::{
+        Authorization::GetSecurityInfo, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    };
+
+    let mut owner = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            object_type,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(ClientError::Discovery(format!(
+            "cannot inspect owner-only {object_label}: Windows error {status}"
+        )));
+    }
+    let _descriptor = LocalAllocation(descriptor);
+    validate_owner_only_windows_owner_and_dacl(owner, dacl, object_label)
+}
+
+#[cfg(windows)]
+fn recorded_windows_pipe_candidate_until(
+    coven_home: &Path,
+    deadline: std::time::Instant,
+) -> Result<Option<String>, ClientError> {
+    read_windows_daemon_status(coven_home, UnavailableLegacyPipePolicy::Reject, deadline)?
+        .map(|serialized| recorded_pipe_name_from_status_for_home(coven_home, &serialized))
+        .transpose()
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn read_validated_windows_daemon_status(
+    coven_home: &Path,
+) -> Result<Option<String>, ClientError> {
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(2))
+        .ok_or_else(|| ClientError::Discovery("daemon status deadline overflowed".to_owned()))?;
+    read_windows_daemon_status(coven_home, UnavailableLegacyPipePolicy::Reject, deadline)
+}
+
+/// Read daemon status for CLI lifecycle recovery.
+///
+/// Unlike endpoint discovery, this permits an inherited-ACL legacy record only
+/// when it names this profile's derived legacy pipe and that pipe is absent.
+/// The lifecycle caller must still prove the recorded PID dead before clearing
+/// the record. Available pipes remain subject to owner-handle validation.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn read_windows_daemon_status_for_lifecycle(
+    coven_home: &Path,
+) -> Result<Option<String>, ClientError> {
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(2))
+        .ok_or_else(|| ClientError::Discovery("daemon status deadline overflowed".to_owned()))?;
+    read_windows_daemon_status_for_lifecycle_until(coven_home, deadline)
+}
+
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn read_windows_daemon_status_for_lifecycle_until(
+    coven_home: &Path,
+    deadline: std::time::Instant,
+) -> Result<Option<String>, ClientError> {
+    read_windows_daemon_status(
+        coven_home,
+        UnavailableLegacyPipePolicy::ReturnRecordedStatus,
+        deadline,
+    )
+}
+
+#[cfg(windows)]
+fn read_windows_daemon_status(
+    coven_home: &Path,
+    unavailable_legacy_pipe: UnavailableLegacyPipePolicy,
+    deadline: std::time::Instant,
+) -> Result<Option<String>, ClientError> {
+    windows_status_remaining_at(
+        deadline,
+        std::time::Instant::now(),
+        "opening Coven daemon status",
+    )?;
+    let Some((status_file, security, size)) = open_validated_windows_status_file(coven_home)?
+    else {
+        return Ok(None);
+    };
+    windows_status_remaining_at(
+        deadline,
+        std::time::Instant::now(),
+        "reading Coven daemon status",
+    )?;
+    let serialized = read_bounded_windows_status(status_file, size)?;
+    let probe_timeout = windows_status_remaining_at(
+        deadline,
+        std::time::Instant::now(),
+        windows_status_validation_phase(security),
+    )?;
+    let status = trusted_windows_status_with_policy_and_timeout(
+        coven_home,
+        serialized,
+        security,
+        unavailable_legacy_pipe,
+        probe_timeout,
+        |pipe_name, _| {
+            crate::transport::probe_windows_daemon_health_with_identity_until(pipe_name, deadline)
+                .map(|probe| probe.map(|probe| (probe.status, probe.body)))
+        },
+    )?;
+    windows_status_remaining_at(
+        deadline,
+        std::time::Instant::now(),
+        "validating Coven daemon status",
+    )?;
+    Ok(Some(status))
+}
+
+#[cfg(windows)]
+fn open_validated_windows_status_file(
+    coven_home: &Path,
+) -> Result<Option<(std::fs::File, WindowsStatusFileSecurity, u64)>, ClientError> {
+    use std::{
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        ptr,
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            OPEN_EXISTING, READ_CONTROL,
+        },
+    };
+
+    let status_path = coven_home.join("daemon.json");
+    let status_path: Vec<u16> = status_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            status_path.as_ptr(),
+            GENERIC_READ | READ_CONTROL,
+            windows_status_file_share_mode(),
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Ok(None);
+        }
+        return Err(ClientError::Discovery(format!(
+            "cannot open owner-only daemon status: {error}"
+        )));
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(handle, &mut information) == 0 } {
+        return Err(ClientError::Discovery(format!(
+            "cannot inspect owner-only daemon status: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(ClientError::Discovery(
+            "daemon status must not be a reparse point".to_owned(),
+        ));
+    }
+    let size = (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow);
+    let security = classify_windows_status_file_handle(&file, "Coven daemon status file")?;
+    Ok(Some((file, security, size)))
+}
+
+#[cfg(windows)]
+fn windows_status_file_share_mode() -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    FILE_SHARE_READ | FILE_SHARE_DELETE
+}
+
+#[cfg(windows)]
+struct WindowsSid(WindowsTokenBuffer);
+
+#[cfg(windows)]
+impl WindowsSid {
+    fn as_ptr(&self) -> windows_sys::Win32::Security::PSID {
+        self.0.as_ptr().cast_mut()
+    }
+}
+
+#[cfg(windows)]
+fn current_process_user_sid() -> Result<WindowsSid, ClientError> {
+    use std::{mem::size_of, ptr};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER},
+        Security::{
+            CopySid, GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let mut process_token = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process_token) == 0 } {
+        return Err(ClientError::Discovery(format!(
+            "cannot inspect current Windows user: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let _token = WindowsHandle(process_token);
+    let mut bytes = 0;
+    let initial =
+        unsafe { GetTokenInformation(process_token, TokenUser, ptr::null_mut(), 0, &mut bytes) };
+    if initial != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || bytes == 0 {
+        return Err(ClientError::Discovery(
+            "cannot size current Windows user token".to_owned(),
+        ));
+    }
+    let mut buffer = WindowsTokenBuffer::new(bytes as usize);
+    if unsafe {
+        GetTokenInformation(
+            process_token,
+            TokenUser,
+            buffer.as_mut_ptr(),
+            bytes,
+            &mut bytes,
+        ) == 0
+    } {
+        return Err(ClientError::Discovery(format!(
+            "cannot read current Windows user token: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if (bytes as usize) < size_of::<TOKEN_USER>() || bytes as usize > buffer.byte_capacity() {
+        return Err(ClientError::Discovery(
+            "current Windows user token returned an invalid size".to_owned(),
+        ));
+    }
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    if user.User.Sid.is_null() {
+        return Err(ClientError::Discovery(
+            "current Windows user token had no SID".to_owned(),
+        ));
+    }
+    let length = unsafe { GetLengthSid(user.User.Sid) } as usize;
+    if length == 0 {
+        return Err(ClientError::Discovery(
+            "current Windows user token had an invalid SID".to_owned(),
+        ));
+    }
+    let mut sid = WindowsTokenBuffer::new(length);
+    if unsafe { CopySid(length as u32, sid.as_mut_ptr(), user.User.Sid) } == 0 {
+        return Err(ClientError::Discovery(format!(
+            "cannot copy current Windows user SID: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(WindowsSid(sid))
+}
+
+#[cfg(windows)]
+struct WindowsHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WindowsHandle {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct LocalAllocation(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::LocalFree(self.0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1802,6 +2398,16 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Names only the outcome class: an accepted value is the serialized
+    /// status record, which a failure message must not print.
+    fn lifecycle_outcome(result: &Result<String, ClientError>) -> &'static str {
+        match result {
+            Ok(_) => "accepted",
+            Err(ClientError::Discovery(_)) => "discovery error",
+            Err(_) => "other error",
+        }
+    }
+
     #[test]
     fn lifecycle_legacy_status_allows_only_an_unavailable_same_profile_pipe() {
         let coven_home = Path::new(r"C:\CovenTest\Profile");
@@ -1871,7 +2477,8 @@ mod tests {
         );
         assert!(
             matches!(invalid_health, Err(ClientError::Discovery(_))),
-            "invalid legacy health identity did not fail closed: {invalid_health:?}"
+            "invalid legacy health identity did not fail closed: {}",
+            lifecycle_outcome(&invalid_health)
         );
 
         for ambiguous in [
@@ -1887,7 +2494,8 @@ mod tests {
             );
             assert!(
                 matches!(result, Err(ClientError::Discovery(_))),
-                "ambiguous legacy lifecycle identity did not fail closed: {result:?}"
+                "ambiguous legacy lifecycle identity did not fail closed: {}",
+                lifecycle_outcome(&result)
             );
         }
     }
@@ -2327,602 +2935,6 @@ mod tests {
                 1,
                 "only the destination status should remain"
             );
-        }
-    }
-}
-
-#[cfg(windows)]
-#[doc(hidden)]
-pub fn validate_windows_daemon_pipe_name(pipe_name: &str) -> Result<(), ClientError> {
-    let deadline = std::time::Instant::now()
-        .checked_add(WINDOWS_DISCOVERY_TIMEOUT)
-        .ok_or_else(|| ClientError::Discovery("daemon discovery deadline overflowed".to_owned()))?;
-    validate_windows_daemon_pipe_name_until(pipe_name, deadline)
-}
-
-#[cfg(windows)]
-fn validate_windows_daemon_pipe_name_until(
-    pipe_name: &str,
-    deadline: std::time::Instant,
-) -> Result<(), ClientError> {
-    if !is_coven_daemon_pipe_name(pipe_name) {
-        return Err(ClientError::Discovery(
-            "unsupported Coven daemon pipe name".to_owned(),
-        ));
-    }
-    validate_owner_only_windows_pipe_until(pipe_name, deadline)
-}
-
-#[cfg(windows)]
-fn validate_owner_only_windows_pipe_until(
-    pipe_name: &str,
-    deadline: std::time::Instant,
-) -> Result<(), ClientError> {
-    use std::ffi::OsStr;
-
-    let pipe_path = format!(r"\\.\pipe\{pipe_name}");
-    validate_owner_only_windows_named_pipe_until(
-        OsStr::new(&pipe_path),
-        "Coven daemon pipe",
-        deadline,
-    )
-}
-
-#[cfg(windows)]
-fn validate_owner_only_windows_named_pipe_until(
-    object_path: &std::ffi::OsStr,
-    object_label: &str,
-    deadline: std::time::Instant,
-) -> Result<(), ClientError> {
-    use std::{
-        os::windows::{
-            ffi::OsStrExt,
-            io::{AsRawHandle, FromRawHandle},
-        },
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::{
-            ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT,
-            INVALID_HANDLE_VALUE,
-        },
-        Storage::FileSystem::{CreateFileW, OPEN_EXISTING, READ_CONTROL},
-    };
-
-    let mut object_path: Vec<u16> = object_path
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    loop {
-        deadline
-            .checked_duration_since(std::time::Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| windows_pipe_security_timeout(object_label))?;
-        let handle = unsafe {
-            CreateFileW(
-                object_path.as_mut_ptr(),
-                READ_CONTROL,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                windows_pipe_client_flags(),
-                ptr::null_mut(),
-            )
-        };
-        if handle != INVALID_HANDLE_VALUE {
-            let file = unsafe { std::fs::File::from_raw_handle(handle) };
-            return validate_owner_only_windows_pipe_handle(file.as_raw_handle());
-        }
-        let source = std::io::Error::last_os_error();
-        let code = source.raw_os_error();
-        if code != Some(ERROR_PIPE_BUSY as i32) {
-            return Err(ClientError::Discovery(format!(
-                "cannot inspect owner-only {object_label}: {source}"
-            )));
-        }
-
-        let remaining = deadline
-            .checked_duration_since(std::time::Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| windows_pipe_security_timeout(object_label))?;
-        let wait_millis = finite_windows_security_wait_millis(remaining)
-            .ok_or_else(|| windows_pipe_security_timeout(object_label))?;
-        if unsafe {
-            windows_sys::Win32::System::Pipes::WaitNamedPipeW(object_path.as_ptr(), wait_millis)
-        } == 0
-        {
-            let wait_error = std::io::Error::last_os_error();
-            if wait_error.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32)
-                || std::time::Instant::now() >= deadline
-            {
-                return Err(windows_pipe_security_timeout(object_label));
-            }
-            let wait_code = wait_error.raw_os_error();
-            if wait_code != Some(ERROR_PIPE_BUSY as i32)
-                && wait_code != Some(ERROR_FILE_NOT_FOUND as i32)
-                && wait_code != Some(ERROR_PATH_NOT_FOUND as i32)
-            {
-                return Err(ClientError::Discovery(format!(
-                    "cannot inspect owner-only {object_label}: {wait_error}"
-                )));
-            }
-            std::thread::sleep(
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(std::time::Duration::from_millis(1)),
-            );
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_pipe_security_timeout(object_label: &str) -> ClientError {
-    ClientError::Discovery(format!("timed out inspecting owner-only {object_label}"))
-}
-
-#[cfg(windows)]
-fn validate_owner_only_windows_owner_and_dacl(
-    owner: windows_sys::Win32::Security::PSID,
-    dacl: *mut windows_sys::Win32::Security::ACL,
-    object_label: &str,
-) -> Result<(), ClientError> {
-    use windows_sys::Win32::Security::EqualSid;
-
-    if owner.is_null() || dacl.is_null() {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} does not expose an owner-only security descriptor"
-        )));
-    }
-
-    let current_user = current_process_user_sid()?;
-    let owner_is_current_user = unsafe { EqualSid(owner, current_user.as_ptr()) != 0 };
-    let dacl_is_owner_only = exact_owner_only_windows_dacl(dacl, object_label)?;
-    if !owner_is_current_user || !dacl_is_owner_only {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} is not owned by the current user with an owner-only DACL"
-        )));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn exact_owner_only_windows_dacl(
-    dacl: *mut windows_sys::Win32::Security::ACL,
-    object_label: &str,
-) -> Result<bool, ClientError> {
-    use std::{mem::size_of, ptr};
-    use windows_sys::Win32::Security::{
-        AclSizeInformation, GetAce, GetAclInformation, ACL, ACL_SIZE_INFORMATION,
-    };
-
-    let mut acl_size = ACL_SIZE_INFORMATION::default();
-    if unsafe {
-        GetAclInformation(
-            dacl,
-            (&mut acl_size as *mut ACL_SIZE_INFORMATION).cast(),
-            size_of::<ACL_SIZE_INFORMATION>() as u32,
-            AclSizeInformation,
-        ) == 0
-    } {
-        return Err(ClientError::Discovery(format!(
-            "cannot inspect {object_label} access rules"
-        )));
-    }
-    if acl_size.AceCount != 1 {
-        return Ok(false);
-    }
-
-    let mut ace = ptr::null_mut();
-    if unsafe { GetAce(dacl, 0, &mut ace) == 0 } || ace.is_null() {
-        return Err(ClientError::Discovery(format!(
-            "cannot read {object_label} access rule"
-        )));
-    }
-    let acl_bytes = usize::try_from(acl_size.AclBytesInUse).map_err(|_| {
-        ClientError::Discovery(format!("{object_label} ACL size was not representable"))
-    })?;
-    if acl_bytes < size_of::<ACL>() {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} ACL was smaller than its header"
-        )));
-    }
-    let acl_start = dacl.cast::<u8>() as usize;
-    let acl_end = acl_start
-        .checked_add(acl_bytes)
-        .ok_or_else(|| ClientError::Discovery(format!("{object_label} ACL bounds overflowed")))?;
-    let acl_header_end = acl_start.checked_add(size_of::<ACL>()).ok_or_else(|| {
-        ClientError::Discovery(format!("{object_label} ACL header bounds overflowed"))
-    })?;
-    let ace_start = ace.cast::<u8>() as usize;
-    let ace_header_end = ace_start.checked_add(4).ok_or_else(|| {
-        ClientError::Discovery(format!("{object_label} ACE header bounds overflowed"))
-    })?;
-    if ace_start < acl_header_end || ace_header_end > acl_end {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} ACE header was outside its ACL"
-        )));
-    }
-    let header = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), 4) };
-    let ace_size = usize::from(u16::from_le_bytes([header[2], header[3]]));
-    let ace_end = ace_start
-        .checked_add(ace_size)
-        .ok_or_else(|| ClientError::Discovery(format!("{object_label} ACE bounds overflowed")))?;
-    if ace_size < 4 || ace_end > acl_end {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} ACE size exceeded its ACL"
-        )));
-    }
-    let ace_bytes = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), ace_size) };
-    let rule = match parse_windows_access_allowed_ace(ace_bytes) {
-        Ok(rule) => rule,
-        Err(WindowsAceParseError::Unsupported) => return Ok(false),
-        Err(WindowsAceParseError::Malformed) => {
-            return Err(ClientError::Discovery(format!(
-                "{object_label} access rule was malformed"
-            )))
-        }
-    };
-    Ok(owner_only_pipe_security_is_valid(true, &[rule]))
-}
-
-#[cfg(windows)]
-fn classify_windows_status_file_handle(
-    file: &std::fs::File,
-    object_label: &str,
-) -> Result<WindowsStatusFileSecurity, ClientError> {
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr;
-    use windows_sys::Win32::Security::{
-        Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-        EqualSid, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    };
-
-    let mut owner = ptr::null_mut();
-    let mut dacl = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(ClientError::Discovery(format!(
-            "cannot inspect {object_label}: Windows error {status}"
-        )));
-    }
-    let _descriptor = LocalAllocation(descriptor);
-    if owner.is_null() || dacl.is_null() {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} did not expose an owner and DACL"
-        )));
-    }
-    let current_user = current_process_user_sid()?;
-    if unsafe { EqualSid(owner, current_user.as_ptr()) } == 0 {
-        return Err(ClientError::Discovery(format!(
-            "{object_label} is not owned by the current user"
-        )));
-    }
-    if exact_owner_only_windows_dacl(dacl, object_label)? {
-        Ok(WindowsStatusFileSecurity::Hardened)
-    } else {
-        Ok(WindowsStatusFileSecurity::LegacyCurrentOwner)
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn validate_owner_only_windows_pipe_handle(
-    handle: std::os::windows::io::RawHandle,
-) -> Result<(), ClientError> {
-    use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
-
-    validate_owner_only_windows_handle(handle, SE_KERNEL_OBJECT, "connected Coven daemon pipe")
-}
-
-#[cfg(windows)]
-fn validate_owner_only_windows_handle(
-    handle: std::os::windows::io::RawHandle,
-    object_type: windows_sys::Win32::Security::Authorization::SE_OBJECT_TYPE,
-    object_label: &str,
-) -> Result<(), ClientError> {
-    use std::ptr;
-    use windows_sys::Win32::Security::{
-        Authorization::GetSecurityInfo, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    };
-
-    let mut owner = ptr::null_mut();
-    let mut dacl = ptr::null_mut();
-    let mut descriptor = ptr::null_mut();
-    let status = unsafe {
-        GetSecurityInfo(
-            handle,
-            object_type,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            ptr::null_mut(),
-            &mut dacl,
-            ptr::null_mut(),
-            &mut descriptor,
-        )
-    };
-    if status != 0 {
-        return Err(ClientError::Discovery(format!(
-            "cannot inspect owner-only {object_label}: Windows error {status}"
-        )));
-    }
-    let _descriptor = LocalAllocation(descriptor);
-    validate_owner_only_windows_owner_and_dacl(owner, dacl, object_label)
-}
-
-#[cfg(windows)]
-fn recorded_windows_pipe_candidate_until(
-    coven_home: &Path,
-    deadline: std::time::Instant,
-) -> Result<Option<String>, ClientError> {
-    read_windows_daemon_status(coven_home, UnavailableLegacyPipePolicy::Reject, deadline)?
-        .map(|serialized| recorded_pipe_name_from_status_for_home(coven_home, &serialized))
-        .transpose()
-}
-
-#[cfg(windows)]
-#[doc(hidden)]
-pub fn read_validated_windows_daemon_status(
-    coven_home: &Path,
-) -> Result<Option<String>, ClientError> {
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(2))
-        .ok_or_else(|| ClientError::Discovery("daemon status deadline overflowed".to_owned()))?;
-    read_windows_daemon_status(coven_home, UnavailableLegacyPipePolicy::Reject, deadline)
-}
-
-/// Read daemon status for CLI lifecycle recovery.
-///
-/// Unlike endpoint discovery, this permits an inherited-ACL legacy record only
-/// when it names this profile's derived legacy pipe and that pipe is absent.
-/// The lifecycle caller must still prove the recorded PID dead before clearing
-/// the record. Available pipes remain subject to owner-handle validation.
-#[cfg(windows)]
-#[doc(hidden)]
-pub fn read_windows_daemon_status_for_lifecycle(
-    coven_home: &Path,
-) -> Result<Option<String>, ClientError> {
-    let deadline = std::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(2))
-        .ok_or_else(|| ClientError::Discovery("daemon status deadline overflowed".to_owned()))?;
-    read_windows_daemon_status_for_lifecycle_until(coven_home, deadline)
-}
-
-#[cfg(windows)]
-#[doc(hidden)]
-pub fn read_windows_daemon_status_for_lifecycle_until(
-    coven_home: &Path,
-    deadline: std::time::Instant,
-) -> Result<Option<String>, ClientError> {
-    read_windows_daemon_status(
-        coven_home,
-        UnavailableLegacyPipePolicy::ReturnRecordedStatus,
-        deadline,
-    )
-}
-
-#[cfg(windows)]
-fn read_windows_daemon_status(
-    coven_home: &Path,
-    unavailable_legacy_pipe: UnavailableLegacyPipePolicy,
-    deadline: std::time::Instant,
-) -> Result<Option<String>, ClientError> {
-    windows_status_remaining_at(
-        deadline,
-        std::time::Instant::now(),
-        "opening Coven daemon status",
-    )?;
-    let Some((status_file, security, size)) = open_validated_windows_status_file(coven_home)?
-    else {
-        return Ok(None);
-    };
-    windows_status_remaining_at(
-        deadline,
-        std::time::Instant::now(),
-        "reading Coven daemon status",
-    )?;
-    let serialized = read_bounded_windows_status(status_file, size)?;
-    let probe_timeout = windows_status_remaining_at(
-        deadline,
-        std::time::Instant::now(),
-        windows_status_validation_phase(security),
-    )?;
-    let status = trusted_windows_status_with_policy_and_timeout(
-        coven_home,
-        serialized,
-        security,
-        unavailable_legacy_pipe,
-        probe_timeout,
-        |pipe_name, _| {
-            crate::transport::probe_windows_daemon_health_with_identity_until(pipe_name, deadline)
-                .map(|probe| probe.map(|probe| (probe.status, probe.body)))
-        },
-    )?;
-    windows_status_remaining_at(
-        deadline,
-        std::time::Instant::now(),
-        "validating Coven daemon status",
-    )?;
-    Ok(Some(status))
-}
-
-#[cfg(windows)]
-fn open_validated_windows_status_file(
-    coven_home: &Path,
-) -> Result<Option<(std::fs::File, WindowsStatusFileSecurity, u64)>, ClientError> {
-    use std::{
-        os::windows::{ffi::OsStrExt, io::FromRawHandle},
-        ptr,
-    };
-    use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, GENERIC_READ, INVALID_HANDLE_VALUE},
-        Storage::FileSystem::{
-            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-            OPEN_EXISTING, READ_CONTROL,
-        },
-    };
-
-    let status_path = coven_home.join("daemon.json");
-    let status_path: Vec<u16> = status_path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            status_path.as_ptr(),
-            GENERIC_READ | READ_CONTROL,
-            windows_status_file_share_mode(),
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
-            return Ok(None);
-        }
-        return Err(ClientError::Discovery(format!(
-            "cannot open owner-only daemon status: {error}"
-        )));
-    }
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(handle, &mut information) == 0 } {
-        return Err(ClientError::Discovery(format!(
-            "cannot inspect owner-only daemon status: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    if information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(ClientError::Discovery(
-            "daemon status must not be a reparse point".to_owned(),
-        ));
-    }
-    let size = (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow);
-    let security = classify_windows_status_file_handle(&file, "Coven daemon status file")?;
-    Ok(Some((file, security, size)))
-}
-
-#[cfg(windows)]
-fn windows_status_file_share_mode() -> u32 {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-
-    FILE_SHARE_READ | FILE_SHARE_DELETE
-}
-
-#[cfg(windows)]
-struct WindowsSid(WindowsTokenBuffer);
-
-#[cfg(windows)]
-impl WindowsSid {
-    fn as_ptr(&self) -> windows_sys::Win32::Security::PSID {
-        self.0.as_ptr().cast_mut()
-    }
-}
-
-#[cfg(windows)]
-fn current_process_user_sid() -> Result<WindowsSid, ClientError> {
-    use std::{mem::size_of, ptr};
-    use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER},
-        Security::{
-            CopySid, GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-
-    let mut process_token = ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process_token) == 0 } {
-        return Err(ClientError::Discovery(format!(
-            "cannot inspect current Windows user: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let _token = WindowsHandle(process_token);
-    let mut bytes = 0;
-    let initial =
-        unsafe { GetTokenInformation(process_token, TokenUser, ptr::null_mut(), 0, &mut bytes) };
-    if initial != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || bytes == 0 {
-        return Err(ClientError::Discovery(
-            "cannot size current Windows user token".to_owned(),
-        ));
-    }
-    let mut buffer = WindowsTokenBuffer::new(bytes as usize);
-    if unsafe {
-        GetTokenInformation(
-            process_token,
-            TokenUser,
-            buffer.as_mut_ptr(),
-            bytes,
-            &mut bytes,
-        ) == 0
-    } {
-        return Err(ClientError::Discovery(format!(
-            "cannot read current Windows user token: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    if (bytes as usize) < size_of::<TOKEN_USER>() || bytes as usize > buffer.byte_capacity() {
-        return Err(ClientError::Discovery(
-            "current Windows user token returned an invalid size".to_owned(),
-        ));
-    }
-    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
-    if user.User.Sid.is_null() {
-        return Err(ClientError::Discovery(
-            "current Windows user token had no SID".to_owned(),
-        ));
-    }
-    let length = unsafe { GetLengthSid(user.User.Sid) } as usize;
-    if length == 0 {
-        return Err(ClientError::Discovery(
-            "current Windows user token had an invalid SID".to_owned(),
-        ));
-    }
-    let mut sid = WindowsTokenBuffer::new(length);
-    if unsafe { CopySid(length as u32, sid.as_mut_ptr(), user.User.Sid) } == 0 {
-        return Err(ClientError::Discovery(format!(
-            "cannot copy current Windows user SID: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    Ok(WindowsSid(sid))
-}
-
-#[cfg(windows)]
-struct WindowsHandle(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl Drop for WindowsHandle {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-#[cfg(windows)]
-struct LocalAllocation(*mut std::ffi::c_void);
-
-#[cfg(windows)]
-impl Drop for LocalAllocation {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::LocalFree(self.0);
         }
     }
 }

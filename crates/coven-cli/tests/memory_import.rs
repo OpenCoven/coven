@@ -746,6 +746,7 @@ fn run_coven(coven_home: &Path, args: &[&str]) -> Result<Output> {
         .output_serialized()?)
 }
 
+#[cfg(unix)]
 fn run_coven_at(coven_home: &Path, current_dir: &Path, args: &[&str]) -> Result<Output> {
     Ok(Command::new(coven_bin())
         .args(args)
