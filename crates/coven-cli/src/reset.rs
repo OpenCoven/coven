@@ -1159,9 +1159,74 @@ fn execute(coven_home: PathBuf, request: ResetRequest<'_>) -> Result<ResetReport
     if let Some(rooted_home) = rooted_home.as_ref() {
         rooted_home.recover_incomplete_transaction()?;
     }
+    // Before the plan is made: this writes the file the plan then moves, and
+    // closing the store can remove its WAL.
+    let calls = home.as_deref().map_or(StoredCalls::Untouched, |home| {
+        prepare_calls(home, &selected)
+    });
     let plan = build_plan(rooted_home.as_ref(), &selected)?;
     let backup_id = backup_id();
-    apply_plan(&home, rooted_home.as_ref(), &plan, &backup_id)
+    let report = apply_plan(&home, rooted_home.as_ref(), &plan, &backup_id)?;
+    if let Some(home) = home.as_deref() {
+        finish_calls(home, calls, &report);
+    }
+    Ok(report)
+}
+
+/// What a reset does about the Coven Calls in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoredCalls {
+    /// Nothing to clear.
+    Untouched,
+    /// The file holds all of them, so they can go once it is in the backup.
+    InBackup,
+    /// They could not be written to the file, so clearing them would lose them.
+    Kept,
+}
+
+/// Coven Calls live in the store, which belongs to `sessions`, and in a copy,
+/// which belongs to `metadata`. Either one may be moved away on its own, so
+/// the copy is brought up to date first.
+fn prepare_calls(home: &Path, selected: &[&ResetFeature]) -> StoredCalls {
+    let resets = |name: &str| selected.iter().any(|feature| feature.name == name);
+    if !resets("metadata") && !resets("sessions") {
+        return StoredCalls::Untouched;
+    }
+    match crate::coven_calls::prepare_reset(home) {
+        Ok(true) if resets("metadata") => StoredCalls::InBackup,
+        Ok(_) => StoredCalls::Untouched,
+        // A damaged store or file is a reason to reset, not to refuse.
+        Err(error) => {
+            eprintln!(
+                "warning: Coven Calls in the session store could not be copied before this reset: {error:#}"
+            );
+            StoredCalls::Kept
+        }
+    }
+}
+
+/// Clear the calls `metadata` reset, so they do not come back from the store.
+fn finish_calls(home: &Path, calls: StoredCalls, report: &ResetReport) {
+    let was_reset = |name: &str| {
+        report
+            .features
+            .iter()
+            .any(|feature| feature.name == name && feature.outcome == FeatureOutcome::Reset)
+    };
+    if !was_reset("metadata") || was_reset("sessions") {
+        return;
+    }
+    let problem = match calls {
+        StoredCalls::Untouched => return,
+        StoredCalls::InBackup => match crate::coven_calls::forget_after_reset(home) {
+            Ok(()) => return,
+            Err(error) => format!("{error:#}"),
+        },
+        StoredCalls::Kept => "they are not in the backup".to_string(),
+    };
+    eprintln!(
+        "warning: Coven Calls are still in the session store and will be listed again: {problem}. `coven reset --feature sessions --apply` removes them with the sessions."
+    );
 }
 
 fn select_features(requested: &[String], all: bool) -> Result<Vec<&'static ResetFeature>> {
@@ -1980,6 +2045,128 @@ mod tests {
         assert!(!home
             .join("reset-backups/interrupted/sessions/coven.sqlite3")
             .exists());
+        Ok(())
+    }
+
+    /// A home whose store and copy both hold one call.
+    #[cfg(unix)]
+    fn home_with_a_call(temp: &tempfile::TempDir) -> Result<(PathBuf, String)> {
+        let home = temp.path().join("coven-home");
+        fs::create_dir_all(&home)?;
+        protect_test_home(&home)?;
+        let call = crate::coven_calls::emit_running(&home, "nova", "sage", "Work", None)?;
+        Ok((home, call))
+    }
+
+    /// The next daemon start after a reset that moved the store away. This
+    /// process still counts the old store as initialized; a new one does not.
+    #[cfg(unix)]
+    fn start_after_store_reset(home: &Path) -> Result<()> {
+        crate::store::initialize_store(&home.join("coven.sqlite3"))?;
+        if let Some(thread) = crate::coven_calls::reconcile_copy_at_start(home) {
+            thread.join().expect("reconcile thread");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn stored_call_count(home: &Path) -> Result<i64> {
+        let conn = crate::store::open_store(&home.join("coven.sqlite3"))?;
+        Ok(conn.query_row("SELECT count(*) FROM coven_calls", [], |row| row.get(0))?)
+    }
+
+    #[cfg(unix)]
+    fn listed_calls(home: &Path) -> Result<Vec<String>> {
+        Ok(crate::coven_calls::load_calls(home)?
+            .into_iter()
+            .map(|call| call.id)
+            .collect())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_reset_clears_calls_from_the_store_and_keeps_them_in_the_backup() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (home, call) = home_with_a_call(&temp)?;
+        // A copy that is missing is written before it is moved.
+        fs::remove_file(home.join("cave-coven-calls.json"))?;
+
+        let report = execute(home.clone(), request(&["metadata"], false, true))?;
+
+        assert!(
+            home.join("coven.sqlite3").exists(),
+            "sessions were not reset"
+        );
+        assert!(
+            crate::coven_calls::reconcile_copy_at_start(&home).is_none(),
+            "the next start has nothing to bring back"
+        );
+        assert_eq!(stored_call_count(&home)?, 0, "a reset call came back");
+        assert!(listed_calls(&home)?.is_empty());
+        assert!(!home.join("cave-coven-calls.json").exists());
+        let backup = home
+            .join(report.backup.expect("apply creates a backup"))
+            .join("metadata/cave-coven-calls.json");
+        assert!(fs::read_to_string(backup)?.contains(&call));
+
+        let next = crate::coven_calls::emit_running(&home, "nova", "sage", "Next", None)?;
+        assert_eq!(listed_calls(&home)?, [next]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_reset_alone_keeps_calls() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (home, call) = home_with_a_call(&temp)?;
+        fs::remove_file(home.join("cave-coven-calls.json"))?;
+
+        let report = execute(home.clone(), request(&["sessions"], false, true))?;
+
+        assert_eq!(report.features[0].outcome, FeatureOutcome::Reset);
+        assert!(!home.join("coven.sqlite3").exists());
+        assert_eq!(listed_calls(&home)?, [call.as_str()]);
+        start_after_store_reset(&home)?;
+        assert_eq!(stored_call_count(&home)?, 1, "the new store took it in");
+        assert_eq!(listed_calls(&home)?, [call.as_str()]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resetting_sessions_and_metadata_leaves_no_calls() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (home, _) = home_with_a_call(&temp)?;
+
+        execute(
+            home.clone(),
+            request(&["sessions", "metadata"], false, true),
+        )?;
+
+        assert!(!home.join("coven.sqlite3").exists());
+        start_after_store_reset(&home)?;
+        assert_eq!(stored_call_count(&home)?, 0);
+        assert!(listed_calls(&home)?.is_empty());
+        Ok(())
+    }
+
+    /// The damaged file goes to the backup, but it does not hold the call the
+    /// store has, so clearing the store would lose that call.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_reset_with_a_damaged_copy_keeps_the_calls_it_could_not_back_up() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (home, call) = home_with_a_call(&temp)?;
+        fs::write(home.join("cave-coven-calls.json"), "{ not json")?;
+
+        let report = execute(home.clone(), request(&["metadata"], false, true))?;
+
+        assert_eq!(report.features[0].outcome, FeatureOutcome::Reset);
+        let backup = home
+            .join(report.backup.expect("apply creates a backup"))
+            .join("metadata/cave-coven-calls.json");
+        assert_eq!(fs::read_to_string(backup)?, "{ not json");
+        assert_eq!(listed_calls(&home)?, [call]);
         Ok(())
     }
 

@@ -6564,6 +6564,7 @@ pub fn serve_forever(
     startup.append(coven_home, StartupCheckpoint::StaleCreatedSessionsEnd);
     recover_orphaned_afs_mounts(coven_home);
     startup.append(coven_home, StartupCheckpoint::AfsRecoveryEnd);
+    let _ = crate::coven_calls::reconcile_copy_at_start(coven_home);
     recover_stale_scoped_read_channels(coven_home);
     recover_stale_scoped_launch_folders(coven_home);
     let runtime = Arc::new(LiveSessionRuntime::try_with_coven_home(
@@ -7854,6 +7855,7 @@ fn serve_forever_with_lifetime_job_installer(
     startup.append(coven_home, StartupCheckpoint::StaleCreatedSessionsEnd);
     recover_orphaned_afs_mounts(coven_home);
     startup.append(coven_home, StartupCheckpoint::AfsRecoveryEnd);
+    let _ = crate::coven_calls::reconcile_copy_at_start(coven_home);
 
     let runtime = Arc::new(LiveSessionRuntime::try_with_coven_home(
         coven_home.to_path_buf(),

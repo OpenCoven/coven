@@ -2497,10 +2497,11 @@ impl App {
         let Some(home) = self.coven_home.as_deref() else {
             return;
         };
-        if !crate::coven_calls::calls_path(home).exists() {
+        let store_path = home.join(crate::STORE_FILE_NAME);
+        if !store_path.exists() {
             return;
         }
-        if let Ok(conn) = store::open_store(&home.join(crate::STORE_FILE_NAME)) {
+        if let Ok(conn) = store::open_store(&store_path) {
             crate::coven_calls::settle_session_or_warn(home, &conn, session_id, None);
         }
     }

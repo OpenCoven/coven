@@ -1,20 +1,20 @@
-// coven_calls.rs — daemon-side writer for the Coven Calls delegation log.
+// coven_calls.rs — the Coven Calls delegation log.
 //
 // Every time one familiar dispatches a task to another, `emit_running`
-// appends a record to `~/.coven/cave-coven-calls.json`. When the callee
-// session ends, `settle_session` closes the record by `sessionId` with the
-// session's outcome, `endedAt` and the result. A closed record is never
-// rewritten.
+// records a call in the store. When the callee session ends, `settle_session`
+// closes the call by `sessionId` with the session's outcome, `endedAt` and
+// the result. A closed call is never rewritten.
 //
 // A session can end without anyone settling its call (a killed launcher, a
 // record written by an older Coven). `report_calls` therefore derives the
 // status a reader is shown from the session itself and never repairs the
-// file: see `docs/API-CONTRACT.md`, "Coven Calls".
+// record: see `docs/API-CONTRACT.md`, "Coven Calls".
 //
-// The coven-cave Next.js app reads this file via `GET /api/v1/coven-calls`
-// and renders it in the Coven Calls graph view (Delegations tab).
+// Calls are read through `GET /api/v1/coven-calls`. How they are stored, and
+// why `~/.coven/cave-coven-calls.json` still holds a copy of all of them, is
+// in `coven_calls/ledger.rs`.
 //
-// Data contract (matches coven-cave `src/lib/coven-calls-types.ts`):
+// Data contract of the copy; the API returns the same records:
 //
 //   {
 //     "version": 1,
@@ -35,8 +35,9 @@
 //     ]
 //   }
 //
-// Writes are atomic (tmp file in the same directory + `fs::rename`) and
-// serialized across threads and processes by a lock file beside the ledger.
+// The copy is replaced atomically (tmp file in the same directory +
+// `fs::rename`), and its writers are serialized across threads and processes
+// by a lock file beside it.
 
 use crate::timestamp::Rfc3339;
 use crate::timestamp::UtcTime;
@@ -48,6 +49,10 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod ledger;
+
+pub(crate) use ledger::{forget_after_reset, prepare_reset, COVEN_CALLS_SCHEMA_SQL};
+
 // ── Constants ────────────────────────────────────────────────────────────────
 
 pub const CALLS_FILE: &str = "cave-coven-calls.json";
@@ -57,7 +62,7 @@ const CALLS_LOCK_FILE: &str = ".cave-coven-calls.lock";
 /// `statusSource` of a status derived from the callee session at read time.
 const STATUS_SOURCE_SESSION: &str = "session";
 
-/// Longest wait for another writer of the ledger.
+/// Longest wait for another writer of the copy.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
 
@@ -124,7 +129,7 @@ impl CovenCallStatus {
 }
 
 /// Single delegation event record. Matches `CovenCall` in coven-cave.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CovenCallRecord {
     pub id: String,
@@ -170,7 +175,8 @@ impl Default for CovenCallsFile {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Append a new `running` delegation record and return the call id.
+/// Record a new `running` call and return its id. Opens the store itself, for
+/// a caller that holds no connection to it.
 ///
 /// # Arguments
 /// * `coven_home`  — resolved `~/.coven` directory
@@ -185,25 +191,27 @@ pub fn emit_running(
     request: &str,
     session_id: Option<&str>,
 ) -> Result<String> {
-    emit_running_from(coven_home, caller_id, callee_id, request, session_id, None)
+    let conn = crate::store::open_store(&crate::api::store_path(coven_home))?;
+    emit_running_from(
+        coven_home, &conn, caller_id, callee_id, request, session_id, None,
+    )
 }
 
-/// [`emit_running`] for a launcher that names the caller's own session.
+/// [`emit_running`] for a launcher that has the store open and may name the
+/// caller's own session.
 pub fn emit_running_from(
     coven_home: &Path,
+    conn: &rusqlite::Connection,
     caller_id: &str,
     callee_id: &str,
     request: &str,
     session_id: Option<&str>,
     parent_session_id: Option<&str>,
 ) -> Result<String> {
-    let path = calls_path(coven_home);
     // Redacted like stored session output, and before the cut: a secret cut
     // in half is too short to recognize.
     let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
     let request = crate::privacy::redact_text_with_config(request, &privacy);
-    let _writing = lock_ledger(coven_home)?;
-    let mut file = load_file(&path)?;
 
     let id = Uuid::new_v4().to_string();
     let record = CovenCallRecord {
@@ -221,8 +229,7 @@ pub fn emit_running_from(
         status_source: None,
     };
 
-    file.calls.push(record);
-    save_file(&path, &file)?;
+    ledger::record(coven_home, conn, &record)?;
     Ok(id)
 }
 
@@ -239,19 +246,22 @@ pub fn emit_terminal(
     ended_at: &str,
     artifact: Option<&str>,
 ) -> Result<()> {
-    let path = calls_path(coven_home);
-    let _writing = lock_ledger(coven_home)?;
-    let mut file = load_file(&path)?;
-
-    let record = file
-        .calls
-        .iter_mut()
-        .find(|c| c.id == call_id)
-        .ok_or_else(|| anyhow::anyhow!("coven call not found: {call_id}"))?;
-
-    if close(record, status, ended_at, artifact) {
-        save_file(&path, &file)?;
-    }
+    let conn = crate::store::open_store(&crate::api::store_path(coven_home))?;
+    let one = CallFilter {
+        call_id: Some(call_id),
+        ..Default::default()
+    };
+    anyhow::ensure!(
+        !ledger::read(coven_home, Some(&conn), one)?.is_empty(),
+        "coven call not found: {call_id}"
+    );
+    let capped = artifact.map(cap_artifact);
+    ledger::close_call(
+        coven_home,
+        &conn,
+        call_id,
+        &closing(status, ended_at, &capped),
+    )?;
     Ok(())
 }
 
@@ -270,9 +280,9 @@ pub fn settle_session(
     session_id: &str,
     artifact: Option<&str>,
 ) -> Result<bool> {
-    let path = calls_path(coven_home);
-    // Most sessions have no call: decide that without taking the lock.
-    if !path.exists() {
+    // The daemon asks this for every session that exits, and most have no
+    // call: that costs one indexed lookup however many calls are stored.
+    if !ledger::has_open_call(conn, session_id)? {
         return Ok(false);
     }
     let Some(session) = crate::store::get_session(conn, session_id)? else {
@@ -281,50 +291,75 @@ pub fn settle_session(
     let Some(status) = CovenCallStatus::of_ended_session(&session.status) else {
         return Ok(false);
     };
-    let is_open_call_of_session =
-        |call: &CovenCallRecord| call.session_id.as_deref() == Some(session_id) && is_running(call);
-    // The daemon's event writer asks this for every session that exits, so a
-    // session the ledger does not mention costs one read and no parse.
-    let raw = match fs::read_to_string(&path) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()))
-        }
-    };
-    if !raw.contains(session_id)
-        || !parse_file(&path, &raw)?
-            .calls
-            .iter()
-            .any(is_open_call_of_session)
-    {
-        return Ok(false);
-    }
-    drop(raw);
-    // Prepare the result before taking the lock. Joining stored chunks can
-    // reconstruct a secret that no individual event contained in full.
+    // Joining stored chunks can reconstruct a secret that no individual event
+    // contained in full.
     let artifact = match artifact {
         Some(artifact) => Some(artifact.to_owned()),
         None => final_assistant_text(conn, session_id)?,
     };
     let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
     let artifact = artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
-    let artifact = artifact.as_deref();
+    let capped = artifact.as_deref().map(cap_artifact);
+    ledger::close_session_call(
+        coven_home,
+        conn,
+        session_id,
+        &closing(status, &session.updated_at, &capped),
+    )
+}
 
-    let _writing = lock_ledger(coven_home)?;
-    let mut file = load_file(&path)?;
-    let mut changed = false;
-    for call in file
-        .calls
-        .iter_mut()
-        .filter(|call| is_open_call_of_session(call))
-    {
-        changed |= close(call, status, &session.updated_at, artifact);
+/// How a call ended, with its result already cut by [`cap_artifact`].
+fn closing<'a>(
+    status: CovenCallStatus,
+    ended_at: &'a str,
+    artifact: &'a Option<(String, bool)>,
+) -> ledger::Closing<'a> {
+    ledger::Closing {
+        status,
+        ended_at,
+        artifact: artifact.as_ref().map(|(text, _)| text.as_str()),
+        artifact_truncated: artifact.as_ref().is_some_and(|(_, cut)| *cut),
     }
-    if changed {
-        save_file(&path, &file)?;
+}
+
+/// Bring the store and the compatibility copy together when the daemon
+/// starts: take in what an older Coven wrote while this one was not running,
+/// and write a copy that an interrupted run left behind.
+///
+/// Taking in a long history takes longer than a client waits for the daemon
+/// to answer, so that work is not part of starting. The returned thread is
+/// `None` when there is nothing to do.
+pub fn reconcile_copy_at_start(coven_home: &Path) -> Option<std::thread::JoinHandle<()>> {
+    let current = crate::store::open_store(&crate::api::store_path(coven_home))
+        .and_then(|conn| ledger::copy_is_current(coven_home, &conn));
+    if matches!(current, Ok(true)) {
+        return None;
     }
-    Ok(changed)
+    let home = coven_home.to_path_buf();
+    let started = std::thread::Builder::new()
+        .name("coven-calls-copy".into())
+        .spawn(move || warn_not_reconciled(reconcile_copy(&home)));
+    match started {
+        Ok(thread) => Some(thread),
+        Err(error) => {
+            warn_not_reconciled(Err(error.into()));
+            None
+        }
+    }
+}
+
+fn reconcile_copy(coven_home: &Path) -> Result<()> {
+    let conn = crate::store::open_store(&crate::api::store_path(coven_home))?;
+    ledger::refresh_copy(coven_home, &conn)
+}
+
+fn warn_not_reconciled(result: Result<()>) {
+    if let Err(error) = result {
+        let _ = writeln!(
+            io::stderr(),
+            "[coven-calls] warn: the store and {CALLS_FILE} were not reconciled: {error:#}"
+        );
+    }
 }
 
 /// [`settle_session`] for a path that must not fail because the ledger
@@ -337,7 +372,7 @@ pub fn settle_session_or_warn(
 ) {
     if let Err(error) = settle_session(coven_home, conn, session_id, artifact) {
         // Not `eprintln!`: it panics when stderr is closed, and this runs on
-        // the daemon's event-writer thread.
+        // the daemon's settlement worker.
         let _ = writeln!(
             io::stderr(),
             "[coven-calls] warn: failed to close the call of session {session_id}: {error:#}"
@@ -354,19 +389,22 @@ pub fn settle_session_or_warn(
 ///   `unknown`, because nothing can say how it ended;
 /// - the session is live, or the record names no session: as recorded.
 ///
-/// A status derived this way carries `statusSource: "session"`.
+/// A status derived this way carries `statusSource: "session"`. With no
+/// store, `conn` is `None` and no session is in it.
 pub fn report_calls(
     coven_home: &Path,
-    conn: &rusqlite::Connection,
+    conn: Option<&rusqlite::Connection>,
     filter: CallFilter<'_>,
 ) -> Result<Vec<CovenCallRecord>> {
-    let mut calls = load_calls(coven_home)?;
-    calls.retain(|call| filter.matches(call));
+    let mut calls = ledger::read(coven_home, conn, filter)?;
     for call in calls.iter_mut().filter(|call| is_running(call)) {
         let Some(session_id) = call.session_id.as_deref() else {
             continue;
         };
-        let session = crate::store::get_session(conn, session_id)?;
+        let session = match conn {
+            Some(conn) => crate::store::get_session(conn, session_id)?,
+            None => None,
+        };
         let derived = match session.as_ref().map(|session| session.status.as_str()) {
             Some("created" | "running") => continue,
             Some(status) => CovenCallStatus::of_ended_session(status),
@@ -376,8 +414,8 @@ pub fn report_calls(
             .unwrap_or(CovenCallStatus::Unknown)
             .as_str()
             .to_string();
-        call.ended_at = match (derived, session) {
-            (Some(_), Some(session)) => session_ended_at(conn, &session)?,
+        call.ended_at = match (derived, session, conn) {
+            (Some(_), Some(session), Some(conn)) => session_ended_at(conn, &session)?,
             _ => None,
         };
         call.status_source = Some(STATUS_SOURCE_SESSION.to_string());
@@ -424,10 +462,24 @@ pub(crate) fn cap_artifact(text: &str) -> (String, bool) {
     (text[..end].to_string(), true)
 }
 
-/// Load all call records, returning an empty vec when the file doesn't exist.
+/// The closed calls of the compatibility copy, for a store that cannot be
+/// opened. `None` when a selected call needs its session to say how it ended.
+pub fn closed_calls_in_copy(
+    coven_home: &Path,
+    filter: CallFilter<'_>,
+) -> Result<Option<Vec<CovenCallRecord>>> {
+    let calls = ledger::read(coven_home, None, filter)?;
+    let decided = calls
+        .iter()
+        .all(|call| !is_running(call) || call.session_id.is_none());
+    Ok(decided.then_some(calls))
+}
+
+/// Every call as stored, with no status derived from a session.
+#[cfg(test)]
 pub fn load_calls(coven_home: &Path) -> Result<Vec<CovenCallRecord>> {
-    let path = calls_path(coven_home);
-    Ok(load_file(&path)?.calls)
+    let conn = crate::store::open_existing_store_read_only(&crate::api::store_path(coven_home))?;
+    ledger::read(coven_home, conn.as_ref(), CallFilter::default())
 }
 
 /// Stable codes of the refusals of `coven run --caller-familiar`. Each one
@@ -594,27 +646,7 @@ fn is_running(call: &CovenCallRecord) -> bool {
     call.status == CovenCallStatus::Running.as_str()
 }
 
-/// Close `call` unless it is already closed. Returns whether it changed.
-fn close(
-    call: &mut CovenCallRecord,
-    status: CovenCallStatus,
-    ended_at: &str,
-    artifact: Option<&str>,
-) -> bool {
-    if !is_running(call) {
-        return false;
-    }
-    call.status = status.as_str().to_string();
-    call.ended_at = Some(ended_at.to_string());
-    if let Some(artifact) = artifact {
-        let (artifact, truncated) = cap_artifact(artifact);
-        call.artifact = Some(artifact);
-        call.artifact_truncated = truncated.then_some(true);
-    }
-    true
-}
-
-/// Held for one read-modify-write of the ledger. Released when dropped.
+/// Held while the copy is read and replaced. Released when dropped.
 struct LedgerLock(fs::File);
 
 impl Drop for LedgerLock {
@@ -630,9 +662,8 @@ fn lock_ledger(coven_home: &Path) -> Result<LedgerLock> {
     }
     let path = coven_home.join(CALLS_LOCK_FILE);
     let file = crate::state_lock::open_lock_file(&path)?;
-    // A holder keeps the lock for one small read-modify-write. The wait is
-    // bounded so a stopped holder cannot stall the daemon's event writer,
-    // which closes calls on its own thread.
+    // A holder keeps the lock while it rewrites the copy. The wait is bounded
+    // so a stopped holder cannot stall the daemon.
     let waiting_since = std::time::Instant::now();
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
@@ -640,7 +671,7 @@ fn lock_ledger(coven_home: &Path) -> Result<LedgerLock> {
             Err(error) if crate::state_lock::is_lock_contended(&error) => {
                 if waiting_since.elapsed() >= LOCK_WAIT {
                     anyhow::bail!(
-                        "the Coven Calls ledger stayed locked for {:?}: {}",
+                        "the Coven Calls copy stayed locked for {:?}: {}",
                         waiting_since.elapsed(),
                         path.display()
                     );
@@ -1145,7 +1176,7 @@ mod tests {
         }
 
         fn reported(&self, filter: CallFilter<'_>) -> Vec<CovenCallRecord> {
-            report_calls(self.path(), &self.conn, filter).unwrap()
+            report_calls(self.path(), Some(&self.conn), filter).unwrap()
         }
 
         fn reported_one(&self, call_id: &str) -> CovenCallRecord {
@@ -1616,25 +1647,11 @@ mod tests {
     fn writers_on_several_threads_lose_no_record() {
         const THREADS: usize = 8;
         const PER_THREAD: usize = 25;
-        // A hang guard, not a latency bound: every write syncs the ledger, so
-        // a slow disk makes an unlucky writer wait past LOCK_WAIT.
-        const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(300);
         let dir = tempfile::tempdir().unwrap();
         let start = std::sync::Barrier::new(THREADS);
-        // A writer refused for waiting too long has not read or written the
-        // ledger, so it may ask again. Any other failure fails the test, and
-        // so does a lost record.
         let write = |request: &str| {
-            let asked = std::time::Instant::now();
-            loop {
-                match emit_running(dir.path(), "nova", "sage", request, None) {
-                    Ok(id) => return id,
-                    Err(error)
-                        if error.to_string().contains("ledger stayed locked")
-                            && asked.elapsed() < HANG_GUARD => {}
-                    Err(error) => panic!("after {:?}: {error:#}", asked.elapsed()),
-                }
-            }
+            emit_running(dir.path(), "nova", "sage", request, None)
+                .expect("a concurrent write succeeds")
         };
         let ids: Vec<String> = std::thread::scope(|scope| {
             let writers: Vec<_> = (0..THREADS)
