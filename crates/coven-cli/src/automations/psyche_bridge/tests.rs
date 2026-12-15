@@ -1,4 +1,5 @@
 use super::*;
+use crate::timestamp::UtcTime;
 use crate::{
     api::NoopSessionRuntime, control_plane::route_action_with_authority,
     familiar_ledger::tests::Home,
@@ -342,7 +343,7 @@ fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
         home.path(),
         &owner.key_id,
         "retired for restart test",
-        Utc::now(),
+        UtcTime::now(),
     )
     .unwrap();
     let replay = run(request(key), &reopened, home.path(), host).unwrap();
@@ -449,7 +450,7 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
-    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
     let packet = crate::store::durable_transaction(&home.conn, || {
         reserve(
             &home.conn,
@@ -511,7 +512,7 @@ fn first_reservation_rolls_back_its_schema_with_the_attempt() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
-    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
     let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
         reserve(
             &home.conn,
@@ -676,12 +677,12 @@ fn legacy_psyche_harness_still_plans_and_launches_manually() {
         CommandAuthority::OwnerLocal,
     );
     assert!(response.accepted);
-    let now = Utc::now();
+    let now = UtcTime::now();
     let planned = occurrences::plan_latest_due_occurrence(
         &home.conn,
         &definition,
         now,
-        now + TimeDelta::hours(25),
+        now + jiff::SignedDuration::from_hours(25),
     )
     .unwrap();
     assert!(matches!(planned, occurrences::PlanOutcome::Planned(_)));
@@ -769,9 +770,9 @@ fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovisio
     let home = Home::new();
     let role = AuthorityKeyRole::DispatchAuthority;
     let initial =
-        authority_keys::current_signing_key(&home.conn, home.path(), role, Utc::now()).unwrap();
+        authority_keys::current_signing_key(&home.conn, home.path(), role, UtcTime::now()).unwrap();
     let id = initial.record().key_id.clone();
-    let at = initial.record().valid_from + TimeDelta::seconds(1);
+    let at = initial.record().valid_from + jiff::SignedDuration::from_secs(1);
     authority_keys::rotate_signing_key(&home.conn, home.path(), role, at).unwrap();
     let inspect = || {
         run(
@@ -790,7 +791,7 @@ fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovisio
     assert_eq!(retired["validUntil"], at.millis_z());
     assert!(retired["revokedAt"].is_null());
     assert_eq!(changes, home.conn.total_changes());
-    let revoked = at + TimeDelta::seconds(1);
+    let revoked = at + jiff::SignedDuration::from_secs(1);
     authority_keys::revoke_key(
         &home.conn,
         home.path(),
@@ -881,7 +882,7 @@ mod recovery_cases {
     }
 
     fn reserve_only(home: &Home) -> Value {
-        authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+        authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
         crate::store::durable_transaction(&home.conn, || {
             reserve(
                 &home.conn,
@@ -1155,7 +1156,7 @@ mod recovery_cases {
         let attempt = &p["invocation"]["attemptId"];
         let key = "exact-stop:legacy";
         let original = crate::automations::cancel_commands::execute_attempt_cancel(&home.conn,&NoopSessionRuntime,
-            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),Utc::now()).unwrap();
+            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),UtcTime::now()).unwrap();
         assert!(
             matches!(original,crate::automations::cancel_commands::CancelExecution::Rejected(err) if err.code()==ErrorCode::CancelPending)
         );
@@ -1342,7 +1343,7 @@ mod recovery_cases {
         let (home, project) = setup();
         let owner = crate::automations::owner_grants::owner_principal_id(
             &home.conn,
-            &Utc::now().millis_z(),
+            &UtcTime::now().millis_z(),
         )
         .unwrap();
         let mut def = digest_definition(project.path(), "ACTIVE");
@@ -1524,7 +1525,7 @@ mod recovery_cases {
                 if let HostOperation::Adopt(conn, delivery_started) = mode {
                     let permit = recovery::commit_issuance(conn, home, p, &fresh_host_nonce())?;
                     let id = permit["authentication"]["keyId"].as_str().unwrap();
-                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
                     if revoke {
                         authority_keys::revoke_key(conn, home, id, "incident", at)?;
                     } else {
@@ -1585,7 +1586,7 @@ mod recovery_cases {
             let id = out["packet"]["invocation"]["authentication"]["keyId"]
                 .as_str()
                 .unwrap();
-            let at = Utc::now() + TimeDelta::milliseconds(1);
+            let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
             authority_keys::rotate_signing_key(
                 &home.conn,
                 home.path(),
@@ -1603,7 +1604,7 @@ mod recovery_cases {
                     home.path(),
                     id,
                     "historical compromise",
-                    at + TimeDelta::milliseconds(1),
+                    at + jiff::SignedDuration::from_millis(1),
                 )
                 .unwrap();
                 let report = reconcile(&home.conn, home.path());
@@ -1691,7 +1692,7 @@ fn event_subscription_commits_only_a_contiguous_authenticated_prefix() {
     let stream = json!({"attemptId":inv["attemptId"],"producerInstance":inv["producerInstance"],"invocationKey":key,
         "requestDigest":inv["requestDigest"],"executionId":execution});
     let id = digest(&stream).unwrap();
-    let epoch = Utc::now().timestamp() / 86400;
+    let epoch = UtcTime::now().timestamp() / 86400;
     let page = |after: u8, last: u8, more: bool| {
         let kinds = ["reserved", "result_available", "receipt_verified"];
         let events = (after + 1..=last)
@@ -2107,10 +2108,292 @@ mod pair_outcomes {
     }
 
     fn no_receipt(home: &Home) {
-        let packet = required_packet(&home.conn, KEY).unwrap();
+        // This helper also runs after signer withdrawal. Inspect the retained row
+        // directly so the assertion does not require current checker authority.
+        let packet = stored_packet(&home.conn, KEY).unwrap().unwrap();
         assert!(read_receipt(&home.conn, home.path(), &packet, KEY)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn unsettled_checker_cannot_be_downgraded_by_a_partial_restore() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let before = durable(&home);
+        let mut changed = accepted["packet"].clone();
+        changed["request"] = pair_request(ORIGINAL, None);
+        changed["invocation"]["profile"] = json!(ORIGINAL);
+        changed["executionBinding"]["runtime"]["descriptorVersion"] = json!(PAIR_VERSION);
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_invocation_immutable")
+            .unwrap();
+        home.conn
+            .execute(
+                "UPDATE automation_psyche_invocations_v1 SET packet=?1",
+                [changed.to_string()],
+            )
+            .unwrap();
+        home.conn.execute_batch(SCHEMA).unwrap();
+        home.conn
+            .execute_batch("DROP TRIGGER automation_attempt_authority_immutable")
+            .unwrap();
+        assert_eq!(home.conn.execute("UPDATE automation_attempts SET authority_extension_json=json_set(authority_extension_json,'$.executionBinding.runtime.descriptorVersion',?1)", [PAIR_VERSION]).unwrap(),1);
+        let lookup = command(json!({
+            "action":"coven.automations.psyche.lookup.v1","profile":ORIGINAL,"adoptionKey":KEY
+        }));
+        for cmd in [lookup, dispatch(ORIGINAL)] {
+            let failure = run(cmd, &home.conn, home.path(), |_, _, _| {
+                panic!("downgraded attempt reached host")
+            })
+            .unwrap_err();
+            assert_code(failure, ErrorCode::AuthorityRequired);
+        }
+        assert_eq!(durable(&home), before);
+    }
+
+    #[test]
+    fn checker_recovery_never_projects_a_substituted_key_or_attempt() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let receipt = run(
+            settle(OUTCOME, &accepted["result"]),
+            &home.conn,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        let mut changed = accepted["packet"].clone();
+        changed["invocation"]["invocationKey"] = json!("foreign:key");
+        changed["invocation"]["attemptId"] = json!("foreign-attempt");
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_invocation_immutable")
+            .unwrap();
+        home.conn
+            .execute(
+                "UPDATE automation_psyche_invocations_v1 SET packet=?1",
+                [changed.to_string()],
+            )
+            .unwrap();
+        home.conn.execute_batch(SCHEMA).unwrap();
+        let inspect = command(json!({
+            "action":"coven.automations.psyche.reconcile.v1","profile":OUTCOME,"adoptionKey":KEY
+        }));
+        let report = run(inspect, &home.conn, home.path(), |_, _, _| {
+            panic!("corrupt packet reached host")
+        })
+        .unwrap();
+        assert_eq!(report["invocationKey"], KEY);
+        assert_eq!(report["receiptId"], receipt["baseReceipt"]["receiptId"]);
+        assert_eq!(report["disposition"], "retained_receipt_unverified");
+        assert!(!report.to_string().contains("foreign"));
+        for key in [
+            "permitDigest",
+            "attemptId",
+            "stop",
+            "result",
+            "receipt",
+            "signerKeyId",
+        ] {
+            assert!(report[key].is_null(), "{key}");
+        }
+    }
+
+    #[test]
+    fn checker_replay_reopens_the_grant_after_host_lookup() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let before = durable(&home);
+        let failure = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            |path, packet, operation| {
+                assert!(matches!(operation, HostOperation::Lookup));
+                let result = pair_host(path, packet, operation)?;
+                assert_eq!(
+                    home.conn
+                        .execute("DELETE FROM automation_owner_grants", [])?,
+                    1
+                );
+                Ok(result)
+            },
+        )
+        .unwrap_err();
+        assert_code(failure, ErrorCode::AuthorityRequired);
+        assert_eq!(durable(&home), before);
+    }
+
+    #[test]
+    fn checker_cannot_use_legacy_missing_issuance_or_a_drifted_run() {
+        for sql in [
+            "UPDATE automation_runs SET automation_revision=automation_revision+1",
+            "UPDATE automation_runs SET definition_digest=lower(hex(zeroblob(32)))",
+            "DROP TRIGGER automation_psyche_admission_retained; DELETE FROM automation_psyche_admission_v2; CREATE TRIGGER automation_psyche_admission_retained BEFORE DELETE ON automation_psyche_admission_v2 BEGIN SELECT RAISE(ABORT,'retained Psyche admission decision'); END;",
+        ] {
+            let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+            let accepted=run(dispatch(OUTCOME),&home.conn,home.path(),pair_host).unwrap();
+            let before=durable(&home);
+            home.conn.execute_batch(sql).unwrap();
+            assert!(run(dispatch(OUTCOME),&home.conn,home.path(),pair_host).is_err());
+            assert!(run(settle(OUTCOME,&accepted["result"]),&home.conn,home.path(),pair_host).is_err());
+            assert_eq!(durable(&home),before);
+        }
+    }
+
+    #[test]
+    fn retained_checker_packet_is_authenticated_before_lookup_or_replay() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("another input"))));
+        let run_command = |cmd| run(cmd, &home.conn, home.path(), pair_host);
+        let accepted = run_command(dispatch(OUTCOME)).unwrap();
+        let receipt = run_command(settle(OUTCOME, &accepted["result"])).unwrap();
+        let lookup = || {
+            command(json!({
+                "action": "coven.automations.psyche.lookup.v1", "profile": OUTCOME, "adoptionKey": KEY
+            }))
+        };
+        assert_eq!(run_command(lookup()).unwrap()["receipt"], receipt);
+
+        // Simulate an inconsistent restore. Keep the original authority, result and
+        // schema intact. A valid terminal alone cannot vouch for a different packet.
+        let restore = |packet: &Value| {
+            home.conn
+                .execute_batch("DROP TRIGGER automation_psyche_invocation_immutable")
+                .unwrap();
+            home.conn
+                .execute(
+                    "UPDATE automation_psyche_invocations_v1 SET packet=?1 WHERE adoption_key=?2",
+                    params![packet.to_string(), KEY],
+                )
+                .unwrap();
+            home.conn.execute_batch(SCHEMA).unwrap();
+        };
+        for (path, value) in [
+            ("/invocation/audience", "other.audience"),
+            ("/invocation/authentication/proofRef", "other:proof"),
+            ("/invocation/workerEnrollment/verifier/id", "other:verifier"),
+            ("/invocation/invocationKey", "other:key"),
+            ("/request/expectedDigest", &sha("a second mismatch")),
+        ] {
+            let mut changed = accepted["packet"].clone();
+            *changed.pointer_mut(path).unwrap() = json!(value);
+            restore(&changed);
+            assert!(run_command(lookup()).is_err(), "accepted altered {path}");
+            assert!(run_command(settle(OUTCOME, &accepted["result"])).is_err());
+            assert!(run_command(dispatch(OUTCOME)).is_err());
+            assert_eq!(durable(&home), settled("failed"));
+        }
+        for tag in [Some(ORIGINAL), None] {
+            let mut changed = accepted["packet"].clone();
+            for field in ["request", "invocation"] {
+                if let Some(replacement) = tag {
+                    changed[field]["profile"] = json!(replacement);
+                } else {
+                    changed[field].as_object_mut().unwrap().remove("profile");
+                }
+            }
+            changed["executionBinding"]["runtime"]["descriptorVersion"] = json!(PAIR_VERSION);
+            restore(&changed);
+            assert!(required_packet(&home.conn, KEY).is_err());
+            assert!(run_command(dispatch(ORIGINAL)).is_err());
+            assert_eq!(durable(&home), settled("failed"));
+        }
+        restore(&accepted["packet"]);
+        assert_eq!(run_command(lookup()).unwrap()["receipt"], receipt);
+    }
+
+    #[test]
+    fn missing_or_substituted_activation_cannot_settle_an_authentic_observation() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let before = durable(&home);
+        for mutation in [
+            "UPDATE automation_owner_grants SET request_digest = lower(hex(zeroblob(32)))",
+            "UPDATE automation_owner_grants SET adoption_key='other:activation'",
+            "UPDATE automation_owner_grants SET command='definition.revise.v1'",
+            "UPDATE automation_owner_grants SET principal_id = 'principal:other'",
+            "DELETE FROM automation_owner_grants",
+        ] {
+            home.conn
+                .execute_batch("SAVEPOINT incomplete_backup")
+                .unwrap();
+            assert_eq!(home.conn.execute(mutation, []).unwrap(), 1);
+            let denied = run(
+                settle(OUTCOME, &accepted["result"]),
+                &home.conn,
+                home.path(),
+                |_, _, _| panic!("invalid registration reached the host"),
+            );
+            assert!(matches!(
+                denied.unwrap_err().downcast_ref::<Refused>(),
+                Some(Refused(ErrorCode::AuthorityRequired, _))
+            ));
+            assert_eq!(durable(&home), before);
+            let count: i64 = home
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM automation_psyche_results_v1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            home.conn
+                .execute_batch("ROLLBACK TO incomplete_backup; RELEASE incomplete_backup")
+                .unwrap();
+        }
+        run(
+            settle(OUTCOME, &accepted["result"]),
+            &home.conn,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+    }
+
+    #[test]
+    fn retired_checker_signer_preserves_history_and_revocation_keeps_only_the_receipt_id() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let run_command = |cmd| run(cmd, &home.conn, home.path(), pair_host);
+        let accepted = run_command(dispatch(OUTCOME)).unwrap();
+        let receipt = run_command(settle(OUTCOME, &accepted["result"])).unwrap();
+        let key_id = accepted["packet"]["invocation"]["authentication"]["keyId"]
+            .as_str()
+            .unwrap();
+        let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
+        authority_keys::rotate_signing_key(
+            &home.conn,
+            home.path(),
+            AuthorityKeyRole::DispatchAuthority,
+            at,
+        )
+        .unwrap();
+        let reconcile = || {
+            command(json!({
+                "action": "coven.automations.psyche.reconcile.v1", "profile": OUTCOME, "adoptionKey": KEY
+            }))
+        };
+        let retired = run_command(reconcile()).unwrap();
+        assert_eq!(retired["signerStatus"], "retired");
+        assert_eq!(retired["receipt"], receipt);
+        authority_keys::revoke_key(
+            &home.conn,
+            home.path(),
+            key_id,
+            "compromised",
+            at + jiff::SignedDuration::from_millis(1),
+        )
+        .unwrap();
+        let revoked = run(reconcile(), &home.conn, home.path(), |_, _, _| {
+            panic!("revoked attempt reached host")
+        })
+        .unwrap();
+        assert_eq!(revoked["signerStatus"], "revoked");
+        assert_eq!(revoked["disposition"], "retained_receipt_unverified");
+        assert_eq!(revoked["receiptId"], receipt["baseReceipt"]["receiptId"]);
+        assert!(revoked["receipt"].is_null() && revoked["result"].is_null());
+        assert_eq!(durable(&home), settled("succeeded"));
     }
 
     #[test]
@@ -2663,7 +2946,7 @@ mod pair_outcomes {
                 );
                 // The lane permit is no host permit, in name or in signature domain.
                 let mut retagged = permit.clone();
-                TrustedAuthority::new(&home.conn, home.path(), Utc::now())
+                TrustedAuthority::new(&home.conn, home.path(), UtcTime::now())
                     .seal(&mut retagged, b"opencoven:coven-psyche-host-admission:v1")
                     .unwrap();
                 assert_ne!(retagged["integrity"], permit["integrity"]);
@@ -2938,7 +3221,7 @@ mod pair_outcomes {
             permit["authentication"]["keyId"],
             invocation["authentication"]["keyId"]
         );
-        let authority = TrustedAuthority::new(&home.conn, home.path(), Utc::now());
+        let authority = TrustedAuthority::new(&home.conn, home.path(), UtcTime::now());
         let mut resealed = permit.clone();
         authority
             .seal(&mut resealed, b"opencoven:coven-psyche-worker-stop:v1")
@@ -3459,7 +3742,7 @@ mod pair_outcomes {
                     let id = packet["invocation"]["authentication"]["keyId"]
                         .as_str()
                         .unwrap();
-                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
                     if revoke {
                         authority_keys::revoke_key(&conn, home.path(), id, "incident", at).unwrap();
                     } else {

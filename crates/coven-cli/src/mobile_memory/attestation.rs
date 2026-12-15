@@ -8,9 +8,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -205,7 +205,7 @@ pub(super) fn evaluate(
     trust: &AttestationTrust,
     public_key_x963: &str,
     challenge: &[u8; 32],
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> DeviceAttestation {
     match evidence {
         None => DeviceAttestation::UnattestedDevice,
@@ -226,7 +226,7 @@ pub(super) fn evaluate(
 fn verify_chain<'a>(
     ders: &'a [Vec<u8>],
     anchors: &[String],
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Vec<X509Certificate<'a>>> {
     if ders.is_empty() || ders.len() > MAX_CHAIN || anchors.is_empty() {
         bail!("no verifiable attestation chain");
@@ -272,7 +272,7 @@ fn android_key(
     trust: &AttestationTrust,
     public_key_x963: &str,
     challenge: &[u8; 32],
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<DeviceAttestation> {
     if chain.len() > MAX_CHAIN {
         bail!("attestation chain is too long");
@@ -330,7 +330,7 @@ fn apple_app_attest(
     trust: &AttestationTrust,
     public_key_x963: &str,
     challenge: &[u8; 32],
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<DeviceAttestation> {
     if trust.apple_roots.is_empty() || trust.official_apple_apps.is_empty() {
         bail!("no verifiable apple attestation");
@@ -668,7 +668,7 @@ pub struct AttestationRecord {
     pub device_id: Uuid,
     pub public_key_x963: String,
     pub attestation: DeviceAttestation,
-    pub evaluated_at: DateTime<Utc>,
+    pub evaluated_at: UtcTime,
 }
 
 pub struct AttestationRecords {

@@ -52,7 +52,11 @@ impl MetaDb {
 
     /// Insert a new doc, returning the assigned id
     pub fn insert(&self, doc: &MemoryDoc) -> Result<u64> {
-        let now = chrono::Utc::now().timestamp();
+        self.insert_at(doc, jiff::Timestamp::now())
+    }
+
+    fn insert_at(&self, doc: &MemoryDoc, instant: jiff::Timestamp) -> Result<u64> {
+        let now = crate::ingestion_second(instant);
         self.conn.execute(
             "INSERT INTO docs (path, familiar, chunk, chunk_offset, content_hash, ingested_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -174,6 +178,68 @@ impl MetaDb {
             .conn
             .query_row("SELECT COUNT(*) FROM docs", [], |row| row.get(0))?;
         Ok(n as u64)
+    }
+}
+
+#[cfg(test)]
+mod timestamps {
+    use super::*;
+
+    #[test]
+    fn fractional_instants_keep_the_containing_unix_second() {
+        for (text, expected) in [
+            ("1969-12-31T23:59:58.999999999Z", -2),
+            ("1969-12-31T23:59:59Z", -1),
+            ("1969-12-31T23:59:59.999999999Z", -1),
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:00.999999999Z", 0),
+            ("2038-01-19T03:14:08Z", 2_147_483_648),
+        ] {
+            assert_eq!(
+                crate::ingestion_second(text.parse().unwrap()),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_and_new_rows_reopen_with_integer_seconds() {
+        let root = std::env::temp_dir().join(format!("coven-memory-time-{}", uuid::Uuid::new_v4()));
+        let path = root.join("archival.sqlite3");
+        let db = MetaDb::open(&path).unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO docs (path, familiar, chunk, chunk_offset, content_hash, ingested_at)
+             VALUES ('old.md', 'coven', 'old', 0, 'previous', -1)",
+                [],
+            )
+            .unwrap();
+        let old = db.get(1).unwrap().unwrap();
+        let id = db
+            .insert_at(
+                &MemoryDoc {
+                    path: "new.md".into(),
+                    content_hash: "new".into(),
+                    ..old
+                },
+                "2038-01-19T03:14:08.999Z".parse().unwrap(),
+            )
+            .unwrap();
+        drop(db);
+
+        let db = MetaDb::open(&path).unwrap();
+        let rows = db.get_many(&[1, id]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.iter().find(|doc| doc.id == 1).unwrap().ingested_at, -1);
+        let inserted = rows.iter().find(|doc| doc.id == id).unwrap();
+        assert_eq!(inserted.ingested_at, 2_147_483_648);
+        assert_eq!(
+            serde_json::to_value(inserted).unwrap()["ingested_at"],
+            2_147_483_648_i64
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

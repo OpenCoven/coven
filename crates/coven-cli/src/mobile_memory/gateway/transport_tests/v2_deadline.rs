@@ -82,7 +82,7 @@ fn daemon_child_entry() {
         return;
     }
     let home = crate::coven_home_dir().unwrap();
-    crate::daemon::serve_forever(&home, Utc::now().rfc3339_offset(), None, &[]).unwrap();
+    crate::daemon::serve_forever(&home, UtcTime::now().rfc3339_offset(), None, &[]).unwrap();
 }
 
 /// One line per observation on the real stderr, so hosted logs show what each
@@ -163,6 +163,8 @@ fn only_host_upgrades_count_even_when_a_record_contains_a_room_marker() {
     let deadline = Instant::now() + HANDSHAKE_BUDGET;
     device.send(marker.as_bytes(), deadline).unwrap();
     assert_eq!(host.receive(deadline).unwrap(), marker.as_bytes());
+    // Receiving can precede the relay recording its write; the pong follows it.
+    host.fixture_registration_barrier().unwrap();
     // The unmasked forwarded frame really is in the raw capture.
     assert!(relay
         .captured()

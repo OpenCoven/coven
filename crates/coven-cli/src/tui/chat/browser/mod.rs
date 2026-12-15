@@ -1,0 +1,682 @@
+//! Native pages live inside the existing chat event loop. Only explicit
+//! generation can use a local model. The sample, reader and session projections
+//! never enter a prompt, and document text is never interpreted as a command.
+mod render;
+mod sample;
+use coven_workspace::{
+    page::{Kind, Page, Row},
+    reader::Reader,
+};
+use crossterm::event::{Event, KeyCode as K, KeyEventKind, MouseButton, MouseEventKind};
+use ratatui::layout::Rect;
+use sample::CHECKS;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    #[default]
+    Release,
+    Compare,
+    Tasks,
+    Source,
+    Page,
+    Docs,
+    Sessions,
+    Help,
+}
+const TABS: [(Tab, &str); 8] = [
+    (Tab::Release, "Release"),
+    (Tab::Compare, "Compare"),
+    (Tab::Tasks, "Checklist"),
+    (Tab::Source, "Source"),
+    (Tab::Page, "Page"),
+    (Tab::Docs, "Docs"),
+    (Tab::Sessions, "Sessions"),
+    (Tab::Help, "Help"),
+];
+impl Tab {
+    fn index(self) -> usize {
+        TABS.iter().position(|(tab, _)| *tab == self).unwrap()
+    }
+    fn name(self) -> &'static str {
+        TABS[self.index()].1
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Location {
+    tab: Tab,
+    index: usize,
+    filter: Option<bool>,
+    os: Option<&'static str>,
+}
+#[derive(Clone)]
+struct Document {
+    page: Page,
+    checked: Vec<bool>,
+    imported: bool,
+}
+impl Document {
+    fn new(page: Page) -> Self {
+        Self {
+            checked: vec![false; page.rows.len()],
+            imported: false,
+            page,
+        }
+    }
+}
+#[derive(Clone)]
+struct State {
+    pos: Location,
+    tasks: Vec<usize>,
+    checked: [bool; 8],
+    chart: bool,
+    generated: Option<Document>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            pos: Location::default(),
+            tasks: vec![0, 1],
+            checked: [false; 8],
+            chart: true,
+            generated: None,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Ask,
+    Address,
+    Find,
+    Generate,
+    Edit,
+}
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Filter",
+            Self::Address => "Open",
+            Self::Find => "Find",
+            Self::Generate => "Local AI",
+            Self::Edit => "Edit · local AI",
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Hit {
+    Key(K),
+    Row(usize),
+}
+type Reply = Result<Page, &'static str>;
+#[derive(Default)]
+pub(super) struct Browser {
+    pub(super) open: bool,
+    pub(super) refresh: bool,
+    pub(super) import: bool,
+    state: State,
+    back: Vec<Location>,
+    forward: Vec<Location>,
+    undo: Vec<State>,
+    marks: Vec<Location>,
+    mode: Option<Mode>,
+    input: String,
+    notice: String,
+    reader: Reader,
+    sessions: Vec<Row>,
+    job: Option<Receiver<Reply>>,
+    hits: Vec<(Rect, Hit)>,
+    scroll: u16,
+    doc_top: usize,
+    document_layout: render::DocumentLayout,
+}
+fn remember<T>(stack: &mut Vec<T>, entry: T) {
+    if stack.len() >= 24 {
+        stack.remove(0);
+    }
+    stack.push(entry)
+}
+impl Browser {
+    fn tab(&self) -> Tab {
+        self.state.pos.tab
+    }
+    fn ids(&self) -> Vec<usize> {
+        let loc = self.state.pos;
+        match loc.tab {
+            Tab::Source => (0..CHECKS.len()).collect(),
+            Tab::Tasks => self.state.tasks.clone(),
+            Tab::Page => (0..self
+                .state
+                .generated
+                .as_ref()
+                .map_or(0, |d| d.page.rows.len()))
+                .collect(),
+            Tab::Sessions => (0..self.sessions.len()).collect(),
+            Tab::Release | Tab::Compare => CHECKS
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    loc.filter.is_none_or(|ok| ok == c.passed) && loc.os.is_none_or(|os| os == c.os)
+                })
+                .map(|(id, _)| id)
+                .collect(),
+            _ => vec![],
+        }
+    }
+    fn clamp(&mut self) {
+        let rows = self.ids();
+        if !rows.contains(&self.state.pos.index) {
+            self.state.pos.index = rows.first().copied().unwrap_or(0);
+        }
+    }
+    fn visit(&mut self, pos: Location) {
+        if self.state.pos != pos {
+            remember(&mut self.back, self.state.pos);
+            self.forward.clear();
+            self.state.pos = pos;
+        }
+        self.clamp();
+        self.refresh = self.tab() == Tab::Sessions;
+    }
+    fn go(&mut self, tab: Tab) {
+        let mut pos = self.state.pos;
+        if tab != pos.tab
+            && (matches!(tab, Tab::Page | Tab::Sessions | Tab::Docs | Tab::Help)
+                || matches!(pos.tab, Tab::Page | Tab::Sessions | Tab::Docs | Tab::Help))
+        {
+            pos.index = 0;
+        }
+        pos.tab = tab;
+        self.visit(pos)
+    }
+    fn history(&mut self, forward: bool) {
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.back)
+        } else {
+            (&mut self.back, &mut self.forward)
+        };
+        if let Some(next) = from.pop() {
+            remember(to, self.state.pos);
+            self.state.pos = next;
+            self.clamp();
+            self.refresh = self.tab() == Tab::Sessions;
+        }
+    }
+    fn checkpoint(&mut self) {
+        remember(&mut self.undo, self.state.clone())
+    }
+    fn undo(&mut self) {
+        if let Some(old) = self.undo.pop() {
+            self.state = old;
+            self.clamp();
+            self.refresh = self.tab() == Tab::Sessions;
+            self.notice = "Undone".into();
+        } else {
+            self.notice = "Nothing to undo".into()
+        }
+    }
+    fn step(&mut self, d: isize) {
+        if self.tab() == Tab::Docs {
+            self.reader.step(d);
+            return;
+        }
+        let ids = self.ids();
+        if let Some(i) = ids.iter().position(|&i| i == self.state.pos.index) {
+            self.state.pos.index = ids[i.saturating_add_signed(d).min(ids.len() - 1)];
+        }
+    }
+    pub(super) fn load_sessions(&mut self, list: Option<Vec<crate::store::SessionRecord>>) {
+        self.sessions.clear();
+        let Some(list) = list else {
+            self.notice = "Daemon unavailable · R to retry".into();
+            return;
+        };
+        let short = |s: &str| {
+            s.chars()
+                .filter(|c| {
+                    !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+                .take(96)
+                .collect::<String>()
+        };
+        self.sessions = list
+            .into_iter()
+            .take(100)
+            .map(|s| Row {
+                label: format!("{} · {}", short(&s.harness), short(&s.status)),
+                detail: format!(
+                    "{}\n{}\n{}",
+                    short(&s.title),
+                    short(&s.id),
+                    short(&s.updated_at)
+                ),
+                kind: Kind::Note,
+            })
+            .collect();
+        self.clamp();
+    }
+    pub(super) fn import_reply(&mut self, reply: Option<&str>) {
+        self.import = false;
+        let Some(reply) = reply else {
+            self.notice = "Wait for a chat reply with a Markdown list".into();
+            return;
+        };
+        match coven_workspace::page::from_reply(reply) {
+            Ok(page) => {
+                self.checkpoint();
+                let mut doc = Document::new(page);
+                doc.imported = true;
+                self.state.generated = Some(doc);
+                self.go(Tab::Page);
+                self.state.pos.index = 0;
+                self.notice = "Unverified chat list · local checkboxes only".into();
+            }
+            Err(e) => self.notice = e.into(),
+        }
+    }
+    pub(super) fn busy(&self) -> bool {
+        self.reader.busy() || self.job.is_some()
+    }
+    pub(super) fn poll(&mut self) -> bool {
+        if let Some(result) = self.reader.poll() {
+            self.doc_top = 0;
+            self.notice = result.err().unwrap_or_default().into();
+            return true;
+        }
+        let Some(rx) = &self.job else { return false };
+        let answer = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("Model unavailable"),
+            Ok(v) => v,
+        };
+        self.job = None;
+        match answer {
+            Ok(page) => {
+                self.checkpoint();
+                self.state.generated = Some(Document::new(page));
+                self.go(Tab::Page);
+                self.state.pos.index = 0;
+                self.notice = "Generated locally · E revise · U undo".into();
+            }
+            Err(e) => self.notice = e.into(),
+        }
+        true
+    }
+    pub(super) fn cancel(&mut self) -> bool {
+        if self.mode.take().is_some() || self.reader.cancel() || self.job.take().is_some() {
+            self.input.clear();
+            self.notice = "Cancelled".into();
+            true
+        } else {
+            false
+        }
+    }
+    fn start(&mut self, mode: Mode) {
+        if !cfg!(feature = "local-layout") && matches!(mode, Mode::Generate | Mode::Edit) {
+            self.notice = "Local AI needs local-layout · I imports a chat list".into();
+            return;
+        }
+        self.mode = Some(mode);
+        self.input.clear();
+        self.notice = match mode {
+            Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
+            Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
+            Mode::Edit => "Local model · revise the current generated page",
+            Mode::Address => "coven://release or approved HTTPS docs",
+            Mode::Find => "Search the current document",
+        }
+        .into()
+    }
+    fn submit(&mut self, mode: Mode, line: &str) {
+        match mode {
+            Mode::Address => {
+                if let Some(tab) = TABS
+                    .iter()
+                    .find(|(_, n)| n.eq_ignore_ascii_case(line.trim_start_matches("coven://")))
+                {
+                    self.go(tab.0)
+                } else {
+                    self.open_url(line)
+                }
+            }
+            Mode::Find => self.notice = self.reader.find(line).err().unwrap_or("Match").into(),
+            Mode::Ask => self.command(line),
+            Mode::Generate | Mode::Edit => {
+                #[cfg(feature = "local-layout")]
+                {
+                    let previous = if mode == Mode::Edit {
+                        self.state.generated.as_ref().map(|d| &d.page)
+                    } else {
+                        None
+                    };
+                    match coven_workspace::page::generate(line, previous) {
+                        Ok(rx) => self.job = Some(rx),
+                        Err(e) => self.notice = e.into(),
+                    }
+                }
+                #[cfg(not(feature = "local-layout"))]
+                {
+                    self.notice = "Local AI needs a build with local-layout".into();
+                }
+            }
+        }
+    }
+    fn open_url(&mut self, url: &str) {
+        match self.reader.open(url) {
+            Ok(()) => self.go(Tab::Docs),
+            Err(e) => self.notice = e.into(),
+        }
+    }
+    fn command(&mut self, line: &str) {
+        let q = line.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| q.contains(w));
+        if has(&["checklist", "tasks"]) {
+            let tasks: Vec<_> = CHECKS
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.passed && self.state.pos.os.is_none_or(|os| os == c.os))
+                .map(|(i, _)| i)
+                .collect();
+            if tasks.is_empty() {
+                self.notice = "No blockers here · A clears filters".into();
+                return;
+            }
+            self.checkpoint();
+            self.state.tasks = tasks;
+            self.go(Tab::Tasks);
+        } else if has(&["chart", "trend"]) {
+            self.checkpoint();
+            self.state.chart = !has(&["hide", "remove"]);
+            self.go(Tab::Release)
+        } else if has(&["source", "log"]) {
+            self.go(Tab::Source)
+        } else if has(&["session"]) {
+            self.go(Tab::Sessions)
+        } else if has(&["undo"]) {
+            self.undo()
+        } else {
+            let os = ["Windows", "Linux", "macOS"]
+                .into_iter()
+                .find(|os| q.contains(&os.to_lowercase()));
+            let filter = if has(&["fail", "block", "broken"]) {
+                Some(false)
+            } else if has(&["pass", "green"]) {
+                Some(true)
+            } else {
+                None
+            };
+            let tab = if has(&["compare", "platforms"]) {
+                Tab::Compare
+            } else {
+                Tab::Release
+            };
+            if tab == Tab::Release
+                && os.is_none()
+                && filter.is_none()
+                && !has(&["all", "reset", "release"])
+            {
+                self.notice = "Unknown filter · G generates a new page".into();
+                return;
+            }
+            self.checkpoint();
+            self.visit(Location {
+                tab,
+                filter,
+                os,
+                index: 0,
+            })
+        }
+    }
+    fn activate(&mut self) {
+        let i = self.state.pos.index;
+        if self.tab() == Tab::Docs {
+            if self.reader.items().is_empty() {
+                self.open_url("https://ratatui.rs/")
+            } else {
+                self.notice = self.reader.follow().err().unwrap_or("").into()
+            }
+            return;
+        }
+        if self.tab() == Tab::Page && self.state.generated.is_none() {
+            self.start(Mode::Generate);
+            return;
+        }
+        if self.ids().is_empty() {
+            return;
+        }
+        match self.tab() {
+            Tab::Tasks => {
+                self.checkpoint();
+                self.state.checked[i] = !self.state.checked[i];
+            }
+            Tab::Page => {
+                if self
+                    .state
+                    .generated
+                    .as_ref()
+                    .is_some_and(|d| d.page.rows[i].kind == Kind::Task)
+                {
+                    self.checkpoint();
+                    if let Some(d) = &mut self.state.generated {
+                        d.checked[i] = !d.checked[i]
+                    }
+                }
+            }
+            Tab::Source => {
+                self.checkpoint();
+                if !self.state.tasks.contains(&i) {
+                    self.state.tasks.push(i)
+                }
+                self.go(Tab::Tasks)
+            }
+            Tab::Sessions => self.refresh = true,
+            _ => self.go(Tab::Source),
+        }
+    }
+    fn edit_input(&mut self, s: &str) {
+        let room = 400usize.saturating_sub(self.input.chars().count());
+        self.input.extend(
+            s.chars()
+                .filter(|c| {
+                    !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+                .take(room),
+        );
+    }
+    pub(super) fn event(&mut self, event: Event) {
+        let key = match event {
+            Event::Key(k) if k.kind == KeyEventKind::Press => k.code,
+            Event::Paste(text) if self.mode.is_some() => {
+                self.edit_input(&text);
+                return;
+            }
+            Event::Mouse(mouse) if self.mode.is_none() => match mouse.kind {
+                MouseEventKind::ScrollUp => K::Up,
+                MouseEventKind::ScrollDown => K::Down,
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let Some((_, key)) = self
+                        .hits
+                        .iter()
+                        .find(|(r, _)| r.contains((mouse.column, mouse.row).into()))
+                    else {
+                        return;
+                    };
+                    match *key {
+                        Hit::Key(k) => k,
+                        Hit::Row(i) => {
+                            if !self.busy() {
+                                self.scroll = 0;
+                                if self.tab() == Tab::Docs {
+                                    let here = self.reader.index();
+                                    if i == here
+                                        && self
+                                            .reader
+                                            .items()
+                                            .get(i)
+                                            .is_some_and(|item| item.link.is_some())
+                                    {
+                                        self.activate();
+                                    } else {
+                                        self.reader.step(i as isize - here as isize);
+                                    }
+                                } else if self.state.pos.index == i {
+                                    self.activate()
+                                } else {
+                                    self.state.pos.index = i
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+        self.key(key);
+    }
+    fn key(&mut self, key: K) {
+        // Caps Lock or Shift should not change the shortcut layer.
+        let key = match key {
+            K::Char(c) if self.mode.is_none() => K::Char(c.to_ascii_lowercase()),
+            other => other,
+        };
+        if key == K::Esc && self.cancel() {
+            return;
+        }
+        if self.busy() {
+            return;
+        }
+        if let Some(mode) = self.mode {
+            match key {
+                K::Char(c) => self.edit_input(&c.to_string()),
+                K::Backspace => {
+                    self.input.pop();
+                }
+                K::Enter => {
+                    self.mode = None;
+                    self.notice.clear();
+                    let line = std::mem::take(&mut self.input);
+                    if !line.trim().is_empty() {
+                        self.submit(mode, line.trim())
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.notice.clear();
+        if key == K::Char('>') {
+            self.scroll = self.scroll.saturating_add(2);
+            return;
+        }
+        if key == K::Char('<') {
+            self.scroll = self.scroll.saturating_sub(2);
+            return;
+        }
+        self.scroll = 0;
+        match key {
+            K::Esc | K::F(2) | K::Char('q') => self.open = false,
+            K::Char(c @ '1'..='8') => self.go(TABS[c as usize - '1' as usize].0),
+            K::Char('?') => self.go(Tab::Help),
+            K::Tab => self.go(TABS[(self.tab().index() + 1) % TABS.len()].0),
+            K::BackTab => self.go(TABS[(self.tab().index() + TABS.len() - 1) % TABS.len()].0),
+            K::Left => self.history(false),
+            K::Right => self.history(true),
+            K::Up | K::Char('k') => self.step(-1),
+            K::Down | K::Char('j') => self.step(1),
+            K::PageUp => self.step(-6),
+            K::PageDown => self.step(6),
+            K::Enter | K::Char(' ') => self.activate(),
+            K::Char('/') => self.start(Mode::Ask),
+            K::Char('o') => self.start(Mode::Address),
+            K::Char('i') => self.import = true,
+            K::Char('e')
+                if self.tab() == Tab::Page
+                    && self.state.generated.as_ref().is_some_and(|d| d.imported) =>
+            {
+                self.notice = "Revise in chat, then press I to import again".into()
+            }
+            K::Char('g' | '+') => self.start(Mode::Generate),
+            K::Char('e') if self.tab() == Tab::Page && self.state.generated.is_some() => {
+                self.start(Mode::Edit)
+            }
+            K::Char('u') => self.undo(),
+            K::Char('r') if self.tab() == Tab::Sessions => self.refresh = true,
+            K::Char('d') if self.tab() == Tab::Docs => {
+                self.open_url("https://docs.opencoven.ai/docs")
+            }
+            K::Home if self.tab() == Tab::Docs => self.reader.step(-350),
+            K::End if self.tab() == Tab::Docs => self.reader.step(350),
+            K::Char(c @ ('l' | 'n')) if self.tab() == Tab::Docs => {
+                let items = self.reader.items();
+                let here = self.reader.index();
+                if let Some(id) = (1..=items.len())
+                    .map(|offset| (here + offset) % items.len())
+                    .find(|&i| {
+                        if c == 'l' {
+                            items[i].link.is_some()
+                        } else {
+                            matches!(
+                                items[i].kind,
+                                coven_workspace::reader::BlockKind::Heading(_)
+                            )
+                        }
+                    })
+                {
+                    self.reader.step(id as isize - here as isize);
+                } else {
+                    self.notice = if c == 'l' {
+                        "No eligible links"
+                    } else {
+                        "No headings"
+                    }
+                    .into();
+                }
+            }
+            K::Char('f') if self.tab() == Tab::Docs => self.start(Mode::Find),
+            K::Char('p') if self.tab() == Tab::Docs => {
+                self.notice = self
+                    .reader
+                    .pin()
+                    .err()
+                    .unwrap_or("Pinned · B to browse")
+                    .into()
+            }
+            K::Char('b') if self.tab() == Tab::Docs => {
+                self.notice = self
+                    .reader
+                    .browse()
+                    .err()
+                    .unwrap_or("↑↓ pins · B return")
+                    .into()
+            }
+            K::Char('[') if self.tab() == Tab::Docs => self.reader.history(-1),
+            K::Char(']') if self.tab() == Tab::Docs => self.reader.history(1),
+            K::Char('p') => {
+                remember(&mut self.marks, self.state.pos);
+                self.notice = "Bookmarked · B cycles bookmarks".into()
+            }
+            K::Char('b') => {
+                if let Some(&pos) = self.marks.last() {
+                    self.visit(pos);
+                    self.marks.rotate_right(1)
+                } else {
+                    self.notice = "P bookmarks a view".into()
+                }
+            }
+            K::Char('a') => self.command("all"),
+            K::Char('f') => self.command("show blockers"),
+            K::Char('c') => self.command("compare platforms"),
+            K::Char('t') => self.command("make a checklist"),
+            K::Char('h') => self.command(if self.state.chart {
+                "hide chart"
+            } else {
+                "show chart"
+            }),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

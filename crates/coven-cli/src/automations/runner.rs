@@ -6,12 +6,12 @@
 //! session ledger contains completion evidence.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
 };
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
@@ -94,8 +94,8 @@ fn receipt_proves_containment(
 pub(crate) fn recover_restart_containment(
     coven_home: &Path,
     conn: &Connection,
-    now: DateTime<Utc>,
-    startup_cutoff: Option<DateTime<Utc>>,
+    now: UtcTime,
+    startup_cutoff: Option<UtcTime>,
 ) -> Result<usize, String> {
     let candidates: Vec<(String, String, String, Option<String>)> = {
         let mut statement = conn
@@ -120,13 +120,12 @@ pub(crate) fn recover_restart_containment(
     let now_iso = now.millis_z();
     let mut recovered = 0;
     for (session_id, created_at, occurrence_kind, lease_owner) in candidates {
-        let created_at = DateTime::parse_from_rfc3339(&created_at)
+        let created_at = crate::timestamp::parse_rfc3339(&created_at)
             .map_err(|error| {
                 format!(
                     "automation session `{session_id}` has invalid created_at during containment recovery: {error}"
                 )
-            })?
-            .with_timezone(&Utc);
+            })?;
         // A run-now launch is the daemon's own, like a scheduled one, so a
         // previous daemon's manual launch is contained the same way (#1502).
         let previous_daemon_launch = startup_cutoff.is_some_and(|cutoff| {
@@ -192,8 +191,8 @@ pub(crate) const MANUAL_CLAIM_RESTART_REASON: &str = "daemon restarted before la
 /// Mission occurrences keep their own lifecycle.
 pub(crate) fn fail_unlaunched_manual_claims(
     conn: &Connection,
-    now: DateTime<Utc>,
-    startup_cutoff: DateTime<Utc>,
+    now: UtcTime,
+    startup_cutoff: UtcTime,
 ) -> Result<usize, String> {
     conn.execute(
         "UPDATE automation_occurrences
@@ -352,7 +351,7 @@ impl AutomationAuthorityMode<'_> {
 
 #[derive(Clone, Copy)]
 struct PersistLaunchContext<'a> {
-    not_before: DateTime<Utc>,
+    not_before: UtcTime,
     authority: AutomationAuthorityMode<'a>,
     scheduler_fence: Option<&'a super::leadership::SchedulerFence>,
 }
@@ -439,7 +438,7 @@ fn persist_launch_with_clock(
     definition: &RoutineDefinition,
     launch: &SessionLaunch,
     context: PersistLaunchContext<'_>,
-    clock: impl FnOnce() -> DateTime<Utc>,
+    clock: impl FnOnce() -> UtcTime,
 ) -> Result<PersistLaunch, String> {
     let transaction =
         rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
@@ -530,9 +529,8 @@ fn persist_launch_with_clock(
                 |row| row.get(0),
             )
             .map_err(|error| format!("failed to read retry run timeout: {error}"))?;
-        let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
-            .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
-            .with_timezone(&Utc);
+        let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
+            .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?;
         if timeout_at <= now {
             settle_waiting_retry_timeout_in(&transaction, run_id, occurrence_id, now)?;
             transaction
@@ -609,7 +607,8 @@ fn persist_launch_with_clock(
                 session_id: Some(&launch.id),
                 familiar_id: definition.familiar_id.as_deref(),
                 runtime: &definition.runtime,
-                timeout_at: now + chrono::Duration::minutes(i64::from(definition.timeout_minutes)),
+                timeout_at: now
+                    + jiff::SignedDuration::from_mins(i64::from(definition.timeout_minutes)),
             },
             now,
         )
@@ -774,7 +773,7 @@ fn publish_runtime_ownership(
     run_id: &str,
     attempt_number: u8,
     session_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> anyhow::Result<()> {
     let transaction =
@@ -893,7 +892,7 @@ fn receipt_event_id(receipt_id: &str) -> String {
 fn settle_runtime_authority_unsupported(
     conn: &Connection,
     rejected: UnsupportedAuthorityLaunch<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<ReceiptCommitOutcome, String> {
     let UnsupportedAuthorityLaunch {
         occurrence_id,
@@ -1033,7 +1032,7 @@ fn settle_runtime_authority_unsupported(
 fn settle_rejected_launch(
     conn: &Connection,
     rejected: RejectedLaunch<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<&'static str, String> {
     let RejectedLaunch {
         occurrence_id,
@@ -1238,7 +1237,7 @@ fn hold_failed_preownership_attempt_in(
     run_id: &str,
     occurrence_id: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let changed = conn.execute(
         "UPDATE automation_occurrences
@@ -1275,7 +1274,7 @@ fn dispatch_occurrence(
     definition: &RoutineDefinition,
     occurrence_id: &str,
     cwd: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RunOutcome, String> {
     // A manual run carries no owner grant of its own until
     // `occurrence.runNow.v1` (coven#857 slice 7), so a routine that declares
@@ -1286,7 +1285,7 @@ fn dispatch_occurrence(
             definition.id
         ));
     }
-    let mut clock = Utc::now;
+    let mut clock = UtcTime::now;
     let cancelled = || false;
     let mut control = DispatchControl {
         clock: &mut clock,
@@ -1329,7 +1328,7 @@ struct AttemptDispatch {
 }
 
 struct DispatchControl<'a> {
-    clock: &'a mut dyn FnMut() -> DateTime<Utc>,
+    clock: &'a mut dyn FnMut() -> UtcTime,
     cancelled: &'a dyn Fn() -> bool,
     authority: AutomationAuthorityMode<'a>,
     scheduler_fence: Option<&'a super::leadership::SchedulerFence>,
@@ -1341,7 +1340,7 @@ fn dispatch_occurrence_with_clock(
     definition: &RoutineDefinition,
     occurrence_id: &str,
     cwd: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
     control: &mut DispatchControl<'_>,
 ) -> Result<DispatchAttempt, String> {
     if definition.declares_psyche_action() {
@@ -1684,7 +1683,7 @@ fn attempt_has_authority(
 pub(super) struct RetryBackoffTiming {
     pub delay_seconds: u32,
     pub ceiling_seconds: u32,
-    pub not_before: DateTime<Utc>,
+    pub not_before: UtcTime,
 }
 
 fn retry_delay_ceiling_seconds(policy: &RoutineRetryPolicy, next_attempt_number: u8) -> u32 {
@@ -1721,14 +1720,14 @@ pub(super) fn retry_backoff_timing(
     policy: &RoutineRetryPolicy,
     run_id: &str,
     next_attempt_number: u8,
-    observed_at: DateTime<Utc>,
+    observed_at: UtcTime,
 ) -> RetryBackoffTiming {
     let ceiling_seconds = retry_delay_ceiling_seconds(policy, next_attempt_number);
     let delay_seconds = retry_delay_seconds(policy, run_id, next_attempt_number);
     RetryBackoffTiming {
         delay_seconds,
         ceiling_seconds,
-        not_before: observed_at + chrono::Duration::seconds(i64::from(delay_seconds)),
+        not_before: observed_at + jiff::SignedDuration::from_secs(i64::from(delay_seconds)),
     }
 }
 
@@ -1737,7 +1736,7 @@ fn restore_preownership_launch_for_retry(
     occurrence_id: &str,
     run_id: &str,
     session_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<(), String> {
     let transaction =
@@ -1757,7 +1756,7 @@ fn restore_preownership_launch_for_retry_in(
     occurrence_id: &str,
     run_id: &str,
     session_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let preserves_run: bool = conn
         .query_row(
@@ -1846,7 +1845,7 @@ fn restore_preownership_launch_for_retry_in(
 pub(crate) fn recover_no_process_preownership_launches(
     coven_home: &Path,
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<usize, String> {
     let transaction = conn
         .unchecked_transaction()
@@ -1914,7 +1913,7 @@ fn retry_proven_preownership_lease_expiry_in(
     occurrence_id: &str,
     run_id: &str,
     session_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let legacy_without_snapshot_or_attempts: bool = conn
         .query_row(
@@ -2193,7 +2192,7 @@ pub fn run_routine_now(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     definition: &RoutineDefinition,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RunOutcome, String> {
     if is_retry_quarantined(conn, &definition.id)
         .map_err(|error| format!("failed to inspect routine quarantine: {error:#}"))?
@@ -2243,7 +2242,7 @@ pub(crate) fn dispatch_manual_occurrence(
     runtime: &dyn SessionRuntime,
     definition: &RoutineDefinition,
     occurrence_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RunOutcome, String> {
     let cwd = definition
         .cwd
@@ -2251,7 +2250,7 @@ pub(crate) fn dispatch_manual_occurrence(
         .map(str::trim)
         .filter(|cwd| !cwd.is_empty())
         .ok_or_else(|| "routine has no cwd; add a cwd before running".to_string())?;
-    let dispatch_now = Utc::now().max(now);
+    let dispatch_now = UtcTime::now().max(now);
     match dispatch_occurrence(conn, runtime, definition, occurrence_id, cwd, dispatch_now) {
         Ok(outcome) => Ok(outcome),
         Err(error) => {
@@ -2283,7 +2282,7 @@ pub(crate) fn dispatch_mission_occurrence(
     runtime: &dyn SessionRuntime,
     definition: &RoutineDefinition,
     occurrence_id: &str,
-    clock: &mut dyn FnMut() -> DateTime<Utc>,
+    clock: &mut dyn FnMut() -> UtcTime,
 ) -> Result<RunOutcome, String> {
     let error = match dispatch_mission_attempt(conn, runtime, definition, occurrence_id, clock) {
         Ok(outcome) => return Ok(outcome),
@@ -2307,7 +2306,7 @@ fn dispatch_mission_attempt(
     runtime: &dyn SessionRuntime,
     definition: &RoutineDefinition,
     occurrence_id: &str,
-    clock: &mut dyn FnMut() -> DateTime<Utc>,
+    clock: &mut dyn FnMut() -> UtcTime,
 ) -> Result<RunOutcome, String> {
     let cwd = definition
         .cwd
@@ -2377,17 +2376,17 @@ pub struct DispatchReport {
 fn dispatch_claimed_occurrences(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<DispatchReport, String> {
-    dispatch_claimed_occurrences_with_clock(conn, runtime, now, Utc::now)
+    dispatch_claimed_occurrences_with_clock(conn, runtime, now, UtcTime::now)
 }
 
 #[cfg(test)]
 pub(crate) fn dispatch_claimed_occurrences_with_clock(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
-    clock: impl FnMut() -> DateTime<Utc>,
+    now: UtcTime,
+    clock: impl FnMut() -> UtcTime,
 ) -> Result<DispatchReport, String> {
     dispatch_claimed_occurrences_with_clock_and_cancel(conn, runtime, now, clock, || false)
 }
@@ -2395,8 +2394,8 @@ pub(crate) fn dispatch_claimed_occurrences_with_clock(
 pub(crate) fn dispatch_claimed_occurrences_with_clock_and_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
-    clock: impl FnMut() -> DateTime<Utc>,
+    now: UtcTime,
+    clock: impl FnMut() -> UtcTime,
     cancelled: impl Fn() -> bool,
 ) -> Result<DispatchReport, String> {
     dispatch_claimed_occurrences_inner(conn, runtime, now, clock, cancelled, None)
@@ -2405,8 +2404,8 @@ pub(crate) fn dispatch_claimed_occurrences_with_clock_and_cancel(
 pub(crate) fn dispatch_claimed_occurrences_with_clock_and_cancel_and_scheduler(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
-    clock: impl FnMut() -> DateTime<Utc>,
+    now: UtcTime,
+    clock: impl FnMut() -> UtcTime,
     cancelled: impl Fn() -> bool,
     fence: &super::leadership::SchedulerFence,
 ) -> Result<DispatchReport, String> {
@@ -2422,8 +2421,8 @@ pub(crate) fn dispatch_claimed_occurrences_with_clock_and_cancel_and_scheduler(
 fn dispatch_claimed_occurrences_inner(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
-    mut clock: impl FnMut() -> DateTime<Utc>,
+    now: UtcTime,
+    mut clock: impl FnMut() -> UtcTime,
     cancelled: impl Fn() -> bool,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<DispatchReport, String> {
@@ -2754,7 +2753,7 @@ fn settle_dispatch_occurrence(
     conn: &Connection,
     occurrence_id: &str,
     failure_reason: Option<&str>,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<bool, String> {
     let Some(fence) = scheduler_fence else {
@@ -2800,14 +2799,14 @@ fn require_current_scheduler_fence(
 
 pub(crate) fn restore_unlaunched_daemon_claims_for_retry(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<usize, String> {
     restore_unlaunched_daemon_claims_for_retry_inner(conn, now, None)
 }
 
 fn restore_unlaunched_daemon_claims_for_retry_inner(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<usize, String> {
     let restored = conn
@@ -2882,7 +2881,7 @@ pub struct SettlementReport {
 pub fn recover_abandoned_launches(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Vec<String>, String> {
     let now_iso = now.millis_z();
     let candidates: Vec<(String, String)> = {
@@ -2973,7 +2972,7 @@ pub fn recover_abandoned_launches(
 fn expired_waiting_retry_run(
     conn: &Connection,
     occurrence_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<String>, String> {
     let candidate = conn
         .query_row(
@@ -2993,9 +2992,8 @@ fn expired_waiting_retry_run(
     let Some((run_id, timeout_at)) = candidate else {
         return Ok(None);
     };
-    let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
-        .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
-        .with_timezone(&Utc);
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
+        .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?;
     Ok((timeout_at <= now).then_some(run_id))
 }
 
@@ -3003,7 +3001,7 @@ fn settle_waiting_retry_timeout(
     conn: &Connection,
     run_id: &str,
     occurrence_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<(), String> {
     let transaction =
@@ -3022,7 +3020,7 @@ pub(super) fn settle_waiting_retry_timeout_in(
     conn: &Connection,
     run_id: &str,
     occurrence_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let now_iso = now.millis_z();
     let reason = "automation retry wait exceeded run timeout";
@@ -3083,7 +3081,7 @@ pub(super) fn settle_waiting_retry_timeout_in(
 pub fn enforce_run_timeouts(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Vec<String>, String> {
     enforce_run_timeouts_with_observer(conn, runtime, now, |_| {})
 }
@@ -3091,7 +3089,7 @@ pub fn enforce_run_timeouts(
 pub(crate) fn enforce_run_timeouts_with_observer(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
     mut observe_candidate: impl FnMut(&str),
 ) -> Result<Vec<String>, String> {
     let waiting_candidates: Vec<(String, String)> = {
@@ -3119,9 +3117,8 @@ pub(crate) fn enforce_run_timeouts_with_observer(
         for row in mapped {
             let (run_id, occurrence_id, timeout_at) =
                 row.map_err(|error| format!("failed to read retry timeout row: {error}"))?;
-            let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
-                .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
-                .with_timezone(&Utc);
+            let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
+                .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?;
             if timeout_at <= now {
                 candidates.push((run_id, occurrence_id));
             }
@@ -3165,9 +3162,8 @@ pub(crate) fn enforce_run_timeouts_with_observer(
         for row in mapped {
             let (run_id, session_id, timeout_at, automation_id) =
                 row.map_err(|error| format!("failed to read automation timeout row: {error}"))?;
-            let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
-                .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
-                .with_timezone(&Utc);
+            let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
+                .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?;
             if timeout_at <= now {
                 candidates.push((run_id, session_id, automation_id));
             }
@@ -3191,7 +3187,7 @@ pub(crate) fn enforce_run_timeout(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     run_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<String>, String> {
     let candidate = conn
         .query_row(
@@ -3225,9 +3221,8 @@ pub(crate) fn enforce_run_timeout(
     let Some((session_id, timeout_at, automation_id)) = candidate else {
         return Ok(None);
     };
-    let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
-        .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?
-        .with_timezone(&Utc);
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
+        .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))?;
     if timeout_at > now {
         return Ok(None);
     }
@@ -3240,7 +3235,7 @@ fn enforce_timeout_candidate(
     run_id: &str,
     session_id: &str,
     automation_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<String>, String> {
     match claim_stop_fence(conn, run_id, session_id, "timeout", None, None, now)? {
         StopFenceClaim::Acquired => {}
@@ -3298,7 +3293,7 @@ pub(crate) enum StopFenceClaim {
 /// Retains the exact stored spelling for the stop claim's guarded update.
 struct StopFenceLease {
     stored: String,
-    expires_at: DateTime<Utc>,
+    expires_at: UtcTime,
 }
 
 /// Parse raw SQLite text before any UTF-8 conversion can fail the row read.
@@ -3314,10 +3309,10 @@ fn parse_stop_fence_lease(
     let lease = std::str::from_utf8(lease).map_err(|_| {
         format!("run `{run_id}` has an unreadable stop lease: execution_expires_at is not UTF-8")
     })?;
-    DateTime::parse_from_rfc3339(lease)
+    crate::timestamp::parse_rfc3339(lease)
         .map(|expires_at| StopFenceLease {
             stored: lease.to_owned(),
-            expires_at: expires_at.with_timezone(&Utc),
+            expires_at,
         })
         .map_err(|error| format!("run `{run_id}` has an unreadable stop lease: {error}"))
 }
@@ -3329,12 +3324,12 @@ pub(crate) fn claim_stop_fence(
     owner: &str,
     operation_key: Option<&str>,
     cancellation_execution_expires_at: Option<&str>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<StopFenceClaim, String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin automation stop reservation: {error}"))?;
     let acquired_at = now.millis_z();
-    let execution_expires_at = (now + chrono::Duration::seconds(30)).millis_z();
+    let execution_expires_at = (now + jiff::SignedDuration::from_secs(30)).millis_z();
     let inserted = transaction
         .execute(
             "INSERT INTO automation_stop_fences (
@@ -3500,7 +3495,7 @@ pub(crate) fn settle_confirmed_stop(
     run_id: &str,
     session_id: &str,
     disposition: ConfirmedStop,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<ConfirmedStopSettlement, String> {
     let (session_status, aggregate_state, attempt_state, failure_class, state_reason, exit_code) =
         match disposition {
@@ -3788,7 +3783,7 @@ pub(crate) fn mark_unconfirmed_stop_for_recovery(
     conn: &Connection,
     run_id: &str,
     state_reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     mark_unconfirmed_stop(conn, run_id, None, state_reason, now)
 }
@@ -3800,7 +3795,7 @@ pub(crate) fn mark_unconfirmed_attempt_stop_for_recovery(
     run_id: &str,
     attempt_id: &str,
     state_reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     mark_unconfirmed_stop(conn, run_id, Some(attempt_id), state_reason, now)
 }
@@ -3810,7 +3805,7 @@ fn mark_unconfirmed_stop(
     run_id: &str,
     attempt_id: Option<&str>,
     state_reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin ambiguous stop settlement: {error}"))?;
@@ -3832,7 +3827,7 @@ fn deadline_rule_reaches(
     fenced_session: &str,
     timeout_at: Option<&str>,
 ) -> Result<bool, String> {
-    if !timeout_at.is_some_and(|timeout_at| DateTime::parse_from_rfc3339(timeout_at).is_ok()) {
+    if !timeout_at.is_some_and(|timeout_at| crate::timestamp::parse_rfc3339(timeout_at).is_ok()) {
         return Ok(false);
     }
     conn.query_row(
@@ -3864,7 +3859,7 @@ fn mark_unconfirmed_stop_for_recovery_in(
     run_id: &str,
     attempt_id: Option<&str>,
     state_reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let now_iso = now.millis_z();
     let attempt_changed = conn
@@ -3961,7 +3956,7 @@ pub(crate) fn mark_terminal_stop_for_recovery(
     run_id: &str,
     session_id: &str,
     state_reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let transaction = conn
         .unchecked_transaction()
@@ -4034,7 +4029,7 @@ pub(crate) fn mark_terminal_stop_for_recovery(
 
 pub fn mark_active_attempts_for_restart_reconciliation(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<usize, String> {
     let transaction = conn
         .unchecked_transaction()
@@ -4094,10 +4089,7 @@ pub fn mark_active_attempts_for_restart_reconciliation(
 /// ledger. Base-v1 runs retain their legacy exit-based settlement. Runtime
 /// Authority runs remain unresolved until a later adapter consumes verified
 /// terminal runtime evidence.
-pub fn settle_finished_runs(
-    conn: &Connection,
-    now: DateTime<Utc>,
-) -> Result<SettlementReport, String> {
+pub fn settle_finished_runs(conn: &Connection, now: UtcTime) -> Result<SettlementReport, String> {
     // Runtime Authority runs settle from terminal evidence the terminal
     // observer signed, through the trusted adapter. Its keys are read only
     // when such a run is waiting, so a bad key record never stops ordinary
@@ -4139,7 +4131,7 @@ pub fn settle_finished_runs(
 /// opens because the trusted adapter only loads keys.
 fn prepare_runtime_authority(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::path::PathBuf, String> {
     let home = super::authority_keys::store_home(conn)
         .ok_or_else(|| "Runtime Authority needs the daemon's COVEN_HOME".to_string())?;
@@ -4167,7 +4159,7 @@ pub(crate) fn set_after_settlement_snapshot_test_hook(hook: Box<dyn FnOnce()>) {
 
 pub(crate) fn settle_finished_runs_with(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     runtime_authority: Option<RuntimeAuthoritySettlement<'_>>,
 ) -> Result<SettlementReport, String> {
     type RunningRow = (
@@ -4464,8 +4456,7 @@ pub(crate) fn settle_finished_runs_with(
         let deadline = timeout_at
             .as_deref()
             .map(|timeout_at| {
-                DateTime::parse_from_rfc3339(timeout_at)
-                    .map(|timeout_at| timeout_at.with_timezone(&Utc))
+                crate::timestamp::parse_rfc3339(timeout_at)
                     .map_err(|error| format!("run `{run_id}` has invalid timeout_at: {error}"))
             })
             .transpose()?;
@@ -4512,10 +4503,10 @@ pub(crate) fn settle_finished_runs_with(
                 && match (timeout_at.as_deref(), terminal_at.as_deref()) {
                     (Some(timeout_at), Some(terminal_at)) => {
                         let timeout_at =
-                            DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
+                            crate::timestamp::parse_rfc3339(timeout_at).map_err(|error| {
                                 format!("run `{run_id}` has invalid timeout_at: {error}")
                             })?;
-                        let terminal_at = DateTime::parse_from_rfc3339(terminal_at).map_err(|error| {
+                        let terminal_at = crate::timestamp::parse_rfc3339(terminal_at).map_err(|error| {
                     format!("session for run `{run_id}` has invalid terminal timestamp: {error}")
                 })?;
                         terminal_at >= timeout_at
@@ -4583,11 +4574,9 @@ pub(crate) fn settle_finished_runs_with(
             let settled_at = attempt_settled_at.as_deref().ok_or_else(|| {
                 format!("ambiguous attempt for run `{run_id}` has no settlement timestamp")
             })?;
-            DateTime::parse_from_rfc3339(settled_at)
-                .map_err(|error| {
-                    format!("ambiguous attempt for run `{run_id}` has invalid settled_at: {error}")
-                })?
-                .with_timezone(&Utc)
+            crate::timestamp::parse_rfc3339(settled_at).map_err(|error| {
+                format!("ambiguous attempt for run `{run_id}` has invalid settled_at: {error}")
+            })?
         } else {
             now
         };
@@ -4737,7 +4726,7 @@ fn consume_runtime_terminal_evidence(
     occurrence_state: Option<&str>,
     exit_code: Option<i64>,
     settlement: RuntimeAuthoritySettlement<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<EvidenceConsumption, String> {
     let occurrence_id = occurrence_id
         .ok_or_else(|| format!("running automation run `{run_id}` has no occurrence"))?;
@@ -4952,7 +4941,7 @@ fn settle_from_runtime_terminal_evidence(
     conn: &Connection,
     settled: TerminalEvidenceSettlement<'_>,
     authority: &dyn AutomationDispatchAuthority,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let TerminalEvidenceSettlement {
         run_id,
@@ -5095,7 +5084,7 @@ fn hold_runtime_authority_terminal_settlement(
     run_id: &str,
     occurrence_id: Option<&str>,
     reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let occurrence_id = occurrence_id
         .ok_or_else(|| format!("running automation run `{run_id}` has no occurrence"))?;
@@ -5119,7 +5108,7 @@ fn hold_runtime_authority_terminal_settlement_in(
     run_id: &str,
     occurrence_id: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let now_iso = now.millis_z();
     conn.execute(
@@ -5308,7 +5297,6 @@ mod tests {
     use crate::automations::runtime_terminal_evidence::store_runtime_terminal_evidence;
     use crate::automations::store::insert_definition;
     use crate::store::initialize_store;
-    use chrono::TimeZone;
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
     use std::collections::BTreeSet;
@@ -6608,7 +6596,7 @@ mod tests {
         routine: &RoutineDefinition,
         occurrence_id: &str,
         run_id: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
         authority: &dyn AutomationDispatchAuthority,
         scheduler_fence: Option<&super::super::leadership::SchedulerFence>,
     ) -> (SessionLaunch, AttemptDispatch) {
@@ -6720,12 +6708,15 @@ mod tests {
         let mut routine = definition("stale-scheduler-dispatch");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 9, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
+            rusqlite::params![
+                routine.id,
+                (now - jiff::SignedDuration::from_hours(24)).millis_z()
+            ],
         )
         .unwrap();
         let first = super::super::leadership::SchedulerLeadership::acquire(temp.path(), &conn, now)
@@ -6736,15 +6727,15 @@ mod tests {
         let _second = super::super::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
 
         let error = dispatch_claimed_occurrences_with_clock_and_cancel_and_scheduler(
             &conn,
             &crate::api::NoopSessionRuntime,
-            now + chrono::Duration::seconds(1),
-            || now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
+            || now + jiff::SignedDuration::from_secs(1),
             || false,
             &stale_fence,
         )
@@ -6763,12 +6754,15 @@ mod tests {
         let mut routine = definition("stale-scheduler-publication");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 9, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
+            rusqlite::params![
+                routine.id,
+                (now - jiff::SignedDuration::from_hours(24)).millis_z()
+            ],
         )
         .unwrap();
         let leadership =
@@ -6816,12 +6810,15 @@ mod tests {
         let mut routine = definition("stale-scheduler-settlement");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 9, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
+            rusqlite::params![
+                routine.id,
+                (now - jiff::SignedDuration::from_hours(24)).millis_z()
+            ],
         )
         .unwrap();
         let leadership =
@@ -6869,12 +6866,15 @@ mod tests {
         let mut routine = definition("atomic-stale-settlement");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 9, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
-            rusqlite::params![routine.id, (now - chrono::Duration::days(1)).millis_z()],
+            rusqlite::params![
+                routine.id,
+                (now - jiff::SignedDuration::from_hours(24)).millis_z()
+            ],
         )
         .unwrap();
         let leadership =
@@ -6962,15 +6962,13 @@ mod tests {
         );
     }
 
-    fn persisted_timeout_at(conn: &Connection, automation_id: &str) -> DateTime<Utc> {
+    fn persisted_timeout_at(conn: &Connection, automation_id: &str) -> UtcTime {
         let timeout_at = super::super::runs::list_runs(conn, automation_id, 1)
             .unwrap()
             .remove(0)
             .timeout_at
             .expect("running automation has a timeout");
-        DateTime::parse_from_rfc3339(&timeout_at)
-            .unwrap()
-            .with_timezone(&Utc)
+        crate::timestamp::parse_rfc3339(&timeout_at).unwrap()
     }
 
     fn persist_launch_at(
@@ -6979,7 +6977,7 @@ mod tests {
         occurrence_id: &str,
         definition: &RoutineDefinition,
         launch: &SessionLaunch,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(), String> {
         persist_launch_with_clock(
             conn,
@@ -7002,7 +7000,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily-notes");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-20260903";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now,)
@@ -7053,7 +7051,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("daily-notes");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-unaware-runtime";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now,)
@@ -7178,7 +7176,7 @@ mod tests {
             Some(receipt_event_sequence(&conn, &outcome.run_id))
         );
         assert_eq!(
-            settle_finished_runs(&conn, now + chrono::Duration::seconds(1)).unwrap(),
+            settle_finished_runs(&conn, now + jiff::SignedDuration::from_secs(1)).unwrap(),
             SettlementReport::default()
         );
         drop(conn);
@@ -7240,7 +7238,7 @@ mod tests {
             rusqlite::params![routine.id, document_digest],
         )
         .unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-rich-digest";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now)
@@ -7308,7 +7306,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("terminal-producer-refusal");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.terminal-producer-refusal";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now)
@@ -7363,7 +7361,7 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition("non-terminal-authority-error");
             insert_definition(&conn, &routine).unwrap();
-            let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+            let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
             let occurrence_id = "occurrence.non-terminal-authority-error";
             assert!(insert_claimed_occurrence(
                 &conn,
@@ -7415,7 +7413,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("terminal-verifier-refusal");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.terminal-verifier-refusal";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now)
@@ -7468,7 +7466,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("terminal-sidecar-failure");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.terminal-sidecar-failure";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now)
@@ -7520,7 +7518,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("stale-terminal-authority");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let leadership =
             super::super::leadership::SchedulerLeadership::acquire(temp.path(), &conn, now)
                 .unwrap();
@@ -7577,7 +7575,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("no-launch-event-sequence");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.no-launch-event-sequence";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now)
@@ -7674,7 +7672,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("no-launch-replay");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.no-launch-replay";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now)
@@ -7709,7 +7707,7 @@ mod tests {
             settle_runtime_authority_unsupported(
                 &conn,
                 rejected(),
-                now + chrono::Duration::seconds(30),
+                now + jiff::SignedDuration::from_secs(30),
             )
             .unwrap(),
             ReceiptCommitOutcome::Replayed
@@ -7737,7 +7735,7 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition("daily-notes");
             insert_definition(&conn, &routine).unwrap();
-            let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+            let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
             let occurrence_id = "occurrence.daily-notes-refused";
             assert!(insert_claimed_occurrence(
                 &conn,
@@ -7795,7 +7793,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily-notes");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-immutable";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now,)
@@ -7854,7 +7852,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("daily-notes");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-no-process";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now,)
@@ -7918,7 +7916,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily-notes");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-shutdown";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now,)
@@ -7982,7 +7980,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::TransientDispatch]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.daily-notes-shutdown-retry";
         assert!(
             insert_claimed_occurrence(&conn, occurrence_id, &routine.id, "daemon", 60, now,)
@@ -8042,7 +8040,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("crashed-preownership");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "crashed-occurrence",
@@ -8107,7 +8105,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("legacy-preownership");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "legacy-occurrence",
@@ -8182,7 +8180,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::LeaseExpired]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "lease-occurrence",
@@ -8219,7 +8217,7 @@ mod tests {
             recover_no_process_preownership_launches(
                 temp.path(),
                 &conn,
-                now + chrono::Duration::minutes(61)
+                now + jiff::SignedDuration::from_mins(61)
             )
             .unwrap(),
             1
@@ -8267,7 +8265,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("unlaunched-claim");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "unlaunched-occurrence",
@@ -8303,16 +8301,16 @@ mod tests {
         let mut routine = definition("new-daemon-launch");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let startup_cutoff = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap()
-            + chrono::Duration::microseconds(400);
-        let launched_at = startup_cutoff + chrono::Duration::microseconds(100);
+        let startup_cutoff = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap()
+            + jiff::SignedDuration::from_micros(400);
+        let launched_at = startup_cutoff + jiff::SignedDuration::from_micros(100);
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
             rusqlite::params![
                 routine.id,
-                (launched_at - chrono::Duration::days(1)).millis_z()
+                (launched_at - jiff::SignedDuration::from_hours(24)).millis_z()
             ],
         )
         .unwrap();
@@ -8332,7 +8330,7 @@ mod tests {
         let recovered = recover_restart_containment(
             temp.path(),
             &conn,
-            launched_at + chrono::Duration::seconds(1),
+            launched_at + jiff::SignedDuration::from_secs(1),
             Some(startup_cutoff),
         )
         .unwrap();
@@ -8352,7 +8350,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("manual-daemon-owner");
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "manual-daemon-occurrence",
@@ -8376,8 +8374,8 @@ mod tests {
         let recovered = recover_restart_containment(
             temp.path(),
             &conn,
-            launched_at + chrono::Duration::seconds(2),
-            Some(launched_at + chrono::Duration::seconds(1)),
+            launched_at + jiff::SignedDuration::from_secs(2),
+            Some(launched_at + jiff::SignedDuration::from_secs(1)),
         )
         .unwrap();
 
@@ -8396,7 +8394,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("previous-run-now-launch");
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "previous-run-now-occurrence",
@@ -8422,8 +8420,8 @@ mod tests {
             recover_restart_containment(
                 temp.path(),
                 &conn,
-                launched_at + chrono::Duration::seconds(2),
-                Some(launched_at - chrono::Duration::seconds(1)),
+                launched_at + jiff::SignedDuration::from_secs(2),
+                Some(launched_at - jiff::SignedDuration::from_secs(1)),
             )
             .unwrap(),
             0
@@ -8433,8 +8431,8 @@ mod tests {
             recover_restart_containment(
                 temp.path(),
                 &conn,
-                launched_at + chrono::Duration::seconds(2),
-                Some(launched_at + chrono::Duration::seconds(1)),
+                launched_at + jiff::SignedDuration::from_secs(2),
+                Some(launched_at + jiff::SignedDuration::from_secs(1)),
             )
             .unwrap(),
             1
@@ -8451,15 +8449,15 @@ mod tests {
     #[test]
     fn startup_fails_only_the_previous_daemons_unlaunched_run_now_claims() {
         let (_temp, conn) = temp_store();
-        let claimed_at = Utc::now();
-        let cutoff = claimed_at + chrono::Duration::seconds(1);
+        let claimed_at = UtcTime::now();
+        let cutoff = claimed_at + jiff::SignedDuration::from_secs(1);
         let mut claims = Vec::new();
         for name in ["unlaunched", "launched", "after-cutoff", "daemon-owned"] {
             let routine = definition(&format!("run-now-{name}"));
             insert_definition(&conn, &routine).unwrap();
             let occurrence = format!("occ-{name}");
             let (owner, at) = match name {
-                "after-cutoff" => ("manual", cutoff + chrono::Duration::seconds(1)),
+                "after-cutoff" => ("manual", cutoff + jiff::SignedDuration::from_secs(1)),
                 "daemon-owned" => ("daemon", claimed_at),
                 _ => ("manual", claimed_at),
             };
@@ -8475,7 +8473,7 @@ mod tests {
             claims.push(occurrence);
         }
 
-        let later = cutoff + chrono::Duration::seconds(5);
+        let later = cutoff + jiff::SignedDuration::from_secs(5);
         assert_eq!(
             fail_unlaunched_manual_claims(&conn, later, cutoff).unwrap(),
             1
@@ -8512,14 +8510,14 @@ mod tests {
         let mut routine = definition("previous-scheduled-launch");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc.with_ymd_and_hms(2026, 9, 3, 10, 0, 0).unwrap();
+        let launched_at = UtcTime::from_ymd_hms(2026, 9, 3, 10, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?2, updated_at = ?2
              WHERE id = ?1",
             rusqlite::params![
                 routine.id,
-                (launched_at - chrono::Duration::days(1)).millis_z()
+                (launched_at - jiff::SignedDuration::from_hours(24)).millis_z()
             ],
         )
         .unwrap();
@@ -8539,8 +8537,8 @@ mod tests {
         let recovered = recover_restart_containment(
             temp.path(),
             &conn,
-            launched_at + chrono::Duration::seconds(2),
-            Some(launched_at + chrono::Duration::seconds(1)),
+            launched_at + jiff::SignedDuration::from_secs(2),
+            Some(launched_at + jiff::SignedDuration::from_secs(1)),
         )
         .unwrap();
 
@@ -8564,7 +8562,7 @@ mod tests {
     fn accepted_launch_keeps_occurrence_and_run_running() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let runtime = BaseV1CapabilityProbeRuntime {
             capability_queries: Cell::new(0),
             launches: Cell::new(0),
@@ -8635,10 +8633,10 @@ mod tests {
         conn: &Connection,
         definition: &RoutineDefinition,
         output: &str,
-        work: impl FnOnce(DateTime<Utc>),
-    ) -> (DateTime<Utc>, DateTime<Utc>) {
+        work: impl FnOnce(UtcTime),
+    ) -> (UtcTime, UtcTime) {
         insert_definition(conn, definition).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             conn,
             &crate::api::NoopSessionRuntime,
@@ -8660,7 +8658,7 @@ mod tests {
             },
         )
         .unwrap();
-        let finished_at = launched_at + chrono::Duration::seconds(5);
+        let finished_at = launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             conn,
             &session_id,
@@ -8677,11 +8675,11 @@ mod tests {
     fn settle_through_deadline(
         conn: &Connection,
         automation_id: &str,
-        launched_at: DateTime<Utc>,
-        finished_at: DateTime<Utc>,
+        launched_at: UtcTime,
+        finished_at: UtcTime,
     ) -> (String, Vec<String>) {
         settle_finished_runs(conn, finished_at).unwrap();
-        settle_finished_runs(conn, launched_at + chrono::Duration::minutes(31)).unwrap();
+        settle_finished_runs(conn, launched_at + jiff::SignedDuration::from_mins(31)).unwrap();
         let runs = super::super::runs::list_runs(conn, automation_id, 10).unwrap();
         assert_eq!(runs.len(), 1);
         let mut reasons: Vec<String> = conn
@@ -8703,8 +8701,8 @@ mod tests {
         (runs[0].status.clone(), reasons)
     }
 
-    fn today_file(cwd: &std::path::Path, launched_at: DateTime<Utc>) -> std::path::PathBuf {
-        cwd.join(format!("{}.md", launched_at.format("%Y-%m-%d")))
+    fn today_file(cwd: &std::path::Path, launched_at: UtcTime) -> std::path::PathBuf {
+        cwd.join(format!("{}.md", launched_at.secs_z()[..10].to_owned()))
     }
 
     #[test]
@@ -8835,7 +8833,7 @@ mod tests {
     fn completed_session_evidence_settles_run_successfully() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -8844,7 +8842,7 @@ mod tests {
         )
         .unwrap();
         let session_id = outcome.session_id.as_deref().unwrap();
-        let finished_at = launched_at + chrono::Duration::seconds(5);
+        let finished_at = launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -8878,7 +8876,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("authority-terminal-hold");
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let launched_at = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.authority-terminal-hold";
         assert!(insert_claimed_occurrence(
             &conn,
@@ -8927,7 +8925,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let terminal_at = launched_at + chrono::Duration::seconds(5);
+        let terminal_at = launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -8987,14 +8985,15 @@ mod tests {
         assert_eq!(receipt_artifact_counts(&conn, &outcome.run_id), (0, 0, 0));
 
         assert_eq!(
-            settle_finished_runs(&conn, terminal_at + chrono::Duration::seconds(1)).unwrap(),
+            settle_finished_runs(&conn, terminal_at + jiff::SignedDuration::from_secs(1)).unwrap(),
             SettlementReport::default()
         );
         drop(conn);
         let reopened = crate::store::open_initialized_store(&temp.path().join("store.sqlite"))
             .expect("reopened store");
         assert_eq!(
-            settle_finished_runs(&reopened, terminal_at + chrono::Duration::seconds(2)).unwrap(),
+            settle_finished_runs(&reopened, terminal_at + jiff::SignedDuration::from_secs(2))
+                .unwrap(),
             SettlementReport::default()
         );
         let reopened_state: (String, String, String, Option<String>, Option<String>) = reopened
@@ -9031,14 +9030,14 @@ mod tests {
     struct LaunchedAuthorityRun {
         run_id: String,
         session_id: String,
-        launched_at: DateTime<Utc>,
+        launched_at: UtcTime,
     }
 
     /// A Runtime Authority run launched through dispatch, still running.
     fn launched_authority_run(conn: &Connection, name: &str) -> LaunchedAuthorityRun {
         let routine = definition(name);
         insert_definition(conn, &routine).unwrap();
-        let launched_at = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let launched_at = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = format!("occurrence.{name}");
         assert!(insert_claimed_occurrence(
             conn,
@@ -9078,8 +9077,8 @@ mod tests {
     }
 
     /// Ends the run's session and returns when.
-    fn end_authority_session(conn: &Connection, run: &LaunchedAuthorityRun) -> DateTime<Utc> {
-        let terminal_at = run.launched_at + chrono::Duration::seconds(5);
+    fn end_authority_session(conn: &Connection, run: &LaunchedAuthorityRun) -> UtcTime {
+        let terminal_at = run.launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             conn,
             &run.session_id,
@@ -9289,7 +9288,7 @@ mod tests {
                     binding: &binding,
                 },
                 &VectorAuthority,
-                terminal_at + chrono::Duration::seconds(1),
+                terminal_at + jiff::SignedDuration::from_secs(1),
             );
             assert_eq!(loser, Ok(false), "{disposition}");
             assert_eq!(read_receipt(&conn, &receipt_id).unwrap().unwrap(), receipt);
@@ -9467,7 +9466,7 @@ mod tests {
         );
 
         store_evidence(&conn, &run, |_| {});
-        let later = terminal_at + chrono::Duration::seconds(30);
+        let later = terminal_at + jiff::SignedDuration::from_secs(30);
         assert_eq!(
             settle_finished_runs_with(&conn, later, Some(VECTOR_SETTLEMENT)).unwrap(),
             SettlementReport::default()
@@ -9534,7 +9533,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("authority-stored-evidence-hold");
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+        let launched_at = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
         let occurrence_id = "occurrence.authority-stored-evidence-hold";
         assert!(insert_claimed_occurrence(
             &conn,
@@ -9569,7 +9568,7 @@ mod tests {
         let session_id = outcome.session_id.as_deref().unwrap();
         let evidence = runtime_terminal_evidence(&conn, &outcome.run_id, session_id);
         store_runtime_terminal_evidence(&conn, &evidence, &VectorAuthority).unwrap();
-        let terminal_at = launched_at + chrono::Duration::seconds(5);
+        let terminal_at = launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -9622,7 +9621,7 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition(name);
             insert_definition(&conn, &routine).unwrap();
-            let launched_at = Utc.with_ymd_and_hms(2026, 9, 3, 12, 0, 0).unwrap();
+            let launched_at = UtcTime::from_ymd_hms(2026, 9, 3, 12, 0, 0).unwrap();
             let occurrence_id = format!("occurrence.{name}");
             assert!(insert_claimed_occurrence(
                 &conn,
@@ -9662,7 +9661,7 @@ mod tests {
                     &outcome.run_id,
                     session_id,
                     disposition,
-                    launched_at + chrono::Duration::seconds(5),
+                    launched_at + jiff::SignedDuration::from_secs(5),
                 )
                 .unwrap(),
                 ConfirmedStopSettlement::RecoveryRequired
@@ -9717,7 +9716,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily");
         insert_definition(&conn, &routine).unwrap();
-        let claimed_at = Utc::now() - chrono::Duration::hours(2);
+        let claimed_at = UtcTime::now() - jiff::SignedDuration::from_hours(2);
         assert!(insert_claimed_occurrence(
             &conn,
             "expired-claim",
@@ -9729,7 +9728,7 @@ mod tests {
         .unwrap());
 
         let report =
-            dispatch_claimed_occurrences(&conn, &crate::api::NoopSessionRuntime, Utc::now())
+            dispatch_claimed_occurrences(&conn, &crate::api::NoopSessionRuntime, UtcTime::now())
                 .unwrap();
 
         assert!(report.dispatched.is_empty());
@@ -9752,7 +9751,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("revision-race");
         insert_definition(&conn, &routine).unwrap();
-        let claimed_at = Utc::now();
+        let claimed_at = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "revision-one-occurrence",
@@ -9779,7 +9778,7 @@ mod tests {
         let report = dispatch_claimed_occurrences(
             &conn,
             &crate::api::NoopSessionRuntime,
-            claimed_at + chrono::Duration::seconds(1),
+            claimed_at + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
 
@@ -9813,11 +9812,11 @@ mod tests {
                 'legacy-normalized', 'Legacy normalized', 'ACTIVE', ?1, 1, ?2, 'active',
                 NULL, 0, ?3, ?3
              )",
-            rusqlite::params![definition_json, digest, Utc::now().millis_z()],
+            rusqlite::params![definition_json, digest, UtcTime::now().millis_z()],
         )
         .unwrap();
         let definition: RoutineDefinition = serde_json::from_str(definition_json).unwrap();
-        let claimed_at = Utc::now();
+        let claimed_at = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "legacy-normalized-occurrence",
@@ -9831,7 +9830,7 @@ mod tests {
         let report = dispatch_claimed_occurrences(
             &conn,
             &crate::api::NoopSessionRuntime,
-            claimed_at + chrono::Duration::seconds(1),
+            claimed_at + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
 
@@ -9850,8 +9849,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let error = run_routine_now(&conn, &crate::api::NoopSessionRuntime, &stale, Utc::now())
-            .unwrap_err();
+        let error = run_routine_now(
+            &conn,
+            &crate::api::NoopSessionRuntime,
+            &stale,
+            UtcTime::now(),
+        )
+        .unwrap_err();
 
         assert!(error.contains("definition body changed after occurrence fencing"));
         let claim_count: i64 = conn
@@ -9879,8 +9883,8 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily");
         insert_definition(&conn, &routine).unwrap();
-        let actual_now = Utc::now();
-        let claimed_at = actual_now - chrono::Duration::minutes(61);
+        let actual_now = UtcTime::now();
+        let claimed_at = actual_now - jiff::SignedDuration::from_mins(61);
         assert!(insert_claimed_occurrence(
             &conn,
             "expired-during-pass",
@@ -9894,7 +9898,7 @@ mod tests {
         let report = dispatch_claimed_occurrences(
             &conn,
             &crate::api::NoopSessionRuntime,
-            actual_now - chrono::Duration::minutes(2),
+            actual_now - jiff::SignedDuration::from_mins(2),
         )
         .unwrap();
 
@@ -9915,7 +9919,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily");
         insert_definition(&conn, &routine).unwrap();
-        let claimed_at = Utc::now();
+        let claimed_at = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "deadline-reservation",
@@ -9932,7 +9936,7 @@ mod tests {
             &routine,
             "deadline-reservation",
             routine.cwd.as_deref().unwrap(),
-            claimed_at + chrono::Duration::minutes(60),
+            claimed_at + jiff::SignedDuration::from_mins(60),
         )
         .unwrap_err();
 
@@ -9947,7 +9951,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily");
         insert_definition(&conn, &routine).unwrap();
-        let sampled_before_lock = Utc::now() - chrono::Duration::seconds(2);
+        let sampled_before_lock = UtcTime::now() - jiff::SignedDuration::from_secs(2);
         assert!(insert_claimed_occurrence(
             &conn,
             "stale-sampled-time",
@@ -9963,7 +9967,7 @@ mod tests {
              WHERE id = ?1",
             rusqlite::params![
                 "stale-sampled-time",
-                (Utc::now() - chrono::Duration::seconds(1)).millis_z()
+                (UtcTime::now() - jiff::SignedDuration::from_secs(1)).millis_z()
             ],
         )
         .unwrap();
@@ -10005,7 +10009,7 @@ mod tests {
         let valid = definition("valid");
         insert_definition(&conn, &invalid).unwrap();
         insert_definition(&conn, &valid).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "invalid-occurrence",
@@ -10021,7 +10025,7 @@ mod tests {
             &valid.id,
             "daemon",
             60,
-            now + chrono::Duration::milliseconds(1),
+            now + jiff::SignedDuration::from_millis(1),
         )
         .unwrap());
 
@@ -10045,7 +10049,7 @@ mod tests {
     fn orphaned_session_is_not_terminal_automation_evidence() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10060,7 +10064,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            settle_finished_runs(&conn, launched_at + chrono::Duration::seconds(1)).unwrap(),
+            settle_finished_runs(&conn, launched_at + jiff::SignedDuration::from_secs(1)).unwrap(),
             SettlementReport::default()
         );
         assert_eq!(
@@ -10082,7 +10086,7 @@ mod tests {
     fn durable_containment_receipt_recovers_an_orphaned_run() {
         let (temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10103,7 +10107,7 @@ mod tests {
         let recovered = recover_restart_containment(
             temp.path(),
             &conn,
-            launched_at + chrono::Duration::seconds(1),
+            launched_at + jiff::SignedDuration::from_secs(1),
             None,
         )
         .unwrap();
@@ -10111,14 +10115,14 @@ mod tests {
         // The contained run is a plain failure: it holds for an operator retry
         // until its deadline, then settles failed.
         let report =
-            settle_finished_runs(&conn, launched_at + chrono::Duration::seconds(1)).unwrap();
+            settle_finished_runs(&conn, launched_at + jiff::SignedDuration::from_secs(1)).unwrap();
         assert_eq!(report.failed, 0);
         assert_eq!(
             super::super::runs::list_runs(&conn, "daily", 10).unwrap()[0].status,
             "running"
         );
         let report =
-            settle_finished_runs(&conn, launched_at + chrono::Duration::minutes(31)).unwrap();
+            settle_finished_runs(&conn, launched_at + jiff::SignedDuration::from_mins(31)).unwrap();
         assert_eq!(report.failed, 1);
         assert_eq!(
             super::super::runs::list_runs(&conn, "daily", 10).unwrap()[0].status,
@@ -10131,7 +10135,7 @@ mod tests {
     fn empty_containment_receipt_preserves_unknown_disposition() {
         let (temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10165,7 +10169,7 @@ mod tests {
         let (temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
         insert_definition(&conn, &definition("active")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let terminal = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10217,7 +10221,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10225,7 +10229,8 @@ mod tests {
             launched_at,
         )
         .unwrap();
-        let completed_at = persisted_timeout_at(&conn, "daily") + chrono::Duration::milliseconds(1);
+        let completed_at =
+            persisted_timeout_at(&conn, "daily") + jiff::SignedDuration::from_millis(1);
         crate::store::update_session_terminal_if_active(
             &conn,
             outcome.session_id.as_deref().unwrap(),
@@ -10264,7 +10269,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 120;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10280,7 +10285,7 @@ mod tests {
         )
         .unwrap();
 
-        let after_lease = launched_at + chrono::Duration::minutes(61);
+        let after_lease = launched_at + jiff::SignedDuration::from_mins(61);
         assert_eq!(
             super::super::occurrences::recover_expired_leases(&conn, after_lease).unwrap(),
             0
@@ -10291,7 +10296,7 @@ mod tests {
         );
 
         let session_id = outcome.session_id.as_deref().unwrap();
-        let finished_at = after_lease + chrono::Duration::seconds(5);
+        let finished_at = after_lease + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -10312,7 +10317,7 @@ mod tests {
     fn failed_session_evidence_holds_then_settles_the_run_failed() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10321,7 +10326,7 @@ mod tests {
         )
         .unwrap();
         let session_id = outcome.session_id.as_deref().unwrap();
-        let finished_at = launched_at + chrono::Duration::seconds(5);
+        let finished_at = launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -10353,7 +10358,7 @@ mod tests {
         // A pass before the deadline leaves it held; the deadline settles it.
         assert_eq!(settle_finished_runs(&conn, finished_at).unwrap().failed, 0);
         let report =
-            settle_finished_runs(&conn, launched_at + chrono::Duration::minutes(31)).unwrap();
+            settle_finished_runs(&conn, launched_at + jiff::SignedDuration::from_mins(31)).unwrap();
         assert_eq!(report.failed, 1);
 
         let runs = super::super::runs::list_runs(&conn, "daily", 10).unwrap();
@@ -10375,7 +10380,7 @@ mod tests {
     fn cancelled_session_evidence_settles_automation_as_cancelled() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10384,7 +10389,7 @@ mod tests {
         )
         .unwrap();
         let session_id = outcome.session_id.as_deref().unwrap();
-        let cancelled_at = launched_at + chrono::Duration::seconds(5);
+        let cancelled_at = launched_at + jiff::SignedDuration::from_secs(5);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -10425,7 +10430,7 @@ mod tests {
     fn completion_recorded_before_cancellation_remains_successful() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10434,7 +10439,7 @@ mod tests {
         )
         .unwrap();
         let session_id = outcome.session_id.as_deref().unwrap();
-        let completed_at = launched_at + chrono::Duration::seconds(4);
+        let completed_at = launched_at + jiff::SignedDuration::from_secs(4);
         assert!(crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -10448,7 +10453,7 @@ mod tests {
             session_id,
             "cancelled",
             None,
-            &(completed_at + chrono::Duration::seconds(1)).millis_z(),
+            &(completed_at + jiff::SignedDuration::from_secs(1)).millis_z(),
         )
         .unwrap());
 
@@ -10479,7 +10484,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -10487,7 +10492,8 @@ mod tests {
             launched_at,
         )
         .unwrap();
-        let cancelled_at = persisted_timeout_at(&conn, "daily") + chrono::Duration::milliseconds(1);
+        let cancelled_at =
+            persisted_timeout_at(&conn, "daily") + jiff::SignedDuration::from_millis(1);
         crate::store::update_session_terminal_if_active(
             &conn,
             outcome.session_id.as_deref().unwrap(),
@@ -10531,7 +10537,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let outcome = run_routine_now(&conn, &RejectingRuntime, &routine, now).unwrap();
         assert_eq!(outcome.status, "running");
         assert!(outcome.error.as_deref().unwrap().contains("synthetic"));
@@ -10566,7 +10572,7 @@ mod tests {
         let mut routine = definition("sacrificed-hold");
         routine.status = RoutineStatus::Active;
         insert_definition(&conn, &routine).unwrap();
-        let outcome = run_routine_now(&conn, &RejectingRuntime, &routine, Utc::now()).unwrap();
+        let outcome = run_routine_now(&conn, &RejectingRuntime, &routine, UtcTime::now()).unwrap();
         let (session, before): (String, String) = conn
             .query_row(
                 "SELECT r.session_id, a.settled_at FROM automation_runs r
@@ -10601,7 +10607,7 @@ mod tests {
     fn delayed_launch_refusal_preserves_existing_recovery_ownership() {
         struct RefusalDuringRecovery<'a> {
             conn: &'a Connection,
-            now: DateTime<Utc>,
+            now: UtcTime,
         }
         impl SessionRuntime for RefusalDuringRecovery<'_> {
             fn launch_session(&self, launch: &SessionLaunch) -> anyhow::Result<()> {
@@ -10627,7 +10633,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("delayed-refusal");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let runtime = RefusalDuringRecovery { conn: &conn, now };
         let outcome = run_routine_now(&conn, &runtime, &routine, now).unwrap();
         assert_eq!(outcome.status, "running");
@@ -10655,7 +10661,7 @@ mod tests {
             crate::store::sacrifice_session(&conn, &session).is_err(),
             "unresolved stop evidence must remain available until reconciliation"
         );
-        let expired = now + chrono::Duration::seconds(31);
+        let expired = now + jiff::SignedDuration::from_secs(31);
         assert_eq!(
             settle_finished_runs(&conn, expired).unwrap(),
             SettlementReport::default()
@@ -10673,7 +10679,7 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition("expired-stop");
             insert_definition(&conn, &routine).unwrap();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let outcome =
                 run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
             let session = outcome.session_id.as_deref().unwrap();
@@ -10693,7 +10699,7 @@ mod tests {
                 settle_finished_runs(&conn, now).unwrap(),
                 SettlementReport::default()
             );
-            let expired = now + chrono::Duration::seconds(31);
+            let expired = now + jiff::SignedDuration::from_secs(31);
             assert_eq!(
                 settle_finished_runs(&conn, expired).unwrap(),
                 SettlementReport::default()
@@ -10772,7 +10778,7 @@ mod tests {
     fn runs_with_one_damaged_stop_lease(
         conn: &Connection,
         damage: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> [(String, String); 2] {
         let runs = ["damaged-lease", "healthy-lease"].map(|name| {
             let routine = definition(name);
@@ -10825,7 +10831,7 @@ mod tests {
     fn unreadable_stop_lease_skips_only_its_run_during_settlement() {
         for (damage, storage) in DAMAGED_STOP_LEASES {
             let (_temp, conn) = temp_store();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let [(damaged_run, damaged_session), (healthy_run, healthy_session)] =
                 runs_with_one_damaged_stop_lease(&conn, damage, now);
             let stored_type: String = conn.query_row(
@@ -10873,7 +10879,7 @@ mod tests {
     fn unreadable_stop_lease_skips_only_its_run_during_timeout_enforcement() {
         for (damage, storage) in DAMAGED_STOP_LEASES {
             let (_temp, conn) = temp_store();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let [(damaged_run, damaged_session), (healthy_run, healthy_session)] =
                 runs_with_one_damaged_stop_lease(&conn, damage, now);
             let stored_type: String = conn.query_row(
@@ -10895,7 +10901,7 @@ mod tests {
                 StopFenceClaim::UnreadableLease(_)
             ));
 
-            let past_deadline = now + chrono::Duration::hours(1);
+            let past_deadline = now + jiff::SignedDuration::from_hours(1);
             let failures =
                 enforce_run_timeouts(&conn, &crate::api::NoopSessionRuntime, past_deadline)
                     .unwrap();
@@ -10945,7 +10951,7 @@ mod tests {
     fn unreadable_stop_lease_skips_only_its_run_during_abandoned_launch_recovery() {
         for (damage, _) in DAMAGED_STOP_LEASES {
             let (_temp, conn) = temp_store();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let [(damaged_run, damaged_session), (_, healthy_session)] =
                 runs_with_one_damaged_stop_lease(&conn, damage, now);
             conn.execute_batch(
@@ -10978,7 +10984,7 @@ mod tests {
         };
         for (damage, _) in DAMAGED_STOP_LEASES {
             let (_temp, conn) = temp_store();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let runs = runs_with_one_damaged_stop_lease(&conn, damage, now);
             conn.execute(
                 "UPDATE automation_stop_fences SET owner = 'cancellation',
@@ -11035,7 +11041,7 @@ mod tests {
                 reconcile_expired_cancellations(
                     &conn,
                     &runtime,
-                    now + chrono::Duration::seconds(31),
+                    now + jiff::SignedDuration::from_secs(31),
                 )
                 .unwrap(),
                 2,
@@ -11076,11 +11082,11 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition("expired-timeout-stop");
             insert_definition(&conn, &routine).unwrap();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let outcome =
                 run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
             let session = outcome.session_id.as_deref().unwrap();
-            let past_deadline = now + chrono::Duration::minutes(31);
+            let past_deadline = now + jiff::SignedDuration::from_mins(31);
             assert!(matches!(
                 claim_stop_fence(
                     &conn,
@@ -11107,7 +11113,7 @@ mod tests {
                 SettlementReport::default(),
                 "{status}: a live timeout owner is still trusted"
             );
-            let expired = past_deadline + chrono::Duration::seconds(31);
+            let expired = past_deadline + jiff::SignedDuration::from_secs(31);
             assert_eq!(
                 settle_finished_runs(&conn, expired).unwrap().failed,
                 1,
@@ -11160,7 +11166,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("expired-timeout-two-attempts");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let outcome =
             run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
         let session = outcome.session_id.as_deref().unwrap();
@@ -11178,7 +11184,7 @@ mod tests {
             run = outcome.run_id
         ))
         .unwrap();
-        let past_deadline = now + chrono::Duration::minutes(31);
+        let past_deadline = now + jiff::SignedDuration::from_mins(31);
         assert!(matches!(
             claim_stop_fence(
                 &conn,
@@ -11202,7 +11208,7 @@ mod tests {
         .unwrap();
         // Whatever the unknown-stop path decides, it must not settle the
         // newer attempt by the older attempt's deadline.
-        let _ = settle_finished_runs(&conn, past_deadline + chrono::Duration::seconds(31));
+        let _ = settle_finished_runs(&conn, past_deadline + jiff::SignedDuration::from_secs(31));
         let newer: String = conn
             .query_row(
                 "SELECT state FROM automation_attempts WHERE id = 'newer-attempt'",
@@ -11242,7 +11248,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 4, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 4, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = '2026-09-03T08:00:00.000Z',
@@ -11298,14 +11304,12 @@ mod tests {
         assert_eq!(attempts[0].1, "failed");
         assert_eq!(attempts[0].2.as_deref(), Some("runtime_unavailable"));
         assert_eq!(attempts[1].1, "adopted");
-        let retry_at = DateTime::parse_from_rfc3339(&attempts[1].3)
-            .unwrap()
-            .with_timezone(&Utc);
+        let retry_at = crate::timestamp::parse_rfc3339(&attempts[1].3).unwrap();
         assert!(retry_at > now);
-        assert!(retry_at <= now + chrono::Duration::seconds(20));
+        assert!(retry_at <= now + jiff::SignedDuration::from_secs(20));
 
         let early_tick =
-            super::super::occurrences::tick(&conn, retry_at - chrono::Duration::milliseconds(1))
+            super::super::occurrences::tick(&conn, retry_at - jiff::SignedDuration::from_millis(1))
                 .unwrap();
         assert!(early_tick.claimed.is_empty());
         let due_tick = super::super::occurrences::tick(&conn, retry_at).unwrap();
@@ -11359,18 +11363,18 @@ mod tests {
         let runtime = UnavailableThenContainedRuntime {
             launches: std::sync::atomic::AtomicUsize::new(0),
         };
-        let now = Utc::now();
+        let now = UtcTime::now();
 
         let first = run_routine_now(&conn, &runtime, &routine, now).unwrap();
         assert_eq!(first.status, "retry_scheduled");
-        let tick =
-            super::super::occurrences::tick(&conn, now + chrono::Duration::seconds(1)).unwrap();
+        let tick = super::super::occurrences::tick(&conn, now + jiff::SignedDuration::from_secs(1))
+            .unwrap();
         assert_eq!(tick.claimed.len(), 1);
         dispatch_claimed_occurrences_with_clock(
             &conn,
             &runtime,
-            now + chrono::Duration::seconds(1),
-            || now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
+            || now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
 
@@ -11398,7 +11402,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 4, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 4, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = '2026-09-03T08:00:00.000Z',
@@ -11460,7 +11464,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::TransientDispatch]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 4, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 4, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = '2026-09-03T08:00:00.000Z',
@@ -11471,7 +11475,7 @@ mod tests {
         .unwrap();
         let tick = super::super::occurrences::tick(&conn, now).unwrap();
         assert_eq!(tick.claimed.len(), 1);
-        let failure_at = now + chrono::Duration::seconds(50);
+        let failure_at = now + jiff::SignedDuration::from_secs(50);
         let calls = Cell::new(0_u8);
 
         dispatch_claimed_occurrences_with_clock(&conn, &TimedOutRuntime, now, || {
@@ -11495,10 +11499,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            DateTime::parse_from_rfc3339(&not_before)
-                .unwrap()
-                .with_timezone(&Utc),
-            failure_at + chrono::Duration::seconds(60)
+            crate::timestamp::parse_rfc3339(&not_before).unwrap(),
+            failure_at + jiff::SignedDuration::from_secs(60)
         );
     }
 
@@ -11526,7 +11528,7 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition("hold-budget");
             insert_definition(&conn, &routine).unwrap();
-            let now = Utc::now();
+            let now = UtcTime::now();
             assert!(insert_claimed_occurrence(
                 &conn,
                 "budget-occurrence",
@@ -11573,7 +11575,7 @@ mod tests {
                     reason: "launch refused",
                     scheduler_fence: None,
                 },
-                now + chrono::Duration::minutes(elapsed_minutes),
+                now + jiff::SignedDuration::from_mins(elapsed_minutes),
             )
             .unwrap();
             assert_eq!(
@@ -11610,7 +11612,7 @@ mod tests {
                 retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
             };
             insert_definition(&conn, &routine).unwrap();
-            let now = Utc::now();
+            let now = UtcTime::now();
             let outcome = run_routine_now(&conn, runtime, &routine, now).unwrap();
             let request = |key| {
                 json!({"action": RETRY_ACTION, "adoptionKey": key,
@@ -11718,7 +11720,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::LeaseExpired]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "held-lease-occurrence",
@@ -11745,7 +11747,7 @@ mod tests {
             crate::pty_runner::CONTAINMENT_NO_PROCESS_RECEIPT,
         )
         .unwrap();
-        let recovered_at = now + chrono::Duration::seconds(61);
+        let recovered_at = now + jiff::SignedDuration::from_secs(61);
         assert_eq!(
             recover_no_process_preownership_launches(temp.path(), &conn, recovered_at).unwrap(),
             1
@@ -11793,7 +11795,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 4, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 4, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = '2026-09-03T08:00:00.000Z',
@@ -11828,7 +11830,8 @@ mod tests {
         assert_eq!(state.2, 1);
         assert!(state.3.is_some());
         let quarantined_tick =
-            super::super::occurrences::tick(&conn, now + chrono::Duration::days(1)).unwrap();
+            super::super::occurrences::tick(&conn, now + jiff::SignedDuration::from_hours(24))
+                .unwrap();
         assert!(quarantined_tick.planned.is_empty());
         assert!(quarantined_tick.claimed.is_empty());
         let blocked = run_routine_now(&conn, &UnavailableRuntime, &routine, now).unwrap();
@@ -11838,19 +11841,20 @@ mod tests {
         assert!(super::super::runs::clear_retry_quarantine(
             &conn,
             "exhausted",
-            now + chrono::Duration::minutes(1)
+            now + jiff::SignedDuration::from_mins(1)
         )
         .unwrap());
         // Nothing was held, so nothing is left to settle at the deadline and
         // the released routine's next occurrence runs.
         assert_eq!(
-            settle_finished_runs(&conn, now + chrono::Duration::minutes(30))
+            settle_finished_runs(&conn, now + jiff::SignedDuration::from_mins(30))
                 .unwrap()
                 .failed,
             0
         );
         let released =
-            super::super::occurrences::tick(&conn, now + chrono::Duration::days(1)).unwrap();
+            super::super::occurrences::tick(&conn, now + jiff::SignedDuration::from_hours(24))
+                .unwrap();
         assert_eq!(released.planned.len(), 1);
         assert_eq!(released.claimed.len(), 1);
     }
@@ -11866,7 +11870,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
 
         let outcome = run_routine_now(&conn, &UnavailableRuntime, &routine, now).unwrap();
 
@@ -11899,7 +11903,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 4, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 4, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = '2026-09-03T08:00:00.000Z',
@@ -11962,7 +11966,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 4, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 4, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = '2026-09-03T08:00:00.000Z',
@@ -11979,8 +11983,11 @@ mod tests {
         );
 
         assert_eq!(
-            restore_unlaunched_daemon_claims_for_retry(&conn, now + chrono::Duration::minutes(61))
-                .unwrap(),
+            restore_unlaunched_daemon_claims_for_retry(
+                &conn,
+                now + jiff::SignedDuration::from_mins(61)
+            )
+            .unwrap(),
             1
         );
 
@@ -11993,7 +12000,7 @@ mod tests {
             .unwrap();
         assert_eq!(state, "planned");
         assert_eq!(
-            super::super::occurrences::tick(&conn, now + chrono::Duration::minutes(61))
+            super::super::occurrences::tick(&conn, now + jiff::SignedDuration::from_mins(61))
                 .unwrap()
                 .claimed,
             first.claimed
@@ -12008,7 +12015,7 @@ mod tests {
             &conn,
             &OwnershipThenFailureRuntime,
             &definition("daily"),
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap();
         assert_eq!(outcome.status, "running");
@@ -12039,7 +12046,7 @@ mod tests {
             &conn,
             &RetainedOwnershipWithoutCallbackRuntime,
             &definition("daily"),
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap();
         assert_eq!(outcome.status, "running");
@@ -12077,7 +12084,7 @@ mod tests {
             &conn,
             &RetainedPublicationErrorRuntime,
             &definition("daily"),
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap();
         assert_eq!(outcome.status, "running");
@@ -12100,7 +12107,7 @@ mod tests {
     fn terminal_session_before_ownership_publication_reconciles_successfully() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &TerminalBeforeOwnershipRuntime { conn: &conn },
@@ -12111,7 +12118,7 @@ mod tests {
         assert_eq!(outcome.status, "running");
 
         let report =
-            settle_finished_runs(&conn, launched_at + chrono::Duration::seconds(1)).unwrap();
+            settle_finished_runs(&conn, launched_at + jiff::SignedDuration::from_secs(1)).unwrap();
         assert_eq!(report.succeeded, 1);
         assert_eq!(report.failed, 0);
 
@@ -12131,8 +12138,8 @@ mod tests {
     fn manual_run_claims_the_occurrence_it_just_created() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily")).unwrap();
-        let now = Utc::now();
-        let old_scheduled_for = (now - chrono::Duration::hours(1)).millis_z();
+        let now = UtcTime::now();
+        let old_scheduled_for = (now - jiff::SignedDuration::from_hours(1)).millis_z();
         conn.execute(
             "INSERT INTO automation_occurrences
                 (id, automation_id, scheduled_for, state, attempt, created_at, updated_at)
@@ -12164,7 +12171,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("daily");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(insert_claimed_occurrence(
             &conn,
             "manual-occurrence",
@@ -12198,7 +12205,7 @@ mod tests {
         let second = definition("second");
         insert_definition(&conn, &first).unwrap();
         insert_definition(&conn, &second).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         for routine in [&first, &second] {
             assert!(insert_claimed_occurrence(
                 &conn,
@@ -12224,10 +12231,10 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        let first_started = DateTime::parse_from_rfc3339(&started[0]).unwrap();
-        let second_started = DateTime::parse_from_rfc3339(&started[1]).unwrap();
+        let first_started = crate::timestamp::parse_rfc3339(&started[0]).unwrap();
+        let second_started = crate::timestamp::parse_rfc3339(&started[1]).unwrap();
         assert!(
-            second_started - first_started >= chrono::Duration::milliseconds(20),
+            second_started - first_started >= jiff::SignedDuration::from_millis(20),
             "serial launches shared or truncated their dispatch timestamp: {started:?}"
         );
     }
@@ -12237,7 +12244,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let first = run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
         assert_eq!(first.status, "running");
 
@@ -12245,7 +12252,7 @@ mod tests {
             &conn,
             &crate::api::NoopSessionRuntime,
             &routine,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
         assert_eq!(second.status, "failed");
@@ -12285,8 +12292,13 @@ mod tests {
         )
         .unwrap();
 
-        let outcome =
-            run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, Utc::now()).unwrap();
+        let outcome = run_routine_now(
+            &conn,
+            &crate::api::NoopSessionRuntime,
+            &routine,
+            UtcTime::now(),
+        )
+        .unwrap();
 
         assert_eq!(outcome.status, "failed");
         let occurrence_count: i64 = conn
@@ -12306,8 +12318,8 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 120;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
-        let launched_at = now - chrono::Duration::minutes(61);
+        let now = UtcTime::now();
+        let launched_at = now - jiff::SignedDuration::from_mins(61);
         let occurrence_id = "abandoned-occurrence";
         let session_id = "abandoned-session";
         let run_id = "abandoned-run";
@@ -12384,8 +12396,8 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 120;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
-        let launched_at = now - chrono::Duration::minutes(61);
+        let now = UtcTime::now();
+        let launched_at = now - jiff::SignedDuration::from_mins(61);
         assert!(insert_claimed_occurrence(
             &conn,
             "fenced-abandoned-occurrence",
@@ -12414,7 +12426,7 @@ mod tests {
             )
             .unwrap();
         let adoption_key = "adopt:cancel:fenced-abandoned:0001";
-        let execution_expires_at = (now + chrono::Duration::seconds(30)).millis_z();
+        let execution_expires_at = (now + jiff::SignedDuration::from_secs(30)).millis_z();
         conn.execute(
             "INSERT INTO automation_command_reservations (
                  adoption_key, request_digest, command, reserved_at
@@ -12475,8 +12487,8 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 120;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
-        let launched_at = now - chrono::Duration::minutes(60);
+        let now = UtcTime::now();
+        let launched_at = now - jiff::SignedDuration::from_mins(60);
         assert!(insert_claimed_occurrence(
             &conn,
             "deadline-occurrence",
@@ -12518,7 +12530,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -12568,7 +12580,7 @@ mod tests {
         let mut routine = definition("dispatching-timeout");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -12625,7 +12637,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(&conn, &UnavailableRuntime, &routine, launched_at).unwrap();
         assert_eq!(outcome.status, "retry_scheduled");
         let timed_out_at = persisted_timeout_at(&conn, &routine.id);
@@ -12651,9 +12663,11 @@ mod tests {
             state,
             ("failed".into(), "failed".into(), "timed_out".into())
         );
-        let tick =
-            super::super::occurrences::tick(&conn, timed_out_at + chrono::Duration::minutes(2))
-                .unwrap();
+        let tick = super::super::occurrences::tick(
+            &conn,
+            timed_out_at + jiff::SignedDuration::from_mins(2),
+        )
+        .unwrap();
         assert!(tick.claimed.is_empty());
     }
 
@@ -12669,11 +12683,11 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(&conn, &UnavailableRuntime, &routine, launched_at).unwrap();
         assert_eq!(outcome.status, "retry_scheduled");
         let timed_out_at = persisted_timeout_at(&conn, &routine.id);
-        let claimed_at = timed_out_at - chrono::Duration::milliseconds(1);
+        let claimed_at = timed_out_at - jiff::SignedDuration::from_millis(1);
         let tick = super::super::occurrences::tick(&conn, claimed_at).unwrap();
         assert_eq!(tick.claimed.len(), 1);
 
@@ -12715,11 +12729,11 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(&conn, &UnavailableRuntime, &routine, launched_at).unwrap();
         assert_eq!(outcome.status, "retry_scheduled");
         let timed_out_at = persisted_timeout_at(&conn, &routine.id);
-        let before_timeout = timed_out_at - chrono::Duration::milliseconds(1);
+        let before_timeout = timed_out_at - jiff::SignedDuration::from_millis(1);
         let tick = super::super::occurrences::tick(&conn, before_timeout).unwrap();
         assert_eq!(tick.claimed.len(), 1);
         let calls = Cell::new(0_u8);
@@ -12770,13 +12784,13 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(&conn, &UnavailableRuntime, &routine, launched_at).unwrap();
         assert_eq!(outcome.status, "retry_scheduled");
-        let claimed_at = launched_at + chrono::Duration::seconds(1);
+        let claimed_at = launched_at + jiff::SignedDuration::from_secs(1);
         let tick = super::super::occurrences::tick(&conn, claimed_at).unwrap();
         assert_eq!(tick.claimed.len(), 1);
-        let after_lease = claimed_at + chrono::Duration::minutes(61);
+        let after_lease = claimed_at + jiff::SignedDuration::from_mins(61);
         let calls = Cell::new(0_u8);
 
         dispatch_claimed_occurrences_with_clock(
@@ -12818,7 +12832,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -12849,7 +12863,7 @@ mod tests {
         let mut routine = definition("daily");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -12888,7 +12902,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -12958,7 +12972,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -12979,7 +12993,7 @@ mod tests {
                 outcome.session_id.as_deref().expect("linked session"),
                 "completed",
                 Some(0),
-                &(timed_out_at + chrono::Duration::milliseconds(1)).millis_z(),
+                &(timed_out_at + jiff::SignedDuration::from_millis(1)).millis_z(),
             )
             .unwrap(),
             "a late completion must lose to the already-recorded timeout stop"
@@ -13029,12 +13043,12 @@ mod tests {
         let mut routine = definition("timeout-ack-race");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let outcome =
             run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
         let runtime = TerminalOnStop {
             conn: &conn,
-            at: now + chrono::Duration::seconds(30),
+            at: now + jiff::SignedDuration::from_secs(30),
             acknowledged: true,
         };
         assert!(
@@ -13060,7 +13074,7 @@ mod tests {
 
     struct TerminalOnStop<'a> {
         conn: &'a Connection,
-        at: DateTime<Utc>,
+        at: UtcTime,
         acknowledged: bool,
     }
 
@@ -13092,12 +13106,12 @@ mod tests {
         let mut routine = definition("timeout-unknown-race");
         routine.timeout_minutes = 1;
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let outcome =
             run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, now).unwrap();
         let runtime = TerminalOnStop {
             conn: &conn,
-            at: now + chrono::Duration::seconds(30),
+            at: now + jiff::SignedDuration::from_secs(30),
             acknowledged: false,
         };
         assert_eq!(
@@ -13137,7 +13151,7 @@ mod tests {
             retryable_classes: BTreeSet::from([RetryableClass::RuntimeUnavailable]),
         };
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -13145,7 +13159,7 @@ mod tests {
             launched_at,
         )
         .unwrap();
-        let completed_at = launched_at + chrono::Duration::seconds(30);
+        let completed_at = launched_at + jiff::SignedDuration::from_secs(30);
         let timed_out_at = persisted_timeout_at(&conn, &routine.id);
         assert!(
             completed_at < timed_out_at,
@@ -13232,8 +13246,13 @@ mod tests {
         )
         .unwrap();
 
-        let error = run_routine_now(&conn, &crate::api::NoopSessionRuntime, &routine, Utc::now())
-            .unwrap_err();
+        let error = run_routine_now(
+            &conn,
+            &crate::api::NoopSessionRuntime,
+            &routine,
+            UtcTime::now(),
+        )
+        .unwrap_err();
 
         assert!(error.contains("synthetic launch crash"), "{error}");
         drop(conn);
@@ -13267,7 +13286,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("settlement-crash");
         insert_definition(&conn, &routine).unwrap();
-        let launched_at = Utc::now();
+        let launched_at = UtcTime::now();
         let outcome = run_routine_now(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -13276,7 +13295,7 @@ mod tests {
         )
         .unwrap();
         let session_id = outcome.session_id.as_deref().unwrap();
-        let finished_at = launched_at + chrono::Duration::seconds(1);
+        let finished_at = launched_at + jiff::SignedDuration::from_secs(1);
         crate::store::update_session_terminal_if_active(
             &conn,
             session_id,
@@ -13362,14 +13381,14 @@ mod tests {
     #[test]
     fn dispatches_only_the_oldest_bounded_claim_batch() {
         let (_temp, conn) = temp_store();
-        let now = Utc::now();
+        let now = UtcTime::now();
         for index in 0..65 {
             let automation_id = format!("dispatch-load-{index:02}");
             let mut routine = definition(&automation_id);
             routine.status = RoutineStatus::Active;
             insert_definition(&conn, &routine).unwrap();
             let occurrence_id = format!("dispatch-occurrence-{index:02}");
-            let scheduled_for = now - chrono::Duration::seconds(65 - i64::from(index));
+            let scheduled_for = now - jiff::SignedDuration::from_secs(65 - i64::from(index));
             conn.execute(
                 "INSERT INTO automation_occurrences
                     (id, automation_id, automation_revision, definition_digest, scheduled_for,
@@ -13381,7 +13400,7 @@ mod tests {
                 rusqlite::params![
                     occurrence_id,
                     scheduled_for.millis_z(),
-                    (now + chrono::Duration::minutes(60)).millis_z(),
+                    (now + jiff::SignedDuration::from_mins(60)).millis_z(),
                     now.millis_z(),
                     automation_id,
                 ],
@@ -13415,7 +13434,7 @@ mod tests {
             &conn,
             &crate::api::NoopSessionRuntime,
             &definition,
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap();
         assert_eq!(outcome.status, "failed");
@@ -13453,7 +13472,7 @@ mod tests {
         assert!(crate::automations::threads_decisions::consumed(conn, &decision_id).unwrap());
 
         // Launch: admitted under exactly the decision's scopes.
-        let prepared = trusted_launch::prepare(conn, &fixture.launch(&launched), Utc::now())
+        let prepared = trusted_launch::prepare(conn, &fixture.launch(&launched), UtcTime::now())
             .expect("the granted launch is admitted");
         let results = read_through(prepared, &[read("notes/today.md"), read("note.txt")]);
         assert_eq!(results[0].0["content"], GRANTED);
@@ -13472,7 +13491,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let ended = Utc::now() + chrono::TimeDelta::seconds(30);
+        let ended = UtcTime::now() + jiff::SignedDuration::from_secs(30);
         let event = |kind: &str, payload: serde_json::Value| crate::store::EventRecord {
             seq: 0,
             id: uuid::Uuid::new_v4().to_string(),
@@ -13551,7 +13570,7 @@ mod tests {
             &definition,
             "occurrence.manual",
             &fixture.project_text(),
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap_err();
         assert!(error.contains("runs only on its schedule"), "{error}");
@@ -13577,9 +13596,7 @@ mod tests {
             crate::automations::owner_grants::CommandAuthority::OwnerLocal,
         );
         assert!(status == 200 && response.accepted, "{response:?}");
-        let now =
-            chrono::DurationRound::duration_trunc(Utc::now(), chrono::TimeDelta::milliseconds(1))
-                .unwrap();
+        let now = crate::timestamp::truncate_millis(UtcTime::now()).unwrap();
         assert!(crate::automations::occurrences::insert_claimed_occurrence(
             &fixture.home.conn,
             "occurrence.plain-1",
@@ -13632,7 +13649,7 @@ mod tests {
         );
         assert!(status == 200 && response.accepted, "{response:?}");
         fixture.schedule("plain");
-        let now = Utc::now();
+        let now = UtcTime::now();
         let runtime = RecordingRuntime::default();
         let report = dispatch_claimed_occurrences_with_clock(conn, &runtime, now, || now).unwrap();
         assert_eq!(report.dispatched.len(), 1, "{:?}", report.failed);
@@ -13657,7 +13674,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        let ended = now + chrono::TimeDelta::seconds(30);
+        let ended = now + jiff::SignedDuration::from_secs(30);
         assert!(crate::store::update_session_terminal_if_active(
             conn,
             &session_id,
@@ -13709,7 +13726,7 @@ mod tests {
         let fixture = Fixture::new();
         fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
         let conn = &fixture.home.conn;
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(crate::automations::occurrences::insert_claimed_occurrence(
             conn,
             "occurrence.notes-manual",
@@ -13758,7 +13775,7 @@ mod tests {
         let fixture = Fixture::new();
         let conn = &fixture.home.conn;
         let head = fixture.home.head();
-        let at = Utc::now();
+        let at = UtcTime::now();
         missions::execute_mission_submit(
             conn,
             &crate::api::NoopSessionRuntime,
@@ -13772,7 +13789,7 @@ mod tests {
                 "scopes": [scope("notes/today.md", false)],
                 "task": { "statement": "Summarize.", "prompt": "Summarize the notes." },
                 "limits": { "timeoutMinutes": 10 },
-                "validUntil": (at + chrono::Duration::minutes(10)).millis_z(),
+                "validUntil": (at + jiff::SignedDuration::from_mins(10)).millis_z(),
             }),
             at,
         )

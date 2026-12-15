@@ -107,7 +107,7 @@ The minimal fixture field names follow the Rust daemon's serialization rules:
 - `GET /api/v1/sessions`, `POST /api/v1/sessions`, `GET /api/v1/sessions/:id` — snake_case (`project_root`, `exit_code`, `created_at`, `updated_at`)
 - `GET /api/v1/events` — snake_case (`session_id`, `payload_json`, `created_at`)
 
-The complete current Rust health-capability DTO has 21 common fields and an optional Windows-only 22nd field, `lifecycleShutdown: "observed-workers-v1"`. The canonical [API contract](../../docs/API-CONTRACT.md#get-apiv1health) documents the full set, including `hostSync`, `requestAdoptionContracts`, `sessionPolicyContracts`, `replyAttributionContracts` and `afsCommitReceipt`. The bridge fixtures use the six-field subset above. A store-backed response may also include the optional top-level `hub` summary.
+The complete current Rust health-capability DTO has 24 common fields and an optional Windows-only 25th field, `lifecycleShutdown: "observed-workers-v1"`. The canonical [API contract](../../docs/API-CONTRACT.md#get-apiv1health) documents the full set, including `hostSync`, `requestAdoptionContracts`, `adoptionResolutionContracts`, `adoptionResolutionAuthorityId`, `adoptionResolutionRetention`, `sessionPolicyContracts`, `replyAttributionContracts` and `afsCommitReceipt`. The bridge fixtures use the six-field subset above. A store-backed response may also include the optional top-level `hub` summary.
 
 Separately, `GET /api/v1/api-version` is a legacy route-family diagnostic with
 literal `apiVersion: "v1"` and `supportedApiVersions: ["v1"]`; this is not

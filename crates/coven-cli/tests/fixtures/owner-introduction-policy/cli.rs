@@ -15,12 +15,7 @@ fn policy(lifetime_days: u32) -> IntroductionPolicy {
     }
 }
 
-fn setup() -> (
-    tempfile::TempDir,
-    OwnerPolicyStore,
-    SigningKey,
-    DateTime<Utc>,
-) {
+fn setup() -> (tempfile::TempDir, OwnerPolicyStore, SigningKey, UtcTime) {
     let home = tempfile::tempdir().unwrap();
     let store = OwnerPolicyStore::open(home.path(), AUDIENCE).unwrap();
     let key = SigningKey::from_slice(&[11; 32]).unwrap();
@@ -28,7 +23,7 @@ fn setup() -> (
         home,
         store,
         key,
-        DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        UtcTime::from_timestamp(1_800_000_000, 0).unwrap(),
     )
 }
 
@@ -66,7 +61,7 @@ fn review_shows_every_signed_field_before_signing() {
         policy: policy(1),
         nonce,
         issued_at: now,
-        expires_at: now + chrono::Duration::seconds(ROOT_ACTION_SECONDS),
+        expires_at: now + jiff::SignedDuration::from_secs(ROOT_ACTION_SECONDS),
     };
     let action = store.install_action(&public_key(&key), &proposal).unwrap();
     for expected in [
@@ -262,7 +257,7 @@ fn rotation_review_shows_both_fingerprints_and_every_signed_field() {
         policy: policy(1),
         nonce,
         issued_at: now,
-        expires_at: now + chrono::Duration::seconds(ROOT_ACTION_SECONDS),
+        expires_at: now + jiff::SignedDuration::from_secs(ROOT_ACTION_SECONDS),
     };
     let action = store.rotation_action(&public_key(&new), &proposal).unwrap();
     for expected in [

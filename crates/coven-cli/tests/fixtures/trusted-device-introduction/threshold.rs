@@ -26,7 +26,7 @@ pub(in crate::mobile_memory) struct Approver {
 
 pub(in crate::mobile_memory) struct Fixture {
     pub(in crate::mobile_memory) home: tempfile::TempDir,
-    pub(in crate::mobile_memory) now: DateTime<Utc>,
+    pub(in crate::mobile_memory) now: UtcTime,
     pub(in crate::mobile_memory) approvers: Vec<Approver>,
     destination: SigningKey,
     pub(in crate::mobile_memory) policy: IntroductionPolicy,
@@ -36,7 +36,7 @@ impl Fixture {
     /// Three eligible introducers; the third holds only `memory_read`.
     pub(in crate::mobile_memory) fn new(required_approvals: u16) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let registry = DeviceRegistry::load(home.path()).unwrap();
         let approvers: Vec<_> = (1..=3u8)
             .map(|n| {
@@ -50,7 +50,7 @@ impl Fixture {
                 };
                 let mut grant =
                     DeviceGrant::for_device(id, &public(&possession), scopes.clone(), now).unwrap();
-                grant.expires_at = Some(now + chrono::Duration::days(2));
+                grant.expires_at = Some(now + jiff::SignedDuration::from_hours(2 * 24));
                 registry
                     .register_with_grant_and_authorization(
                         DeviceRecord {
@@ -112,7 +112,7 @@ impl Fixture {
             self.now,
         )
         .unwrap();
-        grant.expires_at = Some(self.now + chrono::Duration::hours(1));
+        grant.expires_at = Some(self.now + jiff::SignedDuration::from_hours(1));
         ThresholdIntroductionRequest {
             version: 2,
             audience: AUDIENCE,
@@ -133,7 +133,7 @@ impl Fixture {
             passkey_approver: None,
             nonce: [9; 32],
             issued_at: self.now,
-            expires_at: self.now + chrono::Duration::seconds(120),
+            expires_at: self.now + jiff::SignedDuration::from_secs(120),
         }
     }
 
@@ -161,7 +161,7 @@ impl Fixture {
         request: &ThresholdIntroductionRequest,
         index: usize,
         step_up_key: &SigningKey,
-        at: DateTime<Utc>,
+        at: UtcTime,
     ) -> IntroductionApproval {
         let approver = &self.approvers[index];
         let challenge = authority
@@ -287,7 +287,7 @@ fn two_of_three_commits_once_and_replays_enroll_no_new_destination() {
         fixture.now,
     )
     .unwrap();
-    replay.grant.expires_at = Some(fixture.now + chrono::Duration::hours(1));
+    replay.grant.expires_at = Some(fixture.now + jiff::SignedDuration::from_hours(1));
     let signature = sign(&replay_key, &replay.possession_bytes().unwrap());
     authority
         .admit_threshold(&replay, &signature, fixture.now)
@@ -429,7 +429,7 @@ fn request_shape_must_match_the_policy_threshold() {
         grant: fixture.request(&[0, 1]).grant,
         nonce: [8; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(120),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(120),
     };
     let signature = sign(&fixture.destination, &single.possession_bytes().unwrap());
     assert!(authority.admit(&single, &signature, fixture.now).is_err());
@@ -542,7 +542,7 @@ mod ledger {
             policy: fixture.policy.clone(),
             nonce: [4; 32],
             issued_at: fixture.now,
-            expires_at: fixture.now + chrono::Duration::seconds(60),
+            expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
         let action = store.install_action(&public(&root), &proposal).unwrap();
         store
@@ -593,7 +593,7 @@ mod ledger {
             policy: lower,
             nonce: [5; 32],
             issued_at: fixture.now,
-            expires_at: fixture.now + chrono::Duration::seconds(60),
+            expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
         let approver = &fixture.approvers[0];
         let challenge = store
@@ -776,7 +776,7 @@ mod ledger {
         fixture: &Fixture,
         envelope: &IntroductionEnvelope,
         index: usize,
-        at: DateTime<Utc>,
+        at: UtcTime,
     ) -> MobileIntroductionApproval {
         let IntroductionTranscript::Threshold(request) = &envelope.request else {
             unreachable!()
@@ -805,7 +805,7 @@ mod ledger {
             policy: tighter,
             nonce: [5; 32],
             issued_at: fixture.now,
-            expires_at: fixture.now + chrono::Duration::seconds(60),
+            expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
         let action = store.replace_action(&proposal).unwrap();
         store
@@ -835,7 +835,7 @@ mod ledger {
             .unwrap();
 
         // The final approval arrives after the first step-up aged out (60 s).
-        let late = fixture.now + chrono::Duration::seconds(70);
+        let late = fixture.now + jiff::SignedDuration::from_secs(70);
         let status = ledger
             .approve(
                 admitted.id,
@@ -855,7 +855,7 @@ mod ledger {
         assert_eq!(ledger.pending_for(ids[0], late).unwrap().len(), 1);
         assert!(ledger.pending_for(ids[1], late).unwrap().is_empty());
 
-        let fresh = late + chrono::Duration::seconds(10);
+        let fresh = late + jiff::SignedDuration::from_secs(10);
         let done = ledger
             .approve(
                 admitted.id,
@@ -923,7 +923,7 @@ mod ledger {
             policy: fixture.policy.clone(),
             nonce: [6; 32],
             issued_at: fixture.now,
-            expires_at: fixture.now + chrono::Duration::seconds(60),
+            expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
         let bytes = store
             .rotation_action(&public(&new), &proposal)

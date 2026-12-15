@@ -234,6 +234,11 @@ jobs:
             --head-sha "$HEAD_SHA" \
             --tag-object-sha "$TAG_OBJECT_SHA" \
             --output github-release-evidence/source-acceptance.json
+      - name: Recheck distributed Chat compatibility before GitHub publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.source.outputs.release_tag }}
+        run: python3 scripts/check-chat-release.py "$RELEASE_TAG" --source github-release-protocol-source
       - name: Check release governance before GitHub publication
         if: ${{ steps.contract.outputs.release_record == 'true' }}
         env:

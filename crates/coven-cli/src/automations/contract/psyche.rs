@@ -393,6 +393,7 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
     Err("Psyche requires a bounded digest request, an explicit project and familiar, and its exact R0 analysis.read grant".to_owned())
 }
 
+pub(crate) const INVOCATION_DOMAIN: &[u8] = b"opencoven:coven-psyche-invocation:v1";
 pub(crate) const PAIR_PROFILE: &str = "coven.psyche.two-lane-digest.v1";
 pub(crate) const PAIR_VERSION: &str = "sha256-then-verify.1";
 /// Separately enrolled opt-in profile whose verifier can fail against a signed expectation.

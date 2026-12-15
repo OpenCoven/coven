@@ -16,7 +16,7 @@ fn authority_image(home: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
 
 #[test]
 fn cancelled_runtime_exits_actual_introduction_entries_wait_without_admission() {
-    let tests::Fixture { home, ledger, .. } = tests::Fixture::new_at(Utc::now());
+    let tests::Fixture { home, ledger, .. } = tests::Fixture::new_at(UtcTime::now());
     let ledger = Arc::new(ledger);
     let before = authority_image(home.path());
     let (ready, waiting) = std::sync::mpsc::sync_channel(1);

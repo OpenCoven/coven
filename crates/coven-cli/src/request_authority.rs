@@ -11,6 +11,10 @@ pub(crate) enum RequestAuthority {
 }
 
 impl RequestAuthority {
+    pub(crate) fn allows_adoption_resolution(self) -> bool {
+        matches!(self, Self::OwnerLocalIpc)
+    }
+
     pub(crate) fn allows_chat_context_admission(self) -> bool {
         matches!(self, Self::OwnerLocalIpc)
     }

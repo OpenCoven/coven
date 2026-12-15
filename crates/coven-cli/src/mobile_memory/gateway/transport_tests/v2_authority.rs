@@ -57,7 +57,7 @@ impl Mutation {
             record.public_key_x963 = public.clone();
             record.display_name = "Synthetic rotated peer".into();
             let grant =
-                DeviceGrant::for_device(record.id, &public, record.scopes.clone(), Utc::now())
+                DeviceGrant::for_device(record.id, &public, record.scopes.clone(), UtcTime::now())
                     .unwrap();
             let id = record.id;
             f.state.registry.register_with_grant(record, grant).unwrap();
@@ -85,7 +85,7 @@ impl Mutation {
             .authorization_record(self.id)?
             .context("source missing")?;
         match self.change {
-            Change::Revoke => self.registry.revoke(self.id, Utc::now())?,
+            Change::Revoke => self.registry.revoke(self.id, UtcTime::now())?,
             Change::Rotate => {
                 let replacement = self
                     .registry
@@ -94,7 +94,7 @@ impl Mutation {
                 self.registry.rotate_devices_atomically(
                     DeviceGrantRevision::from(&current),
                     DeviceGrantRevision::from(&replacement),
-                    Utc::now(),
+                    UtcTime::now(),
                 )?;
             }
             Change::RotateNoise => {
@@ -105,14 +105,14 @@ impl Mutation {
                 ensure!(handover.generation == 1, "unexpected new Noise generation");
             }
             Change::Tighten => {
-                let now = Utc::now();
+                let now = UtcTime::now();
                 self.registry
                     .reissue_grant_atomically(DeviceGrantReissueRequest {
                         expected: DeviceGrantRevision::from(&current),
                         scopes: current.grant.scopes.clone(),
                         restrictions: current.grant.restrictions.clone(),
                         minimum_assurance: AssuranceLevel::FreshUserVerification,
-                        expires_at: now + chrono::Duration::hours(1),
+                        expires_at: now + jiff::SignedDuration::from_hours(1),
                         issued_at: now,
                         requested_policy_digest: URL_SAFE_NO_PAD.encode([7; 32]),
                     })?;
@@ -474,7 +474,7 @@ pub(super) fn exchange_files(
     phone: &std::path::Path,
     transport: Transport,
     lose_device_proof: bool,
-    policy_time: Option<chrono::DateTime<Utc>>,
+    policy_time: Option<UtcTime>,
 ) -> (Result<(), String>, Result<(), String>) {
     let id = f.pairing.device_id;
     let identity =
@@ -525,7 +525,7 @@ pub(super) fn exchange_files(
                         &f.state.registry,
                         pairing,
                         direct,
-                        policy_time.unwrap_or_else(Utc::now),
+                        policy_time.unwrap_or_else(UtcTime::now),
                     )?;
                     v2::check_channel(
                         &f.state.coven_home,

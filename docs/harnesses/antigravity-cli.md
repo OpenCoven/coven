@@ -9,10 +9,7 @@ description: "Install and use Coven's experimental opt-in adapter recipe for Goo
 source_adjacent_reason: "Tracks the experimental Antigravity CLI adapter recipe and its argv contract implemented in harness.rs."
 ---
 
-Antigravity CLI 0.1.0 is an **experimental opt-in recipe**, not a bundled default
-harness. Users opt in with `coven adapter install agy`; the recipe stays
-experimental until the checklist under [Current maturity](#current-maturity) is
-complete. It has no `coven-runtimes` registry entry yet.
+The [Antigravity CLI 0.1.0 registry entry](https://github.com/OpenCoven/coven-runtimes/blob/main/registry/runtimes/agy/0.1.0.json) defines an **experimental opt-in recipe**. Coven leaves it out of the default harness set. Install it with `coven adapter install agy`. The recipe stays experimental until the [maturity checklist](#current-maturity) is complete.
 
 Coven does not embed or fork the Antigravity CLI. It launches the installed,
 unmodified `agy` binary in its documented headless mode. A plain `coven run agy`
@@ -268,9 +265,7 @@ Not yet done, and required before this graduates past experimental:
 - the same on Linux and Windows;
 - continuity across launches, by storing the conversation id `agy` reports and
   resuming with `--conversation`;
-- familiar identity in stream sessions, and stdin turns for
-  `--stream-json-input`;
-- a `coven-runtimes` registry entry with these recipe bytes.
+- familiar identity in stream sessions and stdin turns for `--stream-json-input`.
 
 ## Upstream references
 

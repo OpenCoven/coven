@@ -27,7 +27,7 @@
 //! first answer.
 
 use crate::timestamp::Rfc3339;
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -89,7 +89,7 @@ impl EvidenceDetermination {
 pub fn execute_occurrence_recovery(
     conn: &Connection,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RecoveryExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(RecoveryExecution::Rejected(error));
@@ -359,7 +359,7 @@ pub(crate) fn decide(
     conn: &Connection,
     inputs: &RecoveryInputs,
     determination: EvidenceDetermination,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<RecoveryDecision, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
     let RecoveryInputs {
@@ -426,7 +426,7 @@ pub(crate) fn decide(
             // A run without a deadline has none to pass.
             let deadline_open = match timeout_at {
                 Some(timeout_at) => {
-                    DateTime::parse_from_rfc3339(timeout_at).map_err(|error| {
+                    crate::timestamp::parse_rfc3339(timeout_at).map_err(|error| {
                         format!("run `{run_id}` has an invalid timeout: {error}")
                     })? > now
                 }
@@ -465,7 +465,7 @@ pub(crate) fn decide(
 fn recover_in(
     conn: &Connection,
     request: &RecoverRequest,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<Value, ErrorEnvelope>, String> {
     let inputs = match recovery_inputs(conn, &request.occurrence_id)? {
         Ok(inputs) => inputs,
@@ -484,7 +484,7 @@ fn apply(
     request: &RecoverRequest,
     inputs: &RecoveryInputs,
     decision: RecoveryDecision,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Value, String> {
     let RecoveryInputs {
         automation_id, run, ..
@@ -612,7 +612,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
         .expect("occurrence recovery error messages satisfy protocol bounds")
 }
 
-fn iso(now: DateTime<Utc>) -> String {
+fn iso(now: UtcTime) -> String {
     now.millis_z()
 }
 
@@ -630,12 +630,11 @@ mod tests {
         settle_finished_runs,
     };
     use crate::automations::store::insert_definition;
-    use chrono::TimeZone;
 
     const OCCURRENCE: &str = "occurrence.notes-1";
 
-    fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 5, 9, 0, 0).unwrap()
+    fn now() -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 5, 9, 0, 0).unwrap()
     }
 
     fn store() -> (tempfile::TempDir, Connection) {
@@ -652,7 +651,7 @@ mod tests {
         recovering_at(now())
     }
 
-    fn recovering_at(at: DateTime<Utc>) -> (tempfile::TempDir, Connection, String) {
+    fn recovering_at(at: UtcTime) -> (tempfile::TempDir, Connection, String) {
         let (temp, conn, run_id) = dispatched_at(at);
         mark_unconfirmed_stop_for_recovery(&conn, &run_id, "timeout stop was not confirmed", at)
             .unwrap();
@@ -666,7 +665,7 @@ mod tests {
     }
 
     /// A store with routine `notes` whose first occurrence is running.
-    fn dispatched_at(at: DateTime<Utc>) -> (tempfile::TempDir, Connection, String) {
+    fn dispatched_at(at: UtcTime) -> (tempfile::TempDir, Connection, String) {
         let (temp, conn) = store();
         let routine = RoutineDefinition::from_json(&json!({
             "schemaVersion": 1, "id": "notes", "name": "Notes", "status": "ACTIVE",
@@ -705,8 +704,8 @@ mod tests {
     /// stop, and a daemon restart then lost the session. The cancellation's stop
     /// fence is still on the run. Cancellation fences stops on the real clock,
     /// so this store uses it too.
-    fn cancelled_without_confirmation() -> (tempfile::TempDir, Connection, String, DateTime<Utc>) {
-        let at = Utc::now();
+    fn cancelled_without_confirmation() -> (tempfile::TempDir, Connection, String, UtcTime) {
+        let at = UtcTime::now();
         let (temp, conn, run_id) = dispatched_at(at);
         let CancelExecution::Success { payload, .. } = execute_occurrence_cancel(
             &conn,
@@ -735,7 +734,7 @@ mod tests {
 
     /// Recovers with a retry and dispatches the retried attempt, returning its
     /// session.
-    fn retried(conn: &Connection, run_id: &str, at: DateTime<Utc>) -> String {
+    fn retried(conn: &Connection, run_id: &str, at: UtcTime) -> String {
         let RecoveryExecution::Success { .. } = execute_occurrence_recovery(
             conn,
             request("adopt:recover:retry", "retry_with_new_attempt"),
@@ -775,7 +774,7 @@ mod tests {
             ("failed_deterministic", "failed"),
             ("retry_with_new_attempt", "planned"),
         ] {
-            let (temp, conn, _) = recovering_at(Utc::now());
+            let (temp, conn, _) = recovering_at(UtcTime::now());
             let flat = request("adopt:recover:envelope", determination);
             let mut payload = flat.as_object().unwrap().clone();
             payload.remove("action");
@@ -812,7 +811,7 @@ mod tests {
                 crate::control_plane::route_action(changed, &conn, &NoopSessionRuntime);
             assert_eq!(conflict.error.unwrap()["code"], "ADOPTION_REPLAY_MISMATCH");
             let RecoveryExecution::Success { payload, replayed } =
-                execute_occurrence_recovery(&conn, flat, Utc::now()).unwrap()
+                execute_occurrence_recovery(&conn, flat, UtcTime::now()).unwrap()
             else {
                 panic!("flat recovery replay was refused");
             };
@@ -821,7 +820,7 @@ mod tests {
         }
     }
 
-    fn refused(conn: &Connection, body: Value, at: DateTime<Utc>) -> ErrorCode {
+    fn refused(conn: &Connection, body: Value, at: UtcTime) -> ErrorCode {
         match execute_occurrence_recovery(conn, body, at).unwrap() {
             RecoveryExecution::Rejected(error) => error.code(),
             success => panic!("expected a refusal, got {success:?}"),
@@ -1032,7 +1031,7 @@ mod tests {
             refused(
                 &conn,
                 request("adopt:recover:late", "retry_with_new_attempt"),
-                now() + chrono::TimeDelta::hours(1)
+                now() + jiff::SignedDuration::from_hours(1)
             ),
             ErrorCode::DeadlineExceeded
         );
@@ -1077,7 +1076,7 @@ mod tests {
     }
 
     /// The code and message of a refused recovery.
-    fn refusal(conn: &Connection, body: Value, at: DateTime<Utc>) -> (ErrorCode, String) {
+    fn refusal(conn: &Connection, body: Value, at: UtcTime) -> (ErrorCode, String) {
         match execute_occurrence_recovery(conn, body, at).unwrap() {
             RecoveryExecution::Rejected(error) => {
                 let message = serde_json::to_value(&error).unwrap()["message"]

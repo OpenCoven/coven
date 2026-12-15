@@ -1,6 +1,6 @@
 //! Owned, cooperative diagnostic read budget. No caller handlers are replaced.
+use crate::timestamp::UtcTime;
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     path::Path,
@@ -83,7 +83,7 @@ fn install_budget(
     Ok(exhausted)
 }
 
-pub(super) fn inspect(source: &Connection, now: DateTime<Utc>) -> Result<super::Report> {
+pub(super) fn inspect(source: &Connection, now: UtcTime) -> Result<super::Report> {
     let path = source
         .path()
         .filter(|path| !path.is_empty())
@@ -91,7 +91,7 @@ pub(super) fn inspect(source: &Connection, now: DateTime<Utc>) -> Result<super::
     inspect_path(Path::new(path), now)
 }
 
-pub(super) fn inspect_path(path: &Path, now: DateTime<Utc>) -> Result<super::Report> {
+pub(super) fn inspect_path(path: &Path, now: UtcTime) -> Result<super::Report> {
     let started = Instant::now();
     let mut conn = open_existing(path)?;
     if started.elapsed() >= ELAPSED_BUDGET {

@@ -39,12 +39,12 @@
 // serialized across threads and processes by a lock file beside the ledger.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -566,7 +566,7 @@ impl Drop for OpenRunCall<'_> {
             self.session_id,
             "failed",
             None,
-            &Utc::now().nanos_z(),
+            &UtcTime::now().nanos_z(),
         );
         self.settle(None);
     }
@@ -902,7 +902,7 @@ fn save_file(path: &Path, file: &CovenCallsFile) -> Result<()> {
 }
 
 fn now_iso() -> String {
-    Utc::now().millis_z()
+    UtcTime::now().millis_z()
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {

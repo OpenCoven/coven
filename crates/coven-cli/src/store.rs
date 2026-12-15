@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -10,7 +11,7 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use chrono::{Duration, Utc};
+use jiff::SignedDuration as Duration;
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -25,11 +26,16 @@ use crate::{
 pub(crate) mod direct_owner;
 mod durability;
 mod schema;
+
+/// Use the initialization classifier and reference guard in one caller-owned read snapshot.
+pub(crate) fn inspect_audit_schema(conn: &Connection) -> Result<String> {
+    let state = schema::load_ward_audit_schema_state(conn)?;
+    schema::ensure_no_dangling_ward_audit_references(conn, "compatibility check")?;
+    Ok(state)
+}
 pub(crate) use durability::{barrier as durable_barrier, transaction as durable_transaction};
 
-// Keep these public paths stable for callers while schema owns the defaults.
-#[allow(unused_imports)]
-pub use schema::{DEFAULT_WARD_AUDIT_CAPACITY_BYTES, WARD_AUDIT_WAL_LIMIT_BYTES};
+pub use schema::WARD_AUDIT_WAL_LIMIT_BYTES;
 
 const MAINTENANCE_LAST_PRUNE_KEY: &str = "maintenance_last_prune_at";
 const MAINTENANCE_LAST_CHECKPOINT_KEY: &str = "maintenance_last_checkpoint_at";
@@ -158,6 +164,8 @@ impl std::error::Error for AdoptionRetentionError {}
 #[derive(Debug)]
 pub enum AdoptionResolution {
     Absent,
+    Fenced,
+    AuthorityLost,
     Replay {
         adoption_id: String,
         session: SessionRecord,
@@ -169,6 +177,8 @@ pub enum AdoptionResolution {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputAdoptionResult {
+    Fenced,
+    AuthorityLost,
     Adopted {
         adoption_id: String,
         lease_id: String,
@@ -1265,7 +1275,7 @@ pub fn open_existing_store_read_only(path: &Path) -> Result<Option<Connection>> 
     Ok(Some(conn))
 }
 
-fn open_existing_store_writable(path: &Path) -> Result<Option<Connection>> {
+pub(crate) fn open_existing_store_writable(path: &Path) -> Result<Option<Connection>> {
     if !existing_store_file_present(path)? {
         return Ok(None);
     }
@@ -2851,16 +2861,14 @@ where
         .transpose()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn load_request_adoption_by_key(
+pub(crate) fn load_request_adoption_by_key(
     conn: &Connection,
     adoption_key: &str,
 ) -> Result<Option<RequestAdoptionRecord>> {
     load_request_adoption(conn, "adoption_key = ?1", [adoption_key])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn load_launch_adoption_by_scope(
+pub(crate) fn load_launch_adoption_by_scope(
     conn: &Connection,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2893,8 +2901,7 @@ fn load_launch_adoption_for_session(
     )
 }
 
-#[cfg(test)]
-fn load_request_adoption_by_id(
+pub(crate) fn load_request_adoption_by_id(
     conn: &Connection,
     adoption_id: &str,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2910,7 +2917,6 @@ fn load_request_adoption_by_id(
 // rather than propagated. Adding context on top would not be enough: the
 // original message would still render in the debug/`{:#}` chain, so the
 // source error is discarded, not wrapped.
-#[cfg_attr(not(test), allow(dead_code))]
 fn replay_resolution(
     conn: &Connection,
     record: RequestAdoptionRecord,
@@ -2931,8 +2937,7 @@ fn replay_resolution(
 // Distinct scope from a *different* key colliding with an in-flight launch
 // attempt (see `load_launch_adoption_by_scope`), which stays reported at
 // `executionBinding.attemptId`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn keyed_adoption_mismatch(
+pub(crate) fn keyed_adoption_mismatch(
     record: &RequestAdoptionRecord,
     operation: RequestAdoptionOperation,
     session_id: Option<&str>,
@@ -2982,12 +2987,30 @@ fn launch_adoption_key_miss_test_hook() {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn resolve_launch_adoption(
     conn: &Connection,
     request: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<AdoptionResolution> {
+    resolve_launch_adoption_with_authority(conn, request, binding, None)
+}
+
+pub fn resolve_launch_adoption_with_authority(
+    conn: &Connection,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
+) -> Result<AdoptionResolution> {
+    if let Some(expected) = expected_authority_id {
+        match crate::adoption_resolution::store::check_authority(conn, expected) {
+            Ok(()) => {}
+            Err(crate::adoption_resolution::ResolutionError::AuthorityLost) => {
+                return Ok(AdoptionResolution::AuthorityLost)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     if let Some(record) = load_request_adoption_by_key(conn, &request.key)? {
         if let Some(field) = keyed_adoption_mismatch(
             &record,
@@ -3002,6 +3025,16 @@ pub fn resolve_launch_adoption(
     }
     #[cfg(test)]
     launch_adoption_key_miss_test_hook();
+    let exclusion = exclusion_admission_resolution(
+        conn,
+        RequestAdoptionOperation::Launch,
+        None,
+        request,
+        binding,
+    )?;
+    if !matches!(exclusion, AdoptionResolution::Absent) {
+        return Ok(exclusion);
+    }
     if load_launch_adoption_by_scope(conn, binding)?.is_some() {
         return Ok(AdoptionResolution::Conflict {
             field: "executionBinding.attemptId",
@@ -3010,15 +3043,40 @@ pub fn resolve_launch_adoption(
     Ok(AdoptionResolution::Absent)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn resolve_input_adoption(
     conn: &Connection,
     session_id: &str,
     request: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<AdoptionResolution> {
+    resolve_input_adoption_with_authority(conn, session_id, request, binding, None)
+}
+
+pub fn resolve_input_adoption_with_authority(
+    conn: &Connection,
+    session_id: &str,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
+) -> Result<AdoptionResolution> {
+    if let Some(expected) = expected_authority_id {
+        match crate::adoption_resolution::store::check_authority(conn, expected) {
+            Ok(()) => {}
+            Err(crate::adoption_resolution::ResolutionError::AuthorityLost) => {
+                return Ok(AdoptionResolution::AuthorityLost)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let Some(record) = load_request_adoption_by_key(conn, &request.key)? else {
-        return Ok(AdoptionResolution::Absent);
+        return exclusion_admission_resolution(
+            conn,
+            RequestAdoptionOperation::Input,
+            Some(session_id),
+            request,
+            binding,
+        );
     };
     if let Some(field) = keyed_adoption_mismatch(
         &record,
@@ -3032,7 +3090,25 @@ pub fn resolve_input_adoption(
     replay_resolution(conn, record)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+fn exclusion_admission_resolution(
+    conn: &Connection,
+    operation: RequestAdoptionOperation,
+    session_id: Option<&str>,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+) -> Result<AdoptionResolution> {
+    use crate::adoption_resolution::ResolutionError;
+    match crate::adoption_resolution::store::exclusion_denial(
+        conn, operation, session_id, request, binding,
+    )? {
+        None => Ok(AdoptionResolution::Absent),
+        Some(ResolutionError::Fenced) => Ok(AdoptionResolution::Fenced),
+        Some(ResolutionError::AuthorityLost) => Ok(AdoptionResolution::AuthorityLost),
+        Some(ResolutionError::Conflict(field)) => Ok(AdoptionResolution::Conflict { field }),
+        Some(error) => Err(error.into()),
+    }
+}
+
 fn validated_adoption_binding_json(
     conn: &Connection,
     session_id: &str,
@@ -3061,7 +3137,6 @@ fn validated_adoption_binding_json(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_launch_adoption(
     conn: &Connection,
     adoption_id: &str,
@@ -3101,7 +3176,6 @@ pub fn insert_launch_adoption(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_input_adoption(
     conn: &Connection,
     adoption_id: &str,
@@ -3207,6 +3281,7 @@ fn session_has_request_adoption(conn: &Connection, session_id: &str) -> Result<b
     conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM request_adoptions WHERE session_id = ?1
+             UNION ALL SELECT 1 FROM adoption_exclusions WHERE session_id = ?1
          )",
         [session_id],
         |row| row.get(0),
@@ -4201,53 +4276,64 @@ pub fn acquire_session_input_lease_and_adopt(
     binding: &crate::execution_binding::ExecutionBinding,
     now: &str,
 ) -> Result<InputAdoptionResult> {
-    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    match resolve_input_adoption(&transaction, session_id, request, binding)? {
-        AdoptionResolution::Replay { .. } => {
-            transaction.commit()?;
-            return Ok(InputAdoptionResult::Replay);
-        }
-        AdoptionResolution::Conflict { .. } => {
-            transaction.commit()?;
-            return Ok(InputAdoptionResult::Conflict);
-        }
-        AdoptionResolution::Absent => {}
-    }
-    let status = transaction
-        .query_row(
-            "SELECT status FROM sessions WHERE id = ?1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .context("failed to check adopted input session liveness")?;
-    if status.as_deref() != Some(crate::RUNNING_SESSION_STATUS) {
-        transaction.rollback()?;
-        return Ok(InputAdoptionResult::NotLive);
-    }
-    if session_input_handoff_fenced(&transaction, session_id)? {
-        transaction.commit()?;
-        return Ok(InputAdoptionResult::HandoffFenced);
-    }
+    acquire_session_input_lease_and_adopt_with_authority(
+        conn, session_id, request, binding, now, None,
+    )
+}
 
-    let adoption_id = uuid::Uuid::new_v4().to_string();
-    let lease_id = uuid::Uuid::new_v4().to_string();
-    transaction.execute(
-        "INSERT INTO session_input_leases (id, session_id, created_at) VALUES (?1, ?2, ?3)",
-        params![&lease_id, session_id, now],
-    )?;
-    insert_input_adoption(
-        &transaction,
-        &adoption_id,
-        session_id,
-        request,
-        binding,
-        now,
-    )?;
-    transaction.commit()?;
-    Ok(InputAdoptionResult::Adopted {
-        adoption_id,
-        lease_id,
+pub fn acquire_session_input_lease_and_adopt_with_authority(
+    conn: &mut Connection,
+    session_id: &str,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    now: &str,
+    expected_authority_id: Option<&str>,
+) -> Result<InputAdoptionResult> {
+    crate::adoption_resolution::before_admission_commit();
+    durable_transaction(conn, || {
+        match resolve_input_adoption_with_authority(
+            conn,
+            session_id,
+            request,
+            binding,
+            expected_authority_id,
+        )? {
+            AdoptionResolution::Replay { .. } => {
+                return Ok(InputAdoptionResult::Replay);
+            }
+            AdoptionResolution::Conflict { .. } => {
+                return Ok(InputAdoptionResult::Conflict);
+            }
+            AdoptionResolution::Fenced => return Ok(InputAdoptionResult::Fenced),
+            AdoptionResolution::AuthorityLost => return Ok(InputAdoptionResult::AuthorityLost),
+            AdoptionResolution::Absent => {}
+        }
+        let status = conn
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("failed to check adopted input session liveness")?;
+        if status.as_deref() != Some(crate::RUNNING_SESSION_STATUS) {
+            return Ok(InputAdoptionResult::NotLive);
+        }
+        if session_input_handoff_fenced(conn, session_id)? {
+            return Ok(InputAdoptionResult::HandoffFenced);
+        }
+
+        let adoption_id = uuid::Uuid::new_v4().to_string();
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO session_input_leases (id, session_id, created_at) VALUES (?1, ?2, ?3)",
+            params![&lease_id, session_id, now],
+        )?;
+        insert_input_adoption(conn, &adoption_id, session_id, request, binding, now)?;
+        Ok(InputAdoptionResult::Adopted {
+            adoption_id,
+            lease_id,
+        })
     })
 }
 
@@ -4534,7 +4620,7 @@ pub fn get_sensitive_artifact(
     .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn count_sensitive_artifacts(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT COUNT(*) FROM sensitive_artifacts", [], |row| {
         row.get(0)
@@ -4992,7 +5078,7 @@ fn storage_health_with_free_disk(
     let config = privacy::load_with_settings(coven_home, crate::settings::cached())
         .context("failed to load privacy settings for storage health")?;
     let retention_cutoff =
-        retention_cutoff(&Utc::now().nanos_z(), config.log_retention_days.max(1))?;
+        retention_cutoff(&UtcTime::now().nanos_z(), config.log_retention_days.max(1))?;
     parse_rfc3339_utc(&retention_cutoff).context("failed to parse calculated retention cutoff")?;
     let store_path = coven_home.join("coven.sqlite3");
     let conn = open_existing_store_read_only(&store_path)?
@@ -5039,7 +5125,7 @@ fn storage_health_snapshot_from_connection(
     let config = privacy::load_with_settings(coven_home, crate::settings::cached())
         .context("failed to load privacy settings for storage health")?;
     let retention_cutoff =
-        retention_cutoff(&Utc::now().nanos_z(), config.log_retention_days.max(1))?;
+        retention_cutoff(&UtcTime::now().nanos_z(), config.log_retention_days.max(1))?;
     let retention_cutoff = parse_rfc3339_utc(&retention_cutoff)
         .context("failed to parse calculated retention cutoff")?;
     // `MIN(created_at)` is NULL on an empty ledger, so the column type has to be
@@ -5151,17 +5237,14 @@ fn public_maintenance_error(value: Option<String>) -> Option<String> {
 
 fn maintenance_age_seconds(timestamp: Option<&str>) -> Option<u64> {
     let timestamp = timestamp?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
-    (Utc::now() - parsed.with_timezone(&Utc))
-        .to_std()
+    let parsed = crate::timestamp::parse_rfc3339(timestamp).ok()?;
+    std::time::Duration::try_from(UtcTime::now() - parsed)
         .ok()
         .map(|duration| duration.as_secs())
 }
 
-fn parse_rfc3339_utc(timestamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
+fn parse_rfc3339_utc(timestamp: &str) -> Option<UtcTime> {
+    crate::timestamp::parse_rfc3339(timestamp).ok()
 }
 
 fn wal_path(store_path: &Path) -> PathBuf {
@@ -5198,25 +5281,26 @@ fn set_store_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 fn retention_duration(days: u64) -> Result<Duration> {
     let days = i64::try_from(days).context("retention days exceed the supported integer range")?;
-    Duration::try_days(days).context("retention days exceed the supported duration range")
+    let millis = days
+        .checked_mul(86_400_000)
+        .context("retention days exceed the supported duration range")?;
+    Ok(jiff::SignedDuration::from_millis(millis))
 }
 
 pub fn retention_cutoff(now: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(now)
-        .map(|dt| dt.with_timezone(&Utc))
-        .context("invalid retention cutoff timestamp")?;
+    let parsed =
+        crate::timestamp::parse_rfc3339(now).context("invalid retention cutoff timestamp")?;
     let cutoff = parsed
-        .checked_sub_signed(retention_duration(days)?)
+        .checked_sub(retention_duration(days)?)
         .context("retention cutoff timestamp exceeds the supported date range")?;
     Ok(cutoff.nanos_z())
 }
 
 fn retention_expires_at(created_at: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(created_at)
-        .map(|dt| dt.with_timezone(&Utc))
+    let parsed = crate::timestamp::parse_rfc3339(created_at)
         .context("invalid retention expiry timestamp")?;
     let expires_at = parsed
-        .checked_add_signed(retention_duration(days)?)
+        .checked_add(retention_duration(days)?)
         .context("retention expiry timestamp exceeds the supported date range")?;
     Ok(expires_at.nanos_z())
 }
@@ -8928,10 +9012,9 @@ END;
 
         let payload = "x".repeat(2_048);
         let mut pages_at_steady_state = None;
-        let start =
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&Utc);
+        let start = crate::timestamp::parse_rfc3339("2026-01-01T00:00:00Z")?;
         for day in 0..65 {
-            let created_at = (start + Duration::days(day)).nanos_z();
+            let created_at = (start + jiff::SignedDuration::from_hours(day * 24)).nanos_z();
             let conn = open_store(&path)?;
             insert_event(
                 &conn,
@@ -10722,7 +10805,16 @@ END;
         {
             let conn = open_initialized_store(&path)?;
             conn.execute_batch(
-                "DROP TRIGGER request_adoptions_no_update;
+                "-- This fixture exercises pre-O4 repair. Modern initialization also
+                 -- installs O4, so remove that synthetic layer before preparing
+                 -- the historical schema. An actual O4 store cannot discard or
+                 -- reconstruct retained discovery evidence after such deletion.
+                 DROP TRIGGER o4_adoption_guard;
+                 DROP TRIGGER o4_adoption_index;
+                 DROP TABLE adoption_resolution_entries;
+                 DROP TABLE adoption_exclusions;
+                 DROP TABLE adoption_resolution_authority;
+                 DROP TRIGGER request_adoptions_no_update;
                  DROP TRIGGER request_adoptions_no_delete;
                  DELETE FROM request_adoptions WHERE session_id IN ('bound-2', 'bound-3');",
             )?;

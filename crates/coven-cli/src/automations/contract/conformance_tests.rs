@@ -1,9 +1,9 @@
+use crate::timestamp::UtcTime;
 use std::fs;
 use std::path::Path;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{DateTime, Duration, Utc};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
@@ -37,10 +37,8 @@ const KEY_ID: &str = "fixture-release-key";
 
 type MutationCase = (&'static str, fn(&mut Value), ConformanceResultError);
 
-fn now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-09-10T13:00:00.000Z")
-        .expect("fixed test timestamp")
-        .with_timezone(&Utc)
+fn now() -> UtcTime {
+    crate::timestamp::parse_rfc3339("2026-09-10T13:00:00.000Z").expect("fixed test timestamp")
 }
 
 fn digest(seed: char) -> String {
@@ -228,7 +226,8 @@ fn expected_policy() -> ExpectedPolicyBinding {
 }
 
 fn audit_trust_policy() -> ConformanceTrustPolicy {
-    ConformanceTrustPolicy::new(None, [], [], Duration::hours(1)).expect("valid audit trust policy")
+    ConformanceTrustPolicy::new(None, [], [], jiff::SignedDuration::from_hours(1))
+        .expect("valid audit trust policy")
 }
 
 fn environment(os: &str, arch: &str, runtime: &str) -> ConformanceEnvironment {
@@ -278,7 +277,7 @@ fn release_trust_policy(
         Some(expected_policy()),
         requirements,
         [fixture_environment()],
-        Duration::hours(1),
+        jiff::SignedDuration::from_hours(1),
     )
     .expect("valid release trust policy");
     policy
@@ -1039,7 +1038,7 @@ fn release_policy_rejects_duplicate_profile_and_suite_requirements() {
             Some(expected_policy()),
             [structural.clone(), structural],
             [fixture_environment()],
-            Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         )
         .expect_err("duplicate profile requirements must fail"),
         ConformanceResultError::TrustPolicyInvalid
@@ -1059,7 +1058,7 @@ fn release_policy_rejects_duplicate_profile_and_suite_requirements() {
             Some(expected_policy()),
             [profile_requirement(ConformanceProfile::Full)],
             [fixture_environment()],
-            Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         )
         .expect_err("full policy must pin all component profile inventories"),
         ConformanceResultError::TrustPolicyInvalid
@@ -1073,7 +1072,7 @@ fn release_policy_requires_a_nonempty_exact_environment_allowlist() {
             Some(expected_policy()),
             [profile_requirement(ConformanceProfile::Full)],
             [],
-            Duration::hours(1),
+            jiff::SignedDuration::from_hours(1),
         )
         .expect_err("release environment allowlist must not be empty"),
         ConformanceResultError::TrustPolicyInvalid

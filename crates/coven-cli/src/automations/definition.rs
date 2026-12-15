@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono_tz::Tz;
+use jiff::tz::{TimeZone, TimeZoneDatabase};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
@@ -31,33 +31,50 @@ pub enum RoutineStatus {
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutineTimezone {
     /// Compatibility input only. Durable definitions must resolve this to an
     /// exact IANA zone before they are stored.
     Local,
     Utc,
-    Iana(Tz),
+    Iana(TimeZone),
 }
 
 impl RoutineTimezone {
-    fn parse(value: &str) -> Result<Self, String> {
+    pub(super) fn parse(value: &str) -> Result<Self, String> {
         match value {
             "local" => Ok(Self::Local),
             "utc" => Ok(Self::Utc),
-            value => value.parse::<Tz>().map(Self::Iana).map_err(|_| {
-                format!(
+            // Jiff lookup ignores case. The wire contract requires exact names,
+            // preserves aliases and excludes the tzdb placeholder Factory.
+            value => {
+                let zone = TimeZoneDatabase::bundled()
+                    .get(value)
+                    .ok()
+                    .filter(|tz| value != "Factory" && tz.iana_name() == Some(value));
+                zone.map(Self::Iana).ok_or_else(|| format!(
                     "timezone must be `utc`, compatibility input `local`, or a valid IANA timezone, got `{value}`"
-                )
-            }),
+                ))
+            }
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Local => "local",
             Self::Utc => "utc",
-            Self::Iana(timezone) => timezone.name(),
+            Self::Iana(timezone) => timezone.iana_name().expect("validated IANA name"),
+        }
+    }
+
+    pub(super) fn zone(&self) -> Result<TimeZone, String> {
+        match self {
+            Self::Utc => Ok(TimeZone::UTC),
+            Self::Iana(zone) => Ok(zone.clone()),
+            Self::Local => Err(
+                "timezone `local` must be resolved to an exact IANA timezone before scheduling"
+                    .to_string(),
+            ),
         }
     }
 
@@ -111,8 +128,8 @@ impl RoutineTimezone {
         Ok(timezone)
     }
 
-    pub fn is_durable(self) -> bool {
-        self != Self::Local
+    pub fn is_durable(&self) -> bool {
+        *self != Self::Local
     }
 }
 
@@ -707,6 +724,52 @@ mod tests {
             serde_json::to_value(definition).unwrap()["timezone"],
             "America/New_York"
         );
+    }
+
+    #[test]
+    fn durable_name_validation_and_definition_round_trips_agree() {
+        use super::super::contract::types::Timezone;
+        for name in [
+            "utc",
+            "UTC",
+            "Etc/UTC",
+            "US/Eastern",
+            "Canada/Pacific",
+            "EST5EDT",
+        ] {
+            let zone: RoutineTimezone = serde_json::from_value(json!(name)).unwrap();
+            assert_eq!(serde_json::to_value(&zone).unwrap(), json!(name));
+            assert_eq!(Timezone::new(name.into()).unwrap().as_str(), name);
+            assert_eq!(
+                RoutineTimezone::Local
+                    .resolve_local_with(|| Ok(name.into()))
+                    .unwrap(),
+                zone
+            );
+        }
+        for name in [
+            "uTc",
+            "europe/berlin",
+            "AMERICA/VANCOUVER",
+            "Factory",
+            "Z",
+            "+02:00",
+            "UTC ",
+            "",
+        ] {
+            assert!(
+                serde_json::from_value::<RoutineTimezone>(json!(name)).is_err(),
+                "{name}"
+            );
+            assert!(Timezone::new(name.into()).is_err(), "{name}");
+            assert!(RoutineTimezone::Local
+                .resolve_local_with(|| Ok(name.into()))
+                .is_err());
+        }
+        assert!(Timezone::new("local".into()).is_err());
+        assert!(RoutineTimezone::Local
+            .resolve_local_with(|| Ok("local".into()))
+            .is_err());
     }
 
     #[test]

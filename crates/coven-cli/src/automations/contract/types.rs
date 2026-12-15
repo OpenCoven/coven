@@ -282,7 +282,7 @@ fn matches_rrule_reference(value: &str) -> bool {
 }
 
 fn matches_timezone(value: &str) -> bool {
-    value != "local" && (value == "utc" || value.parse::<chrono_tz::Tz>().is_ok())
+    super::super::definition::RoutineTimezone::parse(value).is_ok_and(|zone| zone.is_durable())
 }
 
 fn matches_prompt(value: &str) -> bool {

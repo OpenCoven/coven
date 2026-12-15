@@ -193,12 +193,23 @@ pub(crate) fn probe_stdout(
     total_deadline: Instant,
     output_limit: usize,
 ) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    probe_stdout_diagnostic(binary, args, total_deadline, output_limit).ok()
+}
+
+// Only static failure phases may cross the installer boundary. In particular,
+// do not propagate OS errors with paths or any child output.
+pub(crate) fn probe_stdout_diagnostic(
+    binary: &Path,
+    args: &[&str],
+    total_deadline: Instant,
+    output_limit: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>), &'static str> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::mpsc::{self, TryRecvError};
     use std::time::{Duration, Instant};
 
-    let probe_deadline = probe_deadline(total_deadline, Instant::now)?;
+    let probe_deadline = probe_deadline(total_deadline, Instant::now).ok_or("deadline expired")?;
 
     let mut command = Command::new(binary);
     command
@@ -207,7 +218,8 @@ pub(crate) fn probe_stdout(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let (mut child, mut process_tree) =
-        crate::pty_runner::spawn_strict_child_process_tree(&mut command).ok()?;
+        crate::pty_runner::spawn_strict_child_process_tree(&mut command)
+            .map_err(|_| "launch failed")?;
     let terminate_and_reap = |process_tree: &mut crate::pty_runner::StrictChildProcessTree,
                               child: &mut std::process::Child| {
         process_tree.terminate(child);
@@ -228,7 +240,7 @@ pub(crate) fn probe_stdout(
         Some(stdout) => stdout,
         None => {
             terminate_and_reap(&mut process_tree, &mut child);
-            return None;
+            return Err("stdout unavailable");
         }
     };
     let (sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
@@ -247,9 +259,13 @@ pub(crate) fn probe_stdout(
         if output.is_none() {
             match receiver.try_recv() {
                 Ok(Ok(bytes)) if bytes.len() <= output_limit => output = Some(bytes),
-                Ok(Ok(_)) | Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                Ok(Ok(_)) => {
                     terminate_and_reap(&mut process_tree, &mut child);
-                    return None;
+                    return Err("output limit exceeded");
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    terminate_and_reap(&mut process_tree, &mut child);
+                    return Err("read failed");
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -267,18 +283,20 @@ pub(crate) fn probe_stdout(
                 Ok(None) => {}
                 Err(_) => {
                     terminate_and_reap(&mut process_tree, &mut child);
-                    return None;
+                    return Err("process status unavailable");
                 }
             }
         }
 
-        if status.is_some() && output.is_some() {
-            return Some((status?, output?));
+        if let Some(exit_status) = status {
+            if let Some(bytes) = output.take() {
+                return Ok((exit_status, bytes));
+            }
         }
 
         if Instant::now() >= probe_deadline {
             terminate_and_reap(&mut process_tree, &mut child);
-            return None;
+            return Err("deadline expired");
         }
         std::thread::sleep(
             Duration::from_millis(10).min(probe_deadline.saturating_duration_since(Instant::now())),
@@ -362,6 +380,23 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn missing_engine_distinguishes_launch_from_an_exhausted_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.exe");
+        let probe =
+            |deadline| probe_stdout_diagnostic(&missing, &["--version"], deadline, 16 * 1024);
+        assert_eq!(probe(Instant::now()).unwrap_err(), "deadline expired");
+        assert_eq!(
+            probe(Instant::now() + PROBE_TIMEOUT).unwrap_err(),
+            "launch failed"
+        );
+        assert_eq!(
+            engine_version(&missing).unwrap_err().to_string(),
+            "engine version probe unavailable"
+        );
     }
 
     #[test]

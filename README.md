@@ -112,10 +112,16 @@ Start with:
 - [Memory](https://docs.opencoven.ai/docs/memory-models)
 - [Troubleshooting](https://docs.opencoven.ai/docs/reference/troubleshooting) — or run `coven doctor` first
 
-This repository keeps only documentation that must evolve with the source:
+If an upgrade leaves Coven unable to open its database, run `coven doctor --compatibility --json` before retrying. This reports the CLI, engine, daemon negotiation and audit schema without initializing or migrating the store. A successful exit means the report was produced. Check `wardAudit.state` and `daemon.state` separately. A migration requires a compatible writer. If the schema is unknown, damaged or inconsistent, keep the profile intact and contact support. For a busy store, retry after active work finishes.
+
+The diagnostic checks write-ahead log databases using a private temporary snapshot of up to 1 GiB. It reports `snapshot_limit` for larger snapshots and `journal_present` for a nonempty rollback journal. Neither result establishes compatibility.
+
+This repository keeps only documentation that must evolve with the source. Start with the four-bucket **[repository docs index](docs/index.md)** to separate live contracts, active plans, and archived history:
 
 | Local document | Why it remains here |
 | --- | --- |
+| [Repository docs index](docs/index.md) | Scannable map of guides, live contracts/specs, active plans, and archived records |
+| [Open work ledger](docs/plans/open-work.md) | Reconciled maintainer ledger of open epics, landed slices, and next unblocked steps |
 | [API contract](docs/API-CONTRACT.md) | Normative `coven.daemon.v1` request, response, error, and compatibility contract |
 | [Architecture](docs/ARCHITECTURE.md) | Source-adjacent crate ownership, authority boundaries, and dependency direction |
 | [Session lifecycle](docs/SESSION-LIFECYCLE.md) | Normative state-machine and persistence behavior |

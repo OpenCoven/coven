@@ -24,6 +24,16 @@ Press Enter again on a detail to read local excerpts. Use O or `/open https://do
 
 External content is untrusted. The reader uses query-free HTTPS on docs.rs, gpui.rs, ratatui.rs, docs.opencoven.ai and the five GitHub repository roots in `reader.rs`. It refuses redirects and proxy inheritance, executes no scripts and submits no forms. There is a four-second connection timeout and a ten-second request timeout. HTML input is limited to 2,000,000 bytes and the display to 350 excerpts of 260 characters each. Truncated pages can omit matches. Reading or pinning never submits text for inference.
 
+## Terminal browser
+
+Run `coven tui --browser` to start in the browser. From native chat use F2 or `/browser`. Esc returns to chat with the draft intact. The numbered tabs, arrow keys, mouse and Tab work in the same terminal. Press ? for controls. Tabs 1 through 4 use a fictional release to demonstrate filtering, comparison, checkboxes and source navigation. Tab 7 reads up to 100 session summaries from the local daemon. Use R to refresh.
+
+On tab 6 press D for the Coven manual or O for an approved URL. The reader groups headings, paragraphs, code and links. Wide terminals also show an outline. Use N for the next heading, L for the next link, Enter to follow it and brackets for document history. Press F to find text, P to pin the current block and B to browse pins. The same source restrictions and size limits apply as in the inspector.
+
+Ask for a Markdown list in chat, then use `/browser reply` or press I in the browser. Tab 5 accepts up to 32 list items. A line like `- [ ] Pack boots` creates a checkbox and `- 40% Food` creates a bar. Imported checkboxes start unchecked. Space toggles the selected task and U undoes a change. Pages are unverified, in-memory notes. They cannot run commands or authorize actions. Clear them with `/clear` or `/new`.
+
+With the optional local model configured below, G sends a one-line instruction for a new page and E sends the revision instruction and previous locally generated page. These explicit page requests are separate from `/ai`. No chat list, reader content or daemon record is attached. The reply can contain up to 12 notes, checkboxes or percentage bars. Esc discards a pending result. Revise an imported page through chat and import it again.
+
 ## Optional layout proposals
 
 The default CLI contains no desktop or inference adapter. The optional desktop companion remains a separate experiment tracked on #2012. Test the common controller and explicitly exercise the public reader with these commands.

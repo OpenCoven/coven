@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashMap;
 use std::io::Write;
 #[cfg(unix)]
@@ -263,6 +264,7 @@ pub struct LiveSessionRuntime {
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
+    adoption_resolution: Option<crate::adoption_resolution::ResolutionHealth>,
     sessions: Arc<Mutex<HashMap<String, LiveSessionHandle>>>,
     main_session_starts: Mutex<HashMap<String, Arc<crate::main_session_start::StartupMonitor>>>,
     shutting_down: AtomicBool,
@@ -685,10 +687,15 @@ impl LiveSessionRuntime {
 
     pub fn try_with_coven_home(coven_home: PathBuf) -> Result<Self> {
         let event_writer = crate::event_writer::EventWriter::start(coven_home.clone())?;
+        // The ready event writer retains its initialized connection throughout
+        // service, including WAL reader state. Health uses only this immutable
+        // snapshot; each request still checks durable continuity itself.
+        let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
+            adoption_resolution,
             sessions: Arc::default(),
             main_session_starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
@@ -778,7 +785,7 @@ impl LiveSessionRuntime {
             owner_home: owner_home.as_deref(),
             deadline: run_deadline(&conn, projection.attempt_id.as_str()),
         };
-        crate::automations::trusted_launch::prepare(&conn, &scoped, chrono::Utc::now())
+        crate::automations::trusted_launch::prepare(&conn, &scoped, UtcTime::now())
             .map_err(|refusal| refused(refusal.code(), refusal.to_string()))
     }
 
@@ -1140,10 +1147,8 @@ fn run_deadline(conn: &rusqlite::Connection, attempt_id: &str) -> Option<Instant
         .ok()
         .flatten()
         .flatten()?;
-    let timeout_at = chrono::DateTime::parse_from_rfc3339(&timeout_at).ok()?;
-    let remaining = (timeout_at.with_timezone(&chrono::Utc) - chrono::Utc::now())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at).ok()?;
+    let remaining = Duration::try_from(timeout_at - UtcTime::now()).unwrap_or(Duration::ZERO);
     Some(Instant::now() + remaining)
 }
 
@@ -1518,6 +1523,10 @@ impl SessionRuntime for LiveSessionRuntime {
         self.event_writer
             .as_ref()
             .map(crate::event_writer::EventWriter::health)
+    }
+
+    fn adoption_resolution_health(&self) -> Option<crate::adoption_resolution::ResolutionHealth> {
+        self.adoption_resolution.clone()
     }
 }
 
@@ -2151,6 +2160,10 @@ impl LiveSessionRuntime {
                 input
                     .write_all(data.as_bytes())
                     .context("failed to write input to live session")?;
+                #[cfg(all(test, unix))]
+                crate::adoption_resolution::faults::pause(
+                    crate::adoption_resolution::faults::FaultBoundary::DuringInputDelivery,
+                );
                 input
                     .flush()
                     .context("failed to flush live session input")?;
@@ -2360,7 +2373,7 @@ fn output_observer_with_cleanup(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if *closed {
                 eprintln!(
-                    "coven daemon: discarded output observed after exit barrier for session `{output_session_id}`"
+                    "coven daemon: discarded output observed after exit barrier for a session"
                 );
                 return;
             }
@@ -2368,10 +2381,10 @@ fn output_observer_with_cleanup(
                 match writer.record_output(&output_session_id, text) {
                     Ok(true) => {}
                     Ok(false) => eprintln!(
-                        "coven daemon: event writer is pressured; raw output for session `{output_session_id}` was rejected"
+                        "coven daemon: event writer is pressured; raw output was rejected"
                     ),
                     Err(error) => eprintln!(
-                        "coven daemon: event writer failed while recording output for session `{output_session_id}`: {error:#}"
+                        "coven daemon: event writer failed while recording output: {error:#}"
                     ),
                 }
             }
@@ -2395,9 +2408,7 @@ fn output_observer_with_cleanup(
             }
             if let Some(writer) = exit_writer.as_ref() {
                 if let Err(error) = writer.record_exit(&exit_session_id, result) {
-                    eprintln!(
-                        "coven daemon: failed to persist exit for session `{exit_session_id}`: {error:#}"
-                    );
+                    eprintln!("coven daemon: failed to persist exit: {error:#}");
                 }
             }
             drop(closed);
@@ -3350,7 +3361,8 @@ pub const STALE_CREATED_TTL_SECS: i64 = 600;
 /// exit path will ever fail it. A live direct owner still wins after the TTL.
 pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Result<usize> {
     let conn = crate::store::open_store(&coven_home.join("coven.sqlite3"))?;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS)).nanos_z();
+    let cutoff =
+        (UtcTime::now() - jiff::SignedDuration::from_secs(STALE_CREATED_TTL_SECS)).nanos_z();
     crate::store::mark_stale_created_sessions_failed(&conn, &cutoff, updated_at)
 }
 
@@ -7051,7 +7063,7 @@ where
                 Ok(body) => crate::session_policy::restricted_response(
                     body.as_deref().map(str::as_bytes),
                     authority,
-                    chrono::Utc::now().timestamp_millis(),
+                    UtcTime::now().timestamp_millis(),
                 )?,
                 Err(error) if error.downcast_ref::<std::string::FromUtf8Error>().is_some() => {
                     crate::session_policy::invalid_request(
@@ -10672,7 +10684,7 @@ mod tests {
                     "created",
                     "running",
                     None,
-                    &chrono::Utc::now().rfc3339_offset(),
+                    &UtcTime::now().rfc3339_offset(),
                 )?;
                 anyhow::ensure!(changed, "created row did not publish running");
                 let _ = published_tx.send(());
@@ -13363,8 +13375,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(include_str!(
             "../../../spec/coven-session-policy/v1/fixtures/request.json"
         ))?;
-        value["expiresAtUnixMs"] =
-            serde_json::json!(chrono::Utc::now().timestamp_millis() + 300_000);
+        value["expiresAtUnixMs"] = serde_json::json!(UtcTime::now().timestamp_millis() + 300_000);
         value["launch"]["title"] = serde_json::json!("caf\u{e9}");
         let compact = value.to_string();
         let padded = format!(" \n{compact}\n ");

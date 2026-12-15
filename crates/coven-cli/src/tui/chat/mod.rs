@@ -2,6 +2,7 @@
 //! in `events`. The entry point `run_chat` manages the raw-terminal lifecycle.
 
 mod app;
+mod browser;
 pub(crate) mod client;
 mod events;
 mod highlight;
@@ -32,8 +33,13 @@ use app::App;
 use events::run_event_loop;
 
 pub fn run_chat() -> Result<()> {
+    start(false)
+}
+
+pub fn start(browser: bool) -> Result<()> {
     let mut terminal = TerminalSession::enter()?;
     let mut app = App::new()?;
+    app.browser.open = browser;
     let result = run_event_loop(&mut terminal, &mut app);
     // Tear down long-lived stream sessions (claude --stream-json) before
     // we release the terminal. Covers every normal exit path — /exit,

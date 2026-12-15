@@ -55,12 +55,11 @@ required-features = ["threads-test-clock"]
 [dependencies]
 coven-workspace = { path = "../coven-workspace", version = "0.1.0" }
 # Rust Castle reconciliation and the independently runnable authenticated peer.
-coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "e455ee4e41d4add8baf0da12488c4817ccd65a8f", version = "0.1.0" }
+coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "ce25a672f825099050985a05f815333c55c93cdf", version = "0.1.0" }
 coven-afs = { path = "../coven-afs", version = "0.1.0" }
 coven-client = { package = "opencoven-coven-client", path = "../coven-client", version = "0.1.0" }
 anyhow = "1"
 base64 = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 # Runtime capability model shared with the coven-runtimes registry. Pinned to
@@ -126,7 +125,7 @@ textwrap = "0.16"
 unicode-casefold = "0.2.0"
 # Shares the already-locked Unicode property data used by the URL stack.
 icu_properties = "2.2.0"
-chrono-tz = "0.10.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always", "tz-system"] }
 iana-time-zone = "0.1.65"
 tempfile = "3"
 # Noise framework for the candidate E2EE profile; enable only its required primitives.
