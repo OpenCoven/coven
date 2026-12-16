@@ -24,7 +24,7 @@ routes replay against:
 | Pair | Used by |
 | --- | --- |
 | `digest` | `protected` and `protected-expiry`, as the pair from before protected steps |
-| `events` | `events`, as the pair from before event pages |
+| `events` | `events`; the earlier issuer must refuse the current store, while the earlier Psyche host must negotiate event pages under the current issuer |
 | `protected` | the seven `protected-close-*` routes, as readers of the first protected profile |
 
 Every revision is a full commit. Update the record in the same change that
@@ -50,6 +50,12 @@ with the change.
    | `protected-close-*` (seven cases) | Psyche `qualify_protected_close.py` |
    | `retention-operation`, `retention-mission` | Coven `scripts/qualify-psyche-retention.py` |
    | `mismatch-digest`, `mismatch-unpinned`, `mismatch-newer-host` | Coven `scripts/qualify-psyche-mismatch.py` |
+   | `outcome-match`, `outcome-mismatch`, `outcome-lost-ack` | Psyche `qualify_outcome.py` |
+   | `checker-match`, `checker-mismatch` | Coven `scripts/qualify-psyche-checker.py` |
+   | `stop-before`, `stop-between`, `stop-race` | Psyche `qualify_stop.py` |
+   | `timeout-timeout`, `timeout-ambiguous` | Psyche `qualify_timeout.py` |
+   | `role-pair`, `role-before`, `role-between`, `role-race` | Psyche `qualify_role.py` |
+   | `role-interrupt-before`, `role-interrupt-control`, `role-interrupt-lost-ack` | Psyche `qualify_role_interrupt.py` |
 
    Psyche's scripts are taken from the recorded Psyche commit and Coven's from
    the Coven commit under test.
@@ -61,6 +67,8 @@ with the change.
 A route that exits 0 without printing an observation does not qualify.
 `--only <route>` reruns one route and marks the report incomplete. `--logs
 <directory>` keeps each route's output.
+
+The recorded Psyche tree also contains `qualify_project_mismatch.py`, but the driver does not run it until the recorded Coven producer advertises `projectsV1`. That profile first enrolls its disposable checkout through `coven project create`; on a producer without Projects it deliberately skips enrollment, so replacing the unenrolled path cannot be a valid `ProjectMismatch` control.
 
 | Exit | Meaning |
 | --- | --- |
@@ -115,13 +123,11 @@ message names an unsupported profile even when the cause is the pin. Both are
 recorded on [#1928](https://github.com/OpenCoven/coven/issues/1928). The
 route prints every code and message, so `--logs` shows what an owner saw.
 
-A Psyche that is too old for event pages is covered by the `events` route,
-which replays against the earlier pair and expects 422
-`CAPABILITY_UNSUPPORTED`.
+A Psyche that is too old for event pages is covered by the `events` route, which runs that earlier Psyche host under the current issuer and expects 422 `CAPABILITY_UNSUPPORTED`. The recorded earlier issuer is also executed against the stopped current-generation store, where it must fail with the exact `unsupported ward_audit schema fingerprint` refusal. The route never asks that issuer to reopen a store initialized by a newer issuer.
 
 ## Reopen a retained checker attempt
 
-The separate `scripts/qualify-psyche-checker.py` runner targets the opt-in `coven.psyche.two-lane-digest.v2` profile. Use a trusted checkout of Psyche at `8e5419a5fcc25bbaa6a0b85c0a95c86058d355ba` and matching locked binaries. The general qualification record above still targets the earlier pair.
+The `checker-match` and `checker-mismatch` routes run `scripts/qualify-psyche-checker.py` against the exact pair pinned by the general qualification record. Both deliberately lose the dispatch acknowledgement before reopening the retained attempt. The standalone command remains useful for focused diagnosis.
 
 ```sh
 for expectation in match mismatch; do

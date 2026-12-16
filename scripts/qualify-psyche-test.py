@@ -2,6 +2,7 @@
 """Tests for the one-command Psyche qualification driver, against disposable repositories."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -11,11 +12,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).with_name("qualify-psyche.py")
 spec = importlib.util.spec_from_file_location("qualify_psyche", SCRIPT)
 driver = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(driver)
+
+EVENT_SCRIPT = Path(__file__).with_name("qualify-psyche-events.py")
+event_spec = importlib.util.spec_from_file_location("qualify_psyche_events", EVENT_SCRIPT)
+events = importlib.util.module_from_spec(event_spec)
+event_spec.loader.exec_module(events)
 
 A, B, C, D, E, F, G = (letter * 40 for letter in "abcdef0")
 
@@ -55,8 +62,70 @@ class Record(unittest.TestCase):
                 driver.load_record(text)
 
 
+class EventPredecessors(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.current_coven = self.root / "current-coven"
+        self.previous_coven = self.root / "previous-coven"
+        self.previous_psyche = self.root / "previous-psyche"
+        for path in (self.current_coven, self.previous_coven, self.previous_psyche):
+            path.write_text("fixture")
+
+    def test_historical_issuer_must_report_the_exact_current_store_refusal(self):
+        home = type("Home", (), {"env": {"COVEN_HOME": str(self.root)}, "root": self.root})()
+        refused = subprocess.CompletedProcess([], 1, b"", b"Error: unsupported ward_audit schema fingerprint\n")
+        with mock.patch.object(events.subprocess, "run", return_value=refused) as run:
+            self.assertEqual(events.historical_issuer_refusal(home, self.previous_coven),
+                             "unsupported ward_audit schema fingerprint")
+        run.assert_called_once_with([self.previous_coven, "daemon", "serve"], env=home.env, cwd=home.root,
+                                    capture_output=True, timeout=15, check=False)
+        for result in (subprocess.CompletedProcess([], 0, b"", b""),
+                       subprocess.CompletedProcess([], 2, b"", refused.stderr),
+                       subprocess.CompletedProcess([], -9, b"", refused.stderr),
+                       subprocess.CompletedProcess([], 1, b"unexpected", refused.stderr),
+                       subprocess.CompletedProcess([], 1, b"", refused.stderr + b"another failure\n"),
+                       subprocess.CompletedProcess([], 1, b"", b"another failure")):
+            with self.subTest(result=result), mock.patch.object(events.subprocess, "run", return_value=result), \
+                    self.assertRaises(AssertionError):
+                events.historical_issuer_refusal(home, self.previous_coven)
+
+    def test_predecessor_check_never_starts_the_historical_issuer_on_the_current_home(self):
+        current_coven, result = self.current_coven, {"executionId": "psyche-execution:fixture"}
+
+        class Home:
+            coven = current_coven
+            bridge = self.root / "bridge"
+
+            @contextmanager
+            def running(inner):
+                self.assertEqual(inner.coven, current_coven)
+                yield
+
+            def action(inner, command, expected=None):
+                if expected == 422:
+                    return "CAPABILITY_UNSUPPORTED"
+                if command == "dispatch":
+                    return {"result": result}
+                raise AssertionError(command)
+
+            def count(inner):
+                return 1
+
+        Home.bridge.mkdir()
+        profile = {"write_private": mock.Mock(), "digest": mock.Mock(return_value="sha256:legacy")}
+        with mock.patch.object(events, "historical_issuer_refusal",
+                               return_value="unsupported ward_audit schema fingerprint") as refusal:
+            observed = events.qualify_predecessors(Home(), self.previous_coven, self.previous_psyche, current_coven,
+                                                   profile, {"action": "events"}, "dispatch", result)
+        refusal.assert_called_once()
+        self.assertEqual(observed, ("unsupported ward_audit schema fingerprint", True))
+        profile["write_private"].assert_called_once()
+
+
 FAKE_CARGO = """#!/bin/sh
-# Stand-in for cargo: writes one executable per --bin that records the commit it was built at.
+# Stand-in for cargo: writes one executable per --bin or --example that records the commit it was built at.
 echo "$PWD $*" >> "{log}"
 [ -f fail-build ] && {{ echo "error: could not compile" >&2; exit 101; }}
 mkdir -p target/debug
@@ -64,6 +133,10 @@ while [ $# -gt 0 ]; do
   if [ "$1" = "--bin" ]; then
     printf '#!/bin/sh\\n# %s %s %s\\n' "$2" "$(git rev-parse HEAD)" "${{COVEN_BUILD_COMMIT:-none}}" > "target/debug/$2"
     chmod +x "target/debug/$2"; shift
+  elif [ "$1" = "--example" ]; then
+    mkdir -p target/debug/examples
+    printf '#!/bin/sh\\n# %s %s %s\\n' "$2" "$(git rev-parse HEAD)" "${{COVEN_BUILD_COMMIT:-none}}" > "target/debug/examples/$2"
+    chmod +x "target/debug/examples/$2"; shift
   fi
   shift
 done
@@ -93,7 +166,10 @@ class Drive(unittest.TestCase):
         self.script(self.coven / "scripts/qualify-psyche-events.py", "events")
         self.script(self.coven / "scripts/qualify-psyche-retention.py", "retention")
         self.script(self.coven / "scripts/qualify-psyche-mismatch.py", "mismatch")
-        for name in ("qualify_installed", "qualify_pair", "qualify_protected", "qualify_protected_close"):
+        self.script(self.coven / "scripts/qualify-psyche-checker.py", "checker")
+        for name in ("qualify_installed", "qualify_pair", "qualify_protected", "qualify_protected_close",
+                     "qualify_project_mismatch", "qualify_outcome", "qualify_stop", "qualify_timeout",
+                     "qualify_role", "qualify_role_interrupt"):
             self.script(self.psyche / driver.PROFILE / f"{name}.py", name)
         self.old_coven, self.old_psyche = self.commit(self.coven, "old"), self.commit(self.psyche, "old")
         self.mid_coven, self.mid_psyche = self.commit(self.coven, "mid"), self.commit(self.psyche, "mid")
@@ -130,13 +206,19 @@ class Drive(unittest.TestCase):
         self.assertTrue(report["qualified"] and report["complete"])
         self.assertEqual(report["coven"]["revision"], self.new_coven)
         self.assertEqual(report["psyche"]["revision"], self.new_psyche)
-        self.assertEqual(set(report["psyche"]["sha256"]), set(driver.PSYCHE_BINS))
+        self.assertEqual(set(report["psyche"]["sha256"]), set(driver.PSYCHE_BINS + driver.PSYCHE_EXAMPLES))
         self.assertEqual(report["predecessors"]["digest"]["coven"]["revision"], self.old_coven)
         names = [route["route"] for route in report["routes"]]
         self.assertEqual(names, ["digest", "events", "pair", "pair-lost-ack", "protected", "protected-expiry"]
                          + [f"protected-close-{case}" for case in driver.CLOSE_CASES]
                          + ["retention-operation", "retention-mission"]
-                         + [f"mismatch-{case}" for case in driver.MISMATCH_CASES])
+                         + [f"mismatch-{case}" for case in driver.MISMATCH_CASES]
+                         + [f"outcome-{case}" for case in driver.OUTCOME_CASES]
+                         + [f"checker-{case}" for case in driver.CHECKER_CASES]
+                         + [f"stop-{case}" for case in driver.STOP_CASES]
+                         + [f"timeout-{case}" for case in driver.TIMEOUT_CASES]
+                         + [f"role-{case}" for case in driver.ROLE_CASES]
+                         + [f"role-interrupt-{case}" for case in driver.ROLE_INTERRUPT_CASES])
         for route in report["routes"]:
             self.assertEqual((route["exit"], route["observations"]), (0, 2), route)
             self.assertEqual(route["hostCounts"], [{"workerDispatchCounts": [0, 1, 1]}, {"workerEntries": [1, 1]}],
@@ -149,6 +231,11 @@ class Drive(unittest.TestCase):
         self.assertIn(f"coven {self.new_coven} {self.new_coven}", built, "Coven embeds its own commit")
         previous = (work / f"psyche-{self.old_psyche[:12]}/target/debug/psyche").read_text()
         self.assertIn(f"psyche {self.old_psyche} none", previous)
+        fault = work / f"psyche-{self.new_psyche[:12]}/target/debug/examples/psyche-fault-worker"
+        self.assertTrue(fault.is_file(), "the diagnostic worker is a Cargo example, not a bin target")
+        current_build = next(line for line in self.log.read_text().splitlines()
+                             if f"psyche-{self.new_psyche[:12]}" in line)
+        self.assertIn("--example psyche-fault-worker", current_build)
 
     def test_a_finished_build_is_reused_and_a_moved_or_edited_clone_is_refused(self):
         self.qualify(only=["digest"])
@@ -203,6 +290,33 @@ class Drive(unittest.TestCase):
                 self.assertEqual(args[args.index("--verifier") + 1], f"{psyche}/psyche-verifier-worker")
         self.assertEqual(seen["protected-close-rollback"][:2], ["--case", "rollback"])
 
+    def test_current_pair_routes_receive_exact_profile_workers_and_case_arguments(self):
+        self.logs = self.root / "current-logs"
+        self.logs.mkdir()
+        selected = ["outcome-lost-ack", "checker-mismatch", "stop-between", "timeout-timeout",
+                    "timeout-ambiguous", "role-pair", "role-interrupt-lost-ack"]
+        report = driver.qualify(self.record, self.new_coven, self.builder, selected, 60, self.logs)
+        self.assertTrue(report["qualified"])
+        work = self.root / "work"
+        current = str(work / f"coven-{self.new_coven[:12]}/target/debug/coven")
+        psyche_bin = str(work / f"psyche-{self.new_psyche[:12]}/target/debug")
+        profile = str(work / f"psyche-{self.new_psyche[:12]}/{driver.PROFILE}")
+        seen = {route["route"]: json.loads((self.logs / f"{route['route']}.stdout").read_text().splitlines()[0])["args"]
+                for route in report["routes"]}
+        for name in selected:
+            self.assertEqual(seen[name][seen[name].index("--coven") + 1], current)
+            self.assertEqual(seen[name][seen[name].index("--psyche") + 1], f"{psyche_bin}/psyche")
+        self.assertEqual(seen["outcome-lost-ack"][-3:], ["--expectation", "mismatch", "--lose-dispatch-ack"])
+        self.assertEqual(seen["checker-mismatch"][:2], ["--profile", profile])
+        self.assertEqual(seen["checker-mismatch"][-3:], ["--expectation", "mismatch", "--lose-dispatch-ack"])
+        self.assertEqual(seen["stop-between"][-2:], ["--case", "between"])
+        self.assertEqual(seen["timeout-timeout"][-4:],
+                         ["--fault-worker", f"{psyche_bin}/examples/psyche-fault-worker", "--case", "timeout"])
+        self.assertNotIn("--fault-worker", seen["timeout-ambiguous"])
+        self.assertEqual(seen["timeout-ambiguous"][-2:], ["--case", "ambiguous"])
+        self.assertEqual(seen["role-pair"][-2:], ["--case", "pair"])
+        self.assertEqual(seen["role-interrupt-lost-ack"][-2:], ["--case", "lost-ack"])
+
     def test_a_failing_route_does_not_qualify_and_later_routes_still_run(self):
         self.script(self.psyche / driver.PROFILE / "qualify_pair.py", "pair", "sys.exit('worker entered twice')")
         self.record["psyche"]["revision"] = self.commit(self.psyche, "regression")
@@ -217,6 +331,23 @@ class Drive(unittest.TestCase):
         (self.psyche / driver.PROFILE / "qualify_installed.py").write_text("pass\n")
         self.record["psyche"]["revision"] = self.commit(self.psyche, "silent")
         self.assertFalse(self.qualify(only=["digest"])["qualified"])
+
+    def test_parent_python_optimize_cannot_disable_route_assertions(self):
+        self.script(self.psyche / driver.PROFILE / "qualify_installed.py", "digest",
+                    "assert False, 'route assertions remain enabled'")
+        self.record["psyche"]["revision"] = self.commit(self.psyche, "assertion control")
+        before = os.environ.get("PYTHONOPTIMIZE")
+        os.environ["PYTHONOPTIMIZE"] = "1"
+        try:
+            report = self.qualify(only=["digest"])
+        finally:
+            if before is None:
+                os.environ.pop("PYTHONOPTIMIZE", None)
+            else:
+                os.environ["PYTHONOPTIMIZE"] = before
+        self.assertFalse(report["qualified"])
+        self.assertEqual(report["routes"][0]["exit"], 1)
+        self.assertIn("route assertions remain enabled", report["routes"][0]["error"])
 
     def test_refused_before_any_route_runs(self):
         with self.assertRaisesRegex(driver.Refusal, "unknown route: nonsense"):
@@ -255,7 +386,7 @@ class Drive(unittest.TestCase):
         self.assertEqual((done.returncode, report["qualified"], report["complete"]), (0, True, True), done.stderr)
         self.assertEqual(report["coven"]["revision"], head)
         self.assertEqual(report["psyche"]["revision"], self.new_psyche)
-        self.assertEqual(len(report["routes"]), 18)
+        self.assertEqual(len(report["routes"]), 35)
         self.assertTrue((self.root / "cli-logs" / "retention-mission.stdout").is_file())
 
     def test_command_line_refuses_uncommitted_changes_and_reports_a_failed_route(self):
