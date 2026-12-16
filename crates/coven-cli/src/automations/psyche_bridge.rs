@@ -30,6 +30,7 @@ use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
 mod checker;
 mod events;
+mod finite;
 mod host;
 mod protected;
 mod recovery;
@@ -804,6 +805,7 @@ fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
         super::store_gate::Held::new(&pinned, binding, "", &record.decision, &record.request)?;
     super::store_gate::authorized_live_attempt(conn, &held, deadline, now)?
         .map_err(|_| refused_grant())?;
+    finite::entry(conn, packet).map_err(|_| refused_grant())?;
     Ok(())
 }
 
@@ -1214,6 +1216,14 @@ fn reserve(
     )?;
     // Check the stored registration before any permit can leave the writer.
     checker::verify(conn, key, &packet)?;
+    if let Some(pin) = &authority.psyche_finite_outcome {
+        finite::reserve_check(conn, pin, &packet).map_err(|_| {
+            refused(
+                ErrorCode::AuthorityRequired,
+                "No current finite check allowance for this definition.",
+            )
+        })?;
+    }
     conn.execute(
         "INSERT INTO automation_psyche_admission_v2(adoption_key,stage) VALUES(?1,'prepared')",
         [key],

@@ -314,6 +314,21 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
         .authority
         .as_ref()
         .and_then(|a| a.psyche_request.as_ref());
+    if let Some(pin) = def
+        .authority
+        .as_ref()
+        .and_then(|a| a.psyche_finite_outcome.as_ref())
+    {
+        if action.and_then(PsycheRequest::dispatch_profile) != Some(OUTCOME_PAIR_PROFILE)
+            || !pin.strip_prefix("sha256:").is_some_and(|v| {
+                v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err("finite outcome requires an exact v2 checker and agreement digest".into());
+        }
+    }
     let restrictions = def
         .authority
         .as_ref()
