@@ -206,7 +206,7 @@ pub(crate) fn probe_stdout_diagnostic(
 ) -> Result<(std::process::ExitStatus, Vec<u8>), &'static str> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    use std::sync::mpsc::{self, TryRecvError};
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant};
 
     let probe_deadline = probe_deadline(total_deadline, Instant::now).ok_or("deadline expired")?;
@@ -256,18 +256,22 @@ pub(crate) fn probe_stdout_diagnostic(
     let mut status = None;
     let mut output = None;
     loop {
-        if output.is_none() {
-            match receiver.try_recv() {
+        let waiting_for_output = output.is_none();
+        if waiting_for_output {
+            // The reader wakes us as soon as stdout is complete. Still check
+            // the direct child regularly if a descendant inherits the pipe.
+            let remaining = probe_deadline.saturating_duration_since(Instant::now());
+            match receiver.recv_timeout(remaining.min(Duration::from_millis(10))) {
                 Ok(Ok(bytes)) if bytes.len() <= output_limit => output = Some(bytes),
                 Ok(Ok(_)) => {
                     terminate_and_reap(&mut process_tree, &mut child);
                     return Err("output limit exceeded");
                 }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                     terminate_and_reap(&mut process_tree, &mut child);
                     return Err("read failed");
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(RecvTimeoutError::Timeout) => {}
             }
         }
 
@@ -298,9 +302,13 @@ pub(crate) fn probe_stdout_diagnostic(
             terminate_and_reap(&mut process_tree, &mut child);
             return Err("deadline expired");
         }
-        std::thread::sleep(
-            Duration::from_millis(10).min(probe_deadline.saturating_duration_since(Instant::now())),
-        );
+        // Allow one short retry when EOF narrowly precedes exit. A child
+        // that closes stdout early stays on the normal polling interval.
+        if output.is_some() {
+            let remaining = probe_deadline.saturating_duration_since(Instant::now());
+            let interval = if waiting_for_output { 1 } else { 10 };
+            std::thread::sleep(remaining.min(Duration::from_millis(interval)));
+        }
     }
 }
 
@@ -396,6 +404,32 @@ mod tests {
         assert_eq!(
             engine_version(&missing).unwrap_err().to_string(),
             "engine version probe unavailable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_probe_requires_both_stdout_and_the_direct_child_status() {
+        let probe = |script: &str| {
+            probe_stdout_diagnostic(
+                Path::new("/bin/sh"),
+                &["-c", script],
+                Instant::now() + PROBE_TIMEOUT,
+                4,
+            )
+        };
+        // EOF by itself is not success. The direct child can still fail.
+        let (status, bytes) = probe("printf test; exec 1>&-; sleep 0.03; exit 7").unwrap();
+        assert_eq!(bytes, b"test");
+        assert_eq!(status.code(), Some(7));
+        // A descendant holding the descriptor cannot keep the probe alive.
+        let (status, bytes) = probe("printf done; sleep 30 & exit 0").unwrap();
+        assert!(status.success());
+        assert_eq!(bytes, b"done");
+        assert_eq!(probe("printf extra").unwrap_err(), "output limit exceeded");
+        assert_eq!(
+            probe("exec 1>&-; sleep 30").unwrap_err(),
+            "deadline expired"
         );
     }
 
