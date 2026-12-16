@@ -642,8 +642,7 @@ pub struct SessionLaunch {
     pub familiar_id: Option<String>,
     /// Optional id of the familiar that spawned this session (i.e. the caller in
     /// a `sessions_spawn` / `sessions_send` delegation). When set alongside
-    /// `familiar_id`, the daemon records the delegation in `cave-coven-calls.json`
-    /// so the Coven Calls graph in coven-cave has data to render.
+    /// `familiar_id`, the daemon records the delegation as a Coven Call.
     /// `None` = direct user launch, not a delegation.
     pub caller_familiar_id: Option<String>,
 }
@@ -2952,9 +2951,8 @@ pub(crate) fn launch_session_with_executor(
     // The root/child cross-field rule and parent correlation (below) must
     // read `callerFamiliarId` at its raw, byte-exact presence — never
     // through `SessionLaunch.caller_familiar_id`, which trims/collapses for
-    // its unrelated legacy unbound-launch display purpose (recorded to
-    // `cave-coven-calls.json` later in this function) and must keep doing
-    // so unchanged.
+    // its unrelated legacy unbound-launch display purpose (recorded as a
+    // Coven Call later in this function) and must keep doing so unchanged.
     let raw_caller_familiar_id = raw_caller_familiar_id(&payload);
     if let Some(binding) = execution_binding.as_ref() {
         if let Err(field) = validate_binding_relationship(binding, raw_caller_familiar_id) {
@@ -3189,16 +3187,17 @@ pub(crate) fn launch_session_with_executor(
             Some(json!({ "sessionId": record.id })),
         );
     }
-    // Record the inter-familiar delegation in cave-coven-calls.json so the
-    // Coven Calls graph in coven-cave has data to render. Best-effort: a
+    // Record the inter-familiar delegation as a Coven Call. Best-effort: a
     // write failure must not abort a successful launch.
     if let (Some(caller_id), Some(callee_id)) = (&launch.caller_familiar_id, &launch.familiar_id) {
-        if let Err(_err) = crate::coven_calls::emit_running(
+        if let Err(_err) = crate::coven_calls::emit_running_from(
             coven_home,
+            &conn,
             caller_id,
             callee_id,
             &launch.prompt,
             Some(record.id.as_str()),
+            None,
         ) {
             eprintln!("[coven-calls] warn: failed to record delegation: {_err}");
         }
@@ -3717,12 +3716,14 @@ pub(crate) fn launch_adopted_session(
     }
 
     if let (Some(caller_id), Some(callee_id)) = (&launch.caller_familiar_id, &launch.familiar_id) {
-        if let Err(_error) = crate::coven_calls::emit_running(
+        if let Err(_error) = crate::coven_calls::emit_running_from(
             coven_home,
+            &conn,
             caller_id,
             callee_id,
             &launch.prompt,
             Some(record.id.as_str()),
+            None,
         ) {
             eprintln!("[coven-calls] warn: failed to record adopted delegation");
         }
@@ -5395,39 +5396,13 @@ fn report_coven_calls(
     coven_home: &Path,
     filter: crate::coven_calls::CallFilter<'_>,
 ) -> Result<Vec<crate::coven_calls::CovenCallRecord>> {
-    let mut calls = crate::coven_calls::load_calls(coven_home)?;
-    calls.retain(|call| {
-        filter.call_id.is_none_or(|id| call.id == id)
-            && filter
-                .session_id
-                .is_none_or(|id| call.session_id.as_deref() == Some(id))
-            && filter
-                .familiar_id
-                .is_none_or(|id| call.caller_familiar_id == id || call.callee_familiar_id == id)
-    });
-
-    if !calls
-        .iter()
-        .any(|call| call.status == "running" && call.session_id.is_some())
-    {
-        return Ok(calls);
+    // Read-only, and a missing store stays missing.
+    match store::open_existing_store_read_only(&store_path(coven_home)) {
+        Ok(conn) => crate::coven_calls::report_calls(coven_home, conn.as_ref(), filter),
+        // Closed calls stay readable from their copy. A linked running call
+        // needs its session, so it needs the store.
+        Err(error) => crate::coven_calls::closed_calls_in_copy(coven_home, filter)?.ok_or(error),
     }
-
-    let Some(conn) = store::open_existing_store_read_only(&store_path(coven_home))? else {
-        // With no session store, linked running calls follow report_calls'
-        // missing-session outcome. Calls without a session link and closed
-        // calls are left exactly as stored.
-        for call in &mut calls {
-            if call.status == "running" && call.session_id.is_some() {
-                call.status = "unknown".to_string();
-                call.ended_at = None;
-                call.status_source = Some("session".to_string());
-            }
-        }
-        return Ok(calls);
-    };
-
-    crate::coven_calls::report_calls(coven_home, &conn, filter)
 }
 
 fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiResponse> {

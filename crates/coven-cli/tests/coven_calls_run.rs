@@ -146,8 +146,8 @@ impl Fixture {
     }
 }
 
-/// The ledger file itself, so a status a reader derives from the session
-/// cannot pass for a closed call.
+/// The compatibility copy, as a program that reads only the file sees it. A
+/// status a reader derives from the session cannot pass for a closed call.
 fn stored_calls(fixture: &Fixture) -> Vec<Value> {
     let raw = fs::read_to_string(fixture.coven_home.join("cave-coven-calls.json"))
         .expect("the ledger file");
@@ -713,11 +713,16 @@ fn a_run_that_stops_with_an_error_after_recording_its_call_closes_it_as_failed()
 #[test]
 fn a_call_that_cannot_be_recorded_ends_the_stream_and_the_session() {
     let fixture = Fixture::new();
-    fs::write(
-        fixture.coven_home.join("cave-coven-calls.json"),
-        "{ not json",
-    )
-    .expect("ledger");
+    // Create the store, then make it refuse new calls.
+    assert!(fixture.sessions().is_empty());
+    rusqlite::Connection::open(fixture.coven_home.join("coven.sqlite3"))
+        .and_then(|store| {
+            store.execute_batch(
+                "CREATE TRIGGER refuse_calls BEFORE INSERT ON coven_calls
+                 BEGIN SELECT RAISE(ABORT, 'fixture refusal'); END;",
+            )
+        })
+        .expect("trigger");
 
     let out = fixture.run(&[
         "run",
@@ -754,4 +759,80 @@ fn a_call_that_cannot_be_recorded_ends_the_stream_and_the_session() {
     let sessions = fixture.sessions();
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0]["status"], "failed", "{}", sessions[0]);
+}
+
+/// A damaged copy is another program's problem to see, not a reason to
+/// refuse work: the store holds the call.
+#[test]
+fn a_damaged_copy_is_a_warning_and_the_call_is_still_recorded() {
+    let fixture = Fixture::new();
+    let copy = fixture.coven_home.join("cave-coven-calls.json");
+    fs::write(&copy, "{ not json").expect("damaged copy");
+
+    let out = fixture.run(&[
+        "run",
+        "claude",
+        "--stream-json",
+        "--familiar",
+        "sage",
+        "--caller-familiar",
+        "cody",
+        "--",
+        "try it",
+    ]);
+
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("its copy in cave-coven-calls.json was not updated"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&copy).expect("damaged copy"),
+        "{ not json"
+    );
+
+    fs::remove_file(&copy).expect("remove the damaged copy");
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["status"], "completed", "{}", calls[0]);
+}
+
+#[test]
+fn several_processes_record_and_close_calls_without_losing_one() {
+    const RUNS: usize = 6;
+    let fixture = Fixture::new();
+    // One call from before, so every process also meets a file to import.
+    fs::write(
+        fixture.coven_home.join("cave-coven-calls.json"),
+        r#"{"version":1,"calls":[{"id":"old-1","callerFamiliarId":"cody","calleeFamiliarId":"sage","request":"Old","status":"running","createdAt":"2026-12-06T10:00:00.000Z"}]}"#,
+    )
+    .expect("existing copy");
+
+    std::thread::scope(|scope| {
+        for _ in 0..RUNS {
+            scope.spawn(|| {
+                let out = fixture.run(&[
+                    "run",
+                    "claude",
+                    "--stream-json",
+                    "--familiar",
+                    "sage",
+                    "--caller-familiar",
+                    "cody",
+                    "--",
+                    "try it",
+                ]);
+                assert!(out.status.success(), "{}", text(&out.stderr));
+            });
+        }
+    });
+
+    let listed = fixture.calls();
+    assert_eq!(listed.len(), RUNS + 1, "{listed:?}");
+    assert_eq!(listed[0]["id"], "old-1");
+    for call in &listed[1..] {
+        assert_eq!(call["status"], "completed", "{call}");
+    }
+    assert_eq!(stored_calls(&fixture), listed, "the copy holds every call");
 }

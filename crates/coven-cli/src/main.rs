@@ -6776,6 +6776,7 @@ fn run_session(
         Some(call) => {
             let announced = coven_calls::emit_running_from(
                 &coven_home,
+                &conn,
                 &call.caller_familiar_id,
                 &call.callee_familiar_id,
                 &prompt,

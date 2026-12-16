@@ -87,7 +87,7 @@ fn list_and_detail_reconcile_calls_without_creating_a_missing_store() -> Result<
         let conn = store::open_store(&store_path(home))?;
         crate::coven_calls::report_calls(
             home,
-            &conn,
+            Some(&conn),
             crate::coven_calls::CallFilter::default(),
         )?
     };
@@ -124,6 +124,7 @@ fn closed_calls_remain_readable_when_the_store_cannot_be_opened() -> Result<()> 
         "2026-12-13T10:00:00Z",
         None,
     )?;
+    std::fs::remove_file(store_path(home))?;
     std::fs::create_dir(store_path(home))?;
 
     let list = get_json(home, "/api/v1/coven-calls")?;
