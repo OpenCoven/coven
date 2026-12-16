@@ -207,7 +207,7 @@ fn run_final_commit_release_publication(
                 }
                 Ok::<_, anyhow::Error>(())
             })?;
-            if invalid.is_some() {
+            if let Some((_, message)) = invalid {
                 assert_corpus_bytes(fixture, case, "before")?;
                 let applied: i64 = fixture.store()?.query_row(
                     "SELECT COUNT(*) FROM ward_audit
@@ -216,6 +216,9 @@ fn run_final_commit_release_publication(
                     |row| row.get(0),
                 )?;
                 anyhow::ensure!(applied == 0, "invalid marker allowed applied-write evidence");
+                // The failed release restores pending bytes after recording intent.
+                assert_retained_pending(fixture, id, "unprovable_apply", 1)?;
+                fs::write(fixture.artifact_dir.join("state/release-refusal.txt"), message)?;
             } else {
                 assert_window_terminal(fixture, id, "proposal_approved", "applied", json!(true))?;
                 assert_corpus_bytes(fixture, case, "after")?;

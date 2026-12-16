@@ -610,6 +610,7 @@ mod tests {
             "owner_ipc,",
             "owner_ipc: Option<&'a crate::daemon::OwnerIpcConnection>,",
             "owner_ipc,",
+            "let Some(owner) = owner_ipc else {",
             "match owner_ipc.map(owner_outcome_unknown::AuthenticatedOwner::from_owner_ipc) {",
             "let connection = crate::daemon::OwnerIpcConnection::for_tests();",
             "let owner_ipc = (authority == RequestAuthority::OwnerLocalIpc).then_some(&connection);",
@@ -631,6 +632,10 @@ mod tests {
                     .iter()
                     .map(|line| ("api.rs".to_owned(), (*line).to_owned())),
             )
+            .chain([(
+                "api/window_recovery/owner_restore.rs".to_owned(),
+                "_owner: &crate::daemon::OwnerIpcConnection,".to_owned(),
+            )])
             .collect();
         let mut unexpected = Vec::new();
         for file in files.iter().filter(|file| **file != this) {
