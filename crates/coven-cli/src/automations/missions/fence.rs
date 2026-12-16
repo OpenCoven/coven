@@ -49,11 +49,40 @@ fn quiescent(path: &std::path::Path) -> bool {
         && bytes == expected
 }
 
+/// A timeout can lose the stop acknowledgement just before a signed exit.
+/// The old fence remains as history. Only an expired timeout reservation
+/// for this precise session can pass here, and the signed failure, closed
+/// channel and guardian proof remain mandatory below.
+fn timeout_inactive(
+    deadline: &str,
+    acquired: &str,
+    expires: &str,
+    produced: &str,
+    now: UtcTime,
+) -> bool {
+    use crate::timestamp::parse_rfc3339;
+    let (Ok(deadline), Ok(acquired), Ok(expires), Ok(produced)) = (
+        parse_rfc3339(deadline),
+        parse_rfc3339(acquired),
+        parse_rfc3339(expires),
+        parse_rfc3339(produced),
+    ) else {
+        return false;
+    };
+    deadline <= acquired
+        && acquired < expires
+        && acquired <= produced
+        && produced <= now
+        && expires <= now
+}
+
 /// All readers operate under a single snapshot. In particular, acquire the
 /// SQLite write lock before inspecting evidence for a recovery or a new submit.
 fn proof(conn: &Connection, id: &str, owner: &str) -> Result<Value, &'static str> {
-    let (attempt, session, run, status, occurrence, root, revision) = conn.query_row(
-        "SELECT a.id,s.id,r.id,s.status,o.id,m.familiar_root_id,m.familiar_revision_id FROM automation_missions m
+    let (attempt, session, run, status, occurrence, root, revision, late_timeout) = conn.query_row(
+        "SELECT a.id,s.id,r.id,s.status,o.id,m.familiar_root_id,m.familiar_revision_id,
+                a.state='ambiguous'
+         FROM automation_missions m
          JOIN automation_occurrences o ON o.id=m.occurrence_id AND o.automation_id=m.automation_id
          JOIN automation_runs r ON r.occurrence_id=o.id AND r.automation_id=m.automation_id
          JOIN automation_attempts a ON a.run_id=r.id AND a.occurrence_id=o.id
@@ -61,18 +90,27 @@ fn proof(conn: &Connection, id: &str, owner: &str) -> Result<Value, &'static str
          WHERE m.mission_id=?1 AND m.principal_id=?2 AND m.automation_id=?1
            AND m.envelope_id=?3 AND m.envelope_descriptor_digest=?4
            AND o.state='recovery_required' AND o.attempt=1 AND a.attempt_number=1
-           AND a.state='started' AND a.settled_at IS NULL AND r.status='running'
+           AND r.status='running'
+           AND (
+             (a.state='started' AND a.settled_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM automation_stop_fences WHERE run_id=r.id OR session_id=s.id))
+             OR
+             (a.state='ambiguous' AND a.failure_class='ambiguous_evidence' AND s.status='failed'
+              AND EXISTS (SELECT 1 FROM automation_stop_fences f WHERE f.run_id=r.id
+                          AND f.session_id=s.id AND f.owner='timeout' AND f.operation_key IS NULL
+                          AND f.acquired_at=a.settled_at)
+              AND NOT EXISTS (SELECT 1 FROM automation_stop_fences WHERE session_id=s.id AND run_id!=r.id))
+           )
            AND r.authority_profile='coven.automations.authority.v1' AND r.receipt_id IS NULL
            AND (SELECT count(*) FROM automation_attempts WHERE occurrence_id=o.id)=1
            AND (SELECT count(*) FROM automation_runs WHERE occurrence_id=o.id)=1
            AND NOT EXISTS (SELECT 1 FROM automation_receipts WHERE occurrence_id=o.id OR run_id=r.id OR attempt_id=a.id)
-           AND NOT EXISTS (SELECT 1 FROM automation_stop_fences WHERE run_id=r.id OR session_id=s.id)
            AND NOT EXISTS (SELECT 1 FROM automation_cancellations WHERE (run_id=r.id OR session_id=s.id) AND state!='recovery_required')",
         [id, owner, MISSION_ENVELOPE.descriptor_version, &MISSION_ENVELOPE.descriptor_digest()],
         |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
-            r.get::<_, String>(6)?,
+            r.get::<_, String>(6)?, r.get::<_, bool>(7)?,
         )),
     )
     .optional()
@@ -99,6 +137,27 @@ fn proof(conn: &Connection, id: &str, owner: &str) -> Result<Value, &'static str
         || binding.base.automation_id.as_str() != id
     {
         return Err("conflicting_evidence");
+    }
+    if late_timeout {
+        let inactive = conn
+            .query_row(
+                "SELECT r.timeout_at, f.acquired_at, f.execution_expires_at
+             FROM automation_runs r JOIN automation_stop_fences f ON f.run_id=r.id WHERE r.id=?1",
+                [&run],
+                |row| {
+                    Ok(timeout_inactive(
+                        &row.get::<_, String>(0)?,
+                        &row.get::<_, String>(1)?,
+                        &row.get::<_, String>(2)?,
+                        evidence.produced_at.as_str(),
+                        UtcTime::now(),
+                    ))
+                },
+            )
+            .unwrap_or(false);
+        if !inactive || evidence.disposition != TerminalOutcome::Failed {
+            return Err("ownership_unresolved");
+        }
     }
     if !matches!(
         verified.classification,
@@ -267,6 +326,30 @@ pub(crate) fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_observation_cannot_bypass_an_active_or_invalid_timeout_claim() {
+        let before = "2026-01-01T01:00:00.000Z";
+        let start = "2026-01-01T01:00:01.000Z";
+        let end = "2026-01-01T01:00:31.000Z";
+        let now = crate::timestamp::parse_rfc3339(end).unwrap();
+        assert!(timeout_inactive(before, start, end, end, now));
+        for (at, lease, exit) in [
+            (start, end, before),
+            (start, "bad", end),
+            (start, start, end),
+            (end, start, end),
+        ] {
+            assert!(!timeout_inactive(before, at, lease, exit, now));
+        }
+        assert!(!timeout_inactive(
+            before,
+            start,
+            end,
+            start,
+            crate::timestamp::parse_rfc3339(start).unwrap()
+        ));
+    }
 
     #[test]
     fn guardian_receipt_requires_exact_bytes_and_regular_file() {
