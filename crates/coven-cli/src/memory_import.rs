@@ -9046,6 +9046,9 @@ workspace = {workspace}
 
             fs::set_permissions(path, fs::Permissions::from_mode(0o000))?;
         }
+        // Mode bits are unix-only; elsewhere the fixture stays readable.
+        #[cfg(not(unix))]
+        let _ = path;
         Ok(())
     }
 }

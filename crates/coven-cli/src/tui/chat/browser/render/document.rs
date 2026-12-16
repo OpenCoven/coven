@@ -44,6 +44,14 @@ pub(in crate::tui::chat::browser) struct DocumentLayout {
 }
 
 impl DocumentLayout {
+    pub(super) fn preview(&mut self, f: &mut Frame, area: Rect, items: &[Item]) {
+        self.reflow(items, area.width as usize);
+        for (n, entry) in self.lines.iter().take(area.height as usize).enumerate() {
+            if let Some(entry) = entry {
+                f.render_widget(entry.content(usize::MAX), row(area, n as u16));
+            }
+        }
+    }
     fn reflow(&mut self, items: &[Item], width: usize) {
         if self.width == width && self.source == items {
             return;
@@ -122,8 +130,13 @@ impl DocumentLayout {
 
 impl Browser {
     pub(super) fn document(&mut self, f: &mut Frame, body: Rect) {
-        let items = self.reader.items();
-        let focus = self.reader.index();
+        let reader = if self.tab() == Tab::GitHub {
+            self.github.reader()
+        } else {
+            &self.reader
+        };
+        let items = reader.items();
+        let focus = reader.index();
         let headings: Vec<_> = items
             .iter()
             .enumerate()
@@ -174,7 +187,7 @@ impl Browser {
         let suffix = format!(" {progress:>3}% ");
         let mut title = row(main, 0);
         title.width -= suffix.len() as u16;
-        line(f, title, self.reader.origin(), ink(DIM));
+        line(f, title, reader.origin(), ink(DIM));
         line(
             f,
             Rect::new(title.right(), title.y, suffix.len() as u16, 1),

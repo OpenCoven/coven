@@ -396,6 +396,10 @@ struct ChatWorkspaceArgs {
     chat_input_directory: Option<PathBuf>,
 }
 
+// clap parses one `Command` per process, so its size costs nothing. The
+// `Run` variant crosses clippy's 200-byte gap only on Windows, where `PathBuf`
+// is larger; boxing it would reshape every match for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
@@ -409,9 +413,10 @@ enum Command {
         native: bool,
         #[arg(
             long,
-            help = "Start in the native terminal browser (F2 switches to chat)"
+            value_name = "ORG/REPO",
+            help = "Open the terminal browser, optionally at a public GitHub project (F2 for chat)"
         )]
-        browser: bool,
+        browser: Option<Option<coven_workspace::reader::github::Project>>,
     },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
@@ -2486,7 +2491,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) => run_shared_interactive_shell(false, false),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false, None),
         Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
@@ -3272,8 +3277,11 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_shared_interactive_shell(explicit_native: bool, browser: bool) -> Result<()> {
-    let native = browser
+fn run_shared_interactive_shell(
+    explicit_native: bool,
+    browser: Option<Option<coven_workspace::reader::github::Project>>,
+) -> Result<()> {
+    let native = browser.is_some()
         || explicit_native
         || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
     let stdin_is_terminal = io::stdin().is_terminal();
@@ -9022,7 +9030,7 @@ mod tests {
         match cli.command {
             Some(Command::Tui {
                 native: false,
-                browser: false,
+                browser: None,
             }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
@@ -9036,7 +9044,7 @@ mod tests {
             cli.command,
             Some(Command::Tui {
                 native: true,
-                browser: false
+                browser: None
             })
         ));
     }
@@ -9047,10 +9055,23 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Tui {
-                browser: true,
+                browser: Some(None),
                 native: false
             })
         ));
+    }
+
+    #[test]
+    fn cli_accepts_github_project_only_as_browser_argument() {
+        let cli = Cli::parse_from(["coven", "tui", "--browser", "OpenCoven/coven"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                browser: Some(Some(_)),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["coven", "tui", "--browser", "https://example.org"]).is_err());
     }
 
     #[test]

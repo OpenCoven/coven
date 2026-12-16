@@ -33,13 +33,16 @@ use app::App;
 use events::run_event_loop;
 
 pub fn run_chat() -> Result<()> {
-    start(false)
+    start(None)
 }
 
-pub fn start(browser: bool) -> Result<()> {
+pub fn start(browser: Option<Option<coven_workspace::reader::github::Project>>) -> Result<()> {
     let mut terminal = TerminalSession::enter()?;
     let mut app = App::new()?;
-    app.browser.open = browser;
+    app.browser.open = browser.is_some();
+    if let Some(Some(project)) = browser {
+        app.browser.open_project(project);
+    }
     let result = run_event_loop(&mut terminal, &mut app);
     // Tear down long-lived stream sessions (claude --stream-json) before
     // we release the terminal. Covers every normal exit path — /exit,
