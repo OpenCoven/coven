@@ -2,6 +2,7 @@
 //! ratatui widgets. The entry point is `render_ui`; the other render_* fns
 //! are private helpers it composes.
 
+use super::workspace::ChatWorkspace;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
     style::{Modifier, Style},
@@ -32,12 +33,21 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         return;
     }
 
+    if app.browser.open {
+        app.browser.render(f, app.active_session_id.is_some());
+        return;
+    }
+
     // Background fill
     f.render_widget(
         Block::default().style(Style::default().bg(theme::ratatui_color(BACKDROP))),
         area,
     );
 
+    if app.workspace.open {
+        app.workspace.render(f, app.active_session_id.is_some());
+        return;
+    }
     let input_height = input_height(app);
     // The activity rail only exists while a response is in flight, and only
     // where there is height to spare. A zero-length constraint renders
@@ -299,23 +309,18 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
             MessageRole::System | MessageRole::Tool => format!("{prefix}{}", msg.content),
         };
 
-        if matches!(msg.role, MessageRole::Tool) {
-            for content_line in msg.content.lines() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {content_line}"),
-                    sender_style,
-                )));
-            }
-            continue;
-        }
-
-        if matches!(msg.role, MessageRole::System) {
+        // Count wrapped system and tool rows before slicing the viewport.
+        // A long attachment ID otherwise pushes the reply below the last page.
+        if matches!(msg.role, MessageRole::Tool | MessageRole::System) {
             for (idx, content_line) in msg.content.lines().enumerate() {
-                let prefix = if idx == 0 { "\u{2731} " } else { "  " };
-                lines.push(Line::from(Span::styled(
-                    format!("{prefix}{content_line}"),
-                    sender_style,
-                )));
+                let prefix = if idx == 0 && matches!(msg.role, MessageRole::System) {
+                    "✱ "
+                } else {
+                    "  "
+                };
+                for row in textwrap::wrap(&format!("{prefix}{content_line}"), width) {
+                    lines.push(Line::styled(row.into_owned(), sender_style));
+                }
             }
             continue;
         }
@@ -324,7 +329,14 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
 
         let wrap_width = if width > 4 { width - 2 } else { width };
         match msg.role {
-            MessageRole::Agent => append_agent_content_lines(&mut lines, &msg.content, wrap_width),
+            MessageRole::Agent => {
+                let content = if !app.show_diagnostics && msg.sender.eq_ignore_ascii_case("codex") {
+                    compact_codex_startup(&msg.content)
+                } else {
+                    std::borrow::Cow::Borrowed(msg.content.as_str())
+                };
+                append_agent_content_lines(&mut lines, &content, wrap_width);
+            }
             _ => {
                 let style = match msg.role {
                     MessageRole::User => theme::ratatui_style(TEXT),
@@ -346,10 +358,13 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let total_lines = lines.len();
     let visible_height = inner.height as usize;
 
-    // Auto-scroll to bottom
-    if app.scroll_offset == usize::MAX || app.scroll_offset + visible_height > total_lines {
-        app.scroll_offset = total_lines.saturating_sub(visible_height);
+    // Follow a streaming reply only while the previous viewport was at
+    // the bottom. A reader who scrolled back keeps their place.
+    let bottom = total_lines.saturating_sub(visible_height);
+    if app.scroll_offset >= app.last_bottom || app.scroll_offset > bottom {
+        app.scroll_offset = bottom;
     }
+    app.last_bottom = bottom;
 
     let visible_lines: Vec<Line<'_>> = lines
         .into_iter()
@@ -383,6 +398,53 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
             &mut scrollbar_state,
         );
     }
+}
+
+// Only fold a recognized leading block. Preserve the transcript for export,
+// inspection and /diagnostics, including every unrecognized warning.
+pub(super) fn compact_codex_startup(content: &str) -> std::borrow::Cow<'_, str> {
+    let mut rest = content;
+    let mut summary = String::new();
+    // A reconnect can repeat the same startup diagnostic before the reply.
+    while let Some((error, tail)) = rest.split_once('\n') {
+        let Some((warning, after)) = tail.split_once('\n') else {
+            break;
+        };
+        if !(error.contains(" ERROR rmcp::transport::worker:")
+            && error.contains("AuthRequired(")
+            && warning.contains(" WARN codex_mcp_startup: MCP server unavailable ")
+            && warning.contains("authentication required"))
+        {
+            break;
+        }
+        if summary.is_empty() {
+            summary.push_str("MCP sign-in required · /diagnostics for details\n");
+        }
+        rest = after;
+    }
+    let mut lines = rest.splitn(5, '\n');
+    if lines.next().is_some_and(|line| {
+        line.starts_with("WARNING: This thread is configured to ask a human for approval.")
+            && line.ends_with("immediately rejects approval requests it receives.")
+    }) && lines.next().is_some_and(|line| {
+        line.trim_start()
+            .starts_with("- To review requests yourself,")
+    }) && lines.next().is_some_and(|line| {
+        line.trim_start()
+            .starts_with("- To change the thread's saved reviewer,")
+    }) && lines.next().is_some_and(|line| {
+        line.trim_start()
+            .starts_with("- To disable approval prompts for this and future turns,")
+    }) {
+        summary
+            .push_str("Codex rejects approval requests in this mode · /diagnostics for details\n");
+        rest = lines.next().unwrap_or_default();
+    }
+    if summary.is_empty() {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    summary.push_str(rest);
+    std::borrow::Cow::Owned(summary)
 }
 
 /// Render an agent message body with light markdown awareness so harness
@@ -1036,6 +1098,9 @@ fn hint_bar_spans<'a>(app: &App) -> Vec<Span<'a>> {
         separator(),
         key("Ctrl+K"),
         label(" help"),
+        separator(),
+        key("Ctrl+G"),
+        label(" workspace"),
     ]
 }
 
@@ -1048,6 +1113,11 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                 ("/clear, /cls", "Clear chat history"),
                 ("/exit, /quit, /q", "Exit Coven chat"),
                 ("/export", "Save conversation to ~/.coven/exports/"),
+                ("/browser, F2", "Open the terminal browser"),
+                (
+                    "/browser review, F3",
+                    "Inspect this session and its changes",
+                ),
                 ("/palette", "Toggle this command palette"),
             ],
         ),
@@ -1069,6 +1139,10 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             "Sessions",
             vec![
                 ("/sessions", "Open daemon session overlay"),
+                (
+                    "/workspace, Ctrl+G",
+                    "Inspect reply footnotes · Esc returns",
+                ),
                 ("/attach <id>", "Attach to daemon session"),
                 ("/run <harness> <prompt>", "Launch via daemon"),
                 ("/kill [id]", "Ask daemon to kill a live session"),
@@ -1602,6 +1676,29 @@ pub(super) fn buffer_to_plain_text(buffer: &ratatui::buffer::Buffer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_codex_startup_preserves_reply_and_unrecognized_lines() {
+        let pair = "time ERROR rmcp::transport::worker: AuthRequired(x)\ntime WARN codex_mcp_startup: MCP server unavailable reason=authentication required\n";
+        let warning = "WARNING: This thread is configured to ask a human for approval. Codex immediately rejects approval requests it receives.\n- To review requests yourself, use the TUI.\n- To change the thread's saved reviewer, see help.\n- To disable approval prompts for this and future turns, see help.\n";
+        let both = format!("{pair}{pair}{warning}Answer");
+        let summary = compact_codex_startup(&both);
+        assert!(summary.contains("rejects approval requests"));
+        assert!(summary.ends_with("Answer"));
+        assert!(!summary.contains("saved reviewer"));
+        let raw = format!("{pair}Other warning\nAnswer\n{pair}");
+        let compact = compact_codex_startup(&raw);
+        assert!(compact.starts_with("MCP sign-in required"));
+        assert!(compact.ends_with(&format!("Other warning\nAnswer\n{pair}")));
+        assert_eq!(
+            compact_codex_startup("unrelated warning"),
+            "unrelated warning"
+        );
+        assert_eq!(
+            compact_codex_startup("time ERROR rmcp::transport::worker: AuthRequired(x)\n"),
+            "time ERROR rmcp::transport::worker: AuthRequired(x)\n"
+        );
+    }
 
     fn pending_cast_footer(input: &str) -> String {
         use ratatui::{backend::TestBackend, Terminal};

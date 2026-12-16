@@ -1,3 +1,4 @@
+mod owner_outcome_unknown;
 mod proposal_apply_intent;
 mod proposal_decision_origin;
 mod proposal_document;
@@ -8,6 +9,7 @@ mod window_recovery;
 use crate::proposal_store::read_scheduler_cursor;
 use crate::proposal_store::{scheduler_candidate_batch, write_scheduler_cursor};
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use proposal_apply_intent::{
     append_proposal_apply_intent, invalid_proposal_apply_intent, load_proposal_apply_intent,
     ProposalApplyingState, ProposalBeforeImage,
@@ -31,7 +33,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use chrono::{Duration, Utc};
 use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,7 +49,7 @@ use crate::{
     privacy, project, session_launch, store, ward,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub use crate::api_health::coven_version;
 pub(crate) use crate::api_health::health_response_for_authority;
 use crate::api_health::HealthResponse;
@@ -71,8 +72,14 @@ fn threads_scheduler_pass_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+/// Hang guard for test handshakes: it only turns a wedged worker into a
+/// readable failure, and every wait on it is for a signal that must arrive.
+/// A worker reaches its pause through the process-wide Ward write/audit lock,
+/// which other tests in this binary also use. Even with deliberate pauses
+/// scheduled separately, the guard must clear ordinary lock contention and
+/// scheduler jitter (#1811).
 #[cfg(test)]
-const TEST_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const TEST_SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 #[derive(Default)]
@@ -176,10 +183,17 @@ impl DirectApplyPause {
     }
 }
 
+// A paused writer holds the process-wide Ward lock even across unrelated
+// homes. Schedule only the controllers that install a pause, before they
+// spawn workers or start their hang guards. Workers never take this mutex.
+#[cfg(test)]
+static DIRECT_APPLY_PAUSE_FIXTURE: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 struct DirectApplyPauseGuard {
     key: (PathBuf, String),
     pause: std::sync::Arc<DirectApplyPause>,
+    _fixture: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
@@ -251,6 +265,11 @@ fn direct_apply_pauses() -> &'static DirectApplyPauseMap {
 
 #[cfg(test)]
 fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPauseGuard {
+    // This mutex protects no data. A failed fixture cleans up in Drop and
+    // must not poison every subsequent test using a different home.
+    let fixture = DIRECT_APPLY_PAUSE_FIXTURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = (coven_home.to_path_buf(), familiar_id.to_owned());
     let pause = std::sync::Arc::new(DirectApplyPause {
         state: Mutex::new(DirectApplyPauseState::default()),
@@ -261,7 +280,11 @@ fn set_direct_apply_pause(coven_home: &Path, familiar_id: &str) -> DirectApplyPa
         .lock()
         .expect("direct apply pauses lock poisoned")
         .insert(key.clone(), std::sync::Arc::clone(&pause));
-    DirectApplyPauseGuard { key, pause }
+    DirectApplyPauseGuard {
+        key,
+        pause,
+        _fixture: fixture,
+    }
 }
 
 #[cfg(test)]
@@ -833,6 +856,10 @@ pub trait SessionRuntime {
     fn event_writer_health(&self) -> Option<crate::event_writer::EventWriterHealth> {
         None
     }
+
+    fn adoption_resolution_health(&self) -> Option<crate::adoption_resolution::ResolutionHealth> {
+        None
+    }
 }
 
 pub struct NoopSessionRuntime;
@@ -856,8 +883,16 @@ fn health_response_with_hub(
     daemon: Option<DaemonStatus>,
     event_writer: Option<crate::event_writer::EventWriterHealth>,
     authority: RequestAuthority,
+    resolution: Option<crate::adoption_resolution::ResolutionHealth>,
 ) -> HealthResponse {
     let mut response = health_response_for_authority(daemon, authority);
+    if authority.allows_adoption_resolution() {
+        if let Some(ready) = resolution.filter(|ready| ready.valid()) {
+            response.capabilities.adoption_resolution_contracts = vec![ready.contract.to_owned()];
+            response.capabilities.adoption_resolution_authority_id = Some(ready.authority_id);
+            response.capabilities.adoption_resolution_retention = Some(ready.retention.to_owned());
+        }
+    }
     if let Ok(summary) = crate::hub::hub_health_summary(coven_home) {
         response.hub = serde_json::from_value(summary).ok();
     }
@@ -915,6 +950,7 @@ pub(crate) fn handle_request_with_body_at(
         RequestExecutionContext {
             authority: RequestAuthority::OwnerLocalIpc,
             automation_recorded_at: Some(automation_recorded_at),
+            owner_ipc: None,
         },
     )
 }
@@ -957,6 +993,37 @@ pub(crate) fn handle_request_with_runtime_and_authority(
         RequestExecutionContext {
             authority,
             automation_recorded_at: None,
+            owner_ipc: None,
+        },
+    )
+}
+
+/// The daemon's entry point. `owner_ipc` is present only for a request the
+/// daemon accepted on its owner-gated local IPC socket. Routes that act as the
+/// owner require it, not merely `RequestAuthority::OwnerLocalIpc`, which every
+/// in-process entry point above assumes by default (coven#1951 review I1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_daemon_request(
+    method: &str,
+    path: &str,
+    coven_home: &Path,
+    daemon: Option<DaemonStatus>,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+    owner_ipc: Option<&crate::daemon::OwnerIpcConnection>,
+) -> Result<ApiResponse> {
+    handle_request_with_runtime_authority_and_automation_time(
+        method,
+        path,
+        coven_home,
+        daemon,
+        body,
+        runtime,
+        RequestExecutionContext {
+            authority,
+            automation_recorded_at: None,
+            owner_ipc,
         },
     )
 }
@@ -964,6 +1031,8 @@ pub(crate) fn handle_request_with_runtime_and_authority(
 struct RequestExecutionContext<'a> {
     authority: RequestAuthority,
     automation_recorded_at: Option<&'a str>,
+    /// Present only for a request accepted on the owner IPC socket.
+    owner_ipc: Option<&'a crate::daemon::OwnerIpcConnection>,
 }
 
 fn handle_request_with_runtime_authority_and_automation_time(
@@ -975,9 +1044,29 @@ fn handle_request_with_runtime_authority_and_automation_time(
     runtime: &dyn SessionRuntime,
     context: RequestExecutionContext<'_>,
 ) -> Result<ApiResponse> {
+    // Any route that creates a session in a root a dispatch holds answers
+    // `409 project_root_reserved`, including one that does not map the
+    // store's refusal itself (#2095).
+    crate::dispatch::or_reserved(route_request(
+        method, path, coven_home, daemon, body, runtime, context,
+    ))
+    .map(|outcome| outcome.unwrap_or_else(|response| response))
+}
+
+fn route_request(
+    method: &str,
+    path: &str,
+    coven_home: &Path,
+    daemon: Option<DaemonStatus>,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    context: RequestExecutionContext<'_>,
+) -> Result<ApiResponse> {
+    let o4_deadline = std::time::Instant::now() + crate::daemon::SOCKET_IO_TIMEOUT;
     let RequestExecutionContext {
         authority,
         automation_recorded_at,
+        owner_ipc,
     } = context;
     let (route, query) = split_path_query(path);
     let route = match normalize_api_route(route) {
@@ -997,6 +1086,33 @@ fn handle_request_with_runtime_authority_and_automation_time(
             return api_error(404, "not_found", "Route not found.", None);
         }
     };
+    if route.starts_with("/attribution/") {
+        // Reply attribution (coven#1962) is served under a versioned path
+        // only, and a caller without access gets its one refusal before any
+        // other request screen can answer differently.
+        if !path.starts_with("/api/") {
+            return api_error(404, "not_found", "Route not found.", None);
+        }
+        if !authority.allows_reply_attribution() {
+            return crate::reply_attribution_routes::not_found();
+        }
+    }
+    if route.starts_with("/adoption-resolution/")
+        && !path.starts_with("/api/v1/adoption-resolution/")
+    {
+        return api_error(404, "not_found", "Route not found.", None);
+    }
+    if let Some(response) = crate::adoption_resolution::api::dispatch(
+        method,
+        route.as_ref(),
+        coven_home,
+        body,
+        runtime,
+        authority,
+        o4_deadline,
+    ) {
+        return response;
+    }
     if let Some(rejection) =
         crate::chat_context_admission::reject_api_intent(method, route.as_ref(), body, authority)?
     {
@@ -1012,7 +1128,13 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ),
         ("GET", "/health") => json_response(
             200,
-            &health_response_with_hub(coven_home, daemon, runtime.event_writer_health(), authority),
+            &health_response_with_hub(
+                coven_home,
+                daemon,
+                runtime.event_writer_health(),
+                authority,
+                runtime.adoption_resolution_health(),
+            ),
         ),
         (_, route) if route.starts_with("/host/") => {
             if authority != RequestAuthority::OwnerLocalIpc {
@@ -1033,10 +1155,28 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ("POST", "/sessions/restricted") => crate::session_policy::restricted_response(
             body.map(str::as_bytes),
             authority,
-            Utc::now().timestamp_millis(),
+            UtcTime::now().timestamp_millis(),
         ),
         ("POST", "/afs/sessions") => afs_create(coven_home, body),
         ("GET", "/afs/sessions") => afs_list(coven_home),
+        ("GET", p) if p.starts_with("/afs/sessions/") && p.ends_with("/receipt") => {
+            if authority != RequestAuthority::OwnerLocalIpc || !path.starts_with("/api/v1/") {
+                return api_error(404, "not_found", "Route not found.", None);
+            }
+            let Some((id, Some(action))) = afs_target(p) else {
+                return api_error(404, "not_found", "Route not found.", None);
+            };
+            let Some(session) = query
+                .and_then(|q| decoded_query_param(q, "sessionId"))
+                .filter(|_| action == "receipt")
+            else {
+                return api_error(400, "invalid_request", "A sessionId is required.", None);
+            };
+            match crate::afs::AfsStore::new(coven_home).receipt(&id, &session) {
+                Ok(view) => json_response(200, &view),
+                Err(error) => afs_failure(error),
+            }
+        }
         ("GET", p) if p.starts_with("/afs/sessions/") => afs_read(coven_home, p, query),
         ("POST", p) if p.starts_with("/afs/sessions/") => afs_write(coven_home, p, body),
         ("DELETE", p) if p.starts_with("/afs/sessions/") => afs_delete(coven_home, p),
@@ -1098,7 +1238,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
                     &conn,
                     coven_home,
                     command_authority,
-                    Utc::now(),
+                    UtcTime::now(),
                 );
                 return json_response(status, &response);
             }
@@ -1235,6 +1375,43 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 threads_proposals_response(coven_home, Some(id), None)
             }
         }
+        ("POST", path) if path.starts_with("/threads/proposals/") && path.ends_with("/restore") => {
+            let Some(owner) = owner_ipc else {
+                return api_error(
+                    403,
+                    "transport_forbidden",
+                    "Restoring a proposal requires the owner-gated local IPC transport.",
+                    Some(json!({ "requiredAuthority": "owner_local_ipc", "writeApplied": false })),
+                );
+            };
+            let id = path
+                .strip_prefix("/threads/proposals/")
+                .and_then(|s| s.strip_suffix("/restore"))
+                .unwrap_or_default();
+            window_recovery::restore(coven_home, id, body, owner)
+        }
+        // Owner-only: the sole writer of the outcome-unknown close
+        // (coven-threads#144 option B). The prefix gate above already refuses
+        // every other transport. The owner is taken only from a request the
+        // daemon accepted on its owner IPC socket, never from the request and
+        // never from an in-process `OwnerLocalIpc` default (coven#1951 I1).
+        ("POST", path)
+            if path.starts_with("/threads/proposals/")
+                && path.ends_with("/close-outcome-unknown") =>
+        {
+            let id = path
+                .trim_start_matches("/threads/proposals/")
+                .trim_end_matches("/close-outcome-unknown");
+            match owner_ipc.map(owner_outcome_unknown::AuthenticatedOwner::from_owner_ipc) {
+                Some(owner) => owner_outcome_unknown::close(coven_home, id, body, owner),
+                None => api_error(
+                    403,
+                    "transport_forbidden",
+                    "Closing a veto window as outcome unknown requires the owner-gated local IPC transport.",
+                    Some(json!({ "requiredAuthority": "owner_local_ipc", "writeApplied": false })),
+                ),
+            }
+        }
         ("POST", path) if path.starts_with("/threads/proposals/") && path.ends_with("/approve") => {
             let id = path
                 .trim_start_matches("/threads/proposals/")
@@ -1354,16 +1531,46 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 ),
             }
         }
-        // Coven Calls delegation ledger
+        // Coven Calls delegation ledger. A `running` record is checked
+        // against its callee session on every read; nothing is written.
         ("GET", "/coven-calls") => {
-            let calls = crate::coven_calls::load_calls(coven_home)?;
-            json_response(200, &serde_json::json!({ "ok": true, "calls": calls }))
+            let session_id = query.and_then(|q| decoded_query_param(q, "sessionId"));
+            let familiar_id = query.and_then(|q| decoded_query_param(q, "familiarId"));
+            let calls = report_coven_calls(
+                coven_home,
+                crate::coven_calls::CallFilter {
+                    session_id: session_id.as_deref(),
+                    familiar_id: familiar_id.as_deref(),
+                    ..Default::default()
+                },
+            )?;
+            json_response(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "lifecycle": crate::coven_calls::LIFECYCLE_CONTRACT,
+                    "calls": calls,
+                }),
+            )
         }
         ("GET", path) if path.starts_with("/coven-calls/") => {
             let call_id = path.trim_start_matches("/coven-calls/");
-            let calls = crate::coven_calls::load_calls(coven_home)?;
-            match calls.into_iter().find(|c| c.id == call_id) {
-                Some(call) => json_response(200, &serde_json::json!({ "ok": true, "call": call })),
+            let calls = report_coven_calls(
+                coven_home,
+                crate::coven_calls::CallFilter {
+                    call_id: Some(call_id),
+                    ..Default::default()
+                },
+            )?;
+            match calls.into_iter().next() {
+                Some(call) => json_response(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "lifecycle": crate::coven_calls::LIFECYCLE_CONTRACT,
+                        "call": call,
+                    }),
+                ),
                 None => api_error(
                     404,
                     "call_not_found",
@@ -1521,8 +1728,20 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let loop_id = path.trim_start_matches("/scheduler/loops/");
             get_scheduler_loop_state(coven_home, loop_id)
         }
+        (_, path) if path.starts_with("/attribution/") => crate::reply_attribution_routes::route(
+            coven_home, method, path, body, runtime, authority,
+        ),
         ("GET", "/sessions") => list_sessions_response(coven_home, query),
         ("POST", "/sessions") => launch_session(coven_home, body, runtime, authority),
+        ("POST", crate::dispatch::ROUTE) => crate::dispatch::launch(
+            coven_home,
+            body,
+            authority,
+            &mut |launch, writer| match writer {
+                Some(writer) => runtime.launch_session_with_writer(launch, writer),
+                None => runtime.launch_session(launch),
+            },
+        ),
         ("GET", "/main-session") => crate::main_session_routes::get_main_session(coven_home, query),
         ("POST", "/main-session/turn") => {
             crate::main_session_routes::turn(coven_home, body, runtime, authority)
@@ -1534,12 +1753,12 @@ fn handle_request_with_runtime_authority_and_automation_time(
             crate::main_session_routes::rollover(coven_home, body)
         }
         ("POST", "/adopted-sessions") => {
-            launch_adopted_session(coven_home, body, runtime, authority)
+            launch_adopted_session(coven_home, body, runtime, authority, None, None)
         }
         ("POST", "/sessions/external") => register_external_session(coven_home, body),
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/adopted-input") => {
             let session_id = session_action_id(path, "/adopted-input");
-            record_adopted_input(coven_home, session_id, body, runtime)
+            record_adopted_input(coven_home, session_id, body, runtime, None, None)
         }
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/complete") => {
             let session_id = session_action_id(path, "/complete");
@@ -1599,7 +1818,18 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let session_id = path.strip_prefix("/sessions/").unwrap_or(path);
             let conn = store::open_store(&store_path(coven_home))?;
             match store::get_session(&conn, session_id)? {
-                Some(session) => json_response(200, &session),
+                // A dispatched session also reports who dispatched it and
+                // under which permission. Every other record is unchanged.
+                Some(session) => match crate::dispatch::attribution(&conn, &session.id)? {
+                    Some(dispatch) => json_response(
+                        200,
+                        &crate::dispatch::DispatchedSession {
+                            session: &session,
+                            dispatch,
+                        },
+                    ),
+                    None => json_response(200, &session),
+                },
                 None => api_error(
                     404,
                     "session_not_found",
@@ -1688,10 +1918,10 @@ fn generate_travel_profile(coven_home: &Path, body: Option<&str>) -> Result<ApiR
         &format!("hub_{}", Uuid::new_v4()),
     )?;
 
-    let now = Utc::now();
+    let now = UtcTime::now();
     let generated_at = now.nanos_z();
-    let expires_at = (now + Duration::seconds(expires_in_seconds)).nanos_z();
-    let stale_after = (now + Duration::seconds(stale_after_seconds)).nanos_z();
+    let expires_at = (now + jiff::SignedDuration::from_secs(expires_in_seconds)).nanos_z();
+    let stale_after = (now + jiff::SignedDuration::from_secs(stale_after_seconds)).nanos_z();
     let profile_id = format!("travel_{}", Uuid::new_v4());
     let source_revision = json!({
         "memoryRevision": format!("mem_{}", Uuid::new_v4()),
@@ -2088,8 +2318,8 @@ fn profile_freshness(profile: &store::TravelProfileRecord) -> &'static str {
 }
 
 fn timestamp_is_past_or_now(timestamp: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
+    crate::timestamp::parse_rfc3339(timestamp)
+        .map(|dt| dt <= UtcTime::now())
         .unwrap_or(true)
 }
 
@@ -2683,7 +2913,7 @@ pub(crate) fn launch_session_with_executor(
     // free of this proof, per the normative launch precedence (§5.1).
     let execution_binding = match payload.get("executionBinding") {
         Some(value) => match crate::execution_binding::parse(value).and_then(|binding| {
-            binding.validate_not_expired(Utc::now())?;
+            binding.validate_not_expired(UtcTime::now())?;
             Ok(binding)
         }) {
             Ok(binding) => Some(binding),
@@ -2885,11 +3115,21 @@ pub(crate) fn launch_session_with_executor(
                 // no child row is ever inserted on a revalidation failure.
                 return Ok(response);
             }
-            store::insert_session(&tx, &record)?;
+            // A root a dispatch holds is refused here (#2095); dropping
+            // `tx` rolls the admission back.
+            if let Err(response) =
+                crate::dispatch::or_reserved(store::insert_session(&tx, &record))?
+            {
+                return Ok(response);
+            }
             tx.commit()?;
         }
         None => {
-            store::insert_session(&conn, &record)?;
+            if let Err(response) =
+                crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
+            {
+                return Ok(response);
+            }
         }
     }
     if let Err(error) = execute(&launch, writer) {
@@ -2934,11 +3174,14 @@ pub(crate) fn launch_session_with_executor(
         ) {
             eprintln!("[coven-calls] warn: failed to record delegation: {_err}");
         }
+        // A harness can be done before this point, and its exit then found
+        // no call to close.
+        crate::coven_calls::settle_session_or_warn(coven_home, &conn, &record.id, None);
     }
     json_response(201, &record)
 }
 
-fn validate_adopted_launch_structure(payload: &Value) -> Result<()> {
+pub(crate) fn validate_adopted_launch_structure(payload: &Value) -> Result<()> {
     let object = payload
         .as_object()
         .context("request body must be a JSON object")?;
@@ -3052,9 +3295,25 @@ fn adopted_launch_resolution(
     conn: &rusqlite::Connection,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
-    match store::resolve_launch_adoption(conn, adoption, binding)? {
+    match store::resolve_launch_adoption_with_authority(
+        conn,
+        adoption,
+        binding,
+        expected_authority_id,
+    )? {
         store::AdoptionResolution::Absent => Ok(None),
+        store::AdoptionResolution::Fenced => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Fenced,
+            )?))
+        }
+        store::AdoptionResolution::AuthorityLost => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::AuthorityLost,
+            )?))
+        }
         store::AdoptionResolution::Replay { session, .. } => {
             Ok(Some(json_response(200, &session)?))
         }
@@ -3066,21 +3325,24 @@ fn adopted_launch_read_resolution(
     conn: &mut rusqlite::Connection,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
     // Consume the transaction before returning so no read snapshot crosses
     // into the adoption gate or mutable admission work.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let resolution = adopted_launch_resolution(&tx, adoption, binding);
+    let resolution = adopted_launch_resolution(&tx, adoption, binding, expected_authority_id);
     tx.rollback()
         .context("failed to close adopted launch read transaction")?;
     resolution
 }
 
-fn launch_adopted_session(
+pub(crate) fn launch_adopted_session(
     coven_home: &Path,
     body: Option<&str>,
     runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
+    expected_authority_id: Option<&str>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<ApiResponse> {
     let payload = match parse_body(body) {
         Ok(payload) => payload,
@@ -3133,7 +3395,9 @@ fn launch_adopted_session(
     // Replay and retained conflicts are immutable evidence, so resolve them
     // before consulting any mutable launch admission state.
     let mut conn = store::open_store(&store_path(coven_home))?;
-    if let Some(response) = adopted_launch_read_resolution(&mut conn, &adoption, &binding)? {
+    if let Some(response) =
+        adopted_launch_read_resolution(&mut conn, &adoption, &binding, expected_authority_id)?
+    {
         return Ok(response);
     }
 
@@ -3144,12 +3408,31 @@ fn launch_adopted_session(
         binding.node_id.as_str(),
         binding.attempt_id.as_str(),
     ];
-    let adoption_gate = crate::adoption_gate::AdoptionGate::acquire(
-        coven_home,
-        &adoption.key,
-        Some(&attempt_scope),
-    )?;
-    if let Some(response) = adopted_launch_read_resolution(&mut conn, &adoption, &binding)? {
+    let adoption_gate = if let Some(deadline) = deadline {
+        crate::adoption_gate::AdoptionGate::acquire_until(
+            coven_home,
+            &adoption.key,
+            Some(&attempt_scope),
+            deadline,
+        )
+        .map_err(|error| match error {
+            crate::adoption_gate::GateAcquireError::Busy => {
+                crate::adoption_resolution::ResolutionError::Busy
+            }
+            crate::adoption_gate::GateAcquireError::Io => {
+                crate::adoption_resolution::ResolutionError::Store
+            }
+        })?
+    } else {
+        crate::adoption_gate::AdoptionGate::acquire(
+            coven_home,
+            &adoption.key,
+            Some(&attempt_scope),
+        )?
+    };
+    if let Some(response) =
+        adopted_launch_read_resolution(&mut conn, &adoption, &binding, expected_authority_id)?
+    {
         return Ok(response);
     }
 
@@ -3173,7 +3456,7 @@ fn launch_adopted_session(
         Ok(launch) => launch,
         Err(error) => return api_error(400, "invalid_request", &error.to_string(), None),
     };
-    if let Err(error) = binding.validate_not_expired(Utc::now()) {
+    if let Err(error) = binding.validate_not_expired(UtcTime::now()) {
         return execution_binding_error(error);
     }
     let familiar_ctx =
@@ -3229,8 +3512,12 @@ fn launch_adopted_session(
     }) {
         Ok(writer) => writer,
         Err(error) => {
-            if let Some(response) = adopted_launch_read_resolution(&mut conn, &adoption, &binding)?
-            {
+            if let Some(response) = adopted_launch_read_resolution(
+                &mut conn,
+                &adoption,
+                &binding,
+                expected_authority_id,
+            )? {
                 return Ok(response);
             }
             let gate_error = error.downcast_ref::<crate::maintenance_gate::GateError>();
@@ -3270,31 +3557,64 @@ fn launch_adopted_session(
         labels: Vec::new(),
         visibility: None,
     });
-    // The final resolution, child revalidation, and both inserts form the only
-    // writer transaction in the adopted admission path.
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(response) = adopted_launch_resolution(&tx, &adoption, &binding)? {
+    // Every final admission joins one FULL transaction, revalidates the saved
+    // authority and exclusions, and commits before the runtime boundary.
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Busy,
+            );
+        }
+        conn.busy_timeout(remaining.min(std::time::Duration::from_secs(5)))?;
+    }
+    crate::adoption_resolution::before_admission_commit();
+    let retained_response = store::durable_transaction(&conn, || {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(crate::adoption_resolution::ResolutionError::Busy.into());
+        }
+        if let Some(response) =
+            adopted_launch_resolution(&conn, &adoption, &binding, expected_authority_id)?
+        {
+            return Ok(Some(response));
+        }
+        if let Some(parent) = binding.parent.as_ref() {
+            if let Err(response) =
+                correlate_child_parent(&conn, parent, raw_caller_familiar_id.as_str())?
+            {
+                return Ok(Some(response));
+            }
+        }
+        if let Err(response) = crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
+        {
+            // Nothing was written in this transaction, so the adoption key
+            // stays unused and a later retry is a first attempt.
+            return Ok(Some(response));
+        }
+        store::insert_launch_adoption(
+            &conn,
+            &Uuid::new_v4().to_string(),
+            &record.id,
+            &adoption,
+            &binding,
+            &now,
+        )?;
+        #[cfg(all(test, unix))]
+        crate::adoption_resolution::faults::pause(
+            crate::adoption_resolution::faults::FaultBoundary::BeforeAdoptionCommit,
+        );
+        Ok(None)
+    })?;
+    if let Some(response) = retained_response {
         return Ok(response);
     }
-    if let Some(parent) = binding.parent.as_ref() {
-        if let Err(response) = correlate_child_parent(&tx, parent, raw_caller_familiar_id.as_str())?
-        {
-            return Ok(response);
-        }
-    }
-    store::insert_session(&tx, &record)?;
-    store::insert_launch_adoption(
-        &tx,
-        &Uuid::new_v4().to_string(),
-        &record.id,
-        &adoption,
-        &binding,
-        &now,
-    )?;
-    tx.commit()?;
     // A replay may now observe durable `created`. The adopted runtime invokes
     // the terminal-safe publication callback at its exact ownership boundary.
     drop(adoption_gate);
+    #[cfg(all(test, unix))]
+    crate::adoption_resolution::faults::pause(
+        crate::adoption_resolution::faults::FaultBoundary::AfterAdoptionCommitBeforeRuntime,
+    );
 
     let mut ownership_callback_invoked = false;
     let mut ownership_publication_failed = false;
@@ -3378,6 +3698,8 @@ fn launch_adopted_session(
         ) {
             eprintln!("[coven-calls] warn: failed to record adopted delegation");
         }
+        // As for a plain launch: the session may already have ended.
+        crate::coven_calls::settle_session_or_warn(coven_home, &conn, &record.id, None);
     }
 
     let persisted = match store::get_session(&conn, &record.id) {
@@ -3817,7 +4139,11 @@ fn register_external_session(coven_home: &Path, body: Option<&str>) -> Result<Ap
     let conn = store::open_store(&store_path(coven_home))?;
     // Idempotent: if a row with this id already exists, return 200 with the
     // existing record rather than failing.
-    let inserted = store::insert_session_if_absent(&conn, &record)?;
+    let inserted =
+        match crate::dispatch::or_reserved(store::insert_session_if_absent(&conn, &record))? {
+            Ok(inserted) => inserted,
+            Err(response) => return Ok(response),
+        };
     let status = if inserted { 201 } else { 200 };
     // Re-read so the response always reflects the persisted row.
     let persisted = store::get_session(&conn, &record.id)?.unwrap_or(record);
@@ -3873,6 +4199,7 @@ fn complete_external_session(
                 exit_code,
                 &current_timestamp(),
             )?;
+            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
             let updated = store::get_session(&conn, session_id)?.expect("session vanished");
             json_response(200, &updated)
         }
@@ -4425,9 +4752,26 @@ fn adopted_input_resolution(
     session_id: &str,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
-    match store::resolve_input_adoption(conn, session_id, adoption, binding)? {
+    match store::resolve_input_adoption_with_authority(
+        conn,
+        session_id,
+        adoption,
+        binding,
+        expected_authority_id,
+    )? {
         store::AdoptionResolution::Absent => Ok(None),
+        store::AdoptionResolution::Fenced => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Fenced,
+            )?))
+        }
+        store::AdoptionResolution::AuthorityLost => {
+            Ok(Some(crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::AuthorityLost,
+            )?))
+        }
         store::AdoptionResolution::Replay { .. } => Ok(Some(adopted_input_response(200, true)?)),
         store::AdoptionResolution::Conflict { field } => Ok(Some(adoption_conflict(field)?)),
     }
@@ -4438,9 +4782,16 @@ fn adopted_input_read_resolution(
     session_id: &str,
     adoption: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
 ) -> Result<Option<ApiResponse>> {
     let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-    let resolution = adopted_input_resolution(&transaction, session_id, adoption, binding);
+    let resolution = adopted_input_resolution(
+        &transaction,
+        session_id,
+        adoption,
+        binding,
+        expected_authority_id,
+    );
     transaction
         .rollback()
         .context("failed to close adopted input read transaction")?;
@@ -4492,11 +4843,13 @@ fn acquire_input_adoption_gate(
     crate::adoption_gate::AdoptionGate::acquire(coven_home, request_key, None)
 }
 
-fn record_adopted_input(
+pub(crate) fn record_adopted_input(
     coven_home: &Path,
     session_id: &str,
     body: Option<&str>,
     runtime: &dyn SessionRuntime,
+    expected_authority_id: Option<&str>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<ApiResponse> {
     let mut conn = store::open_store(&store_path(coven_home))?;
     let Some(session) = store::get_session(&conn, session_id)? else {
@@ -4551,21 +4904,41 @@ fn record_adopted_input(
         return execution_binding_mismatch(path);
     }
 
-    if let Some(response) =
-        adopted_input_read_resolution(&mut conn, session_id, &adoption, &supplied_binding)?
-    {
+    if let Some(response) = adopted_input_read_resolution(
+        &mut conn,
+        session_id,
+        &adoption,
+        &supplied_binding,
+        expected_authority_id,
+    )? {
         return Ok(response);
     }
 
     adopted_input_before_gate_test_hook();
-    let adoption_gate = acquire_input_adoption_gate(coven_home, &adoption.key)?;
-    if let Some(response) =
-        adopted_input_read_resolution(&mut conn, session_id, &adoption, &supplied_binding)?
-    {
+    let adoption_gate = if let Some(deadline) = deadline {
+        crate::adoption_gate::AdoptionGate::acquire_until(coven_home, &adoption.key, None, deadline)
+            .map_err(|error| match error {
+                crate::adoption_gate::GateAcquireError::Busy => {
+                    crate::adoption_resolution::ResolutionError::Busy
+                }
+                crate::adoption_gate::GateAcquireError::Io => {
+                    crate::adoption_resolution::ResolutionError::Store
+                }
+            })?
+    } else {
+        acquire_input_adoption_gate(coven_home, &adoption.key)?
+    };
+    if let Some(response) = adopted_input_read_resolution(
+        &mut conn,
+        session_id,
+        &adoption,
+        &supplied_binding,
+        expected_authority_id,
+    )? {
         return Ok(response);
     }
 
-    if let Err(error) = supplied_binding.validate_not_expired(Utc::now()) {
+    if let Err(error) = supplied_binding.validate_not_expired(UtcTime::now()) {
         return execution_binding_error(error);
     }
     if session.status != "running" {
@@ -4595,18 +4968,48 @@ fn record_adopted_input(
     }
     adopted_input_precommit_test_hook();
 
-    let committed = store::acquire_session_input_lease_and_adopt(
-        &mut conn,
-        session_id,
-        &adoption,
-        &supplied_binding,
-        &current_timestamp(),
-    )?;
+    if let Some(deadline) = deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Busy,
+            );
+        }
+        conn.busy_timeout(remaining.min(std::time::Duration::from_secs(5)))?;
+    }
+    let committed = if let Some(expected) = expected_authority_id {
+        store::acquire_session_input_lease_and_adopt_with_authority(
+            &mut conn,
+            session_id,
+            &adoption,
+            &supplied_binding,
+            &current_timestamp(),
+            Some(expected),
+        )?
+    } else {
+        store::acquire_session_input_lease_and_adopt(
+            &mut conn,
+            session_id,
+            &adoption,
+            &supplied_binding,
+            &current_timestamp(),
+        )?
+    };
     let (adoption_id, lease_id) = match committed {
         store::InputAdoptionResult::Adopted {
             adoption_id,
             lease_id,
         } => (adoption_id, lease_id),
+        store::InputAdoptionResult::Fenced => {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::Fenced,
+            )
+        }
+        store::InputAdoptionResult::AuthorityLost => {
+            return crate::adoption_resolution::api::error_response(
+                crate::adoption_resolution::ResolutionError::AuthorityLost,
+            )
+        }
         store::InputAdoptionResult::Replay => return adopted_input_response(200, true),
         store::InputAdoptionResult::Conflict => {
             return adoption_conflict("requestAdoption.key");
@@ -4913,7 +5316,10 @@ fn kill_session(
         },
         &mut action,
     ) {
-        Ok(()) => json_response(202, &json!({ "ok": true, "accepted": true })),
+        Ok(()) => {
+            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
+            json_response(202, &json!({ "ok": true, "accepted": true }))
+        }
         // Same structured-error pattern as the launch + input handlers: a
         // runtime kill failure (libc::kill returning EPERM, etc.) must
         // become a 500 response, not an Err that brings down the daemon.
@@ -4955,6 +5361,45 @@ struct OverviewDto {
     average_skill_score: u32,
     research_iterations: u32,
     last_research_delta: i32,
+}
+
+fn report_coven_calls(
+    coven_home: &Path,
+    filter: crate::coven_calls::CallFilter<'_>,
+) -> Result<Vec<crate::coven_calls::CovenCallRecord>> {
+    let mut calls = crate::coven_calls::load_calls(coven_home)?;
+    calls.retain(|call| {
+        filter.call_id.is_none_or(|id| call.id == id)
+            && filter
+                .session_id
+                .is_none_or(|id| call.session_id.as_deref() == Some(id))
+            && filter
+                .familiar_id
+                .is_none_or(|id| call.caller_familiar_id == id || call.callee_familiar_id == id)
+    });
+
+    if !calls
+        .iter()
+        .any(|call| call.status == "running" && call.session_id.is_some())
+    {
+        return Ok(calls);
+    }
+
+    let Some(conn) = store::open_existing_store_read_only(&store_path(coven_home))? else {
+        // With no session store, linked running calls follow report_calls'
+        // missing-session outcome. Calls without a session link and closed
+        // calls are left exactly as stored.
+        for call in &mut calls {
+            if call.status == "running" && call.session_id.is_some() {
+                call.status = "unknown".to_string();
+                call.ended_at = None;
+                call.status_source = Some("session".to_string());
+            }
+        }
+        return Ok(calls);
+    };
+
+    crate::coven_calls::report_calls(coven_home, &conn, filter)
 }
 
 fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiResponse> {
@@ -7216,6 +7661,9 @@ fn familiar_audit_response(
     )
 }
 
+// `proposal_outcome_unresolved` is accepted too, in
+// `validate_ward_audit_event_tag`: its name comes from coven-threads-core,
+// whose `tag()` is not a const fn, so it cannot be listed here.
 pub(crate) const WARD_AUDIT_EVENT_TAGS: &[&str] = &[
     "proposal_submitted",
     "proposal_window_opened",
@@ -7239,7 +7687,8 @@ pub(crate) fn validate_ward_audit_event_tag(event: &str) -> Result<()> {
         "Query parameter `event` must be a lowercase ASCII event tag containing only lowercase letters, digits, and `_`."
     );
     anyhow::ensure!(
-        WARD_AUDIT_EVENT_TAGS.contains(&event),
+        WARD_AUDIT_EVENT_TAGS.contains(&event)
+            || event == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
         "Query parameter `event` must be a known ward_audit event tag."
     );
     Ok(())
@@ -11684,7 +12133,8 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         window_recovery::restore_for_review(coven_home, &conn, None)?;
         (
             deferred,
-            window_recovery::settle_due_orphans(coven_home, &conn)?,
+            window_recovery::settle_due_orphans(coven_home, &conn)?
+                + window_recovery::settle_due_quarantined(coven_home, &conn),
         )
     };
     checkpoint(Phase::SchedulerReconcileReady);
@@ -14501,8 +14951,720 @@ struct ProposalWindowContext {
     weave_hash: Vec<u8>,
 }
 
+#[cfg(test)]
+mod owner_close_outcome_unknown_route_tests {
+    use super::*;
+    use crate::ward_audit_census::tests::seed_held_window;
+    use coven_threads_core::{AuditEventType, WindowCloseReason};
+
+    const RATIONALE: &str = "The daemon stopped mid-apply; I cannot tell if the file was written.";
+
+    fn past_deadline() -> Result<time::OffsetDateTime> {
+        Ok(time::OffsetDateTime::parse(
+            "2026-09-13T00:05:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )?)
+    }
+
+    fn home_with_window(intent: bool) -> Result<(tempfile::TempDir, String)> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let id = seed_held_window(&conn, intent, past_deadline()?)?;
+        Ok((home, id))
+    }
+
+    fn route(id: &str) -> String {
+        format!("/api/v1/threads/proposals/{id}/close-outcome-unknown")
+    }
+
+    /// As the daemon dispatches it: `OwnerLocalIpc` arrives with the owner
+    /// socket's proof, `Tcp` without.
+    fn close_as(
+        home: &Path,
+        id: &str,
+        body: &Value,
+        authority: RequestAuthority,
+    ) -> Result<(u16, Value)> {
+        let connection = crate::daemon::OwnerIpcConnection::for_tests();
+        let owner_ipc = (authority == RequestAuthority::OwnerLocalIpc).then_some(&connection);
+        let response = handle_daemon_request(
+            "POST",
+            &route(id),
+            home,
+            None,
+            Some(&body.to_string()),
+            &NoopSessionRuntime,
+            authority,
+            owner_ipc,
+        )?;
+        Ok((response.status, serde_json::from_str(&response.body)?))
+    }
+
+    fn close(home: &Path, id: &str, rationale: &str) -> Result<(u16, Value)> {
+        close_as(
+            home,
+            id,
+            &json!({ "rationale": rationale }),
+            RequestAuthority::OwnerLocalIpc,
+        )
+    }
+
+    /// `(id, event_type, approver, detail)` for one proposal, in append order.
+    type AuditRow = (i64, String, Option<String>, Option<String>);
+
+    fn rows(home: &Path, id: &str) -> Result<Vec<AuditRow>> {
+        let conn = store::open_store(&home.join(crate::STORE_FILE_NAME))?;
+        let mut statement = conn.prepare(
+            "SELECT id, event_type, approver, detail FROM ward_audit WHERE proposal_id=?1 ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map([id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn closes(home: &Path, id: &str) -> Result<usize> {
+        Ok(rows(home, id)?
+            .iter()
+            .filter(|row| row.1 == AuditEventType::ProposalOutcomeUnresolved.tag())
+            .count())
+    }
+
+    #[test]
+    fn owner_closes_a_held_interrupted_apply_exactly_once() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let before = rows(home.path(), &id)?;
+
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["decision"],
+            WindowCloseReason::RecoveryUnresolved.tag()
+        );
+        assert_eq!(
+            body["eventType"],
+            AuditEventType::ProposalOutcomeUnresolved.tag()
+        );
+        assert_eq!(body["idempotent"], false);
+        let after = rows(home.path(), &id)?;
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(
+            &after[..before.len()],
+            &before[..],
+            "earlier rows, including the intent, changed"
+        );
+        let close_row = after.last().context("the close row")?;
+        assert_eq!(close_row.2.as_deref(), Some(OWNER_LOCAL_DECISION_ACTOR));
+        let detail: Value = serde_json::from_str(close_row.3.as_deref().context("detail")?)?;
+        assert_eq!(detail["attestation"]["eligibility"], "interrupted_apply");
+        assert_eq!(detail["attestation"]["apply_intent_present"], true);
+        assert_eq!(detail["rationale"], RATIONALE);
+
+        // A repeated identical command is idempotent; a different one is refused.
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!((status, &body["idempotent"]), (200, &json!(true)), "{body}");
+        assert_eq!(body["auditId"], close_row.0);
+        let (status, body) = close(home.path(), &id, "a different owner request")?;
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("proposal-already-decided"))
+        );
+        assert_eq!(closes(home.path(), &id)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_owner_commands_append_one_close() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results = (0..2)
+            .map(|_| {
+                let (home, id, barrier) = (home.path().to_owned(), id.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    close(&home, &id, RATIONALE)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("owner command thread panicked"))
+            .collect::<Result<Vec<_>>>()?;
+
+        assert!(
+            results.iter().all(|(status, _)| *status == 200),
+            "{results:?}"
+        );
+        let fresh = results
+            .iter()
+            .filter(|(_, body)| body["idempotent"] == false)
+            .count();
+        assert_eq!(fresh, 1, "{results:?}");
+        assert_eq!(closes(home.path(), &id)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn the_close_is_refused_over_tcp_and_with_owner_fields_in_the_request() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+
+        let (status, _) = close_as(
+            home.path(),
+            &id,
+            &json!({ "rationale": RATIONALE }),
+            RequestAuthority::Tcp,
+        )?;
+        assert_eq!(status, 403);
+        // The owner comes from the transport, never from the request: a caller
+        // (or a daemon) naming itself as the owner is refused.
+        let (status, _) = close_as(
+            home.path(),
+            &id,
+            &json!({ "rationale": RATIONALE, "ownerPrincipal": "coven:scheduler" }),
+            RequestAuthority::OwnerLocalIpc,
+        )?;
+        assert_eq!(status, 400);
+        for blank in ["", " \t\n"] {
+            let (status, _) = close(home.path(), &id, blank)?;
+            assert_eq!(status, 400);
+        }
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    /// The in-process entry points default to `RequestAuthority::OwnerLocalIpc`
+    /// (the CLI's `ward decide`, `familiar_cli` and any future scheduler or
+    /// automation caller use them). None of them is the owner's IPC connection,
+    /// so none may mint the owner for this close (#1951 review I1).
+    #[test]
+    fn an_in_process_owner_local_caller_cannot_close() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let body = json!({ "rationale": RATIONALE }).to_string();
+        let defaulted =
+            handle_request_with_body("POST", &route(&id), home.path(), None, Some(&body))?;
+        assert_eq!(defaulted.status, 403, "{}", defaulted.body);
+        let explicit = handle_request_with_runtime_and_authority(
+            "POST",
+            &route(&id),
+            home.path(),
+            None,
+            Some(&body),
+            &NoopSessionRuntime,
+            RequestAuthority::OwnerLocalIpc,
+        )?;
+        assert_eq!(explicit.status, 403, "{}", explicit.body);
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn the_ordinary_decision_writer_refuses_a_daemon_self_attestation() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        // The ordinary decision writer cannot write this event at all. This
+        // is Coven's refusal only: the store itself would accept a row whose
+        // owner fields a daemon filled in (Threads design record, section
+        // 3.3), so "never automatic" rests on the owner-socket proof.
+        let error = append_proposal_decision_audit(
+            &conn,
+            ProposalDecisionAudit {
+                event_type: AuditEventType::ProposalOutcomeUnresolved,
+                proposal_id: &id,
+                familiar_id: "sage",
+                weave_hash: &[0_u8; 32],
+                approver: Some(&coven_threads_core::WriterId::new("coven:scheduler")),
+                files_touched: &["reviewed/skill.md".to_owned()],
+                decision: WindowCloseReason::RecoveryUnresolved.tag(),
+                approval_rationale: None,
+                approval_path_label: "familiar_review",
+                window_close: None,
+                channel: coven_threads_core::Channel::Mutation,
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .expect_err("only the owner command writes an outcome-unknown close");
+        assert!(format!("{error:#}").contains("owner"), "{error:#}");
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_that_are_not_held_are_refused() -> Result<()> {
+        // Before the deadline the window is still live.
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let live = seed_held_window(
+            &conn,
+            true,
+            time::OffsetDateTime::now_utc() + time::Duration::hours(1),
+        )?;
+        let (status, body) = close(home.path(), &live, RATIONALE)?;
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("proposal-veto-window-open")),
+            "{body}"
+        );
+        assert_eq!(closes(home.path(), &live)?, 0);
+
+        // A pending proposal is still the ordinary path's.
+        let (home, pending) = home_with_window(true)?;
+        fs::create_dir_all(home.path().join("pending"))?;
+        fs::write(
+            home.path().join("pending").join(format!("{pending}.json")),
+            b"{}",
+        )?;
+        let (status, body) = close(home.path(), &pending, RATIONALE)?;
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-window-not-held")),
+            "{body}"
+        );
+        assert_eq!(closes(home.path(), &pending)?, 0);
+
+        // A post-marker window without an intent is option A's to settle.
+        let (home, orphan) = home_with_window(false)?;
+        let (status, body) = close(home.path(), &orphan, RATIONALE)?;
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-not-eligible")),
+            "{body}"
+        );
+
+        // A window with no opening at all.
+        let (status, _) = close(home.path(), &Uuid::new_v4().to_string(), RATIONALE)?;
+        assert_eq!(status, 409);
+        assert_eq!(closes(home.path(), &orphan)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_crashed_decisions_leftover_reservation_is_released_not_in_flight() -> Result<()> {
+        // A crash mid-apply leaves its persisted reservation. The decision
+        // path holds the Ward lock for its whole run and needs a pending file
+        // or live claim, so without either the reservation is only leftover
+        // capacity: it neither blocks the owner nor outlives the close.
+        let (home, id) = home_with_window(true)?;
+        let token = format!("proposal:{id}:approve");
+        {
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+            conn.execute(
+                "INSERT INTO coven_ward_audit_reservations (token, purpose, reserved_bytes)
+                 VALUES (?1, 'proposal-approval-automatic', 4096)",
+                [&token],
+            )?;
+        }
+
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+        assert_eq!(status, 200, "{body}");
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let left: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM coven_ward_audit_reservations WHERE token = ?1",
+            [&token],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            left, 0,
+            "the close must release the proposal's leftover reservation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_commands_with_different_requests_close_once() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let results = ["first owner request", "second owner request"]
+            .into_iter()
+            .map(|rationale| {
+                let (home, id, barrier) = (home.path().to_owned(), id.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    close(&home, &id, rationale)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().expect("owner command thread panicked"))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut statuses = results
+            .iter()
+            .map(|(status, _)| *status)
+            .collect::<Vec<_>>();
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 409], "{results:?}");
+        assert!(results
+            .iter()
+            .any(|(_, body)| body["why"] == json!("proposal-already-decided")));
+        assert_eq!(closes(home.path(), &id)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_or_malformed_store_marker_refuses_the_close() -> Result<()> {
+        // The marker is set when the store is created. Without a canonical
+        // one the attestation cannot be built; it never defaults.
+        for marker in [None, Some("-1"), Some("07"), Some("not-a-number")] {
+            let (home, id) = home_with_window(true)?;
+            {
+                let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+                match marker {
+                    None => conn.execute(
+                        "DELETE FROM store_meta WHERE key = 'threads_window_durability_v1'",
+                        [],
+                    )?,
+                    Some(value) => conn.execute(
+                        "UPDATE store_meta SET value = ?1 WHERE key = 'threads_window_durability_v1'",
+                        [value],
+                    )?,
+                };
+            }
+            let (status, body) = close(home.path(), &id, RATIONALE)?;
+            assert_eq!(
+                (status, &body["why"]),
+                (409, &json!("close-outcome-unknown-marker-invalid")),
+                "{marker:?}: {body}"
+            );
+            assert_eq!(closes(home.path(), &id)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_close_observes_artifacts_under_the_proposal_store_lock() -> Result<()> {
+        // `ward_write_audit_lock` is per process, and `coven ward approve`
+        // decides in its own process. Every pending-store rename takes the
+        // store lock, so a close that observes artifacts under it cannot miss
+        // a proposal mid-rename from pending to claim.
+        let (home, id) = home_with_window(true)?;
+        fs::create_dir_all(home.path().join("pending"))?;
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder_home = home.path().to_owned();
+        let holder = std::thread::spawn(move || {
+            crate::proposal_store::with_store_lock(&holder_home, || {
+                held_tx.send(()).ok();
+                release_rx.recv().ok();
+                Ok(())
+            })
+        });
+        held_rx.recv()?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let (closer_home, closer_id) = (home.path().to_owned(), id.clone());
+        let closer = std::thread::spawn(move || {
+            let result = close(&closer_home, &closer_id, RATIONALE);
+            done_tx.send(()).ok();
+            result
+        });
+
+        let finished_while_locked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok();
+        release_tx.send(())?;
+        holder.join().expect("store lock holder panicked")?;
+        let (status, body) = closer.join().expect("owner command thread panicked")?;
+
+        assert!(
+            !finished_while_locked,
+            "the close observed the proposal store without its lock"
+        );
+        assert_eq!(status, 200, "{body}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_receipt_time_that_does_not_round_trip_is_refused_not_a_server_error() -> Result<()> {
+        // The store binds staged_at to the receipt's stored text; Threads
+        // compares parsed times. A receipt stored in another RFC 3339
+        // spelling must be a typed refusal, not a failed insert.
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let id = crate::ward_audit_census::tests::seed_held_window_at(
+            &conn,
+            true,
+            past_deadline()?,
+            "2026-09-13T00:00:00+00:00",
+        )?;
+
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-history-invalid")),
+            "{body}"
+        );
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_claim_keeps_the_window_with_the_ordinary_path() -> Result<()> {
+        let (home, id) = home_with_window(true)?;
+        fs::create_dir_all(home.path().join("pending"))?;
+        fs::write(
+            home.path()
+                .join("pending")
+                .join(format!("{id}.json.approve.deciding")),
+            b"{}",
+        )?;
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!(
+            (status, &body["why"]),
+            (409, &json!("close-outcome-unknown-window-not-held")),
+            "{body}"
+        );
+        assert_eq!(closes(home.path(), &id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_retained_applying_sidecar_alone_is_an_interrupted_apply() -> Result<()> {
+        let (home, id) = home_with_window(false)?;
+        let quarantine = home.path().join("pending").join("quarantine");
+        fs::create_dir_all(&quarantine)?;
+        let sidecar = quarantine.join(format!(
+            "{id}.json.approve.deciding.interrupted.{}",
+            Uuid::new_v4()
+        ));
+        let sidecar_bytes: &[u8] = br#"{"decisionState":{"phase":"applying"}}"#;
+        fs::write(&sidecar, sidecar_bytes)?;
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!(status, 200, "{body}");
+        // The close attests; it preserves the evidence it attests about
+        // (#1951 review M4), on the first command and on a repeat.
+        let (repeat, repeat_body) = close(home.path(), &id, RATIONALE)?;
+        assert_eq!(repeat, 200, "{repeat_body}");
+        assert_eq!(fs::read(&sidecar)?, sidecar_bytes);
+        assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
+        let detail: Value = serde_json::from_str(
+            rows(home.path(), &id)?
+                .last()
+                .and_then(|row| row.3.clone())
+                .as_deref()
+                .context("detail")?,
+        )?;
+        assert_eq!(detail["attestation"]["eligibility"], "interrupted_apply");
+        assert_eq!(detail["attestation"]["apply_intent_present"], false);
+        assert_eq!(detail["attestation"]["applying_sidecar_retained"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_evidence_keeps_a_pre_marker_window_with_recovery() -> Result<()> {
+        // Quarantined (non-applying) evidence or a replay copy means recovery
+        // or owner restore may still act: not a pre-marker orphan.
+        for retained in ["quarantine", "replay"] {
+            let (home, id) = home_with_window(false)?;
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+            conn.execute(
+                "UPDATE store_meta SET value = (SELECT CAST(MAX(id) AS TEXT) FROM ward_audit)
+                 WHERE key = 'threads_window_durability_v1'",
+                [],
+            )?;
+            if retained == "quarantine" {
+                let quarantine = home.path().join("pending").join("quarantine");
+                fs::create_dir_all(&quarantine)?;
+                fs::write(
+                    quarantine.join(format!("{id}.json.invalid.{}", Uuid::new_v4())),
+                    b"{}",
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope)
+                     SELECT proposal_id, id, x'00' FROM ward_audit
+                     WHERE proposal_id = ?1 AND event_type = 'proposal_submitted'",
+                    [&id],
+                )?;
+            }
+            let (status, body) = close(home.path(), &id, RATIONALE)?;
+            assert_eq!(
+                (status, &body["why"]),
+                (409, &json!("close-outcome-unknown-not-eligible")),
+                "{retained}: {body}"
+            );
+            assert_eq!(closes(home.path(), &id)?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pre_marker_orphan_may_be_closed_by_the_owner() -> Result<()> {
+        let (home, id) = home_with_window(false)?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        // The receipt predates the durability marker: no intent row is not
+        // proof that nothing was written.
+        conn.execute(
+            "UPDATE store_meta SET value = (SELECT CAST(MAX(id) AS TEXT) FROM ward_audit)
+             WHERE key = 'threads_window_durability_v1'",
+            [],
+        )?;
+
+        let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+        assert_eq!(status, 200, "{body}");
+        let detail: Value = serde_json::from_str(
+            rows(home.path(), &id)?
+                .last()
+                .and_then(|row| row.3.clone())
+                .as_deref()
+                .context("detail")?,
+        )?;
+        assert_eq!(detail["attestation"]["eligibility"], "pre_marker_history");
+        assert_eq!(detail["attestation"]["apply_intent_present"], false);
+        Ok(())
+    }
+
+    /// The boundary itself (#1951 review nit 7). The marker is the highest
+    /// audit id the store held when it was written, so a receipt with exactly
+    /// that id is pre-marker history, and the next id is option A's.
+    #[test]
+    fn the_marker_boundary_is_inclusive_for_the_owner_close() -> Result<()> {
+        for (offset, expected) in [(0_i64, 200_u16), (-1, 409)] {
+            let (home, id) = home_with_window(false)?;
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+            let submission: i64 = conn.query_row(
+                "SELECT id FROM ward_audit
+                 WHERE proposal_id = ?1 AND event_type = 'proposal_submitted'",
+                [&id],
+                |row| row.get(0),
+            )?;
+            conn.execute(
+                "UPDATE store_meta SET value = ?1 WHERE key = 'threads_window_durability_v1'",
+                [(submission + offset).to_string()],
+            )?;
+
+            let (status, body) = close(home.path(), &id, RATIONALE)?;
+
+            assert_eq!(status, expected, "marker = submission {offset:+}: {body}");
+            if expected == 200 {
+                assert_eq!(closes(home.path(), &id)?, 1);
+            } else {
+                assert_eq!(body["why"], "close-outcome-unknown-not-eligible", "{body}");
+                assert_eq!(closes(home.path(), &id)?, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod outcome_unresolved_terminal_tests {
+    use super::*;
+    use coven_threads_core::{AuditEventType, WindowCloseReason};
+
+    fn store_with_outcome_unresolved_close(
+    ) -> Result<(tempfile::TempDir, rusqlite::Connection, String)> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let (id, _) = crate::ward_audit_census::tests::seed_owner_outcome_unresolved(&conn)?;
+        Ok((home, conn, id))
+    }
+
+    #[test]
+    fn outcome_unresolved_close_is_a_terminal_with_its_own_label() -> Result<()> {
+        let (_home, conn, id) = store_with_outcome_unresolved_close()?;
+
+        let terminal = proposal_terminal_event(&conn, &id)?
+            .context("an outcome-unknown close is a terminal")?;
+
+        assert_eq!(
+            terminal.event_type,
+            AuditEventType::ProposalOutcomeUnresolved.tag()
+        );
+        assert_eq!(
+            terminal
+                .window_close
+                .as_ref()
+                .map(|close| close.reason.clone()),
+            Some(WindowCloseReason::RecoveryUnresolved)
+        );
+        let label = terminal_decision_label(&terminal);
+        assert_ne!(
+            label, "rejected",
+            "outcome unknown must never read as rejected"
+        );
+        assert_eq!(label, WindowCloseReason::RecoveryUnresolved.tag());
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_decisions_cannot_append_after_an_outcome_unresolved_close() -> Result<()> {
+        let (_home, conn, id) = store_with_outcome_unresolved_close()?;
+        let close = coven_threads_core::ProposalWindowCloseAuditDetail {
+            reason: WindowCloseReason::Vetoed,
+            replay_hash_matched: None,
+            rationale: None,
+        };
+
+        let error = append_proposal_decision_audit(
+            &conn,
+            ProposalDecisionAudit {
+                event_type: AuditEventType::ProposalVetoed,
+                proposal_id: &id,
+                familiar_id: "sage",
+                weave_hash: &[0_u8; 32],
+                approver: None,
+                files_touched: &["reviewed/skill.md".to_owned()],
+                decision: WindowCloseReason::Vetoed.tag(),
+                approval_rationale: None,
+                approval_path_label: "familiar_review",
+                window_close: Some(&close),
+                channel: coven_threads_core::Channel::Mutation,
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .expect_err("a second terminal must be refused");
+
+        assert!(
+            format!("{error:#}").contains("already has a terminal"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn outcome_unresolved_is_a_known_ward_audit_event_tag() {
+        validate_ward_audit_event_tag(AuditEventType::ProposalOutcomeUnresolved.tag())
+            .expect("the 0.3.0 terminal is a ward_audit event tag");
+    }
+
+    #[test]
+    fn a_window_closed_as_outcome_unresolved_is_not_restored_for_review() -> Result<()> {
+        // No intent row: only the terminal itself keeps it out of restore.
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        let (id, _) =
+            crate::ward_audit_census::tests::seed_owner_outcome_unresolved_with(&conn, false)?;
+        let submission: i64 = conn.query_row(
+            "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_submitted'",
+            [&id],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO coven_window_replay (proposal_id, submission_id, envelope) VALUES (?1, ?2, X'7B7D')",
+            rusqlite::params![id, submission],
+        )?;
+
+        let missing = window_recovery::missing_windows(home.path(), &conn, Some(&id))?;
+
+        assert!(
+            missing.is_empty(),
+            "a closed window was offered for restore: {missing:?}"
+        );
+        Ok(())
+    }
+}
+
 fn terminal_decision_label(terminal: &ProposalTerminalAudit) -> &'static str {
     match terminal.event_type.as_str() {
+        // Outcome unknown, may have been written: never "approved" or
+        // "rejected" (coven-threads#144). Its label is the Threads close reason.
+        event if event == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag() => {
+            coven_threads_core::WindowCloseReason::RecoveryUnresolved.tag()
+        }
         "proposal_approved" => "approved",
         "proposal_vetoed" => "vetoed",
         "proposal_rejected"
@@ -14524,12 +15686,16 @@ fn proposal_terminal_event(
 
     let row: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT event_type, files_touched, detail
+            &format!(
+                "SELECT event_type, files_touched, detail
          FROM ward_audit
          WHERE proposal_id = ?1
-           AND event_type IN ('proposal_approved', 'proposal_rejected', 'proposal_vetoed')
+           AND event_type IN ('proposal_approved', 'proposal_rejected', 'proposal_vetoed',
+                              '{}')
          ORDER BY id DESC
          LIMIT 1",
+                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
+            ),
             [proposal_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -14565,6 +15731,19 @@ fn proposal_terminal_event(
                             .context("terminal audit close detail is invalid")
                     })
                     .transpose()?
+            } else if event_type
+                == coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
+            {
+                // Outcome unknown: no replay, the owner's rationale is kept.
+                let detail = detail.context("outcome-unresolved close has no detail")?;
+                let close: coven_threads_core::OwnerAttestedCloseAuditDetail =
+                    serde_json::from_str(&detail)
+                        .context("outcome-unresolved close detail is invalid")?;
+                Some(coven_threads_core::ProposalWindowCloseAuditDetail {
+                    reason: close.reason,
+                    replay_hash_matched: close.replay_hash_matched,
+                    rationale: Some(close.rationale),
+                })
             } else {
                 None
             },
@@ -15162,6 +16341,10 @@ fn append_proposal_decision_audit_with_evidence(
     replacement: Option<&ProposalReplacementIntent>,
     now: time::OffsetDateTime,
 ) -> Result<()> {
+    anyhow::ensure!(
+        audit.event_type != coven_threads_core::AuditEventType::ProposalOutcomeUnresolved,
+        "only the owner command writes an outcome-unknown close"
+    );
     let terminal = matches!(
         audit.event_type,
         coven_threads_core::AuditEventType::ProposalApproved
@@ -15528,7 +16711,7 @@ fn session_action_id<'a>(path: &'a str, suffix: &str) -> &'a str {
 }
 
 pub(crate) fn current_timestamp() -> String {
-    Utc::now().nanos_z()
+    UtcTime::now().nanos_z()
 }
 
 #[cfg(feature = "threads-test-clock")]
@@ -15745,7 +16928,9 @@ fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
         // Another connection claimed this tick.
         return;
     }
-    let cutoff = (Utc::now() - Duration::seconds(crate::daemon::STALE_CREATED_TTL_SECS)).nanos_z();
+    let cutoff = (UtcTime::now()
+        - jiff::SignedDuration::from_secs(crate::daemon::STALE_CREATED_TTL_SECS))
+    .nanos_z();
     let _ = store::mark_stale_created_sessions_failed(conn, &cutoff, &current_timestamp());
 }
 
@@ -15763,8 +16948,38 @@ pub(crate) mod tests {
         use super::*;
         include!("api_output_auto_tests.rs");
     }
+    mod coven_calls_cases {
+        use super::*;
+        include!("api_coven_calls_tests.rs");
+    }
     use super::*;
     use crate::api_routes::{COVEN_API_ROUTE_VERSION, SUPPORTED_API_ROUTE_VERSIONS};
+
+    #[test]
+    fn afs_receipt_requires_versioned_owner_ipc() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let route = "/afs/sessions/afs-example/receipt";
+        for (path, authority) in [
+            (route.to_string(), RequestAuthority::OwnerLocalIpc),
+            (format!("/api/v1{route}"), RequestAuthority::Tcp),
+        ] {
+            let response = handle_request_with_runtime_and_authority(
+                "GET",
+                &path,
+                temp.path(),
+                None,
+                None,
+                &NoopSessionRuntime,
+                authority,
+            )?;
+            assert_eq!(response.status, 404);
+        }
+        assert_eq!(
+            handle_request("GET", &format!("/api/v1{route}"), temp.path(), None)?.status,
+            400
+        );
+        Ok(())
+    }
 
     fn doctor_boundary_request(home: &Path, authority: RequestAuthority) -> Result<ApiResponse> {
         handle_request_with_runtime_and_authority(
@@ -16247,7 +17462,7 @@ pub(crate) mod tests {
         let timeout_failures = crate::automations::runner::enforce_run_timeouts(
             &conn,
             runtime.as_ref(),
-            Utc::now() + chrono::Duration::minutes(31),
+            UtcTime::now() + jiff::SignedDuration::from_mins(31),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(
@@ -16372,7 +17587,7 @@ pub(crate) mod tests {
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![
                 run_id,
-                (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset()
+                (UtcTime::now() - jiff::SignedDuration::from_secs(1)).rfc3339_offset()
             ],
         )?;
         drop(conn);
@@ -16457,7 +17672,7 @@ pub(crate) mod tests {
         assert!(crashed.is_err(), "the fixture must simulate a crash");
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
                      SET execution_expires_at = ?2
@@ -16504,7 +17719,7 @@ pub(crate) mod tests {
                 )
                 .unwrap());
                 assert_eq!(
-                    crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+                    crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                         .unwrap()
                         .succeeded,
                     1
@@ -16575,7 +17790,7 @@ pub(crate) mod tests {
 
             let conn = store::open_store(&store_path(temp_dir.path()))?;
             assert_eq!(
-                crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+                crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                     .map_err(anyhow::Error::msg)?,
                 crate::automations::runner::SettlementReport::default(),
                 "pass {pass}"
@@ -16682,7 +17897,7 @@ pub(crate) mod tests {
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?
                 .succeeded,
             1
@@ -16775,10 +17990,10 @@ pub(crate) mod tests {
             &run_id,
             &session_id,
             "cancellation stop outcome was not durably recorded",
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -16804,7 +18019,7 @@ pub(crate) mod tests {
             let reconciled = crate::automations::cancellation::reconcile_expired_cancellations(
                 &conn,
                 &NoopSessionRuntime,
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?;
             assert_eq!(reconciled, i64::from(pass == 0) as usize, "pass {pass}");
@@ -16843,7 +18058,7 @@ pub(crate) mod tests {
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         crate::automations::runner::mark_active_attempts_for_restart_reconciliation(
             &conn,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(store::update_session_terminal_if_active(
@@ -16853,7 +18068,7 @@ pub(crate) mod tests {
             Some(0),
             &current_timestamp(),
         )?);
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -16877,7 +18092,7 @@ pub(crate) mod tests {
             crate::automations::cancellation::reconcile_expired_cancellations(
                 &conn,
                 &NoopSessionRuntime,
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?,
             1
@@ -16931,7 +18146,7 @@ pub(crate) mod tests {
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         crate::automations::runner::mark_active_attempts_for_restart_reconciliation(
             &conn,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(store::update_session_terminal_if_active(
@@ -16947,19 +18162,20 @@ pub(crate) mod tests {
                 &run_id,
                 &session_id,
                 "stop outcome lost before cancellation finalization",
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?;
         }
         if already_ambiguous {
-            let before_expiry = crate::automations::runner::settle_finished_runs(&conn, Utc::now())
-                .map_err(anyhow::Error::msg)?;
+            let before_expiry =
+                crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
+                    .map_err(anyhow::Error::msg)?;
             assert_eq!(
                 before_expiry.failed, 0,
                 "pending cancellation must adopt its recovery outcome before aggregate settlement"
             );
         }
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -16983,7 +18199,7 @@ pub(crate) mod tests {
             crate::automations::cancellation::reconcile_expired_cancellations(
                 &conn,
                 &NoopSessionRuntime,
-                Utc::now(),
+                UtcTime::now(),
             )
             .map_err(anyhow::Error::msg)?,
             1
@@ -17017,7 +18233,7 @@ pub(crate) mod tests {
                 "adoptionKey": "adopt:retry:unknown-failed-stop", "runId": run_id,
                 "priorAttemptNumber": 1, "priorDisposition": "failed"
             }),
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(matches!(
@@ -17039,7 +18255,7 @@ pub(crate) mod tests {
         };
         assert_eq!(fences(&conn)?, 1, "the unknown stop keeps its fence");
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?
                 .failed,
             1
@@ -17105,7 +18321,7 @@ pub(crate) mod tests {
             Some(1),
             &current_timestamp(),
         )?);
-        crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+        crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
             .map_err(anyhow::Error::msg)?;
         let read_run = || -> rusqlite::Result<(String, String)> {
             conn.query_row(
@@ -17117,7 +18333,7 @@ pub(crate) mod tests {
         };
         let settled = if retry_window { "running" } else { "failed" };
         assert_eq!(read_run()?, (settled.into(), "failed".into()));
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -17127,7 +18343,7 @@ pub(crate) mod tests {
         crate::automations::cancellation::reconcile_expired_cancellations(
             &conn,
             &NoopSessionRuntime,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         let cancellation: String = conn.query_row(
@@ -17226,7 +18442,7 @@ pub(crate) mod tests {
                 "evidenceDetermination": "retry_with_new_attempt",
                 "statement": "The report is idempotent."
             }),
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)
     }
@@ -17237,7 +18453,7 @@ pub(crate) mod tests {
         conn: &rusqlite::Connection,
         adoption_key: &str,
     ) -> anyhow::Result<usize> {
-        let expired = (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_cancellations
              SET execution_expires_at = ?2
@@ -17247,16 +18463,16 @@ pub(crate) mod tests {
         let reconciled = crate::automations::cancellation::reconcile_expired_cancellations(
             conn,
             &NoopSessionRuntime,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
-        crate::automations::runner::settle_finished_runs(conn, Utc::now())
+        crate::automations::runner::settle_finished_runs(conn, UtcTime::now())
             .map_err(anyhow::Error::msg)?;
         Ok(reconciled)
     }
 
     fn dispatch_retry(conn: &rusqlite::Connection, run_id: &str) -> anyhow::Result<()> {
-        let now = Utc::now();
+        let now = UtcTime::now();
         assert!(crate::automations::occurrences::claim_due_occurrence(
             conn,
             "cancellation-target",
@@ -17306,7 +18522,7 @@ pub(crate) mod tests {
             &run_id,
             &attempt_id,
             "cancellation stop outcome was not durably recorded",
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         if session_status == "killed" {
@@ -17454,7 +18670,7 @@ pub(crate) mod tests {
                 &run_id,
                 &attempt_id,
                 "cancellation stop outcome was not durably recorded",
-                Utc::now(),
+                UtcTime::now(),
             )
             .is_err()
         );
@@ -17616,7 +18832,7 @@ pub(crate) mod tests {
             crate::automations::runner::enforce_run_timeouts(
                 &conn,
                 timeout_runtime.as_ref(),
-                Utc::now() + chrono::Duration::minutes(31),
+                UtcTime::now() + jiff::SignedDuration::from_mins(31),
             )
             .map_err(anyhow::Error::msg)
         });
@@ -17751,7 +18967,7 @@ pub(crate) mod tests {
              WHERE adoption_key = ?1 AND state = 'stopping'",
             rusqlite::params![
                 "adopt:cancel:cancellation-target:crash-window",
-                (Utc::now() - chrono::Duration::minutes(1)).rfc3339_offset()
+                (UtcTime::now() - jiff::SignedDuration::from_mins(1)).rfc3339_offset()
             ],
         )?;
 
@@ -17759,7 +18975,7 @@ pub(crate) mod tests {
         let reconciled = crate::automations::cancellation::reconcile_expired_cancellations(
             &conn,
             &runtime,
-            Utc::now(),
+            UtcTime::now(),
         )
         .map_err(anyhow::Error::msg)?;
         assert_eq!(
@@ -17819,8 +19035,8 @@ pub(crate) mod tests {
         );
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let reconciled_at = Utc::now();
-        let expired = (reconciled_at - chrono::Duration::seconds(1)).rfc3339_offset();
+        let reconciled_at = UtcTime::now();
+        let expired = (reconciled_at - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -17919,7 +19135,7 @@ pub(crate) mod tests {
         .is_err());
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -18005,7 +19221,7 @@ pub(crate) mod tests {
         let executor_runtime = CountingKillRuntime(calls.clone());
         let executor = std::thread::spawn(move || {
             crate::automations::cancellation::set_stop_fence_clock_test_hook(Some(Box::new(
-                || Utc::now() + chrono::Duration::seconds(31),
+                || UtcTime::now() + jiff::SignedDuration::from_secs(31),
             )));
             crate::automations::cancellation::set_before_stop_fence_test_hook(Some(Box::new(
                 move || {
@@ -18018,8 +19234,8 @@ pub(crate) mod tests {
         paused_rx.recv()?;
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let reconciled_at = Utc::now();
-        let expired = (reconciled_at - chrono::Duration::seconds(1)).rfc3339_offset();
+        let reconciled_at = UtcTime::now();
+        let expired = (reconciled_at - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -18116,7 +19332,7 @@ pub(crate) mod tests {
         paused_rx.recv()?;
 
         let conn = store::open_store(&store_path(temp_dir.path()))?;
-        let expired = (Utc::now() - chrono::Duration::seconds(1)).rfc3339_offset();
+        let expired = (UtcTime::now() - jiff::SignedDuration::from_secs(1)).rfc3339_offset();
         conn.execute(
             "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
             rusqlite::params![run_id, expired],
@@ -20660,10 +21876,10 @@ pub(crate) mod tests {
             .as_str()
             .context("cancellation must persist reconciledAt")?;
         assert!(
-            chrono::DateTime::parse_from_rfc3339(requested_at)?
-                <= chrono::DateTime::parse_from_rfc3339(acknowledged_at)?
-                && chrono::DateTime::parse_from_rfc3339(acknowledged_at)?
-                    <= chrono::DateTime::parse_from_rfc3339(reconciled_at)?,
+            crate::timestamp::parse_rfc3339(requested_at)?
+                <= crate::timestamp::parse_rfc3339(acknowledged_at)?
+                && crate::timestamp::parse_rfc3339(acknowledged_at)?
+                    <= crate::timestamp::parse_rfc3339(reconciled_at)?,
             "cancellation lifecycle timestamps must be persisted in requested → acknowledged → reconciled order"
         );
 
@@ -20739,7 +21955,7 @@ pub(crate) mod tests {
             "a completion observed after cancellation must not rewrite its terminal session"
         );
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?,
             crate::automations::runner::SettlementReport::default(),
             "a losing completion observation must not settle the cancelled run again"
@@ -20813,7 +22029,7 @@ pub(crate) mod tests {
             "the first completion observation must terminalize the running session"
         );
         assert_eq!(
-            crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+            crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
                 .map_err(anyhow::Error::msg)?
                 .succeeded,
             1
@@ -21025,7 +22241,7 @@ pub(crate) mod tests {
         let timeout_failures = crate::automations::runner::enforce_run_timeouts(
             &conn,
             &NoopSessionRuntime,
-            Utc::now() + chrono::Duration::minutes(31),
+            UtcTime::now() + jiff::SignedDuration::from_mins(31),
         )
         .map_err(anyhow::Error::msg)?;
         assert!(
@@ -21039,7 +22255,7 @@ pub(crate) mod tests {
             Some(0),
             &current_timestamp(),
         )?);
-        let settlement = crate::automations::runner::settle_finished_runs(&conn, Utc::now())
+        let settlement = crate::automations::runner::settle_finished_runs(&conn, UtcTime::now())
             .map_err(anyhow::Error::msg)?;
         assert_eq!(settlement.failed, 1);
         let reconciled: (String, String, String, Option<String>, Option<String>) = conn.query_row(
@@ -21077,7 +22293,7 @@ pub(crate) mod tests {
     {
         let (temp_dir, run_id, attempt_id, session_id) =
             start_running_automation_for_cancellation()?;
-        let first_due_tick = Utc::now() + chrono::Duration::days(2);
+        let first_due_tick = UtcTime::now() + jiff::SignedDuration::from_hours(2 * 24);
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let definition_status: String = conn.query_row(
             "SELECT status FROM automation_definitions WHERE id = 'cancellation-target'",
@@ -21162,7 +22378,7 @@ pub(crate) mod tests {
         assert_eq!(definition_status, "DISABLED");
         let report = crate::automations::occurrences::tick(
             &conn,
-            first_due_tick + chrono::Duration::days(2),
+            first_due_tick + jiff::SignedDuration::from_hours(2 * 24),
         )?;
         assert!(
             report.planned.is_empty() && report.claimed.is_empty(),
@@ -21298,7 +22514,7 @@ pub(crate) mod tests {
     ) -> anyhow::Result<()> {
         let (temp_dir, run_id, attempt_id, session_id) =
             start_running_automation_for_cancellation()?;
-        let first_due_tick = Utc::now() + chrono::Duration::days(2);
+        let first_due_tick = UtcTime::now() + jiff::SignedDuration::from_hours(2 * 24);
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let before_tombstone = crate::automations::occurrences::tick(&conn, first_due_tick)?;
         assert!(
@@ -21340,7 +22556,7 @@ pub(crate) mod tests {
         let conn = store::open_store(&store_path(temp_dir.path()))?;
         let report = crate::automations::occurrences::tick(
             &conn,
-            first_due_tick + chrono::Duration::days(2),
+            first_due_tick + jiff::SignedDuration::from_hours(2 * 24),
         )?;
         assert!(
             report.planned.is_empty() && report.claimed.is_empty(),
@@ -23800,6 +25016,38 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.launches.borrow().len(), 2);
         assert_eq!(crate::coven_calls::load_calls(temp.path())?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_launch_into_a_root_a_dispatch_holds_is_refused_and_stays_retryable(
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        seed_familiars_toml(temp.path())?;
+        let project_root = temp.path().join("repo");
+        std::fs::create_dir_all(&project_root)?;
+        let runtime = RecordingRuntime::default();
+        let holder =
+            crate::dispatch::hold_for_tests(temp.path(), &project_root, "req-1", "sage", "cody")?;
+        let body = adopted_launch_body(&project_root, "cody", root_binding("cody"), "launch-root");
+
+        let refused = post_adopted_launch(temp.path(), &body, &runtime)?;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        let error: Value = serde_json::from_str(&refused.body)?;
+        assert_eq!(error["error"]["code"], "project_root_reserved");
+        assert_eq!(error["error"]["details"]["sessionId"], holder);
+        assert_eq!(error["error"]["details"]["requestId"], "req-1");
+        assert!(runtime.launches.borrow().is_empty());
+        assert_eq!(adoption_row_count(temp.path())?, 0);
+
+        // The adoption key was never used, so the retry after the dispatch
+        // ends is a first attempt rather than a replay or a conflict.
+        let conn = store::open_store(&store_path(temp.path()))?;
+        store::update_session_status(&conn, &holder, "completed", Some(0), &current_timestamp())?;
+        let admitted = post_adopted_launch(temp.path(), &body, &runtime)?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        assert_eq!(runtime.launches.borrow().len(), 1);
+        assert_eq!(adoption_row_count(temp.path())?, 1);
         Ok(())
     }
 
@@ -33308,6 +34556,29 @@ tier = 1
             .cloned()
             .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn direct_apply_pause_reserves_the_fixture_until_cleanup() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let pause = set_direct_apply_pause(first.path(), "sage");
+        // Releasing a paused worker still leaves its test responsible for
+        // joining it and checking the audit. Probe from another thread so
+        // the result never depends on a delay or a recursive lock attempt.
+        pause.release();
+        let busy = std::thread::spawn(|| {
+            matches!(
+                DIRECT_APPLY_PAUSE_FIXTURE.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+        .join()
+        .unwrap();
+        drop(pause);
+        assert!(busy, "a second fixture could overlap the first");
+        let _next = set_direct_apply_pause(second.path(), "sage");
+        Ok(())
     }
 
     #[test]

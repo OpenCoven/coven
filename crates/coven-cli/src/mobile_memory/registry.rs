@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, RwLock};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -130,8 +130,8 @@ pub struct DeviceRecord {
     pub id: Uuid,
     pub display_name: String,
     pub public_key_x963: String,
-    pub paired_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub paired_at: UtcTime,
+    pub revoked_at: Option<UtcTime>,
     /// Set while the owner has temporarily disabled this device.
     ///
     /// Unlike `revoked_at`, this is reversible and deliberately does **not**
@@ -141,7 +141,7 @@ pub struct DeviceRecord {
     /// byte-identical for devices that were never suspended, so this needs no
     /// registry version bump.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suspended_at: Option<DateTime<Utc>>,
+    pub suspended_at: Option<UtcTime>,
     pub scopes: Vec<DeviceScope>,
 }
 
@@ -192,8 +192,8 @@ pub(crate) struct DeviceGrantReissueRequest {
     pub scopes: Vec<DeviceScope>,
     pub restrictions: super::grant::DeviceGrantRestrictions,
     pub minimum_assurance: AssuranceLevel,
-    pub expires_at: DateTime<Utc>,
-    pub issued_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
+    pub issued_at: UtcTime,
     pub requested_policy_digest: String,
 }
 
@@ -231,8 +231,8 @@ struct LegacyDeviceRecord {
     id: Uuid,
     display_name: String,
     public_key_x963: String,
-    paired_at: DateTime<Utc>,
-    revoked_at: Option<DateTime<Utc>>,
+    paired_at: UtcTime,
+    revoked_at: Option<UtcTime>,
     scopes: Vec<LegacyDeviceScope>,
 }
 
@@ -272,17 +272,17 @@ pub struct DeviceRegistry {
 pub struct DeviceStatusRecord {
     pub id: Uuid,
     pub display_name: String,
-    pub paired_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub paired_at: UtcTime,
+    pub revoked_at: Option<UtcTime>,
     /// Mirrors `DeviceRecord::suspended_at`. Consumers of this projection
     /// classify a device by these two fields, so omitting it here would report
     /// a suspended device as active on the legacy surfaces.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub suspended_at: Option<DateTime<Utc>>,
+    pub suspended_at: Option<UtcTime>,
     pub scopes: Vec<DeviceScope>,
     pub grant_id: Uuid,
     pub minimum_assurance: AssuranceLevel,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcTime>,
     pub revocation_epoch: u64,
 }
 
@@ -606,7 +606,7 @@ impl DeviceRegistry {
         &self,
         source_revision: DeviceGrantRevision,
         replacement_revision: DeviceGrantRevision,
-        rotated_at: DateTime<Utc>,
+        rotated_at: UtcTime,
     ) -> Result<DeviceRotationResult> {
         if source_revision.device_id == replacement_revision.device_id {
             bail!("source and replacement mobile devices must differ");
@@ -718,7 +718,10 @@ impl DeviceRegistry {
         }
 
         let expires_at = source.grant.expires_at.unwrap_or(
-            rotated_at + chrono::Duration::days(super::grant::MAX_DEVICE_GRANT_LIFETIME_DAYS),
+            rotated_at
+                + jiff::SignedDuration::from_hours(
+                    super::grant::MAX_DEVICE_GRANT_LIFETIME_DAYS * 24,
+                ),
         );
         let replacement_grant = replacement
             .grant
@@ -827,7 +830,7 @@ impl DeviceRegistry {
     ///
     /// Suspending an already-suspended device keeps the original timestamp, so
     /// repeating the command cannot quietly extend or reset anything.
-    pub fn suspend(&self, device_id: Uuid, suspended_at: DateTime<Utc>) -> Result<()> {
+    pub fn suspend(&self, device_id: Uuid, suspended_at: UtcTime) -> Result<()> {
         let _store_lock = self.acquire_store_lock()?;
         let loaded = read_registry(&self.path)?;
         let mut devices = self
@@ -889,7 +892,7 @@ impl DeviceRegistry {
         Ok(())
     }
 
-    pub fn revoke(&self, device_id: Uuid, revoked_at: DateTime<Utc>) -> Result<()> {
+    pub fn revoke(&self, device_id: Uuid, revoked_at: UtcTime) -> Result<()> {
         let _store_lock = self.acquire_store_lock()?;
         let loaded = read_registry(&self.path)?;
         if loaded
@@ -998,11 +1001,7 @@ impl DeviceRegistry {
         self.authorization_keys.active(device_id)
     }
 
-    pub fn revoke_authorization_key(
-        &self,
-        device_id: Uuid,
-        revoked_at: DateTime<Utc>,
-    ) -> Result<()> {
+    pub fn revoke_authorization_key(&self, device_id: Uuid, revoked_at: UtcTime) -> Result<()> {
         self.device(device_id)?
             .context("mobile device is not registered")?;
         self.authorization_keys.revoke(device_id, revoked_at)
@@ -1059,7 +1058,7 @@ impl DeviceRegistry {
     pub(crate) fn mark_rotation_audited(
         &self,
         receipt: &AuditDeliveryReceipt,
-        audited_at: DateTime<Utc>,
+        audited_at: UtcTime,
     ) -> Result<()> {
         let _store_lock = self.acquire_store_lock()?;
         let mut loaded = read_registry(&self.path)?;
@@ -1087,7 +1086,7 @@ impl DeviceRegistry {
     fn mark_rotation_authorization_key_cleanup_completed(
         &self,
         transition_id: Uuid,
-        completed_at: DateTime<Utc>,
+        completed_at: UtcTime,
     ) -> Result<()> {
         let _store_lock = self.acquire_store_lock()?;
         let mut loaded = read_registry(&self.path)?;
@@ -1126,7 +1125,7 @@ impl DeviceRegistry {
     pub(crate) fn mark_grant_reissue_audited(
         &self,
         receipt: &AuditDeliveryReceipt,
-        audited_at: DateTime<Utc>,
+        audited_at: UtcTime,
     ) -> Result<()> {
         let _store_lock = self.acquire_store_lock()?;
         let mut loaded = read_registry(&self.path)?;
@@ -1162,7 +1161,7 @@ impl DeviceRegistry {
     }
 
     pub fn active_device(&self, device_id: Uuid) -> Result<Option<DeviceRecord>> {
-        let now = Utc::now();
+        let now = UtcTime::now();
         Ok(self
             .authorization_record(device_id)?
             .filter(|record| record.device.revoked_at.is_none())
@@ -1591,7 +1590,7 @@ mod tests {
             display_name: name.to_owned(),
             public_key_x963: URL_SAFE_NO_PAD
                 .encode(signing_key.public_key().to_sec1_point(false).as_bytes()),
-            paired_at: Utc::now(),
+            paired_at: UtcTime::now(),
             revoked_at: None,
             suspended_at: None,
             scopes: vec![DeviceScope::MemoryRead],
@@ -1645,7 +1644,7 @@ mod tests {
             .revocation_epoch;
 
         let second = DeviceRegistry::load(temp.path()).unwrap();
-        second.revoke(record.id, Utc::now()).unwrap();
+        second.revoke(record.id, UtcTime::now()).unwrap();
         first.reload().unwrap();
 
         assert!(first.active_device(record.id).unwrap().is_none());
@@ -1670,7 +1669,7 @@ mod tests {
         assert_eq!(before.len(), 1);
         assert!(before[0].suspended_at.is_none());
 
-        registry.suspend(record.id, Utc::now()).unwrap();
+        registry.suspend(record.id, UtcTime::now()).unwrap();
 
         let during = registry.list_status().unwrap();
         assert!(
@@ -1712,7 +1711,7 @@ mod tests {
             "no device is suspended yet: {before}"
         );
 
-        registry.suspend(suspended.id, Utc::now()).unwrap();
+        registry.suspend(suspended.id, UtcTime::now()).unwrap();
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             after.matches("suspendedAt").count(),
@@ -1834,7 +1833,7 @@ mod tests {
             .join(super::super::assurance::AUTHORIZATION_KEYS_FILE);
         atomic_replace_private(&authorization_path, b"{not valid json}\n").unwrap();
 
-        assert!(registry.revoke(first.id, Utc::now()).is_err());
+        assert!(registry.revoke(first.id, UtcTime::now()).is_err());
         let revoked = registry.authorization_record(first.id).unwrap().unwrap();
         assert!(revoked.device.revoked_at.is_some());
         assert_eq!(revoked.grant.revocation_epoch, 1);
@@ -1853,7 +1852,7 @@ mod tests {
         first.register(first_device.clone()).unwrap();
         let second = DeviceRegistry::load(temp.path()).unwrap();
 
-        second.revoke(first_device.id, Utc::now()).unwrap();
+        second.revoke(first_device.id, UtcTime::now()).unwrap();
         first
             .register(device(Uuid::from_u128(2), "Second synthetic phone"))
             .unwrap();
@@ -1989,7 +1988,7 @@ mod tests {
             )
             .unwrap();
 
-        registry.revoke(first.id, Utc::now()).unwrap();
+        registry.revoke(first.id, UtcTime::now()).unwrap();
         assert!(registry.authorization_key(first.id).unwrap().is_none());
         assert!(registry.authorization_key(second.id).unwrap().is_some());
 
@@ -2030,7 +2029,7 @@ mod tests {
             )
             .unwrap();
         let current = DeviceRegistry::load(temp.path()).unwrap();
-        current.revoke(record.id, Utc::now()).unwrap();
+        current.revoke(record.id, UtcTime::now()).unwrap();
 
         assert!(stale.authorization_key(record.id).unwrap().is_none());
         let registry_bypass = ["pub fn ", "rotate_authorization_key("].concat();
@@ -2071,7 +2070,7 @@ mod tests {
             .rotate_devices_atomically(
                 DeviceGrantRevision::from(&source_before),
                 DeviceGrantRevision::from(&replacement_before),
-                Utc::now(),
+                UtcTime::now(),
             )
             .is_err());
 
@@ -2103,9 +2102,9 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         state["restoreEpoch"] = serde_json::json!(7);
         atomic_replace_private(&path, &serde_json::to_vec(&state).unwrap()).unwrap();
-        registry.suspend(record.id, Utc::now()).unwrap();
+        registry.suspend(record.id, UtcTime::now()).unwrap();
         registry.resume(record.id).unwrap();
-        registry.revoke(record.id, Utc::now()).unwrap();
+        registry.revoke(record.id, UtcTime::now()).unwrap();
         registry.forget_all().unwrap();
         let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(stored["restoreEpoch"], 7);

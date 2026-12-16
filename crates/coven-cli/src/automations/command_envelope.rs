@@ -16,6 +16,7 @@
 //! producer cannot honour is refused with `CAPABILITY_UNSUPPORTED` rather than
 //! dropped.
 
+use crate::timestamp::UtcTime;
 use serde_json::{json, Map, Value};
 
 use super::command_matrix::{refusal_message, refused_command};
@@ -235,7 +236,7 @@ fn stable_run_control(
     // The strict flat request structs deliberately do not accept those fields.
     let (execution, event_kind) = match command {
         CommandName::OccurrenceRunNow => (
-            super::run_now::execute_run_now_envelope(conn, runtime, body, chrono::Utc::now()).map(
+            super::run_now::execute_run_now_envelope(conn, runtime, body, UtcTime::now()).map(
                 |answer| match answer {
                     super::run_now::RunNowExecution::Success { payload, replayed } => {
                         Ok((payload, replayed, None))
@@ -246,18 +247,18 @@ fn stable_run_control(
             "automations.occurrence.runNow",
         ),
         CommandName::AttemptRetry => (
-            super::attempt_retry::execute_attempt_retry(conn, body, chrono::Utc::now()).map(
-                |answer| match answer {
+            super::attempt_retry::execute_attempt_retry(conn, body, UtcTime::now()).map(|answer| {
+                match answer {
                     super::attempt_retry::RetryExecution::Success { payload, replayed } => {
                         Ok((payload, replayed, None))
                     }
                     super::attempt_retry::RetryExecution::Rejected(error) => Err(error),
-                },
-            ),
+                }
+            }),
             "automations.attempt.retry",
         ),
         CommandName::OccurrenceRecover => (
-            super::recovery::execute_occurrence_recovery(conn, body, chrono::Utc::now()).map(
+            super::recovery::execute_occurrence_recovery(conn, body, UtcTime::now()).map(
                 |answer| match answer {
                     super::recovery::RecoveryExecution::Success { payload, replayed } => {
                         Ok((payload, replayed, None))
@@ -274,7 +275,7 @@ fn stable_run_control(
                         conn,
                         runtime,
                         body,
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                     ),
                     "automations.occurrence.cancellation",
                 )
@@ -284,17 +285,18 @@ fn stable_run_control(
                         conn,
                         runtime,
                         body,
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                     ),
                     "automations.run.cancellation",
                 )
             } else {
                 (
-                    super::cancel_commands::execute_attempt_cancel(
+                    super::cancel_commands::execute_attempt_cancel_with_authority(
                         conn,
                         runtime,
                         body,
-                        chrono::Utc::now(),
+                        UtcTime::now(),
+                        authority,
                     ),
                     "automations.attempt.cancellation",
                 )
@@ -310,35 +312,23 @@ fn stable_run_control(
             )
         }
         CommandName::MissionSubmit => (
-            super::missions::execute_mission_submit(
-                conn,
-                runtime,
-                authority,
-                body,
-                chrono::Utc::now(),
-            )
-            .map(|answer| match answer {
-                super::missions::MissionExecution::Success { payload, replayed } => {
-                    Ok((payload, replayed, None))
-                }
-                super::missions::MissionExecution::Rejected(error) => Err(error),
-            }),
+            super::missions::execute_mission_submit(conn, runtime, authority, body, UtcTime::now())
+                .map(|answer| match answer {
+                    super::missions::MissionExecution::Success { payload, replayed } => {
+                        Ok((payload, replayed, None))
+                    }
+                    super::missions::MissionExecution::Rejected(error) => Err(error),
+                }),
             "automations.mission.submit",
         ),
         CommandName::MissionCancel => (
-            super::missions::execute_mission_cancel(
-                conn,
-                runtime,
-                authority,
-                body,
-                chrono::Utc::now(),
-            )
-            .map(|answer| match answer {
-                super::missions::MissionExecution::Success { payload, replayed } => {
-                    Ok((payload, replayed, None))
-                }
-                super::missions::MissionExecution::Rejected(error) => Err(error),
-            }),
+            super::missions::execute_mission_cancel(conn, runtime, authority, body, UtcTime::now())
+                .map(|answer| match answer {
+                    super::missions::MissionExecution::Success { payload, replayed } => {
+                        Ok((payload, replayed, None))
+                    }
+                    super::missions::MissionExecution::Rejected(error) => Err(error),
+                }),
             "automations.mission.cancel",
         ),
         _ => unreachable!("only stable-result run controls use this adapter"),
@@ -350,45 +340,45 @@ fn stable_run_control(
     };
     // A committed outer delegation is not a terminal cancellation result.
     // Validate the identified terminal adoption even on its first response.
-    if let Some(terminal) = &terminal {
-        if let Err(error) = validate_cancellation_adoption(conn, terminal, &payload, envelope) {
-            return reject(automation_error(ErrorCode::Internal, error));
-        }
-    }
+    let terminal_at = match terminal
+        .as_ref()
+        .map(|terminal| validate_cancellation_adoption(conn, terminal, &payload, envelope))
+        .transpose()
+    {
+        Ok(at) => at,
+        Err(error) => return reject(automation_error(ErrorCode::Internal, error)),
+    };
     let mut response = json!({
         "schemaVersion": SCHEMA_VERSION, "command": command_name,
         "adoptionKey": key, "outcome": if replayed { "replayed" } else { "committed" },
         "result": payload,
     });
     if replayed {
-        let first_committed_at = conn.query_row(
-            "SELECT adopted_at FROM automation_command_adoptions
+        let first_committed_at = terminal_at.map(Ok).unwrap_or_else(|| {
+            conn.query_row(
+                "SELECT adopted_at FROM automation_command_adoptions
              WHERE adoption_key = ?1 AND command = ?2 AND outcome = 'committed'",
-            rusqlite::params![
-                if command == CommandName::OccurrenceRunNow {
-                    Some(super::run_now::result_adoption_key(
-                        key.as_str().unwrap_or_default(),
-                    ))
-                } else {
-                    terminal
-                        .as_ref()
-                        .map(|adoption| adoption.key.clone())
-                        .or_else(|| key.as_str().map(ToOwned::to_owned))
-                },
-                if command == CommandName::OccurrenceRunNow {
-                    super::run_now::RESULT_COMMAND
-                } else {
-                    terminal
-                        .as_ref()
-                        .map_or(command_name, |adoption| adoption.command)
-                }
-            ],
-            |row| row.get::<_, String>(0),
-        );
+                rusqlite::params![
+                    if command == CommandName::OccurrenceRunNow {
+                        Some(super::run_now::result_adoption_key(
+                            key.as_str().unwrap_or_default(),
+                        ))
+                    } else {
+                        key.as_str().map(ToOwned::to_owned)
+                    },
+                    if command == CommandName::OccurrenceRunNow {
+                        super::run_now::RESULT_COMMAND
+                    } else {
+                        command_name
+                    }
+                ],
+                |row| row.get::<_, String>(0),
+            )
+        });
         let first_committed_at = match first_committed_at {
             Ok(at)
                 if super::contract::types::Timestamp::new(at.clone()).is_ok()
-                    && chrono::DateTime::parse_from_rfc3339(&at).is_ok() =>
+                    && crate::timestamp::parse_rfc3339(&at).is_ok() =>
             {
                 at
             }
@@ -431,7 +421,7 @@ fn validate_cancellation_adoption(
     terminal: &super::cancel_commands::TerminalAdoption,
     payload: &Value,
     envelope: &Value,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let (stored, at): (String, String) = conn
         .query_row(
             "SELECT response_json, adopted_at FROM automation_command_adoptions
@@ -441,13 +431,44 @@ fn validate_cancellation_adoption(
         )
         .map_err(|error| format!("missing terminal cancellation adoption: {error}"))?;
     if super::contract::types::Timestamp::new(at.clone()).is_err()
-        || chrono::DateTime::parse_from_rfc3339(&at).is_err()
+        || crate::timestamp::parse_rfc3339(&at).is_err()
     {
         return Err("terminal cancellation adoption has an invalid timestamp".to_owned());
     }
     let stored: Value = serde_json::from_str(&stored)
         .map_err(|error| format!("invalid terminal cancellation adoption: {error}"))?;
     let mut retained = stored["result"].clone();
+    if retained["psycheStopRequest"] == true {
+        let attempt = envelope["payload"]["attemptId"]
+            .as_str()
+            .ok_or("missing attempt ID")?;
+        if stored["outcome"] != "committed"
+            || terminal.command != "attempt.cancel.v1"
+            || envelope["command"] != terminal.command
+            || retained["attemptId"] != attempt
+        {
+            return Err("stop request does not match the terminal target".to_owned());
+        }
+        let verified = super::psyche_bridge::stop::packet_for_attempt(conn, attempt)
+            .and_then(|packet| {
+                let packet =
+                    packet.ok_or_else(|| anyhow::anyhow!("missing original invocation"))?;
+                super::psyche_bridge::stop::reply(conn, &packet, &terminal.key)
+            })
+            .map_err(|_| "terminal stop evidence is unavailable".to_owned())?;
+        if let super::cancel_commands::CancelExecution::Success {
+            payload: observed, ..
+        } = verified
+        {
+            if observed == *payload {
+                return observed["cancelledAt"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "terminal stop is missing its confirmation time".to_owned());
+            }
+        }
+        return Err("terminal stop does not match retained confirmation".to_owned());
+    }
     if stored["outcome"] != "committed"
         || !retained.is_object()
         || !matches!(
@@ -471,7 +492,7 @@ fn validate_cancellation_adoption(
     if retained.get(field) != Some(target) || retained != *payload {
         return Err("terminal cancellation result does not match its immutable target".to_owned());
     }
-    Ok(())
+    Ok(at)
 }
 
 /// A rejected spec response around the adapter's error. The spec requires a

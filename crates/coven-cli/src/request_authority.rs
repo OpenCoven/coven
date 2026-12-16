@@ -11,6 +11,10 @@ pub(crate) enum RequestAuthority {
 }
 
 impl RequestAuthority {
+    pub(crate) fn allows_adoption_resolution(self) -> bool {
+        matches!(self, Self::OwnerLocalIpc)
+    }
+
     pub(crate) fn allows_chat_context_admission(self) -> bool {
         matches!(self, Self::OwnerLocalIpc)
     }
@@ -26,6 +30,13 @@ impl RequestAuthority {
     /// Automation mutations and the reads that expose prompts, run logs,
     /// receipts, or stored event checkpoints.
     pub(crate) fn allows_owner_automation_access(self) -> bool {
+        matches!(self, Self::OwnerLocalIpc)
+    }
+
+    /// Minting, resolving and continuing a reply reference (coven#1962).
+    /// Sessions are private to the owner and the daemon has no narrower
+    /// principal, so the transport is the whole access decision.
+    pub(crate) fn allows_reply_attribution(self) -> bool {
         matches!(self, Self::OwnerLocalIpc)
     }
 }
@@ -44,5 +55,7 @@ mod tests {
         assert!(!RequestAuthority::Tcp.allows_chat_context_admission());
         assert!(RequestAuthority::OwnerLocalIpc.allows_owner_automation_access());
         assert!(!RequestAuthority::Tcp.allows_owner_automation_access());
+        assert!(RequestAuthority::OwnerLocalIpc.allows_reply_attribution());
+        assert!(!RequestAuthority::Tcp.allows_reply_attribution());
     }
 }

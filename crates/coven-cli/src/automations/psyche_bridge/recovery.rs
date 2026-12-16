@@ -2,6 +2,7 @@
 //! A stored preparation alone cannot prove continuity across a restored backup.
 use super::super::authority_keys::AuthorityKeyRecord;
 use super::*;
+use crate::timestamp::UtcTime;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE automation_psyche_admission_v2 (
@@ -50,7 +51,7 @@ pub(super) fn require_original_signer(
     let original = named_record(conn, signer_id(packet)?).map_err(|_| unavailable())?;
     if original.revoked_at.is_some()
         || original.valid_until.is_some()
-        || original.valid_from > Utc::now()
+        || original.valid_from > UtcTime::now()
     {
         return Err(unavailable());
     }
@@ -98,12 +99,24 @@ fn admission(conn: &Connection, packet: &Value) -> Result<Admission> {
     }
 }
 
+/// Whether the host permit was durably issued. No worker is admitted before it.
+pub(super) fn is_issued(conn: &Connection, packet: &Value) -> Result<bool> {
+    Ok(matches!(admission(conn, packet)?, Admission::Issued(_)))
+}
+
+pub(super) fn is_withheld(conn: &Connection, packet: &Value) -> Result<bool> {
+    Ok(matches!(admission(conn, packet)?, Admission::Withheld))
+}
+
 pub(super) fn record_withholding(conn: &Connection, packet: &Value) -> Result<()> {
     // Only the fresh issuer calls this after its child exits or is reaped. If
     // issuance committed, even a failed pipe write can no longer prove non-entry.
     crate::store::durable_transaction(conn, || {
         ensure_same(&required_packet(conn, key(packet)?)?, packet)?;
-        conn.execute("UPDATE automation_psyche_admission_v2 SET stage='withheld' WHERE adoption_key=?1 AND stage='prepared'", [key(packet)?])?;
+        let withheld=conn.execute("UPDATE automation_psyche_admission_v2 SET stage='withheld' WHERE adoption_key=?1 AND stage='prepared'", [key(packet)?])?;
+        if withheld == 1 {
+            super::stop::acknowledge_withheld(conn, packet)?;
+        }
         Ok(())
     })
 }
@@ -133,7 +146,7 @@ pub(super) fn deliver_issued<T>(
     home: &Path,
     packet: &Value,
     permit: &Value,
-    delivery_started: &std::cell::Cell<bool>,
+    delivery: &Delivery,
     deliver: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let gate = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -141,23 +154,24 @@ pub(super) fn deliver_issued<T>(
         matches!(admission(&gate, packet)?,Admission::Issued(saved) if &saved == permit),
         "issuance evidence unavailable"
     );
+    super::stop::check(&gate, packet)?;
     authorize_host_entry(&gate, packet)?;
     require_original_signer(&gate, home, packet)?;
     let issued = permit["issuedAt"]
         .as_str()
         .context("missing permit time")?
-        .parse::<chrono::DateTime<Utc>>()?;
+        .parse::<UtcTime>()?;
     let until = packet["executionBinding"]["authorization"]["validUntil"]
         .as_str()
         .context("missing grant expiry")?
-        .parse::<chrono::DateTime<Utc>>()?;
-    let now = Utc::now();
+        .parse::<UtcTime>()?;
+    let now = UtcTime::now();
     ensure!(
-        issued <= now && now < issued + TimeDelta::seconds(10) && now < until,
+        issued <= now && now < issued + jiff::SignedDuration::from_secs(10) && now < until,
         "admission expired"
     );
     // Keep process-local knowledge across a lost response or externally restored image.
-    delivery_started.set(true);
+    delivery.started.set(true);
     let response = deliver()?;
     gate.commit()?;
     Ok(response)
@@ -216,6 +230,12 @@ pub(super) fn check_observation(conn: &Connection, packet: &Value) -> Result<()>
                 "Retained host admission cannot be authenticated.",
             )
         }),
+        Admission::Unknown if packet["invocation"]["profile"] == OUTCOME_PAIR_PROFILE => {
+            Err(refused(
+                ErrorCode::AuthorityRequired,
+                "Missing original checker admission.",
+            ))
+        }
         Admission::Unknown => Ok(()), // Legacy packets can be settled only with the independently observed result.
     }
 }
@@ -224,15 +244,53 @@ pub(super) fn reconcile(
     conn: &Connection,
     home: &Path,
     adoption_key: &str,
+    profile: &str,
     mut exchange: impl FnMut(&Path, &Value, HostOperation<'_>) -> Result<Value>,
 ) -> Result<Value> {
-    let packet = required_packet(conn, adoption_key)?;
-    let observed = exchange(home, &packet, HostOperation::Inspect);
+    let packet = stored_packet(conn, adoption_key)?
+        .ok_or_else(|| refused(ErrorCode::NotFound, "Unknown Psyche invocation."))?;
+    check_packet_profile(&packet, profile)?;
+    let registered = checker::verify(conn, adoption_key, &packet);
+    let observed = registered
+        .as_ref()
+        .ok()
+        .map(|()| exchange(home, &packet, HostOperation::Inspect));
     let tx = conn.unchecked_transaction()?;
     ensure!(
-        required_packet(&tx, adoption_key)? == packet,
+        stored_packet(&tx, adoption_key)?.as_ref() == Some(&packet),
         "producer packet changed"
     );
+    let receipt_id: Option<String> = tx
+        .query_row(
+            "SELECT receipt_id FROM automation_psyche_results_v1 WHERE adoption_key=?1",
+            [adoption_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Never use an unverified packet to select another invocation's admission,
+    // signer or stop metadata. Report only the requested key and retained ID.
+    if registered.is_err() || checker::verify(&tx, adoption_key, &packet).is_err() {
+        let revoked: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_attempts a
+             JOIN automation_authority_keys k ON k.key_id=json_extract(a.authority_extension_json,'$.executionBinding.authentication.keyId')
+             WHERE a.adoption_key=?1 AND k.revoked_at IS NOT NULL)",
+            [adoption_key], |row| row.get(0))?;
+        tx.commit()?;
+        return Ok(json!({
+            "profile":"coven.psyche.recovery.v1", "invocationKey":adoption_key,
+            "disposition":if receipt_id.is_some() {"retained_receipt_unverified"} else {"indeterminate"},
+            "admission":"unknown", "permitVerification":"unverified", "permitDigest":null,
+            "attemptId":null, "signerStatus":if revoked {"revoked"} else {"unknown"},
+            "signerKeyId":null, "hostStatus":"unavailable", "hostReceiptId":null,
+            "receiptId":receipt_id, "receipt":null, "result":null, "stop":null
+        }));
+    }
+    let observed = if profile == OUTCOME_PAIR_PROFILE {
+        check_observation(&tx, &packet)
+            .and_then(|()| observed.context("missing checker exchange")?)
+    } else {
+        observed.context("missing checker exchange")?
+    };
     let admission = admission(&tx, &packet)?;
     let signer = named_record(&tx, signer_id(&packet)?).ok();
     let signer_status = match &signer {
@@ -241,13 +299,6 @@ pub(super) fn reconcile(
         Some(r) if r.valid_until.is_some() => "retired",
         Some(_) => "current",
     };
-    let receipt_id: Option<String> = tx
-        .query_row(
-            "SELECT receipt_id FROM automation_psyche_results_v1 WHERE adoption_key=?1",
-            [adoption_key],
-            |row| row.get(0),
-        )
-        .optional()?;
     let receipt = read_receipt(&tx, home, &packet, adoption_key);
     let (stage, commitment) = match &admission {
         Admission::Unknown => ("unknown", None),
@@ -274,6 +325,8 @@ pub(super) fn reconcile(
             match e.downcast_ref::<host::LookupFailure>() {
                 Some(host::LookupFailure::NotFound) => "not_found",
                 Some(host::LookupFailure::Indeterminate) => "indeterminate",
+                // Reported, never settled from here: only the live answer confirms a stop.
+                Some(host::LookupFailure::Terminated(_)) => "worker_terminated",
                 None => "unavailable",
             },
             None,
@@ -306,8 +359,10 @@ pub(super) fn reconcile(
     } else {
         "indeterminate"
     };
+    let verified_effect = result.is_some() || receipt.as_ref().is_ok_and(|r| r.is_some());
+    let stop = super::stop::projection(&tx, &packet, conflict, verified_effect)?;
     tx.commit()?;
     Ok(
-        json!({"profile":"coven.psyche.recovery.v1","disposition":disposition,"admission":stage,"permitDigest":commitment,"permitVerification":permit_status,"attemptId":packet["invocation"]["attemptId"],"invocationKey":adoption_key,"signerStatus":signer_status,"signerKeyId":signer_id(&packet)?,"hostStatus":host_status,"hostReceiptId":host_receipt,"receiptId":receipt_id,"receipt":receipt.ok().flatten(),"result":result}),
+        json!({"profile":"coven.psyche.recovery.v1","stop":stop,"disposition":disposition,"admission":stage,"permitDigest":commitment,"permitVerification":permit_status,"attemptId":packet["invocation"]["attemptId"],"invocationKey":adoption_key,"signerStatus":signer_status,"signerKeyId":signer_id(&packet)?,"hostStatus":host_status,"hostReceiptId":host_receipt,"receiptId":receipt_id,"receipt":receipt.ok().flatten(),"result":result}),
     )
 }

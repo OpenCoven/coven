@@ -1,0 +1,21 @@
+{
+  "schema": "coven.psyche-qualification.v1",
+  "psyche": {
+    "repository": "https://github.com/OpenCoven/psyche",
+    "revision": "0414a655669e5b120593681d4e1b4f8b66ae8700"
+  },
+  "predecessors": {
+    "digest": {
+      "coven": "e38f0540ff39e80d1b80db70dda74c2766e3f646",
+      "psyche": "943b6f4392c64d501a6f7e340439613e4414b025"
+    },
+    "events": {
+      "coven": "7943a88b5807a5cb07b84e783938c3cbbdf8e987",
+      "psyche": "92396d457d571fb64f23f4f5bb46cd8e2ef3bf98"
+    },
+    "protected": {
+      "coven": "864fb3504b2ad84345d1cc36bf00f083a3f1a6eb",
+      "psyche": "6fd0f85764d7a18b3abcb66f1408f1d8978daa84"
+    }
+  }
+}

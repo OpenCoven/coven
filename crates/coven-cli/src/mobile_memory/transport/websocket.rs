@@ -89,12 +89,9 @@ impl EndpointConfig {
                     .add(rustls::pki_types::CertificateDer::from(der))
                     .map_err(|_| anyhow::anyhow!("invalid relay certificate authority"))?;
             }
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+            let config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
             endpoint.trust = Some(Arc::new(config));
         }
         Ok(endpoint)
@@ -448,9 +445,10 @@ impl<S: Read + Write> WebSocketRecords<S> {
     }
 
     /// Fixture barrier only: a pong proves the real router has registered this
-    /// role. It is not endpoint authentication or proof of opposite-peer presence.
+    /// role and finished earlier writes on this connection. It is not endpoint
+    /// authentication or proof of opposite-peer presence.
     #[cfg(test)]
-    pub(super) fn fixture_registration_barrier(&mut self) -> Result<()> {
+    pub(crate) fn fixture_registration_barrier(&mut self) -> Result<()> {
         self.set_deadline(Instant::now() + std::time::Duration::from_secs(30))?;
         self.socket
             .send(Message::Ping(b"registration-fixture".to_vec().into()))?;
@@ -638,20 +636,17 @@ mod tests {
         for hostname in ["localhost", "wrong-host.test"] {
             let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let root = URL_SAFE_NO_PAD.encode(certificate.cert.der());
-            let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![certificate.cert.der().clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(
-                    certificate.signing_key.serialize_der(),
-                )
-                .into(),
-            )
-            .unwrap();
+            let config =
+                rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![certificate.cert.der().clone()],
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(
+                            certificate.signing_key.serialize_der(),
+                        )
+                        .into(),
+                    )
+                    .unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let accepted = hostname == "localhost";
@@ -1091,18 +1086,17 @@ mod tests {
         use std::time::Duration;
 
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![certificate.cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der())
-                .into(),
-        )
-        .unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certificate.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        certificate.signing_key.serialize_der(),
+                    )
+                    .into(),
+                )
+                .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let broker = std::thread::spawn(move || {

@@ -7,9 +7,9 @@ use super::{
 use crate::mobile_memory::{
     auth::canonical_request, MAX_MOBILE_REQUEST_BYTES, MAX_MOBILE_RESPONSE_BYTES,
 };
+use crate::timestamp::UtcTime;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::Utc;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use sha2::{Digest, Sha256};
 use std::sync::{
@@ -217,7 +217,7 @@ impl Migration {
         );
         let id = super::nonce()?;
         let nonce = URL_SAFE_NO_PAD.encode(id);
-        let timestamp = Utc::now().timestamp();
+        let timestamp = UtcTime::now().timestamp();
         let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(body));
         let canonical = canonical_request(method, path, timestamp, &nonce, &digest)
             .map_err(|_| anyhow::anyhow!("invalid mobile operation signing preimage"))?;

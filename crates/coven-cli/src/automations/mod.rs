@@ -8,6 +8,7 @@
 
 pub mod attempt_retry;
 pub mod authority_projection;
+pub(crate) mod cancel_cli;
 pub mod cancel_commands;
 pub mod cancellation;
 pub mod capability_negotiation;
@@ -24,13 +25,13 @@ pub mod delivery;
 pub mod diagnostics;
 pub mod doctor;
 pub(crate) mod doctor_cli;
+pub(crate) mod events_cli;
 pub(crate) mod explain;
+pub(crate) mod reconcile_preview;
 // Role keys for the daemon's Runtime Authority signers; no production caller
 // until the trusted adapter lands (coven#857).
 #[allow(dead_code)]
 pub mod authority_keys;
-// Accepting verifiers for evidence no production producer signs yet (coven#857).
-#[allow(dead_code)]
 pub mod ed25519_trust;
 pub mod health;
 pub mod import_legacy;
@@ -41,13 +42,10 @@ pub(crate) mod leases;
 pub mod missions;
 pub mod occurrences;
 pub(crate) mod operator_cli;
+pub mod owner_grants;
 #[cfg(test)]
 mod paused_refusal_tests;
 pub mod postcondition;
-// Owner grants: production records them; the trusted adapter (coven#857 slice 6)
-// is their only reader, so the resolver has no production caller yet.
-#[allow(dead_code)]
-pub mod owner_grants;
 pub(crate) mod psyche_bridge;
 pub mod receipts;
 pub mod recovery;
@@ -66,6 +64,8 @@ pub mod runs;
 #[allow(dead_code)]
 pub mod runtime_terminal_evidence;
 pub mod schedule;
+pub(crate) mod schedule_cli;
+pub(crate) mod schedule_preview;
 // The scoped read service's exact-file reads (coven#857); nothing serves them
 // until the service channel and harness admission land.
 #[allow(dead_code)]
@@ -96,5 +96,5 @@ pub mod trusted_authority;
 #[cfg(unix)]
 pub(crate) mod trusted_launch;
 
-#[allow(unused_imports)]
+#[cfg(test)]
 pub use definition::RoutineDefinition;

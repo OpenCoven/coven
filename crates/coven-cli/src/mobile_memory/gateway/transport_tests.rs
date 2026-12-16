@@ -4,6 +4,7 @@ use super::super::{
     transport::{storage, Pairing},
 };
 use super::*;
+#[cfg(unix)]
 use crate::timestamp::Rfc3339;
 use p256::{
     ecdsa::{signature::Signer, Signature, SigningKey},
@@ -42,7 +43,7 @@ impl Fixture {
         let host = SigningKey::from_pkcs8_der(&identity.private_key_der).unwrap();
         let device = SigningKey::from_slice(&[42; 32]).unwrap();
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let public_key =
             URL_SAFE_NO_PAD.encode(device.verifying_key().to_sec1_point(false).as_bytes());
         let record = DeviceRecord {
@@ -121,7 +122,7 @@ impl Fixture {
     }
     fn request_body(&self, method: &str, path: &str, id: Uuid, body: &[u8]) -> Vec<u8> {
         use ring::rand::SecureRandom;
-        let timestamp = Utc::now().timestamp();
+        let timestamp = UtcTime::now().timestamp();
         let mut request_nonce = [0_u8; 32];
         ring::rand::SystemRandom::new()
             .fill(&mut request_nonce)
@@ -239,7 +240,7 @@ fn exercise_relay_daemon_process(stall_tls: bool) {
     const TEST: &str = "mobile_memory::gateway::transport_tests::relay_daemon_process_stops_after_authenticated_idle_connection";
     if std::env::var_os(CHILD_ENV).is_some() {
         let home = crate::coven_home_dir().unwrap();
-        crate::daemon::serve_forever(&home, Utc::now().rfc3339_offset(), None, &[]).unwrap();
+        crate::daemon::serve_forever(&home, UtcTime::now().rfc3339_offset(), None, &[]).unwrap();
         return;
     }
     struct OwnedDaemon(Child);
@@ -386,7 +387,7 @@ fn exercise_relay_daemon_process(stall_tls: bool) {
                 daemon.0.try_wait().unwrap().is_none(),
                 "daemon exited during startup"
             );
-            let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+            let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
             let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
             let attempt = relay
                 .connect(websocket::Role::Client, &room, &credential)
@@ -512,7 +513,7 @@ fn encrypted_gateway_keeps_per_request_signatures_and_shared_replay_state() {
     fixture
         .state
         .registry
-        .suspend(fixture.pairing.device_id, Utc::now())
+        .suspend(fixture.pairing.device_id, UtcTime::now())
         .unwrap();
     assert!(handle_transport_message(&fixture.state, &fixture.pairing, false, &wire).is_err());
 }
@@ -570,7 +571,7 @@ fn encrypted_gateway_rejects_query_targets_before_routing_or_verification() {
             &request.body,
             &auth,
             parse_assurance_headers(&request.headers),
-            Utc::now(),
+            UtcTime::now(),
         )
         .expect("rejected query request reached the verifier");
 
@@ -637,7 +638,7 @@ fn relay_shutdown_cancels_contended_registry_lock_without_mutating_authority() {
 /// device's relay attempt (#1614).
 #[test]
 fn direct_only_bootstrap_omits_relay_endpoints_and_relay_still_refuses() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::grant::{AssuranceLevel, DeviceGrantRestrictions, GrantTransportConstraint};
     use super::super::transport::{self, test_support::Relay, websocket};
     let fixture = Fixture::new();
@@ -673,8 +674,8 @@ fn direct_only_bootstrap_omits_relay_endpoints_and_relay_still_refuses() {
                 ..DeviceGrantRestrictions::default()
             },
             AssuranceLevel::Possession,
-            Utc::now(),
-            Utc::now() + chrono::Duration::hours(1),
+            UtcTime::now(),
+            UtcTime::now() + jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
     fixture
@@ -735,7 +736,7 @@ fn direct_only_bootstrap_omits_relay_endpoints_and_relay_still_refuses() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut attempts = 0;
     while Instant::now() < deadline {
-        let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+        let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
         let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
         let connected = relay
             .connect(websocket::Role::Client, &room, &credential)
@@ -774,8 +775,8 @@ fn direct_only_bootstrap_omits_relay_endpoints_and_relay_still_refuses() {
             record.grant.scopes.clone(),
             DeviceGrantRestrictions::default(),
             AssuranceLevel::Possession,
-            Utc::now(),
-            Utc::now() + chrono::Duration::hours(1),
+            UtcTime::now(),
+            UtcTime::now() + jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
     fixture
@@ -793,7 +794,7 @@ fn direct_only_bootstrap_omits_relay_endpoints_and_relay_still_refuses() {
     let provisioning = material.provisioning(&signer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut channel = loop {
-        let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+        let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
         let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
         match relay
             .connect(websocket::Role::Client, &room, &credential)
@@ -889,7 +890,7 @@ fn authenticated_bootstrap_reuses_identity_and_persists_routing_without_qr() {
 
 #[test]
 fn relay_only_runtime_reconnects_without_identity_change_and_stops_idle_workers() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::transport::{self, test_support::Relay, websocket};
     let fixture = Fixture::new();
     let relay = Relay::start();
@@ -940,7 +941,7 @@ fn relay_only_runtime_reconnects_without_identity_change_and_stops_idle_workers(
         );
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut channel = loop {
-            let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+            let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
             let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
             let connected = relay
                 .connect(websocket::Role::Client, &room, &credential)
@@ -995,7 +996,7 @@ fn relay_only_runtime_reconnects_without_identity_change_and_stops_idle_workers(
             fixture
                 .state
                 .registry
-                .revoke(fixture.pairing.device_id, Utc::now())
+                .revoke(fixture.pairing.device_id, UtcTime::now())
                 .unwrap();
             let revoked =
                 fixture.request("GET", "/api/v1/mobile/device", fixture.pairing.device_id);
@@ -1035,7 +1036,7 @@ fn relay_only_runtime_reconnects_without_identity_change_and_stops_idle_workers(
 /// (#1609).
 #[test]
 fn relay_worker_holds_an_idle_authenticated_channel_and_serves_a_later_signed_request() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::transport::{self, test_support::Relay, websocket};
     let fixture = Fixture::new();
     let relay = Relay::start();
@@ -1074,7 +1075,7 @@ fn relay_worker_holds_an_idle_authenticated_channel_and_serves_a_later_signed_re
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut channel = loop {
-        let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+        let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
         let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
         match relay
             .connect(websocket::Role::Client, &room, &credential)
@@ -1184,7 +1185,7 @@ fn relay_worker_holds_an_idle_authenticated_channel_and_serves_a_later_signed_re
 /// relay's TLS-terminated capture holds no plaintext or stable identifier.
 #[test]
 fn relay_runtime_recovers_a_missed_slot_and_closes_rotated_or_revoked_sessions() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::grant::{AssuranceLevel, DeviceGrantRestrictions};
     use super::super::transport::test_support::{assert_bytes_exclude, stable_identifier_markers};
     use super::super::transport::{self, test_support::Relay, websocket};
@@ -1214,7 +1215,8 @@ fn relay_runtime_recovers_a_missed_slot_and_closes_rotated_or_revoked_sessions()
     let identity_path = fixture.state.coven_home.join("mobile/host-identity.json");
     let identity_before = std::fs::read(&identity_path).unwrap();
     let registry_path = fixture.state.coven_home.join("mobile/devices.json");
-    let current_slot = || u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+    let current_slot =
+        || u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
     let attempt = |provisioning: &storage::Provisioning, pairing: &Pairing, slot: u64| {
         let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
         relay
@@ -1308,8 +1310,8 @@ fn relay_runtime_recovers_a_missed_slot_and_closes_rotated_or_revoked_sessions()
             record.grant.scopes.clone(),
             DeviceGrantRestrictions::default(),
             AssuranceLevel::Possession,
-            Utc::now(),
-            Utc::now() + chrono::Duration::hours(1),
+            UtcTime::now(),
+            UtcTime::now() + jiff::SignedDuration::from_hours(1),
         )
         .unwrap();
     fixture
@@ -1369,7 +1371,7 @@ fn relay_runtime_recovers_a_missed_slot_and_closes_rotated_or_revoked_sessions()
     fixture
         .state
         .registry
-        .revoke(device_id, Utc::now())
+        .revoke(device_id, UtcTime::now())
         .unwrap();
     assert!(
         exchange(&mut channel).is_err(),
@@ -1623,7 +1625,7 @@ fn generation_change_after_initial_admission_cannot_delete_device() {
 
 #[test]
 fn counter_runtime_advertises_four_rooms_per_endpoint_and_serves_durable_device() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     use super::super::transport::{routing::Transport, test_support::Relay, websocket};
     let fixture = Fixture::new();
     let relays = [Relay::start(), Relay::start()];
@@ -1865,13 +1867,13 @@ fn online_connection_never_overrides_denial_or_restores_device_authority() {
             fixture
                 .state
                 .registry
-                .revoke(fixture.pairing.device_id, Utc::now())
+                .revoke(fixture.pairing.device_id, UtcTime::now())
                 .unwrap();
         } else {
             fixture
                 .state
                 .registry
-                .suspend(fixture.pairing.device_id, Utc::now())
+                .suspend(fixture.pairing.device_id, UtcTime::now())
                 .unwrap();
         }
         let before = fixture
@@ -1962,7 +1964,7 @@ fn migration_overlapping_real_relay_channels_preserves_pending_operation_and_app
     .unwrap()
     .unwrap();
     let provisioning = material.provisioning(&host).unwrap();
-    let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+    let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
     let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
     let relays = [Relay::start(), Relay::start()];
     let migration = Migration::new(
@@ -2005,7 +2007,7 @@ fn migration_overlapping_real_relay_channels_preserves_pending_operation_and_app
                         &state.registry,
                         pairing,
                         direct,
-                        Utc::now(),
+                        UtcTime::now(),
                     )
                 },
             )
@@ -2071,7 +2073,7 @@ fn migration_overlapping_real_relay_channels_preserves_pending_operation_and_app
                         &state.registry,
                         pairing,
                         direct,
-                        Utc::now(),
+                        UtcTime::now(),
                     )
                 },
             )
@@ -2242,7 +2244,7 @@ fn migration_relay_direct_relay_uses_fresh_keys_and_same_pinned_authority() {
     .unwrap()
     .unwrap();
     let provisioning = material.provisioning(&host).unwrap();
-    let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+    let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
     let (relay_room, relay_credential) = provisioning.rendezvous(slot, false).unwrap();
     let (direct_room, direct_credential) = provisioning.rendezvous(slot, true).unwrap();
     let relays = [Relay::start(), Relay::start()];
@@ -2287,7 +2289,7 @@ fn migration_relay_direct_relay_uses_fresh_keys_and_same_pinned_authority() {
                         &state.registry,
                         pairing,
                         direct,
-                        Utc::now(),
+                        UtcTime::now(),
                     )
                 },
             )
@@ -2404,7 +2406,7 @@ fn migration_relay_direct_relay_uses_fresh_keys_and_same_pinned_authority() {
                         &state.registry,
                         pairing,
                         direct,
-                        Utc::now(),
+                        UtcTime::now(),
                     )
                 },
             )
@@ -2544,9 +2546,7 @@ fn direct_wss_rejects_invalid_routing_before_upgrade() {
         ))
         .unwrap();
     let client_tls = Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
+        ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_root_certificates(roots)
             .with_no_client_auth(),
     );
@@ -2709,7 +2709,7 @@ fn direct_wss_rejects_invalid_routing_before_upgrade() {
 
 #[test]
 fn connection_observation_query_refuses_ambiguous_or_private_fields() {
-    let _guard = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _guard = super::tests::TEST_GATEWAY_LOCK.lock();
     for body in [
         "{\"transport\":null}",
         "{\"transport\":\"unknown\"}",
@@ -2743,7 +2743,7 @@ mod v2_journeys;
 #[test]
 fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
     for lock_name in [
         ".devices.lock",
@@ -2829,7 +2829,7 @@ fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
 fn relay_shutdown_cancels_contended_authority_stores_without_mutating_bytes() {
     use super::super::transport::{self, test_support::Relay, websocket};
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
     for lock_name in [
         ".authorization-keys.lock",
@@ -2865,7 +2865,7 @@ fn relay_shutdown_cancels_contended_authority_stores_without_mutating_bytes() {
         // This is only a room-arrival hang guard, independent of stop's strict budget.
         let connect_deadline = Instant::now() + Duration::from_secs(60);
         let mut channel = loop {
-            let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+            let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
             let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
             let attempt = relay
                 .connect(websocket::Role::Client, &room, &credential)
@@ -2966,7 +2966,7 @@ fn relay_shutdown_cancels_contended_authority_stores_without_mutating_bytes() {
 #[test]
 fn relay_startup_contention_preserves_legacy_registry_until_all_stores_admit() {
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
     for lock_name in [".authorization-keys.lock", ".assurance-challenges.lock"] {
         let fixture = Fixture::new();
@@ -3130,7 +3130,7 @@ fn runtime_scope_cancels_policy_passkey_and_legacy_provisioning_waits() {
 #[test]
 fn relay_shutdown_contains_an_inflight_challenge_write_before_sync() {
     use super::super::transport::{self, test_support::Relay, websocket};
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = process::RetainedOwnerGuard;
     let home = fixture.state.coven_home.clone();
@@ -3164,7 +3164,7 @@ fn relay_shutdown_contains_an_inflight_challenge_write_before_sync() {
     // This is only a room-arrival hang guard, independent of stop's strict budget.
     let connect_deadline = Instant::now() + Duration::from_secs(60);
     let connect = || loop {
-        let slot = u64::try_from(Utc::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
+        let slot = u64::try_from(UtcTime::now().timestamp()).unwrap() / storage::SLOT_SECONDS;
         let (room, credential) = provisioning.rendezvous(slot, false).unwrap();
         let attempt = relay
             .connect(websocket::Role::Client, &room, &credential)
@@ -3274,7 +3274,7 @@ fn relay_shutdown_contains_an_inflight_challenge_write_before_sync() {
 
 #[test]
 fn oversized_owner_control_header_does_not_terminate_mobile_authority() {
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = process::RetainedOwnerGuard;
     let home = &fixture.state.coven_home;
@@ -3325,7 +3325,7 @@ fn oversized_owner_control_header_does_not_terminate_mobile_authority() {
 #[test]
 fn process_startup_store_waits_exit_without_changing_authority() {
     use fs2::FileExt;
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     for lock_name in [
         ".devices.lock",
         ".authorization-keys.lock",
@@ -3430,7 +3430,7 @@ fn process_startup_store_waits_exit_without_changing_authority() {
 
 #[test]
 fn native_shutdown_recovers_initial_enrollment_between_key_and_device_commit() {
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let fixture = Fixture::with_authorization();
     let _retained = process::RetainedOwnerGuard;
     let home = &fixture.state.coven_home;
@@ -3543,7 +3543,7 @@ fn native_shutdown_recovers_initial_enrollment_between_key_and_device_commit() {
 fn native_initial_enrollment_journal_cut_matrix_recovers_exact_images() {
     use super::super::config::MobileWritePhase;
     use process::native_fixture::{self, EnrollmentCut};
-    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock().unwrap();
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     for (
         label,
         target_name,

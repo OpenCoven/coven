@@ -4,6 +4,40 @@ use std::sync::atomic::AtomicU8;
 use storage::v2;
 use transport::routing::{self, Transport};
 
+/// Test-only timeline of a counter room's worker on the daemon's stderr
+/// (#1855). The v2 deadline journeys set the variable on their daemon child,
+/// so a room that is reopened late names the step that held it. Other builds
+/// evaluate nothing.
+#[cfg(test)]
+fn trace_event(counter: u64, event: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("COVEN_TEST_COUNTER_ROOM_TRACE").is_some()) {
+        return;
+    }
+    let at = STARTED.get_or_init(Instant::now).elapsed();
+    let _ = writeln!(
+        std::io::stderr(),
+        "counter-room-trace +{at:?} room {counter}: {event}"
+    );
+}
+#[cfg(test)]
+macro_rules! trace {
+    ($counter:expr, $($event:tt)*) => {
+        trace_event($counter, format_args!($($event)*))
+    };
+}
+#[cfg(not(test))]
+macro_rules! trace {
+    ($counter:expr, $($event:tt)*) => {
+        // Names its arguments so they are not unused; never runs.
+        if false {
+            let _ = ($counter, format_args!($($event)*));
+        }
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     id: Uuid,
@@ -107,7 +141,8 @@ impl Workers {
             .collect();
         for key in finished {
             let entry = self.workers.remove(&key).expect("worker exists");
-            let recovered = entry.worker.authenticated.load(Ordering::Acquire)
+            let authenticated = entry.worker.authenticated.load(Ordering::Acquire);
+            let recovered = authenticated
                 && !entry.worker.control.cancelled()
                 && self
                     .snapshots
@@ -131,6 +166,12 @@ impl Workers {
             if recovered && self.load_retries.contains_key(&key.id) {
                 Retry::failed(&mut self.load_retries, key.id, true, now);
             }
+            trace!(
+                key.counter,
+                "reaped authenticated={authenticated} recovered={recovered} retry={} backoff={:?}",
+                self.retries[&key].count,
+                self.retries[&key].after.saturating_duration_since(now)
+            );
         }
     }
     pub(super) fn tick(&mut self, tick: Tick<'_>) {
@@ -327,6 +368,7 @@ impl Workers {
                         continue;
                     }
                     let Some(permit) = budget.acquire() else {
+                        trace!(counter, "no listener permit; held={held}");
                         return;
                     };
                     let control = Arc::new(WorkerControl::default());
@@ -343,7 +385,8 @@ impl Workers {
                     match std::thread::Builder::new()
                         .name("coven-counter-peer".into())
                         .spawn(move || {
-                            let _ = serve(Connection {
+                            trace!(counter, "worker started");
+                            let result = serve(Connection {
                                 state: worker_state,
                                 signer: worker_signer,
                                 snapshot: worker_snapshot,
@@ -353,6 +396,13 @@ impl Workers {
                                 authenticated: worker_authenticated,
                                 consumption: worker_consumption,
                             });
+                            trace!(
+                                counter,
+                                "worker exited: {}",
+                                result
+                                    .err()
+                                    .map_or("ok".into(), |error| format!("{error:#}"))
+                            );
                         }) {
                         Ok(thread) => {
                             self.workers.insert(
@@ -406,23 +456,24 @@ fn serve(connection: Connection) -> Result<()> {
     let deadline = Instant::now() + CONNECT_BUDGET;
     let cancellation = control.attempt()?;
     let addresses = endpoint.resolve(&cancellation, deadline)?;
-    let mut records = None;
-    for address in addresses {
-        let cancellation = control.attempt()?;
-        if let Ok(connection) = websocket::connect_cancellable(
-            &endpoint,
-            address,
-            websocket::Role::Host,
-            &room,
-            &credential,
-            deadline,
-            &cancellation,
-        ) {
-            records = Some(connection);
-            break;
-        }
-    }
-    let records = records.context("relay endpoints unavailable")?;
+    trace!(counter, "resolved {addresses:?}");
+    let records =
+        control.try_addresses(&addresses, deadline, |address, deadline, cancellation| {
+            let result = websocket::connect_cancellable(
+                &endpoint,
+                address,
+                websocket::Role::Host,
+                &room,
+                &credential,
+                deadline,
+                cancellation,
+            );
+            match &result {
+                Ok(_) => trace!(counter, "connected {address}"),
+                Err(error) => trace!(counter, "connect {address} failed: {error:#}"),
+            }
+            result
+        })?;
     connection.authenticating()?;
     let mut channel = routing::channel::accept(
         records,

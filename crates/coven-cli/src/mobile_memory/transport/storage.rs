@@ -8,9 +8,9 @@ use crate::mobile_memory::{
     },
     registry::DeviceRegistry,
 };
+use crate::timestamp::UtcTime;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::Utc;
 use fs2::FileExt;
 use p256::ecdsa::{SigningKey, VerifyingKey};
 use ring::hkdf;
@@ -350,7 +350,7 @@ pub fn load_or_provision(
     };
     // Provisioning can use the already-pinned direct channel even if relay access
     // is disallowed. Actual relay admission enforces DirectOnly separately.
-    authority::check_current(registry, &material.pairing, true, Utc::now())?;
+    authority::check_current(registry, &material.pairing, true, UtcTime::now())?;
     if !matches {
         let stored = StoredMaterial {
             version: 1,
@@ -411,7 +411,7 @@ pub fn load_existing(
         noise_private: Zeroizing::new(stored.noise_private.clone()),
         routing_seed: Zeroizing::new(stored.routing_seed),
     };
-    authority::check_current(registry, &material.pairing, false, Utc::now())?;
+    authority::check_current(registry, &material.pairing, false, UtcTime::now())?;
     Ok(Some(material))
 }
 

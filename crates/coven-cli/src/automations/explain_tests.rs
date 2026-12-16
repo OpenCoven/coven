@@ -1,4 +1,4 @@
-use chrono::TimeZone;
+use crate::timestamp::UtcTime;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -6,8 +6,8 @@ use super::*;
 use crate::automations::definition::RoutineDefinition;
 use crate::automations::store::{insert_definition, insert_definition_at};
 
-fn now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 10, 22, 10, 0, 0).unwrap()
+fn now() -> UtcTime {
+    UtcTime::from_ymd_hms(2026, 10, 22, 10, 0, 0).unwrap()
 }
 
 fn definition(id: &str, status: &str) -> RoutineDefinition {
@@ -41,7 +41,7 @@ fn quarantine(conn: &Connection, id: &str) {
         id,
         "launch_refused",
         "PRIVATE-REASON",
-        Utc.with_ymd_and_hms(2026, 10, 21, 9, 0, 0).unwrap(),
+        UtcTime::from_ymd_hms(2026, 10, 21, 9, 0, 0).unwrap(),
     )
     .unwrap();
 }
@@ -242,8 +242,8 @@ fn planning_at_each_reported_slot_schedules_exactly_the_explained_routines() {
     // `active_definition_ids` admits routines whose revision metadata
     // planning then rejects, so only a planning pass is compared.
     // The production planning page, run at the reported slot.
-    let at = DateTime::parse_from_rfc3339(&slots[0].1).unwrap();
-    crate::automations::occurrences::tick_planning(&conn, at.with_timezone(&Utc)).unwrap();
+    let at = crate::timestamp::parse_rfc3339(&slots[0].1).unwrap();
+    crate::automations::occurrences::tick_planning(&conn, at).unwrap();
     let mut statement = conn
         .prepare(
             "SELECT automation_id, scheduled_for FROM automation_occurrences
@@ -863,8 +863,11 @@ fn a_scheduler_pass_claims_exactly_the_occurrences_explained_as_eligible_now() {
     // The production planner plans each routine's latest due slot a day
     // before the pass, so the pass fences a newer slot; the store then changes
     // under the planned occurrences.
-    crate::automations::occurrences::tick_planning(&conn, now() - chrono::Duration::days(1))
-        .unwrap();
+    crate::automations::occurrences::tick_planning(
+        &conn,
+        now() - jiff::SignedDuration::from_hours(24),
+    )
+    .unwrap();
     for id in routines {
         assert_eq!(found(&conn, id).work.len(), 1, "{id}");
     }
@@ -912,8 +915,7 @@ fn a_scheduler_pass_claims_exactly_the_occurrences_explained_as_eligible_now() {
     // A row of another digest already holds today's slot: under the id
     // planning derives, which fences it, or under another id, which fails
     // planning for the routine.
-    let today_millis = Utc
-        .with_ymd_and_hms(2026, 10, 22, 9, 0, 0)
+    let today_millis = UtcTime::from_ymd_hms(2026, 10, 22, 9, 0, 0)
         .unwrap()
         .timestamp_millis();
     for (routine, id) in [
@@ -954,7 +956,7 @@ fn a_scheduler_pass_claims_exactly_the_occurrences_explained_as_eligible_now() {
 
     // A pass claims each eligible occurrence, and the slot it plans unless
     // something holds the routine's claims.
-    let planned = Utc.with_ymd_and_hms(2026, 10, 22, 9, 0, 0).unwrap();
+    let planned = UtcTime::from_ymd_hms(2026, 10, 22, 9, 0, 0).unwrap();
     let (mut predicted, mut listed) = (Vec::new(), Vec::new());
     for id in routines {
         let work = found(&conn, id).work;
@@ -1476,7 +1478,7 @@ fn temporary_tables_cannot_add_or_hide_work() {
 #[test]
 fn each_retry_item_names_what_the_next_passes_do_with_it() {
     let (_temp, conn) = store();
-    let at = |hour: u32, minute: u32| Utc.with_ymd_and_hms(2026, 10, 22, hour, minute, 0).unwrap();
+    let at = |hour: u32, minute: u32| UtcTime::from_ymd_hms(2026, 10, 22, hour, minute, 0).unwrap();
     let time = |hour: u32, minute: u32| format!("2026-10-22T{hour:02}:{minute:02}:00.000Z");
     // (routine, not_before, deadline)
     let shapes = [
@@ -1495,8 +1497,11 @@ fn each_retry_item_names_what_the_next_passes_do_with_it() {
     for id in shapes.iter().map(|(id, _, _)| *id).chain(["foreign-owner"]) {
         insert_definition_at(&conn, &definition(id, "ACTIVE"), "2026-10-01T00:00:00.000Z").unwrap();
     }
-    crate::automations::occurrences::tick_planning(&conn, now() - chrono::Duration::days(1))
-        .unwrap();
+    crate::automations::occurrences::tick_planning(
+        &conn,
+        now() - jiff::SignedDuration::from_hours(24),
+    )
+    .unwrap();
     let mut retried = std::collections::HashMap::new();
     for (id, not_before, deadline) in &shapes {
         let owner = if *id == "foreign" {
@@ -1581,7 +1586,7 @@ fn each_retry_item_names_what_the_next_passes_do_with_it() {
         )
         .unwrap()
     };
-    let pass = |instant: DateTime<Utc>| {
+    let pass = |instant: UtcTime| {
         crate::automations::runner::enforce_run_timeouts(
             &conn,
             &crate::api::NoopSessionRuntime,
@@ -1596,7 +1601,7 @@ fn each_retry_item_names_what_the_next_passes_do_with_it() {
         claimed
     };
     let today = |id: &str| format!("{id}-{}", at(9, 0).timestamp_millis());
-    let code_at = |id: &str, instant: DateTime<Utc>| {
+    let code_at = |id: &str, instant: UtcTime| {
         let Lookup::Found(explanation) = explain(&conn, id, instant).unwrap() else {
             panic!("{id} not found");
         };
@@ -2581,7 +2586,7 @@ fn each_held_retry_names_what_reconciliation_does_with_it() {
             ..HELD
         },
     ];
-    let at = |minute: u32| Utc.with_ymd_and_hms(2026, 10, 22, 10, minute, 0).unwrap();
+    let at = |minute: u32| UtcTime::from_ymd_hms(2026, 10, 22, 10, minute, 0).unwrap();
     let mut seen = Vec::new();
     for shape in &shapes {
         let (temp, conn) = store();
@@ -3336,7 +3341,7 @@ fn each_finished_session_names_what_reconciliation_does_with_it() {
             ..FINISHED
         },
     ];
-    let at = |minute: u32| Utc.with_ymd_and_hms(2026, 10, 22, 10, minute, 0).unwrap();
+    let at = |minute: u32| UtcTime::from_ymd_hms(2026, 10, 22, 10, minute, 0).unwrap();
     let mut seen = Vec::new();
     for shape in &shapes {
         let (temp, conn) = store();

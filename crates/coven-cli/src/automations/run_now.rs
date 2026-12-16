@@ -13,7 +13,7 @@
 //! its run, and never launches again.
 
 use crate::timestamp::Rfc3339;
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -56,7 +56,7 @@ pub fn execute_run_now(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RunNowExecution, String> {
     execute(conn, runtime, body, now, false)
 }
@@ -67,7 +67,7 @@ pub(crate) fn execute_run_now_envelope(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<RunNowExecution, String> {
     execute(conn, runtime, body, now, true)
 }
@@ -76,7 +76,7 @@ fn execute(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
     immutable: bool,
 ) -> Result<RunNowExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
@@ -257,7 +257,7 @@ fn execute(
              (adoption_key, command, automation_id, request_digest, outcome, revision, response_json, adopted_at)
              VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
             params![key, RESULT_COMMAND, automation_id, digest, retained["outcome"].as_str(),
-                retained.to_string(), iso(Utc::now())],
+                retained.to_string(), iso(UtcTime::now())],
         ).map_err(|error| format!("failed to retain runNow dispatch result: {error}"))?;
         transaction
             .commit()
@@ -367,7 +367,7 @@ fn validate_dispatch_payload(
 
 fn valid_timestamp(at: &str) -> bool {
     super::contract::types::Timestamp::new(at.to_owned()).is_ok()
-        && DateTime::parse_from_rfc3339(at).is_ok()
+        && crate::timestamp::parse_rfc3339(at).is_ok()
 }
 
 pub(crate) fn result_adoption_key(key: &str) -> String {
@@ -578,7 +578,7 @@ fn parse(body: &Value) -> Result<RunNowRequest, ErrorEnvelope> {
 fn claim_in(
     conn: &Connection,
     request: &RunNowRequest,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<(String, super::definition::RoutineDefinition), ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
     let row: Option<(String, Option<String>, String)> = conn
@@ -736,7 +736,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
         .expect("normalized runNow error messages satisfy protocol bounds")
 }
 
-fn iso(now: DateTime<Utc>) -> String {
+fn iso(now: UtcTime) -> String {
     now.millis_z()
 }
 
@@ -789,7 +789,7 @@ mod tests {
     }
 
     fn refused(conn: &Connection, runtime: &CountingRuntime, body: Value) -> ErrorCode {
-        match execute_run_now(conn, runtime, body, Utc::now()).unwrap() {
+        match execute_run_now(conn, runtime, body, UtcTime::now()).unwrap() {
             RunNowExecution::Rejected(error) => error.code(),
             success => panic!("expected a refusal, got {success:?}"),
         }
@@ -958,7 +958,7 @@ mod tests {
         let run_id: String = conn
             .query_row("SELECT id FROM automation_runs", [], |r| r.get(0))
             .unwrap();
-        let now = Utc::now();
+        let now = UtcTime::now();
         let retry = super::super::attempt_retry::execute_attempt_retry(&conn, json!({
             "action": "coven.automations.attempt.retry.v1", "adoptionKey": "adopt:retry:run-now",
             "runId": run_id, "priorAttemptNumber": 1, "priorDisposition": "failed"
@@ -1039,7 +1039,7 @@ mod tests {
                 );
             } else {
                 assert!(matches!(
-                    execute_run_now(&conn, &runtime, request(key), Utc::now()).unwrap(),
+                    execute_run_now(&conn, &runtime, request(key), UtcTime::now()).unwrap(),
                     RunNowExecution::Success {
                         replayed: false,
                         ..
@@ -1067,7 +1067,7 @@ mod tests {
         conn.execute(
             "INSERT INTO automation_command_reservations
              (adoption_key, request_digest, command, reserved_at) VALUES (?1, 'other', 'other', ?2)",
-            params![result_adoption_key(key), iso(Utc::now())],
+            params![result_adoption_key(key), iso(UtcTime::now())],
         ).unwrap();
         let (status, answer) =
             crate::control_plane::route_action(envelope_request(key), &conn, &runtime);
@@ -1233,7 +1233,7 @@ mod tests {
         let (_temp, conn) = store("ACTIVE");
         let runtime = CountingRuntime::default();
         let key = "adopt:run:result-time";
-        let claim_time = Utc::now() - chrono::Duration::seconds(30);
+        let claim_time = UtcTime::now() - jiff::SignedDuration::from_secs(30);
         assert!(matches!(
             execute_run_now_envelope(&conn, &runtime, request(key), claim_time).unwrap(),
             RunNowExecution::Success {
@@ -1249,7 +1249,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            DateTime::parse_from_rfc3339(&at).unwrap() > claim_time,
+            crate::timestamp::parse_rfc3339(&at).unwrap() > claim_time,
             "result commitment must not reuse claim-entry timestamp {at}"
         );
     }
@@ -1259,7 +1259,7 @@ mod tests {
         let (_temp, conn) = store("ACTIVE");
         let runtime = CountingRuntime::default();
         let RunNowExecution::Success { payload, replayed } =
-            execute_run_now(&conn, &runtime, request("adopt:run:1"), Utc::now()).unwrap()
+            execute_run_now(&conn, &runtime, request("adopt:run:1"), UtcTime::now()).unwrap()
         else {
             panic!("refused");
         };
@@ -1272,7 +1272,7 @@ mod tests {
         let RunNowExecution::Success {
             payload: replay,
             replayed,
-        } = execute_run_now(&conn, &runtime, request("adopt:run:1"), Utc::now()).unwrap()
+        } = execute_run_now(&conn, &runtime, request("adopt:run:1"), UtcTime::now()).unwrap()
         else {
             panic!("refused");
         };
@@ -1302,7 +1302,7 @@ mod tests {
         let body = request("adopt:run:immutable");
         let RunNowExecution::Success {
             payload: original, ..
-        } = execute_run_now(&conn, &runtime, body.clone(), Utc::now()).unwrap()
+        } = execute_run_now(&conn, &runtime, body.clone(), UtcTime::now()).unwrap()
         else {
             panic!("first dispatch was refused");
         };
@@ -1321,7 +1321,7 @@ mod tests {
         let RunNowExecution::Success {
             payload: replay,
             replayed,
-        } = execute_run_now(&conn, &runtime, body, Utc::now()).unwrap()
+        } = execute_run_now(&conn, &runtime, body, UtcTime::now()).unwrap()
         else {
             panic!("replay was refused");
         };
@@ -1341,10 +1341,15 @@ mod tests {
         let body = request("adopt:run:crash");
         let digest = sha256_hex(&canonicalize(&body).unwrap());
         let occurrence = format!("occ-manual-{}", &sha256_hex(b"adopt:run:crash")[..32]);
-        assert!(
-            insert_claimed_occurrence(&conn, &occurrence, "notes", "manual", 60, Utc::now())
-                .unwrap()
-        );
+        assert!(insert_claimed_occurrence(
+            &conn,
+            &occurrence,
+            "notes",
+            "manual",
+            60,
+            UtcTime::now()
+        )
+        .unwrap());
         conn.execute(
             "INSERT INTO automation_command_adoptions (
                 adoption_key, command, automation_id, request_digest, outcome,
@@ -1355,12 +1360,12 @@ mod tests {
                 digest,
                 json!({ "outcome": "committed", "result": { "occurrenceId": occurrence } })
                     .to_string(),
-                iso(Utc::now())
+                iso(UtcTime::now())
             ],
         )
         .unwrap();
         let RunNowExecution::Success { payload, replayed } =
-            execute_run_now(&conn, &runtime, body, Utc::now()).unwrap()
+            execute_run_now(&conn, &runtime, body, UtcTime::now()).unwrap()
         else {
             panic!("refused");
         };

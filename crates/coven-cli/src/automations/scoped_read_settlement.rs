@@ -34,8 +34,8 @@
 //! pattern and no entry name.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
@@ -102,7 +102,7 @@ pub(crate) fn record(
     attempt_id: &str,
     channel_id: &str,
     operations: &[Operation],
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     let closed: Vec<Closed> = operations.iter().map(Closed::of).collect();
     let text = serde_json::to_string(&closed).context("a scoped read close is JSON")?;

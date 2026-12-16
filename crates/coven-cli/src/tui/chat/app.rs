@@ -1,7 +1,8 @@
 //! Chat application state, behavior, and helpers. Owns `App` and all of its
 //! methods; provides `discover_agents` and the spinner-frame data.
 
-use crate::timestamp::Rfc3339;
+use super::workspace::ChatWorkspace;
+use crate::timestamp::UtcTime;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -211,6 +212,7 @@ pub(super) struct App {
     pub(super) input: String,
     pub(super) cursor_pos: usize,
     pub(super) scroll_offset: usize,
+    pub(super) last_bottom: usize,
     pub(super) agents: Vec<AgentInfo>,
     pub(super) active_agent: Option<usize>,
     project_label: String,
@@ -228,6 +230,8 @@ pub(super) struct App {
     /// time; `None` whenever we are not responding.
     pub(super) responding_since: Option<Instant>,
     pub(super) last_tick: Instant,
+    pub(super) browser: super::browser::Browser,
+    pub(super) workspace: super::workspace::Workspace,
     pub(super) active_session_id: Option<String>,
     pub(super) last_event_seq: Option<i64>,
     event_poll_backoff_until: Option<Instant>,
@@ -241,6 +245,7 @@ pub(super) struct App {
     pub(super) input_history: Vec<String>,
     pub(super) history_index: Option<usize>,
     pending_cast_confirmation: Option<CastPlan>,
+    pub(super) show_diagnostics: bool,
     streaming_mode: StreamingMode,
     pending_agent_buffer: Option<(String, String)>,
     agent_output_mode: AgentOutputMode,
@@ -314,9 +319,6 @@ pub(super) struct App {
     /// delegation events are emitted to `cave-coven-calls.json` whenever
     /// this chat dispatches a harness task to another familiar.
     familiar_id: Option<String>,
-    /// Coven call id of the currently-running delegation, if one was emitted.
-    /// Cleared when the associated session reaches a terminal event.
-    active_call_id: Option<String>,
 }
 
 /// Outcome of a Ctrl+C press routed through [`App::handle_interrupt`].
@@ -351,6 +353,14 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         summary: "Toggle the command palette",
     },
     SlashCommand {
+        name: "/browser",
+        summary: "Browse pages in this terminal (F2)",
+    },
+    SlashCommand {
+        name: "/diagnostics",
+        summary: "Toggle full Codex startup warnings",
+    },
+    SlashCommand {
         name: "/clear",
         summary: "Clear the transcript and start a fresh thread",
     },
@@ -373,6 +383,10 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/sessions",
         summary: "Open the daemon session overlay",
+    },
+    SlashCommand {
+        name: "/workspace",
+        summary: "Inspect a reply with footnotes (Ctrl+G)",
     },
     SlashCommand {
         name: "/attach",
@@ -458,6 +472,7 @@ impl App {
             input: String::new(),
             cursor_pos: 0,
             scroll_offset: 0,
+            last_bottom: 0,
             agents,
             active_agent,
             project_label: current_project_label(),
@@ -469,6 +484,11 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
+            browser: super::browser::Browser::for_home(
+                coven_home.as_deref(),
+                project_root.as_deref(),
+            ),
+            workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
             event_poll_backoff_until: None,
@@ -482,6 +502,7 @@ impl App {
             input_history: Vec::new(),
             history_index: None,
             pending_cast_confirmation: None,
+            show_diagnostics: false,
             streaming_mode,
             pending_agent_buffer: None,
             agent_output_mode: AgentOutputMode::Unknown,
@@ -501,7 +522,6 @@ impl App {
             stream_tool_names: HashMap::new(),
             pty_line_buffers: HashMap::new(),
             familiar_id: None,
-            active_call_id: None,
             client,
         };
 
@@ -840,6 +860,13 @@ impl App {
         }
         self.messages.clear();
         self.scroll_offset = 0;
+        self.last_bottom = 0;
+        self.workspace = Default::default();
+        self.browser.save_positions();
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -862,6 +889,12 @@ impl App {
     /// the head of an in-flight line still streaming into that transcript
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
+        self.workspace = Default::default();
+        self.browser.save_positions();
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -877,6 +910,7 @@ impl App {
     /// call multiple times — `kill_all_stream_sessions` is idempotent on
     /// an empty map.
     pub(super) fn shutdown(&mut self) {
+        self.browser.save_positions();
         self.kill_all_stream_sessions();
     }
 
@@ -929,6 +963,26 @@ impl App {
         let arg = parts.get(1).map(|s| s.trim()).unwrap_or("");
 
         match cmd.as_str() {
+            "/browser" => {
+                self.browser.open = true;
+                if arg == "review" {
+                    self.review_session();
+                } else if arg == "reply" {
+                    self.import_page();
+                } else if !arg.is_empty() {
+                    self.browser.project_input(arg);
+                }
+                SlashCommandResult::Handled
+            }
+            "/diagnostics" => {
+                self.show_diagnostics = !self.show_diagnostics;
+                self.push_system_message(if self.show_diagnostics {
+                    "Showing full Codex startup warnings."
+                } else {
+                    "Showing compact Codex startup warnings."
+                });
+                SlashCommandResult::Handled
+            }
             "/help" | "/h" => {
                 self.toggle_help();
                 SlashCommandResult::Handled
@@ -954,6 +1008,10 @@ impl App {
             "/session" | "/sessions" => {
                 self.refresh_sessions();
                 self.show_session_overlay = !self.show_session_overlay;
+                SlashCommandResult::Handled
+            }
+            "/workspace" => {
+                self.workspace.toggle();
                 SlashCommandResult::Handled
             }
             "/attach" => {
@@ -1088,22 +1146,9 @@ impl App {
                         ));
                     }
                     // Emit a delegation event when this chat is running as a familiar.
-                    if let (Some(home), Some(caller_id)) =
-                        (self.coven_home.as_deref(), self.familiar_id.as_deref())
-                    {
+                    if let Some(caller_id) = self.familiar_id.as_deref() {
                         let callee_id = explicit_callee_id.as_deref().unwrap_or("unknown");
-                        match crate::coven_calls::emit_running(
-                            home,
-                            caller_id,
-                            callee_id,
-                            prompt,
-                            Some(&session.id),
-                        ) {
-                            Ok(call_id) => self.active_call_id = Some(call_id),
-                            Err(_err) => {
-                                // Non-fatal: delegation event failures must never block the chat.
-                            }
-                        }
+                        self.record_delegation(caller_id, callee_id, prompt, &session.id);
                     }
                 }
             }
@@ -1362,6 +1407,17 @@ impl App {
         // daemon session.
         if harness::harness_supports_stream_mode(harness) {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
+                if self.active_session_id.as_ref() != Some(&stream_id) {
+                    self.workspace = Default::default();
+                    self.browser.save_positions();
+                    self.browser = super::browser::Browser::for_home(
+                        self.coven_home.as_deref(),
+                        self.project_root.as_deref(),
+                    );
+                    if let Ok(session) = self.client.get_session(&stream_id) {
+                        self.workspace.bind(&session);
+                    }
+                }
                 self.active_session_id = Some(stream_id.clone());
                 self.active_session_harness = Some(harness.to_string());
                 self.chat_owns_active_session = true;
@@ -1399,6 +1455,8 @@ impl App {
         let result = result.and_then(|request| self.client.launch_session(request));
         match result {
             Ok(session) => {
+                self.browser.reset_review();
+                self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = true;
@@ -1593,6 +1651,8 @@ impl App {
     pub(super) fn attach_session(&mut self, session_id: &str) {
         match self.resolve_session_reference(session_id) {
             Ok(session) => {
+                self.browser.reset_review();
+                self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = false;
@@ -1625,6 +1685,7 @@ impl App {
     fn archive_session(&mut self, session_id: &str) {
         match self.client.archive_session(session_id) {
             Ok(()) => {
+                self.browser.reset_review();
                 self.remove_session_from_list(session_id);
                 self.push_system_message(&format!("Archived session {session_id}."));
             }
@@ -1636,6 +1697,8 @@ impl App {
         match self.client.summon_session(session_id) {
             Ok(session) => {
                 self.push_system_message(&format!("Summoned session {session_id}."));
+                self.browser.reset_review();
+                self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 // Summon attaches to an externally-spawned (or
@@ -1661,6 +1724,7 @@ impl App {
     fn sacrifice_session(&mut self, session_id: &str) {
         match self.client.sacrifice_session(session_id) {
             Ok(()) => {
+                self.browser.reset_review();
                 self.remove_session_from_list(session_id);
                 if self.active_session_id.as_deref() == Some(session_id) {
                     self.active_session_id = None;
@@ -1686,6 +1750,55 @@ impl App {
     fn remove_session_from_list(&mut self, session_id: &str) {
         self.sessions.retain(|session| session.id != session_id);
         self.rebuild_session_overlay_entries();
+    }
+
+    fn import_page(&mut self) {
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, MessageRole::User | MessageRole::Agent));
+        let reply = last
+            .filter(|m| !self.is_responding && matches!(m.role, MessageRole::Agent))
+            .map(|m| {
+                if m.sender.eq_ignore_ascii_case("codex") {
+                    super::render::compact_codex_startup(&m.content)
+                } else {
+                    std::borrow::Cow::Borrowed(m.content.as_str())
+                }
+            });
+        self.browser.import_reply(reply.as_deref());
+    }
+
+    pub(super) fn review_session(&mut self) {
+        let timeline = &self.workspace.timeline;
+        let id = self
+            .active_session_id
+            .as_deref()
+            .or_else(|| timeline.session());
+        let target = timeline
+            .selected()
+            .filter(|t| Some(t.scope.session.as_str()) == id)
+            .cloned();
+        self.browser.open_session(id, target);
+    }
+
+    pub(super) fn browse(&mut self, event: crossterm::event::Event) {
+        if matches!(event,crossterm::event::Event::Key(k) if k.code==crossterm::event::KeyCode::F(3) && k.kind==crossterm::event::KeyEventKind::Press)
+        {
+            self.review_session();
+            return;
+        }
+
+        self.browser.event(event);
+        if self.browser.import {
+            self.import_page();
+        }
+        if self.browser.refresh {
+            self.browser.refresh_sessions();
+        } else if self.browser.needs_session() {
+            self.review_session();
+        }
     }
 
     pub(super) fn refresh_sessions(&mut self) {
@@ -1843,6 +1956,10 @@ impl App {
                 if self.active_session_id.as_deref() != Some(session_id.as_str()) {
                     return changed;
                 }
+                if event.session_id != session_id {
+                    return self
+                        .record_event_poll_failure(anyhow::anyhow!("Session scope changed"));
+                }
                 self.last_event_seq = Some(event.seq);
                 self.push_event_message(&event);
                 changed = true;
@@ -1864,6 +1981,7 @@ impl App {
     }
 
     fn record_event_poll_failure(&mut self, error: anyhow::Error) -> bool {
+        self.workspace.invalidate();
         let message = error.to_string();
         if is_api_mismatch_error(&message) {
             self.event_poll_paused_for_api_mismatch = true;
@@ -2409,6 +2527,29 @@ impl App {
         }
     }
 
+    fn record_delegation(&self, caller: &str, callee: &str, prompt: &str, session_id: &str) {
+        let Some(home) = self.coven_home.as_deref() else {
+            return;
+        };
+        if crate::coven_calls::emit_running(home, caller, callee, prompt, Some(session_id)).is_ok()
+        {
+            // The session may have ended before its call was recorded.
+            self.settle_delegation_session(session_id);
+        }
+    }
+
+    fn settle_delegation_session(&self, session_id: &str) {
+        let Some(home) = self.coven_home.as_deref() else {
+            return;
+        };
+        if !crate::coven_calls::calls_path(home).exists() {
+            return;
+        }
+        if let Ok(conn) = store::open_store(&home.join(crate::STORE_FILE_NAME)) {
+            crate::coven_calls::settle_session_or_warn(home, &conn, session_id, None);
+        }
+    }
+
     fn push_event_message(&mut self, event: &store::EventRecord) {
         // Drop events from sessions we've decided to hide (today: failed
         // sessions whose stale-id we already auto-recovered from). Clear
@@ -2424,9 +2565,20 @@ impl App {
             }
             return;
         }
+        let data = (event.kind == "output")
+            .then(|| event_payload_text(event, "data"))
+            .flatten();
+        self.browser.observe_session(&event.session_id, &event.kind);
+        self.workspace.timeline.observe(
+            &event.session_id,
+            &event.id,
+            event.seq,
+            &event.kind,
+            data.as_deref(),
+        );
         match event.kind.as_str() {
             "output" => {
-                if let Some(data) = event_payload_text(event, "data") {
+                if let Some(data) = data {
                     self.maybe_capture_codex_session_id(&data);
                     // Stale-id detection is scoped per-mode to avoid
                     // false-positive auto-retries on assistant text
@@ -2470,31 +2622,7 @@ impl App {
                     event_payload_text(event, "status").unwrap_or_else(|| "exited".to_string());
                 self.is_responding = false;
                 self.responding_since = None;
-                // Resolve the delegation call status from the session exit status.
-                if let (Some(call_id), Some(home)) =
-                    (self.active_call_id.take(), self.coven_home.as_deref())
-                {
-                    // The daemon's exit event writes `status` as
-                    // `"completed"` / `"failed"` (pty_runner wait results via
-                    // `record_exit_event`), so match that vocabulary exactly
-                    // (#467). Anything other than a clean completion counts
-                    // as failed.
-                    let call_status = if status == "completed" {
-                        crate::coven_calls::CovenCallStatus::Completed
-                    } else {
-                        crate::coven_calls::CovenCallStatus::Failed
-                    };
-                    let ended_at = chrono::Utc::now().millis_z();
-                    if let Err(_err) = crate::coven_calls::emit_terminal(
-                        home,
-                        &call_id,
-                        call_status,
-                        &ended_at,
-                        None,
-                    ) {
-                        // Non-fatal.
-                    }
-                }
+                self.settle_delegation_session(&event.session_id);
                 if self.active_session_id.as_deref() == Some(event.session_id.as_str()) {
                     self.active_session_id = None;
                     self.active_session_harness = None;
@@ -2516,21 +2644,7 @@ impl App {
                 // and must fail open instead of disappearing.
                 self.flush_pty_candidate_on_kill(&event.session_id);
                 self.flush_pending_agent_buffer();
-                // Delegation call was cancelled by a kill event.
-                if let (Some(call_id), Some(home)) =
-                    (self.active_call_id.take(), self.coven_home.as_deref())
-                {
-                    let ended_at = chrono::Utc::now().millis_z();
-                    if let Err(_err) = crate::coven_calls::emit_terminal(
-                        home,
-                        &call_id,
-                        crate::coven_calls::CovenCallStatus::Cancelled,
-                        &ended_at,
-                        None,
-                    ) {
-                        // Non-fatal.
-                    }
-                }
+                self.settle_delegation_session(&event.session_id);
                 if self.active_session_id.as_deref() == Some(event.session_id.as_str()) {
                     self.active_session_id = None;
                     self.active_session_harness = None;
@@ -2615,7 +2729,10 @@ impl App {
             return;
         }
 
-        let filename = format!("chat-{}.md", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let filename = format!(
+            "chat-{}.md",
+            jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+        );
         let path = export_dir.join(&filename);
 
         let mut content = String::from("# Coven Chat Export\n\n");
@@ -2644,7 +2761,7 @@ impl App {
     }
 
     pub(super) fn tick_timeout(&self) -> Option<Duration> {
-        if self.is_responding {
+        if self.is_responding || self.workspace.open || self.browser.busy() {
             return Some(CHAT_TICK_INTERVAL.saturating_sub(self.last_tick.elapsed()));
         }
 
@@ -2674,7 +2791,11 @@ impl App {
             self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
         }
         let session_changed = self.poll_session_events();
-        spinner_changed || session_changed
+        let page_changed = self.browser.poll();
+        self.workspace.poll(self.coven_home.as_deref())
+            || page_changed
+            || spinner_changed
+            || session_changed
     }
 
     pub(super) fn insert_char(&mut self, c: char) {
@@ -2923,7 +3044,7 @@ fn doctor_harness_inventory(
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 fn timestamp_now() -> String {
-    chrono::Local::now().format("%H:%M").to_string()
+    crate::timestamp::local_clock(UtcTime::now(), "%H:%M")
 }
 
 fn current_project_label() -> String {
@@ -2962,6 +3083,9 @@ fn is_chat_local_slash(input: &str) -> bool {
     matches!(
         command.as_str(),
         "/help"
+            | "/browser"
+            | "/diagnostics"
+            | "/workspace"
             | "/h"
             | "/commands"
             | "/palette"
@@ -3880,6 +4004,57 @@ mod tests {
     }
 
     #[test]
+    fn narrow_chat_tracks_the_reply_until_scrolled_up() {
+        let mut app = app_with_agents(vec![agent("codex", true)]);
+        app.messages.clear();
+        for i in 0..6 {
+            app.push_system_message(&format!("Attached to daemon session 12345678-1234-4321-9876-0123456789{i:02} (codex, completed)"));
+        }
+        render_app_plain(&mut app, 40, 15);
+        app.push_agent_message("Codex", "visible reply");
+        assert!(render_app_plain(&mut app, 40, 15).contains("visible reply"));
+        app.scroll_offset = 0;
+        app.push_system_message("later");
+        assert!(!render_app_plain(&mut app, 40, 15).contains("visible reply"));
+        app.scroll_to_bottom();
+        assert!(render_app_plain(&mut app, 40, 15).contains("later"));
+    }
+
+    #[test]
+    fn workspace_is_local_and_preserves_chat_state_after_exit() {
+        let client =
+            RecordingChatClient::with_session(test_session("one", "codex", "first", "completed"));
+        client.events.borrow_mut().extend([
+            output_event(1, "one", "codex\nhello"),
+            output_event(2, "one", "hello"),
+            terminal_event(3, "one", "exit"),
+        ]);
+        let (mut app, mirror) = app_with_client(client);
+        app.attach_session("one");
+        assert!(app.active_session_id.is_none());
+        app.insert_str("/workspace");
+        app.handle_input();
+        assert!(app.workspace.open);
+        assert!(mirror.launched.borrow().is_empty());
+        let selected = app.workspace.timeline.selected().unwrap();
+        assert_eq!(selected.event, "event-1");
+        assert_eq!(selected.receipt.as_deref(), Some("event-3"));
+        app.workspace.toggle();
+        app.insert_str("one\n雨");
+        app.move_cursor_left();
+        let before = (app.input.clone(), app.cursor_pos, app.scroll_offset);
+        app.workspace.toggle();
+        assert!(render_app_plain(&mut app, 80, 24).contains("Reply with footnotes"));
+        app.workspace.toggle();
+        assert_eq!(
+            (app.input.clone(), app.cursor_pos, app.scroll_offset),
+            before
+        );
+        app.start_new_conversation();
+        assert!(app.workspace.timeline.selected().is_none());
+    }
+
+    #[test]
     fn daemon_command_appends_inline_status_summary() {
         let client = RecordingChatClient::default();
         *client.daemon_status.borrow_mut() = ChatDaemonStatus::Stale { pid: 99 };
@@ -3901,6 +4076,16 @@ mod tests {
             !transcript.contains("Run `coven daemon status`"),
             "daemon status should render inline, not hand the user back to the shell:\n{transcript}"
         );
+    }
+
+    #[test]
+    fn browser_is_local_and_idle_without_io() {
+        let (mut app, _) = app_with_client(RecordingChatClient::default());
+        app.insert_str("/browser");
+        app.handle_input();
+        assert!(app.browser.open);
+        assert!(app.active_session_id.is_none());
+        assert!(app.tick_timeout().is_none());
     }
 
     #[test]
@@ -5161,97 +5346,117 @@ mod tests {
         );
     }
 
-    /// Regression for #467: the daemon's exit event writes `status` as
-    /// `"completed"` / `"failed"` (see `record_exit_event` in daemon.rs), so
-    /// the delegation-call resolution must key off that vocabulary. It used
-    /// to compare against `"0"` / `"success"`, which never match — every
-    /// cleanly-completed delegated call was recorded as failed.
     #[test]
-    fn completed_exit_resolves_delegation_call_as_completed() {
-        let coven_home = tempfile::tempdir().unwrap();
-        let call_id = crate::coven_calls::emit_running(
-            coven_home.path(),
-            "caller-familiar",
-            "callee-familiar",
-            "do the task",
-            None,
-        )
-        .expect("seed running call");
-
-        let client = RecordingChatClient::default();
-        let agents = vec![agent("codex", true), agent("claude", true)];
-        let mut app = App::new_with_state(
-            agents,
-            Some(0),
-            Box::new(client),
-            Some(coven_home.path().to_path_buf()),
-        );
-        app.active_call_id = Some(call_id.clone());
-
-        app.push_event_message(&EventRecord {
-            seq: 1,
-            id: "event-exit".to_string(),
-            session_id: "session-1".to_string(),
-            kind: "exit".to_string(),
-            payload_json: serde_json::json!({ "status": "completed" }).to_string(),
-            created_at: "2026-05-19T00:00:00Z".to_string(),
-        });
-
-        let calls = crate::coven_calls::load_calls(coven_home.path()).expect("load calls");
-        let record = calls
-            .iter()
-            .find(|call| call.id == call_id)
-            .expect("call record survives");
-        assert_eq!(
-            record.status, "completed",
-            "a status:\"completed\" exit event must resolve the delegation call as completed"
-        );
-        assert!(
-            record.ended_at.is_some(),
-            "terminal resolution must stamp ended_at"
-        );
+    fn delegation_terminal_events_settle_only_their_session_with_stored_result() {
+        for (kind, status, expected) in [
+            ("exit", "completed", "completed"),
+            ("exit", "failed", "failed"),
+            ("kill", "killed", "cancelled"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+            let session = test_session("session-1", "claude", "callee", status);
+            store::insert_session(&conn, &session).unwrap();
+            store::insert_session(
+                &conn,
+                &test_session("session-2", "claude", "other", "completed"),
+            )
+            .unwrap();
+            let output = serde_json::json!({
+                "type": "result", "subtype": "success", "result": "The answer."
+            })
+            .to_string()
+                + "\n";
+            store::insert_event_with_privacy(
+                &conn,
+                home.path(),
+                &output_event(1, "session-1", &output),
+            )
+            .unwrap();
+            for id in ["session-1", "session-2"] {
+                crate::coven_calls::emit_running(home.path(), "a", "b", "task", Some(id)).unwrap();
+            }
+            let mut app = App::new_with_state(
+                vec![agent("claude", true)],
+                Some(0),
+                Box::new(RecordingChatClient::default()),
+                Some(home.path().to_path_buf()),
+            );
+            app.push_event_message(&terminal_event(2, "session-1", kind));
+            let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+            assert_eq!(calls[0].status, expected, "{kind} / {status}");
+            assert_eq!(
+                calls[0].ended_at.as_deref(),
+                Some(session.updated_at.as_str())
+            );
+            assert_eq!(calls[0].artifact.as_deref(), Some("The answer."));
+            assert_eq!(calls[1].status, "running");
+        }
     }
 
     #[test]
-    fn failed_exit_resolves_delegation_call_as_failed() {
-        let coven_home = tempfile::tempdir().unwrap();
-        let call_id = crate::coven_calls::emit_running(
-            coven_home.path(),
-            "caller-familiar",
-            "callee-familiar",
-            "do the task",
-            None,
+    fn delegation_kill_event_does_not_close_a_live_session_call() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+        store::insert_session(
+            &conn,
+            &test_session("session-1", "claude", "callee", "running"),
         )
-        .expect("seed running call");
-
-        let client = RecordingChatClient::default();
-        let agents = vec![agent("codex", true), agent("claude", true)];
+        .unwrap();
+        crate::coven_calls::emit_running(home.path(), "a", "b", "task", Some("session-1")).unwrap();
         let mut app = App::new_with_state(
-            agents,
+            vec![agent("claude", true)],
             Some(0),
-            Box::new(client),
-            Some(coven_home.path().to_path_buf()),
+            Box::new(RecordingChatClient::default()),
+            Some(home.path().to_path_buf()),
         );
-        app.active_call_id = Some(call_id.clone());
-
-        app.push_event_message(&EventRecord {
-            seq: 1,
-            id: "event-exit".to_string(),
-            session_id: "session-1".to_string(),
-            kind: "exit".to_string(),
-            payload_json: serde_json::json!({ "status": "failed" }).to_string(),
-            created_at: "2026-05-19T00:00:00Z".to_string(),
-        });
-
-        let calls = crate::coven_calls::load_calls(coven_home.path()).expect("load calls");
-        let record = calls
-            .iter()
-            .find(|call| call.id == call_id)
-            .expect("call record survives");
+        app.push_event_message(&terminal_event(1, "session-1", "kill"));
         assert_eq!(
-            record.status, "failed",
-            "a status:\"failed\" exit event must resolve the delegation call as failed"
+            crate::coven_calls::load_calls(home.path()).unwrap()[0].status,
+            "running"
         );
+
+        store::update_session_status(&conn, "session-1", "killed", None, "2026-05-20T00:00:00Z")
+            .unwrap();
+        app.push_event_message(&terminal_event(2, "session-1", "exit"));
+        let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+        assert_eq!(calls[0].status, "cancelled");
+        assert_eq!(calls[0].ended_at.as_deref(), Some("2026-05-20T00:00:00Z"));
+    }
+
+    #[test]
+    fn delegation_recorded_after_session_exit_settles_immediately() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+        let session = test_session("session-1", "claude", "callee", "completed");
+        store::insert_session(&conn, &session).unwrap();
+        let output = serde_json::json!({
+            "type": "result", "subtype": "success", "result": "Already finished."
+        })
+        .to_string()
+            + "\n";
+        store::insert_event_with_privacy(
+            &conn,
+            home.path(),
+            &output_event(1, "session-1", &output),
+        )
+        .unwrap();
+        let app = App::new_with_state(
+            vec![agent("claude", true)],
+            Some(0),
+            Box::new(RecordingChatClient::default()),
+            Some(home.path().to_path_buf()),
+        );
+
+        app.record_delegation("a", "b", "task", "session-1");
+
+        let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+        assert_eq!(calls[0].status, "completed");
+        assert_eq!(
+            calls[0].ended_at.as_deref(),
+            Some(session.updated_at.as_str())
+        );
+        assert_eq!(calls[0].artifact.as_deref(), Some("Already finished."));
     }
 
     #[test]
@@ -7511,18 +7716,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
         let session = test_session("session-1", "codex", "Existing", "completed");
-        store::insert_session(&conn, &session)?;
-        conn.execute(
-            "INSERT INTO request_adoptions (
-                id, adoption_key, contract, operation, request_digest, session_id,
-                execution_binding_json, adopted_at
-             ) VALUES (
-                'retained-input', 'input-key', 'psyche.request_adoption.v1', 'input',
-                'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-                'session-1', '{}', '2026-05-19T00:00:00Z'
-             )",
-            [],
-        )?;
+        let session = crate::tui::chat::client::insert_retained_input(&conn, session)?;
         drop(conn);
 
         let mut app = App::new_with_state(

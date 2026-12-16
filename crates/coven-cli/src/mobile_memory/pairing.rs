@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::timestamp::UtcTime;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use qrcode::render::unicode::Dense1x2;
 use qrcode::QrCode;
 use sha2::{Digest, Sha256};
@@ -30,7 +30,7 @@ const PAIRING_OFFER_V2_DOMAIN: &[u8] = b"COVEN-PAIR-OFFER/2";
 pub struct PendingPairing {
     pub id: Uuid,
     pub nonce_hash: [u8; 32],
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
     pub transcript_hash: Option<[u8; 32]>,
     pub device: Option<PendingDevice>,
     pub host_confirmed: bool,
@@ -62,7 +62,7 @@ pub struct PendingAuthorizationKey {
 pub struct PairingInvitation {
     pub id: Uuid,
     pub nonce: [u8; 32],
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -70,7 +70,7 @@ pub struct PairingInvitation {
 pub struct EnrolledPairing {
     pub id: Uuid,
     pub phrase: [String; 6],
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,9 +179,9 @@ impl PairingManager {
     pub fn begin_pairing(
         &self,
         nonce: [u8; 32],
-        expires_at: DateTime<Utc>,
+        expires_at: UtcTime,
     ) -> Result<PairingInvitation, PairingError> {
-        self.insert_pairing(Uuid::new_v4(), nonce, expires_at, Some(Utc::now()))
+        self.insert_pairing(Uuid::new_v4(), nonce, expires_at, Some(UtcTime::now()))
     }
 
     #[cfg(test)]
@@ -189,7 +189,7 @@ impl PairingManager {
         &self,
         id: Uuid,
         nonce: [u8; 32],
-        expires_at: DateTime<Utc>,
+        expires_at: UtcTime,
     ) -> Result<PairingInvitation, PairingError> {
         self.insert_pairing(id, nonce, expires_at, None)
     }
@@ -198,8 +198,8 @@ impl PairingManager {
         &self,
         id: Uuid,
         nonce: [u8; 32],
-        expires_at: DateTime<Utc>,
-        prune_before_insert: Option<DateTime<Utc>>,
+        expires_at: UtcTime,
+        prune_before_insert: Option<UtcTime>,
     ) -> Result<PairingInvitation, PairingError> {
         let pairing = PendingPairing {
             id,
@@ -231,7 +231,7 @@ impl PairingManager {
 
     fn prune_expired<F>(
         pending: &mut HashMap<Uuid, PendingPairing>,
-        now: DateTime<Utc>,
+        now: UtcTime,
         mut retain_expired: F,
     ) where
         F: FnMut(&PendingPairing) -> bool,
@@ -248,7 +248,7 @@ impl PairingManager {
     /// own expiry as `PairingExpired` rather than `PairingConsumed`.
     fn lock_pending(
         &self,
-        now: DateTime<Utc>,
+        now: UtcTime,
         addressed: Uuid,
     ) -> Result<MutexGuard<'_, HashMap<Uuid, PendingPairing>>, PairingError> {
         let mut pending =
@@ -263,7 +263,7 @@ impl PairingManager {
         nonce: [u8; 32],
         request: MobilePairingRequest,
         host_fingerprint: [u8; 32],
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<EnrolledPairing, PairingError> {
         let mut pending = self.lock_pending(now, pairing_id)?;
         let pairing = pending
@@ -324,7 +324,7 @@ impl PairingManager {
         nonce: [u8; 32],
         request: MobilePairingRequest,
         host_fingerprint: [u8; 32],
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<EnrolledPairing, PairingError> {
         let nonce_hash: [u8; 32] = Sha256::digest(nonce).into();
         let pairing_id = {
@@ -346,7 +346,7 @@ impl PairingManager {
         &self,
         pairing_id: Uuid,
         phrase: &[String],
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<PairingProgress, PairingError> {
         self.confirm(pairing_id, phrase, now, true)
     }
@@ -355,16 +355,12 @@ impl PairingManager {
         &self,
         pairing_id: Uuid,
         phrase: &[String],
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<PairingProgress, PairingError> {
         self.confirm(pairing_id, phrase, now, false)
     }
 
-    pub fn status(
-        &self,
-        pairing_id: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<PairingStatus, PairingError> {
+    pub fn status(&self, pairing_id: Uuid, now: UtcTime) -> Result<PairingStatus, PairingError> {
         let mut pending = self.lock_pending(now, pairing_id)?;
         let pairing = pending
             .get_mut(&pairing_id)
@@ -387,7 +383,7 @@ impl PairingManager {
     pub fn phrase(
         &self,
         pairing_id: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<Option<[String; 6]>, PairingError> {
         Ok(self.status(pairing_id, now)?.phrase)
     }
@@ -395,7 +391,7 @@ impl PairingManager {
     pub fn cancel(
         &self,
         pairing_id: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<PairingCancellation, PairingError> {
         let mut pending = self.lock_pending(now, pairing_id)?;
         let Some(pairing) = pending.get_mut(&pairing_id) else {
@@ -442,7 +438,7 @@ impl PairingManager {
         &self,
         pairing_id: Uuid,
         phrase: &[String],
-        now: DateTime<Utc>,
+        now: UtcTime,
         host: bool,
     ) -> Result<PairingProgress, PairingError> {
         let mut pending = self.lock_pending(now, pairing_id)?;
@@ -697,7 +693,7 @@ struct PairingOfferV2 {
     host_fingerprint: [u8; 32],
     pairing_id: Uuid,
     nonce: [u8; 32],
-    expires_at: DateTime<Utc>,
+    expires_at: UtcTime,
 }
 
 impl PairingOfferV2 {
@@ -862,7 +858,7 @@ fn validate_pairing_endpoint(endpoint: &str) -> Result<Url, PairingError> {
 
 pub fn render_pairing_invitation(
     pairing_url: &str,
-    expires_at: DateTime<Utc>,
+    expires_at: UtcTime,
 ) -> Result<String, PairingError> {
     let qr = QrCode::new(pairing_url.as_bytes())
         .map_err(|_| PairingError::InvalidRequest)?
@@ -881,9 +877,9 @@ impl PairingManager {
         host_fingerprint: [u8; 32],
     ) -> anyhow::Result<(Uuid, [String; 6])> {
         use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-        let now = Utc::now();
+        let now = UtcTime::now();
         let nonce: [u8; 32] = rand::random();
-        let invitation = self.begin_pairing(nonce, now + chrono::Duration::minutes(5))?;
+        let invitation = self.begin_pairing(nonce, now + jiff::SignedDuration::from_mins(5))?;
         let possession = SigningKey::from_slice(&[0x62; 32])?;
         let authorization = SigningKey::from_slice(&[0x63; 32])?;
         let public = possession.verifying_key().to_sec1_point(false);
@@ -941,7 +937,7 @@ impl PairingManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
     use p256::elliptic_curve::sec1::ToSec1Point;
@@ -965,7 +961,7 @@ mod tests {
         _temp: tempfile::TempDir,
         manager: PairingManager,
         pairing_id: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
         pairing_nonce: [u8; 32],
         request: MobilePairingRequest,
     }
@@ -976,10 +972,14 @@ mod tests {
             let registry = Arc::new(DeviceRegistry::load(temp.path()).unwrap());
             let manager = PairingManager::new(registry);
             let pairing_id = Uuid::from_u128(1);
-            let now = DateTime::from_timestamp(1_785_326_400, 0).unwrap();
+            let now = UtcTime::from_timestamp(1_785_326_400, 0).unwrap();
             let pairing_nonce = random::<[u8; 32]>();
             manager
-                .begin_pairing_with_id(pairing_id, pairing_nonce, now + Duration::minutes(5))
+                .begin_pairing_with_id(
+                    pairing_id,
+                    pairing_nonce,
+                    now + SignedDuration::from_mins(5),
+                )
                 .unwrap();
             let signing_key = p256::SecretKey::from_slice(&[1; 32]).unwrap();
             let public_key = signing_key.public_key().to_sec1_point(false);
@@ -1028,7 +1028,7 @@ mod tests {
                     host_fingerprint: [3; 32],
                     pairing_id: self.pairing_id,
                     nonce: self.pairing_nonce,
-                    expires_at: self.now + Duration::minutes(5),
+                    expires_at: self.now + SignedDuration::from_mins(5),
                 },
                 device_public_key,
             );
@@ -1063,7 +1063,7 @@ mod tests {
                 nonce,
                 self.request.clone(),
                 [3; 32],
-                self.now + Duration::minutes(6),
+                self.now + SignedDuration::from_mins(6),
             )
         }
 
@@ -1344,14 +1344,20 @@ mod tests {
         let harness = PairingHarness::new();
         let status = harness
             .manager
-            .status(harness.pairing_id, harness.now + Duration::minutes(6))
+            .status(
+                harness.pairing_id,
+                harness.now + SignedDuration::from_mins(6),
+            )
             .unwrap();
         assert_eq!(status.state, PairingLifecycleState::Expired);
         assert!(status.phrase.is_none());
         assert_eq!(
             harness
                 .manager
-                .cancel(harness.pairing_id, harness.now + Duration::minutes(6),)
+                .cancel(
+                    harness.pairing_id,
+                    harness.now + SignedDuration::from_mins(6),
+                )
                 .unwrap(),
             PairingCancellation::Expired
         );
@@ -1421,12 +1427,20 @@ mod tests {
     #[test]
     fn pairing_nonce_is_consumed_on_first_enrollment_attempt() {
         let harness = PairingHarness::new();
+
+        let mut wrong_nonce = harness.pairing_nonce;
+        wrong_nonce[0] ^= 0x01;
+
         assert_eq!(
-            harness.enroll_with_nonce([9; 32]).unwrap_err(),
+            harness.enroll_with_nonce(wrong_nonce).unwrap_err(),
             PairingError::PairingPhraseMismatch
         );
+
+        let mut second_attempt_nonce = harness.pairing_nonce;
+        second_attempt_nonce[0] ^= 0x01;
+
         assert_eq!(
-            harness.enroll_with_nonce([7; 32]).unwrap_err(),
+            harness.enroll_with_nonce(second_attempt_nonce).unwrap_err(),
             PairingError::PairingConsumed
         );
     }
@@ -1549,7 +1563,7 @@ mod tests {
                 .confirm_device(
                     harness.pairing_id,
                     &pending.phrase,
-                    harness.now + Duration::minutes(6),
+                    harness.now + SignedDuration::from_mins(6),
                 )
                 .unwrap_err(),
             PairingError::PairingExpired
@@ -1563,7 +1577,7 @@ mod tests {
         let registry = Arc::new(DeviceRegistry::load(temp.path()).unwrap());
         let manager = PairingManager::new(registry);
         let pairing_id = Uuid::from_u128(1);
-        let expired_now = Utc::now() - Duration::minutes(6);
+        let expired_now = UtcTime::now() - SignedDuration::from_mins(6);
         let pairing_nonce = [7; 32];
         let signing_key = p256::SecretKey::from_slice(&[1; 32]).unwrap();
         let public_key = signing_key.public_key().to_sec1_point(false);
@@ -1583,7 +1597,7 @@ mod tests {
             .begin_pairing_with_id(
                 pairing_id,
                 pairing_nonce,
-                expired_now + Duration::minutes(5),
+                expired_now + SignedDuration::from_mins(5),
             )
             .unwrap();
         let enrolled = manager
@@ -1607,7 +1621,10 @@ mod tests {
         assert_eq!(manager.pending.lock().unwrap().len(), 1);
 
         let next = manager
-            .begin_pairing([9; 32], Utc::now() + Duration::minutes(5))
+            .begin_pairing(
+                random::<[u8; 32]>(),
+                UtcTime::now() + SignedDuration::from_mins(5),
+            )
             .unwrap();
 
         assert_eq!(manager.pending.lock().unwrap().len(), 1);
@@ -1625,14 +1642,18 @@ mod tests {
             assert_complete(harness.confirm_device(&pending.phrase), false);
 
             let live_id = Uuid::from_u128(2);
-            let live_nonce = [11; 32];
+            let live_nonce = random::<[u8; 32]>();
             harness
                 .manager
-                .begin_pairing_with_id(live_id, live_nonce, harness.now + Duration::minutes(30))
+                .begin_pairing_with_id(
+                    live_id,
+                    live_nonce,
+                    harness.now + SignedDuration::from_mins(30),
+                )
                 .unwrap();
             assert_eq!(harness.manager.pending.lock().unwrap().len(), 2);
 
-            let after_first_expiry = harness.now + Duration::minutes(6);
+            let after_first_expiry = harness.now + SignedDuration::from_mins(6);
             match prune_via {
                 "phrase" => assert_eq!(
                     harness.manager.phrase(live_id, after_first_expiry).unwrap(),
@@ -1714,7 +1735,7 @@ mod tests {
 
     #[test]
     fn pairing_offer_binds_security_relevant_fields() {
-        let expires_at = DateTime::from_timestamp(1_785_326_700, 0).unwrap();
+        let expires_at = UtcTime::from_timestamp(1_785_326_700, 0).unwrap();
         let baseline = PairingOfferV2 {
             host_fingerprint: [3; 32],
             pairing_id: Uuid::from_u128(1),
@@ -1733,7 +1754,7 @@ mod tests {
         changed.nonce = [8; 32];
         assert_ne!(baseline_hash, changed.hash());
         let mut changed = baseline;
-        changed.expires_at += Duration::seconds(1);
+        changed.expires_at += SignedDuration::from_secs(1);
         assert_ne!(baseline_hash, changed.hash());
     }
 
@@ -1753,7 +1774,7 @@ mod tests {
             host_fingerprint,
             pairing_id: Uuid::parse_str(vector["pairingId"].as_str().unwrap()).unwrap(),
             nonce,
-            expires_at: DateTime::from_timestamp(vector["expiresAtUnix"].as_i64().unwrap(), 0)
+            expires_at: UtcTime::from_timestamp(vector["expiresAtUnix"].as_i64().unwrap(), 0)
                 .unwrap(),
         };
         assert_eq!(
@@ -1790,7 +1811,7 @@ mod tests {
 
     #[test]
     fn terminal_pairing_output_prints_a_v2_offer_once() {
-        let expires_at = DateTime::from_timestamp(1_785_326_700, 0).unwrap();
+        let expires_at = UtcTime::from_timestamp(1_785_326_700, 0).unwrap();
         let invitation = PairingInvitation {
             id: Uuid::from_u128(1),
             nonce: [7; 32],
@@ -1828,7 +1849,7 @@ mod tests {
         let invitation = PairingInvitation {
             id: Uuid::from_u128(1),
             nonce: [7; 32],
-            expires_at: DateTime::from_timestamp(1_785_326_700, 0).unwrap(),
+            expires_at: UtcTime::from_timestamp(1_785_326_700, 0).unwrap(),
         };
         for endpoint in [
             "http://192.0.2.1:7443",
@@ -1864,19 +1885,21 @@ mod initial_enrollment_uncertainty_tests {
             }
             Ok(())
         }));
-        let first = manager.confirm_host(id, &phrase, Utc::now());
+        let first = manager.confirm_host(id, &phrase, UtcTime::now());
         set_write_observer(Box::new(|_, _| Ok(())));
         assert_eq!(first.unwrap_err(), PairingError::CommitUncertain);
         assert_eq!(
-            manager.confirm_host(id, &phrase, Utc::now()).unwrap_err(),
+            manager
+                .confirm_host(id, &phrase, UtcTime::now())
+                .unwrap_err(),
             PairingError::CommitUncertain
         );
         assert_eq!(
-            manager.cancel(id, Utc::now()).unwrap_err(),
+            manager.cancel(id, UtcTime::now()).unwrap_err(),
             PairingError::CommitUncertain
         );
         assert_eq!(
-            manager.status(id, Utc::now()).unwrap().state,
+            manager.status(id, UtcTime::now()).unwrap().state,
             PairingLifecycleState::Unavailable
         );
         let fresh = DeviceRegistry::load(home.path()).unwrap();

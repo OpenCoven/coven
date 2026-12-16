@@ -4,12 +4,13 @@
 //! conformance suites, certify Coven, or provide a production signer or trust
 //! root.
 
+use crate::timestamp::UtcTime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{DateTime, Duration, Utc};
+use jiff::SignedDuration as Duration;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
 use serde::ser::Serializer;
@@ -20,7 +21,7 @@ use super::types::{deserialize_non_null_option, DigestValue, Sha256Digest};
 
 const MAX_PROFILE_RESULTS: usize = 7;
 const MAX_SUITES_PER_PROFILE: usize = 128;
-const MAX_TRUST_POLICY_AGE: Duration = Duration::days(30);
+const MAX_TRUST_POLICY_AGE: Duration = jiff::SignedDuration::from_hours(30 * 24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConformanceResultError {
@@ -250,7 +251,7 @@ fn matches_timestamp(value: &str) -> bool {
         && bytes.iter().enumerate().all(|(index, byte)| {
             matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 23) || byte.is_ascii_digit()
         })
-        && DateTime::parse_from_rfc3339(value).is_ok()
+        && crate::timestamp::parse_rfc3339(value).is_ok()
 }
 
 fn matches_signature(value: &str) -> bool {
@@ -272,9 +273,8 @@ validated_text!(ConformanceTimestamp, matches_timestamp);
 validated_text!(ConformanceSignature, matches_signature);
 
 impl ConformanceTimestamp {
-    fn as_datetime(&self) -> Result<DateTime<Utc>, ConformanceResultError> {
-        DateTime::parse_from_rfc3339(self.as_str())
-            .map(|value| value.with_timezone(&Utc))
+    fn as_datetime(&self) -> Result<UtcTime, ConformanceResultError> {
+        crate::timestamp::parse_rfc3339(self.as_str())
             .map_err(|_| ConformanceResultError::SchemaInvalid)
     }
 }
@@ -759,7 +759,7 @@ impl ConformanceTrustPolicy {
         I: IntoIterator<Item = ConformanceProfileRequirement>,
         E: IntoIterator<Item = ConformanceEnvironment>,
     {
-        if max_evidence_age <= Duration::zero() || max_evidence_age > MAX_TRUST_POLICY_AGE {
+        if max_evidence_age <= Duration::ZERO || max_evidence_age > MAX_TRUST_POLICY_AGE {
             return Err(ConformanceResultError::TrustPolicyInvalid);
         }
         let mut required = BTreeMap::new();
@@ -860,7 +860,7 @@ impl VerifiedConformanceResult {
 pub fn verify_conformance_result(
     bytes: &[u8],
     expected: &ExpectedArtifactBinding,
-    now: DateTime<Utc>,
+    now: UtcTime,
     trust_policy: &ConformanceTrustPolicy,
 ) -> Result<VerifiedConformanceResult, ConformanceResultError> {
     let result: ConformanceResult =
@@ -1119,7 +1119,7 @@ fn derive_overall_status(
 
 fn verify_release_timing(
     statement: &ConformanceResultStatement,
-    now: DateTime<Utc>,
+    now: UtcTime,
     max_age: Duration,
 ) -> Result<(), ConformanceResultError> {
     let observed_at = statement.observed_at.as_datetime()?;

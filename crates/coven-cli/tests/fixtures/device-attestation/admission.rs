@@ -29,7 +29,7 @@ fn require(fixture: &Fixture, minimum: DeviceAttestation) -> String {
         policy: policy.clone(),
         nonce: [70 + head.revision as u8; 32],
         issued_at: fixture.now,
-        expires_at: fixture.now + chrono::Duration::seconds(60),
+        expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
     let action = store.replace_action(&proposal).unwrap();
     store

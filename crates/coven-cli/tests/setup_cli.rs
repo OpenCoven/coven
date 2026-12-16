@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 
+#[path = "../src/child_descriptors.rs"]
+mod child_descriptors;
 #[path = "../src/setup/mod.rs"]
 mod setup;
 
@@ -32,6 +34,7 @@ trait SerializedSpawn {
     fn output_serialized(&mut self) -> io::Result<std::process::Output>;
     /// `status()` with its default (inherited stdio), spawned under the lock
     /// and waited on outside it.
+    #[cfg(unix)]
     fn status_serialized(&mut self) -> io::Result<std::process::ExitStatus>;
 }
 
@@ -48,6 +51,7 @@ impl SerializedSpawn for Command {
             .wait_with_output()
     }
 
+    #[cfg(unix)]
     fn status_serialized(&mut self) -> io::Result<std::process::ExitStatus> {
         self.spawn_serialized()?.wait()
     }
@@ -137,6 +141,29 @@ fn compile_setup_provider_probe(root: &Path) -> Result<PathBuf> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(executable)
+}
+
+// Compile outside the production probe deadline, once per test binary. Each
+// private copy keeps the real canonical filename, banner and observations.
+#[cfg(unix)]
+fn install_report_provider(executable: &Path, banner: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::OnceLock;
+
+    static PROBE: OnceLock<Result<Vec<u8>>> = OnceLock::new();
+    let bytes = PROBE
+        .get_or_init(|| {
+            let temp = test_tempdir()?;
+            Ok(fs::read(compile_setup_provider_probe(temp.path())?)?)
+        })
+        .as_ref()
+        .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+
+    // Keep the writable executable descriptor out of concurrent forks (#1730).
+    setup::process::launch_serialized(|| fs::write(executable, bytes))?;
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+    fs::write(executable.with_file_name("version-banner"), banner)?;
+    Ok(())
 }
 
 fn parse_provider(value: &str) -> Result<ProviderId> {
@@ -1609,34 +1636,18 @@ fn provider_matrix_helper() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn verify_ephemeral_state_reaches_provider_then_is_removed() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = test_tempdir()?;
     let fake_codex = temp.path().join("codex");
     let observation_path = temp.path().join("verification-state.txt");
     let version_observation_path = temp.path().join("version-state.txt");
-    let args_path = temp.path().join("verification-args.txt");
+    let args_path = temp.path().join("verification-args");
     let report_path = temp.path().join("verification-report.json");
     let stdout_path = temp.path().join("verification.stdout");
     let stderr_path = temp.path().join("verification.stderr");
-    write_script(
+    install_report_provider(
         &fake_codex,
-        concat!(
-            "#!/bin/sh\n",
-            "if [ \"$1\" = \"--version\" ]; then\n",
-            "  printf '%s\\n%s\\n' \"$PWD\" \"$COVEN_HOME\" > \"$COVEN_SETUP_VERSION_STATE_PATH\"\n",
-            "  printf 'Authenticated alice123 account 123.456.789 sk-proj-123 version 1.2.3\\n'\n",
-            "  exit 0\n",
-            "fi\n",
-            "printf '%s\\n%s\\n' \"$PWD\" \"$COVEN_HOME\" > \"$COVEN_SETUP_STATE_PATH\"\n",
-            "printf '%s\\n' \"$@\" > \"$COVEN_SETUP_ARGS_PATH\"\n",
-            "printf 'provider-stdout:oauth token private-path=%s\\n' \"$COVEN_SETUP_STATE_PATH\"\n",
-            "printf 'provider-stderr:account model bearer=%s\\n' \"$COVEN_SETUP_STATE_PATH\" >&2\n",
-        ),
+        "Authenticated alice123 account 123.456.789 sk-proj-123 version 1.2.3",
     )?;
-    let mut permissions = fs::metadata(&fake_codex)?.permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&fake_codex, permissions)?;
 
     let status = Command::new(std::env::current_exe()?)
         .args([
@@ -1647,9 +1658,6 @@ fn verify_ephemeral_state_reaches_provider_then_is_removed() -> Result<()> {
         ])
         .env("COVEN_SETUP_VERIFY_HELPER", "1")
         .env("COVEN_SETUP_VERIFY_EXECUTABLE", &fake_codex)
-        .env("COVEN_SETUP_STATE_PATH", &observation_path)
-        .env("COVEN_SETUP_VERSION_STATE_PATH", &version_observation_path)
-        .env("COVEN_SETUP_ARGS_PATH", &args_path)
         .env("COVEN_SETUP_REPORT_PATH", &report_path)
         .stdin(Stdio::null())
         .stdout(fs::File::create(&stdout_path)?)
@@ -1726,32 +1734,13 @@ fn verify_ephemeral_state_reaches_provider_then_is_removed() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn version_probe_reaps_detached_provider_descendants() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = test_tempdir()?;
     let fake_codex = temp.path().join("codex");
     let pid_path = temp.path().join("version-descendant.pid");
     let report_path = temp.path().join("report.json");
-    write_script(
-        &fake_codex,
-        concat!(
-            "#!/usr/bin/env python3\n",
-            "import os, sys, time\n",
-            "if sys.argv[1:] == ['--version']:\n",
-            "    child = os.fork()\n",
-            "    if child == 0:\n",
-            "        os.close(1)\n",
-            "        os.close(2)\n",
-            "        time.sleep(30)\n",
-            "        os._exit(0)\n",
-            "    path = os.path.join(os.path.dirname(__file__), 'version-descendant.pid')\n",
-            "    with open(path, 'w') as output:\n",
-            "        output.write(str(child))\n",
-            "    print('1.2.3', flush=True)\n",
-            "    os._exit(0)\n",
-        ),
-    )?;
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755))?;
+    install_report_provider(&fake_codex, "1.2.3")?;
+    // The empty pid file requests a child that outlives the version probe.
+    fs::write(&pid_path, "")?;
     let providers = [codex::descriptor()];
     let discovery = FixedDiscovery(Some(ResolvedExecutable {
         path: fake_codex,
@@ -1785,7 +1774,7 @@ fn version_probe_reaps_detached_provider_descendants() -> Result<()> {
 #[cfg(unix)]
 #[test]
 fn canonical_provider_launchers_produce_reports_with_trusted_provider_versions() -> Result<()> {
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     for (provider, canonical_name, banner, expected_version) in [
         (
@@ -1813,13 +1802,7 @@ fn canonical_provider_launchers_produce_reports_with_trusted_provider_versions()
         fs::create_dir_all(&bin)?;
         fs::create_dir_all(&package)?;
         let executable = package.join(canonical_name);
-        write_script(
-            &executable,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  cat <<'BANNER'\n{banner}\nBANNER\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"${{0%/*}}/verification-args\"\n"
-            ),
-        )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+        install_report_provider(&executable, banner)?;
         symlink(&executable, bin.join(&provider.executable))?;
         let discovery =
             SystemExecutableDiscovery::from_path(Some(std::env::join_paths([bin])?), None);
@@ -1870,25 +1853,11 @@ fn canonical_provider_launchers_produce_reports_with_trusted_provider_versions()
 #[cfg(unix)]
 #[test]
 fn version_probe_rejects_contextual_account_identifier() -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = test_tempdir()?;
     let fake_codex = temp.path().join("codex");
     let report_path = temp.path().join("report.json");
     let version_marker = temp.path().join("version-ran");
-    write_script(
-        &fake_codex,
-        concat!(
-            "#!/bin/sh\n",
-            "if [ \"$1\" = \"--version\" ]; then\n",
-            "  printf 'probed\\n' > \"${0%/*}/version-ran\"\n",
-            "  printf 'Authenticated account 123.456.789\\n'\n",
-            "else\n",
-            "  printf 'ran\\n' > \"${0%/*}/verification-ran\"\n",
-            "fi\n",
-        ),
-    )?;
-    fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755))?;
+    install_report_provider(&fake_codex, "Authenticated account 123.456.789")?;
     let providers = [codex::descriptor()];
     let discovery = FixedDiscovery(Some(ResolvedExecutable {
         path: fake_codex,
@@ -1920,7 +1889,7 @@ fn version_probe_rejects_contextual_account_identifier() -> Result<()> {
         "privacy refusal must exercise the hostile version output, not an earlier timeout"
     );
     assert!(
-        !temp.path().join("verification-ran").exists(),
+        !temp.path().join("verification-args").exists(),
         "unusable report metadata must be refused before a potentially billable turn"
     );
     Ok(())
@@ -2821,12 +2790,6 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
         )?;
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755))?;
 
-        let pair = native_pty_system().openpty(PtySize {
-            rows: 24,
-            cols: 160,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
         let mut command = CommandBuilder::new(coven_bin());
         command.args(["setup", selector, "--verify"]);
         command.cwd(temp.path());
@@ -2834,7 +2797,18 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
         command.env("COVEN_HOME", temp.path().join("coven-home"));
         command.env("HOME", temp.path());
         command.env("TERM", "xterm-256color");
-        let mut child = pair.slave.spawn_command(command)?;
+        // The pair is open before it is close-on-exec, so opening it and
+        // spawning into it share the lock every other launch here takes.
+        let (pair, mut child) = setup::process::launch_serialized(|| -> Result<_> {
+            let pair = native_pty_system().openpty(PtySize {
+                rows: 24,
+                cols: 160,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+            let child = pair.slave.spawn_command(command)?;
+            Ok((pair, child))
+        })?;
         drop(pair.slave);
 
         let transcript = Arc::new(Mutex::new(String::new()));
@@ -2894,5 +2868,34 @@ fn login_owns_the_terminal_so_an_interactive_provider_can_change_modes_and_read(
             transcript.lock().expect("transcript lock")
         );
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn version_probe_refuses_to_run_when_descriptor_cleanup_fails() -> Result<()> {
+    use child_descriptors::{SweepFault, SWEEP_FAULT};
+    use std::os::fd::AsRawFd;
+
+    let held = tempfile::tempfile()?;
+    let request = LaunchRequest {
+        executable: "/bin/echo".into(),
+        args: vec!["claude 1.2.3".into()],
+        current_dir: None,
+        env_overrides: Vec::new(),
+    };
+    let probe =
+        || setup::process::probe_version(&request, ProviderId::Claude, Duration::from_secs(2));
+    let previous = SWEEP_FAULT.with(|cell| {
+        cell.replace(SweepFault {
+            #[cfg(target_os = "linux")]
+            close_range_unavailable: true,
+            mark_fails: Some(held.as_raw_fd()),
+        })
+    });
+    let result = probe();
+    SWEEP_FAULT.with(|cell| cell.set(previous));
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+    assert_eq!(probe()?.as_deref(), Some("1.2.3"));
     Ok(())
 }

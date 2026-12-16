@@ -1,11 +1,12 @@
 //! Bounded, daemon-owned persistence for high-volume live-session events.
 //!
 //! PTY drains must never open a SQLite connection for every raw read.  This
-//! module owns one connection on one worker thread, accepts a byte-bounded
-//! stream of events, and commits short batches.  Terminal events reserve space
+//! module owns an event writer and an ordered settlement worker, accepts a
+//! byte-bounded stream of events, and commits short batches. Terminal events reserve space
 //! and wait for a commit acknowledgement, so an accepted output chunk cannot
 //! be overtaken by a following exit event.
 
+use crate::timestamp::UtcTime;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -32,6 +33,7 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(12);
 const MAX_DEFERRED_BYTES: usize = 64 * 1024;
 const SQLITE_LOCK_COMMIT_ATTEMPTS: usize = 4;
 const SQLITE_LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
+const MAX_PENDING_SETTLEMENTS: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,6 +57,24 @@ pub struct EventWriterHealth {
 #[derive(Clone)]
 pub struct EventWriter {
     shared: Arc<Shared>,
+    _lifecycle: Arc<WriterLifecycle>,
+}
+
+struct WriterLifecycle {
+    shared: Arc<Shared>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Drop for WriterLifecycle {
+    fn drop(&mut self) {
+        let mut queue = lock_queue(&self.shared);
+        queue.shutdown = true;
+        self.shared.available.notify_all();
+        drop(queue);
+        if let Some(worker) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 struct Shared {
@@ -63,6 +83,29 @@ struct Shared {
     capacity_bytes: usize,
     output_capacity_bytes: usize,
     health: Mutex<EventWriterHealth>,
+    settlements: Arc<SettlementCapacity>,
+}
+
+struct SettlementCapacity {
+    pending: Mutex<usize>,
+    available: Condvar,
+}
+
+struct SettlementPermit(Arc<SettlementCapacity>);
+
+fn settlement_capacity() -> Arc<SettlementCapacity> {
+    Arc::new(SettlementCapacity {
+        pending: Mutex::new(0),
+        available: Condvar::new(),
+    })
+}
+
+impl Drop for SettlementPermit {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        *pending -= 1;
+        self.0.available.notify_one();
+    }
 }
 
 struct Queue {
@@ -70,6 +113,7 @@ struct Queue {
     queued_events: usize,
     queued_bytes: usize,
     failed: Option<String>,
+    shutdown: bool,
     truncations: HashMap<String, OutputTruncation>,
     closing_sessions: HashSet<String>,
     deferred: HashMap<String, Deferral>,
@@ -172,6 +216,8 @@ enum PendingEvent {
     Exit {
         session_id: String,
         result: PtyRunResult,
+        _settlement_permit: SettlementPermit,
+        settlement_completion: mpsc::SyncSender<()>,
         /// Why the session failed, when the launcher knows (#1268). Bounded
         /// by the launcher; absent from the payload when `None`.
         error: Option<String>,
@@ -202,6 +248,17 @@ impl EventWriter {
         capacity_bytes: usize,
         setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_workers(coven_home, capacity_bytes, setup, |home, conn, session| {
+            crate::coven_calls::settle_session_or_warn(home, conn, session, None);
+        })
+    }
+
+    fn start_with_workers(
+        coven_home: PathBuf,
+        capacity_bytes: usize,
+        setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        settle: impl FnMut(&std::path::Path, &Connection, &str) + Send + 'static,
+    ) -> Result<Self> {
         anyhow::ensure!(
             capacity_bytes > RESERVED_CRITICAL_BYTES,
             "event writer capacity must reserve room for critical events"
@@ -212,6 +269,7 @@ impl EventWriter {
                 queued_events: 0,
                 queued_bytes: 0,
                 failed: None,
+                shutdown: false,
                 truncations: HashMap::new(),
                 closing_sessions: HashSet::new(),
                 deferred: HashMap::new(),
@@ -231,18 +289,26 @@ impl EventWriter {
                 committed_events: 0,
                 last_error: None,
             }),
+            settlements: settlement_capacity(),
         });
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_shared = Arc::clone(&shared);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("coven-event-writer".to_string())
-            .spawn(move || run_worker(worker_shared, coven_home, ready_tx, setup))
+            .spawn(move || run_worker(worker_shared, coven_home, ready_tx, setup, settle))
             .context("failed to spawn Coven event writer")?;
+        let lifecycle = Arc::new(WriterLifecycle {
+            shared: Arc::clone(&shared),
+            worker: Mutex::new(Some(worker)),
+        });
         match ready_rx
             .recv()
             .context("event writer stopped before opening its store connection")?
         {
-            Ok(()) => Ok(Self { shared }),
+            Ok(()) => Ok(Self {
+                shared,
+                _lifecycle: lifecycle,
+            }),
             Err(message) => Err(anyhow!(message)),
         }
     }
@@ -350,16 +416,34 @@ impl EventWriter {
         result: PtyRunResult,
         error: Option<String>,
     ) -> Result<()> {
+        let capacity = &self.shared.settlements;
+        let mut pending = capacity.pending.lock().unwrap_or_else(|e| e.into_inner());
+        while *pending >= MAX_PENDING_SETTLEMENTS {
+            pending = capacity
+                .available
+                .wait(pending)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *pending += 1;
+        drop(pending);
+        let (settlement_completion, settlement_done) = mpsc::sync_channel(1);
         let bytes = EVENT_OVERHEAD_BYTES.saturating_add(error.as_ref().map_or(0, String::len));
         self.enqueue_critical(
             PendingEvent::Exit {
                 session_id: session_id.to_string(),
                 result,
+                _settlement_permit: SettlementPermit(Arc::clone(capacity)),
+                settlement_completion,
                 error,
                 created_at: crate::api::current_timestamp(),
             },
             bytes,
-        )
+        )?;
+        // Settlement is best effort, but preserve the exit caller's existing
+        // guarantee that the attempt has finished before it resumes. The
+        // session boundary was already released after the event commit.
+        let _ = settlement_done.recv();
+        Ok(())
     }
 
     pub fn health(&self) -> EventWriterHealth {
@@ -664,6 +748,7 @@ fn run_worker(
     coven_home: PathBuf,
     ready: mpsc::SyncSender<std::result::Result<(), String>>,
     setup: impl FnOnce(&Connection) -> Result<()>,
+    settle: impl FnMut(&std::path::Path, &Connection, &str) + Send + 'static,
 ) {
     let path = coven_home.join(STORE_FILE_NAME);
     let mut conn = match store::open_initialized_store(&path) {
@@ -681,14 +766,57 @@ fn run_worker(
         let _ = ready.send(Err(message));
         return;
     }
+    let settlement_conn = match store::open_initialized_store(&path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            let message = format!("failed to open settlement worker: {error:#}");
+            let _ = fail_writer(&shared, message.clone());
+            let _ = ready.send(Err(message));
+            return;
+        }
+    };
+    let (settlement_tx, settlement_rx) = mpsc::channel::<QueuedEvent>();
+    let settlement_home = coven_home.clone();
+    let settlement_worker = match thread::Builder::new()
+        .name("coven-call-settlement".to_string())
+        .spawn(move || {
+            let mut settle = settle;
+            for item in settlement_rx {
+                if let PendingEvent::Exit {
+                    session_id,
+                    settlement_completion,
+                    ..
+                } = &item.event
+                {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        settle(&settlement_home, &settlement_conn, session_id);
+                    }))
+                    .is_err()
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stderr(), "[coven-calls] warn: settlement worker panicked for session {session_id}");
+                    }
+                    let _ = settlement_completion.send(());
+                }
+            }
+        }) {
+        Ok(worker) => worker,
+        Err(error) => {
+            let message = format!("failed to spawn settlement worker: {error}");
+            let _ = fail_writer(&shared, message.clone());
+            let _ = ready.send(Err(message));
+            return;
+        }
+    };
     let mut health = lock_health(&shared);
     health.connection_opens = 1;
     drop(health);
     let _ = ready.send(Ok(()));
 
     loop {
-        let batch = take_batch(&shared);
-        let bytes: usize = batch.iter().map(|item| item.bytes).sum();
+        let Some(batch) = take_batch(&shared) else {
+            break;
+        };
         let result = retry_transient_sqlite_lock(
             || commit_batch(&mut conn, &coven_home, &batch),
             SQLITE_LOCK_COMMIT_ATTEMPTS,
@@ -696,12 +824,26 @@ fn run_worker(
         );
         match result {
             Ok(committed) => {
-                release_capacity(&shared, batch.len(), bytes);
                 let mut health = lock_health(&shared);
                 health.transactions += 1;
                 health.committed_events += committed as u64;
                 drop(health);
-                complete(&batch, Ok(()));
+                // Settlement has its own admission limit; it cannot consume
+                // event capacity or delay an event acknowledgement.
+                for item in batch {
+                    release_capacity(&shared, 1, item.bytes);
+                    complete(std::slice::from_ref(&item), Ok(()));
+                    if matches!(item.event, PendingEvent::Exit { .. }) {
+                        if let Err(error) = settlement_tx.send(item) {
+                            use std::io::Write;
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "[coven-calls] warn: settlement worker stopped"
+                            );
+                            drop(error);
+                        }
+                    }
+                }
             }
             Err(error) => {
                 let classification = if is_sqlite_full(&error) {
@@ -719,10 +861,12 @@ fn run_worker(
                     &pending,
                     Err("event writer stopped after a commit failure".to_string()),
                 );
-                return;
+                break;
             }
         }
     }
+    drop(settlement_tx);
+    let _ = settlement_worker.join();
 }
 
 fn retry_transient_sqlite_lock<T>(
@@ -761,13 +905,16 @@ fn is_sqlite_full(error: &anyhow::Error) -> bool {
     })
 }
 
-fn take_batch(shared: &Arc<Shared>) -> Vec<QueuedEvent> {
+fn take_batch(shared: &Arc<Shared>) -> Option<Vec<QueuedEvent>> {
     let mut queue = lock_queue(shared);
-    while queue.items.is_empty() {
+    while queue.items.is_empty() && !queue.shutdown {
         queue = shared
             .available
             .wait(queue)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    if queue.items.is_empty() {
+        return None;
     }
     let mut batch = vec![queue.items.pop_front().expect("queue was checked")];
     let deadline = Instant::now() + COALESCE_WINDOW;
@@ -788,7 +935,7 @@ fn take_batch(shared: &Arc<Shared>) -> Vec<QueuedEvent> {
             break;
         }
     }
-    batch
+    Some(batch)
 }
 
 fn commit_batch(
@@ -844,6 +991,7 @@ fn commit_batch(
                 result,
                 error,
                 created_at,
+                ..
             } => {
                 flush_output(&transaction, coven_home, &mut output, &mut committed)?;
                 record_exit(
@@ -1001,8 +1149,8 @@ fn record_exit(
                 "failed" => TerminalOutcome::Failed,
                 _ => TerminalOutcome::Ambiguous,
             };
-            let observed_at = chrono::DateTime::parse_from_rfc3339(created_at)
-                .map_or_else(|_| chrono::Utc::now(), |at| at.with_timezone(&chrono::Utc));
+            let observed_at =
+                crate::timestamp::parse_rfc3339(created_at).unwrap_or_else(|_| UtcTime::now());
             crate::automations::terminal_observer::record(
                 conn,
                 session_id,
@@ -1248,6 +1396,7 @@ mod tests {
                 queued_events: 2,
                 queued_bytes: EVENT_OVERHEAD_BYTES * 2,
                 failed: None,
+                shutdown: false,
                 truncations: HashMap::new(),
                 closing_sessions: HashSet::new(),
                 deferred: HashMap::new(),
@@ -1267,6 +1416,7 @@ mod tests {
                 committed_events: 0,
                 last_error: None,
             }),
+            settlements: settlement_capacity(),
         });
 
         release_capacity(&shared, 1, EVENT_OVERHEAD_BYTES);
@@ -1284,6 +1434,7 @@ mod tests {
                 queued_events: 0,
                 queued_bytes: 0,
                 failed: None,
+                shutdown: false,
                 truncations: HashMap::new(),
                 closing_sessions: HashSet::new(),
                 deferred: HashMap::new(),
@@ -1303,9 +1454,14 @@ mod tests {
                 committed_events: 0,
                 last_error: None,
             }),
+            settlements: settlement_capacity(),
         });
         let writer = EventWriter {
             shared: Arc::clone(&shared),
+            _lifecycle: Arc::new(WriterLifecycle {
+                shared: Arc::clone(&shared),
+                worker: Mutex::new(None),
+            }),
         };
 
         assert!(writer.enqueue_output(
@@ -1346,6 +1502,7 @@ mod tests {
                 queued_events: 1,
                 queued_bytes: blocked_bytes,
                 failed: None,
+                shutdown: false,
                 truncations: HashMap::from([(
                     "s-1".to_string(),
                     OutputTruncation {
@@ -1372,9 +1529,14 @@ mod tests {
                 committed_events: 0,
                 last_error: None,
             }),
+            settlements: settlement_capacity(),
         });
         let writer = EventWriter {
             shared: Arc::clone(&shared),
+            _lifecycle: Arc::new(WriterLifecycle {
+                shared: Arc::clone(&shared),
+                worker: Mutex::new(None),
+            }),
         };
         let critical_writer = writer.clone();
         let critical = thread::spawn(move || {
@@ -1468,6 +1630,278 @@ mod tests {
         complete(&queued, Ok(()));
         critical.join().expect("critical producer panicked")?;
         assert!(!lock_queue(&shared).closing_sessions.contains("s-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_exit_closes_the_sessions_coven_call_with_its_final_reply() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let call_id =
+            crate::coven_calls::emit_running(home.path(), "nova", "sage", "Research", Some("s-1"))?;
+        let writer = EventWriter::start(home.path().to_path_buf())?;
+        let reply = json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "Found it." }] },
+        });
+        assert!(writer.record_output("s-1", format!("{reply}\n"))?);
+
+        writer.record_exit(
+            "s-1",
+            PtyRunResult {
+                status: "completed",
+                exit_code: Some(0),
+            },
+        )?;
+
+        drop(writer);
+        let call = crate::coven_calls::load_calls(home.path())?
+            .into_iter()
+            .find(|call| call.id == call_id)
+            .expect("call is in the ledger");
+        let ended = store::get_session(&conn, "s-1")?
+            .expect("session")
+            .updated_at;
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.ended_at.as_deref(), Some(ended.as_str()));
+        assert_eq!(call.artifact.as_deref(), Some("Found it."));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_exit_closes_the_sessions_coven_call_as_failed() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let call_id =
+            crate::coven_calls::emit_running(home.path(), "nova", "sage", "Research", Some("s-1"))?;
+        let writer = EventWriter::start(home.path().to_path_buf())?;
+
+        writer.record_exit(
+            "s-1",
+            PtyRunResult {
+                status: "failed",
+                exit_code: Some(2),
+            },
+        )?;
+
+        drop(writer);
+        let call = crate::coven_calls::load_calls(home.path())?
+            .into_iter()
+            .find(|call| call.id == call_id)
+            .expect("call is in the ledger");
+        assert_eq!(call.status, "failed");
+        assert!(call.ended_at.is_some());
+        assert_eq!(call.artifact, None);
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_settlement_does_not_block_events_and_exits_settle_in_order() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        for id in ["s-1", "s-2", "s-3"] {
+            store::insert_session(&conn, &session(id))?;
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = EventWriter::start_with_workers(
+            home.path().to_path_buf(),
+            RESERVED_CRITICAL_BYTES + 1024,
+            |_| Ok(()),
+            move |home, conn, id| {
+                entered_tx.send(id.to_string()).unwrap();
+                if id == "s-1" {
+                    let _ = release_rx.recv();
+                }
+                crate::coven_calls::settle_session_or_warn(home, conn, id, None);
+            },
+        )?;
+        let first = writer.clone();
+        let (first_tx, first_rx) = mpsc::channel();
+        let first_exit = thread::spawn(move || {
+            let _ = first_tx.send(first.record_exit(
+                "s-1",
+                PtyRunResult {
+                    status: "completed",
+                    exit_code: Some(0),
+                },
+            ));
+        });
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(15))?, "s-1");
+
+        let second = writer.clone();
+        let second_exit = thread::spawn(move || {
+            second.record_exit(
+                "s-2",
+                PtyRunResult {
+                    status: "completed",
+                    exit_code: Some(0),
+                },
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let second_committed = loop {
+            if store::get_session(&conn, "s-2")?.is_some_and(|s| s.status == "completed") {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let other = writer.clone();
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let progress = thread::spawn(move || {
+            let result = (|| -> Result<bool> {
+                other.record("s-1", "input", json!({"data": "independent"}))?;
+                other.record("s-3", "kill", json!({}))?;
+                other.record_output("s-3", "live output".to_string())
+            })();
+            let _ = progress_tx.send(result);
+        });
+        // A hang guard, not a latency contract: settlement is held until we
+        // release it below, so event progress must not depend on that release.
+        let progress_result = progress_rx.recv_timeout(Duration::from_secs(15));
+        let first_pending = first_rx.try_recv().is_err();
+        let second_not_settling = entered_rx.try_recv().is_err();
+        release_tx.send(())?;
+        progress.join().expect("event producer panicked");
+        first_exit.join().expect("first exit producer panicked");
+        second_exit.join().expect("second exit producer panicked")?;
+        assert!(second_committed, "second exit was not committed");
+        assert!(
+            progress_result??,
+            "pending settlements must not consume output capacity"
+        );
+        assert!(first_pending, "exit returned before its settlement attempt");
+        first_rx.recv_timeout(Duration::from_secs(15))??;
+        assert!(second_not_settling);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(15))?, "s-2");
+        drop(writer);
+        assert_eq!(store::list_events(&conn, "s-3")?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn last_writer_drop_drains_accepted_events() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let writer = EventWriter::start(home.path().to_path_buf())?;
+        let clone = writer.clone();
+        drop(writer);
+        assert!(clone.record_output("s-1", "last output".to_string())?);
+        drop(clone);
+        let events = store::list_events(&conn, "s-1")?;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "output");
+        Ok(())
+    }
+
+    #[test]
+    fn saturated_settlements_do_not_reserve_event_capacity_or_boundaries() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        for id in ["s-1", "s-2"] {
+            store::insert_session(&conn, &session(id))?;
+        }
+        let writer = EventWriter::start_with_capacity(
+            home.path().to_path_buf(),
+            RESERVED_CRITICAL_BYTES + 1024,
+        )?;
+        let capacity = Arc::clone(&writer.shared.settlements);
+        *capacity.pending.lock().unwrap() = MAX_PENDING_SETTLEMENTS;
+        let permits: Vec<_> = (0..MAX_PENDING_SETTLEMENTS)
+            .map(|_| SettlementPermit(Arc::clone(&capacity)))
+            .collect();
+        let exiting = writer.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let exit = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            exiting.record_exit(
+                "s-1",
+                PtyRunResult {
+                    status: "completed",
+                    exit_code: Some(0),
+                },
+            )
+        });
+        started_rx.recv_timeout(Duration::from_secs(15))?;
+        let other = writer.clone();
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let progress = thread::spawn(move || {
+            let result = (|| -> Result<bool> {
+                other.record("s-1", "input", json!({}))?;
+                other.record("s-2", "kill", json!({}))?;
+                other.record_output("s-2", "output".to_string())
+            })();
+            let _ = progress_tx.send(result);
+        });
+        // A hang guard: the exit cannot acquire a permit until after this wait.
+        let result = progress_rx.recv_timeout(Duration::from_secs(15));
+        drop(permits);
+        progress.join().expect("event producer panicked");
+        exit.join().expect("exit producer panicked")?;
+        assert!(result??, "settlement saturation must not reject output");
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_waits_for_settlement_and_survives_settlement_panic() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        for id in ["s-1", "s-2"] {
+            store::insert_session(&conn, &session(id))?;
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = EventWriter::start_with_workers(
+            home.path().to_path_buf(),
+            DEFAULT_CAPACITY_BYTES,
+            |_| Ok(()),
+            move |_, _, id| {
+                entered_tx.send(id.to_string()).unwrap();
+                if id == "s-1" {
+                    let _ = release_rx.recv();
+                    panic!("injected settlement failure");
+                }
+            },
+        )?;
+        let queue_exit = |id: &str| -> Result<()> {
+            let capacity = Arc::clone(&writer.shared.settlements);
+            *capacity.pending.lock().unwrap() += 1;
+            let (settlement_completion, _) = mpsc::sync_channel(1);
+            writer.enqueue_critical(
+                PendingEvent::Exit {
+                    session_id: id.to_string(),
+                    result: PtyRunResult {
+                        status: "completed",
+                        exit_code: Some(0),
+                    },
+                    _settlement_permit: SettlementPermit(capacity),
+                    settlement_completion,
+                    error: None,
+                    created_at: crate::api::current_timestamp(),
+                },
+                EVENT_OVERHEAD_BYTES,
+            )
+        };
+        queue_exit("s-1")?;
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(15))?, "s-1");
+        queue_exit("s-2")?;
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            drop(writer);
+            let _ = done_tx.send(());
+        });
+        let early_shutdown = done_rx.try_recv().is_ok();
+        release_tx.send(())?;
+        shutdown.join().expect("shutdown panicked");
+        assert!(!early_shutdown);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(15))?, "s-2");
+        done_rx.recv_timeout(Duration::from_secs(15))?;
         Ok(())
     }
 
@@ -2198,6 +2632,7 @@ mod tests {
                 queued_events: 1,
                 queued_bytes: EVENT_OVERHEAD_BYTES,
                 failed: None,
+                shutdown: false,
                 truncations: HashMap::new(),
                 closing_sessions: HashSet::new(),
                 deferred: HashMap::new(),
@@ -2217,6 +2652,7 @@ mod tests {
                 committed_events: 0,
                 last_error: None,
             }),
+            settlements: settlement_capacity(),
         });
         let (completion, receiver) = mpsc::sync_channel(1);
         lock_queue(&shared).items.push_back(QueuedEvent {

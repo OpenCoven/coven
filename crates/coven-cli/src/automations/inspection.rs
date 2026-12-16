@@ -1,6 +1,6 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +89,7 @@ const OCCURRENCE_RUN_INSPECTION_LIMIT: usize = 20;
 pub fn list_occurrences(
     conn: &Connection,
     view: OccurrenceView,
-    now: DateTime<Utc>,
+    now: UtcTime,
     limit: usize,
     automation_id: Option<&str>,
 ) -> Result<Vec<OccurrenceRecord>> {

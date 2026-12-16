@@ -17,6 +17,7 @@
 // Exit codes (surfaced by main.rs): 0 ok · 3 refused · 1 error.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -24,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -386,7 +386,7 @@ impl Layout {
 // ── Small helpers ────────────────────────────────────────────────────────────
 
 fn now() -> String {
-    Utc::now().millis_z()
+    UtcTime::now().millis_z()
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
@@ -997,12 +997,8 @@ pub fn begin(ws: &Path, track: &str, from_run_json: bool, ack_unreviewed: bool) 
             json!({ "noise_hash": noise.eval_set_hash, "current_hash": set.hash }),
         );
     }
-    let age_days = DateTime::parse_from_rfc3339(&noise.measured_at)
-        .map(|dt| {
-            Utc::now()
-                .signed_duration_since(dt.with_timezone(&Utc))
-                .num_days()
-        })
+    let age_days = crate::timestamp::parse_rfc3339(&noise.measured_at)
+        .map(|dt| UtcTime::now().signed_duration_since(dt).as_secs() / 86_400)
         .unwrap_or(i64::MAX);
     if age_days > set.config.noise_max_age_days {
         return refuse(
@@ -1568,7 +1564,7 @@ fn finish_decision(l: &Layout, ctx: &IterationContext, pending: &Finalization) -
     let decision_path = dir.join(DECISION_FILE);
     let trace_path = l.ws.join(TRACES_DIR).join(format!(
         "{}-{}-{}.md",
-        DateTime::parse_from_rfc3339(&d.decided_at)?.format("%Y-%m-%d"),
+        crate::timestamp::local_wire_date(&d.decided_at)?,
         l.track,
         d.iteration
     ));
@@ -2153,18 +2149,20 @@ mod tests {
 
     #[test]
     fn split_is_deterministic_and_roughly_proportional() {
-        let a = is_test_case("salt", "case-001", 30);
-        let b = is_test_case("salt", "case-001", 30);
+        let test_salt = Uuid::new_v4().to_string();
+        let a = is_test_case(&test_salt, "case-001", 30);
+        let b = is_test_case(&test_salt, "case-001", 30);
         assert_eq!(a, b);
         let n = (0..1000)
-            .filter(|i| is_test_case("salt", &format!("id-{i}"), 30))
+            .filter(|i| is_test_case(&test_salt, &format!("id-{i}"), 30))
             .count();
         assert!(
             (200..=400).contains(&n),
             "30% of 1000 should be ~300, got {n}"
         );
-        assert!(is_test_case("s", "x", 100));
-        assert!(!is_test_case("s", "x", 0));
+        let dynamic_salt = Uuid::new_v4().to_string();
+        assert!(is_test_case(&dynamic_salt, "x", 100));
+        assert!(!is_test_case(&dynamic_salt, "x", 0));
     }
 
     // ── noise ──

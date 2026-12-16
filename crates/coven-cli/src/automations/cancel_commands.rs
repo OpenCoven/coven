@@ -20,7 +20,7 @@
 //! instead. Anything already settled refuses.
 
 use crate::timestamp::Rfc3339;
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -162,7 +162,7 @@ pub fn execute_occurrence_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancelExecution::Rejected(error));
@@ -176,7 +176,7 @@ pub(crate) fn execute_mission_occurrence_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     execute(conn, runtime, Target::Occurrence, body, now, None)
 }
@@ -188,8 +188,8 @@ pub(crate) fn execute_occurrence_cancel_at_stop_fence(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: DateTime<Utc>,
+    now: UtcTime,
+    stop_fence_at: UtcTime,
 ) -> Result<CancelExecution, String> {
     execute(
         conn,
@@ -201,16 +201,82 @@ pub(crate) fn execute_occurrence_cancel_at_stop_fence(
     )
 }
 
+#[cfg(test)]
 pub fn execute_attempt_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancelExecution::Rejected(error));
     }
     execute(conn, runtime, Target::Attempt, body, now, None)
+}
+
+/// Flat and enveloped commands preserve the transport authority for an exact Psyche stop.
+pub(crate) fn execute_attempt_cancel_with_authority(
+    conn: &Connection,
+    runtime: &dyn SessionRuntime,
+    body: Value,
+    now: UtcTime,
+    authority: super::owner_grants::CommandAuthority,
+) -> Result<CancelExecution, String> {
+    let Some(attempt) = body["attemptId"].as_str() else {
+        return execute(conn, runtime, Target::Attempt, body, now, None);
+    };
+    if super::psyche_bridge::stop::packet_for_attempt(conn, attempt)
+        .map_err(|_| "Psyche attempt lookup unavailable".to_owned())?
+        .is_none()
+    {
+        return execute(conn, runtime, Target::Attempt, body, now, None);
+    }
+    if authority != super::owner_grants::CommandAuthority::OwnerLocal {
+        return Ok(CancelExecution::Rejected(typed_error(
+            ErrorCode::AuthorityRequired,
+            "Owner-local authority is required for a Psyche attempt stop.".to_owned(),
+        )));
+    }
+    let request = match parse(Target::Attempt, &body) {
+        Ok(request) => request,
+        Err(err) => return Ok(CancelExecution::Rejected(err)),
+    };
+    let digest = sha256_hex(&canonicalize(&body).map_err(|e| e.to_string())?);
+    let result = crate::store::durable_transaction(conn, || {
+        use super::psyche_bridge::stop;
+        let packet = stop::packet_for_attempt(conn, &request.target_id)?
+            .ok_or_else(|| anyhow::anyhow!("original attempt unavailable"))?;
+        if let Some(prior) = adopted(conn, Target::Attempt, &request.adoption_key, &digest)
+            .map_err(anyhow::Error::msg)?
+        {
+            return match prior {
+                Adopted::PsycheStop(attempt) if packet["invocation"]["attemptId"] == attempt => {
+                    stop::reply(conn, &packet, &request.adoption_key)
+                }
+                Adopted::Answered(answer) => Ok(answer),
+                Adopted::Delegated(_) | Adopted::PsycheStop(_) => Ok(CancelExecution::Rejected(replay_mismatch())),
+            };
+        }
+
+        let answer = stop::request(conn, &packet, &request.adoption_key, now)?;
+        let stored = match &answer {
+            CancelExecution::Rejected(err) if err.code() != ErrorCode::CancelPending => {
+                json!({"outcome":"rejected","error":err})
+            }
+            _ => json!({"outcome":"committed","result":{"psycheStopRequest":true,"attemptId":request.target_id}}),
+        };
+        conn.execute(
+            "INSERT INTO automation_command_adoptions
+             (adoption_key,command,automation_id,request_digest,outcome,revision,response_json,adopted_at)
+             VALUES(?1,'attempt.cancel.v1',?2,?3,?4,NULL,?5,?6)",
+            params![request.adoption_key, packet["invocation"]["automationId"].as_str(), digest,
+                stored["outcome"].as_str(), stored.to_string(), iso(now)],
+        )?;
+        Ok(answer)
+    }).map_err(|_| "Durable Psyche attempt stop unavailable.".to_owned())?;
+    crate::store::durable_barrier(conn)
+        .map_err(|_| "Psyche attempt stop durability unconfirmed.".to_owned())?;
+    Ok(result)
 }
 
 /// `attempt.cancel.v1` with any delegated stop fenced at `stop_fence_at`, as
@@ -219,8 +285,8 @@ pub(crate) fn execute_attempt_cancel_at_stop_fence(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: DateTime<Utc>,
+    now: UtcTime,
+    stop_fence_at: UtcTime,
 ) -> Result<CancelExecution, String> {
     execute(
         conn,
@@ -238,7 +304,7 @@ pub fn execute_run_cancel_envelope(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancelExecution::Rejected(error));
@@ -251,8 +317,8 @@ fn execute(
     runtime: &dyn SessionRuntime,
     target: Target,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
 ) -> Result<CancelExecution, String> {
     let canonical = canonicalize(&body)
         .map_err(|error| format!("failed to canonicalize cancel request: {error:#}"))?;
@@ -292,6 +358,12 @@ fn execute(
                 );
             }
             Some(Adopted::Answered(answer)) => return Ok(answer),
+            Some(Adopted::PsycheStop(_)) => {
+                return Ok(CancelExecution::Rejected(typed_error(
+                    ErrorCode::CancelPending,
+                    "Original Psyche stop evidence unavailable.".to_owned(),
+                )))
+            }
             None => {}
         }
     }
@@ -373,8 +445,8 @@ fn delegate(
     target: Target,
     body: &Value,
     run_cancel: &Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
     replayed: bool,
 ) -> Result<CancelExecution, String> {
     // The run owns its intended session ID before the runtime publishes the
@@ -461,6 +533,7 @@ fn delegate(
 }
 
 enum Adopted {
+    PsycheStop(String),
     Delegated(Value),
     Answered(CancelExecution),
 }
@@ -511,6 +584,12 @@ fn adopted(
     let response: Value = serde_json::from_str(&response_json)
         .map_err(|error| format!("stored cancel response is invalid: {error}"))?;
     Ok(Some(match response["outcome"].as_str() {
+        Some("committed") if response["result"]["psycheStopRequest"] == true => {
+            let attempt = response["result"]["attemptId"]
+                .as_str()
+                .ok_or("missing retained stop target")?;
+            Adopted::PsycheStop(attempt.to_owned())
+        }
         Some("committed") => match response["result"].get("runCancellation") {
             Some(run_cancel) => Adopted::Delegated(run_cancel.clone()),
             None => Adopted::Answered(CancelExecution::Success {
@@ -607,7 +686,7 @@ fn plan_in(
     conn: &Connection,
     target: Target,
     request: &CancelRequest,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<Plan, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
     // The occurrence, its running run, and that run's latest attempt.
@@ -758,7 +837,7 @@ fn plan_in(
                     )
                     .map_err(|error| format!("failed to read cancellation deadline: {error}"))?;
                 let expired = timeout_at
-                    .map(|value| DateTime::parse_from_rfc3339(&value))
+                    .map(|value| crate::timestamp::parse_rfc3339(&value))
                     .transpose()
                     .map_err(|error| format!("invalid cancellation deadline: {error}"))?
                     .is_some_and(|deadline| deadline <= now);
@@ -846,7 +925,7 @@ fn plan_in(
                 )
                 .map_err(|error| format!("failed to read held cancellation deadline: {error}"))?;
             let deadline_open = timeout_at
-                .map(|value| DateTime::parse_from_rfc3339(&value))
+                .map(|value| crate::timestamp::parse_rfc3339(&value))
                 .transpose()
                 .map_err(|error| format!("invalid held cancellation deadline: {error}"))?
                 .is_some_and(|deadline| deadline > now);
@@ -924,7 +1003,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
         .expect("cancel command error messages satisfy protocol bounds")
 }
 
-fn iso(now: DateTime<Utc>) -> String {
+fn iso(now: UtcTime) -> String {
     now.millis_z()
 }
 
@@ -961,8 +1040,8 @@ mod tests {
     }
 
     /// Run cancellation fences stops on the real clock, so these tests do too.
-    fn now() -> DateTime<Utc> {
-        Utc::now()
+    fn now() -> UtcTime {
+        UtcTime::now()
     }
 
     fn store() -> (tempfile::TempDir, Connection) {
@@ -1618,7 +1697,7 @@ mod tests {
                 session_id: None,
                 familiar_id: None,
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
@@ -1827,13 +1906,12 @@ mod tests {
             )
             .unwrap();
             let waiting = format!("attempt-{run_id}-2");
-            let deadline = DateTime::parse_from_rfc3339(&state(
+            let deadline = crate::timestamp::parse_rfc3339(&state(
                 &conn,
                 "SELECT timeout_at FROM automation_runs WHERE id = ?1",
                 run_id,
             ))
-            .unwrap()
-            .with_timezone(&Utc);
+            .unwrap();
             let body = match target {
                 Target::Run => run_cancel("adopt:cancel:deadline", run_id),
                 Target::Occurrence => occurrence_cancel("adopt:cancel:deadline", "occ.notes-1"),

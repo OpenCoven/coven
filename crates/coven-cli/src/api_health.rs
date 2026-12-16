@@ -69,6 +69,9 @@ pub struct HealthCapabilities {
     /// Separate, owner-local Claude scoped-write v1 contract.
     #[serde(default)]
     pub session_claude_write_scope: bool,
+    /// Whether `POST /dispatched-sessions` is accepted: owner-local IPC only.
+    #[serde(default)]
+    pub session_dispatch: bool,
     /// Whether the `afs.*` route family is served at all.
     pub afs: bool,
     /// Mount backend, or `false` when none is available. A client must branch
@@ -82,6 +85,9 @@ pub struct HealthCapabilities {
     /// accepted commit requests before preview semantics existed.
     #[serde(default)]
     pub afs_commit_dry_run: bool,
+    /// Owner IPC can inspect recorded materializations without committing.
+    #[serde(default)]
+    pub afs_commit_receipt: bool,
     /// Exact execution-binding contracts accepted by bound session
     /// launch/input/kill. Additive: absent/older wire payloads default to
     /// empty rather than failing deserialization.
@@ -92,9 +98,20 @@ pub struct HealthCapabilities {
     /// empty rather than failing deserialization.
     #[serde(default)]
     pub request_adoption_contracts: Vec<String>,
+    #[serde(default)]
+    pub adoption_resolution_contracts: Vec<String>,
+    #[serde(default)]
+    pub adoption_resolution_authority_id: Option<String>,
+    #[serde(default)]
+    pub adoption_resolution_retention: Option<String>,
     /// Refusal-only admission contracts, advertised only over owner-local IPC.
     #[serde(default)]
     pub session_policy_contracts: Vec<String>,
+    /// Reply attribution contracts served under `/attribution/*`, advertised
+    /// only to a transport that may use them. A client that does not see its
+    /// contract here must treat every attribution as unverified.
+    #[serde(default)]
+    pub reply_attribution_contracts: Vec<String>,
 }
 
 /// `afsMount`: a backend name, or `false`.
@@ -185,14 +202,24 @@ pub(crate) fn health_response_for_authority(
             session_handoff: true,
             session_launch_policy: authority.allows_session_launch_policy(),
             session_claude_write_scope: authority.allows_session_launch_policy(),
+            session_dispatch: authority.allows_session_launch_policy(),
             afs: true,
             afs_mount: MountCapability::detect(),
             afs_commit: true,
             afs_commit_dry_run: true,
+            afs_commit_receipt: authority == RequestAuthority::OwnerLocalIpc,
             execution_binding_contracts: vec![crate::execution_binding::CONTRACT.to_string()],
             request_adoption_contracts: vec![crate::request_adoption::CONTRACT.to_string()],
+            adoption_resolution_contracts: Vec::new(),
+            adoption_resolution_authority_id: None,
+            adoption_resolution_retention: None,
             session_policy_contracts: if authority.allows_session_launch_policy() {
                 vec![crate::session_policy::CONTRACT.to_string()]
+            } else {
+                Vec::new()
+            },
+            reply_attribution_contracts: if authority.allows_reply_attribution() {
+                vec![crate::reply_attribution::CONTRACT.to_string()]
             } else {
                 Vec::new()
             },
@@ -265,6 +292,30 @@ mod tests {
     }
 
     #[test]
+    fn common_health_example_matches_owner_ipc_capabilities() {
+        let example = include_str!("../../../docs/API-CONTRACT.md")
+            .split_once("## `GET /api/v1/health`")
+            .unwrap()
+            .1
+            .split_once("```json")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        let documented: serde_json::Value = serde_json::from_str(example).unwrap();
+        let mut common = health_response(None).capabilities;
+        // The common example uses the SDK-only configuration and omits the
+        // Windows-specific shutdown field.
+        common.afs_mount = MountCapability::Unavailable(false);
+        common.lifecycle_shutdown = None;
+        assert_eq!(
+            serde_json::to_value(common).unwrap(),
+            documented["capabilities"]
+        );
+    }
+
+    #[test]
     fn session_policy_contract_is_owner_local_only_and_other_health_is_unchanged() {
         let owner = serde_json::to_value(health_response_for_authority(
             None,
@@ -284,13 +335,21 @@ mod tests {
             json!(true)
         );
         assert_eq!(tcp["capabilities"]["sessionClaudeWriteScope"], json!(false));
+        assert_eq!(owner["capabilities"]["sessionDispatch"], json!(true));
+        assert_eq!(tcp["capabilities"]["sessionDispatch"], json!(false));
         assert_eq!(owner["capabilities"]["hostSync"], json!(true));
         assert_eq!(tcp["capabilities"]["hostSync"], json!(false));
+        assert_eq!(owner["capabilities"]["afsCommitReceipt"], json!(true));
+        assert_eq!(tcp["capabilities"]["afsCommitReceipt"], json!(false));
+        tcp["capabilities"]["afsCommitReceipt"] = json!(true);
         tcp["capabilities"]["hostSync"] = json!(true);
         tcp["capabilities"]["sessionClaudeWriteScope"] = json!(true);
+        tcp["capabilities"]["sessionDispatch"] = json!(true);
         tcp["capabilities"]["sessionLaunchPolicy"] = json!(true);
         tcp["capabilities"]["sessionPolicyContracts"] =
             owner["capabilities"]["sessionPolicyContracts"].clone();
+        tcp["capabilities"]["replyAttributionContracts"] =
+            owner["capabilities"]["replyAttributionContracts"].clone();
         assert_eq!(owner, tcp);
     }
 
@@ -300,9 +359,16 @@ mod tests {
         let tcp = health_response_for_authority(None, RequestAuthority::Tcp);
         let mut expected_tcp = owner_local.clone();
         expected_tcp.capabilities.host_sync = false;
+        assert!(owner_local.capabilities.afs_commit_receipt);
+        expected_tcp.capabilities.afs_commit_receipt = false;
         expected_tcp.capabilities.session_launch_policy = false;
         expected_tcp.capabilities.session_claude_write_scope = false;
+        expected_tcp.capabilities.session_dispatch = false;
         expected_tcp.capabilities.session_policy_contracts.clear();
+        expected_tcp
+            .capabilities
+            .reply_attribution_contracts
+            .clear();
 
         assert_eq!(tcp, expected_tcp);
         assert_eq!(
@@ -325,6 +391,7 @@ mod tests {
             .expect("capabilities object");
         capabilities.remove("hostSync");
         capabilities.remove("afsCommitDryRun");
+        capabilities.remove("afsCommitReceipt");
         capabilities.remove("sessionLaunchPolicy");
         capabilities.remove("executionBindingContracts");
         capabilities.remove("requestAdoptionContracts");
@@ -333,6 +400,7 @@ mod tests {
         let decoded: HealthResponse = serde_json::from_value(payload)?;
         assert!(!decoded.capabilities.host_sync);
         assert!(!decoded.capabilities.afs_commit_dry_run);
+        assert!(!decoded.capabilities.afs_commit_receipt);
         assert!(!decoded.capabilities.session_launch_policy);
         assert!(decoded.capabilities.execution_binding_contracts.is_empty());
         assert!(decoded.capabilities.request_adoption_contracts.is_empty());

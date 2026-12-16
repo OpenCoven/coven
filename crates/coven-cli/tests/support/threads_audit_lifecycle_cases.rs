@@ -203,9 +203,9 @@ fn open(fixture: &mut ThreadsFixture, capability: &str) -> Result<(String, PathB
     tick_scheduler(fixture, capability)?;
     let (submitted, opened, terminals): (i64, i64, i64) = fixture.store()?.query_row(
         "SELECT SUM(event_type='proposal_submitted'), SUM(event_type='proposal_window_opened'),
-                SUM(event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed'))
+                SUM(event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed',?2))
          FROM ward_audit WHERE proposal_id=?1",
-        [&id],
+        [id.as_str(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     anyhow::ensure!(
@@ -555,6 +555,436 @@ fn audit_lifecycle_real_crash_left_claim_replays_or_stays_unresolved() -> Result
         )?;
     }
     Ok(())
+}
+
+// #1949 (coven-threads#144 option B): the owner's outcome-unknown close.
+// Only the owner-gated IPC route writes it. Every window here comes from the
+// supported intake and the real scheduler; the interruption is the existing
+// final-commit pause plus an owned-process crash, not physical power loss.
+
+const OWNER_RATIONALE: &str =
+    "Synthetic fixture: the daemon stopped mid-apply and the owner cannot tell whether it wrote.";
+
+fn owner_close_outcome_unknown(
+    fixture: &mut ThreadsFixture,
+    id: &str,
+    body: &Value,
+) -> Result<HttpResponse> {
+    fixture.request(
+        "POST",
+        &format!("/api/v1/threads/proposals/{id}/close-outcome-unknown"),
+        Some(body),
+    )
+}
+
+fn outcome_unknown_rows(fixture: &ThreadsFixture, id: &str) -> Result<Vec<Value>> {
+    let event = coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag();
+    Ok(all_audit_columns(fixture)?
+        .into_iter()
+        .filter(|row| {
+            row["proposal_id"]["text_hex"] == json!(hex_bytes(id.as_bytes()))
+                && row["event_type"]["text_hex"] == json!(hex_bytes(event.as_bytes()))
+        })
+        .collect())
+}
+
+fn intent_rows(fixture: &ThreadsFixture, id: &str) -> Result<Vec<Value>> {
+    Ok(all_audit_columns(fixture)?
+        .into_iter()
+        .filter(|row| {
+            row["proposal_id"]["text_hex"] == json!(hex_bytes(id.as_bytes()))
+                && row["decision"]["text_hex"] == json!(hex_bytes(b"proposal-apply-intent"))
+        })
+        .collect())
+}
+
+/// Every file kept for one proposal under `pending/`, quarantine included,
+/// by name, size and digest. The owner close attests about this evidence and
+/// must leave it where it is (#1951 review M4).
+fn retained_artifacts(fixture: &ThreadsFixture, id: &str) -> Result<Vec<String>> {
+    Ok(inventory(&fixture.coven_home.join("pending"))?
+        .lines()
+        .filter(|line| line.contains(id))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Keep an inspectable copy of the ephemeral store next to the evidence.
+fn retain_store(fixture: &ThreadsFixture, label: &str) -> Result<PathBuf> {
+    fs::create_dir_all(&fixture.artifact_dir)?;
+    let copy = fixture
+        .artifact_dir
+        .join(format!("audit-lifecycle-{label}.sqlite3"));
+    anyhow::ensure!(!copy.exists(), "store copy {label} already retained");
+    fixture
+        .store()?
+        .execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+    Ok(copy)
+}
+
+/// Drive the real scheduler into an interrupted apply and restart until the
+/// window is held: one apply intent row, no terminal, no live claim.
+fn held_interrupted_apply(
+    fixture: &mut ThreadsFixture,
+    capability: &str,
+    partial: bool,
+) -> Result<String> {
+    let (id, pending) = open(fixture, capability)?;
+    // Not held while the window is live.
+    let live = owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+    anyhow::ensure!(
+        live.status == 409 && live.body["why"] == "proposal-veto-window-open",
+        "owner close during the live window: {live:?}"
+    );
+    arm_final_commit_pause(fixture, capability)?;
+    advance_clock_to_offset(fixture, capability, 3600)?;
+    let home = fixture.coven_home.clone();
+    let body = json!({"capability": capability});
+    let tick = thread::spawn(move || {
+        daemon_http_request(&home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body))
+    });
+    if let Err(error) = wait_for_final_commit_pause(fixture) {
+        release_final_commit_pause(fixture, capability)?;
+        let _ = tick.join();
+        return Err(error);
+    }
+    fixture.crash_daemon()?;
+    let interrupted = tick
+        .join()
+        .map_err(|_| anyhow::anyhow!("controlled tick panicked"))?;
+    anyhow::ensure!(interrupted.is_err(), "crash returned completed apply evidence");
+    let claim = pending.with_extension("json.approve.deciding");
+    let clock = fixture
+        .coven_home
+        .join("test-fixtures/threads-deterministic-clock");
+    fs::remove_file(clock.join("pause-final-commit"))?;
+    fs::remove_file(clock.join("pause-final-commit.reached"))?;
+    if partial {
+        // Keep the genuine durable intent, lose the envelope, and leave
+        // target bytes matching neither before nor after.
+        fs::remove_file(&claim)?;
+        fs::write(fixture.workspace.join(FORMAT_PATH), b"partial")?;
+    } else {
+        fs::remove_file(fixture.workspace.join("ward.toml"))?;
+    }
+    fixture.start_daemon()?;
+    tick_scheduler(fixture, capability)?;
+    tick_scheduler(fixture, capability)?;
+    anyhow::ensure!(!claim.exists(), "restart left the stale active claim in place");
+    let held = census(fixture, &id, "owner-close-held", "unprovable_apply")?;
+    anyhow::ensure!(held["terminalRows"] == json!([]));
+    anyhow::ensure!(held["applyIntentRows"].as_array().is_some_and(|rows| rows.len() == 1));
+    // The reconciler and scheduler never write the close on their own.
+    fixture.restart_daemon()?;
+    tick_scheduler(fixture, capability)?;
+    anyhow::ensure!(
+        outcome_unknown_rows(fixture, &id)?.is_empty(),
+        "an outcome-unknown close appeared without the owner command"
+    );
+    census(fixture, &id, "owner-close-held-after-restart", "unprovable_apply")?;
+    Ok(id)
+}
+
+#[test]
+fn audit_lifecycle_owner_closes_held_interrupted_apply_exactly_once() -> Result<()> {
+    for (case, partial) in [
+        ("audit-lifecycle-owner-close-missing-ward", false),
+        ("audit-lifecycle-owner-close-partial-target", true),
+    ] {
+        run_lifecycle_journey(case, |fixture, capability| {
+            let id = held_interrupted_apply(fixture, capability, partial)?;
+            let target_before = fs::read(fixture.workspace.join(FORMAT_PATH))?;
+            let intents_before = intent_rows(fixture, &id)?;
+            anyhow::ensure!(intents_before.len() == 1);
+            let held_store = retain_store(fixture, "owner-close-held")?;
+
+            // The owner comes from the transport: owner fields in the request
+            // (a daemon naming itself) and blank rationales are refused.
+            let forged = owner_close_outcome_unknown(
+                fixture,
+                &id,
+                &json!({"rationale": OWNER_RATIONALE, "ownerPrincipal": "coven:scheduler"}),
+            )?;
+            anyhow::ensure!(forged.status == 400, "forged owner field: {forged:?}");
+            let blank = owner_close_outcome_unknown(fixture, &id, &json!({"rationale": " \t"}))?;
+            anyhow::ensure!(blank.status == 400, "blank rationale: {blank:?}");
+            #[cfg(unix)]
+            {
+                use std::io::{BufRead, BufReader, Write};
+                use std::net::{TcpListener, TcpStream};
+                fixture.stop_daemon()?;
+                let port = TcpListener::bind("127.0.0.1:0")?;
+                let address = port.local_addr()?;
+                drop(port);
+                fixture.start_owned_daemon_with_transport(Some(address), |daemon, home| {
+                    daemon.wait_for_health(home)
+                })?;
+                let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                let body = json!({"rationale": OWNER_RATIONALE}).to_string();
+                write!(
+                    stream,
+                    "POST /api/v1/threads/proposals/{id}/close-outcome-unknown HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+                let mut status = String::new();
+                BufReader::new(stream).read_line(&mut status)?;
+                let code = status.split_whitespace().nth(1).map(str::to_owned);
+                anyhow::ensure!(
+                    matches!(code.as_deref(), Some("401" | "403")),
+                    "unexpected non-owner response: {status}"
+                );
+                write_evidence(fixture, "owner-close-non-owner", &json!({"transport": "tcp", "http_status": code}))?;
+            }
+            anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.is_empty(), "a refused request wrote");
+            let artifacts_before = retained_artifacts(fixture, &id)?;
+            if !partial {
+                // The interrupted claim was quarantined at restart, so the
+                // comparisons below have something to lose. The inventory
+                // prints native separators, so compare path components.
+                anyhow::ensure!(
+                    artifacts_before
+                        .iter()
+                        .any(|line| Path::new(line).starts_with("quarantine")),
+                    "no quarantined artifact to preserve: {artifacts_before:?}"
+                );
+            }
+
+            // Two concurrent owner commands: one close.
+            let requests = (0..2)
+                .map(|_| {
+                    let home = fixture.coven_home.clone();
+                    let route = format!("/api/v1/threads/proposals/{id}/close-outcome-unknown");
+                    let body = json!({"rationale": OWNER_RATIONALE});
+                    thread::spawn(move || daemon_http_request(&home, "POST", &route, Some(&body)))
+                })
+                .collect::<Vec<_>>();
+            let mut replies = Vec::new();
+            for request in requests {
+                let (status, body) = request
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("owner command thread panicked"))??;
+                replies.push((status, serde_json::from_str::<Value>(&body)?));
+            }
+            anyhow::ensure!(replies.iter().all(|(status, _)| *status == 200), "{replies:?}");
+            anyhow::ensure!(
+                replies.iter().filter(|(_, body)| body["idempotent"] == false).count() == 1,
+                "{replies:?}"
+            );
+            let closed = outcome_unknown_rows(fixture, &id)?;
+            anyhow::ensure!(closed.len() == 1, "expected exactly one close: {closed:?}");
+            let audit_id = replies[0].1["auditId"].clone();
+            anyhow::ensure!(replies.iter().all(|(_, body)| body["auditId"] == audit_id));
+            anyhow::ensure!(intent_rows(fixture, &id)? == intents_before, "the intent row changed");
+            anyhow::ensure!(
+                fs::read(fixture.workspace.join(FORMAT_PATH))? == target_before,
+                "the owner close touched the target"
+            );
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "the owner close moved or changed a retained artifact"
+            );
+            let closed_state = state(fixture)?;
+
+            // A repeat, a restart and further scheduler passes add nothing.
+            let repeat = owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+            anyhow::ensure!(
+                repeat.status == 200 && repeat.body["idempotent"] == true && repeat.body["auditId"] == audit_id,
+                "{repeat:?}"
+            );
+            let other = owner_close_outcome_unknown(fixture, &id, &json!({"rationale": "another request"}))?;
+            anyhow::ensure!(other.status == 409, "{other:?}");
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "a repeated owner close moved or changed a retained artifact"
+            );
+            fixture.restart_daemon()?;
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            let after_restart = owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+            anyhow::ensure!(
+                after_restart.status == 200 && after_restart.body["idempotent"] == true,
+                "{after_restart:?}"
+            );
+            anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.len() == 1);
+            anyhow::ensure!(intent_rows(fixture, &id)? == intents_before);
+            anyhow::ensure!(fs::read(fixture.workspace.join(FORMAT_PATH))? == target_before);
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "a restart after the owner close moved or changed a retained artifact"
+            );
+            let census_after = census(fixture, &id, "owner-closed", "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                census_after["closeReason"]
+                    == json!(coven_threads_core::WindowCloseReason::RecoveryUnresolved.tag()),
+                "{census_after}"
+            );
+            anyhow::ensure!(
+                state(fixture)?["audit_rows"] == closed_state["audit_rows"],
+                "a repeat or restart changed the ledger"
+            );
+            let closed_store = retain_store(fixture, "owner-closed")?;
+            write_evidence(
+                fixture,
+                "owner-close",
+                &json!({
+                    "provenance": "supported_owner_ipc_daemon_intake_and_real_scheduler_interruption",
+                    "replies": replies.iter().map(|(status, body)| json!({"status": status, "body": body})).collect::<Vec<_>>(),
+                    "close_rows": outcome_unknown_rows(fixture, &id)?,
+                    "intent_rows": intent_rows(fixture, &id)?,
+                    "target_sha256": hex_bytes(&Sha256::digest(&target_before)),
+                    "held_store": held_store.file_name().map(|name| name.to_string_lossy().into_owned()),
+                    "closed_store": closed_store.file_name().map(|name| name.to_string_lossy().into_owned()),
+                    "state": state(fixture)?,
+                }),
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// #1951 review M6: every journey above starts from a store this daemon
+// created. Here the held interrupted apply is real, and the store is then put
+// back into the exact v0.2.0 shape with Threads' own rollback before the
+// daemon opens it again. That models a store left by the previous daemon; a
+// run against a separately built previous binary is the review's probe P1.
+#[test]
+fn audit_lifecycle_owner_closes_a_held_window_after_a_v020_store_upgrade() -> Result<()> {
+    run_lifecycle_journey(
+        "audit-lifecycle-owner-close-upgraded-store",
+        |fixture, capability| {
+            let id = held_interrupted_apply(fixture, capability, false)?;
+            let rows_before = all_audit_columns(fixture)?;
+            let replay_before = state(fixture)?["window_replay_copies"].clone();
+            let artifacts_before = retained_artifacts(fixture, &id)?;
+            let intents_before = intent_rows(fixture, &id)?;
+            let target_before = fs::read(fixture.workspace.join(FORMAT_PATH))?;
+            anyhow::ensure!(intents_before.len() == 1);
+            // The comparisons below must have something to lose.
+            anyhow::ensure!(
+                replay_before.as_array().is_some_and(|copies| !copies.is_empty()),
+                "no replay copy to carry through the upgrade: {replay_before}"
+            );
+            anyhow::ensure!(
+                !artifacts_before.is_empty(),
+                "no retained artifact to carry through the upgrade"
+            );
+
+            fixture.stop_daemon()?;
+            let schema_state = |fixture: &ThreadsFixture| -> Result<String> {
+                Ok(fixture.store()?.query_row(
+                    coven_threads_core::WARD_AUDIT_SCHEMA_STATE_SQL,
+                    [],
+                    |row| row.get(0),
+                )?)
+            };
+            anyhow::ensure!(
+                schema_state(fixture)? == coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030
+            );
+            {
+                // The rollback rebuilds ward_audit, which a replay copy may
+                // reference, so it runs as the migrations do: foreign keys
+                // off around its own transaction.
+                let conn = fixture.store()?;
+                conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+                conn.execute_batch(coven_threads_core::WARD_AUDIT_ROLLBACK_V030_SQL)?;
+                conn.execute_batch("PRAGMA foreign_keys = ON")?;
+            }
+            anyhow::ensure!(
+                schema_state(fixture)? == coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V020,
+                "the rollback did not leave an exact v0.2.0 store"
+            );
+            let rolled_back: i64 =
+                fixture
+                    .store()?
+                    .query_row("SELECT COUNT(*) FROM ward_audit", [], |row| row.get(0))?;
+            anyhow::ensure!(usize::try_from(rolled_back)? == rows_before.len());
+            let v020_store = retain_store(fixture, "owner-close-upgrade-v020")?;
+
+            // The daemon opens the v0.2.0 store and upgrades it in place.
+            fixture.start_daemon()?;
+            anyhow::ensure!(
+                schema_state(fixture)? == coven_threads_core::WARD_AUDIT_SCHEMA_STATE_CURRENT_V030,
+                "the daemon did not upgrade the store"
+            );
+            anyhow::ensure!(
+                all_audit_columns(fixture)? == rows_before,
+                "the upgrade changed a ledger row"
+            );
+            anyhow::ensure!(
+                state(fixture)?["window_replay_copies"] == replay_before,
+                "the upgrade changed a replay copy"
+            );
+            let violations: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_check",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(violations == 0, "{violations} foreign-key violations after upgrade");
+
+            // Still held, and still only the owner can end it.
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(
+                outcome_unknown_rows(fixture, &id)?.is_empty(),
+                "an outcome-unknown close appeared without the owner command"
+            );
+            census(fixture, &id, "owner-close-upgraded-held", "unprovable_apply")?;
+
+            let closed =
+                owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+            anyhow::ensure!(
+                closed.status == 200 && closed.body["idempotent"] == false,
+                "{closed:?}"
+            );
+            let repeat =
+                owner_close_outcome_unknown(fixture, &id, &json!({"rationale": OWNER_RATIONALE}))?;
+            anyhow::ensure!(
+                repeat.status == 200
+                    && repeat.body["idempotent"] == true
+                    && repeat.body["auditId"] == closed.body["auditId"],
+                "{repeat:?}"
+            );
+            fixture.restart_daemon()?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.len() == 1);
+            let rows_after = all_audit_columns(fixture)?;
+            anyhow::ensure!(
+                rows_after.len() == rows_before.len() + 1
+                    && rows_after[..rows_before.len()] == rows_before[..],
+                "the close changed an earlier ledger row"
+            );
+            anyhow::ensure!(intent_rows(fixture, &id)? == intents_before);
+            anyhow::ensure!(fs::read(fixture.workspace.join(FORMAT_PATH))? == target_before);
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == artifacts_before,
+                "the upgrade or the close moved or changed a retained artifact"
+            );
+            let census_after =
+                census(fixture, &id, "owner-close-upgraded-closed", "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                census_after["closeReason"]
+                    == json!(coven_threads_core::WindowCloseReason::RecoveryUnresolved.tag()),
+                "{census_after}"
+            );
+            write_evidence(
+                fixture,
+                "owner-close-upgraded-store",
+                &json!({
+                    "provenance": "real_interrupted_apply_then_threads_rollback_to_exact_v020_then_daemon_upgrade",
+                    "v020_store": v020_store.file_name().map(|name| name.to_string_lossy().into_owned()),
+                    "rows_before_rollback": rows_before.len(),
+                    "close": closed.body,
+                    "repeat": repeat.body,
+                    "close_rows": outcome_unknown_rows(fixture, &id)?,
+                    "state": state(fixture)?,
+                }),
+            )?;
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -910,6 +1340,25 @@ fn fresh_intake_retry_after_missing_reply_returns_the_same_replacement() -> Resu
         fixture.restart_daemon()?;
         let retried = fixture.request("POST", route, Some(&payload))?;
         anyhow::ensure!(retried.status == 202 && retried.body["proposalId"] == first.body["proposalId"] && retried.body["idempotent"] == true, "intake retry created a second replacement: first={first:?}, retry={retried:?}");
+        let replacement = first.body["proposalId"].as_str().context("replacement id")?;
+        anyhow::ensure!(replacement != original);
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        // Retrying intake does not supersede the held original or tick the replacement.
+        let held: bool = fixture.store()?.query_row(
+            "SELECT visibility_interrupted FROM coven_window_replay WHERE proposal_id=?1",
+            [&original], |row| row.get(0),
+        )?;
+        anyhow::ensure!(held, "the original lost its visibility hold");
+        let submissions: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_submitted'",
+            [replacement], |row| row.get(0),
+        )?;
+        anyhow::ensure!(submissions == 1, "the retry must reuse one submission");
+        assert_retained_pending(fixture, &original, "open_unverified", 0)?;
+        write_evidence(fixture, "retry", &json!({
+            "original": original, "visibility_interrupted": held,
+            "replacement": replacement, "retry": retried.body,
+        }))?;
         Ok(())
     })
 }
@@ -1024,6 +1473,690 @@ fn post_marker_duplicate_opening_remains_an_integrity_incident() -> Result<()> {
                 fixture.restart_daemon()?;
             }
         }
+        Ok(())
+    })
+}
+
+// #1899 (criterion-4 option A): a quarantined, post-marker window with no
+// apply intent and no retained claim. After the original deadline recovery
+// closes it only where it can show that nothing was written, holds it where
+// its evidence still replays (the owner restore path, #1900) or where it
+// cannot decide, and leaves every quarantined file where it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuarantinedEvidence {
+    /// The bound replay copy is intact and the target is unchanged.
+    Replays,
+    /// The target changed after the opening: the replay diverges.
+    Diverged,
+    /// The bound replay copy is gone, so the evidence cannot be produced.
+    NotProducible,
+    /// As `NotProducible`, plus an apply intent row: a write may have started.
+    ApplyIntent,
+    /// As `NotProducible`, plus a quarantined claim still in its applying
+    /// state: a write may have started.
+    ApplyingSidecar,
+    /// As `Diverged`, but the target cannot be read at the deadline.
+    #[cfg(unix)]
+    TransientRead,
+    /// As `NotProducible`, plus a quarantined claim that cannot be parsed:
+    /// it cannot show that it carried no applying state.
+    MalformedClaim,
+    /// The quarantined item is the intact staged body, but the bound replay
+    /// record is gone, so its authority cannot be proven.
+    IntactWithoutRecord,
+    /// Only an untrusted name remains and the bound replay copy is gone.
+    Untrusted,
+    /// Only an untrusted name remains, but the bound replay copy is intact and
+    /// the target changed. Untrusted names are never replayed, and this copy
+    /// is not restored for review while a name for the proposal remains, so
+    /// even a diverged replay holds.
+    UntrustedWithCopy,
+}
+
+fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<()> {
+    use QuarantinedEvidence as E;
+    run_lifecycle_journey(name, |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        let intact = fs::read(&pending)?;
+        fs::write(&pending, "not a valid proposal")?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        let mut quarantined_claim = None;
+        match evidence {
+            E::Replays => {}
+            E::Diverged => fs::write(&target, &changed)?,
+            #[cfg(unix)]
+            E::TransientRead => fs::write(&target, &changed)?,
+            E::UntrustedWithCopy => fs::write(&target, &changed)?,
+            E::NotProducible
+            | E::ApplyIntent
+            | E::ApplyingSidecar
+            | E::MalformedClaim
+            | E::IntactWithoutRecord
+            | E::Untrusted => {
+                let deleted = fixture.store()?.execute(
+                    "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+                    [&id],
+                )?;
+                anyhow::ensure!(deleted == 1);
+            }
+        }
+        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedWithCopy);
+        if untrusted {
+            // An unknown suffix is never authoritative (census: untrusted).
+            fs::rename(&pending, pending.with_extension("json.partial"))?;
+        }
+        if evidence == E::ApplyIntent {
+            // Explicit corrupt-history injection, as in `corrupt_case`.
+            fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type, proposal_id, familiar_id, ward_hash,
+                 decision, files_touched, submitted_at, decided_at)
+                 SELECT 'validation_verdict', proposal_id, familiar_id, ward_hash,
+                 'proposal-apply-intent', files_touched, submitted_at, decided_at
+                 FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                [&id],
+            )?;
+        }
+        let quarantine = fixture.coven_home.join("pending/quarantine");
+        let name = pending
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("pending file name")?
+            .to_owned();
+        if matches!(evidence, E::ApplyingSidecar | E::MalformedClaim) {
+            fs::create_dir_all(&quarantine)?;
+            let claim = quarantine.join(format!(
+                "{name}.approve.deciding.invalid.{}",
+                Uuid::new_v4()
+            ));
+            let body: &[u8] = if evidence == E::ApplyingSidecar {
+                br#"{"decisionState":{"phase":"applying"}}"#
+            } else {
+                b"not a valid proposal"
+            };
+            fs::write(&claim, body)?;
+            quarantined_claim = Some(claim);
+        }
+        if evidence == E::IntactWithoutRecord {
+            fs::create_dir_all(&quarantine)?;
+            fs::write(
+                quarantine.join(format!("{name}.submission-receipt.{}", Uuid::new_v4())),
+                &intact,
+            )?;
+            fs::remove_file(&pending)?;
+        }
+        write_evidence(
+            fixture,
+            "corruption",
+            &json!({
+                "opening_provenance": "supported_owner_ipc_daemon_intake",
+                "mutation_provenance": "synthetic_corruption_while_owned_daemon_stopped",
+                "state": state(fixture)?,
+            }),
+        )?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        anyhow::ensure!(!pending.exists(), "the malformed pending file was not quarantined");
+        let held_class = if evidence == E::ApplyIntent {
+            "unprovable_apply"
+        } else if untrusted {
+            "untrusted_artifacts"
+        } else {
+            "quarantined_opening"
+        };
+        let quarantined = retained_artifacts(fixture, &id)?;
+        anyhow::ensure!(
+            quarantined.iter().any(|line| if untrusted {
+                line.contains(".json.partial")
+            } else {
+                Path::new(line).starts_with("quarantine")
+            }),
+            "no damaged artifact retained: {quarantined:?}"
+        );
+        // Never before the deadline, across a restart.
+        for (label, offset) in [("quarantined", 60), ("before-deadline", 3599)] {
+            advance_clock_to_offset(fixture, capability, offset)?;
+            tick_scheduler(fixture, capability)?;
+            let window = census(fixture, &id, label, held_class)?;
+            anyhow::ensure!(window["terminalRows"] == json!([]), "closed before the deadline");
+            fixture.restart_daemon()?;
+        }
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        #[cfg(unix)]
+        if evidence == E::TransientRead {
+            use std::os::unix::fs::PermissionsExt;
+            let original = fs::metadata(&target)?.permissions();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o0))?;
+            let tick = (|| -> Result<()> {
+                anyhow::ensure!(
+                    fs::read(&target).unwrap_err().kind() == std::io::ErrorKind::PermissionDenied
+                );
+                tick_scheduler(fixture, capability)?;
+                tick_scheduler(fixture, capability)?;
+                Ok(())
+            })();
+            fs::set_permissions(&target, original)?;
+            tick?;
+            let window = census(fixture, &id, "transient-read", held_class)?;
+            anyhow::ensure!(window["terminalRows"] == json!([]), "closed on a transient read failure");
+        }
+        let expected = match evidence {
+            E::Diverged => Some("evidence_diverged"),
+            #[cfg(unix)]
+            E::TransientRead => Some("evidence_diverged"),
+            E::NotProducible | E::Untrusted => Some("revalidation_failed"),
+            E::Replays
+            | E::ApplyIntent
+            | E::ApplyingSidecar
+            | E::MalformedClaim
+            | E::IntactWithoutRecord
+            | E::UntrustedWithCopy => None,
+        };
+        let bytes = if matches!(expected, Some("evidence_diverged")) || evidence == E::UntrustedWithCopy {
+            changed.clone()
+        } else {
+            FORMAT_BEFORE.to_owned()
+        };
+        let mut settled = None;
+        for label in ["deadline", "after-first-restart", "after-second-restart"] {
+            if settled.is_some() {
+                fixture.restart_daemon()?;
+            }
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            let window = match expected {
+                Some(reason) => {
+                    assert_window_terminal(fixture, &id, "proposal_rejected", reason, json!(false))?;
+                    census(fixture, &id, label, "typed_terminal_recorded")?
+                }
+                None => {
+                    let window = census(fixture, &id, label, held_class)?;
+                    anyhow::ensure!(window["terminalRows"] == json!([]), "recovery closed a held window");
+                    window
+                }
+            };
+            anyhow::ensure!(
+                window["applyIntentRows"].as_array().map(Vec::len)
+                    == Some(usize::from(evidence == E::ApplyIntent))
+            );
+            anyhow::ensure!(outcome_unknown_rows(fixture, &id)?.is_empty(), "recovery wrote the owner's close");
+            anyhow::ensure!(fs::read_to_string(&target)? == bytes);
+            let applies: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='apply_audit'",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(applies == 0, "recovery recorded an applied write");
+            anyhow::ensure!(
+                retained_artifacts(fixture, &id)? == quarantined,
+                "recovery consumed or changed quarantined evidence"
+            );
+            if let Some(claim) = &quarantined_claim {
+                anyhow::ensure!(claim.exists());
+            }
+            let observed = state(fixture)?;
+            if let Some(first) = &settled {
+                anyhow::ensure!(&observed == first, "restart changed settled authority or effects");
+            } else {
+                settled = Some(observed);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn quarantined_window_with_replayable_evidence_is_held_for_owner_restore() -> Result<()> {
+    quarantined_window_case("quarantined-replays-held", QuarantinedEvidence::Replays)
+}
+
+#[test]
+fn quarantined_window_with_diverged_replay_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("quarantined-diverged", QuarantinedEvidence::Diverged)
+}
+
+#[test]
+fn quarantined_window_without_producible_evidence_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("quarantined-not-producible", QuarantinedEvidence::NotProducible)
+}
+
+#[test]
+fn quarantined_window_with_an_apply_intent_is_never_closed_by_recovery() -> Result<()> {
+    quarantined_window_case("quarantined-apply-intent", QuarantinedEvidence::ApplyIntent)
+}
+
+#[test]
+fn quarantined_window_with_an_applying_claim_is_never_closed_by_recovery() -> Result<()> {
+    quarantined_window_case("quarantined-applying-claim", QuarantinedEvidence::ApplyingSidecar)
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantined_window_holds_while_its_target_is_unreadable() -> Result<()> {
+    quarantined_window_case("quarantined-transient-read", QuarantinedEvidence::TransientRead)
+}
+
+#[test]
+fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("untrusted-not-producible", QuarantinedEvidence::Untrusted)
+}
+
+#[test]
+fn untrusted_window_with_a_replay_copy_is_held() -> Result<()> {
+    quarantined_window_case("untrusted-with-copy-held", QuarantinedEvidence::UntrustedWithCopy)
+}
+
+#[test]
+fn quarantined_window_with_an_unreadable_claim_is_never_closed_by_recovery() -> Result<()> {
+    quarantined_window_case("quarantined-malformed-claim", QuarantinedEvidence::MalformedClaim)
+}
+
+#[test]
+fn quarantined_intact_body_without_its_bound_record_is_held() -> Result<()> {
+    quarantined_window_case("quarantined-intact-unbound", QuarantinedEvidence::IntactWithoutRecord)
+}
+
+// A damaged window that cannot be decided must never stop the pass: here the
+// bounded artifact inventory refuses (more than 4096 entries), and a healthy
+// window staged beside it still settles at its deadline.
+#[test]
+fn damaged_window_inventory_failure_never_blocks_a_live_window() -> Result<()> {
+    run_lifecycle_journey("quarantine-inventory-overflow-liveness", |fixture, capability| {
+        let (held, pending) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fs::write(&pending, "not a valid proposal")?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        anyhow::ensure!(!pending.exists(), "the malformed pending file was not quarantined");
+        let (live, _) = open(fixture, capability)?;
+        let quarantine = fixture.coven_home.join("pending/quarantine");
+        for index in 0..4096 {
+            fs::write(quarantine.join(format!("unattributed-{index}")), "")?;
+        }
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        tick_scheduler(fixture, capability)?;
+        tick_scheduler(fixture, capability)?;
+        // Settlement happened above, with the overflow present. Clear it so
+        // the census in the terminal assertion can complete its report.
+        for index in 0..4096 {
+            fs::remove_file(quarantine.join(format!("unattributed-{index}")))?;
+        }
+        assert_window_terminal(fixture, &live, "proposal_approved", "applied", json!(true))?;
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_AFTER);
+        let held_terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+             AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
+            [held.as_str(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(held_terminals == 0, "the undecidable damaged window was closed");
+        Ok(())
+    })
+}
+
+fn restore_fixture(
+    fixture: &mut ThreadsFixture,
+    capability: &str,
+    untrusted: bool,
+) -> Result<(String, PathBuf, PathBuf, Vec<u8>)> {
+    let (id, pending) = open(fixture, capability)?;
+    fixture.stop_daemon()?;
+    let original = fs::read(&pending)?;
+    let damaged = if untrusted {
+        pending.with_extension("json.partial")
+    } else {
+        let dir = fixture.coven_home.join("pending/quarantine");
+        fs::create_dir_all(&dir)?;
+        dir.join(format!(
+            "{}.invalid.{}",
+            pending.file_name().unwrap().to_string_lossy(),
+            Uuid::new_v4()
+        ))
+    };
+    fs::rename(&pending, &damaged)?;
+    fs::write(&damaged, b"never trust this body")?;
+    Ok((id, pending, damaged, original))
+}
+
+fn request_restore(fixture: &mut ThreadsFixture, id: &str) -> Result<HttpResponse> {
+    fixture.request(
+        "POST",
+        &format!("/api/v1/threads/proposals/{id}/restore"),
+        Some(&json!({"rationale":"Review the verified original"})),
+    )
+}
+
+#[test]
+fn owner_restore_replays_only_bound_bytes_and_preserves_veto() -> Result<()> {
+    for (name, untrusted) in [("restore-quarantine", false), ("restore-untrusted", true)] {
+        run_lifecycle_journey(name, |fixture, capability| {
+            let (id, pending, damaged, original) = restore_fixture(fixture, capability, untrusted)?;
+            fixture.start_daemon()?;
+            #[cfg(unix)]
+            {
+                use std::io::{BufRead, BufReader, Write};
+                use std::net::{TcpListener, TcpStream};
+                fixture.stop_daemon()?;
+                let port = TcpListener::bind("127.0.0.1:0")?;
+                let address = port.local_addr()?;
+                drop(port);
+                fixture.start_owned_daemon_with_transport(Some(address), |daemon, home| {
+                    daemon.wait_for_health(home)
+                })?;
+                let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(10))?;
+                stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+                let body = json!({"rationale": OWNER_RATIONALE}).to_string();
+                write!(
+                    stream,
+                    "POST /api/v1/threads/proposals/{id}/restore HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+                let mut status = String::new();
+                BufReader::new(stream).read_line(&mut status)?;
+                let code = status.split_whitespace().nth(1).map(str::to_owned);
+                anyhow::ensure!(
+                    matches!(code.as_deref(), Some("401" | "403")),
+                    "unexpected non-owner response: {status}"
+                );
+                write_evidence(
+                    fixture,
+                    "restore-non-owner",
+                    &json!({"transport": "tcp", "http_status": code}),
+                )?;
+            }
+            let route = format!("/api/v1/threads/proposals/{id}/restore");
+            for bad in [
+                json!({"rationale":" "}),
+                json!({"rationale":"review","owner":"forged"}),
+            ] {
+                let response = fixture.request("POST", &route, Some(&bad))?;
+                anyhow::ensure!(response.status == 400, "{response:?}");
+            }
+            anyhow::ensure!(!pending.exists());
+            let result = request_restore(fixture, &id)?;
+            anyhow::ensure!(result.status == 200, "{result:?}");
+            anyhow::ensure!(fs::read(&pending)? == original);
+            let audit = result.body["auditId"]
+                .as_i64()
+                .context("restore audit id")?;
+            let count:i64 = fixture.store()?.query_row("SELECT count(*) FROM ward_audit r JOIN ward_audit o ON r.proposal_id=o.proposal_id WHERE r.id=?1 AND r.decision='proposal-restore' AND r.approver='owner:local-ipc' AND o.event_type='proposal_window_opened' AND json_extract(r.detail,'$.rationale')='Review the verified original' AND json_extract(r.detail,'$.evidenceReplayHash')=json_extract(o.detail,'$.evidence_replay_hash_hex')", [audit], |r|r.get(0))?;
+            anyhow::ensure!(count == 1);
+            fixture.restart_daemon()?;
+            advance_clock_to_offset(fixture, capability, 3599)?;
+            tick_scheduler(fixture, capability)?;
+            let w = census(fixture, &id, "restored", "open_unverified")?;
+            anyhow::ensure!(
+                w["restoreRows"] == json!([audit])
+                    && w["terminalRows"] == json!([])
+                    && w["openingRows"].as_array().unwrap().len() == 1
+            );
+            anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+            let payload = proposal_decision_payload(fixture, &id, "Veto restored proposal")?;
+            let reply = fixture.request(
+                "POST",
+                &format!("/api/v1/threads/proposals/{id}/reject"),
+                Some(&payload),
+            )?;
+            anyhow::ensure!(reply.status == 200, "{reply:?}");
+            fixture.restart_daemon()?;
+            advance_clock_to_offset(fixture, capability, 7200)?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+            assert_window_terminal(fixture, &id, "proposal_vetoed", "vetoed", Value::Null)?;
+            let w = census(fixture, &id, "closed", "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                w["restoreRows"] == json!([audit]) && w["applyIntentRows"] == json!([])
+            );
+            anyhow::ensure!(
+                fs::read(damaged)? == b"never trust this body"
+                    && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_restore_refuses_ambiguous_or_unverified_windows() -> Result<()> {
+    for (case, why) in [
+        ("diverged", "restore-evidence-diverged"),
+        ("missing", "restore-evidence-missing"),
+        ("untrusted-mismatch", "restore-evidence-invalid"),
+        ("duplicate", "restore-history-invalid"),
+        ("applying", "restore-artifacts-ambiguous"),
+        ("reservation", "restore-history-invalid"),
+        ("pre-marker", "restore-history-invalid"),
+        ("intent", "restore-history-invalid"),
+        ("inventory", "restore-artifacts-ambiguous"),
+    ] {
+        run_lifecycle_journey(&format!("restore-refuse-{case}"), |fixture, capability| {
+            let (id, pending, damaged, _) =
+                restore_fixture(fixture, capability, case.starts_with("untrusted"))?;
+            let conn = fixture.store()?;
+            match case {
+                "diverged" => fs::write(
+                    fixture.workspace.join(FORMAT_PATH),
+                    format!("{FORMAT_BEFORE} "),
+                )?,
+                "missing" => {
+                    conn.execute(
+                        "DELETE FROM coven_window_replay WHERE proposal_id=?1",
+                        [&id],
+                    )?;
+                }
+                "untrusted-mismatch" => {
+                    conn.execute(
+                        "UPDATE coven_window_replay SET envelope=x'1234' WHERE proposal_id=?1",
+                        [&id],
+                    )?;
+                }
+                "duplicate" => {
+                    conn.execute("INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,channel,submitted_at,decided_at,detail) SELECT event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,channel,submitted_at,decided_at,detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",[&id])?;
+                }
+                "applying" => fs::write(
+                    damaged.with_extension("approve.deciding.invalid"),
+                    "applying",
+                )?,
+                "pre-marker" => {
+                    conn.execute("DELETE FROM store_meta WHERE key='threads_window_durability_v1'", [])?;
+                }
+                "reservation" => {
+                    conn.execute("INSERT INTO coven_ward_audit_reservations(token,purpose,reserved_bytes) VALUES (?1,'proposal-approval-automatic',4096)",[format!("proposal:{id}:approve")])?;
+                }
+                "intent" => {
+                    conn.execute("INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,submitted_at,decided_at) SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-apply-intent',files_touched,submitted_at,decided_at FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",[&id])?;
+                }
+                "inventory" => fs::write(fixture.coven_home.join("pending/unknown"), "ambiguous")?,
+                _ => unreachable!(),
+            }
+            drop(conn);
+            fixture.start_daemon()?;
+            let before = all_audit_columns(fixture)?;
+            let result = request_restore(fixture, &id)?;
+            anyhow::ensure!(
+                result.status == 409 && result.body["why"] == why,
+                "{case}: {result:?}"
+            );
+            anyhow::ensure!(
+                !pending.exists()
+                    && fs::read(damaged)? == b"never trust this body"
+                    && all_audit_columns(fixture)? == before
+            );
+            write_evidence(
+                fixture,
+                "refused",
+                &json!({"why":why,"state":state(fixture)?}),
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_restore_survives_interruptions_and_concurrent_scheduler() -> Result<()> {
+    for phase in ["before", "after", "race"] {
+        run_lifecycle_journey(
+            &format!("restore-interrupt-{phase}"),
+            |fixture, capability| {
+                let (id, pending, damaged, original) = restore_fixture(fixture, capability, false)?;
+                fixture.start_daemon()?;
+                let clock = fixture
+                    .coven_home
+                    .join("test-fixtures/threads-deterministic-clock");
+                if phase == "before" {
+                    fs::write(clock.join("restore-before-commit"), b"")?;
+                }
+                arm_final_commit_pause(fixture, capability)?;
+                let home = fixture.coven_home.clone();
+                let path = format!("/api/v1/threads/proposals/{id}/restore");
+                let restore = thread::spawn(move || {
+                    daemon_http_request(
+                        &home,
+                        "POST",
+                        &path,
+                        Some(&json!({"rationale":"Review the verified original"})),
+                    )
+                });
+                if let Err(error) = wait_for_final_commit_pause(fixture) {
+                    release_final_commit_pause(fixture, capability)?;
+                    anyhow::bail!("{error}: restore returned {:?}", restore.join());
+                }
+                anyhow::ensure!(!pending.exists());
+                if phase == "race" {
+                    let home = fixture.coven_home.clone();
+                    let body = json!({"capability":capability});
+                    let tick = thread::spawn(move || {
+                        daemon_http_request(
+                            &home,
+                            "POST",
+                            "/api/v1/internal/threads/test-clock/tick",
+                            Some(&body),
+                        )
+                    });
+                    release_final_commit_pause(fixture, capability)?;
+                    anyhow::ensure!(restore.join().unwrap()?.0 == 200);
+                    anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+                } else {
+                    fixture.crash_daemon()?;
+                    anyhow::ensure!(restore.join().unwrap().is_err());
+                    fs::remove_file(clock.join("pause-final-commit"))?;
+                    fs::remove_file(clock.join("pause-final-commit.reached"))?;
+                    if phase == "before" {
+                        fs::remove_file(clock.join("restore-before-commit"))?;
+                    }
+                    fixture.start_daemon()?;
+                    let held = census(fixture, &id, "interrupted", "quarantined_opening")?;
+                    anyhow::ensure!(
+                        held["restoreRows"].as_array().unwrap().len()
+                            == usize::from(phase == "after")
+                    );
+                    anyhow::ensure!(!pending.exists());
+                    let resumed = request_restore(fixture, &id)?;
+                    anyhow::ensure!(resumed.status == 200, "{resumed:?}");
+                }
+                anyhow::ensure!(fs::read(&pending)? == original);
+                fixture.restart_daemon()?;
+                advance_clock_to_offset(fixture, capability, 3600)?;
+                tick_scheduler(fixture, capability)?;
+                let held = census(fixture, &id, "deadline", "open_unverified")?;
+                anyhow::ensure!(
+                    held["restoreRows"].as_array().unwrap().len() == 1
+                        && held["applyIntentRows"] == json!([])
+                        && held["terminalRows"] == json!([])
+                );
+                fixture.stop_daemon()?;
+                let changed = format!("{FORMAT_BEFORE} ");
+                fs::write(fixture.workspace.join(FORMAT_PATH), &changed)?;
+                fixture.start_daemon()?;
+                for label in ["diverged", "restart"] {
+                    tick_scheduler(fixture, capability)?;
+                    assert_window_terminal(
+                        fixture,
+                        &id,
+                        "proposal_rejected",
+                        "evidence_diverged",
+                        json!(false),
+                    )?;
+                    census(fixture, &id, label, "typed_terminal_recorded")?;
+                    anyhow::ensure!(
+                        fs::read(&damaged)? == b"never trust this body"
+                            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == changed
+                    );
+                    fixture.restart_daemon()?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn owner_restore_after_deadline_requires_explicit_supersession() -> Result<()> {
+    run_lifecycle_journey("restore-overdue-mixed", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, false)?;
+        let other = pending.with_extension("json.partial");
+        fs::write(&other, b"untrusted")?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        tick_scheduler(fixture, capability)?;
+        let held = census(fixture, &id, "held", "quarantined_opening")?;
+        anyhow::ensure!(held["terminalRows"] == json!([]));
+        let result = request_restore(fixture, &id)?;
+        anyhow::ensure!(result.status == 200, "{result:?}");
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        anyhow::ensure!(fs::read(&pending)? == original);
+        let route = format!("/api/v1/threads/proposals/{id}/reject");
+        let veto = proposal_decision_payload(fixture, &id, "Veto after deadline")?;
+        let late = fixture.request("POST", &route, Some(&veto))?;
+        anyhow::ensure!(
+            late.status == 409 && late.body["why"] == "proposal-veto-window-closed",
+            "{late:?}"
+        );
+        let intake = json!({"edits":[{"target":FORMAT_PATH,"contents":FORMAT_AFTER}],"freshIntakeFor":{"proposalId":id,"expectedRevision":veto["expectedRevision"]}});
+        let response = fixture.request("POST", "/api/v1/familiars/sage/edits", Some(&intake))?;
+        anyhow::ensure!(response.status == 202, "{response:?}");
+        let next = response.body["proposalId"]
+            .as_str()
+            .context("replacement")?;
+        tick_scheduler(fixture, capability)?;
+        let mut request = proposal_decision_payload(fixture, &id, "Supersede interrupted window")?;
+        request["replacementProposalId"] = json!(next);
+        request["replacementProposalRevision"] =
+            proposal_decision_payload(fixture, next, "")?["expectedRevision"].clone();
+        let reply = fixture.request("POST", &route, Some(&request))?;
+        anyhow::ensure!(
+            reply.status == 200 && reply.body["decision"] == "superseded",
+            "{reply:?}"
+        );
+        let veto = proposal_decision_payload(fixture, next, "Veto fresh proposal")?;
+        let reply = fixture.request(
+            "POST",
+            &format!("/api/v1/threads/proposals/{next}/reject"),
+            Some(&veto),
+        )?;
+        anyhow::ensure!(reply.status == 200, "{reply:?}");
+        fixture.restart_daemon()?;
+        advance_clock_to_offset(fixture, capability, 10801)?;
+        tick_scheduler(fixture, capability)?;
+        let w = census_with_count(fixture, &id, "original", "typed_terminal_recorded", 2)?;
+        anyhow::ensure!(
+            w["closeReason"] == "superseded"
+                && w["terminalRows"].as_array().unwrap().len() == 1
+                && w["restoreRows"].as_array().unwrap().len() == 1,
+            "{w}"
+        );
+        assert_window_terminal(fixture, next, "proposal_vetoed", "vetoed", Value::Null)?;
+        anyhow::ensure!(
+            fs::read(damaged)? == b"never trust this body"
+                && fs::read(other)? == b"untrusted"
+                && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
+        );
         Ok(())
     })
 }

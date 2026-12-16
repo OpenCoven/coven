@@ -12,6 +12,14 @@ fn main() -> io::Result<()> {
             thread::sleep(Duration::from_secs(60));
         }
     }
+    if args == ["--version-descendant"] {
+        thread::sleep(Duration::from_secs(30));
+        return Ok(());
+    }
+    let executable = env::current_exe()?;
+    if executable.with_file_name("version-banner").try_exists()? {
+        return report_provider(&executable, &args);
+    }
     if args == ["--version"] {
         println!("1.2.3");
         return Ok(());
@@ -26,6 +34,55 @@ fn main() -> io::Result<()> {
         Ok("failure") => std::process::exit(17),
         _ => Ok(()),
     }
+}
+
+fn report_provider(executable: &std::path::Path, args: &[String]) -> io::Result<()> {
+    let version = args == ["--version"];
+    if env::var_os("COVEN_SETUP_VERIFY_HELPER").is_some() {
+        let file = if version {
+            "version-state.txt"
+        } else {
+            "verification-state.txt"
+        };
+        let home =
+            env::var_os("COVEN_HOME").ok_or_else(|| io::Error::other("missing COVEN_HOME"))?;
+        fs::write(
+            executable.with_file_name(file),
+            format!(
+                "{}\n{}\n",
+                env::current_dir()?.display(),
+                home.to_string_lossy()
+            ),
+        )?;
+        if !version {
+            let path = executable.with_file_name(file);
+            println!(
+                "provider-stdout:oauth token private-path={}",
+                path.display()
+            );
+            eprintln!("provider-stderr:account model bearer={}", path.display());
+        }
+    }
+    if !version {
+        return fs::write(
+            executable.with_file_name("verification-args"),
+            format!("{}\n", args.join("\n")),
+        );
+    }
+
+    let banner = fs::read_to_string(executable.with_file_name("version-banner"))?;
+    let pid_file = executable.with_file_name("version-descendant.pid");
+    if pid_file.try_exists()? {
+        // Leave the process group alive without holding the probe pipe open.
+        let child = Command::new(executable)
+            .arg("--version-descendant")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        fs::write(pid_file, child.id().to_string())?;
+    }
+    println!("{banner}");
+    fs::write(executable.with_file_name("version-ran"), "probed\n")
 }
 
 fn emit_hostile_streams() -> io::Result<()> {

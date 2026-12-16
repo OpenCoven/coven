@@ -4,10 +4,10 @@
 //! daemon action or other public submission path in this slice.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result as AnyhowResult};
-use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
@@ -395,7 +395,7 @@ pub(crate) fn store_runtime_terminal_evidence_in(
             verified.evidence.integrity.value.as_str(),
             verified.classification.as_str(),
             verified.evidence.produced_at.as_str(),
-            Utc::now().millis_z(),
+            UtcTime::now().millis_z(),
             canonical,
         ],
     )
@@ -596,7 +596,7 @@ fn exact_stored_match(
         && stored.evidence_digest == evidence.integrity.value.as_str()
         && stored.classification == classification.as_str()
         && stored.produced_at == evidence.produced_at.as_str()
-        && chrono::DateTime::parse_from_rfc3339(&stored.received_at).is_ok()
+        && crate::timestamp::parse_rfc3339(&stored.received_at).is_ok()
         && stored.canonical_json == canonical
 }
 
@@ -812,7 +812,7 @@ const fn evidence_error(code: RuntimeTerminalEvidenceErrorCode) -> RuntimeTermin
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use crate::timestamp::UtcTime;
     use rusqlite::{params, Connection};
     use serde_json::{json, Value};
 
@@ -2252,12 +2252,10 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        chrono::DateTime::parse_from_rfc3339(&received_at).unwrap();
+        crate::timestamp::parse_rfc3339(&received_at).unwrap();
         assert!(
-            chrono::Utc.with_ymd_and_hms(2026, 9, 3, 12, 30, 0).unwrap()
-                <= chrono::DateTime::parse_from_rfc3339(&received_at)
-                    .unwrap()
-                    .with_timezone(&chrono::Utc)
+            UtcTime::from_ymd_hms(2026, 9, 3, 12, 30, 0).unwrap()
+                <= crate::timestamp::parse_rfc3339(&received_at).unwrap()
         );
     }
 }

@@ -63,13 +63,11 @@ pub mod brand {
         g: 0x84,
         b: 0xFF,
     };
-    #[allow(dead_code)]
     pub const DANGER: Rgb = Rgb {
         r: 0xFF,
         g: 0x3B,
         b: 0x30,
     };
-    #[allow(dead_code)]
     pub const SUCCESS: Rgb = Rgb {
         r: 0x30,
         g: 0xD1,
@@ -715,9 +713,9 @@ pub struct Fg {
     appearance: Appearance,
 }
 
-// `Bg` is pre-wired alongside `Fg` for symmetry; full backgrounds via ANSI
-// escape land in a later phase (currently main.rs uses ratatui Style::bg).
-#[allow(dead_code)]
+// `Bg` is retained under `cfg(test)` for ANSI background-escape coverage;
+// production ratatui views use `Style::bg`.
+#[cfg(test)]
 #[derive(Copy, Clone, Debug)]
 pub struct Bg {
     rgb: Rgb,
@@ -754,7 +752,7 @@ impl Fg {
         }
     }
 }
-#[allow(dead_code)]
+#[cfg(test)]
 impl Bg {
     pub(crate) fn with_mode(rgb: Rgb, mode: TerminalMode) -> Self {
         Self {
@@ -763,7 +761,6 @@ impl Bg {
             appearance: appearance(),
         }
     }
-    #[cfg(test)]
     pub(crate) fn with_mode_and_appearance(
         rgb: Rgb,
         mode: TerminalMode,
@@ -785,12 +782,6 @@ impl Reset {
 /// Foreground escape for the active mode.
 pub fn fg(c: Rgb) -> Fg {
     Fg::with_mode(c, mode())
-}
-
-/// Background escape for the active mode.
-#[allow(dead_code)]
-pub fn bg(c: Rgb) -> Bg {
-    Bg::with_mode(c, mode())
 }
 
 /// SGR-reset escape for the active mode. Empty in `NoColor`.
@@ -816,6 +807,7 @@ impl fmt::Display for Fg {
     }
 }
 
+#[cfg(test)]
 impl fmt::Display for Bg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.mode {

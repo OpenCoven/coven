@@ -281,6 +281,42 @@ pub(crate) fn turn(
     runtime: &dyn SessionRuntime,
     authority: RequestAuthority,
 ) -> Result<ApiResponse> {
+    turn_inner(coven_home, body, runtime, authority, None)
+}
+
+/// What a continuation by reply reference is bound to (coven#1962). A bound
+/// turn reaches the cited conversation and its familiar or reaches nothing:
+/// it never creates a pointer, never starts a conversation without history,
+/// and never rotates a stale conversation into a fresh one.
+pub(crate) struct BoundContinuation<'a> {
+    pub(crate) conversation_id: &'a str,
+    pub(crate) familiar_id: Option<&'a str>,
+    pub(crate) harness: &'a str,
+}
+
+/// Deliver `prompt` to the Home conversation held by `scope`, only if it is
+/// still the conversation `bound` names. Every refusal is a
+/// `409 continuation_unavailable` and leaves the pointer on the conversation
+/// it held. A resume the harness rejects leaves one `failed` session row.
+pub(crate) fn continue_bound_turn(
+    coven_home: &Path,
+    scope: &str,
+    prompt: &str,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+    bound: &BoundContinuation<'_>,
+) -> Result<ApiResponse> {
+    let body = json!({ "scope": scope, "prompt": prompt }).to_string();
+    turn_inner(coven_home, Some(&body), runtime, authority, Some(bound))
+}
+
+fn turn_inner(
+    coven_home: &Path,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    authority: RequestAuthority,
+    bound: Option<&BoundContinuation<'_>>,
+) -> Result<ApiResponse> {
     let payload = match parse_optional_body(body) {
         Ok(payload) => payload,
         Err(error) => return invalid_request(error),
@@ -317,6 +353,26 @@ pub(crate) fn turn(
     let _scope_gate = ScopeGate::acquire(coven_home, &scope)?;
     let mut conn = store::open_store(&store_path(coven_home))?;
     let existing = main_session::get_main_session(&conn, &scope)?;
+    if let Some(bound) = bound {
+        // Checked under the scope gate, so a reset cannot slip in between
+        // this comparison and the delivery below.
+        let reason = match existing.as_ref() {
+            Some(record) if record.conversation_id != bound.conversation_id => {
+                Some("conversation_superseded")
+            }
+            Some(record)
+                if record.familiar_id.as_deref() != bound.familiar_id
+                    || record.harness != bound.harness =>
+            {
+                Some("familiar_changed")
+            }
+            Some(_) => None,
+            None => Some("conversation_superseded"),
+        };
+        if let Some(reason) = reason {
+            return crate::reply_attribution_routes::continuation_unavailable(reason, None);
+        }
+    }
     // Validate before pointer creation or input delivery. Existing settings own
     // the scope; a request cannot redirect attachment resolution to another root.
     let attachment_root = existing
@@ -456,6 +512,12 @@ pub(crate) fn turn(
     } else {
         "init"
     };
+    if bound.is_some() && conversation_mode != "resume" {
+        return crate::reply_attribution_routes::continuation_unavailable(
+            "conversation_not_resumable",
+            None,
+        );
+    }
     let launch_mode = if harness_supports_stream_mode(&record.harness) {
         "stream"
     } else {
@@ -580,6 +642,16 @@ pub(crate) fn turn(
                 None,
                 &current_timestamp(),
             )?;
+            if bound.is_some() {
+                // The harness no longer knows the cited conversation. Say so
+                // and stop: an unbound turn would rotate to a fresh
+                // conversation here, which is exactly the silent new exchange
+                // a continuation by reference must not start.
+                return crate::reply_attribution_routes::continuation_unavailable(
+                    "conversation_not_resumable",
+                    None,
+                );
+            }
             if conversation_mode != "resume" {
                 return api_error(502, "main_session_start_failed",
                 "The harness rejected a fresh main-session conversation; no further retry was attempted.",
@@ -958,6 +1030,30 @@ description = "Builds and debugs."
         let conn = store::open_store(&store_path(&h.home)).unwrap();
         store::update_session_status(&conn, session_id, status, Some(0), &current_timestamp())
             .unwrap();
+    }
+
+    #[test]
+    fn a_turn_into_a_root_a_dispatch_holds_is_refused_and_leaves_no_main_session() {
+        let h = home();
+        let holder =
+            crate::dispatch::hold_for_tests(&h.home, Path::new(&h.root), "req-1", "nova", "cody")
+                .unwrap();
+        let turn = json!({ "prompt": "hello", "projectRoot": h.root });
+
+        let (status, body) = call(&h, "POST", "/api/v1/main-session/turn", Some(turn));
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"]["code"], "project_root_reserved");
+        assert_eq!(body["error"]["details"]["sessionId"], holder);
+        assert_eq!(body["error"]["details"]["requestId"], "req-1");
+        assert!(h.runtime.launches.borrow().is_empty());
+        // The pointer born for the refused launch is unwound, as for any
+        // other refused first turn.
+        let (status, _) = call(&h, "GET", "/api/v1/main-session", None);
+        assert_eq!(status, 404);
+
+        // Once the dispatch ends, the same turn starts normally.
+        set_status(&h, &holder, "completed");
+        first_turn(&h);
     }
 
     #[test]

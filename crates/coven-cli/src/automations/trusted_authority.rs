@@ -26,11 +26,11 @@
 //! Only a `permit` dispatches. Approvals are slice 7.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use coven_threads_core::automation_authority::{canonical_digest, verify_dispatch, Domain};
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -56,7 +56,7 @@ use super::threads_decisions::{self, Ed25519, ThreadsDecision};
 use crate::familiar_issuer::{self, BindingPurpose, BindingRequest, IssueRefusal, TargetType};
 
 /// How long an attempt's authorization stays valid.
-const VALIDITY: TimeDelta = TimeDelta::minutes(5);
+const VALIDITY: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
 const POLICY_ID: &str = "coven-runtime-authority-policy:v1";
 const MANIFEST_ID: &str = "coven-protected-surfaces:v1";
 const PROFILE_VERSION: &str = "1.0.0";
@@ -88,15 +88,13 @@ fn descriptor_digest(descriptor: &Value) -> String {
 pub(crate) struct TrustedAuthority<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
-    now: DateTime<Utc>,
-    psyche_workers: Option<&'a super::contract::psyche::Workers>,
+    now: UtcTime,
+    psyche_workers: Option<&'a super::contract::psyche::PairEnrollment>,
 }
 
 impl<'a> TrustedAuthority<'a> {
-    pub(crate) fn new(conn: &'a Connection, coven_home: &'a Path, now: DateTime<Utc>) -> Self {
-        let now = now
-            .duration_trunc(TimeDelta::milliseconds(1))
-            .unwrap_or(now);
+    pub(crate) fn new(conn: &'a Connection, coven_home: &'a Path, now: UtcTime) -> Self {
+        let now = crate::timestamp::truncate_millis(now).unwrap_or(now);
         Self {
             conn,
             coven_home,
@@ -107,7 +105,7 @@ impl<'a> TrustedAuthority<'a> {
 
     pub(super) fn with_psyche_workers(
         mut self,
-        workers: Option<&'a super::contract::psyche::Workers>,
+        workers: Option<&'a super::contract::psyche::PairEnrollment>,
     ) -> Self {
         self.psyche_workers = workers;
         self
@@ -538,15 +536,10 @@ impl<'a> TrustedAuthority<'a> {
         binding: &Value,
         request: &super::contract::psyche::PsycheRequest,
     ) -> Result<Value> {
-        use super::contract::psyche::{PsycheRequest, PAIR_PROFILE, PROFILE};
         let base = &binding["base"];
-        let profile = match request {
-            PsycheRequest::Digest(_) => PROFILE,
-            PsycheRequest::Pair(_) => PAIR_PROFILE,
-            PsycheRequest::Protected(_) => {
-                anyhow::bail!("protected steps require their own owner approval protocol")
-            }
-        };
+        let profile = request
+            .dispatch_profile()
+            .context("protected steps require their own owner approval protocol")?;
         let mut invocation = json!({
             "profile": profile, "audience":"psyche.automation.v1",
             "producerInstance":binding["producer"]["instanceId"], "invocationKey":base["adoptionKey"],
@@ -554,7 +547,7 @@ impl<'a> TrustedAuthority<'a> {
             "requestDigest":super::contract::psyche::digest(&serde_json::to_value(request)?)?,
         });
         if let Some(workers) = self.psyche_workers {
-            invocation["workerEnrollment"] = json!(workers);
+            invocation["workerEnrollment"] = workers.signed();
         }
         for field in [
             "automationId",
@@ -568,7 +561,7 @@ impl<'a> TrustedAuthority<'a> {
         ] {
             invocation[field] = base[field].clone();
         }
-        self.seal(&mut invocation, b"opencoven:coven-psyche-invocation:v1")?;
+        self.seal(&mut invocation, super::contract::psyche::INVOCATION_DOMAIN)?;
         Ok(invocation)
     }
 
@@ -586,6 +579,60 @@ impl<'a> TrustedAuthority<'a> {
             "nonce":nonce,"issuedAt":self.timestamp(self.now),
         });
         self.seal(&mut permit, b"opencoven:coven-psyche-host-admission:v1")?;
+        Ok(permit)
+    }
+
+    /// Response to a live challenge for one worker assignment of an admitted execution.
+    /// It names the exact assignment and admits no other lane.
+    pub(super) fn psyche_worker_admission(
+        &self,
+        invocation: &Value,
+        nonce: &str,
+        execution: &str,
+        role: &str,
+        assignment: &str,
+        dependency: Option<&str>,
+    ) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::WORKER_ADMISSION,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "executionId":execution,"role":role,"assignmentDigest":assignment,"dependency":dependency,
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-worker-admission:v1")?;
+        Ok(permit)
+    }
+
+    /// Stop of the one running worker admitted with `nonce`. It is the admission envelope
+    /// without the dependency, in its own profile and signature domain, so neither an
+    /// admission permit nor a stop of another entry stands in for it.
+    pub(super) fn psyche_worker_stop(
+        &self,
+        invocation: &Value,
+        nonce: &str,
+        execution: &str,
+        role: &str,
+        assignment: &str,
+    ) -> Result<Value> {
+        let mut permit = json!({
+            "profile":super::contract::psyche::WORKER_STOP,
+            "audience":"psyche.automation.v1",
+            "producerInstance":invocation["producerInstance"],
+            "invocationKey":invocation["invocationKey"],
+            "attemptId":invocation["attemptId"],
+            "requestDigest":invocation["requestDigest"],
+            "bindingDigest":invocation["bindingDigest"],
+            "invocationDigest":format!("sha256:{}",invocation["integrity"]["value"].as_str().context("invocation digest")?),
+            "executionId":execution,"role":role,"assignmentDigest":assignment,
+            "nonce":nonce,"issuedAt":self.timestamp(self.now),
+        });
+        self.seal(&mut permit, b"opencoven:coven-psyche-worker-stop:v1")?;
         Ok(permit)
     }
 
@@ -623,7 +670,7 @@ impl<'a> TrustedAuthority<'a> {
         Ok(())
     }
 
-    fn timestamp(&self, value: DateTime<Utc>) -> String {
+    fn timestamp(&self, value: UtcTime) -> String {
         value.millis_z()
     }
 
@@ -772,7 +819,7 @@ impl AuthorityEnvelope {
     fn for_definition(
         definition: &RoutineDefinition,
         authority: &RoutineAuthority,
-        workers: Option<&super::contract::psyche::Workers>,
+        workers: Option<&super::contract::psyche::PairEnrollment>,
     ) -> std::result::Result<Self, String> {
         if let Some(request) = definition
             .authority
@@ -788,9 +835,10 @@ impl AuthorityEnvelope {
                         digest.operation.version(),
                         digest.operation.descriptor_digest(),
                     ),
-                    (PsycheRequest::Pair(_), Some(workers)) => {
-                        (psyche::PAIR_VERSION, workers.descriptor_digest())
-                    }
+                    (PsycheRequest::Pair(pair), Some(workers)) if workers.fits(pair.profile()) => (
+                        pair.descriptor_version(),
+                        workers.descriptor_digest(pair.profile()),
+                    ),
                     _ => return Err(
                         "Psyche pair execution requires a negotiated two-lane authority envelope"
                             .to_owned(),
@@ -799,7 +847,7 @@ impl AuthorityEnvelope {
             return Ok(Self {
                 descriptor_version,
                 digest,
-                capabilities: &["analysis.read"],
+                capabilities: psyche::PAIR_CAPABILITIES,
                 side_effect: json!("local_read"),
             });
         }
@@ -1138,7 +1186,7 @@ mod tests {
         let home = Home::new();
         home.register("adopt:ledger:register");
         create(&home, "notes", r0(), "ACTIVE");
-        authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+        authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
         home
     }
 
@@ -1229,7 +1277,7 @@ mod tests {
     fn an_r0_routine_resolves_to_a_binding_the_contract_accepts() {
         let home = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
-        let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
+        let adapter = TrustedAuthority::new(&transaction, home.path(), UtcTime::now());
         let extensions = adapter.resolve(&request(&home, "a")).unwrap();
         let binding = validated(&adapter, &extensions).unwrap();
         assert_eq!(binding["authorization"]["outcome"], json!("permit"));
@@ -1251,7 +1299,7 @@ mod tests {
 
     fn refusal(home: &Home, request: &AutomationAuthorityRequest) -> AuthorityProfileErrorCode {
         let transaction = home.conn.unchecked_transaction().unwrap();
-        let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
+        let adapter = TrustedAuthority::new(&transaction, home.path(), UtcTime::now());
         adapter.resolve(request).unwrap_err().code()
     }
 
@@ -1259,7 +1307,7 @@ mod tests {
     fn an_attempt_is_authorized_once() {
         let home = home();
         let transaction = home.conn.unchecked_transaction().unwrap();
-        let adapter = TrustedAuthority::new(&transaction, home.path(), Utc::now());
+        let adapter = TrustedAuthority::new(&transaction, home.path(), UtcTime::now());
         adapter.resolve(&request(&home, "once")).unwrap();
         assert_eq!(
             adapter.resolve(&request(&home, "once")).unwrap_err().code(),

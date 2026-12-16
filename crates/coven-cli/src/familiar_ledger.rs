@@ -42,11 +42,11 @@
 //! ledger state it was decided against.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Map, Value};
 
@@ -475,7 +475,6 @@ fn revisions(conn: &Connection, root_id: &str) -> Result<Vec<RevisionRecord>> {
 }
 
 /// One revision by id.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer.
 pub(crate) fn revision(conn: &Connection, revision_id: &str) -> Result<Option<RevisionRecord>> {
     conn.query_row(
         &format!("SELECT {REVISION_COLUMNS} FROM familiar_ledger_revisions WHERE revision_id = ?1"),
@@ -487,7 +486,6 @@ pub(crate) fn revision(conn: &Connection, revision_id: &str) -> Result<Option<Re
 }
 
 /// The live root answering to `roster_id`, and its latest revision.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer (slice 3).
 pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<LedgerHead>> {
     ensure_familiar_ledger_schema(conn)?;
     let Some(root) = live_root(conn, roster_id)? else {
@@ -500,11 +498,10 @@ pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<Led
 /// The Familiar Contract trusted-ledger observation of `root_id` at
 /// `observed_at`: `{generation, headRevisionId, status, observedAt,
 /// revokedAt?}`, read in one statement so its fields agree.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer (slice 3).
 pub(crate) fn observation(
     conn: &Connection,
     root_id: &str,
-    observed_at: DateTime<Utc>,
+    observed_at: UtcTime,
 ) -> Result<Option<Value>> {
     ensure_familiar_ledger_schema(conn)?;
     conn.query_row(
@@ -533,7 +530,6 @@ pub(crate) fn observation(
 
 /// Whether the familiar's current declarations still match `head`. The issuer
 /// refuses a binding when they do not, so the owner must adopt them first.
-#[cfg_attr(not(test), allow(dead_code))] // Read by the binding issuer (slice 3).
 pub(crate) fn head_is_current(coven_home: &Path, head: &LedgerHead) -> Result<bool> {
     let declarations = match read_declarations(coven_home, &head.root.roster_id)? {
         Ok(declarations) => declarations,
@@ -576,7 +572,7 @@ pub(crate) fn route(
     conn: &Connection,
     coven_home: &Path,
     authority: CommandAuthority,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> (u16, ControlActionResponse) {
     let action = payload
         .get("action")
@@ -647,7 +643,7 @@ fn execute(
     coven_home: &Path,
     action: &str,
     payload: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Outcome> {
     let adoption_key = match required_text(payload, "adoptionKey") {
         Ok(key) => key.to_owned(),
@@ -657,8 +653,8 @@ fn execute(
         return Ok(Err(invalid("`adoptionKey` is not a valid adoption key")));
     }
     let request_digest = familiar_contract::digest_object(payload);
-    let now = chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::milliseconds(1))
-        .context("ledger time cannot be represented")?;
+    let now =
+        crate::timestamp::truncate_millis(now).context("ledger time cannot be represented")?;
     ensure_familiar_ledger_schema(conn)?;
     if let Some(replayed) = replay(conn, &adoption_key, action, &request_digest)? {
         return Ok(replayed);
@@ -769,7 +765,7 @@ struct Command<'a> {
     conn: &'a Connection,
     coven_home: &'a Path,
     payload: &'a Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
     adoption_key: &'a str,
     request_digest: &'a str,
 }
@@ -1286,7 +1282,7 @@ fn get(conn: &Connection, payload: &Value) -> Result<std::result::Result<Value, 
 
 /// The millisecond UTC form both the Familiar Contract and Coven's authority
 /// timestamps accept.
-fn timestamp(at: DateTime<Utc>) -> String {
+fn timestamp(at: UtcTime) -> String {
     at.millis_z()
 }
 
@@ -1302,7 +1298,6 @@ fn random_hex() -> Result<String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     const WARD: &str = "principal_key_fingerprint = \"SHA256:abc\"\nprotected_surface = [\"SOUL.md\"]\n\n[[surface]]\npath = \"SOUL.md\"\ntier = 0\n";
 
@@ -1410,10 +1405,10 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn at(seconds: i64) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 3, 21, 0, 0).unwrap()
-            + chrono::TimeDelta::seconds(seconds)
-            + chrono::TimeDelta::microseconds(400)
+    pub(crate) fn at(seconds: i64) -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 3, 21, 0, 0).unwrap()
+            + jiff::SignedDuration::from_secs(seconds)
+            + jiff::SignedDuration::from_micros(400)
     }
 
     pub(crate) fn revision_id(result: &Value) -> String {

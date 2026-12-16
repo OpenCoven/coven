@@ -13,6 +13,18 @@ The release is **driven by a signed git tag**. No `workflow_dispatch`, no manual
 
 Source package versions stay `0.0.0` in the repo. The published version comes from the tag name (`v0.0.17` → `0.0.17`) and is stamped into the wrapper and native packages at publish time by `scripts/publish-npm.mjs`.
 
+## Qualify desktop compatibility before signing
+
+The CLI release owner checks out the exact proposed commit and runs `python3 scripts/check-chat-release.py "$TAG" --describe` with Python 3.11+ and authenticated GitHub CLI read access. This prints the contract for the candidate, the most recently published stable Chat and the most recently published Chat preview when available. It includes the Threads revision, daemon protocol and engine lock digest. Description alone grants no approval.
+
+The Chat maintainer qualifies the packaged desktops against this candidate on disposable profiles. Record platform builds and checksums, fresh onboarding, previous and current databases, a populated migration and reopening by each distributed client, matching and stale daemons, engine selection, conflicting CLI paths and conversation continuity after restart. Include the active installer pins, support diagnostics and offline recovery. A client which explicitly stops before opening an incompatible runtime needs a tested compatible fallback. A failure such as the 0.5.2 reader rejecting a 0.5.3 audit store blocks qualification.
+
+If a reader cannot reopen the resulting store, ship a compatible reader and daemon transition first. Keep writers on the existing format until supported consumers can read the new format. Communicate the minimum client, restart and backup requirements and downgrade limits before enabling writes. Never roll back a migrated database by installing an older binary. Pause distribution and prepare a forward fix if the transition fails.
+
+After successful tests, submit a reviewed JSON file to OpenCoven/chat main under `docs/cli-qualification/<full-cli-commit>.json`. Set `contract` to the entire printed object, `evidence` to the GitHub issue, PR or Actions run URL holding the results, and `passed` to an object with boolean true for each of `migration`, `daemon`, `engine`, `onboarding` and `continuity`. Reviewers verify the linked evidence. Automation verifies the reference format and exact contract, and cannot assess the substance of a human report.
+
+Run `python3 scripts/check-chat-release.py "$TAG"` from the same commit before signing. Missing records, unavailable GitHub metadata or drift stop the npm release gate, npm publication and GitHub release verification. Requalify changed inputs through Chat review before retrying. If npm has already published, retain its immutable versions and follow the existing GitHub reconciliation process. Each subsequent Chat installer pin change still requires independent asset and desktop qualification.
+
 ## One-time setup (per package, per fresh npm publisher)
 
 ### Bootstrap a new native package
@@ -605,7 +617,7 @@ If GitHub never assigned a runner (`The job was not acquired by Runner`), there 
 
 The `coven-release-publication-authorization-vX.Y.Z` artifact names each control that failed. Nothing has been published at that point, and a re-run repeats the same decision unless a live control changed. Fix the cause on `main`, then push a new signed tag with a bumped patch number. Leave the refused tag in place, and certify the new commit, because the old packet names a different one.
 
-For packaging-related PRs, Intel onboarding builds the PR head on `macos-15-intel`. Merge-queue runs use the queue commit. On a push to `main`, all four native onboarding jobs must pass. The smoke checks the full commit literal and compares the installed native executable with the built executable by SHA-256. The job log records both identities and the native tarball digest.
+A packaging-related PR smokes the Linux package only. The merge queue then builds the queue commit, which is the commit that lands, on Linux, Windows and `macos-15-intel`, and `PR gate` refuses the entry if any of the three is skipped or fails. On a push to `main`, all four native onboarding jobs must pass. The smoke checks the full commit literal and compares the installed native executable with the built executable by SHA-256. The job log records both identities and the native tarball digest.
 
 Before tagging, require the successful main push run for the intended SHA. The tag workflow builds new binaries with the release version and checks the tagged SHA and version on those artifacts immediately before publication.
 

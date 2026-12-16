@@ -6,11 +6,11 @@
 //! commits. The restarted daemon must launch the slot exactly once, through
 //! the receipt-proven recovery its retry policy selects. Every launch goes
 //! through a no-op runtime; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -234,10 +234,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite once the tick has claimed the slot.
@@ -628,7 +626,7 @@ fn snapshot(conn: &Connection) -> Result<Vec<Vec<rusqlite::types::Value>>, &'sta
 }
 
 /// Ends the launched session the way a runtime reports a clean exit.
-fn end_session(conn: &Connection, now: DateTime<Utc>) -> Result<(), &'static str> {
+fn end_session(conn: &Connection, now: UtcTime) -> Result<(), &'static str> {
     let session_id: String = conn
         .query_row(
             "SELECT id FROM sessions WHERE status = 'running'",

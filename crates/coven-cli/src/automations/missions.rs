@@ -39,10 +39,10 @@
 //! a client learns about it.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
@@ -129,12 +129,12 @@ pub fn execute_mission_submit(
     runtime: &dyn SessionRuntime,
     authority: CommandAuthority,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<MissionExecution, String> {
     // The launch reads the wall clock, so `validUntil` passing while the
     // daemon works on it is seen.
     execute_mission_submit_with_clock(conn, runtime, authority, body, now, &mut || {
-        Utc::now().max(now)
+        UtcTime::now().max(now)
     })
 }
 
@@ -146,8 +146,8 @@ pub(crate) fn execute_mission_submit_launching_at(
     runtime: &dyn SessionRuntime,
     authority: CommandAuthority,
     body: Value,
-    now: DateTime<Utc>,
-    launch_at: DateTime<Utc>,
+    now: UtcTime,
+    launch_at: UtcTime,
 ) -> Result<MissionExecution, String> {
     execute_mission_submit_with_clock(conn, runtime, authority, body, now, &mut || launch_at)
 }
@@ -158,8 +158,8 @@ pub(crate) fn execute_mission_submit_with_clock(
     runtime: &dyn SessionRuntime,
     authority: CommandAuthority,
     body: Value,
-    now: DateTime<Utc>,
-    clock: &mut dyn FnMut() -> DateTime<Utc>,
+    now: UtcTime,
+    clock: &mut dyn FnMut() -> UtcTime,
 ) -> Result<MissionExecution, String> {
     let (adoption_key, payload, digest) = match owner_request(authority, &body, SUBMIT_COMMAND)? {
         Ok(request) => request,
@@ -221,13 +221,13 @@ pub(crate) fn launch_mission(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     mission_id: &str,
-    clock: &mut dyn FnMut() -> DateTime<Utc>,
+    clock: &mut dyn FnMut() -> UtcTime,
 ) -> Result<(), String> {
     let Some(waiting) = waiting_mission(conn, mission_id)? else {
         return Ok(());
     };
     let now = clock();
-    let refuse = |reason: &str, at: DateTime<Utc>| {
+    let refuse = |reason: &str, at: UtcTime| {
         settle_occurrence(conn, &waiting.occurrence_id, "failed", Some(reason), at).map(|_| ())
     };
     if now >= waiting.valid_until {
@@ -307,7 +307,7 @@ struct Waiting {
     occurrence_id: String,
     root_id: String,
     revision_id: String,
-    valid_until: DateTime<Utc>,
+    valid_until: UtcTime,
 }
 
 fn waiting_mission(conn: &Connection, mission_id: &str) -> Result<Option<Waiting>, String> {
@@ -332,11 +332,9 @@ fn waiting_mission(conn: &Connection, mission_id: &str) -> Result<Option<Waiting
             occurrence_id,
             root_id,
             revision_id,
-            valid_until: DateTime::parse_from_rfc3339(&valid_until)
-                .map_err(|error| {
-                    format!("mission `{mission_id}` has an invalid validUntil: {error}")
-                })?
-                .with_timezone(&Utc),
+            valid_until: crate::timestamp::parse_rfc3339(&valid_until).map_err(|error| {
+                format!("mission `{mission_id}` has an invalid validUntil: {error}")
+            })?,
         })
     })
     .transpose()
@@ -403,7 +401,7 @@ pub(crate) struct DispatchGrant {
     pub adoption_key: String,
     pub request_digest: String,
     pub submitted_at: String,
-    pub valid_until: DateTime<Utc>,
+    pub valid_until: UtcTime,
     pub familiar_root_id: String,
     pub familiar_revision_id: String,
     pub scopes: Vec<Value>,
@@ -415,6 +413,7 @@ impl DispatchGrant {
     pub(crate) fn authority(&self) -> RoutineAuthority {
         RoutineAuthority {
             psyche_request: None,
+            psyche_familiar_restrictions: None,
             action_type: "analysis.read".to_owned(),
             risk_class: RoutineRiskClass::R0,
             capabilities: vec!["analysis.read".to_owned()],
@@ -482,9 +481,8 @@ pub(crate) fn dispatch_grant(
         adoption_key,
         request_digest,
         submitted_at,
-        valid_until: DateTime::parse_from_rfc3339(&valid_until)
-            .context("the mission's validUntil is invalid")?
-            .with_timezone(&Utc),
+        valid_until: crate::timestamp::parse_rfc3339(&valid_until)
+            .context("the mission's validUntil is invalid")?,
         familiar_root_id,
         familiar_revision_id,
         scopes,
@@ -524,7 +522,7 @@ pub fn execute_mission_cancel(
     runtime: &dyn SessionRuntime,
     authority: CommandAuthority,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<MissionExecution, String> {
     let (adoption_key, payload, digest) = match owner_request(authority, &body, CANCEL_COMMAND)? {
         Ok(request) => request,
@@ -657,7 +655,7 @@ fn cancel(
     runtime: &dyn SessionRuntime,
     adoption_key: &str,
     request: &MissionCancelPayload,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<Value, ErrorEnvelope>, String> {
     let mission_id = request.mission_id.as_str();
     let Some(view) = owner_mission_view(conn, mission_id)? else {
@@ -764,7 +762,7 @@ pub(crate) fn checked_owner(
                 )
             });
     }
-    super::owner_grants::owner_principal_id(conn, &iso(Utc::now())).map_err(|_| inaccessible())
+    super::owner_grants::owner_principal_id(conn, &iso(UtcTime::now())).map_err(|_| inaccessible())
 }
 
 pub(crate) fn execute_mission_owner(
@@ -961,7 +959,7 @@ fn adopt(
     mission_id: &str,
     digest: &str,
     decided: &Result<Value, ErrorEnvelope>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(), String> {
     let stored = match decided {
         Ok(result) => json!({ "outcome": "committed", "result": result }),
@@ -1073,24 +1071,23 @@ fn claim_in(
     adoption_key: &str,
     digest: &str,
     request: &MissionSubmitPayload,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<Value, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
 
-    let Ok(valid_until) = DateTime::parse_from_rfc3339(request.valid_until.as_str()) else {
+    let Ok(valid_until) = crate::timestamp::parse_rfc3339(request.valid_until.as_str()) else {
         return refuse(
             ErrorCode::ValidationFailed,
             "validUntil is not an RFC 3339 instant".to_owned(),
         );
     };
-    let valid_until = valid_until.with_timezone(&Utc);
     if valid_until <= now {
         return refuse(
             ErrorCode::ValidationFailed,
             "validUntil has already passed".to_owned(),
         );
     }
-    if valid_until > now + Duration::minutes(MAX_VALIDITY_MINUTES) {
+    if valid_until > now + jiff::SignedDuration::from_mins(MAX_VALIDITY_MINUTES) {
         return refuse(
             ErrorCode::ValidationFailed,
             format!("validUntil must be at most {MAX_VALIDITY_MINUTES} minutes after the request"),
@@ -1214,7 +1211,7 @@ fn claim_in(
         .map_err(|error| format!("mission definition is invalid: {error}"))?;
     super::store::insert_definition_at(conn, &definition, &submitted_at)
         .map_err(|error| format!("failed to record the mission's definition: {error:#}"))?;
-    let lease_minutes = ((valid_until - now).num_seconds() + 59) / 60;
+    let lease_minutes = ((valid_until - now).as_secs() + 59) / 60;
     if !insert_claimed_occurrence(
         conn,
         &occurrence_id,
@@ -1648,9 +1645,8 @@ fn cancellation(
 }
 
 /// A timestamp the mission's records store.
-fn instant(text: &str) -> Result<DateTime<Utc>, String> {
-    DateTime::parse_from_rfc3339(text)
-        .map(|instant| instant.with_timezone(&Utc))
+fn instant(text: &str) -> Result<UtcTime, String> {
+    crate::timestamp::parse_rfc3339(text)
         .map_err(|error| format!("a mission record holds an invalid timestamp: {error}"))
 }
 
@@ -1908,7 +1904,7 @@ fn reported_usage(event: &Value) -> Value {
 pub(crate) fn stop_withdrawn_missions(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Vec<String>, String> {
     let running: Vec<(String, String, String, String)> = {
         let mut statement = conn
@@ -2036,7 +2032,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
         .expect("mission error messages satisfy protocol bounds")
 }
 
-fn iso(at: DateTime<Utc>) -> String {
+fn iso(at: UtcTime) -> String {
     at.millis_z()
 }
 
@@ -2066,11 +2062,11 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> UtcTime {
         at(60)
     }
 
-    fn payload(fixture: &Fixture, requested_at: DateTime<Utc>) -> Value {
+    fn payload(fixture: &Fixture, requested_at: UtcTime) -> Value {
         json!({
             "familiar": { "rootId": fixture.root_id, "revisionId": fixture.revision_id },
             // What the catalog advertises, so every commit below proves the
@@ -2082,7 +2078,7 @@ mod tests {
                 "prompt": "Read the open issues and summarize them.",
             },
             "limits": { "timeoutMinutes": 10 },
-            "validUntil": iso(requested_at + Duration::minutes(10)),
+            "validUntil": iso(requested_at + jiff::SignedDuration::from_mins(10)),
         })
     }
 
@@ -2170,7 +2166,7 @@ mod tests {
             &NoopSessionRuntime,
             authority,
             body,
-            now() + Duration::seconds(5),
+            now() + jiff::SignedDuration::from_secs(5),
         )
         .unwrap()
     }
@@ -2288,12 +2284,16 @@ mod tests {
         let edits: Vec<(&str, Edit, &str)> = vec![
             (
                 "past",
-                Box::new(|body| body["validUntil"] = json!(iso(now() - Duration::minutes(1)))),
+                Box::new(|body| {
+                    body["validUntil"] = json!(iso(now() - jiff::SignedDuration::from_mins(1)))
+                }),
                 "VALIDATION_FAILED",
             ),
             (
                 "far",
-                Box::new(|body| body["validUntil"] = json!(iso(now() + Duration::minutes(16)))),
+                Box::new(|body| {
+                    body["validUntil"] = json!(iso(now() + jiff::SignedDuration::from_mins(16)))
+                }),
                 "VALIDATION_FAILED",
             ),
             (
@@ -2639,15 +2639,21 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'injected outer adoption failure'); END;",
             )
             .unwrap();
-        let error = execute_mission_cancel(
+        // Neither failure message formats a value from the daemon: its error
+        // text can carry a session identifier, and so can a returned mission.
+        let Err(error) = execute_mission_cancel(
             &fixture.home.conn,
             &NoopSessionRuntime,
             CommandAuthority::OwnerLocal,
             request.clone(),
             now(),
-        )
-        .unwrap_err();
-        assert!(error.contains("injected outer adoption failure"), "{error}");
+        ) else {
+            panic!("the injected adoption failure must refuse the cancel");
+        };
+        assert!(
+            error.contains("injected outer adoption failure"),
+            "the cancellation failed for another reason than the injected outer adoption failure"
+        );
         assert_eq!(view_of(&fixture, &mission_id)["state"], "cancelled");
         fixture
             .home
@@ -3089,7 +3095,7 @@ mod tests {
         let fixture = fixture();
         let conn = &fixture.home.conn;
         let key = "adopt:mission:wire";
-        let requested_at = Utc::now();
+        let requested_at = UtcTime::now();
         let route = |request: Value| {
             let (status, response) = crate::control_plane::route_action_at(
                 request,
@@ -3194,19 +3200,15 @@ mod tests {
         use std::cell::{Cell, RefCell};
         use std::rc::Rc;
 
-        use chrono::{DurationRound, TimeDelta};
-
         use super::*;
         use crate::automations::cancel_commands::execute_occurrence_cancel;
         use crate::automations::trusted_launch::test_support::{scope, Fixture, RecordingRuntime};
 
-        fn real_now() -> DateTime<Utc> {
-            Utc::now()
-                .duration_trunc(TimeDelta::milliseconds(1))
-                .unwrap()
+        fn real_now() -> UtcTime {
+            crate::timestamp::truncate_millis(UtcTime::now()).unwrap()
         }
 
-        fn body(fixture: &Fixture, key: &str, at: DateTime<Utc>) -> Value {
+        fn body(fixture: &Fixture, key: &str, at: UtcTime) -> Value {
             let head = fixture.home.head();
             json!({
                 "action": SUBMIT_ACTION,
@@ -3220,7 +3222,7 @@ mod tests {
                     "prompt": "Read the notes and summarize them.",
                 },
                 "limits": { "timeoutMinutes": 10 },
-                "validUntil": iso(at + Duration::minutes(10)),
+                "validUntil": iso(at + jiff::SignedDuration::from_mins(10)),
             })
         }
 
@@ -3228,7 +3230,7 @@ mod tests {
             fixture: &Fixture,
             runtime: &dyn SessionRuntime,
             body: Value,
-            at: DateTime<Utc>,
+            at: UtcTime,
         ) -> MissionExecution {
             execute_mission_submit(
                 &fixture.home.conn,
@@ -3242,7 +3244,7 @@ mod tests {
 
         /// Records the mission `key` names and leaves it queued, as a daemon
         /// whose dispatch is busy would.
-        fn hold_on(fixture: &Fixture, key: &str, at: DateTime<Utc>) -> String {
+        fn hold_on(fixture: &Fixture, key: &str, at: UtcTime) -> String {
             let request: MissionSubmitPayload =
                 serde_json::from_value(flat_payload(&body(fixture, key, at))).unwrap();
             let transaction = rusqlite::Transaction::new_unchecked(
@@ -3318,8 +3320,8 @@ mod tests {
         /// client would.
         struct Staged {
             inner: RecordingRuntime,
-            time: Rc<Cell<DateTime<Utc>>>,
-            later: DateTime<Utc>,
+            time: Rc<Cell<UtcTime>>,
+            later: UtcTime,
             during: Option<Stage>,
             store: std::path::PathBuf,
             seen_while_stopping: RefCell<Vec<Value>>,
@@ -3327,8 +3329,8 @@ mod tests {
 
         fn staged(
             fixture: &Fixture,
-            time: &Rc<Cell<DateTime<Utc>>>,
-            later: DateTime<Utc>,
+            time: &Rc<Cell<UtcTime>>,
+            later: UtcTime,
             during: Option<Stage>,
         ) -> Staged {
             Staged {
@@ -3476,7 +3478,7 @@ mod tests {
                 &fixture,
                 &runtime,
                 body(&fixture, key, at),
-                at + Duration::seconds(1),
+                at + jiff::SignedDuration::from_secs(1),
             ));
             assert!(replayed);
             assert_eq!(replay, answer);
@@ -3598,7 +3600,7 @@ mod tests {
                 let mission_id = hold_on(&fixture, &format!("adopt:mission:{name}"), at);
                 change(&fixture);
                 launch_mission(&fixture.home.conn, &runtime, &mission_id, &mut || {
-                    at + Duration::seconds(after_seconds)
+                    at + jiff::SignedDuration::from_secs(after_seconds)
                 })
                 .unwrap();
                 let view = view_at(&fixture, &mission_id);
@@ -3625,7 +3627,7 @@ mod tests {
                     &runtime,
                     CommandAuthority::OwnerLocal,
                     cancel_body("adopt:mission-cancel:after", &mission_id),
-                    at + Duration::seconds(1),
+                    at + jiff::SignedDuration::from_secs(1),
                 )
                 .unwrap(),
             );
@@ -3665,11 +3667,14 @@ mod tests {
                 &session_of(&fixture, &mission_id),
                 "completed",
                 Some(0),
-                &iso(at + Duration::seconds(1)),
+                &iso(at + jiff::SignedDuration::from_secs(1)),
             )
             .unwrap());
-            crate::automations::runner::settle_finished_runs(conn, at + Duration::seconds(2))
-                .unwrap();
+            crate::automations::runner::settle_finished_runs(
+                conn,
+                at + jiff::SignedDuration::from_secs(2),
+            )
+            .unwrap();
             let view = view_at(&fixture, &mission_id);
             assert_eq!(
                 state(&view),
@@ -3699,11 +3704,13 @@ mod tests {
             assert_eq!(state(&running_view).0, "running");
 
             revoke(&fixture);
-            assert!(
-                stop_withdrawn_missions(conn, &runtime, at + Duration::seconds(1))
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(stop_withdrawn_missions(
+                conn,
+                &runtime,
+                at + jiff::SignedDuration::from_secs(1)
+            )
+            .unwrap()
+            .is_empty());
             // While the stop is in flight, a reader sees it cancelling.
             {
                 let seen = runtime.seen_while_stopping.borrow();
@@ -3746,7 +3753,8 @@ mod tests {
                 .unwrap()
             };
             assert_eq!(stops(), 1);
-            stop_withdrawn_missions(conn, &runtime, at + Duration::seconds(2)).unwrap();
+            stop_withdrawn_missions(conn, &runtime, at + jiff::SignedDuration::from_secs(2))
+                .unwrap();
             assert_eq!(stops(), 1, "the stop is asked for once");
             assert_eq!(runtime.seen_while_stopping.borrow().len(), 1);
         }
@@ -3768,7 +3776,7 @@ mod tests {
                     &runtime,
                     CommandAuthority::OwnerLocal,
                     body,
-                    at + Duration::seconds(1),
+                    at + jiff::SignedDuration::from_secs(1),
                 )
                 .unwrap()
             };
@@ -3818,7 +3826,7 @@ mod tests {
             fixture: &Fixture,
             runtime: &Staged,
             key: &str,
-            at: DateTime<Utc>,
+            at: UtcTime,
         ) -> MissionExecution {
             let time = Rc::clone(&runtime.time);
             execute_mission_submit_with_clock(
@@ -3840,7 +3848,7 @@ mod tests {
             let runtime = staged(
                 &fixture,
                 &time,
-                at + Duration::minutes(11),
+                at + jiff::SignedDuration::from_mins(11),
                 Some(Stage::Preflight),
             );
             let key = "adopt:mission:expires-in-preflight";
@@ -3865,7 +3873,7 @@ mod tests {
             ] {
                 let fixture = Fixture::new();
                 let at = real_now();
-                let observed_at = at + Duration::minutes(minutes);
+                let observed_at = at + jiff::SignedDuration::from_mins(minutes);
                 let time = Rc::new(Cell::new(at));
                 let runtime = staged(&fixture, &time, observed_at, Some(Stage::FailedPreflight));
                 let key = "adopt:mission:failed-preflight-clock";
@@ -3886,7 +3894,7 @@ mod tests {
                 inner: RecordingRuntime,
                 path: PathBuf,
                 request: Value,
-                at: DateTime<Utc>,
+                at: UtcTime,
                 kills: Cell<usize>,
             }
             impl SessionRuntime for CancelDuringLaunch {
@@ -4024,7 +4032,7 @@ mod tests {
                     &runtime,
                     CommandAuthority::OwnerLocal,
                     request.clone(),
-                    at + Duration::seconds(1),
+                    at + jiff::SignedDuration::from_secs(1),
                 )
                 .unwrap(),
             );
@@ -4038,7 +4046,7 @@ mod tests {
                     &runtime,
                     CommandAuthority::OwnerLocal,
                     request,
-                    at + Duration::seconds(2),
+                    at + jiff::SignedDuration::from_secs(2),
                 )
                 .unwrap(),
             );
@@ -4061,7 +4069,7 @@ mod tests {
             let runtime = staged(
                 &fixture,
                 &time,
-                at + Duration::minutes(11),
+                at + jiff::SignedDuration::from_mins(11),
                 Some(Stage::Launch),
             );
             let key = "adopt:mission:expires-in-launch";
@@ -4108,7 +4116,7 @@ mod tests {
                         "adoptionKey": forged,
                         "occurrenceId": occurrence_id,
                     }),
-                    at + Duration::seconds(1),
+                    at + jiff::SignedDuration::from_secs(1),
                 )
                 .unwrap();
                 let CancelExecution::Rejected(error) = answer else {
@@ -4270,7 +4278,7 @@ mod tests {
                     &runtime,
                     CommandAuthority::OwnerLocal,
                     request,
-                    at + Duration::seconds(31),
+                    at + jiff::SignedDuration::from_secs(31),
                 )
                 .unwrap(),
             );

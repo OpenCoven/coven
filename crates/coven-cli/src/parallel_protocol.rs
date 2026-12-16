@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,6 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::DateTime;
 const CLAIM_TTL_SECONDS: u64 = 60 * 60;
 /// Passes allowed through the acquire loop. Each pass either settles the claim
 /// or loses a race to another agent, and a loser only re-runs after the winner
@@ -277,6 +277,45 @@ pub(crate) fn claim_status(json: bool) -> Result<()> {
     Ok(())
 }
 
+/// Read under the verified Git common directory. A partial registry read must
+/// never be interpreted as an empty set by a retirement consumer.
+pub(crate) fn maintenance_claims(
+    common_dir: &Path,
+    branch: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let dir = common_dir.join("agent-claims");
+    let entries = match fs::symlink_metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => fs::read_dir(&dir)?,
+        Ok(_) => anyhow::bail!("unexpected claim registry type"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let now = unix_now();
+    let mut result = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        anyhow::ensure!(
+            entry.file_type()?.is_file(),
+            "ambiguous claim registry entry"
+        );
+        let ClaimFileState::Parsed(claim) = read_claim_file(&entry.path())? else {
+            anyhow::bail!("incomplete claim registry");
+        };
+        anyhow::ensure!(
+            entry.file_name() == std::ffi::OsStr::new(&branch_slug(&claim.branch)),
+            "ambiguous claim identity"
+        );
+        if claim.branch == branch {
+            result.push(claim_status_value(&claim, now));
+        } else if claim.is_active(now) && claim.branch.starts_with("issue-") {
+            // The v1 registry permits an issue key in place of a Git branch.
+            // HEAD alone cannot distinguish two worktrees at the same commit.
+            anyhow::bail!("active issue claim has no authoritative worktree binding");
+        }
+    }
+    Ok(result)
+}
+
 fn format_claim_status_row(claim: &Claim, now: u64) -> String {
     let state = if claim.is_active(now) {
         "active"
@@ -292,21 +331,25 @@ fn format_claim_status_row(claim: &Claim, now: u64) -> String {
     )
 }
 
+fn claim_status_value(claim: &Claim, now: u64) -> serde_json::Value {
+    serde_json::json!({
+        "branch": claim.branch,
+        "agent_id": claim.agent_id,
+        "state": if claim.is_active(now) { "active" } else { "expired" },
+        "acquired_at": claim.acquired_at,
+        "acquired_at_rfc3339": format_epoch_utc(claim.acquired_at),
+        "expires_at": claim.expires_at,
+        "expires_at_rfc3339": format_epoch_utc(claim.expires_at),
+        "head": claim.head,
+    })
+}
+
 fn render_claim_status_json(claims: &[Claim], now: u64) -> Result<String> {
     let value = serde_json::json!({
         "claims": claims
             .iter()
             .map(|claim| {
-                serde_json::json!({
-                    "branch": claim.branch,
-                    "agent_id": claim.agent_id,
-                    "state": if claim.is_active(now) { "active" } else { "expired" },
-                    "acquired_at": claim.acquired_at,
-                    "acquired_at_rfc3339": format_epoch_utc(claim.acquired_at),
-                    "expires_at": claim.expires_at,
-                    "expires_at_rfc3339": format_epoch_utc(claim.expires_at),
-                    "head": claim.head,
-                })
+                claim_status_value(claim, now)
             })
             .collect::<Vec<_>>(),
     });
@@ -314,11 +357,11 @@ fn render_claim_status_json(claims: &[Claim], now: u64) -> Result<String> {
 }
 
 /// Render an epoch-seconds timestamp as RFC 3339 UTC (e.g. `2026-01-01T00:00:00Z`).
-/// Falls back to the raw epoch value if it does not fit a chrono timestamp.
+/// Falls back to the raw epoch value if it does not fit the supported timestamp range.
 fn format_epoch_utc(epoch_seconds: u64) -> String {
     i64::try_from(epoch_seconds)
         .ok()
-        .and_then(|seconds| DateTime::from_timestamp(seconds, 0))
+        .and_then(|seconds| UtcTime::from_timestamp(seconds, 0))
         .map(|timestamp| timestamp.secs_z())
         .unwrap_or_else(|| epoch_seconds.to_string())
 }

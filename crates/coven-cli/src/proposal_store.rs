@@ -78,7 +78,7 @@ fn process_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-struct ProposalStoreLock {
+pub(crate) struct ProposalStoreLock {
     _process: MutexGuard<'static, ()>,
     file: fs::File,
 }
@@ -210,6 +210,27 @@ pub(crate) fn reconcile_invalid_active_names(coven_home: &Path) -> Result<()> {
     }
     let _guard = ProposalStoreLock::acquire(&pending_dir)?;
     reconcile_non_utf8_active_names_locked(&pending_dir)
+}
+
+/// Run `observe` under the pending proposal store lock, so that what it sees
+/// of pending, claim and quarantine names is consistent with every rename in
+/// the store (each of which takes this lock). Without a pending directory
+/// there is no entry to observe and nothing to lock.
+pub(crate) fn with_store_lock<T>(
+    coven_home: &Path,
+    observe: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let pending_dir = coven_home.join("pending");
+    match fs::symlink_metadata(&pending_dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {
+            let _guard = ProposalStoreLock::acquire(&pending_dir)?;
+            observe()
+        }
+        Ok(_) => anyhow::bail!("pending proposal store is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => observe(),
+        Err(error) => Err(error)
+            .with_context(|| format!("reading pending proposal store {}", pending_dir.display())),
+    }
 }
 
 pub(crate) fn quarantine(coven_home: &Path, path: &Path, reason: &str) -> Result<Option<PathBuf>> {
@@ -416,14 +437,25 @@ pub(crate) fn publish_new(coven_home: &Path, path: &Path, body: &[u8]) -> Result
 pub(crate) fn restore_missing(coven_home: &Path, path: &Path, body: &[u8]) -> Result<()> {
     let dir = coven_home.join("pending");
     anyhow::ensure!(path.parent() == Some(dir.as_path()));
-    let _guard = ProposalStoreLock::acquire(&dir)?;
-    let usage = pending_proposal_usage(&dir, Some(path))?;
-    validate_quota(usage, body.len() as u64)?;
-    let mut stage = tempfile::NamedTempFile::new_in(&dir)?;
-    stage.write_all(body)?;
-    stage.as_file().sync_all()?;
-    stage.persist_noclobber(path)?;
-    crate::durable_fs::sync_parent(path)
+    lock_for_restore(coven_home)?.publish(coven_home, path, body)
+}
+
+pub(crate) fn lock_for_restore(home: &Path) -> Result<ProposalStoreLock> {
+    ProposalStoreLock::acquire(&home.join("pending"))
+}
+
+impl ProposalStoreLock {
+    pub(crate) fn publish(&self, home: &Path, path: &Path, body: &[u8]) -> Result<()> {
+        let dir = home.join("pending");
+        anyhow::ensure!(path.parent() == Some(dir.as_path()));
+        let usage = pending_proposal_usage(&dir, Some(path))?;
+        validate_quota(usage, body.len() as u64)?;
+        let mut stage = tempfile::NamedTempFile::new_in(&dir)?;
+        stage.write_all(body)?;
+        stage.as_file().sync_all()?;
+        stage.persist_noclobber(path)?;
+        crate::durable_fs::sync_parent(path)
+    }
 }
 
 pub(crate) fn replace_existing(path: &Path, body: &[u8]) -> Result<()> {

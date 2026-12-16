@@ -1,7 +1,7 @@
 //! Reconnection admission against the same durable authority as signed requests.
+use crate::timestamp::UtcTime;
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 
 use super::Pairing;
 use crate::mobile_memory::{
@@ -16,7 +16,7 @@ pub fn check_current(
     registry: &DeviceRegistry,
     pairing: &Pairing,
     direct: bool,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     registry.reload()?;
     let current = registry

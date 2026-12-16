@@ -387,6 +387,54 @@ impl Drop for BackgroundCleanup<'_> {
     }
 }
 
+fn assert_background_guidance(home: &Path, message: &str) {
+    for expected in [
+        "mobile gateway configuration",
+        "mobile/gateway.json",
+        "non-zero",
+        "coven daemon restart",
+    ] {
+        // Capture only on failure, before the stop command can change the log.
+        // A record seen here may have arrived after the CLI stopped waiting.
+        assert!(
+            message.contains(expected),
+            "missing {expected}: {message}\nbefore background cleanup:\n{}",
+            daemon_startup_diagnostics::capture_startup_checkpoints(home)
+        );
+    }
+    assert!(!message.contains("192.168.1.10"), "{message}");
+}
+
+#[test]
+fn missing_background_guidance_preserves_only_filtered_startup_evidence() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    fs::write(
+        home.path().join("daemon-recovery.log"),
+        format!(
+            "[fixture] startup_checkpoint phase=daemon-store-end elapsed_ms=42\n[fixture] private-marker\n[fixture] startup_failure pid=123 attempt={} code=mobile-configuration\n",
+            "a".repeat(64)
+        ),
+    )?;
+    let panic = std::panic::catch_unwind(|| {
+        assert_background_guidance(home.path(), "connection reset by peer");
+    })
+    .expect_err("a missing diagnostic must still fail");
+    let report = panic.downcast::<String>().expect("formatted panic");
+    assert!(report.contains("connection reset by peer"), "{report}");
+    assert!(
+        report.contains("phase=daemon-store-end elapsed_ms=42"),
+        "{report}"
+    );
+    assert!(
+        report.contains("startup_failure code=mobile-configuration"),
+        "{report}"
+    );
+    for private in ["private-marker", "pid=", "attempt="] {
+        assert!(!report.contains(private), "{report}");
+    }
+    Ok(())
+}
+
 fn exercise_background_failure(action: &str) -> Result<()> {
     let base = if cfg!(unix) {
         PathBuf::from("/tmp")
@@ -424,15 +472,7 @@ fn exercise_background_failure(action: &str) -> Result<()> {
     assert!(!exit.success(), "invalid enabled gateway must fail startup");
     assert_eq!(fs::read(&config)?, original);
     let message = read_bounded(&stderr)?;
-    for expected in [
-        "mobile gateway configuration",
-        "mobile/gateway.json",
-        "non-zero",
-        "coven daemon restart",
-    ] {
-        assert!(message.contains(expected), "missing {expected}: {message}");
-    }
-    assert!(!message.contains("192.168.1.10"), "{message}");
+    assert_background_guidance(&home, &message);
     // The failure is reported only once the startup store is closed, so the
     // corrected start below cannot meet this daemon still closing it.
     let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
@@ -546,5 +586,56 @@ fn early_errors_and_unwinds_report_only_bounded_startup_checkpoints() -> Result<
             "{report}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn unknown_psyche_adjunct_refuses_startup_without_mutating_the_store() -> Result<()> {
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = tempfile::Builder::new()
+        .prefix("coven-schema-")
+        .tempdir_in(base)?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("coven");
+    for directory in [&home, &root.join("user"), &root.join("tmp")] {
+        fs::create_dir(directory)?;
+    }
+    let database = home.join("coven.sqlite3");
+    rusqlite::Connection::open(&database)?.execute_batch(
+        "CREATE TABLE automation_psyche_private_marker_v2(evidence TEXT);
+         INSERT INTO automation_psyche_private_marker_v2 VALUES ('private-marker');",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
+    }
+    let original = fs::read(&database)?;
+    let _cleanup = BackgroundCleanup(&root);
+    let stderr = root.join("start.stderr");
+    let mut launch = OwnedChild(
+        command(&root, &["daemon", "start"])
+            .stderr(File::create(&stderr)?)
+            .spawn_serialized()?,
+    );
+    assert!(!wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?.success());
+    assert_eq!(fs::read(database)?, original);
+    assert!(!home.join("daemon.json").exists());
+    let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
+    let message = read_bounded(&stderr)?;
+    assert!(
+        !log.contains("private")
+            && !message.contains("private_marker")
+            && !message.contains("private-marker")
+    );
+    assert!(log.contains("code=psyche-schema-unsupported"));
+    assert!(
+        message.contains("psyche-schema-unsupported") && message.contains("pre-upgrade backup")
+    );
     Ok(())
 }

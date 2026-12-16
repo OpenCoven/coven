@@ -79,6 +79,63 @@ fn lock_paths_for_acquire(
     paths
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateAcquireError {
+    Busy,
+    Io,
+}
+
+impl std::fmt::Display for GateAcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "request admission lock is busy",
+            Self::Io => "request admission lock is unavailable",
+        })
+    }
+}
+impl std::error::Error for GateAcquireError {}
+
+impl AdoptionGate {
+    pub fn acquire_until(
+        coven_home: &Path,
+        request_key: &str,
+        attempt_scope: Option<&[&str]>,
+        deadline: std::time::Instant,
+    ) -> Result<Self, GateAcquireError> {
+        if std::time::Instant::now() >= deadline {
+            return Err(GateAcquireError::Busy);
+        }
+        crate::daemon::ensure_windows_supervised_or_private_coven_home(coven_home)
+            .map_err(|_| GateAcquireError::Io)?;
+        let directory = coven_home.join(LOCK_DIR);
+        fs::create_dir_all(&directory).map_err(|_| GateAcquireError::Io)?;
+        let paths = lock_paths_for_acquire(&directory, request_key, attempt_scope);
+        let mut files = Vec::with_capacity(paths.len());
+        for path in paths {
+            let file =
+                crate::state_lock::open_lock_file(&path).map_err(|_| GateAcquireError::Io)?;
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err(GateAcquireError::Busy);
+                }
+                match FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => break,
+                    Err(error) if crate::state_lock::is_lock_contended(&error) => {
+                        std::thread::sleep(
+                            deadline
+                                .saturating_duration_since(std::time::Instant::now())
+                                .min(std::time::Duration::from_millis(5)),
+                        );
+                    }
+                    Err(_) => return Err(GateAcquireError::Io),
+                }
+            }
+            files.push(file);
+        }
+        Ok(Self { files })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

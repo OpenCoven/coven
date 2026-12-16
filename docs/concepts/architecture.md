@@ -9,7 +9,7 @@ description: "Conceptual map of Coven: CastCodes as the primary workspace, the R
 
 Coven is a local-first harness substrate. CastCodes is the primary workspace and proof surface; the Rust CLI/daemon is the authority layer. The CLI/TUI, comux, and the optional OpenClaw plugin are operator, legacy, or advanced integration layers.
 
-The versioned local IPC API contract lives in [API contract](/reference/api-contract). The daemon uses a filesystem-permission-protected Unix socket on Unix-like hosts or an owner-only named pipe on Windows, and does not bind TCP by default. Clients should handshake with [`GET /api/v1/health`](/daemon/health) and negotiate against `apiVersion: "coven.daemon.v1"` plus the `capabilities` object before depending on session or event response shapes. All error responses use the structured `{ error: { code, message, details } }` envelope documented in [Error envelope](/daemon/error-envelope).
+The versioned local IPC API contract lives in [API contract](../reference/api-contract.md). The daemon uses a filesystem-permission-protected Unix socket on Unix-like hosts or an owner-only named pipe on Windows, and does not bind TCP by default. Clients should handshake with [`GET /api/v1/health`](../daemon/health.md) and negotiate against `apiVersion: "coven.daemon.v1"` plus the `capabilities` object before depending on session or event response shapes. All error responses use the structured `{ error: { code, message, details } }` envelope documented in [Error envelope](../daemon/error-envelope.md).
 
 ## Runtime topology
 
@@ -35,7 +35,7 @@ flowchart LR
   Boundary --> Adapter[Harness adapter router]
   Adapter --> Bundled[Bundled compatibility defaults: Codex / Claude Code / GitHub Copilot CLI]
   Adapter -. opt-in recipe .-> Trusted[Trusted recipes: Hermes 1.0.3 / OpenCode 0.1.1]
-  Adapter -. experimental recipe .-> Experimental[Experimental recipe: Grok Build 1.0.0]
+  Adapter -. experimental recipe .-> Experimental[Experimental recipes: Grok Build 1.0.0 / Antigravity CLI 0.1.0]
   Adapter -. future direction .-> Future[Aider / Gemini / Cline / custom]
 
   Daemon --> Store[(SQLite session ledger)]
@@ -134,8 +134,8 @@ The Rust daemon stays the authority boundary throughout. Orchestration logic can
 
 ## Related
 
-- [Runtime topology](/concepts/runtime-topology)
-- [Authority boundary](/concepts/authority-boundary)
-- [Control plane](/concepts/control-plane)
-- [Session lifecycle](/sessions/lifecycle)
-- [Safety model](/daemon/safety-model)
+- [Runtime topology](runtime-topology.md)
+- [Authority boundary](authority-boundary.md)
+- [Control plane](control-plane.md)
+- [Session lifecycle](../sessions/lifecycle.md)
+- [Safety model](../daemon/safety-model.md)

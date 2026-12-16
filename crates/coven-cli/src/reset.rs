@@ -5,6 +5,7 @@
 //! network service, or accepts arbitrary user-provided paths.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::ffi::{OsStr, OsString};
 #[cfg(test)]
 use std::fs;
@@ -12,9 +13,10 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
+#[cfg(unix)]
+use cap_fs_ext::OpenOptionsMaybeDirExt;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{ambient_authority, fs::Dir};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -156,6 +158,15 @@ const RESET_FEATURES: &[ResetFeature] = &[
         sensitivity: Sensitivity::Sensitive,
         warning:
             "Does not alter Grok Build configuration, login, XAI_API_KEY, or provider account.",
+    },
+    ResetFeature {
+        name: "antigravity-cli",
+        display_name: "Antigravity CLI integration",
+        description: "The Coven-installed Antigravity CLI (`agy`) runtime adapter manifest.",
+        paths: &["adapters/agy.json"],
+        sensitivity: Sensitivity::Sensitive,
+        warning:
+            "Does not alter Antigravity CLI configuration, login, conversations, or Google account state.",
     },
     ResetFeature {
         name: "gemini",
@@ -1432,7 +1443,7 @@ fn rollback_moves(home: &RootedHome, moved: &[(PathBuf, PathBuf)]) -> Vec<String
 fn backup_id() -> String {
     format!(
         "{}-{}",
-        Utc::now().secs_z().replace(':', "-"),
+        UtcTime::now().secs_z().replace(':', "-"),
         Uuid::new_v4().simple()
     )
 }
@@ -1579,6 +1590,7 @@ mod tests {
                 "hermes",
                 "opencode",
                 "grok-build",
+                "antigravity-cli",
                 "gemini",
                 "secrets",
                 "caches",

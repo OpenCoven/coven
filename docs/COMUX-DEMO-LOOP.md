@@ -9,7 +9,9 @@ description: "Legacy reference for the comux + Coven demo loop. The future-facin
 
 # comux to CastCodes migration reference
 
-The future-facing public demo loop is **CastCodes + Coven**. See [CastCodes and Coven integration](/CASTCODES-INTEGRATION) for the current product direction.
+**Status: Historical migration reference** — _CastCodes is the active primary workspace. See [CASTCODES-INTEGRATION.md](CASTCODES-INTEGRATION.md) and [ROADMAP.md](ROADMAP.md) for current direction._
+
+The future-facing public demo loop is **CastCodes + Coven**. See [CastCodes and Coven integration](CASTCODES-INTEGRATION.md) for the current product direction.
 
 This page remains as a migration reference for the legacy comux + Coven demo loop and for the durable primitives CastCodes should absorb.
 
@@ -137,4 +139,4 @@ Clients should keep their core UI usable when Coven is missing or stopped:
 
 ## Roadmap
 
-The broader OpenCoven roadmap now tracks CastCodes as the primary public proof surface: [ROADMAP.md](/ROADMAP).
+The broader OpenCoven roadmap now tracks CastCodes as the primary public proof surface: [ROADMAP.md](ROADMAP.md).

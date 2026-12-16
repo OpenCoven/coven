@@ -40,6 +40,11 @@ mod final_commit_cases {
 }
 
 #[cfg(feature = "threads-test-clock")]
+mod final_commit_human_cases {
+    include!("support/threads_final_commit_human_cases.rs");
+}
+
+#[cfg(feature = "threads-test-clock")]
 mod output_auto_cases {
     include!("support/threads_output_auto_cases.rs");
 }
@@ -317,8 +322,11 @@ fn protected_rejection_has_durable_non_authorizing_audit() -> Result<()> {
         let conn = fixture.store()?;
         let terminals: i64 = conn.query_row(
             "SELECT COUNT(*) FROM ward_audit WHERE proposal_id = ?1
-             AND event_type IN ('proposal_rejected', 'proposal_approved', 'proposal_vetoed')",
-            [&rejection_id],
+             AND event_type IN ('proposal_rejected', 'proposal_approved', 'proposal_vetoed', ?2)",
+            [
+                rejection_id.as_str(),
+                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
+            ],
             |row| row.get(0),
         )?;
         anyhow::ensure!(
@@ -2043,6 +2051,96 @@ fn assert_corpus_bytes(fixture: &ThreadsFixture, case: &Value, image: &str) -> R
 }
 
 #[cfg(feature = "threads-test-clock")]
+fn capture_window_evidence(fixture: &ThreadsFixture) -> Result<Value> {
+    let state = fixture.artifact_dir.join("state");
+    fs::create_dir_all(&state)?;
+    fs::write(
+        state.join("ward-audit.jsonl"),
+        fixture.sanitize_fixture_text(&ward_audit_jsonl(
+            &fixture.coven_home.join("coven.sqlite3"),
+        )?),
+    )?;
+    let output = fixture.daemon_command(&["ward", "audit-census", "--json"])?;
+    anyhow::ensure!(output.status.success(), "census command failed: {output:?}");
+    let census: Value = serde_json::from_slice(&output.stdout)?;
+    fs::write(state.join("ward-window-census.json"), &output.stdout)?;
+    Ok(census)
+}
+
+// These journeys intentionally stop before settlement. Retain the same audit
+// stream as the terminal checks, without ticking the scheduler to get a close.
+#[cfg(feature = "threads-test-clock")]
+fn assert_retained_pending(
+    fixture: &ThreadsFixture,
+    id: &str,
+    expected: &str,
+    intents: usize,
+) -> Result<()> {
+    let census = capture_window_evidence(fixture)?;
+    let windows = census["windows"].as_array().context("census windows")?;
+    anyhow::ensure!(census["complete"] == true && windows.len() == 1, "{census}");
+    let window = &windows[0];
+    anyhow::ensure!(
+        window["proposalId"] == id
+            && window["classification"] == expected
+            && window["artifacts"]["pending"] == 1
+            && window["issues"] == json!([])
+            && window["terminalRows"] == json!([])
+            && window["applyIntentRows"]
+                .as_array()
+                .context("apply intents")?
+                .len()
+                == intents,
+        "unexpected pending window: {census}"
+    );
+    let state = fixture.artifact_dir.join("state");
+    let clock: Value = serde_json::from_slice(&fs::read(
+        fixture
+            .coven_home
+            .join("test-fixtures/threads-deterministic-clock/state.json"),
+    )?)?;
+    fs::write(
+        state.join("fixture-time.txt"),
+        clock["now"].as_str().context("fixture time")?,
+    )?;
+    for (name, path) in [
+        ("pending-tree.txt", fixture.coven_home.join("pending")),
+        ("workspace-tree.txt", fixture.workspace.clone()),
+    ] {
+        fs::write(
+            state.join(name),
+            fixture.sanitize_fixture_text(&inventory(&path)?),
+        )?;
+    }
+    let rows = fs::read_to_string(state.join("ward-audit.jsonl"))
+        .context("successful pending journey omitted its final audit rows")?;
+    let rows = rows
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    anyhow::ensure!(!rows.iter().any(|row| row["event_type"] == "apply_audit"));
+    let intent_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row["proposal_id"] == id && row["decision"] == "proposal-apply-intent")
+        .map(|row| &row["id"])
+        .collect();
+    anyhow::ensure!(
+        window["applyIntentRows"] == json!(intent_rows),
+        "intent capture disagrees with census"
+    );
+    for event in ["proposal_submitted", "proposal_window_opened"] {
+        anyhow::ensure!(
+            rows.iter()
+                .filter(|row| row["proposal_id"] == id && row["event_type"] == event)
+                .count()
+                == 1,
+            "expected one retained {event} for {id}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "threads-test-clock")]
 fn assert_window_terminal(
     fixture: &ThreadsFixture,
     id: &str,
@@ -2058,12 +2156,16 @@ fn assert_window_terminal(
     )?;
     let mut statement = conn.prepare(
         "SELECT event_type, detail FROM ward_audit WHERE proposal_id = ?1
-         AND event_type IN ('proposal_approved', 'proposal_vetoed', 'proposal_rejected')",
+         AND event_type IN ('proposal_approved', 'proposal_vetoed', 'proposal_rejected', ?2)",
     )?;
     let rows = statement
-        .query_map([id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
+        .query_map(
+            [
+                id,
+                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     anyhow::ensure!(
         opened == 1 && rows.len() == 1,
@@ -2094,17 +2196,7 @@ fn assert_window_terminal(
         |row| row.get(0),
     )?;
     anyhow::ensure!(forbidden == 0, "deadline emitted an expiry terminal");
-    let state = fixture.artifact_dir.join("state");
-    fs::create_dir_all(&state)?;
-    fs::write(
-        state.join("ward-audit.jsonl"),
-        fixture.sanitize_fixture_text(&ward_audit_jsonl(
-            &fixture.coven_home.join("coven.sqlite3"),
-        )?),
-    )?;
-    let output = fixture.daemon_command(&["ward", "audit-census", "--json"])?;
-    anyhow::ensure!(output.status.success(), "census command failed: {output:?}");
-    let census: Value = serde_json::from_slice(&output.stdout)?;
+    let census = capture_window_evidence(fixture)?;
     let window = census["windows"]
         .as_array()
         .context("census windows")?
@@ -2117,7 +2209,6 @@ fn assert_window_terminal(
             && window["closeReason"] == reason,
         "census disagrees with the real daemon's terminal: {census}"
     );
-    fs::write(state.join("ward-window-census.json"), &output.stdout)?;
     Ok(())
 }
 

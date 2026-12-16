@@ -145,6 +145,7 @@ fn doctor_json_is_stable_redacted_and_stdout_pure() -> anyhow::Result<()> {
             "harnesses",
             "engine",
             "familiars",
+            "orders",
             "credentials:codex",
             "credentials:claude",
             "credentials:copilot",
@@ -231,5 +232,32 @@ fn doctor_json_rejects_trailing_arguments_without_stdout() -> anyhow::Result<()>
         "clap should explain the invalid argument: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn compatibility_report_precedes_initialization_and_redacts_store_errors() -> anyhow::Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let home = root.join("private-profile-marker");
+    let probe = || -> anyhow::Result<Value> {
+        let output =
+            isolated_doctor_command(root, root, &home, &["doctor", "--compatibility", "--json"])
+                .output()?;
+        assert!(output.status.success());
+        let report = assert_single_json_document(&output)?;
+        assert_eq!(report["format"], "coven.runtime.compatibility.v1");
+        assert!(!report.to_string().contains("private-profile-marker"));
+        assert!(!report.to_string().contains("private-data-marker"));
+        Ok(report)
+    };
+    assert_eq!(probe()?["wardAudit"]["state"], "absent");
+    assert!(!home.exists());
+    fs::create_dir(&home)?;
+    let path = home.join("coven.sqlite3");
+    fs::write(&path, "private-data-marker")?;
+    assert_eq!(probe()?["wardAudit"]["state"], "damaged");
+    assert_eq!(fs::read_to_string(&path)?, "private-data-marker");
+    assert_eq!(fs::read_dir(&home)?.count(), 1);
     Ok(())
 }

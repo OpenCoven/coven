@@ -1,10 +1,10 @@
 //! Disposable run-settlement crash fixtures: a worker process settles one run
 //! whose session has ended and is killed at a settlement boundary. The run
 //! launches through a no-op runtime; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -133,10 +133,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Hidden worker: its input cannot choose a database. Every invocation creates
@@ -347,7 +345,7 @@ fn observe_pause(path: &Path) -> Result<(bool, Settlement, Option<DeliveryState>
 fn reconcile(
     home: &Path,
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<(SettlementReport, DeliveryReport), &'static str> {
     let settled = settle_finished_runs(conn, now).map_err(|_| FAILED)?;
     let delivered = deliver_pending_results(home, conn, None, now).map_err(|_| FAILED)?;

@@ -5,8 +5,8 @@
 //! anchor, so updates mutate in place while the id stays stable.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
@@ -186,7 +186,7 @@ pub(crate) fn ensure_mission_columns(conn: &Connection) -> Result<()> {
 }
 
 fn now_iso() -> String {
-    Utc::now().millis_z()
+    UtcTime::now().millis_z()
 }
 
 pub(crate) fn monotonic_definition_timestamp(
@@ -388,7 +388,7 @@ pub fn insert_definition_at(
     })
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn update_definition(
     conn: &Connection,
     definition: &RoutineDefinition,
@@ -624,8 +624,8 @@ fn migrate_durable_local_timezones_in_transaction(conn: &Connection) -> Result<(
 
 fn later_timestamp(left: &str, right: &str) -> Result<String> {
     let left_instant =
-        chrono::DateTime::parse_from_rfc3339(left).context("migration timestamp is invalid")?;
-    let right_instant = chrono::DateTime::parse_from_rfc3339(right)
+        crate::timestamp::parse_rfc3339(left).context("migration timestamp is invalid")?;
+    let right_instant = crate::timestamp::parse_rfc3339(right)
         .context("stored automation definition timestamp is invalid")?;
     Ok(if right_instant > left_instant {
         right.to_owned()

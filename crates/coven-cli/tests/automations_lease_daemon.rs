@@ -172,7 +172,11 @@ fn real_daemon_lease_pages_are_minimized_read_only_and_owner_local() -> Result<(
         ] {
             assert!(!text.contains(private));
         }
-        chrono::DateTime::parse_from_rfc3339(value["observedAt"].as_str().context("observedAt")?)?;
+        let observed = value["observedAt"].as_str().context("observedAt")?;
+        assert_eq!(
+            observed,
+            format!("{:.3}", observed.parse::<jiff::Timestamp>()?)
+        );
     }
     // Windows currently exposes only its owner pipe and ignores --tcp.
     #[cfg(unix)]

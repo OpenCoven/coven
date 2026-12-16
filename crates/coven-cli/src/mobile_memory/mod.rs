@@ -34,9 +34,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
 use url::Url;
 use uuid::Uuid;
 
@@ -195,10 +197,10 @@ pub fn run_revoke_device(device_id: Uuid) -> Result<()> {
     let coven_home = crate::coven_home_dir()?;
     let registry = registry::DeviceRegistry::load_if_present(&coven_home)?
         .context("no mobile devices are paired")?;
-    registry.revoke(device_id, Utc::now())?;
+    registry.revoke(device_id, UtcTime::now())?;
     audit::append_event(
         &coven_home,
-        Utc::now(),
+        UtcTime::now(),
         audit::MobileAuditEvent::DeviceRevoked,
         Some(device_id),
     )?;
@@ -223,7 +225,7 @@ pub fn run_pair() -> Result<()> {
 struct LocalPairingInvitation {
     id: Uuid,
     terminal_output: String,
-    expires_at: DateTime<Utc>,
+    expires_at: UtcTime,
 }
 
 #[cfg(unix)]
@@ -448,7 +450,7 @@ fn run_pair_unix() -> Result<()> {
             if interrupt.interrupted() {
                 bail!("mobile pairing was interrupted");
             }
-            if Utc::now() >= invitation.expires_at {
+            if UtcTime::now() >= invitation.expires_at {
                 bail!("mobile pairing expired before the device enrolled");
             }
             let path = format!("/api/v1/internal/mobile/pairings/{}/status", invitation.id);

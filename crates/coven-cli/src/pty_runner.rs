@@ -968,6 +968,7 @@ struct PostExitTestGate {
 impl PostExitTestGate {
     const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
+    #[cfg(unix)]
     fn new(readers: usize) -> Arc<Self> {
         Arc::new(Self {
             readers,
@@ -2136,264 +2137,20 @@ fn configure_child_process_tree_command(command: &mut std::process::Command) {
     }
 }
 
-/// Marks every descriptor from 3 up close-on-exec in a child about to exec.
-///
-/// A child forked from a multithreaded process inherits every descriptor that
-/// exists at that instant. On macOS, std creates pipes, sockets and accepted
-/// connections first and marks them close-on-exec only afterwards, because
-/// there is no `pipe2` or `accept4`. A fork landing in that gap gave a harness
-/// tree another session's pipe write end, so that session's output never
-/// reached EOF and its quiescence wait failed (#1067). A harness tree inherits
-/// nothing past stdio. The protocol descriptors used before exec are already
-/// close-on-exec, so marking the rest leaves them working until exec.
-///
-/// The sweep is exhaustive or it fails. A numeric probe is not: a descriptor
-/// opened before the soft `RLIMIT_NOFILE` was lowered sits above any bound
-/// `sysconf` reports. Linux therefore uses `close_range`, or lists
-/// `/proc/self/fd` where that is unavailable, and macOS lists the process's
-/// descriptors. Elsewhere no complete listing is known and the spawn fails.
+#[cfg(all(test, target_os = "linux"))]
+use crate::child_descriptors::listed_descriptor;
+pub(crate) use crate::child_descriptors::seal_inherited_descriptors;
 #[cfg(unix)]
-struct InheritedDescriptorSweep {
-    // On macOS the child lists its open descriptors into this buffer.
-    #[cfg(target_os = "macos")]
-    listed: Vec<libc::proc_fdinfo>,
-    #[cfg(test)]
-    fault: SweepFault,
-}
+use crate::child_descriptors::InheritedDescriptorSweep;
+#[cfg(all(test, unix))]
+use crate::child_descriptors::{SweepFault, SWEEP_FAULT};
 
-/// Faults a test injects into the sweeps its thread prepares.
-#[cfg(all(unix, test))]
-#[derive(Clone, Copy, Debug, Default)]
-struct SweepFault {
-    /// Take the `/proc/self/fd` path as if `close_range` were unavailable.
-    #[cfg(target_os = "linux")]
-    close_range_unavailable: bool,
-    /// Fail marking this descriptor with EPERM.
-    mark_fails: Option<libc::c_int>,
-}
-
-#[cfg(all(unix, test))]
-thread_local! {
-    static SWEEP_FAULT: std::cell::Cell<SweepFault> = std::cell::Cell::new(SweepFault::default());
-}
-
-#[cfg(unix)]
-impl InheritedDescriptorSweep {
-    fn prepare() -> Self {
-        #[cfg(target_os = "macos")]
-        let listed = {
-            let needed = unsafe {
-                libc::proc_pidinfo(
-                    libc::getpid(),
-                    libc::PROC_PIDLISTFDS,
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            let open =
-                usize::try_from(needed).unwrap_or(0) / std::mem::size_of::<libc::proc_fdinfo>();
-            // Room for descriptors opened before fork. A listing that fills
-            // the buffer may be truncated, and the spawn then fails.
-            Vec::with_capacity(open * 2 + 1024)
-        };
-        Self {
-            #[cfg(target_os = "macos")]
-            listed,
-            #[cfg(test)]
-            fault: SWEEP_FAULT.with(std::cell::Cell::get),
-        }
-    }
-
-    /// Runs in the forked child and is async-signal-safe: an error carries
-    /// the raw errno and allocates nothing.
-    unsafe fn mark_close_on_exec(&mut self) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            // std already creates descriptors close-on-exec atomically on
-            // Linux (`pipe2`, `accept4`, `SOCK_CLOEXEC`); this marks what the
-            // daemon inherited or a library opened without the flag.
-            #[cfg(test)]
-            let close_range_available = !self.fault.close_range_unavailable;
-            #[cfg(not(test))]
-            let close_range_available = true;
-            if close_range_available
-                && unsafe {
-                    libc::syscall(
-                        libc::SYS_close_range,
-                        3_u32,
-                        u32::MAX,
-                        libc::CLOSE_RANGE_CLOEXEC,
-                    )
-                } == 0
-            {
-                return Ok(());
-            }
-            // Before 5.11, or where seccomp filters `close_range`.
-            unsafe { self.mark_proc_listed() }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            unsafe { self.mark_listed() }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            Err(io::Error::from_raw_os_error(libc::ENOTSUP))
-        }
-    }
-
-    /// Marks each descriptor `proc_pidinfo` lists, failing when the listing
-    /// failed or may have been truncated.
-    #[cfg(target_os = "macos")]
-    unsafe fn mark_listed(&mut self) -> io::Result<()> {
-        let entry = std::mem::size_of::<libc::proc_fdinfo>();
-        let capacity = (self.listed.capacity() * entry).min(libc::c_int::MAX as usize);
-        let written = unsafe {
-            libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDLISTFDS,
-                0,
-                self.listed.as_mut_ptr().cast(),
-                capacity as libc::c_int,
-            )
-        };
-        if written <= 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if written as usize >= capacity {
-            return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
-        }
-        for index in 0..written as usize / entry {
-            let fd = unsafe { (*self.listed.as_ptr().add(index)).proc_fd };
-            if fd >= 3 {
-                unsafe { self.mark(fd) }?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Marks each descriptor `/proc/self/fd` lists. It is read with raw
-    /// `getdents64` into a stack buffer, because `opendir` allocates.
-    #[cfg(target_os = "linux")]
-    unsafe fn mark_proc_listed(&self) -> io::Result<()> {
-        let directory = loop {
-            let fd = unsafe {
-                libc::open(
-                    c"/proc/self/fd".as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            if fd >= 0 {
-                break fd;
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                return Err(error);
-            }
-        };
-        let marked = unsafe { self.mark_directory_entries(directory) };
-        unsafe { libc::close(directory) };
-        marked
-    }
-
-    #[cfg(target_os = "linux")]
-    unsafe fn mark_directory_entries(&self, directory: libc::c_int) -> io::Result<()> {
-        // linux_dirent64: d_ino (8), d_off (8), d_reclen (2), d_type (1), then
-        // the NUL-terminated name.
-        const NAME_OFFSET: usize = 19;
-        #[repr(C, align(8))]
-        struct Entries([u8; 4096]);
-        let mut entries = Entries([0; 4096]);
-        loop {
-            let read = unsafe {
-                libc::syscall(
-                    libc::SYS_getdents64,
-                    directory,
-                    entries.0.as_mut_ptr(),
-                    entries.0.len(),
-                )
-            };
-            if read == 0 {
-                return Ok(());
-            }
-            if read < 0 {
-                let error = io::Error::last_os_error();
-                if error.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                return Err(error);
-            }
-            let filled = &entries.0[..read as usize];
-            let mut offset = 0;
-            while offset < filled.len() {
-                let record = &filled[offset..];
-                let length = match record.get(16..18) {
-                    Some(&[low, high]) => usize::from(u16::from_ne_bytes([low, high])),
-                    _ => 0,
-                };
-                let Some(name) = record.get(NAME_OFFSET..length) else {
-                    return Err(io::Error::from_raw_os_error(libc::EIO));
-                };
-                if let Some(fd) = listed_descriptor(name) {
-                    if fd >= 3 && fd != directory {
-                        unsafe { self.mark(fd) }?;
-                    }
-                }
-                offset += length;
-            }
-        }
-    }
-
-    /// Marks `fd` close-on-exec. EBADF means it is not open, so nothing can
-    /// be inherited through it; any other failure is returned.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    unsafe fn mark(&self, fd: libc::c_int) -> io::Result<()> {
-        #[cfg(test)]
-        if self.fault.mark_fails == Some(fd) {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
-        }
-        let flags = loop {
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-            if flags >= 0 {
-                break flags;
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error() {
-                Some(libc::EINTR) => {}
-                Some(libc::EBADF) => return Ok(()),
-                _ => return Err(error),
-            }
-        };
-        if flags & libc::FD_CLOEXEC != 0 {
-            return Ok(());
-        }
-        loop {
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EINTR) {
-                return Err(error);
-            }
-        }
-    }
-}
-
-/// The descriptor a `/proc/self/fd` entry names, or None for `.` and `..`.
-#[cfg(target_os = "linux")]
-fn listed_descriptor(name: &[u8]) -> Option<libc::c_int> {
-    let mut fd: libc::c_int = 0;
-    let mut digits = 0;
-    for &byte in name.iter().take_while(|byte| **byte != 0) {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        fd = fd
-            .checked_mul(10)?
-            .checked_add(libc::c_int::from(byte - b'0'))?;
-        digits += 1;
-    }
-    (digits > 0).then_some(fd)
+/// A command that is already sealed with [`seal_inherited_descriptors`], for
+/// launches written as one builder chain.
+pub(crate) fn sealed_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    seal_inherited_descriptors(&mut command);
+    command
 }
 
 #[cfg(any(windows, test))]
@@ -3873,7 +3630,7 @@ pub fn build_stream_harness_command_with_conversation(
         options,
     )?;
     let mut args = stream_passthrough_args(args, forward_stdin);
-    args.extend(["--".to_string(), prompt.to_string()]);
+    args.extend(crate::harness::stream_prompt_args(harness_id, prompt));
     let args = crate::harness::sanitize_argv_for_program(
         harness_id,
         crate::harness::HarnessLaunchMode::Stream,
@@ -4729,7 +4486,7 @@ fn normalize_native_stream_line<W: Write>(
     Ok(budget_completed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn stream_harness_with_program<W: Write>(
     program: &str,
     cwd: &Path,
@@ -4752,7 +4509,7 @@ fn stream_harness_with_program<W: Write>(
     .map(|exit| exit.exit_code)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_program_and_env<W: Write>(
     program: &str,
@@ -4910,6 +4667,11 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     let mut harness_error: Option<String> = None;
     let mut budget_result = None;
     let mut completed_budget_queries = 0;
+    // A harness with its own stream protocol is translated line by line into
+    // the frames the rest of this function, and every consumer, reads.
+    let mut agy_translator = (crate::harness::declared_stream_protocol(harness_id)
+        == crate::harness::StreamProtocol::AgyStreamJson)
+        .then(crate::agy_stream::OutputTranslator::default);
     let mut post_exit_deadline = None;
     let mut post_exit_queued_messages = 0_usize;
     let post_exit_drain_timeout = native_post_exit_drain_timeout();
@@ -4984,18 +4746,28 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
 
             match message {
                 Ok(NativeStreamMessage::Line(line)) => {
-                    if normalize_native_stream_line(
-                        &line,
-                        harness_id,
-                        ledger_session_id,
-                        out,
-                        &mut harness_error,
-                        &mut budget_result,
-                        privacy,
-                        policy,
-                        &mut workspace_admitted,
-                    )? {
-                        completed_budget_queries += 1;
+                    let lines = match agy_translator.as_mut() {
+                        Some(translator) => translator
+                            .translate_line(&line)?
+                            .iter()
+                            .map(serde_json::Value::to_string)
+                            .collect(),
+                        None => vec![line],
+                    };
+                    for line in lines {
+                        if normalize_native_stream_line(
+                            &line,
+                            harness_id,
+                            ledger_session_id,
+                            out,
+                            &mut harness_error,
+                            &mut budget_result,
+                            privacy,
+                            policy,
+                            &mut workspace_admitted,
+                        )? {
+                            completed_budget_queries += 1;
+                        }
                     }
                 }
                 Ok(NativeStreamMessage::ReadError(error)) => {
@@ -5071,7 +4843,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_claude_args<W: Write>(
     program: &str,
@@ -5098,7 +4870,7 @@ fn stream_harness_with_claude_args<W: Write>(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_claude_args_and_permission_bypass<W: Write>(
     program: &str,
@@ -5567,6 +5339,35 @@ pub(crate) fn spawn_piped_with_status_observer(
     wrap_stderr_as_stream_json: bool,
     status_observer: Option<PipedStatusObserver>,
 ) -> Result<PipedSession> {
+    spawn_piped_with_protocol(
+        command,
+        observer,
+        wrap_stderr_as_stream_json,
+        status_observer,
+        crate::harness::StreamProtocol::ClaudeStreamJson,
+    )
+}
+
+/// A long-lived stream session whose harness speaks `protocol`. Every caller
+/// reads and writes Claude-shaped stream-json; a harness with another
+/// protocol is translated here, at the pipes, so the observers and the input
+/// handle never see its native format.
+pub(crate) fn spawn_piped_stream_session(
+    command: &HarnessCommand,
+    observer: Option<DetachedPtyObserver>,
+    status_observer: Option<PipedStatusObserver>,
+    protocol: crate::harness::StreamProtocol,
+) -> Result<PipedSession> {
+    spawn_piped_with_protocol(command, observer, true, status_observer, protocol)
+}
+
+fn spawn_piped_with_protocol(
+    command: &HarnessCommand,
+    observer: Option<DetachedPtyObserver>,
+    wrap_stderr_as_stream_json: bool,
+    status_observer: Option<PipedStatusObserver>,
+    protocol: crate::harness::StreamProtocol,
+) -> Result<PipedSession> {
     use std::process::Command as StdCommand;
     use std::sync::{Arc, Mutex as StdMutex};
 
@@ -5667,7 +5468,13 @@ pub(crate) fn spawn_piped_with_status_observer(
                 }),
             )
         } else {
-            (Box::new(stdin), None)
+            let stdin: Box<dyn Write + Send> = match protocol {
+                crate::harness::StreamProtocol::ClaudeStreamJson => Box::new(stdin),
+                crate::harness::StreamProtocol::AgyStreamJson => {
+                    Box::new(crate::agy_stream::StdinTranslator::new(stdin))
+                }
+            };
+            (stdin, None)
         };
 
     // Share the on_output callback between the stdout and stderr drain
@@ -5766,7 +5573,21 @@ pub(crate) fn spawn_piped_with_status_observer(
     let stdout_callback = Arc::clone(&on_output_shared);
     let stdout_thread = thread::spawn(move || {
         let mut reader = stdout;
+        // Translate before either observer runs: turn tracking and the event
+        // log must agree on what the harness said.
+        let mut translator = (protocol == crate::harness::StreamProtocol::AgyStreamJson)
+            .then(crate::agy_stream::StdoutChunkTranslator::default);
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
+            let chunk = match translator.as_mut() {
+                Some(translator) => {
+                    let translated = translator.push(&chunk);
+                    if translated.is_empty() {
+                        return;
+                    }
+                    translated
+                }
+                None => chunk,
+            };
             if let Ok(mut status) = status_observer.lock() {
                 if let Some(callback) = status.as_mut() {
                     callback(PipedOutputSource::Stdout, &chunk);
@@ -5929,6 +5750,9 @@ fn spawn_detached_with_observer_and_timeout(
     let mut child = slave
         .spawn_command(command.to_command_builder())
         .with_context(|| format!("failed to spawn harness `{}`", command.program()))?;
+    // Darwin can discard unread output on the last slave close before
+    // the reader is scheduled. Keep our endpoint in the concurrent waiter.
+    #[cfg(not(target_os = "macos"))]
     drop(slave);
 
     let mut reader = master
@@ -5938,7 +5762,6 @@ fn spawn_detached_with_observer_and_timeout(
     let shared_writer = spawn_shared_pty_writer(writer);
     let input: Box<dyn Write + Send> = Box::new(shared_writer.clone());
     let killer = shared_pty_killer(child.as_ref());
-    let timeout_killer = killer.clone_killer();
     let process_id = child.process_id();
 
     // 0 = waiting for meaningful output, 1 = output or exit observed,
@@ -5951,12 +5774,17 @@ fn spawn_detached_with_observer_and_timeout(
     });
     let on_output = Arc::new(Mutex::new(on_output));
 
-    if let Some(startup_timeout) = startup_timeout {
+    // A sleeping watchdog retained the job, process and observer for the
+    // full timeout even when the harness exited immediately. Wake it on
+    // either startup signal. The atomic transition still decides the race.
+    let timer = startup_timeout.map(|startup_timeout| {
+        let (wake, cancel) = mpsc::channel();
+        let timeout_killer = killer.clone_killer();
         let timeout_state = Arc::clone(&startup_state);
         let timeout_output = Arc::clone(&on_output);
-        thread::spawn(move || {
-            thread::sleep(startup_timeout);
-            if timeout_state
+        let watchdog = thread::spawn(move || {
+            if matches!(cancel.recv_timeout(startup_timeout), Err(RecvTimeoutError::Timeout))
+                && timeout_state
                 .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -5973,7 +5801,9 @@ fn spawn_detached_with_observer_and_timeout(
                 let _ = timeout_killer.kill();
             }
         });
-    }
+        (wake, watchdog)
+    });
+    let output_wake = timer.as_ref().map(|(wake, _)| wake.clone());
 
     let (child_exit_tx, child_exit_rx) = mpsc::channel();
     let child_exit_state = Arc::clone(&startup_state);
@@ -5987,7 +5817,19 @@ fn spawn_detached_with_observer_and_timeout(
         child_exit_state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok();
+        // Release the slave before publishing exit so the reader can see
+        // EOF. Waiting for the reader first would deadlock the two threads.
+        #[cfg(target_os = "macos")]
+        drop(slave);
         drop(_master);
+        if let Some((wake, watchdog)) = timer {
+            let _ = wake.send(());
+            // A timeout winner may still be calling the observer or killing
+            // the tree. Only join a cancelled timer, which cannot call out.
+            if child_exit_state.load(Ordering::Acquire) == 1 {
+                let _ = watchdog.join();
+            }
+        }
         let _ = child_exit_tx.send(result);
     });
 
@@ -5996,10 +5838,14 @@ fn spawn_detached_with_observer_and_timeout(
         let output_callback = Arc::clone(&on_output);
         let mut meaningful_detector = MeaningfulOutputDetector::default();
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
-            if meaningful_detector.push(&chunk) {
-                output_state
+            if meaningful_detector.push(&chunk)
+                && output_state
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .ok();
+                    .is_ok()
+            {
+                if let Some(wake) = &output_wake {
+                    let _ = wake.send(());
+                }
             }
             if let Ok(mut callback) = output_callback.lock() {
                 callback(chunk);
@@ -6756,6 +6602,9 @@ pub(crate) fn test_macos_process_has_exited(pid: u32) -> std::io::Result<bool> {
 
 #[cfg(all(test, unix))]
 mod process_exit_test;
+
+#[cfg(test)]
+mod launch_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8667,7 +8516,7 @@ mod tests {
         };
 
         let mut session = spawn_detached_with_observer_and_timeout(
-            &command,
+            command,
             Some(observer),
             // Native CI can schedule ConPTY terminal replies several seconds
             // apart under load. This path must complete all four query/reply
@@ -8681,14 +8530,14 @@ mod tests {
                 let _ = session.killer.kill();
                 anyhow::bail!(
                     "{error}; trace: {:?}; observed: {:?}",
-                    std::fs::read_to_string(&trace_file),
+                    std::fs::read_to_string(trace_file),
                     String::from_utf8_lossy(&captured.lock().unwrap())
                 );
             }
         };
 
         let observed = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-        let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
+        let trace = std::fs::read_to_string(trace_file).unwrap_or_default();
         assert_eq!(
             result.status, "completed",
             "result: {result:?}; observed output: {observed:?}; trace: {trace:?}"
@@ -9859,6 +9708,29 @@ exit 1
             !executed,
             "the supervisor target executed with an unmarked descriptor"
         );
+        Ok(())
+    }
+
+    /// The short helper launches (git, version probes) are built with
+    /// `sealed_command`; a descriptor that exists while it spawns must not
+    /// reach the child (#1844).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_sealed_command_child_does_not_inherit_an_unsealed_descriptor() -> Result<()> {
+        let mut ends = [0; 2];
+        // SAFETY: `ends` is a valid two-element buffer for pipe().
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let script = format!(
+            "if [ -e /dev/fd/{} ] || [ -e /dev/fd/{} ]; then echo inherited; else echo closed; fi",
+            ends[0], ends[1]
+        );
+        let output = sealed_command("/bin/sh").args(["-c", &script]).output();
+        // SAFETY: both descriptors were returned by the pipe() call above.
+        unsafe {
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+        }
+        assert_eq!(String::from_utf8_lossy(&output?.stdout).trim(), "closed");
         Ok(())
     }
 
@@ -11310,6 +11182,88 @@ exit 0
                 .collect();
             assert_eq!(bytes, expected);
         }
+        drop(process);
+        Ok(())
+    }
+
+    /// A stream session whose harness speaks agy's protocol: the caller
+    /// writes a Claude-shaped user line and reads Claude-shaped frames, while
+    /// the harness is given, and prints, its own event format.
+    #[cfg(unix)]
+    #[test]
+    fn piped_agy_stream_session_is_translated_in_both_directions() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let script = concat!(
+            "IFS= read -r line; printf '%s\\n' \"$line\" > stdin.txt; ",
+            "printf '%s\\n' ",
+            r#"'{"event":"init","conversation_id":"c1","init":{"cwd":"/p","tools":[],"permission_mode":"request-review"}}' "#,
+            r#"'{"event":"step_update","step_update":{"conversation_id":"c1","step_index":0,"state":"DONE","step_type":"user_input"}}' "#,
+            r#"'{"event":"step_update","step_update":{"conversation_id":"c1","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"pong"}}' "#,
+            r#"'{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"pong","num_turns":1}}'"#,
+        );
+        let command = HarnessCommand::fixture(
+            "/bin/sh",
+            vec!["-c".to_string(), script.to_string()],
+            temp.path().to_path_buf(),
+        );
+        let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_output = std::sync::Arc::clone(&output);
+        let status = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_status = std::sync::Arc::clone(&status);
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel();
+        let observer = DetachedPtyObserver {
+            on_output: Box::new(move |chunk| observed_output.lock().unwrap().extend(chunk)),
+            on_exit: Box::new(move |result| {
+                let _ = exit_tx.send(result);
+            }),
+        };
+        let session = spawn_piped_stream_session(
+            &command,
+            Some(observer),
+            Some(Box::new(move |source, bytes| {
+                if source == PipedOutputSource::Stdout {
+                    observed_status.lock().unwrap().extend_from_slice(bytes);
+                }
+            })),
+            crate::harness::StreamProtocol::AgyStreamJson,
+        )?;
+        let process = session.activate(|mut input, process| {
+            input.write_all(
+                b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ping\"}]}}\n",
+            )?;
+            input.flush()?;
+            Ok(process)
+        })?;
+        // A hang guard only; the assertions below read what both drains joined.
+        let result = exit_rx.recv_timeout(Duration::from_secs(60))?;
+        assert_eq!(result.exit_code, Some(0));
+
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("stdin.txt"))?,
+            "{\"event\":\"user\",\"message\":{\"content\":\"ping\"}}\n",
+            "the harness must be given its own user envelope"
+        );
+        let types = |bytes: &[u8]| -> Vec<String> {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).expect("each line is JSON")
+                        ["type"]
+                        .as_str()
+                        .unwrap_or("<no type>")
+                        .to_string()
+                })
+                .collect()
+        };
+        assert_eq!(
+            types(&output.lock().unwrap()),
+            ["system", "assistant", "result"]
+        );
+        assert_eq!(
+            types(&status.lock().unwrap()),
+            ["system", "assistant", "result"],
+            "turn tracking reads the same translated frames"
+        );
         drop(process);
         Ok(())
     }

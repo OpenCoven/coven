@@ -1,6 +1,7 @@
 //! Scoped read launches through the live runtime (#1603; gate proposal §4,
 //! tests 8 and 9).
 
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Cursor;
@@ -412,7 +413,7 @@ fn a_scoped_read_run_whose_reads_reconcile_settles_from_its_signed_evidence() {
     let fixture = Fixture::new();
     let runtime = scoped_run_ending_with(&fixture, &two_reads());
     let report =
-        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
             .unwrap();
     assert_eq!(report.succeeded, 1, "{report:?}: {:?}", run_state(&fixture));
     let (status, receipt, _) = run_state(&fixture);
@@ -430,7 +431,7 @@ fn a_scoped_read_run_whose_stream_hides_a_read_is_held() {
         &crate::automations::stream_observation::test_support::scoped_read_run(),
     );
     let report =
-        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
             .unwrap();
     assert_eq!(report.succeeded, 0, "{report:?}");
     let (status, receipt, reason) = run_state(&fixture);
@@ -469,7 +470,7 @@ fn a_commitment_no_closed_channel_accounts_for_holds_settlement() {
         )
         .unwrap();
     let report =
-        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
             .unwrap();
     assert_eq!(report.succeeded, 0, "{report:?}");
     let (status, receipt, reason) = run_state(&fixture);
@@ -483,8 +484,7 @@ fn a_commitment_no_closed_channel_accounts_for_holds_settlement() {
     );
     // A later pass keeps saying why: the run is held, so it must not start
     // reading as evidence that merely arrived late.
-    crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
-        .unwrap();
+    crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now()).unwrap();
     let (_, _, later) = run_state(&fixture);
     assert_eq!(later, reason, "the hold reason changed on a later pass");
     drop(runtime);
@@ -509,11 +509,9 @@ fn a_scoped_read_run_whose_served_read_the_harness_never_received_is_held() {
     for (what, calls) in cases {
         let fixture = Fixture::new();
         let runtime = scoped_run_ending_with(&fixture, &scoped_read_run_showing(&calls));
-        let report = crate::automations::runner::settle_finished_runs(
-            &fixture.home.conn,
-            chrono::Utc::now(),
-        )
-        .unwrap();
+        let report =
+            crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
+                .unwrap();
         assert_eq!(report.succeeded, 0, "{what}: {report:?}");
         let (status, receipt, reason) = run_state(&fixture);
         assert_eq!(status, "running", "{what}");
@@ -553,7 +551,7 @@ fn a_scoped_read_run_whose_refused_read_shows_as_an_error_settles() {
         ]),
     );
     let report =
-        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
             .unwrap();
     assert_eq!(report.succeeded, 1, "{report:?}: {:?}", run_state(&fixture));
     drop(runtime);
@@ -583,11 +581,9 @@ fn a_malformed_scoped_read_row_holds_its_run_and_settlement_goes_on() {
         fixture.home.conn.execute(insert, [&attempt]).unwrap();
         // These rows are immutable, so an error here would stop settlement
         // for every run on every tick, for good.
-        let report = crate::automations::runner::settle_finished_runs(
-            &fixture.home.conn,
-            chrono::Utc::now(),
-        )
-        .unwrap_or_else(|error| panic!("settlement stopped: {error}"));
+        let report =
+            crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
+                .unwrap_or_else(|error| panic!("settlement stopped: {error}"));
         assert_eq!(report.succeeded, 0, "{report:?}");
         let (status, receipt, reason) = run_state(&fixture);
         assert_eq!(status, "running");
@@ -611,11 +607,7 @@ fn mission_ending_with(fixture: &Fixture, stream: &[String]) -> (LiveSessionRunt
     let capture = capture_printing(fixture, stream);
     let runtime = LiveSessionRuntime::with_coven_home(fixture.home.path().to_path_buf())
         .with_scoped_harness(fixture.program.clone());
-    let now = chrono::DurationRound::duration_trunc(
-        chrono::Utc::now(),
-        chrono::TimeDelta::milliseconds(1),
-    )
-    .unwrap();
+    let now = crate::timestamp::truncate_millis(UtcTime::now()).unwrap();
     let head = fixture.home.head();
     let key = "adopt:mission:live";
     let answer = missions::execute_mission_submit(
@@ -631,8 +623,8 @@ fn mission_ending_with(fixture: &Fixture, stream: &[String]) -> (LiveSessionRunt
             "scopes": [scope("notes/today.md", false)],
             "task": { "statement": "Summarize the notes.", "prompt": "Summarise the notes." },
             "limits": { "timeoutMinutes": 10 },
-            "validUntil": (now + chrono::TimeDelta::minutes(10))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "validUntil": (now + jiff::SignedDuration::from_mins(10))
+                .millis_z(),
         }),
         now,
     )
@@ -678,7 +670,7 @@ fn a_mission_launches_under_the_store_gate_and_settles_from_its_evidence() {
     .to_string();
     let (runtime, mission_id) = mission_ending_with(&fixture, &stream);
     let settled =
-        crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
             .unwrap();
     assert_eq!(
         settled.succeeded,
@@ -771,8 +763,7 @@ fn a_mission_whose_harness_reports_an_error_fails_with_the_usage_it_reports() {
     })
     .to_string();
     let (runtime, mission_id) = mission_ending_with(&fixture, &stream);
-    crate::automations::runner::settle_finished_runs(&fixture.home.conn, chrono::Utc::now())
-        .unwrap();
+    crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now()).unwrap();
 
     let view = mission_view(&fixture, &mission_id);
     assert_eq!(
@@ -809,7 +800,7 @@ fn a_mission_cancel_after_its_conclusive_completion_loses_to_it() {
         crate::automations::owner_grants::CommandAuthority::OwnerLocal,
         json!({ "action": missions::CANCEL_ACTION, "adoptionKey": "adopt:mission-cancel:late",
                 "missionId": mission_id }),
-        chrono::Utc::now(),
+        UtcTime::now(),
     )
     .unwrap();
     let MissionExecution::Rejected(error) = answer else {
@@ -824,6 +815,77 @@ fn a_mission_cancel_after_its_conclusive_completion_loses_to_it() {
     assert_eq!(view["result"]["usage"], Value::Null);
     assert_eq!(view["result"]["observation"], "complete");
     assert_eq!(mission_view(&fixture, &mission_id), *view);
+    drop(runtime);
+}
+
+/// The reconcile preview (#1909) names a held scoped read run from
+/// settlement's own verdict: a read withheld when the attempt's authority
+/// ended, and commitments no closed channel accounts for.
+#[test]
+fn the_reconcile_preview_names_why_a_scoped_read_run_is_held() {
+    use crate::automations::reconcile_preview::{preview, Lookup};
+    let held = |fixture: &Fixture| {
+        crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
+            .unwrap();
+        let run_id: String = fixture
+            .home
+            .conn
+            .query_row("SELECT id FROM automation_runs", [], |row| row.get(0))
+            .unwrap();
+        let Lookup::Found(preview) = preview(&fixture.home.conn, &run_id, UtcTime::now()).unwrap()
+        else {
+            panic!("the run was not found");
+        };
+        assert_eq!(preview["held"], true, "{preview}");
+        assert_eq!(preview["findings"][0], "authority_bound", "{preview}");
+        assert_eq!(preview["externalEffect"], "undetermined", "{preview}");
+        for entry in preview["determinations"].as_array().unwrap() {
+            assert_eq!(entry["refusalCode"], "AUTHORITY_REQUIRED", "{entry}");
+        }
+        preview["findings"][1].clone()
+    };
+
+    let fixture = Fixture::new();
+    let runtime = scoped_run(
+        &fixture,
+        &two_reads(),
+        |fixture| {
+            fixture
+                .home
+                .conn
+                .execute(
+                    "UPDATE familiar_ledger_revisions
+                     SET status = 'revoked', revoked_at = '2026-10-30T00:00:00.000Z',
+                         revocation_reason = 'compromised'",
+                    [],
+                )
+                .unwrap();
+        },
+        |results| assert_eq!(results.len(), 1, "the service stops: {results:?}"),
+    );
+    assert_eq!(held(&fixture), "scoped_read_withheld");
+    drop(runtime);
+
+    let fixture = Fixture::new();
+    let runtime = scoped_run_ending_with(&fixture, &two_reads());
+    let attempt: String = fixture
+        .home
+        .conn
+        .query_row("SELECT id FROM automation_attempts", [], |row| row.get(0))
+        .unwrap();
+    fixture
+        .home
+        .conn
+        .execute(
+            "INSERT INTO automation_scoped_read_commitments (
+                attempt_id, channel_id, sequence, tool, outcome, refusal,
+                result_digest, result_bytes, committed_at
+             ) VALUES (?1, 'forged', 1, 'read_file', 'served', NULL, ?2, 1,
+                       '2026-10-30T00:00:00.000Z')",
+            rusqlite::params![attempt, "ab".repeat(32)],
+        )
+        .unwrap();
+    assert_eq!(held(&fixture), "scoped_read_unreconciled");
     drop(runtime);
 }
 
@@ -859,8 +921,7 @@ fn a_run_whose_authority_ends_while_it_runs_reads_nothing_and_never_succeeds() {
                 .unwrap();
         }),
         ("run timed out", |fixture| {
-            let past = (chrono::Utc::now() - chrono::TimeDelta::seconds(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let past = (UtcTime::now() - jiff::SignedDuration::from_secs(1)).millis_z();
             fixture
                 .home
                 .conn
@@ -887,11 +948,9 @@ fn a_run_whose_authority_ends_while_it_runs_reads_nothing_and_never_succeeds() {
             )
             .unwrap();
         assert_eq!(served, 0, "{name}: nothing was authorized");
-        let report = crate::automations::runner::settle_finished_runs(
-            &fixture.home.conn,
-            chrono::Utc::now(),
-        )
-        .unwrap();
+        let report =
+            crate::automations::runner::settle_finished_runs(&fixture.home.conn, UtcTime::now())
+                .unwrap();
         let (status, receipt, reason) = run_state(&fixture);
         assert_eq!(report.succeeded, 0, "{name}: {report:?}");
         assert_eq!(status, "running", "{name}: held, not settled");

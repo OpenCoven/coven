@@ -425,7 +425,7 @@ fn rename_marker_handle(
     // through the call. Refuse any existing destination.
     let status = unsafe {
         (*header).Anonymous = FILE_RENAME_INFORMATION_0 {
-            ReplaceIfExists: false,
+            ReplaceIfExists: false.into(),
         };
         (*header).RootDirectory = registry.as_raw_handle();
         (*header).FileNameLength = name_length;
@@ -468,7 +468,7 @@ fn marker_already_removed(marker: &File) -> bool {
             std::mem::size_of_val(&info) as u32,
         )
     };
-    ok != 0 && (u8::from(info.DeletePending) != 0 || info.NumberOfLinks == 0)
+    ok != 0 && (info.DeletePending != 0 || info.NumberOfLinks == 0)
 }
 
 #[cfg(windows)]

@@ -311,7 +311,15 @@ fn output_auto_no_veto_survives_restart_without_window_events() -> Result<()> {
                 "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_approved'",
                 [id], |row| row.get(0),
             )?;
-            anyhow::ensure!(opened == 0 && approved == 1);
+            let applied: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE event_type='apply_audit'",
+                [],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(
+                opened == 0 && approved == 1 && applied == 1,
+                "matching no-veto proposal: {opened} openings, {approved} approvals, {applied} applies"
+            );
             let detail: String = conn.query_row(
                 "SELECT detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_approved'",
                 [id], |row| row.get(0),
@@ -675,6 +683,142 @@ fn output_auto_veto_closes_once_and_no_veto_failure_invents_no_close() -> Result
     Ok(())
 }
 
+fn tick_with_stale_output(
+    fixture: &ThreadsFixture,
+    capability: &str,
+    change_policy: bool,
+) -> Result<(&'static str, Value)> {
+    arm_final_commit_pause(fixture, capability)?;
+    let home = fixture.coven_home.clone();
+    let body = json!({"capability": capability});
+    let tick = thread::spawn(move || {
+        daemon_http_request(
+            &home,
+            "POST",
+            "/api/v1/internal/threads/test-clock/tick",
+            Some(&body),
+        )
+    });
+    let change = wait_for_final_commit_pause(fixture).and_then(|()| {
+        let target = fixture.workspace.join(FORMAT_PATH);
+        anyhow::ensure!(fs::read_to_string(&target)? == FORMAT_BEFORE);
+        if change_policy {
+            let path = fixture.workspace.join("ward.toml");
+            let policy = fs::read_to_string(&path)?;
+            fs::write(
+                path,
+                format!("{policy}\n[[probe]]\nsurface='*.json'\nid='size-delta'\n"),
+            )?;
+            Ok(FORMAT_BEFORE)
+        } else {
+            let external = r#"{"schema":"coven.output-format/v1","indent":4,"final_newline":true}"#;
+            fs::write(target, external)?;
+            Ok(external)
+        }
+    });
+    // Always release and join, including on a failed fixture mutation.
+    let release = release_final_commit_pause(fixture, capability);
+    let result = tick.join().map_err(|_| anyhow::anyhow!("tick panicked"))?;
+    release?;
+    let (status, body) = result?;
+    let expected = change.with_context(|| format!("final tick returned HTTP {status}: {body}"))?;
+    anyhow::ensure!(status == 200, "final tick failed: {body}");
+    Ok((expected, serde_json::from_str(&body)?))
+}
+
+#[test]
+fn output_auto_no_veto_final_commit_rechecks_policy_and_expected_image() -> Result<()> {
+    for changed_source in ["policy", "surface"] {
+        run_clocked_journey(
+            &format!("output-auto-no-veto-final-{changed_source}"),
+            |home, workspace| seed_output_auto(home, workspace, false),
+            |fixture, capability| {
+                let staged = submit_output_auto(fixture)?;
+                anyhow::ensure!(
+                    staged["scheduledProposal"]["classification"]["approval_path"]
+                        .as_object()
+                        .context("typed approval")?
+                        .get("veto")
+                        == Some(&Value::Null)
+                );
+                let id = staged["proposalId"].as_str().context("proposal id")?;
+                let pending = Path::new(staged["pendingPath"].as_str().context("pending path")?);
+                let policy = changed_source == "policy";
+                // With no window the very first tick is due. No clock advance.
+                let (expected, first) = tick_with_stale_output(fixture, capability, policy)?;
+                anyhow::ensure!(
+                    first["source"] == "deterministic_fixture" && first["processed"] == 0,
+                    "first tick: {first}"
+                );
+                let check = |fixture: &ThreadsFixture, rejected: bool| -> Result<()> {
+                    anyhow::ensure!(
+                        fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == expected,
+                        "{changed_source}: target overwritten"
+                    );
+                    anyhow::ensure!(
+                        pending.try_exists()? != rejected,
+                        "{changed_source}: pending state inconsistent with rejection={rejected}"
+                    );
+                    let conn = fixture.store()?;
+                    let mut statement = conn.prepare(
+                        "SELECT event_type, detail FROM ward_audit WHERE event_type='apply_audit'
+                         OR (proposal_id=?1 AND event_type IN ('proposal_window_opened','proposal_approved','proposal_vetoed','proposal_rejected',?2))",
+                    )?;
+                    let events = statement
+                        .query_map(
+                            [
+                                id,
+                                coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag(),
+                            ],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if rejected {
+                        anyhow::ensure!(
+                            events == [("proposal_rejected".to_owned(), None)],
+                            "{changed_source}: unexpected terminal or window evidence: {events:?}"
+                        );
+                    } else {
+                        anyhow::ensure!(
+                            events.is_empty(),
+                            "{changed_source}: premature events: {events:?}"
+                        );
+                    }
+                    let refusals: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-revalidation-failed'",
+                        [id], |row| row.get(0),
+                    )?;
+                    anyhow::ensure!(
+                        refusals == i64::from(policy),
+                        "{changed_source}: unexpected refusal count {refusals}"
+                    );
+                    Ok(())
+                };
+                check(fixture, false)?;
+                fixture.stop_daemon()?;
+                fixture.start_daemon()?;
+                check(fixture, false)?;
+                for count in [1, 0] {
+                    let response = fixture.request(
+                        "POST",
+                        "/api/v1/internal/threads/test-clock/tick",
+                        Some(&json!({"capability": capability})),
+                    )?;
+                    anyhow::ensure!(
+                        response.status == 200
+                            && response.body["source"] == "deterministic_fixture"
+                            && response.body["processed"] == count,
+                        "{changed_source}: expected {count} processed, got {response:?}"
+                    );
+                    check(fixture, true)?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn output_auto_final_commit_rechecks_policy_and_expected_image() -> Result<()> {
     for changed_source in ["policy", "surface"] {
@@ -686,38 +830,8 @@ fn output_auto_final_commit_rechecks_policy_and_expected_image() -> Result<()> {
                 let id = staged["proposalId"].as_str().context("id")?;
                 tick_scheduler(fixture, capability)?;
                 advance_clock_to_offset(fixture, capability, 3600)?;
-                arm_final_commit_pause(fixture, capability)?;
-                let home = fixture.coven_home.clone();
-                let body = json!({"capability":capability});
-                let tick = thread::spawn(move || {
-                    daemon_http_request(
-                        &home,
-                        "POST",
-                        "/api/v1/internal/threads/test-clock/tick",
-                        Some(&body),
-                    )
-                });
-                let wait = wait_for_final_commit_pause(fixture);
-                let mut expected = FORMAT_BEFORE;
-                if wait.is_ok() {
-                    if changed_source == "policy" {
-                        let path = fixture.workspace.join("ward.toml");
-                        let policy = fs::read_to_string(&path)?;
-                        fs::write(
-                            path,
-                            format!("{policy}\n[[probe]]\nsurface='*.json'\nid='size-delta'\n"),
-                        )?;
-                    } else {
-                        expected = r#"{"schema":"coven.output-format/v1","indent":4,"final_newline":true}"#;
-                        fs::write(fixture.workspace.join(FORMAT_PATH), expected)?;
-                    }
-                }
-                release_final_commit_pause(fixture, capability)?;
-                wait?;
-                let (status, body) = tick
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("tick panicked"))??;
-                anyhow::ensure!(status == 200, "final tick failed: {body}");
+                let (expected, _) =
+                    tick_with_stale_output(fixture, capability, changed_source == "policy")?;
                 tick_scheduler(fixture, capability)?;
                 anyhow::ensure!(
                     fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == expected
@@ -799,8 +913,8 @@ fn output_auto_interrupted_apply_reexecutes_or_quarantines_without_false_termina
                 tick_scheduler(fixture, capability)?;
                 tick_scheduler(fixture, capability)?;
                 let terminals: i64 = fixture.store()?.query_row(
-                                            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
-                                            [id], |row| row.get(0),
+                                            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
+                                            [id, coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()], |row| row.get(0),
                                         )?;
                 if missing_ward {
                     anyhow::ensure!(

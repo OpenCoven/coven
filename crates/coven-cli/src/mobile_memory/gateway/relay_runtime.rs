@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Condvar;
 use std::time::Instant;
 
+mod addresses;
 mod budget;
 mod cache;
 mod counter;
@@ -451,28 +452,23 @@ fn serve(
     let mut connection = state
         .connections
         .begin(transport::connection::Transport::Relay)?;
-    let slot = u64::try_from(Utc::now().timestamp())? / storage::SLOT_SECONDS;
+    let slot = u64::try_from(UtcTime::now().timestamp())? / storage::SLOT_SECONDS;
     let (room, credential) = material.rendezvous(slot, false)?;
     let deadline = Instant::now() + CONNECT_BUDGET;
     let cancellation = control.attempt()?;
     let addresses = endpoint.resolve(&cancellation, deadline)?;
-    let mut records = None;
-    for address in addresses {
-        let cancellation = control.attempt()?;
-        if let Ok(connection) = websocket::connect_cancellable(
-            &endpoint,
-            address,
-            websocket::Role::Host,
-            &room,
-            &credential,
-            deadline,
-            &cancellation,
-        ) {
-            records = Some(connection);
-            break;
-        }
-    }
-    let records = records.context("relay endpoints unavailable")?;
+    let records =
+        control.try_addresses(&addresses, deadline, |address, deadline, cancellation| {
+            websocket::connect_cancellable(
+                &endpoint,
+                address,
+                websocket::Role::Host,
+                &room,
+                &credential,
+                deadline,
+                cancellation,
+            )
+        })?;
     connection.authenticating()?;
     let mut channel = transport::accept(
         records,

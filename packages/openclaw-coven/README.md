@@ -107,8 +107,7 @@ The minimal fixture field names follow the Rust daemon's serialization rules:
 - `GET /api/v1/sessions`, `POST /api/v1/sessions`, `GET /api/v1/sessions/:id` — snake_case (`project_root`, `exit_code`, `created_at`, `updated_at`)
 - `GET /api/v1/events` — snake_case (`session_id`, `payload_json`, `created_at`)
 
-The complete current Rust health-capability DTO has 19 common fields and an optional Windows-only 20th field, `lifecycleShutdown: "observed-workers-v1"`, and is maintained in the canonical [API contract](../../docs/API-CONTRACT.md#get-apiv1health) rather than duplicated here. It includes `hostSync` for owner-local folder sync, `requestAdoptionContracts`, which the adopted methods require, and `sessionPolicyContracts`, which advertises the refusal-only restricted-session boundary; the six-field fixture subset above is not exhaustive.
-A store-backed response may also include the optional top-level `hub` summary.
+The complete current Rust health-capability DTO has 25 common fields and an optional Windows-only 26th field, `lifecycleShutdown: "observed-workers-v1"`. The canonical [API contract](../../docs/API-CONTRACT.md#get-apiv1health) documents the full set, including `hostSync`, `requestAdoptionContracts`, `adoptionResolutionContracts`, `adoptionResolutionAuthorityId`, `adoptionResolutionRetention`, `sessionPolicyContracts`, `replyAttributionContracts` and `afsCommitReceipt`. The bridge fixtures use the six-field subset above. A store-backed response may also include the optional top-level `hub` summary.
 
 Separately, `GET /api/v1/api-version` is a legacy route-family diagnostic with
 literal `apiVersion: "v1"` and `supportedApiVersions: ["v1"]`; this is not
@@ -149,6 +148,23 @@ exact O2 `executionBinding` proof. Non-2xx daemon responses surface as
 durable responsibility, not delivery or completion; the normative shape,
 errors, ordering, and retention rules live only in the canonical
 [request-adoption contract](../../docs/API-CONTRACT.md#psyche-request-adoption-contract-v1).
+
+### Reply attribution rendering
+
+`createReplyAttributionClient(socketPath).resolve({ reference })` asks the
+daemon to resolve a familiar reply reference under contract
+`coven.reply_attribution.v1` and returns a `ReplyPresentation`: whether the
+daemon verified the statement, the label to present it with, the speaker the
+daemon recorded, and whether the exchange can be continued. `presentReply`
+applies the same rules to an answer obtained another way.
+
+The client only renders. It calls the route only when
+`health.capabilities.replyAttributionContracts` contains the exact contract
+string. An older daemon is never asked, and an unknown answer, an
+`attribution_not_found` refusal and an older daemon are all presented as
+unverified. Any other failure surfaces as `CovenApiError`. The normative shape
+lives in the canonical
+[reply attribution profile](../../docs/API-CONTRACT.md#reply-attribution-profile-covenreply_attributionv1).
 
 ## Development notes
 

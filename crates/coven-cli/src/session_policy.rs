@@ -1,6 +1,8 @@
 //! Refusal-only session-policy admission. No store, familiar resolution, or
 //! runtime handle enters this module; discovery and parsed requests grant nothing.
 
+#[cfg(test)]
+use crate::timestamp::UtcTime;
 use anyhow::Result;
 use serde::{de::MapAccess, Deserialize, Deserializer, Serialize};
 
@@ -63,7 +65,7 @@ struct Refusal<'a> {
 
 // Derived struct deserializers also accept positional arrays. Require maps
 // while retaining serde's duplicate/missing/unknown-field and type validation.
-fn deserialize_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+pub(crate) fn deserialize_object<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -556,7 +558,7 @@ mod tests {
         for harness in ["codex", "claude", "coven-code", "copilot"] {
             let mut value = request();
             value["launch"]["harness"] = json!(harness);
-            value["expiresAtUnixMs"] = json!(chrono::Utc::now().timestamp_millis() + 300_000);
+            value["expiresAtUnixMs"] = json!(UtcTime::now().timestamp_millis() + 300_000);
             let body = value.to_string();
             let response = route_without_effects(
                 "POST",

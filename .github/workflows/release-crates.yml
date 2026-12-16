@@ -6,8 +6,7 @@ name: Release crates
 #
 # Trigger: a `coven-client-v<version>` tag push. The tag must be an annotated,
 # GitHub-verified, signer-authorized tag on the default branch whose version
-# equals crates/coven-client/Cargo.toml. A `workflow_dispatch` on an existing
-# tag rehearses everything except publication.
+# equals crates/coven-client/Cargo.toml.
 #
 # Publication happens only in the `publish` job, only through the
 # `crates-io-release` environment's CARGO_REGISTRY_TOKEN, and fails closed when
@@ -17,18 +16,12 @@ on:
   push:
     tags:
       - 'coven-client-v*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing signed coven-client-v<version> tag to rehearse (never publishes)
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-crates-${{ inputs.tag || github.ref_name }}
+  group: release-crates-${{ github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -55,12 +48,15 @@ jobs:
       - name: Resolve the release tag
         id: context
         env:
-          INPUT_TAG: ${{ inputs.tag }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
-          if ! printf '%s' "$tag" | grep -Eq '^coven-client-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+          tag="$GITHUB_REF_NAME"
+          # Match the whole tag in Bash. A pipe into `grep -q` is a race under
+          # `pipefail` (ShellCheck SC2337), and grep would accept any one
+          # matching line of a multi-line input.
+          tag_pattern='^coven-client-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$tag" =~ $tag_pattern ]]; then
             echo "::error::Tag '$tag' is not a coven-client-v<major>.<minor>.<patch> tag."
             exit 1
           fi
@@ -85,7 +81,7 @@ jobs:
             echo "commit=$commit"
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
       - name: Confirm tag is annotated, GitHub-verified, and signer-authorized
@@ -129,7 +125,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify-tag.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
           components: rustfmt, clippy
@@ -152,10 +148,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify-tag.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
       - run: cargo test -p "$CRATE_NAME" --test package_contract --locked
@@ -192,7 +188,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify-tag.outputs.commit }}
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1
       - name: Require crates.io authority

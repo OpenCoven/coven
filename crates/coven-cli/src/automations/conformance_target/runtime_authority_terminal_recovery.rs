@@ -5,7 +5,6 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use anyhow::{anyhow, ensure, Context};
-use chrono::Duration;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -316,7 +315,7 @@ fn seed_started_fixture(conn: &Connection, case: &Case) -> anyhow::Result<String
             session_id: Some(SESSION_ID),
             familiar_id: None,
             runtime: &definition.runtime,
-            timeout_at: now + Duration::minutes(30),
+            timeout_at: now + jiff::SignedDuration::from_mins(30),
         },
         now,
     )?;
