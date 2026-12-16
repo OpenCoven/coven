@@ -2900,6 +2900,104 @@ mod pair_outcomes {
         pair_request(OUTCOME, Some(&sha("public")))
     }
 
+    fn finite_setup(expected: &str) -> (Home, tempfile::TempDir, finite::Terms) {
+        let home = Home::new();
+        home.register("register:pair:1");
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(INPUT), "public").unwrap();
+        let mut def = digest_definition(project.path(), "ACTIVE");
+        let pin = sha("accepted agreement");
+        def["authority"]["psycheRequest"] = pair_request(OUTCOME, Some(&sha(expected)));
+        def["authority"]["psycheFiniteOutcome"] = json!(pin);
+        submit_definition(&home, def);
+        let now = UtcTime::now().timestamp_millis();
+        let familiar = home.head().head;
+        let t = finite::Terms {
+            root: "first-run".into(),
+            revision: 1,
+            previous: None,
+            pin,
+            automation: "digest".into(),
+            definition: definition_at_revision(&home.conn, "digest", 1).unwrap().1,
+            principal: crate::automations::owner_grants::read_owner_principal_id(&home.conn)
+                .unwrap()
+                .unwrap(),
+            familiar_revision: familiar.revision_id,
+            declaration: familiar.declaration_digest,
+            checker: digest(&enrollment()).unwrap(),
+            start_ms: now - 1000,
+            expiry_ms: now + 300_000,
+            freshness_seconds: 120,
+            checks: 1,
+            repairs: 1,
+        };
+        (home, project, t)
+    }
+
+    #[test]
+    fn finite_changed_enrollment_refuses_before_host_and_preserves_allowance() {
+        let (home, _project, t) = finite_setup("public");
+        let tx = home.conn.unchecked_transaction().unwrap();
+        finite::install(&tx, &t).unwrap();
+        tx.commit().unwrap();
+        let changed = run(dispatch(OUTCOME), &home.conn, home.path(), |_, _, mode| {
+            assert!(matches!(mode, HostOperation::NegotiatePair(_)));
+            let mut workers = enrollment();
+            workers["verifier"]["executableDigest"] = json!(sha("replacement"));
+            Ok(json!({"workerEnrollment":workers}))
+        });
+        assert_code(changed.unwrap_err(), ErrorCode::AuthorityRequired);
+        assert!(packet(&home.conn, KEY).unwrap().is_none());
+        run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+    }
+
+    #[test]
+    fn finite_reservation_survives_replay_and_only_a_settled_regression_costs_a_repair() {
+        for expected in ["public", "corrected"] {
+            let (home, project, t) = finite_setup(expected);
+            assert!(run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).is_err());
+            assert!(!home.path().join("observed").exists());
+            assert!(packet(&home.conn, KEY).unwrap().is_none());
+            let tx = home.conn.unchecked_transaction().unwrap();
+            finite::install(&tx, &t).unwrap();
+            tx.commit().unwrap();
+            let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+            let replay = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+            assert_eq!(accepted["packet"], replay["packet"]);
+            let tx = home.conn.unchecked_transaction().unwrap();
+            assert!(finite::reserve_repair(&tx, home.path(), &t.pin, KEY).is_err());
+            tx.rollback().unwrap();
+            run(
+                settle(OUTCOME, &accepted["result"]),
+                &home.conn,
+                home.path(),
+                pair_host,
+            )
+            .unwrap();
+            let second = command(
+                json!({"action":"coven.automations.psyche.dispatch.v1","profile":OUTCOME,"automationId":"digest","expectedRevision":1,"adoptionKey":"dispatch:pair:2"}),
+            );
+            assert!(run(second, &home.conn, home.path(), pair_host).is_err());
+            assert!(packet(&home.conn, "dispatch:pair:2").unwrap().is_none());
+            let tx = home.conn.unchecked_transaction().unwrap();
+            let spend = finite::reserve_repair(&tx, home.path(), &t.pin, KEY);
+            if expected == "public" {
+                assert!(spend.is_err());
+            } else {
+                assert!(spend.unwrap());
+                assert!(!finite::reserve_repair(&tx, home.path(), &t.pin, KEY).unwrap());
+            }
+            tx.commit().unwrap();
+            std::fs::write(project.path().join(INPUT), "changed").unwrap();
+            let tx = home.conn.unchecked_transaction().unwrap();
+            assert!(finite::reserve_repair(&tx, home.path(), &t.pin, KEY).is_err());
+            finite::revoke(&tx, &t.pin).unwrap();
+            assert!(finite::entry(&tx, &accepted["packet"]).is_err());
+            tx.commit().unwrap();
+            assert!(required_packet(&home.conn, KEY).is_ok());
+        }
+    }
+
     #[test]
     fn a_host_that_asks_gets_one_exact_permit_for_each_assignment() {
         for profile in [ORIGINAL, OUTCOME] {

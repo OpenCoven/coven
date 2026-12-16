@@ -423,6 +423,7 @@ impl DispatchGrant {
         RoutineAuthority {
             psyche_request: None,
             psyche_familiar_restrictions: None,
+            psyche_finite_outcome: None,
             action_type: "analysis.read".to_owned(),
             risk_class: RoutineRiskClass::R0,
             capabilities: vec!["analysis.read".to_owned()],

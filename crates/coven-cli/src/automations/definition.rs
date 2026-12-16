@@ -219,6 +219,9 @@ pub struct RoutineAuthority {
     /// An owner-pinned, read-only request for the negotiated Psyche exchange.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psyche_request: Option<super::contract::psyche::PsycheRequest>,
+    /// A restriction only. Terms and counters never come from the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psyche_finite_outcome: Option<String>,
     /// The familiar restriction the owner declares for each role of a Psyche
     /// role-catalog request, keyed by role. Coven signs exactly these, and signs none
     /// for a role the owner leaves out. Only a role-catalog request may carry them.

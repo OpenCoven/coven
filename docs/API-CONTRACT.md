@@ -4575,6 +4575,16 @@ The receipt names no `failureClass` and the attempt's stored failure class stays
 
 No store schema changes. The protected-step profiles continue only a v1 pair. For rollback, remove the v2 definition and the host's v2 enrollment. An earlier Coven refuses a v2 definition at registration, and v1 and single-digest receipts in the same store still verify. [Contract and owner decisions](https://github.com/OpenCoven/psyche/issues/120) · [Tracking issue](https://github.com/OpenCoven/coven/issues/1920)
 
+### Finite check restriction
+
+For `coven.psyche.two-lane-digest.v2` only, an owner can further restrict the definition with `authority.psycheFiniteOutcome`. The value is the accepted Psyche agreement fingerprint, `sha256:` followed by 64 lowercase hexadecimal digits. No terms, counters or clock values are accepted from the dispatch caller. A fingerprint cannot establish acceptance. The owner-side acceptance reader is not connected, so a fresh installation refuses dispatch for these definitions. Existing definitions omit this optional field.
+
+The internal accounting path binds the immutable agreement to one definition digest, principal and familiar revision. The existing dispatch authority still verifies the fresh attempt-specific embodiment. A new reservation spends one check in the same transaction as the signed invocation. An exact lookup spends nothing. A lost response, withheld permit or failed worker cannot return a unit. Host and worker entry recheck the retained reservation, time window and current revision. Existing pause and activation fences still apply. Changing the definition requires a new accepted binding.
+
+The separate repair allowance can be charged only against an authenticated, settled negative observation with the same current checker and unchanged input. A repeated observation cannot spend twice. The trusted coordinator must verify all other dependency revisions and obtain independent authorization before acting. There is no new dispatch command, automatic repair or effect permission.
+
+The private `automation_psyche_finite_v1` adjunct is installed only with trusted registration. Preserve its entire database and original receipts. An older reader may refuse this schema. To roll back, stop new admissions, reconcile issued attempts and retain the current reader for history. Never remove rows, strip the restriction or restore an earlier counter to retry a reservation.
+
 ### Role-catalog pin
 
 A definition may instead opt into the experimental `coven.psyche.role-catalog.v1` request. The request is `{"profile":"coven.psyche.role-catalog.v1","operation":"sha256-then-verify","text":"public input","catalogDigest":"sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e"}`.
