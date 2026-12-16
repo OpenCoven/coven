@@ -303,6 +303,20 @@ class CheckCiWorkflowTests(unittest.TestCase):
             job,
         )
 
+    def test_macos_test_cache_readers_and_writers_share_a_lean_test_profile(self) -> None:
+        # The workspace shards populate the cache that Threads and relay restore.
+        # A fallback to the old profile restores incompatible build products.
+        prefix = "${{ runner.os }}-rust-test-no-debug-v1-"
+        for name in MACOS_RUST_JOBS:
+            job = ci_job_block(name)
+            with self.subTest(job=name, contract="profile"):
+                self.assertIn('\n    env:\n      CARGO_PROFILE_TEST_DEBUG: "0"\n      CARGO_INCREMENTAL: "0"\n', job)
+                self.assertNotIn("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", job)
+                self.assertNotIn("CARGO_PROFILE_TEST_OVERFLOW_CHECKS", job)
+            with self.subTest(job=name, contract="cache"):
+                self.assertIn("key: " + prefix + "${{ hashFiles('Cargo.lock') }}\n", job)
+                self.assertEqual(re.findall(r"^            (.+-rust-test-.*)$", job, re.M), [prefix])
+
     def test_macos_workspace_shards_reuse_the_windows_predicate(self) -> None:
         # The macOS workspace suite outgrew its 30-minute hang guard as one job
         # (#1687). It is split with the exact Windows predicate, so both
