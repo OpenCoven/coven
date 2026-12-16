@@ -57,6 +57,10 @@ Press F on a review after the reply settles to draft a question in its original 
 
 T makes a local follow-up checklist from a verified review. I imports a compatible completed reply from that review. S on either page requests the original session and validates the reference again. A page can outlive its source. Its checkboxes never change execution, decisions or receipts.
 
+### Resize regression check
+
+On macOS, review a completed session with a reported file edit in a 118 × 32 terminal. Resize to 208 × 48 and immediately press S once. The file should appear without a second key. Press S again to return. When automating with a pseudo-terminal, resize before draining the last diff redraw and submit the first S during the wide redraw. Repeat at narrow sizes down to 32 × 12. Check for a restored terminal on exit.
+
 ### GitHub projects
 
 Tab 0 opens the GitHub project picker. It makes no network request until you choose a project. Press O and enter `Organization/Repo`, paste a canonical GitHub tree or blob URL, or select a suggestion. In native chat use `/browser OpenCoven/coven`. You can also open a project or file from the command line.
