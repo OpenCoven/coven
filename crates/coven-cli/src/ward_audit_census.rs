@@ -40,6 +40,7 @@ struct Window {
     opening_rows: Vec<i64>,
     terminal_rows: Vec<i64>,
     apply_intent_rows: Vec<i64>,
+    restore_rows: Vec<i64>,
     close_reason: Option<WindowCloseReason>,
     issues: Vec<Issue>,
     artifacts: Artifacts,
@@ -84,6 +85,7 @@ struct History {
     openings: Vec<CheckedRow>,
     terminals: Vec<CheckedRow>,
     intents: Vec<i64>,
+    restores: Vec<i64>,
 }
 
 struct CheckedRow {
@@ -139,6 +141,19 @@ pub(crate) fn load(home: &Path, max_rows: u32) -> Result<Census> {
     Ok(report)
 }
 
+/// Read the same bounded history as the operator census inside the restore transaction.
+pub(crate) fn restore_history_clean(conn: &Connection, home: &Path, id: Uuid) -> Result<bool> {
+    let census = inspect(conn, home, 100_000)?;
+    Ok(census.complete
+        && census.windows.iter().any(|w| {
+            w.proposal_id == Some(id)
+                && w.issues.is_empty()
+                && w.terminal_rows.is_empty()
+                && w.apply_intent_rows.is_empty()
+                && w.restore_rows.len() <= 1
+        }))
+}
+
 fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
     let schema: String = conn.query_row(WARD_AUDIT_SCHEMA_STATE_SQL, [], |row| row.get(0))?;
     // Read-only: a store last opened by a 0.2.x daemon is still exact v0.2.0.
@@ -159,7 +174,7 @@ fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
          WHERE event_type IN ('proposal_window_opened', 'proposal_approved',
                               'proposal_rejected', 'proposal_vetoed', 'proposal_expired',
                               '{outcome_unresolved}')
-            OR decision = 'proposal-apply-intent'
+            OR decision = 'proposal-apply-intent' OR (event_type='validation_verdict' AND decision='proposal-restore')
          ORDER BY id LIMIT ?1",
         outcome_unresolved = AuditEventType::ProposalOutcomeUnresolved.tag(),
     ))?;
@@ -194,6 +209,9 @@ fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
         let history = histories.entry((proposal, unbound_row)).or_default();
         if row.get::<_, String>(7)? == "proposal-apply-intent" {
             history.intents.push(id);
+        }
+        if event == "validation_verdict" && row.get::<_, String>(7)? == "proposal-restore" {
+            history.restores.push(id);
         }
         if event == "validation_verdict" {
             continue;
@@ -398,6 +416,7 @@ fn classify(proposal_id: Option<Uuid>, history: History, artifacts: Artifacts) -
         opening_rows: history.openings.iter().map(|row| row.id).collect(),
         terminal_rows: history.terminals.iter().map(|row| row.id).collect(),
         apply_intent_rows: history.intents,
+        restore_rows: history.restores,
         close_reason: history.terminals.first().and_then(|row| row.close.clone()),
         issues,
         artifacts,

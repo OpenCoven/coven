@@ -15,6 +15,38 @@ spec.loader.exec_module(fixtures)
 
 
 class BootstrapTests(fixtures.ConfigTests):
+    @patch("bootstrap.platform.system", return_value="Linux")
+    @patch("bootstrap.platform.machine", return_value="x86_64")
+    def test_read_only_home_and_staging_fail_at_distinct_stages(self, *_):
+        import errno
+        import tempfile
+
+        create = tempfile.TemporaryDirectory
+        cache = self.provisioned_cache()
+        for stage, root in (("runtime_home", "/tmp"), ("cache", cache.resolve())):
+            def temporary_directory(*, prefix, dir):
+                if dir == root:
+                    raise OSError(errno.EROFS, "private filesystem detail")
+                return create(prefix=prefix, dir=dir)
+
+            with self.subTest(stage=stage), patch("bootstrap.tempfile.TemporaryDirectory", temporary_directory):
+                report = bootstrap.prepare(self.root, cache, run=self.runner(), verify=self.ready)
+                self.assertEqual(report["blocked_stage"], stage)
+                self.assertFalse(report["development_ready"] or report["operational_ready"])
+                self.assertEqual(self.commands, [])
+                self.assertNotIn("private filesystem detail", json.dumps(report))
+                if stage == "runtime_home":
+                    self.assertIn("/tmp", report["diagnostic"])
+        self.assertTrue(bootstrap.prepare(self.root, cache, run=self.runner(), verify=self.ready)["development_ready"])
+
+    @patch("bootstrap.platform.system", return_value="unsupported")
+    def test_unsupported_platform_still_precedes_runtime_home(self, *_):
+        with patch("bootstrap.tempfile.TemporaryDirectory") as create:
+            report = bootstrap.prepare(self.root, self.provisioned_cache(), run=self.runner())
+        self.assertEqual(report["blocked_stage"], "platform")
+        create.assert_not_called()
+        self.assertEqual(self.commands, [])
+
     def provisioned_cache(self):
         cache = Path(self.temp.name) / "cache"
         for binary in ("cargo/bin/rustup", "node/24.1.2/bin/node", "managers/pnpm@10.1.2/bin/pnpm"):

@@ -484,7 +484,10 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
-            browser: super::browser::Browser::for_home(coven_home.as_deref()),
+            browser: super::browser::Browser::for_home(
+                coven_home.as_deref(),
+                project_root.as_deref(),
+            ),
             workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
@@ -860,7 +863,10 @@ impl App {
         self.last_bottom = 0;
         self.workspace = Default::default();
         self.browser.save_positions();
-        self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -885,7 +891,10 @@ impl App {
     pub(super) fn start_new_conversation(&mut self) {
         self.workspace = Default::default();
         self.browser.save_positions();
-        self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -956,7 +965,9 @@ impl App {
         match cmd.as_str() {
             "/browser" => {
                 self.browser.open = true;
-                if arg == "reply" {
+                if arg == "review" {
+                    self.review_session();
+                } else if arg == "reply" {
                     self.import_page();
                 } else if !arg.is_empty() {
                     self.browser.project_input(arg);
@@ -1399,7 +1410,10 @@ impl App {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.workspace = Default::default();
                     self.browser.save_positions();
-                    self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
+                    self.browser = super::browser::Browser::for_home(
+                        self.coven_home.as_deref(),
+                        self.project_root.as_deref(),
+                    );
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }
@@ -1441,6 +1455,7 @@ impl App {
         let result = result.and_then(|request| self.client.launch_session(request));
         match result {
             Ok(session) => {
+                self.browser.reset_review();
                 self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
@@ -1636,6 +1651,7 @@ impl App {
     pub(super) fn attach_session(&mut self, session_id: &str) {
         match self.resolve_session_reference(session_id) {
             Ok(session) => {
+                self.browser.reset_review();
                 self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
@@ -1669,6 +1685,7 @@ impl App {
     fn archive_session(&mut self, session_id: &str) {
         match self.client.archive_session(session_id) {
             Ok(()) => {
+                self.browser.reset_review();
                 self.remove_session_from_list(session_id);
                 self.push_system_message(&format!("Archived session {session_id}."));
             }
@@ -1680,6 +1697,7 @@ impl App {
         match self.client.summon_session(session_id) {
             Ok(session) => {
                 self.push_system_message(&format!("Summoned session {session_id}."));
+                self.browser.reset_review();
                 self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
@@ -1706,6 +1724,7 @@ impl App {
     fn sacrifice_session(&mut self, session_id: &str) {
         match self.client.sacrifice_session(session_id) {
             Ok(()) => {
+                self.browser.reset_review();
                 self.remove_session_from_list(session_id);
                 if self.active_session_id.as_deref() == Some(session_id) {
                     self.active_session_id = None;
@@ -1751,14 +1770,34 @@ impl App {
         self.browser.import_reply(reply.as_deref());
     }
 
+    pub(super) fn review_session(&mut self) {
+        let timeline = &self.workspace.timeline;
+        let id = self
+            .active_session_id
+            .as_deref()
+            .or_else(|| timeline.session());
+        let target = timeline
+            .selected()
+            .filter(|t| Some(t.scope.session.as_str()) == id)
+            .cloned();
+        self.browser.open_session(id, target);
+    }
+
     pub(super) fn browse(&mut self, event: crossterm::event::Event) {
+        if matches!(event,crossterm::event::Event::Key(k) if k.code==crossterm::event::KeyCode::F(3) && k.kind==crossterm::event::KeyEventKind::Press)
+        {
+            self.review_session();
+            return;
+        }
+
         self.browser.event(event);
         if self.browser.import {
             self.import_page();
         }
         if self.browser.refresh {
-            self.browser.refresh = false;
-            self.browser.load_sessions(self.client.list_sessions().ok());
+            self.browser.refresh_sessions();
+        } else if self.browser.needs_session() {
+            self.review_session();
         }
     }
 
@@ -2530,6 +2569,7 @@ impl App {
         let data = (event.kind == "output")
             .then(|| event_payload_text(event, "data"))
             .flatten();
+        self.browser.observe_session(&event.session_id, &event.kind);
         self.workspace.timeline.observe(
             &event.session_id,
             &event.id,
