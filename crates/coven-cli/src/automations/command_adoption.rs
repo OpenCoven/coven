@@ -2095,6 +2095,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     fn definition_command_fingerprint(command: &DefinitionCommand) -> String {
         sha256_hex(&canonicalize(&canonical_command(command).unwrap()).unwrap())
     }

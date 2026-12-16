@@ -196,7 +196,7 @@ impl Sequence {
     }
 
     /// A sequence already at `role`, to probe one decision in isolation.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn at(role: Role) -> Self {
         Self::starting(role)
     }

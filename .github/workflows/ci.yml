@@ -271,6 +271,33 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  # #1961: the Linux job above never compiles `cfg(windows)` code, and the
+  # Windows test legs neither lint nor run on pull requests. This check-only
+  # leg keeps the documented clippy gate passing on Windows before merge.
+  rust-lint-windows:
+    name: Rust lint (Windows)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-lint-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-lint-
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
   # Native audit and each workspace shard retain independent 20-minute
   # acceptance budgets; all are required before the stable PR gate can pass.
 
@@ -1173,6 +1200,7 @@ jobs:
       - automations-protocol-bundle
       - automations-authority-profile-bundle
       - rust-lint-linux
+      - rust-lint-windows
       - native-audit-linux
       - rust-test-linux
       - threads-test-linux

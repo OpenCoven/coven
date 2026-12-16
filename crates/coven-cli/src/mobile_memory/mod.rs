@@ -36,7 +36,9 @@ use std::{
 
 pub use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
 use url::Url;
 use uuid::Uuid;
 
