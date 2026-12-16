@@ -42,6 +42,39 @@ The helper holds a common-Git-directory allocation lock while it reads counts an
 
 Existing work can continue when counts already exceed the budget. Additional allocation is refused until cleanup makes room. A limit change requires an issue-backed reviewed policy change. All repository agents must use the helper; raw Git remains capable of bypassing this cooperative repository policy, so the allocator cannot constrain an unrelated external Git client.
 
+## Own your build folders
+
+Record each Cargo build folder before building, from the claimed task worktree. That includes a custom `CARGO_TARGET_DIR` outside the checkout:
+
+```sh
+python3 scripts/task-worktree.py build-register --issue 42 --familiar <name> --session <id>
+python3 scripts/task-worktree.py build-register --issue 42 --familiar <name> --session <id> --path "$CARGO_TARGET_DIR"
+python3 scripts/task-worktree.py build-list
+```
+
+A record holds the issue, familiar, session, worktree, claim owner, path and review date, which defaults to 14 days ahead. Records live in `task-builds/` in the common Git directory, so every worktree sees them. A folder that already exists must carry Cargo's `CACHEDIR.TAG`; do not create it yourself, because Cargo writes the tag only when it creates the folder. Registration refuses overlapping folders, symlinked paths, Coven state, retained material such as `evidence/`, `artifacts/` and `recovery/`, and any path in a checkout that Git tracks or does not ignore.
+
+`build-list` is read-only. It moves a folder to `review` when its claim is missing, expired or held by another session, its worktree is gone, its review date has passed, or its removal was interrupted. It also names worktree `target` folders that nobody registered. Review means a person must decide. Age, an expired claim and a dead session never authorize deletion, and no command here deletes another session's folder.
+
+At task close, check your own folders while you still hold the claim and before removing the worktree:
+
+```sh
+python3 scripts/task-worktree.py build-close --issue 42 --session <id>
+python3 scripts/task-worktree.py build-close --issue 42 --session <id> --delete
+```
+
+The first command is a dry run. With `--delete`, a folder is removed only if every check passes:
+
+- the same issue, session and worktree registered it, the claim is live, and the folder was not replaced since;
+- it has Cargo's `CACHEDIR.TAG`, and every Cargo lock in it is held until removal finishes;
+- it contains no Git metadata, special file, other filesystem, or symlink that leaves the folder;
+- every file fits Cargo's layout, so a log, a test's leftovers in `target/tmp`, or a `package/` folder blocks removal;
+- no other process has anything in it open, checked again after the folder is moved aside in its own parent directory.
+
+Anything else is reported as `skipped` with the reason, left in place, and the command exits 1. Copy logs and shipped binaries out first with `--keep <file>`, relative to the folder. Each copy goes to the issue's evidence directory and is compared with the original before removal. Final binaries outside `debug/` block removal until each is named with `--keep` or you pass `--discard-binaries`.
+
+The open-file check sees only processes your user may inspect. If a removal is interrupted, `build-list` shows the `remainder` path; inspect it and get the owner's decision rather than retrying. Never point these commands at folders under `~/.coven`.
+
 ## Publish
 
 After required verification, run `python3 scripts/task-worktree.py publish --issue 42 --expected-head <verified-sha> --expected-branch <verified-branch>` from the claimed task worktree. Publication uses the same common-Git lock as allocation and reads all live heads from origin's single effective push destination instead of cached tracking refs or a different fetch URL. Multiple push destinations are refused. It refuses main and detached HEAD. A new remote branch may be created only if it fits the 48-branch budget; an empty expected-SHA lease prevents replacing a branch created concurrently. Existing remote tasks may continue above the cap, but updates remain fast-forward-only. The push is bound to the exact selected HEAD and destination, and hosted CI/protected delivery remain separate gates.
@@ -61,7 +94,7 @@ To clear stray refs, list them with `git for-each-ref refs/remotes` and compare 
 1. Refresh origin and the issue's PR/merge state through GitHub REST. Enumerate all local and remote branches and registered worktrees. Inspect shared claims and processes using the candidate path, including working directories, build outputs and logs. Preserve externally managed or detached review work unless its owner has explicitly released it.
 2. Record each candidate's owner, issue, exact HEAD, path, PR disposition and acceptance evidence on its issue. Active claims, live processes, open PR heads, uncommitted changes, untracked or ignored files, unique commits and uncertain ownership block deletion. An expired claim, old commit or missing upstream is not a release.
 3. Inspect `git -C <path> status --porcelain=v1 --untracked-files=all --ignored` and `git log origin/main..<branch>`. Check ignored data explicitly. Squash merging does not make the original commits ancestors of main; confirm the delivered tree and preserve an owner-reviewed recovery bundle outside the checkout before disposing of such a branch. A bundle preserves Git objects, not untracked, ignored or runtime files.
-4. Stop only your own processes, preserve required receipts outside the worktree, release your claim from that worktree, and recheck its exact HEAD and full status. If ownership or filesystem state changed, stop and reclassify. Never use `--force` to make removal succeed.
+4. Stop only your own processes, preserve required receipts outside the worktree, clear your registered build folders with `build-close`, release your claim from that worktree, and recheck its exact HEAD and full status. If ownership or filesystem state changed, stop and reclassify. Never use `--force` to make removal succeed.
 5. Remove the verified-safe worktree with `git worktree remove <path>`, then remove its local branch with `git branch -d <branch>`. If a squash merge prevents ancestry-based deletion, retain the branch until an authorized cleanup records its exact merged-PR head, merge ancestry, absence of open PR references, ownership release and verified recovery bundle on the owning issue. Recheck those conditions immediately before `git update-ref -d refs/heads/<branch> <expected-sha>`, which refuses a changed ref. This exception requires the complete evidence packet; do not silently substitute `-D` or delete a checked-out branch.
 6. Delete the delivered remote branch only after rechecking the exact remote SHA and all open PR heads and bases. Use an expected-SHA lease, such as `git push --force-with-lease=refs/heads/<branch>:<expected-sha> origin :refs/heads/<branch>`. Preserve protected, stacked, held and uncertain refs. An open PR in a fork reusing the same name is not proof that origin's branch is its head.
 7. Run `git worktree prune --dry-run` before removing stale registrations. Missing paths can be temporarily unavailable mounts; absence alone is insufficient deletion evidence. Remove a registration only after its owner/process/storage disposition is established. Finish with `git fetch origin --prune` and `python3 scripts/task-worktree.py check` and record the resulting counts and retained blockers.
@@ -70,4 +103,4 @@ The scheduled branch-triage action operates on remote delivery state, not local 
 
 ## Verification
 
-`python3 scripts/task-worktree-test.py` exercises allocation and publication against disposable Git repositories and real bare remotes, including stale tracking refs, stray remote refs, configured non-origin remotes, publication exceptions and non-fast-forward refusal. `python3 scripts/branch-triage-test.py` runs remote triage against a disposable real Git remote and proves preservation through dry-run, remote deletion and eligible OPEN merge paths. Both run in the required Policy guard. Run the repository's applicable required guards before publishing allocator or lifecycle-policy changes. Passing these tests does not establish that a legacy worktree is safe to delete.
+`python3 scripts/task-worktree-test.py` exercises allocation and publication against disposable Git repositories and real bare remotes, including stale tracking refs, stray remote refs, configured non-origin remotes, publication exceptions and non-fast-forward refusal. It also proves that build folders which fail any check stay untouched. `python3 scripts/branch-triage-test.py` runs remote triage against a disposable real Git remote and proves preservation through dry-run, remote deletion and eligible OPEN merge paths. Both run in the required Policy guard. Run the repository's applicable required guards before publishing allocator or lifecycle-policy changes. Passing these tests does not establish that a legacy worktree is safe to delete.

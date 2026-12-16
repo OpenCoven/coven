@@ -49,7 +49,7 @@ decomposition plan of the largest authority modules, see
 | `packages/cli/` | Legacy pre-`npm/coven` CLI wrapper scaffold (retained pending doc-guard and brand-asset consolidation; `npm/coven` is the published wrapper) |
 | `conformance/` | Independent Automations conformance and audit runner (`conformance/automations/runner/`) |
 | `spec/` & `specs/` | Normative wire/policy specs (`spec/`) and subsystem specifications/research (`specs/`) |
-| `scripts/` | Local verification (`dev-verify.sh`, `dev_verify.py`), policy/privacy/docs/secrets guards (`check-*.py`), task worktree allocator (`task-worktree.py`), release/packaging scripts, plus `bootstrap-contract/`, `browser/`, `cloud/`, `delivery/`, `fixtures/`, and `windows-reliability/` |
+| `scripts/` | Local verification (`dev-verify.sh`, `dev_verify.py`), policy/privacy/docs/secrets guards (`check-*.py`), task worktree allocator and build folder ownership (`task-worktree.py`, `task_builds.py`), release/packaging scripts, plus `bootstrap-contract/`, `browser/`, `cloud/`, `delivery/`, `fixtures/`, and `windows-reliability/` |
 | `skills/` | Bundled Coven skills and role-creation validators |
 | `web/` | Static brand/token web assets |
 

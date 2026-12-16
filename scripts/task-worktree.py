@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Bound cooperative task allocation; never delete existing work to meet a cap."""
+"""Bound cooperative task allocation; never delete existing work to meet a cap.
+
+Only build-close --delete removes anything: the calling task's own Cargo output.
+"""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -87,6 +90,7 @@ def create(args):
         subprocess.run(['git', 'worktree', 'add', '--no-track', '-b', args.branch, str(destination), start], check=True)
         print(f'Retain evidence only under {EVIDENCE / str(args.issue)}. Use temporary storage for builds.')
         print(f'Created issue-{args.issue} task worktree. Enter it, then run: coven claim acquire issue-{args.issue}')
+        print('Before building, record the build folder with build-register; clear it with build-close when the task ends.')
 
 
 def record_publication_exception(args, branch, head, count):
@@ -227,12 +231,37 @@ def main():
     publication.add_argument('--expected-branch', help='refuse unless still on this task branch')
     publication.add_argument('--exception-issue', type=int)
     publication.add_argument('--reason')
+    registration = commands.add_parser('build-register', help='record who owns a Cargo build folder')
+    registration.add_argument('--familiar', required=True)
+    registration.add_argument('--path', help='build folder, such as a CARGO_TARGET_DIR (default: this worktree\'s target)')
+    registration.add_argument('--review-by', metavar='YYYY-MM-DD', help='default: 14 days from now')
+    commands.add_parser('build-list', help='show owned, review and unregistered build folders; changes nothing')
+    closing = commands.add_parser('build-close', help='check this task\'s own build folders; a dry run without --delete')
+    closing.add_argument('--path', help='only this registered folder')
+    closing.add_argument('--keep', action='append', default=[], metavar='FILE',
+                         help='copy this file, relative to the folder, to the issue evidence first')
+    closing.add_argument('--discard-binaries', action='store_true', help='final non-debug binaries need not be kept')
+    closing.add_argument('--delete', action='store_true', help='remove each folder that passes every check')
+    for owned in (registration, closing):
+        owned.add_argument('--issue', type=int, required=True)
+        owned.add_argument('--session', required=True)
     args = parser.parse_args()
     try:
         if args.command == 'evidence-path':
             print(evidence_path(args.issue))
         elif args.command == 'evidence-prune':
             print(json.dumps(evidence_inventory(review=True), indent=2))
+        elif args.command.startswith('build-'):
+            import task_builds
+            try:
+                if args.command == 'build-register':
+                    task_builds.register(args)
+                elif args.command == 'build-close':
+                    return task_builds.close(args, evidence_path)
+                else:
+                    print(json.dumps(task_builds.listing(), indent=2))
+            except task_builds.Held as reason:
+                raise ValueError(str(reason)) from None
         elif args.command in ('create', 'publish'):
             if args.issue <= 0:
                 raise ValueError('issue must be a positive GitHub issue number')

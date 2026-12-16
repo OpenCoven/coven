@@ -1,10 +1,19 @@
 """Exercise task allocation against real temporary Git repositories."""
+import argparse
+import contextlib
+import fcntl
+import importlib.util
+import io
 import pathlib
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).with_name('task-worktree.py')
 
@@ -87,6 +96,321 @@ print(json.dumps({'number': n, 'state': 'open' if n == 2 else 'closed',
         for number in ['2', '3', '4', '5']:
             self.assertTrue(data[number]['disposition'].startswith('hold'))
         self.assertEqual(len(list(self.store.glob('*/first.log'))), 5)
+
+
+class BuildTests(GitFixture):
+    """Build folders are cleared only by their own task, and only when provably safe."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.root.resolve()
+        self.repo = self.root / 'repo'
+        (self.repo / '.gitignore').write_text('target\n')
+        (self.repo / 'source.rs').write_text('keep')
+        self.git('add', '.')
+        self.git('commit', '-m', 'source')
+        self.git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.task = self.root / 'task-42'
+        self.git('worktree', 'add', '-b', 'fix/42', str(self.task), 'HEAD')
+        self.claims = self.repo / '.git/agent-claims'
+        self.claims.mkdir()
+        self.claim()
+        self.target = self.task / 'target'
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith(('COVEN_', 'CARGO_'))}
+        self.env.update(HOME=str(self.root), USER='tester')
+
+    def claim(self, issue=42, agent='tester@task-42', seconds=600):
+        (self.claims / f'issue-{issue}').write_text(
+            f'branch=issue-{issue}\nagent_id={agent}\nacquired_at=1\nexpires_at={int(time.time()) + seconds}\nhead=0\n')
+
+    def cargo_output(self, path=None, profile='debug'):
+        path = path or self.target
+        for name in ('.fingerprint/a', 'build/a/out', 'deps', 'examples', 'incremental'):
+            (path / profile / name).mkdir(parents=True)
+        (path / 'CACHEDIR.TAG').write_text(
+            'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n')
+        (path / '.rustc_info.json').write_text('{}')
+        (path / profile / '.cargo-lock').touch()
+        (path / profile / 'deps/liba.rlib').write_text('object')
+        (path / profile / 'build/a/out/build.log').write_text('build script output')
+        (path / profile / 'app').write_bytes(b'\x7fELFapp')
+        return path
+
+    def tool(self, *args, cwd=None, **env):
+        return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], cwd=cwd or self.task,
+                              capture_output=True, text=True, env=dict(self.env, **env))
+
+    def register(self, *args, session='one', **kwargs):
+        result = self.tool('build-register', '--issue', 42, '--familiar', 'cody', '--session', session, *args, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def close(self, *args, issue=42, session='one', **kwargs):
+        return self.tool('build-close', '--issue', issue, '--session', session, *args, **kwargs)
+
+    def listed(self):
+        result = self.tool('build-list')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def snapshot(self, path=None):
+        path = path or self.target
+        return sorted((str(item.relative_to(path)), item.lstat().st_mode,
+                       item.read_bytes() if item.is_file() and not item.is_symlink() else None)
+                      for item in path.rglob('*'))
+
+    def assert_refused(self, reason, *args, path=None, **kwargs):
+        before = self.snapshot(path)
+        result = self.close('--delete', *args, **kwargs)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(reason, result.stdout + result.stderr)
+        self.assertEqual(self.snapshot(path), before)
+        self.assertEqual(list((path or self.target).parent.glob('.*clearing*')), [])
+
+    def module(self):
+        spec = importlib.util.spec_from_file_location('task_builds', SCRIPT.with_name('task_builds.py'))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    @contextlib.contextmanager
+    def inside_task(self):
+        previous = os.getcwd()
+        os.chdir(self.task)
+        try:
+            with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as output:
+                yield output
+        finally:
+            os.chdir(previous)
+
+    def close_in_process(self, module):
+        args = argparse.Namespace(issue=42, session='one', path=None, keep=[], discard_binaries=False, delete=True)
+        return module.close(args, lambda issue: self.root / 'evidence')
+
+    def test_dry_run_is_the_default_and_delete_clears_only_the_build_folder(self):
+        record = self.register()
+        self.assertEqual((record['familiar'], record['session'], record['issue'], record['path']),
+                         ('cody', 'one', 42, str(self.target)))
+        self.assertTrue(record['review_by'])
+        self.cargo_output()
+        (self.task / 'notes.log').write_text('evidence')
+        before = self.snapshot()
+        result = self.close()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['folders'][0]['result'], 'would clear')
+        self.assertEqual(self.snapshot(), before)
+
+        result = self.close('--delete')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['folders'][0]['result'], 'cleared')
+        self.assertFalse(self.target.exists())
+        self.assertEqual(sorted(path.name for path in self.task.iterdir()), ['.git', '.gitignore', 'notes.log', 'source.rs'])
+        self.assertEqual(self.listed()['active'], [])
+        self.register()  # The path can be used again.
+
+    def test_unsafe_contents_are_reported_and_left_alone(self):
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'precious').write_text('keep')
+        cases = {
+            'no Cargo CACHEDIR.TAG': lambda: (self.target / 'CACHEDIR.TAG').unlink(),
+            'Git metadata': lambda: (self.target / 'debug/deps/.git').mkdir(),
+            'Git metadata in debug/build/a/out': lambda: [
+                (self.target / 'debug/build/a/out' / name).mkdir() for name in ('HEAD', 'objects', 'refs')],
+            'outside Cargo\'s layout, such as: gate.log': lambda: (self.target / 'gate.log').write_text('log'),
+            'such as: debug/notes': lambda: (self.target / 'debug/notes').write_text('text'),
+            'such as: tmp/case/out.txt': lambda: [(self.target / 'tmp/case').mkdir(parents=True),
+                                                  (self.target / 'tmp/case/out.txt').write_text('x')],
+            'such as: tmp/x/.cargo-lock, tmp/x/deps/out.txt': lambda: [(self.target / 'tmp/x/deps').mkdir(parents=True),
+                                                    (self.target / 'tmp/x/.cargo-lock').touch(),
+                                                    (self.target / 'tmp/x/deps/out.txt').write_text('x')],
+            'symlink leaves the folder': lambda: (self.target / 'debug/deps/link').symlink_to(outside),
+            'special file': lambda: os.mkfifo(self.target / 'debug/deps/pipe'),
+            'no Cargo lock': lambda: (self.target / 'debug/.cargo-lock').unlink(),
+            'final binaries need': lambda: self.cargo_output(self.target, 'release'),
+        }
+        for reason, spoil in cases.items():
+            with self.subTest(reason):
+                shutil.rmtree(self.target, ignore_errors=True)
+                self.register()
+                self.cargo_output()
+                if reason == 'final binaries need':
+                    (self.target / 'debug/app').unlink()
+                spoil()
+                self.assert_refused(reason)
+        self.assertEqual((outside / 'precious').read_text(), 'keep')
+
+    def test_symlinked_folder_is_refused(self):
+        self.register()
+        real = self.cargo_output(self.root / 'real-target')
+        self.target.symlink_to(real)
+        self.assert_refused('symlink', path=real)
+        self.assertTrue(self.target.is_symlink())
+
+    def test_running_build_or_open_file_blocks_removal(self):
+        self.register()
+        self.cargo_output()
+        with (self.target / 'debug/.cargo-lock').open('r+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assert_refused('a Cargo build holds debug/.cargo-lock')
+        for code, cwd in (('import sys; f = open("target/debug/deps/liba.rlib")', self.task),
+                          ('import sys', self.target / 'debug')):
+            with self.subTest(cwd=cwd):
+                user = subprocess.Popen([sys.executable, '-c', code + '; print("up", flush=True); sys.stdin.read()'],
+                                        cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                try:
+                    self.assertEqual(user.stdout.readline(), b'up\n')
+                    self.assert_refused(f'in use by process {user.pid}')
+                finally:
+                    user.communicate()
+        self.assertEqual(self.close('--delete').returncode, 0)
+
+    def test_only_the_registering_session_with_a_live_claim_can_close(self):
+        self.cargo_output()
+        self.assert_refused('registered no build folder')
+        self.register()
+        self.assert_refused('registered no build folder', session='two')
+        self.claim(issue=43)
+        self.assert_refused('registered no build folder', issue=43)
+        self.assert_refused('not the shared checkout', cwd=self.repo)
+        self.claim(seconds=-1)
+        self.assert_refused('expired')
+        self.claim(agent='someone@else')
+        self.assert_refused('claimed by another session')
+        (self.claims / 'issue-42').unlink()
+        self.assert_refused('no claim')
+
+    def test_a_replaced_folder_is_not_ours(self):
+        self.cargo_output()
+        self.register()
+        self.target.rename(self.root / 'moved')
+        self.cargo_output()
+        self.register()  # Registering again must not adopt the replacement.
+        self.assert_refused('replaced after it was registered')
+
+    def test_kept_files_are_copied_out_before_removal(self):
+        self.register()
+        self.cargo_output()
+        self.cargo_output(profile='release')
+        (self.target / 'gate.log').write_text('first failure')
+        self.assert_refused('final binaries need', '--keep', 'gate.log')
+        self.assert_refused('names no foreign file', '--keep', '../source.rs', '--discard-binaries')
+        result = self.close('--delete', '--keep', 'gate.log', '--keep', 'release/app')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        kept = pathlib.Path(json.loads(result.stdout)['folders'][0]['kept_in'])
+        self.assertEqual(kept.parent, self.root / '.local/share/opencoven/evidence/coven/42')
+        self.assertEqual((kept / 'gate.log').read_text(), 'first failure')
+        self.assertEqual((kept / 'release/app').read_bytes(), b'\x7fELFapp')
+        self.assertFalse(self.target.exists())
+
+    def test_custom_target_dir_outside_the_checkout_with_a_target_triple(self):
+        custom = self.root / 'builds/one'
+        custom.parent.mkdir()
+        self.register('--path', custom)
+        self.cargo_output(custom, 'aarch64-apple-darwin/debug')
+        (custom / 'debug').mkdir()
+        (custom / 'debug/.cargo-lock').touch()
+        result = self.close('--delete')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(list(custom.parent.iterdir()), [])
+
+    def test_unsafe_locations_cannot_be_registered(self):
+        (self.root / 'evidence').mkdir()
+        (self.root / 'link').symlink_to(self.task)
+        (self.task / 'occupied').mkdir()
+        cases = {
+            self.root / '.coven/target': 'protected Coven state',
+            self.root / 'cave/target': 'protected Coven state',
+            self.root: 'protected Coven state',
+            self.root / 'evidence/target': 'retained material',
+            self.root / 'coven-7-evidence/target': 'retained material',
+            self.task: 'contains the checkout',
+            self.task / 'build': 'not ignored by Git',
+            self.task / 'source.rs': 'tracked by Git',
+            self.root / 'link': 'symlink',
+            pathlib.Path('/target'): 'too close',
+        }
+        for path, reason in cases.items():
+            with self.subTest(str(path)):
+                result = self.tool('build-register', '--issue', 42, '--familiar', 'cody', '--session', 'one',
+                                   '--path', path, COVEN_CAVE_HOME=str(self.root / 'cave'))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(reason, result.stderr)
+        self.target.mkdir()
+        result = self.tool('build-register', '--issue', 42, '--familiar', 'cody', '--session', 'one')
+        self.assertIn('Cargo did not create it', result.stderr)
+        self.assertFalse((self.repo / '.git/task-builds').exists())
+
+    def test_overlapping_registrations_are_refused(self):
+        self.register()
+        for path in (self.target, self.target / 'nested'):
+            result = self.tool('build-register', '--issue', 42, '--familiar', 'nova', '--session', 'two', '--path', path)
+            self.assertIn('overlaps a folder owned by issue-42', result.stderr)
+
+    def test_abandoned_folders_are_listed_for_review_and_never_removed(self):
+        self.cargo_output()
+        self.assertEqual(self.listed()['unregistered'], [str(self.target)])
+        self.register()
+        data = self.listed()
+        self.assertEqual((len(data['active']), data['review'], data['unregistered']), (1, [], []))
+        self.claim(seconds=-1)
+        self.assertEqual(self.listed()['review'][0]['reasons'], ['claim on issue-42 expired'])
+        self.claim()
+        record = next((self.repo / '.git/task-builds').glob('*.json'))
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), review_by='2020-01-01')))
+        self.assertEqual(self.listed()['review'][0]['reasons'], ['review date 2020-01-01 reached'])
+        custom = self.root / 'builds'
+        self.register('--path', self.cargo_output(custom))
+        self.target.rename(self.root / 'elsewhere')
+        self.git('worktree', 'remove', str(self.task))
+        result = self.tool('build-list', cwd=self.repo)
+        reasons = {row['path']: row['reasons'] for row in json.loads(result.stdout)['review']}
+        self.assertIn('its worktree is gone', reasons[str(custom)])
+        self.assertTrue((custom / 'debug/deps/liba.rlib').exists())
+
+    def test_folder_returns_if_something_opens_it_at_the_last_moment(self):
+        self.register()
+        self.cargo_output()
+        before = self.snapshot()
+        module = self.module()
+        calls = []
+
+        def second_check_fails(*roots):
+            calls.append(roots)
+            if len(calls) == 2:
+                self.assertFalse(self.target.exists())
+                raise module.Held('in use by process 1')
+
+        with self.inside_task() as output, mock.patch.object(module, 'require_idle', second_check_fails):
+            self.assertEqual(self.close_in_process(module), 1)
+        self.assertIn('in use by process 1', output.getvalue())
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.task.glob('.target*')), [])
+        self.assertEqual(len(self.listed()['active']), 1)
+
+    def test_incomplete_open_file_listing_blocks_removal(self):
+        self.register()
+        self.cargo_output()
+        module = self.module()
+        with self.inside_task() as output, mock.patch.object(module, 'open_paths', lambda: [(1, '/elsewhere')]):
+            self.assertEqual(self.close_in_process(module), 1)
+        self.assertIn('listing is incomplete', output.getvalue())
+        self.assertTrue((self.target / 'debug/deps/liba.rlib').exists())
+
+    def test_interrupted_removal_goes_to_review_and_is_not_resumed(self):
+        self.register()
+        self.cargo_output()
+        module = self.module()
+        with self.inside_task(), mock.patch.object(module.shutil, 'rmtree', side_effect=OSError('disk error')):
+            self.assertEqual(self.close_in_process(module), 1)
+        row = self.listed()['review'][0]
+        self.assertIn('removal was interrupted', row['reasons'])
+        remainder = pathlib.Path(row['remainder'])
+        self.assertTrue((remainder / 'debug/deps/liba.rlib').exists())
+        self.assertIn('earlier removal was interrupted', self.close('--delete').stdout)
+        result = self.tool('build-register', '--issue', 42, '--familiar', 'cody', '--session', 'one')
+        self.assertIn('overlaps a folder', result.stderr)
+        self.assertTrue(remainder.exists())
 
 
 class AllocationTests(GitFixture):
