@@ -5738,7 +5738,7 @@ fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Resu
         None => None,
     };
 
-    let mut conn = store::open_store(&store_path(coven_home))?;
+    let mut conn = store::open_event_page(&store_path(coven_home))?;
     if store::get_session(&conn, session_id)?.is_none() {
         return api_error(
             404,
@@ -30785,6 +30785,27 @@ pub(crate) mod tests {
         let after_body: serde_json::Value = serde_json::from_str(&after.body)?;
         assert_eq!(after.status, 200);
         assert_eq!(after_body["events"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn event_poll_initializes_cold_homes_then_reads_fresh_commits_read_only() -> anyhow::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let path = store_path(home.path());
+        let cold = list_session_events(home.path(), "missing", "")?;
+        assert_eq!(cold.status, 404);
+        let first = store::open_event_page(&path)?;
+        assert!(first.is_readonly("main")?);
+        assert!(first.execute_batch("CREATE TABLE unexpected(id)").is_err());
+        let writer = store::open_store(&path)?;
+        writer.execute_batch("CREATE TABLE page_test(id); INSERT INTO page_test VALUES (42)")?;
+        let second = store::open_event_page(&path)?;
+        assert!(second.is_readonly("main")?);
+        assert_eq!(
+            second.query_row("SELECT id FROM page_test", [], |row| row.get::<_, i64>(0))?,
+            42
+        );
         Ok(())
     }
 
