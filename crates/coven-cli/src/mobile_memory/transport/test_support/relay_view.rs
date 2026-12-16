@@ -543,7 +543,7 @@ mod tests {
                 .windows(4)
                 .position(|part| part == b"\r\n\r\n")
                 .unwrap();
-            bytes.splice(at..at, format!("\r\n{header}").into_bytes());
+            bytes.splice(at..at, format!("{header}\r\n").into_bytes());
             bytes.extend_from_slice(tail);
             Connection::parse(&bytes)
         };
