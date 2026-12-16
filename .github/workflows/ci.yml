@@ -567,11 +567,17 @@ jobs:
   # macOS runner. Before this existed the macOS workspace suite had no CI job at
   # all -- only AFS mount coverage -- so that leg of the release reliability gate
   # depended on an operator remembering to run it locally.
+  # Cold builds alone have taken 28 minutes (#2119). Skip debug symbols
+  # and incremental artifacts on disposable runners. Keep the same profile
+  # and cache namespace in the restore-only Threads and relay job below.
   rust-test-macos:
     name: Rust tests (macOS, ${{ matrix.shard }})
     needs: changes
     if: ${{ github.event_name == 'push' && needs.changes.outputs.rust == 'true' }}
     runs-on: macos-26
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     # Keep the #1687 split and its hang guard. The rest shard ran out of
     # time during or after relay tests on three pushes (#2042). Run that
     # package once alongside Threads, outside both workspace shards.
@@ -598,9 +604,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-rust-test-no-debug-v1-
       # `--no-fail-fast`: cargo stops after the first failing test target, and
       # this job is the only place the macOS-only crates run at all. Without it
       # one flaky target hides every target ordered after it -- the Seatbelt
@@ -616,6 +622,9 @@ jobs:
     needs: changes
     if: ${{ github.event_name == 'push' && needs.changes.outputs.rust == 'true' }}
     runs-on: macos-26
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -628,9 +637,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-rust-test-no-debug-v1-
       - name: Exercise isolated Threads clock feature
         if: ${{ !cancelled() }}
         run: cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_
