@@ -10,6 +10,7 @@ import {
   summarizeRuntimeMetrics,
   storageMetricStatus,
   summarize,
+  summarizeLaunches,
   validateReport
 } from './benchmark-chaos.mjs';
 
@@ -50,6 +51,18 @@ test('summarizes p50, p95, and p99 using nearest rank', () => {
     p99Ms: 9,
     maxMs: 9
   });
+});
+
+test('measures the time left after each individual launch response', () => {
+  const phases = summarizeLaunches([
+    { responseMs: 10, firstOutputMs: 100 },
+    { responseMs: 50, firstOutputMs: 51 },
+    { responseMs: 60, firstOutputMs: 62 }
+  ]);
+  assert.equal(phases.launchToResponse.p50Ms, 50);
+  assert.equal(phases.responseToFirstMeaningfulOutput.p50Ms, 2);
+  assert.equal(phases.responseToFirstMeaningfulOutput.maxMs, 90);
+  assert.equal(phases.launchToFirstMeaningfulOutput.p50Ms, 62);
 });
 
 test('describes live writer metrics and deterministic fault equivalents', () => {

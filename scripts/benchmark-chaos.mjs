@@ -89,6 +89,18 @@ export function summarize(samples) {
   };
 }
 
+// Pair the two observations per launch before calculating percentiles.
+// The API response includes process attachment as well as durable admission.
+export function summarizeLaunches(launches) {
+  return {
+    launchToResponse: summarize(launches.map(({ responseMs }) => responseMs)),
+    responseToFirstMeaningfulOutput: summarize(
+      launches.map(({ firstOutputMs, responseMs }) => firstOutputMs - responseMs)
+    ),
+    launchToFirstMeaningfulOutput: summarize(launches.map(({ firstOutputMs }) => firstOutputMs))
+  };
+}
+
 export function redactedEnvironment(environment = process.env) {
   return {
     platform: process.platform,
@@ -440,6 +452,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
         Array.from({ length: concurrency }, async () => {
           const launchedAt = process.hrtime.bigint();
           const response = await socketRequest(socketPath, harnessSessionRequest({ projectRoot: root }));
+          const responseMs = Number(process.hrtime.bigint() - launchedAt) / 1_000_000;
           if (response.statusCode !== 201) throw new Error(`launch returned ${response.statusCode}`);
           const id = JSON.parse(response.body).id;
           if (typeof id !== 'string' || id.length === 0) throw new Error('launch response has no id');
@@ -463,7 +476,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
               fixtureRoot: root
             }));
           }
-          return { id, firstOutputMs: Number(process.hrtime.bigint() - launchedAt) / 1_000_000 };
+          return { id, responseMs, firstOutputMs: Number(process.hrtime.bigint() - launchedAt) / 1_000_000 };
         })
       );
       // Close the throughput window the instant every launch resolves, before
@@ -495,7 +508,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
     return {
       status: 'passed',
       concurrency,
-      launchToFirstMeaningfulOutput: summarize(launches.map((launch) => launch.firstOutputMs)),
+      ...summarizeLaunches(launches),
       throughputSessionsPerSecond: Number((concurrency / (elapsedMs / 1_000)).toFixed(3)),
       cancellation: { allSessionsMs: Number(cancellationMs.toFixed(3)), terminalStates: concurrency },
       diskGrowthBytes: footprintAfter.totalBytes - footprintBefore.totalBytes,

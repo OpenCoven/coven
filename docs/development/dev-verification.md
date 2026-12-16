@@ -209,6 +209,18 @@ Record the commit, printed Claude version and one passing test. Zero tests, incl
 
 A missing executable, unsupported version, unavailable sandbox, timeout, missing tool result or incomplete stream is a failed qualification. Check the installed binary, native sandbox and loopback availability before retrying. If a file changes unexpectedly, preserve the failure and withhold qualification. Keep the launch policy intact. This check covers the installed CLI with a synthetic model. Packaged desktop qualification remains separate.
 
+## Measuring concurrent harness launches
+
+Use the same pinned release toolchain, short temporary directory and script for both binaries on macOS or Linux. Save each report separately. The harness is a local fixture. Warm both builds, alternate them in both orders and keep failed attempts.
+
+```bash
+TMPDIR=/tmp node scripts/benchmark-chaos.mjs --binary /path/to/coven --concurrency 1,8,32 --output /tmp/coven-launch-trial.json
+```
+
+Compare `launchToResponse` with `launchToFirstMeaningfulOutput`. The response includes validation, durable admission and runtime attachment. The remaining `responseToFirstMeaningfulOutput` includes polling and event retrieval. Each delay comes from the same session. Subtracting aggregate percentiles gives misleading results. A faster daemon response alone cannot establish a faster first visible answer.
+
+Require all sessions to produce output and reach terminal states after cancellation. Inspect event writer queues and drops, memory, disk growth and cancellation time in each report. Aim to halve median first output at 32 clients relative to the #2139 baseline. Investigate repeatable tail or single-client regressions. For slow response times separate store opening, writer wait and process creation. On macOS check the file limit inherited by the launched daemon. For slow event retrieval measure page reads alongside output persistence and verify event order across restart.
+
 ## Measuring session lists and the dashboard overview
 
 Build both revisions with the pinned toolchain using `cargo build --release --locked -p coven-cli --bin coven`. Keep each binary separately and use the same benchmark script for both. On macOS or Linux, run the following from the checkout containing the script, substituting the path to each binary.
