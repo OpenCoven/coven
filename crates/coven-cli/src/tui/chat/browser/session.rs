@@ -17,6 +17,7 @@ use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -33,6 +34,8 @@ pub(super) struct Selection {
 pub(super) struct Review {
     pub title: String,
     pub summary: String,
+    pub session: SessionRecord,
+    pub edits: Vec<edits::Edit>,
     pub pages: [Vec<Row>; 4],
     pub target: Option<Target>,
     pub completed: Option<String>,
@@ -40,20 +43,42 @@ pub(super) struct Review {
 
 pub(super) enum Answer {
     Sessions(Vec<SessionRecord>),
-    Review(Box<Review>),
+    Review(Box<Update>),
+}
+
+// The reader hands ownership of the continuation to a single background
+// request. Changing sessions drops its receiver, including its cursor.
+pub(super) struct Update {
+    review: Option<Review>,
+    feed: Option<Feed>,
+}
+
+struct Feed {
+    session: SessionRecord,
+    events: Events,
+}
+
+#[derive(Default)]
+pub(super) struct Live {
+    feed: Option<Feed>,
+    next: Option<Instant>,
+    background: bool,
+    failures: u8,
 }
 
 #[derive(Default)]
 pub(super) struct Panel {
     pub home: Option<PathBuf>,
+    pub root: Option<PathBuf>,
     pub selection: Option<Selection>,
     pub data: Option<Review>,
     pub error: Option<&'static str>,
     pub newer: bool,
+    pub(super) live: Live,
     pub(super) pending: Option<Receiver<Result<Answer>>>,
 }
 
-fn text(s: &str, limit: usize) -> String {
+pub(super) fn text(s: &str, limit: usize) -> String {
     s.chars()
         .take(limit)
         .filter(|c| {
@@ -77,6 +102,9 @@ fn item(id: &str, kind: Kind, label: &str, detail: &str) -> Row {
 // Reported tool events are display hints. They do not establish a write or
 // a successful action. Never inspect a command by executing it.
 fn tool_name(data: &str) -> Option<String> {
+    if data.starts_with("patch: completed\n") || data.starts_with("apply patch\n") {
+        return Some("apply patch".into());
+    }
     if data.starts_with("exec\n") || data.starts_with("shell\n") {
         return Some("shell".into());
     }
@@ -106,15 +134,23 @@ struct Events {
     tools: Vec<String>,
     count: usize,
     partial: bool,
+    cursor: Option<i64>,
+    terminal: Option<(i64, String, String)>,
+    reports: edits::Reports,
 }
 
 impl Events {
-    fn observe(&mut self, e: &EventRecord) {
+    fn observe(&mut self, e: &EventRecord, harness: &str, root: &str) {
         let payload: Value = serde_json::from_str(&e.payload_json).unwrap_or_default();
         let data = payload["data"].as_str().unwrap_or("");
+        self.reports.observe(harness, root, e, data);
         self.timeline
             .observe(&e.session_id, &e.id, e.seq, &e.kind, Some(data));
         self.count += 1;
+        self.cursor = Some(e.seq);
+        if matches!(e.kind.as_str(), "exit" | "kill") {
+            self.terminal = Some((e.seq, e.kind.clone(), e.id.clone()));
+        }
         if e.kind == "input" && !data.trim().is_empty() {
             self.request = Some(text(data, 1600));
         }
@@ -149,7 +185,24 @@ impl Events {
     }
 }
 
-fn load(home: &Path, client: &mut dyn ChatClient, selected: &Selection) -> Result<Review> {
+pub(super) fn same_session(a: &SessionRecord, b: &SessionRecord) -> bool {
+    a.id == b.id
+        && a.external == b.external
+        && a.execution_binding == b.execution_binding
+        && a.created_at == b.created_at
+        && a.conversation_id == b.conversation_id
+        && a.harness == b.harness
+        && a.project_root == b.project_root
+        && a.familiar_id == b.familiar_id
+        && b.archived_at.is_none()
+}
+
+fn load(
+    home: &Path,
+    client: &mut dyn ChatClient,
+    selected: &Selection,
+    previous: Option<Feed>,
+) -> Result<Update> {
     let id = &selected.id;
     let session = client.get_session(id).map_err(|_| UNAVAILABLE)?;
     if session.id != *id || session.archived_at.is_some() {
@@ -167,9 +220,19 @@ fn load(home: &Path, client: &mut dyn ChatClient, selected: &Selection) -> Resul
     {
         return Err(CHANGED);
     }
-    let mut events = Events::default();
-    events.timeline.bind(scope);
-    let mut cursor = None;
+    let (mut events, changed) = match previous {
+        Some(feed) if same_session(&feed.session, &session) => {
+            (feed.events, feed.session != session)
+        }
+        Some(_) => return Err(CHANGED),
+        None => {
+            let mut events = Events::default();
+            events.timeline.bind(scope);
+            (events, true)
+        }
+    };
+    let before = events.cursor;
+    let mut cursor = before;
     for _ in 0..8 {
         let page = client
             .list_event_page(ChatEventQuery {
@@ -183,14 +246,23 @@ fn load(home: &Path, client: &mut dyn ChatClient, selected: &Selection) -> Resul
             if e.session_id != *id {
                 return Err(CHANGED);
             }
-            events.observe(&e);
+            events.observe(&e, &session.harness, &session.project_root);
         }
         events.partial = page.has_more;
         if !page.has_more {
             break;
         }
     }
+    // A quiet running session needs no reply re-resolution, page allocation
+    // or repaint. An empty final page has no next cursor of its own.
+    if !changed && before == events.cursor && !events.partial {
+        return Ok(Update {
+            review: None,
+            feed: Some(Feed { session, events }),
+        });
+    }
     let target = match &selected.reply {
+        Some(wanted) if events.partial && events.cursor.is_some_and(|c| c < wanted.seq) => None,
         Some(wanted) => Some(events.timeline.reply(wanted).ok_or(CHANGED)?.clone()),
         None if !events.partial => events.timeline.selected().cloned(),
         None => None,
@@ -199,21 +271,25 @@ fn load(home: &Path, client: &mut dyn ChatClient, selected: &Selection) -> Resul
         .as_ref()
         .map(|t| t.snapshot(home, true, selected.proposal.as_deref()));
     let again = client.get_session(id).map_err(|_| UNAVAILABLE)?;
-    if again.id != *id
-        || again.archived_at.is_some()
-        || again.conversation_id != session.conversation_id
-        || again.harness != session.harness
-        || again.project_root != session.project_root
-        || again.familiar_id != session.familiar_id
-    {
+    if !same_session(&session, &again) {
         return Err(CHANGED);
     }
-    Ok(assemble(&session, events, snapshot))
+    // Status may change between the session and event requests. Keep
+    // following until we have read the tail for that final state as well.
+    let follow = events.partial
+        || again != session
+        || (events.terminal.is_none()
+            && matches!(again.status.as_str(), "created" | "running" | "idle"));
+    let review = Some(assemble(&session, &events, snapshot));
+    Ok(Update {
+        review,
+        feed: follow.then_some(Feed { session, events }),
+    })
 }
 
 fn assemble(
     session: &SessionRecord,
-    events: Events,
+    events: &Events,
     snapshot: Option<std::result::Result<Snapshot, coven_workspace::Problem>>,
 ) -> Review {
     let name = session.familiar_id.as_deref().unwrap_or("Unbound");
@@ -299,7 +375,7 @@ fn assemble(
             None
         }
         Some(Err(problem)) => Some(problem.description()),
-        None => Some("No verifiable marked reply in this window. Execution unknown."),
+        None => Some("No verifiable marked reply in this window. Reply attribution unavailable."),
     };
     if let Some(reason) = missing {
         let row = item("missing", Kind::Card, "Evidence unavailable", reason);
@@ -308,12 +384,48 @@ fn assemble(
         evidence.push(row);
         unresolved.push(reason.to_owned());
     }
+    if let Some((seq, kind, id)) = &events.terminal {
+        let code = session
+            .exit_code
+            .map_or_else(|| "unavailable".to_owned(), |c| c.to_string());
+        let label = if kind == "kill" {
+            "Daemon · kill recorded".into()
+        } else {
+            format!("Daemon · exit {code}")
+        };
+        let receipt=item("terminal",Kind::Event,&label,&format!("Session {} · {}\nEvent #{seq} · {id}\n{kind} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.",session.id,session.status));
+        evidence.insert(0, receipt.clone());
+        overview.push(receipt);
+    }
+    let reports = &events.reports;
+    if !reports.files.is_empty() {
+        let summary = format!(
+            "{} reported file edits · compare with S",
+            reports.files.len()
+        );
+        unresolved.push(summary.clone());
+        evidence.insert(0,item("reports",Kind::Card,&summary,"The harness reported these edits. Select a file under Changes and press S to compare this checkout. Matching bytes do not identify the writer. Only AgentFS can supply a bound write receipt."));
+        let mut reported = Vec::new();
+        for edit in &reports.files {
+            let path = format!("/{}", edit.path);
+            if !files.contains(&path) {
+                files.push(path);
+            }
+            reported.push(edit.row());
+        }
+        reported.append(&mut changes);
+        changes = reported;
+    }
+    if reports.partial {
+        unresolved.push("Partial edit reports".into());
+        changes.push(item("partial-edits",Kind::Card,"Partial edit reports","Some reports were incomplete, oversized or unsupported. Inspect Activity for the recorded output."));
+    }
     overview.push(item(
         "changes",
         Kind::Tree,
         &format!("Changes · {} files", files.len()),
         &if files.is_empty() {
-            "No bound files shown".into()
+            "No reported or bound files in this review".into()
         } else {
             files.join("\n")
         },
@@ -335,9 +447,14 @@ fn assemble(
         &format!("Needs review · {}", unresolved.len()),
         &unresolved.join("\n"),
     ));
-    let mut activity: Vec<_> = events.rows.into_iter().rev().collect();
+    let mut activity: Vec<_> = events.rows.iter().rev().cloned().collect();
     if events.partial || events.count > 128 {
-        activity.insert(0,item("window",Kind::Card,"Partial event history","Up to 128 recent entries from the first 2,048 events. Output excerpts are limited to 1,024 characters."));
+        activity.push(item(
+            "window",
+            Kind::Card,
+            "Partial event history",
+            "Showing 128 recent entries. Output excerpts are limited to 1,024 characters.",
+        ));
     }
     if activity.is_empty() {
         activity.push(item(
@@ -348,6 +465,8 @@ fn assemble(
         ));
     }
     Review {
+        session: session.clone(),
+        edits: reports.files.clone(),
         title,
         summary,
         pages: [overview, changes, activity, evidence],
@@ -356,36 +475,66 @@ fn assemble(
     }
 }
 
-impl Panel {
-    pub(super) fn busy(&self) -> bool {
-        self.pending.is_some()
-    }
-    pub(super) fn cancel(&mut self) -> bool {
-        self.pending.take().is_some()
-    }
-
-    fn request(&mut self, select: Option<Selection>) -> Result<()> {
-        let home = self.home.clone().ok_or(UNAVAILABLE)?;
-        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-        ACTIVE
+// Cancellation drops the receiver. Keep the concurrency limit in force
+// until the outstanding IPC or filesystem operation actually returns.
+static READERS: AtomicUsize = AtomicUsize::new(0);
+pub(super) struct ReadSlot;
+impl ReadSlot {
+    pub(super) fn reserve() -> Result<Self> {
+        READERS
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 3).then_some(n + 1)
             })
-            .map_err(|_| "Earlier requests finishing · retry soon")?;
+            .map(|_| Self)
+            .map_err(|_| "Earlier requests finishing · retry soon")
+    }
+}
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+impl Panel {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some() && !self.live.background
+    }
+    pub(super) fn following(&self) -> bool {
+        self.live.background || self.live.next.is_some()
+    }
+    pub(super) fn cancel(&mut self) -> bool {
+        if !self.busy() {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+    fn stop(&mut self) {
+        self.pending = None;
+        self.live = Live::default();
+    }
+
+    fn request(&mut self, select: Option<Selection>, background: bool) -> Result<()> {
+        if !background {
+            self.stop();
+        }
+        let home = self.home.clone().ok_or(UNAVAILABLE)?;
+        let slot = ReadSlot::reserve()?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
+        let feed = self.live.feed.take();
+        self.live.background = background;
+        self.live.next = None;
         std::thread::spawn(move || {
             let mut client = DaemonChatClient::with_coven_home(home.clone());
             let answer = match select {
-                Some(selection) => {
-                    load(&home, &mut client, &selection).map(|data| Answer::Review(Box::new(data)))
-                }
+                Some(selection) => load(&home, &mut client, &selection, feed)
+                    .map(|data| Answer::Review(Box::new(data))),
                 None => client
                     .list_sessions()
                     .map(Answer::Sessions)
                     .map_err(|_| UNAVAILABLE),
             };
-            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            drop(slot);
             let _ = tx.send(answer);
         });
         Ok(())
@@ -394,7 +543,8 @@ impl Panel {
 
 impl Browser {
     pub(in crate::tui::chat) fn reset_review(&mut self) {
-        self.panel.cancel();
+        self.checkout = Default::default();
+        self.panel.stop();
         self.panel.selection = None;
         self.panel.data = None;
         self.panel.error = None;
@@ -431,7 +581,11 @@ impl Browser {
         session: Option<&str>,
         reply: Option<Target>,
     ) {
-        if self.busy() || self.mode.is_some() || self.review.is_some() {
+        if self.busy()
+            || self.checkout.source.is_some()
+            || self.mode.is_some()
+            || self.review.is_some()
+        {
             return;
         }
         let tab = if self.needs_session() {
@@ -464,7 +618,12 @@ impl Browser {
     pub(in crate::tui::chat) fn refresh_sessions(&mut self) {
         self.refresh = false;
         self.sessions.clear();
-        self.notice = self.panel.request(None).err().unwrap_or_default().into();
+        self.notice = self
+            .panel
+            .request(None, false)
+            .err()
+            .unwrap_or_default()
+            .into();
     }
     fn reload_session(&mut self) {
         self.panel.data = None;
@@ -474,14 +633,95 @@ impl Browser {
         self.scroll = 0;
         self.notice.clear();
         if let Some(selection) = self.panel.selection.clone() {
-            self.panel.error = self.panel.request(Some(selection)).err();
+            self.panel.error = self.panel.request(Some(selection), false).err();
         } else {
             self.go(Tab::Sessions);
             self.refresh_sessions();
         }
     }
 
+    pub(in crate::tui::chat) fn following(&self) -> bool {
+        self.open
+            && self.checkout.source.is_none()
+            && self.checkout.pending.is_none()
+            && self.live_tab()
+            && self.panel.following()
+    }
+
+    fn install_update(&mut self, update: Update) -> bool {
+        let was_retrying = self.panel.live.failures != 0;
+        let delay = if update.feed.as_ref().is_some_and(|f| f.events.partial) {
+            Duration::ZERO
+        } else if update
+            .feed
+            .as_ref()
+            .is_some_and(|f| f.session.status == "idle")
+        {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(600)
+        };
+        self.panel.live.next = update.feed.as_ref().map(|_| Instant::now() + delay);
+        self.panel.live.feed = update.feed;
+        self.panel.live.failures = 0;
+        self.panel.error = None;
+        let Some(review) = update.review else {
+            self.panel.newer = false;
+            return was_retrying;
+        };
+        // Follow the newest activity while parked at the top. Keep an older
+        // event, hunk or expanded detail under the reader's cursor.
+        let live = self.live_tab();
+        let index = self.state.pos.index;
+        let anchor = self
+            .session_rows()
+            .get(index)
+            .filter(|row| {
+                if self.focus_detail || self.scroll != 0 {
+                    return true;
+                }
+                match self.tab() {
+                    Tab::Activity => index != 0,
+                    Tab::Changes => row.kind == Kind::Diff || index != 0,
+                    _ => true,
+                }
+            })
+            .map(|row| row.id.clone());
+        self.panel.data = Some(review);
+        self.panel.newer = false;
+        if live {
+            if let Some(id) = anchor {
+                if let Some(pos) = self.session_rows().iter().position(|row| row.id == id) {
+                    self.state.pos.index = pos;
+                } else {
+                    self.state.pos.index = 0;
+                    self.hunk = 0;
+                    self.focus_detail = false;
+                    self.scroll = 0;
+                }
+            }
+            self.clamp();
+        }
+        true
+    }
+
     pub(super) fn poll_panel(&mut self) -> bool {
+        if self.checkout.pending.is_some() || self.checkout.source.is_some() {
+            return false;
+        }
+        if self.following()
+            && self.panel.live.next.is_some_and(|t| t <= Instant::now())
+            && self.mode.is_none()
+            && self.palette.is_none()
+            && self.shelf.cursor.is_none()
+        {
+            if let Some(selection) = self.panel.selection.clone() {
+                if self.panel.request(Some(selection), true).is_err() {
+                    self.panel.live.next = Some(Instant::now() + Duration::from_secs(1));
+                }
+            }
+            return false;
+        }
         let Some(rx) = &self.panel.pending else {
             return false;
         };
@@ -491,15 +731,21 @@ impl Browser {
             Ok(v) => v,
         };
         self.panel.pending = None;
+        let background = std::mem::take(&mut self.panel.live.background);
         match answer {
             Ok(Answer::Sessions(list)) => self.load_sessions(Some(list)),
-            Ok(Answer::Review(review)) => {
-                self.panel.data = Some(*review);
-                self.clamp();
-            }
+            Ok(Answer::Review(update)) => return self.install_update(*update),
             Err(e) => {
+                self.panel.data = None;
                 self.panel.error = Some(e);
-                self.notice = e.into();
+                if background && e == UNAVAILABLE && self.panel.live.failures < 3 {
+                    self.panel.live.failures += 1;
+                    self.panel.live.next =
+                        Some(Instant::now() + Duration::from_secs(1 << self.panel.live.failures));
+                } else {
+                    self.panel.stop();
+                    self.notice = e.into();
+                }
             }
         }
         true
@@ -513,13 +759,14 @@ impl Browser {
             .is_some_and(|s| s.id == session)
         {
             self.panel.newer = true;
-            if self.open
-                && self.live_tab()
-                && matches!(kind, "kill" | "exit")
-                && !self.busy()
-                && self.mode.is_none()
+            if !self.panel.busy()
+                && !self.panel.live.background
+                && (self.panel.live.feed.is_some() || self.panel.data.is_some())
             {
-                self.reload_session();
+                let urgent = matches!(kind, "exit" | "kill");
+                if urgent || self.panel.live.next.is_none() {
+                    self.panel.live.next = Some(Instant::now());
+                }
             }
         }
     }
@@ -547,12 +794,12 @@ impl Browser {
         let tab = match (self.tab(), row.id.as_str()) {
             (Tab::Overview, "changes") => Tab::Changes,
             (Tab::Overview, "activity") => Tab::Activity,
-            (Tab::Overview, "execution") => {
+            (Tab::Overview, key @ ("execution" | "terminal")) => {
                 index = self
                     .panel
                     .data
                     .as_ref()
-                    .and_then(|r| r.pages[3].iter().position(|x| x.id == "execution"))
+                    .and_then(|r| r.pages[3].iter().position(|x| x.id == key))
                     .unwrap_or(0);
                 Tab::Evidence
             }
@@ -674,6 +921,47 @@ impl Browser {
     }
     pub(super) fn live_key(&mut self, key: K) -> bool {
         match key {
+            K::Char('f') => {
+                if let Some(data) = self.panel.data.as_ref().filter(|_| !self.panel.newer) {
+                    let subject =
+                        self.current_edit()
+                            .filter(|e| {
+                                e.path
+                                    .chars()
+                                    .all(|c| c.is_alphanumeric() || "._-/".contains(c))
+                            })
+                            .map(|e| {
+                                let line = self.hunk.checked_sub(1).and_then(|i| {
+                                    e.patch.lines().filter_map(edits::hunk_line).nth(i)
+                                });
+                                line.map_or_else(
+                                    || e.path.clone(),
+                                    |n| format!("{} near line {}", e.path, n),
+                                )
+                            })
+                            .unwrap_or_else(|| "the changes from our previous turn".into());
+                    self.draft = Some((data.session.clone(), subject));
+                } else {
+                    self.notice = "Refresh the session first".into();
+                }
+            }
+            K::Char('s') if self.tab() == Tab::Changes => self.open_checkout(),
+            K::Char('a') if self.tab() == Tab::Changes => {
+                let pos = self.current_edit().and_then(|edit| {
+                    self.panel.data.as_ref()?.pages[2]
+                        .iter()
+                        .position(|row| row.id == edit.event)
+                });
+                if let Some(index) = pos {
+                    self.visit(Location {
+                        tab: Tab::Activity,
+                        index,
+                        ..Location::default()
+                    });
+                } else {
+                    self.notice = "No matching report in recent activity".into();
+                }
+            }
             K::Char('i' | 't') => self.follow_up(key == K::Char('i')),
             K::Char('r') => self.reload_session(),
             K::Char('d') if self.panel.selection.is_some() => self.start(Mode::Decision),
@@ -696,7 +984,7 @@ impl Browser {
             }
             K::Home => self.state.pos.index = 0,
             K::End => self.state.pos.index = self.session_rows().len().saturating_sub(1),
-            K::Char('f' | 'a' | 'c' | 'h' | '/') => {
+            K::Char('a' | 'c' | 'h' | '/') => {
                 self.notice = "R refresh · 7 sessions · 9 sample".into()
             }
             _ => return false,
@@ -709,18 +997,96 @@ impl Browser {
 mod tests {
     use super::*;
     #[test]
+    fn incremental_review_continues_past_first_window_and_quiets_after_exit() {
+        use crate::tui::chat::app::tests::{output_event, test_session, RecordingChatClient};
+        let home = tempfile::tempdir().unwrap();
+        let mut client =
+            RecordingChatClient::with_session(test_session("s", "codex", "active", "running"));
+        let select = Selection {
+            id: "s".into(),
+            reply: None,
+            proposal: None,
+        };
+        client
+            .events
+            .borrow_mut()
+            .extend((1..=2050).map(|n| output_event(n, "s", "line")));
+        let first = load(home.path(), &mut client, &select, None).unwrap();
+        assert_eq!(first.feed.as_ref().unwrap().events.cursor, Some(2048));
+        let mut b = Browser {
+            open: true,
+            ..Default::default()
+        };
+        b.go(Tab::Activity);
+        b.install_update(first);
+        b.state.pos.index = 3;
+        let anchor = b.session_rows()[3].id.clone();
+        let next = load(home.path(), &mut client, &select, b.panel.live.feed.take()).unwrap();
+        assert_eq!(next.feed.as_ref().unwrap().events.cursor, Some(2050));
+        assert!(client.calls.borrow().iter().any(|c| c == "events:s:2048"));
+        b.install_update(next);
+        assert_eq!(b.session_rows()[b.state.pos.index].id, anchor);
+        let quiet = load(home.path(), &mut client, &select, b.panel.live.feed.take()).unwrap();
+        assert!(quiet.review.is_none());
+        assert!(!b.install_update(quiet));
+        let mut exit = output_event(2051, "s", "");
+        exit.kind = "exit".into();
+        client.events.borrow_mut().push(exit);
+        {
+            let mut rows = client.sessions.borrow_mut();
+            rows[0].status = "idle".into();
+            rows[0].exit_code = Some(0);
+        }
+        let final_page = load(home.path(), &mut client, &select, b.panel.live.feed.take()).unwrap();
+        assert!(final_page.feed.is_none());
+        let page = final_page.review.unwrap();
+        assert!(page.target.is_none());
+        assert!(page.pages[3]
+            .iter()
+            .any(|r| r.id == "terminal" && r.detail.contains("event-2051")));
+    }
+
+    #[test]
+    fn session_identity_change_or_archive_invalidates_the_feed() {
+        use crate::tui::chat::app::tests::{test_session, RecordingChatClient};
+        let home = tempfile::tempdir().unwrap();
+        let mut client =
+            RecordingChatClient::with_session(test_session("s", "codex", "active", "running"));
+        let select = Selection {
+            id: "s".into(),
+            reply: None,
+            proposal: None,
+        };
+        let first = load(home.path(), &mut client, &select, None).unwrap();
+        client.sessions.borrow_mut()[0].project_root = "/elsewhere".into();
+        assert!(matches!(
+            load(home.path(), &mut client, &select, first.feed),
+            Err(CHANGED)
+        ));
+        client.sessions.borrow_mut()[0].archived_at = Some("now".into());
+        assert!(matches!(
+            load(home.path(), &mut client, &select, None),
+            Err(CHANGED)
+        ));
+    }
+
+    #[test]
     fn reports_stay_untrusted_and_the_window_is_bounded() {
         let mut events = Events::default();
         let data = serde_json::json!({"type":"item.started","item":{"type":"command_execution"}});
         for seq in 1..=130 {
-            events.observe(&EventRecord {
-                seq,
-                id: seq.to_string(),
-                session_id: "s".into(),
-                kind: "output".into(),
-                payload_json: serde_json::json!({"data":data.to_string()}).to_string(),
-                created_at: "t".into(),
-            });
+            events.observe(
+                &EventRecord {
+                    seq,
+                    id: seq.to_string(),
+                    session_id: "s".into(),
+                    kind: "output".into(),
+                    payload_json: serde_json::json!({"data":data.to_string()}).to_string(),
+                    created_at: "t".into(),
+                },
+                "codex",
+                "/p",
+            );
         }
         assert_eq!(events.rows.len(), 128);
         assert_eq!(events.rows.front().unwrap().id, "3");

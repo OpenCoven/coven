@@ -1,3 +1,4 @@
+mod checkout;
 mod components;
 mod document;
 mod palette;
@@ -77,6 +78,10 @@ impl Browser {
         fill(f, area, SURFACE);
         if area.width < 32 || area.height < 12 {
             line(f, area, "Need 32×12 · Esc chat", strong());
+            return;
+        }
+        if self.checkout.source.is_some() {
+            self.local_source(f, area);
             return;
         }
         if let Some(i) = self.palette {
@@ -177,6 +182,8 @@ impl Browser {
         }
         let provenance = match tab {
             Tab::GitHub => "PUBLIC HTML · READ ONLY",
+            _ if self.following() && self.panel.error.is_some() => "RECONNECTING · R RETRY",
+            _ if self.following() => "● LIVE · DAEMON",
             _ if self.live_tab() && self.panel.newer => "NEW ACTIVITY · R REFRESH",
             _ if self.live_tab() => "DAEMON · SNAPSHOT",
             Tab::Overview | Tab::Changes | Tab::Evidence | Tab::Activity => "SAMPLE · run #482",
@@ -223,16 +230,19 @@ impl Browser {
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\n. or click coven to open the command palette\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nT follow-up checklist · I import reviewed reply · S return to review\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · C offline plan · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nL pages · P save · M rename · Z forget · [ ] switch pages\nI import the latest chat list or versioned layout\nG generate a page · E revise · unchanged items keep checks\nO open coven://overview or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nP saves a page including its source snapshot. Z then type forget to remove it.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\n. or click coven to open the command palette\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nF draft to original chat · S source · A activity\nT follow-up checklist · I import reviewed reply · S return to review\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · C offline plan · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nL pages · P save · M rename · Z forget · [ ] switch pages\nI import the latest chat list or versioned layout\nG generate a page · E revise · unchanged items keep checks\nO open coven://overview or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nP saves a page including its source snapshot. Z then type forget to remove it.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
         let items: &[(char, &str)] = match tab {
             Tab::Changes if self.live_tab() => &[
+                ('s', "S Source"),
                 ('n', "N File"),
                 ('p', "P Prev"),
                 ('[', "[ Hunk"),
                 (']', "] Hunk"),
+                ('a', "A Event"),
+                ('f', "F Draft"),
                 ('d', "D Decision"),
                 ('r', "R Refresh"),
                 ('7', "7 Sessions"),
@@ -242,6 +252,7 @@ impl Browser {
                 ('2', "2 Changes"),
                 ('3', "3 Activity"),
                 ('4', "4 Evidence"),
+                ('f', "F Draft"),
                 ('r', "R Refresh"),
                 ('7', "7 Sessions"),
             ],
@@ -367,6 +378,8 @@ impl Browser {
         } else {
             let tip = if self.job.is_some() {
                 " Generating locally…  Esc cancel"
+            } else if self.checkout.pending.is_some() {
+                "Reading local source… · Esc cancel"
             } else if self.panel.busy() {
                 " Reading session…  Esc cancel"
             } else if self.github.reader().busy() {
@@ -443,8 +456,10 @@ impl Browser {
                     prompt,
                     if tab == Tab::Sessions {
                         " Enter Inspect   ·   F3 Current   ·   Esc Chat"
+                    } else if tab == Tab::Changes {
+                        " S Source · [ ] Hunks · A Event · F Draft · N/P Files · ? Help"
                     } else {
-                        " T Follow-up  ·  I Reply  ·  F3 Current  ·  7 Sessions  ·  ? Help"
+                        " F Draft  ·  T Checklist  ·  I Reply  ·  F3 Current  ·  7 Sessions  ·  ? Help"
                     },
                     ink(ACCENT),
                 );

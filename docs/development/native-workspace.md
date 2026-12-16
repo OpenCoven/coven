@@ -30,18 +30,36 @@ Run `coven tui --browser` or press F2 in native chat. Esc returns to the previou
 
 ### Inspect a session
 
-From chat or the Ctrl+G inspector, F3 opens the current session or the selected reply. Chat also accepts `/browser review`. Use 7 and Enter to inspect another daemon session. The list shows up to 100 sessions. This read never attaches or resumes a harness. Ctrl+C cancels a pending operation first and otherwise stops the active chat session, even when inspecting a different session. R refreshes the snapshot. An exit observed in the attached chat can also refresh the review.
+From chat or the Ctrl+G inspector, F3 opens the current session or the selected reply. Chat also accepts `/browser review`. Use 7 and Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.
+
+The selected review follows new daemon events while its tab is visible. The reader checks running sessions about every 600 ms and idle streams every two seconds. It loads up to 2,048 events per request cycle, then continues from the cursor. A quiet cycle reuses the rendered review. Exit and kill records stop live polling. R reloads from the beginning through the normal local daemon client. After a connection failure the reader retries up to three times. A changed identity or archive invalidates the review.
 
 | Key | View | What to look for |
 | --- | --- | --- |
-| 1 | Overview | Latest recorded input or session title, familiar, harness, project, status, reply and unresolved records. Enter on Changes, Activity or Needs review opens the corresponding section. |
-| 2 | Changes | N and P move between files. Brackets cycle through text hunks and the full excerpt. Enter expands the patch. D accepts a Ward proposal ID for a separate decision lookup. |
-| 3 | Activity | The most recent 128 events within the first 2,048. Each input or output excerpt shows up to 1,024 characters. Tool names are unverified harness reports. |
-| 4 | Evidence | Handoff, signals, reply provenance and session exit. An exit applies to the session alone. |
+| 1 | Overview | Request, harness, project, status, reply and outstanding questions. Enter jumps from a summary to its records. |
+| 2 | Changes | N and P move between files. Brackets cycle through text hunks and the full excerpt. Enter expands the patch. A jumps to a reported edit’s event in recent activity. D looks up a Ward proposal by ID. |
+| 3 | Activity | The latest 128 events with up to 1,024 characters per input or output excerpt. Stay at the top to follow new events or select an older event to hold your place. |
+| 4 | Evidence | Handoff, signals, reply provenance, daemon exit code or kill event. A process exit alone cannot prove that a check passed or a file was written. |
 
-Changes uses the inspector’s attribution checks and the same two-delta, four-file-per-delta limit. Only changes bound to that session through AgentFS appear. Ordinary checkout edits are outside this view. A write receipt names the recorded commit. A Ward decision belongs to its proposal and establishes no session link. Missing or stale evidence stays visible. If the selected reply cannot be matched on replay, refresh or reopen the session. Large histories can exceed the replay window.
+### Compare reported edits
+
+The review separates harness reports from AgentFS records. It recognizes completed Codex text patches and matching Claude Code Edit or Write calls and results. It keeps the latest supported report for up to 24 paths per session. Reports are unverified, including when a reply is selected. Shell commands, edits made by other processes, binary changes, oversized frames and unsupported paths can be missing. Activity helps explain missing reports. A dirty working tree alone never attributes a change to an agent.
+
+Press S on a file to read a snapshot from this terminal’s project. Brackets move between hunks, arrows scroll, and S returns to the diff. Comparison uses the reported Git blob ID or the after text reconstructed from a matching tool result. Matching bytes establish agreement with the report only. Later edits can make the line numbers stale. Source reads require an explicit keypress, a matching project and a regular UTF-8 file of at most 512 KiB. Hidden paths, symlinks and multiply linked files are excluded. No source is sent to a model by this action.
+
+AgentFS retains the inspector’s session binding checks and limits of two deltas and four files per delta. A write receipt names the recorded commit. A Ward decision belongs to its proposal and establishes no session link. Missing or stale evidence stays visible. If a selected reply cannot be matched on replay, refresh or reopen the session.
+
+### Start work and follow up
+
+For a live trial, open native chat in a disposable Git project with Codex available. Enter `/work use apply_patch to add a short README.md`. Review the project and requested access. If Cast asks for confirmation, accepting takes you to a separate access prompt. Type `work` to authorize one Codex workspace-write turn, or press Esc to cancel. This policy permits commands and edits without individual prompts. Temporary directories and network access may be available. The request adds no extra directories and permits no escalation. An incompatible daemon cannot launch that turn. Ordinary chat keeps its existing launch policy.
+
+Press F on a review after the reply settles to draft a question in its original chat. Changes can include the selected filename and hunk line in the draft. Ctrl+U clears the suggested wording, Esc discards the draft, and Enter sends it after rechecking the session and conversation. Follow-ups never carry a one-turn write grant. The project’s conversation file retains up to 32 session-to-thread bindings created by native chat. Attached sessions, a different project, a changed thread and an existing draft prevent redirection. Use `/clear` or `/new` to forget those bindings.
 
 T makes a local follow-up checklist from a verified review. I imports a compatible completed reply from that review. S on either page requests the original session and validates the reference again. A page can outlive its source. Its checkboxes never change execution, decisions or receipts.
+
+### Resize regression check
+
+On macOS, review a completed session with a reported file edit in a 118 × 32 terminal. Resize to 208 × 48 and immediately press S once. The file should appear without a second key. Press S again to return. When automating with a pseudo-terminal, resize before draining the last diff redraw and submit the first S during the wide redraw. Repeat at narrow sizes down to 32 × 12. Check for a restored terminal on exit.
 
 ### GitHub projects
 

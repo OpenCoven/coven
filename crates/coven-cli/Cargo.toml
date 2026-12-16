@@ -106,6 +106,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 serde_jcs = "0.4"
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+# Git blob identity for checkout comparisons only.
+sha1 = "0.11"
 sha2 = "0.11"
 similar = "3"
 toml = "1.1"
@@ -142,6 +144,12 @@ mio = { version = "1.2", features = ["net", "os-poll"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["event", "fs"] }
+
+# On macOS a simultaneous resize and keypress can leave input pending in
+# the edge-triggered reader until another key arrives. Crossterm's poll
+# backend preserves unread input without waking the terminal while idle.
+[target.'cfg(target_os = "macos")'.dependencies]
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2"

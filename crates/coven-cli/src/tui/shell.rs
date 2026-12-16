@@ -1181,6 +1181,7 @@ fn dispatch_via_daemon(
         .unwrap_or_else(|| prompt.chars().take(48).collect());
 
     let launch = LaunchRequest {
+        work_root: None,
         id: Uuid::new_v4().to_string(),
         project_root: project_root.to_string_lossy().into_owned(),
         cwd: project_root.to_string_lossy().into_owned(),

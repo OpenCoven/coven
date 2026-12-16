@@ -1065,6 +1065,18 @@ fn hint_bar_spans<'a>(app: &App) -> Vec<Span<'a>> {
         ];
     }
 
+    if app.work_pending() {
+        return vec![label(" Review one turn · "), key("Esc"), label(" cancel")];
+    }
+    if app.drafting_follow_up() {
+        return vec![
+            label(" Follow-up · "),
+            key("Enter"),
+            label(" send · "),
+            key("Esc"),
+            label(" discard"),
+        ];
+    }
     if app.has_pending_cast_confirmation() {
         return vec![
             label(" "),
