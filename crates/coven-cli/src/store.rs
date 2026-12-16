@@ -2572,6 +2572,32 @@ pub fn list_sessions(conn: &Connection) -> Result<Vec<SessionRecord>> {
     list_sessions_with_archive_filter(conn, false)
 }
 
+/// Count open sessions without sorting or retaining history. Decode every
+/// unarchived row as the list route does, including closed sessions, so a
+/// corrupt record still fails the overview.
+pub(crate) fn open_session_summary(conn: &Connection) -> Result<(u32, HashSet<String>)> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE archived_at IS NULL"
+        ))
+        .context("failed to prepare session list query")?;
+    let sessions = statement
+        .query_map([], session_record_from_row)
+        .context("failed to query sessions")?;
+    let mut count = 0usize;
+    let mut familiars = HashSet::new();
+    for row in sessions {
+        let session = row.context("failed to read sessions")?;
+        if matches!(session.status.as_str(), "running" | "active") {
+            count += 1;
+            if let Some(id) = session.familiar_id {
+                familiars.insert(id);
+            }
+        }
+    }
+    Ok((count as u32, familiars))
+}
+
 pub fn list_sessions_including_archived(conn: &Connection) -> Result<Vec<SessionRecord>> {
     list_sessions_with_archive_filter(conn, true)
 }
