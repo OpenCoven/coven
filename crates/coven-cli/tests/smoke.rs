@@ -699,7 +699,20 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
     assert_eq!(reference["author"]["familiarId"], "nova");
     assert_eq!(reference["author"]["harness"], "claude");
 
-    // The daemon restarts. Nothing a client holds survives but the reference.
+    assert_eq!(
+        reference["author"]["bindingDigest"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(minted["reply"]["eventId"], reply);
+    assert_eq!(reference["request"], minted["request"]);
+    let resolve = json!({ "reference": reference });
+    let before = {
+        let mut reader = DaemonClient::new(DaemonEndpoint::discover(&home)?);
+        reader.resolve_reply_attribution(&resolve)?
+    };
+    assert!(before.verified && before.can_continue, "{before:?}");
+
+    // Recreate the reader from the citation alone after the restart.
     assert_success(
         "attribution daemon restart",
         &run_coven(&coven, &home, &path, &["daemon", "restart"])?,
@@ -716,6 +729,7 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
         .iter()
         .any(|contract| contract == REPLY_ATTRIBUTION_CONTRACT));
     let shown = second_client.resolve_reply_attribution(&json!({ "reference": reference }))?;
+    assert_eq!(shown, before);
     assert!(shown.verified, "{shown:?}");
     assert_eq!(shown.label, PresentationLabel::DirectQuotation);
     assert_eq!(shown.speaker.as_deref(), Some("nova"));
@@ -806,6 +820,56 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
             .is_some_and(|text| text.contains("the tide turns at nine")),
         "{original}"
     );
+
+    assert_eq!(original["reply"], minted["reply"]);
+    for field in ["request", "author", "conversationId", "sessionId"] {
+        assert_eq!(original[field], reference[field], "{field}");
+    }
+
+    // Race two distinct turns against the live, streaming fixture. Both
+    // must reach this session once, regardless of lock acquisition order.
+    let barrier = std::sync::Barrier::new(2);
+    let prompts = ["first concurrent turn", "second concurrent turn"];
+    let send = |prompt: &str| {
+        barrier.wait();
+        json_request(
+            &home,
+            "POST",
+            "/api/v1/attribution/continue",
+            Some(&json!({"reference": reference, "prompt": prompt})),
+        )
+    };
+    let responses = std::thread::scope(|scope| {
+        let other = scope.spawn(|| send(prompts[1]));
+        [send(prompts[0]), other.join().expect("continuation worker")]
+    });
+    for response in responses {
+        let (status, turn) = response?;
+        assert_eq!(status, 202, "{turn}");
+        assert_eq!(turn["session"]["id"], second_session);
+        assert_eq!(turn["conversationId"], NATIVE);
+        assert_eq!(turn["author"], reference["author"]);
+    }
+    let (status, events) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/events?sessionId={second_session}"),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    let rows = events
+        .get("events")
+        .unwrap_or(&events)
+        .as_array()
+        .context("event list")?;
+    let mut inputs = Vec::new();
+    for row in rows.iter().filter(|row| row["kind"] == "input") {
+        let payload: Value =
+            serde_json::from_str(row["payload_json"].as_str().context("input payload")?)?;
+        inputs.push(payload["data"].as_str().context("input data")?.to_owned());
+    }
+    inputs.sort();
+    assert_eq!(inputs, prompts);
 
     assert_success(
         "attribution daemon stop",
@@ -4221,4 +4285,54 @@ fn unix_http_request_with_read_timeout(
         .map(|(_, body)| body.to_string())
         .unwrap_or_default();
     Ok((status, body))
+}
+#[test]
+fn reply_attribution_conformance_native_retention_requires_per_run_opt_in() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, "unused")?;
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fixture 1.0.0'; exit 0; fi
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"draft-only"}]}}'
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}],"metadata":"private-only"}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final answer"}'
+"#,
+    )?;
+    let coven = coven_bin();
+    for retain in [false, true, false] {
+        let mut args = vec!["run", "claude", "--stream-json", "--familiar", "nova"];
+        if retain {
+            args.push("--retain-final-reply");
+        }
+        args.extend(["--", "request-only"]);
+        let output = run_coven_in(&coven, &home, &path, &root.join("project"), &[], &args)?;
+        assert_success("stream", &output);
+        assert_stdout_contains("stream", &output, "draft-only");
+        let init: Value = serde_json::from_str(
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .next()
+                .context("init")?,
+        )?;
+        let id = init["session_id"].as_str().context("session id")?;
+        let list = run_coven(&coven, &home, &path, &["sessions", "events", id, "--json"])?;
+        assert_success("events", &list);
+        let result = parse_stdout_json("events", &list)?;
+        let rows = result["events"].as_array().context("events")?;
+        assert_eq!(rows.len(), if retain { 2 } else { 1 });
+        assert_eq!(rows.last().unwrap()["kind"], "exit");
+        if retain {
+            assert_eq!(rows[0]["kind"], "output");
+            let payload: Value =
+                serde_json::from_str(rows[0]["payload_json"].as_str().context("payload")?)?;
+            let frame: Value = serde_json::from_str(payload["data"].as_str().context("frame")?)?;
+            assert_eq!(
+                frame,
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}]}})
+            );
+        }
+    }
+    Ok(())
 }

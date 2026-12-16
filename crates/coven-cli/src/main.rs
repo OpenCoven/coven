@@ -46,6 +46,7 @@ mod eval_loop;
 mod eval_loop_cli;
 mod event_writer;
 mod execution_binding;
+mod final_reply;
 mod host_cli;
 mod host_sync;
 mod install_conflict;
@@ -665,6 +666,9 @@ enum Command {
             help = "Read JSONL user messages from stdin (stream-capable harnesses only; requires --stream-json)"
         )]
         stream_json_input: bool,
+        /// Retain only a confirmed, redacted final assistant reply from this one native stream query.
+        #[arg(long, requires = "stream_json", conflicts_with_all = ["stream_json_input", "detach"])]
+        retain_final_reply: bool,
     },
     #[command(about = "List or search recent Coven sessions", alias = "session")]
     #[command(after_help = "Examples:
@@ -2605,6 +2609,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             chat_workspace,
             stream_json,
             stream_json_input,
+            retain_final_reply,
         }) => run_session(
             &harness,
             &prompt,
@@ -2626,6 +2631,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             add_dir,
             stream_json,
             stream_json_input,
+            retain_final_reply,
             context_admission.as_deref(),
             write_scope.as_deref(),
             chat_workspace.chat_workspace_policy_v1.as_deref(),
@@ -6325,6 +6331,7 @@ fn run_session(
     add_dirs: Vec<String>,
     stream_json: bool,
     stream_json_input: bool,
+    retain_final_reply: bool,
     context_admission: Option<&Path>,
     write_scope: Option<&Path>,
     chat_workspace_policy_v1: Option<&Path>,
@@ -6377,6 +6384,10 @@ fn run_session(
     };
     let selected_harness =
         session_launch::validate_harness(harness_id, session_launch::HarnessCheck::Available)?;
+    anyhow::ensure!(
+        !retain_final_reply || selected_harness.capabilities.stream,
+        "--retain-final-reply requires a native stream harness"
+    );
     if chat_policy.is_some() {
         anyhow::ensure!(
             selected_harness.source == "bundled" && selected_harness.capabilities.stream,
@@ -6845,8 +6856,8 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
-        // This path stores no output events, so a recorded call takes its
-        // result from the frames as they pass.
+        // A recorded call reads its result from passing frames independently
+        // of the optional final reply in the session event log.
         let reply = coven_calls::TappedReply::default();
         if recorded_call {
             handle = Box::new(reply.tap(handle));
@@ -6881,6 +6892,7 @@ fn run_session(
             familiar_for_args,
             launch_options,
         );
+        let mut final_reply = retain_final_reply.then(final_reply::FinalReply::default);
         let stream_exit = command.and_then(|mut command| {
             if let Some(negotiated) = &budget_engine {
                 command.bind_run_budget_engine(negotiated);
@@ -6897,20 +6909,31 @@ fn run_session(
                 &record.id,
                 &privacy_config,
                 &mut handle,
+                final_reply.as_mut(),
             )
         });
         drop(handle);
-        let persist_terminal = |status: &'static str, exit_code, failure| {
-            event_writer::EventWriter::start(coven_home.clone())
-                .and_then(|writer| {
-                    writer.record_exit_with_error(
-                        &record.id,
-                        pty_runner::PtyRunResult { status, exit_code },
-                        failure,
-                    )
-                })
-                .context("failed to persist terminal event after native stream run")
-        };
+        let persist_terminal =
+            |status: &'static str, exit_code, failure, output: Option<String>| {
+                event_writer::EventWriter::start(coven_home.clone())
+                    .and_then(|writer| {
+                        // Still attempt the terminal event if retaining the reply failed.
+                        let retained = output
+                            .map(|data| writer.record_output(&record.id, data))
+                            .transpose();
+                        writer.record_exit_with_error(
+                            &record.id,
+                            pty_runner::PtyRunResult { status, exit_code },
+                            failure,
+                        )?;
+                        anyhow::ensure!(
+                            retained? != Some(false),
+                            "final reply could not be retained"
+                        );
+                        Ok(())
+                    })
+                    .context("failed to persist native stream evidence")
+            };
         let stream_exit = match stream_exit {
             Ok(exit) => exit,
             Err(error) => {
@@ -6949,7 +6972,7 @@ fn run_session(
                 let failure =
                     pty_runner::native_failure_text(&format!("{error:#}"), &privacy_config);
                 let persistence =
-                    persist_terminal(FAILED_SESSION_STATUS, None, Some(failure.clone()));
+                    persist_terminal(FAILED_SESSION_STATUS, None, Some(failure.clone()), None);
                 // The original protocol/runner error remains primary even if
                 // the consumer also closed stdout before the terminal frame.
                 if stream_json {
@@ -7041,10 +7064,12 @@ fn run_session(
         )?;
         // Persist independently of stdout delivery. A disconnected client
         // must not erase terminal evidence from the session ledger.
-        // Before the terminal event: recording it closes a call that is
-        // still open, and it has no reply to give.
+        // Settle a recorded call before the terminal event closes it.
         settle_call(reply.take().as_deref());
-        let persistence = persist_terminal(status, Some(exit_code), failure.clone());
+        let output = final_reply
+            .filter(|_| !is_error)
+            .and_then(final_reply::FinalReply::into_output);
+        let persistence = persist_terminal(status, Some(exit_code), failure.clone(), output);
         let terminal = stream_json::RunResult {
             subtype: if is_error {
                 "error_during_execution".into()

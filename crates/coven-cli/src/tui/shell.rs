@@ -1269,6 +1269,7 @@ fn dispatch_via_local_pty(
         Vec::new(),
         false,
         false,
+        false, // Reply retention requires an explicit one-shot opt-in.
         None,
         None,
         None,
@@ -2021,6 +2022,7 @@ fn run_guided_harness_session() -> Result<()> {
         Vec::new(),
         false,
         false,
+        false, // Reply retention requires an explicit one-shot opt-in.
         None,
         None,
         None,
