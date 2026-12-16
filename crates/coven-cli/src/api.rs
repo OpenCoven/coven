@@ -5473,12 +5473,7 @@ fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiR
 
 fn overview_response(coven_home: &Path) -> Result<ApiResponse> {
     let conn = store::open_store(&store_path(coven_home))?;
-    let sessions = store::list_sessions(&conn)?;
-    let open: Vec<&store::SessionRecord> = sessions
-        .iter()
-        .filter(|s| s.status == "running" || s.status == "active")
-        .collect();
-    let open_sessions = open.len() as u32;
+    let (open_sessions, open_familiars) = store::open_session_summary(&conn)?;
 
     // Dashboard semantics: a partial overview beats a 500, so unreadable
     // side sources degrade to empty. The leaf routes (/familiars, /skills,
@@ -5488,12 +5483,10 @@ fn overview_response(coven_home: &Path) -> Result<ApiResponse> {
     let research = crate::cockpit_sources::read_research(coven_home).unwrap_or_default();
 
     let roster: HashSet<&str> = familiars.iter().map(|f| f.id.as_str()).collect();
-    let active_familiars = open
+    let active_familiars = open_familiars
         .iter()
-        .filter_map(|s| s.familiar_id.as_deref())
-        .filter(|id| roster.contains(id))
-        .collect::<HashSet<_>>()
-        .len() as u32;
+        .filter(|id| roster.contains(id.as_str()))
+        .count() as u32;
 
     let average_skill_score = if skills.is_empty() {
         0
@@ -31383,6 +31376,36 @@ pub(crate) mod tests {
             cockpit_count, 1,
             "expected exactly one __cockpit__ session row"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn get_overview_validates_closed_sessions_but_excludes_archives() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&store_path(home.path()))?;
+        conn.execute_batch(
+            "INSERT INTO sessions
+                (id, project_root, harness, title, status, created_at, updated_at, archived_at, labels)
+             VALUES
+                ('live', '/tmp', 'fixture', 't', 'active', 'a', 'a', NULL, NULL),
+                ('closed', '/tmp', 'fixture', 't', 'ended', 'b', 'b', NULL, NULL),
+                ('hidden', '/tmp', 'fixture', 't', 'running', 'c', 'c', 'd', 'invalid')",
+        )?;
+        let response = overview_response(home.path())?;
+        let body: serde_json::Value = serde_json::from_str(&response.body)?;
+        assert_eq!(body["open_sessions"], 1);
+        assert_eq!(body["active_familiars"], 0);
+
+        conn.execute(
+            "UPDATE sessions SET labels = 'invalid' WHERE id = 'closed'",
+            [],
+        )?;
+        assert!(overview_response(home.path()).is_err());
+        conn.execute(
+            "UPDATE sessions SET labels = NULL, execution_binding_json = 'invalid' WHERE id = 'closed'",
+            [],
+        )?;
+        assert!(overview_response(home.path()).is_err());
         Ok(())
     }
 

@@ -691,6 +691,7 @@ export async function runSocketScenario({
   path,
   iterations,
   allowedStatusCodes = [200],
+  validateResponse,
   request = socketRequest
 }) {
   const samplesMs = [];
@@ -703,6 +704,7 @@ export async function runSocketScenario({
     if (!allowedStatusCodes.includes(response.statusCode)) {
       throw new Error(`socket scenario returned ${response.statusCode}`);
     }
+    validateResponse?.(response.body);
     samplesMs.push(Number(elapsedMs.toFixed(3)));
     statusCodes.push(response.statusCode);
   }
@@ -745,6 +747,16 @@ export async function measureSessionLists({
         socketPath,
         path: '/api/v1/sessions?limit=100',
         iterations
+      });
+      reports[`overview_${count}`] = await measure({
+        socketPath,
+        path: '/api/v1/overview',
+        iterations,
+        validateResponse(body) {
+          if (JSON.parse(body).open_sessions !== count) {
+            throw new Error('overview returned an unexpected open session count');
+          }
+        }
       });
     } finally {
       stop({ binary, covenHome, env });

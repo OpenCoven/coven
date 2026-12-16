@@ -208,3 +208,15 @@ Run this opt-in check for each Claude Code version proposed for [scoped writes](
 Record the commit, printed Claude version and one passing test. Zero tests, including on other platforms, means no qualification. The test gives Claude a disposable home, a dummy key and a scripted model on loopback. It checks the tool results returned to the model and the files left on disk. Both the primary root and writable child must accept writes. In the separate read-only leaf and the read-only parent, Read must succeed, Write and Edit must report permission refusals, and Bash redirection must fail without creating a file.
 
 A missing executable, unsupported version, unavailable sandbox, timeout, missing tool result or incomplete stream is a failed qualification. Check the installed binary, native sandbox and loopback availability before retrying. If a file changes unexpectedly, preserve the failure and withhold qualification. Keep the launch policy intact. This check covers the installed CLI with a synthetic model. Packaged desktop qualification remains separate.
+
+## Measuring session lists and the dashboard overview
+
+Build both revisions with the pinned toolchain using `cargo build --release --locked -p coven-cli --bin coven`. Keep each binary separately and use the same benchmark script for both. On macOS or Linux, run the following from the checkout containing the script, substituting the path to each binary.
+
+```bash
+node scripts/benchmark-cli.mjs --binary /path/to/coven --iterations 30 --session-counts 1000,10000 --event-counts none --output /tmp/coven-session-trial.json
+```
+
+Choose a fresh output path for each run. Alternate revisions in both orders on the same host. The `sessions_N` scenario reads a bounded first page. The `overview_N` scenario uses the same N open sessions and checks the count after each timed response. Both exclude seeding. Report registration errors separately and retain failed runs. Check the raw samples for outliers before comparing median and p95.
+
+For a memory check, sample the fixture daemon’s resident size after seeding and during repeated overview requests. With no familiar IDs, the overview should retain no collection proportional to the session count. Investigate a sustained rise across repeated reads or a repeatable p95 regression. Compare like datasets and report the OS, load and sampling interval. Resident memory includes allocator and SQLite caches, so a single high sample cannot establish a leak.
