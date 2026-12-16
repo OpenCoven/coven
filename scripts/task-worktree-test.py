@@ -271,6 +271,18 @@ else:
         return dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                     EXCEPTION_LOG=str(self.root / 'exception.json'), EXCEPTION_STATE=state)
 
+    def test_recovery_refuses_moved_head_or_switched_branch_under_lock(self):
+        args = ('publish', '--issue', '42', '--expected-head', self.git('rev-parse', 'HEAD'),
+                '--expected-branch', 'fix/42')
+        before = self.remote_heads()
+        self.git('checkout', '-b', 'fix/other')
+        self.assertIn('branch changed', self.run_tool(*args).stderr)
+        self.git('checkout', 'fix/42')
+        self.git('commit', '--allow-empty', '-m', 'changed')
+        self.assertIn('HEAD changed', self.run_tool(*args).stderr)
+        self.assertEqual(before, self.remote_heads())
+        self.assertEqual(self.run_tool(*args[:4], self.git('rev-parse', 'HEAD'), *args[5:]).returncode, 0)
+
     def test_publish_new_task_binds_the_exact_head(self):
         result = self.run_tool('publish', '--issue', '42')
         self.assertEqual(result.returncode, 0, result.stderr)

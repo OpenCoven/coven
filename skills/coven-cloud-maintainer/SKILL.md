@@ -5,7 +5,7 @@ description: >
   worktrees, separate Cloud VMs and later sessions, using GitHub issues as the
   only durable state. Use before editing an issue, at every delivery
   milestone, when pausing, and when resuming work another session started.
-version: 1.0.0
+version: 1.1.0
 tags: [github, checkpoint, handoff, cloud, opencoven, coven]
 ---
 
@@ -56,8 +56,8 @@ account and runs out first.
 
 ```sh
 gh api repos/OpenCoven/coven/issues/<N>                              # state, assignees, body
-gh api 'repos/OpenCoven/coven/issues/<N>/comments?per_page=100'      # latest checkpoint
-python3 scripts/delivery/checkpoint.py conflicts --issue <N> --environment "<this environment>"
+gh api --paginate 'repos/OpenCoven/coven/issues/<N>/comments?per_page=100'      # latest checkpoint
+python3 scripts/delivery/checkpoint.py conflicts --issue <N> --owner "<GitHub login>" --environment "<this environment>"
 ```
 
 `conflicts` gathers read-only state (issue, comments, all PRs, `git ls-remote
@@ -67,8 +67,7 @@ python3 scripts/delivery/checkpoint.py conflicts --issue <N> --environment "<thi
 - `local-claim`: another agent in this checkout holds `issue-<N>`.
 - `recent-checkpoint-elsewhere`: rule 2 above.
 
-It also reports a pushed branch with no PR, closed PRs, and a stale checkpoint
-(the checkpoint's branch has moved past its FULL_SHA). Divergent branch names
+A different assignee, closed issue, unreadable registry or API page, invalid latest checkpoint or changed checkpoint head also blocks automatic clearance. An expired claim never transfers GitHub ownership. Inspect remote branches without PRs and previous closed PRs before allocating. Divergent branch names
 are matched by issue number. A duplicate whose branch, title and body never
 mention the number can only be found by keyword:
 `gh api 'search/issues?q=repo:OpenCoven/coven+is:pr+<keywords>'`.
@@ -105,13 +104,14 @@ OWNER: @BunsDev; claude-code session; claim issue-1451 in worktree coven-1451-cl
 ENVIRONMENT: local macOS arm64 worktree, not a managed Cloud VM
 BRANCH: feat/1451-cloud-maintainer-skill
 FULL_SHA: <40-character commit>
+TREE: <40-character tree of that commit>
 PR: none
 COMPLETED: checkpoint schema and validator; conflict check
 CHECKS: `bash scripts/dev-verify.sh --pr` -> Local pr result: 0
   `python3 scripts/delivery/checkpoint-test.py` -> OK
 DECISIONS: none
 BLOCKERS: none
-NEXT: open the PR, then post its CI run here
+NEXT: rerun preflight on the verified head before publishing
 ```
 ````
 
@@ -122,6 +122,7 @@ NEXT: open the PR, then post its CI run here
 | ENVIRONMENT | where this ran; say plainly when it is not a managed Cloud VM |
 | BRANCH | one branch name, or `(detached HEAD)` |
 | FULL_SHA | the full 40-character commit; short SHAs are rejected |
+| TREE | required for strict recovery, optional when reading historical checkpoints |
 | PR | `none`, `#<n>` or a pull request URL |
 | COMPLETED | acceptance rows done, with evidence links |
 | CHECKS | exact commands and results; failures and skips included |
@@ -150,11 +151,10 @@ Check it before long work, so a missing remote or credential surfaces before
 hours of work depend on it, and again before publishing:
 
 ```sh
-python3 scripts/delivery/preflight.py --issue '#<N>'
+python3 scripts/delivery/preflight.py --issue '#<N>' --owner '@<login>' --environment '<public description>'
 ```
 
-It reads git, `gh auth status` and GitHub REST, nothing else; it never pushes,
-creates, merges or deletes, never calls GraphQL, and never prints tool output.
+Preflight reads repository state, allocator inventory, authentication status and GitHub REST. It does not publish or use GraphQL. A fresh task with no commits reports `no-changes`. Inspect the other diagnostics before doing long work and rerun after committing.
 The verdict is one of:
 
 - `delivery: pr`: publish normally, with the [`pr-agent`](../pr-agent/SKILL.md) packet.
@@ -165,47 +165,50 @@ The verdict is one of:
 | State | Level | Recovery it prints |
 | --- | --- | --- |
 | `missing-remote` | block | add `origin`, or deliver the patch and bundle |
-| `missing-tool` (no `gh`) | block, or degraded with `COVEN_PUBLICATION_INTEGRATION` set | `git push` plus the compare URL, or the declared integration |
+| `missing-tool` (no `gh`) | block, or degraded with `COVEN_PUBLICATION_INTEGRATION` set | restore the CLI or hand off to a maintainer who can run the helper |
 | `missing-auth`, `missing-push-permission` | block | `gh auth login` by someone with push access; never a broad token |
-| `graphql-rate-limit` | degraded | REST PR creation and check-run reads; `gh pr ready`/`merge` wait for the reset |
+| `graphql-rate-limit` | degraded | use REST to read checks and create a draft after guarded publication. Wait for quota and authorization before using GraphQL |
 | `rest-rate-limit` | block | wait for the printed reset, then rerun |
 | `merge-queue-405` | degraded | `gh pr merge <n> --match-head-commit <sha>`, never a REST merge |
-| `missing-workflow-scope` | block | `gh auth refresh -h github.com -s workflow`, or push over SSH |
+| `missing-workflow-scope` | block | `gh auth refresh -h github.com -s workflow`, or use an authorized SSH origin with the helper |
 | `detached-head`, `on-default-branch` | block | `scripts/task-worktree.py create`, then `merge --ff-only <sha>` in the new worktree; never a raw branch, never publish from `main` |
 | `allocation-capacity` | block | the allocator is full: free a slot as `docs/development/worktree-lifecycle.md` describes, then rerun |
 | `non-fast-forward`, `network`, `unknown-failure` | block | reconcile, retry, or hand off as printed |
 
-`merge-queue-required` and `existing-pr` are informational: queue through
-`--match-head-commit`, and push to the PR that already exists. Queue advice is
-printed only for an open, ready pull request whose head is exactly this commit.
+### Publish and recover
 
-When a publish fails, save its output and rerun with `--observed <file>`: the
-failure is classified, not echoed. For any verdict other than `pr`, add
-`--handoff-dir <directory outside the worktree>`. That writes `<sha12>.patch`
-and `<sha12>.bundle` with their SHA-256 and prints a checkpoint whose BLOCKERS
-are the states and whose NEXT is the exact commands. Validate it, post it on
-the issue with the location of the patch and bundle, and stop. Set
-`COVEN_ENVIRONMENT` so the checkpoint names where it ran.
+Check issue ownership, the latest checkpoint, all open PRs, branch identity and a clean checkout. Record the verified SHA and branch before the gate. For example, after filling in the issue number, run the following from the claimed worktree.
 
-Never delete the head branch in the same step as a merge request: deleting it
-closes the pull request.
+```sh
+branch=$(git branch --show-current) &&
+sha=$(git rev-parse HEAD) &&
+git fetch origin main &&
+bash scripts/dev-verify.sh --pr &&
+python3 scripts/task-worktree.py publish --issue "$number" --expected-head "$sha" --expected-branch "$branch"
+```
+
+Inspect every failure and require `Local pr result: 0`. The helper checks the expected identity under the allocation lock. Rerun preflight after publication. Reuse a matching PR. Only create a draft through REST once the exact remote head and absence of overlapping work are confirmed. Review the rendered body first. For a ready PR with required approvals and green checks, queue the verified SHA with `--match-head-commit` only when authorized to use GraphQL. Confirm the landed tree independently before cleanup.
+
+For a failure, pass `--observed <file>` to classify the output locally. For a blocked or degraded delivery, supply public `--owner`, `--environment`, `--checks` and a fresh `--handoff-dir` outside the checkout. Artifacts carry committed work only. Check the reported hashes and verify the bundle from a checkout containing the prerequisites. No delta produces no bundle. A missing base produces a full bundle without a patch. A bundle error exits 6. Keep artifacts private and record an authorized retrieval method. Complete and validate the checkpoint before posting.
 
 ## Pausing
 
-1. Push the branch only if the AGENTS.md gates pass; otherwise leave it local
-   and say so under BLOCKERS.
-2. Post a checkpoint whose NEXT is the first exact action for whoever resumes.
-3. `coven claim release issue-<N>` from the same worktree.
+1. Preserve committed work through guarded publication when verified. For an unpublished branch, record the base, artifact digest, availability and blocker explicitly. A SHA alone cannot recover an unreachable object.
+2. Post the checkpoint with the next executable action, including CI or review status. Release `issue-<N>` from the same worktree on a deliberate handoff.
 
 ## Resuming without hidden context
 
-Everything needed is on GitHub; do not rely on a previous chat or a local file.
+1. Read the latest issue checkpoint, assignees, comments, PR timeline and remote refs. Run the conflict check. Coordinate any overlap first. An existing PR identifies work to resume only after ownership is resolved.
+2. Fetch current main and the exact task ref without creating tracking refs for PRs. Check the live identity before trusting completed work. Use a private temporary file for the checkpoint body.
 
-1. Run the conflict check above.
-2. Validate the latest checkpoint against the live branch head:
-   `python3 scripts/delivery/checkpoint.py validate checkpoint.md --head "$(git ls-remote origin refs/heads/<branch> | cut -f1)"`.
-   Exit 3 means the branch moved: read `git log <FULL_SHA>..origin/<branch>`
-   and the PR timeline before trusting COMPLETED or NEXT.
-3. Recreate the worktree from the PR branch, acquire the claim, and rerun the
-   checks the new commits invalidate.
-4. Post a checkpoint that says you resumed, from which comment, and at which SHA.
+```sh
+git fetch origin main &&
+git fetch origin "refs/heads/$branch" &&
+sha=$(git rev-parse FETCH_HEAD) &&
+tree=$(git rev-parse "$sha^{tree}") &&
+python3 scripts/delivery/checkpoint.py validate "$checkpoint" --issue "$number" --branch "$branch" --head "$sha" --tree "$tree"
+```
+
+3. Exit 3 means stale evidence. Compare both histories and invalidate affected checks. For a missing ref, recover from the verified bundle or merged PR, or ask the owner for the missing objects. Reconstruct missing historical tree evidence before proceeding. Never infer delivery from a missing branch.
+4. Use the owned checkout or allocate with `task-worktree.py create`, enter it and acquire the issue claim. Restore the verified commit by fast-forward when possible. If main advanced, preserve both histories and reconcile before rerunning the gate. Never overwrite another checkout or reuse a branch belonging to another session.
+5. Post the checkpoint link and resumed SHA. Before publication, after publication, during CI and during review, rerun preflight and inspect current checks and review state. Continue from the first unfinished action. A queue entry still needs a verified merge.
