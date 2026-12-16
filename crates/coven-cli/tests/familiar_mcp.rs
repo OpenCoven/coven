@@ -275,6 +275,7 @@ mod native {
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut cursor = 0;
         let mut output = String::new();
+        let mut clean_exit = false;
         loop {
             let page = client.ok_tool(
                 "read_familiar_events",
@@ -289,13 +290,19 @@ mod native {
                 let payload: Value = serde_json::from_str(
                     event["payload_json"].as_str().context("missing payload")?,
                 )?;
+                if event["kind"] == "exit" {
+                    assert_eq!(payload["status"], "completed");
+                    assert_eq!(payload["exitCode"], 0);
+                    clean_exit = true;
+                }
                 if event["kind"] == "output" {
                     if let Some(data) = payload["data"].as_str() {
                         output.push_str(data);
                     }
                 }
             }
-            if page["session_status"] == "completed" && page["has_more"] == false {
+            // A successful child exits, but its conversation remains reusable.
+            if clean_exit && page["session_status"] == "idle" && page["has_more"] == false {
                 assert!(
                     output.contains("FAMILIAR_FIXTURE_REPLY"),
                     "missing output: {page}; {output}"

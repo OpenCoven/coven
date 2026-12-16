@@ -83,6 +83,7 @@ Call `read_familiar_events` with the selected `familiar_id` and the exact
   chunks. Preserve incomplete records across pages and extract assistant text
   only from complete, recognizable output; do not label prompts, tool logs,
   status lines, or partial JSON as a completed familiar reply.
+- A reusable conversation can be `idle` after a child exits. Check the exit event for the process result and read the output before reporting what happened. A running process can still be waiting for a reply. Report a failed or cancelled process explicitly.
 - These events have no exact message-to-turn correlation. An observed output
   page, exit event, or terminal `session_status` does not prove which send it
   answers. Label ambiguous text as **session output**, and keep pending or
