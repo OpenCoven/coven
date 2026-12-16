@@ -21,13 +21,19 @@ const OBSERVATION_INTERVAL: Duration = Duration::from_millis(50);
 enum Failure {
     MobileConfiguration,
     MobileInitialization,
+    PsycheSchema,
 }
 
 impl Failure {
-    const ALL: [Self; 2] = [Self::MobileConfiguration, Self::MobileInitialization];
+    const ALL: [Self; 3] = [
+        Self::MobileConfiguration,
+        Self::MobileInitialization,
+        Self::PsycheSchema,
+    ];
 
     fn code(self) -> &'static str {
         match self {
+            Self::PsycheSchema => "psyche-schema-unsupported",
             Self::MobileConfiguration => "mobile-configuration",
             Self::MobileInitialization => "mobile-initialization",
         }
@@ -35,6 +41,7 @@ impl Failure {
 
     fn guidance(self) -> &'static str {
         match self {
+            Self::PsycheSchema => "psyche-schema-unsupported — preserve both stores and use a compatible Coven build or restore a tested pre-upgrade backup in a separate directory",
             Self::MobileConfiguration => "invalid mobile gateway configuration; check mobile/gateway.json: bind must use a non-zero private-network port and advertisedEndpoint must be a matching HTTPS endpoint; then run `coven daemon restart`",
             Self::MobileInitialization => "mobile gateway initialization failed; check mobile/gateway.json, its permissions and local address/port availability; then run `coven daemon restart`",
         }
@@ -50,6 +57,12 @@ impl Failure {
             attempt.to_hex(),
             self.code()
         )
+    }
+}
+
+pub(super) fn record_store_failure(home: &Path, status: &DaemonStatus, error: &anyhow::Error) {
+    if error.is::<crate::automations::psyche_bridge::UnsupportedBridgeSchema>() {
+        append_daemon_recovery_log(home, &Failure::PsycheSchema.record(status));
     }
 }
 
@@ -188,7 +201,10 @@ impl Observer {
     }
 }
 
-fn read_failure(home: &Path, expected: &[String; 2]) -> io::Result<Option<Failure>> {
+fn read_failure(
+    home: &Path,
+    expected: &[String; Failure::ALL.len()],
+) -> io::Result<Option<Failure>> {
     let path = daemon_recovery_log_path(home);
     if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
         return Ok(None);

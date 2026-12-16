@@ -6504,7 +6504,6 @@ pub fn serve_forever(
     // Synthetic fixture builds only: observe store syncs before the first open.
     #[cfg(feature = "threads-test-clock")]
     crate::ward_power_loss_fixture::activate_for_daemon(coven_home)?;
-    let mut startup_store = initialize_daemon_store(coven_home)?;
     let status = DaemonStatus {
         pid: std::process::id(),
         started_at: started_at.clone(),
@@ -6517,6 +6516,8 @@ pub fn serve_forever(
             .to_owned(),
         process_creation_time: None,
     };
+    let mut startup_store = initialize_daemon_store(coven_home)
+        .inspect_err(|error| startup_failure::record_store_failure(coven_home, &status, error))?;
     let socket_path = daemon_socket_path(coven_home);
     let status_path = daemon_status_path(coven_home);
     // Install the shutdown hooks before anything else that can fail: a panic
@@ -7870,7 +7871,8 @@ fn serve_forever_with_lifetime_job_installer(
     // Claim the pipe before mutating shared daemon/session state. A duplicate
     // daemon must fail at bind without replacing the incumbent's daemon.json
     // or marking sessions owned by that live daemon orphaned.
-    let mut startup_store = initialize_daemon_store(coven_home)?;
+    let mut startup_store = initialize_daemon_store(coven_home)
+        .inspect_err(|error| startup_failure::record_store_failure(coven_home, &status, error))?;
     write_startup_status(coven_home, &status)?;
     // Match the Unix runtime interval; status publication is not readiness.
     let mut startup = StartupCheckpointObserver::new(Instant::now());
