@@ -89,6 +89,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
     def test_ci_contains_expected_jobs(self) -> None:
         for job_name in [
             'rust-lint-linux',
+            'rust-lint-windows',
             'native-audit-linux',
             'rust-test-linux',
             'threads-test-linux',
@@ -131,6 +132,22 @@ class CheckCiWorkflowTests(unittest.TestCase):
             'restricted_runtime: ${{ steps.classify.outputs.restricted_runtime }}',
             ci_job_block('changes'),
         )
+
+    def test_windows_lint_runs_on_pull_requests_and_gates_them(self) -> None:
+        # #1961: the Linux lint job never compiles cfg(windows) code and the
+        # Windows Rust legs skip pull requests, so this is the only check that
+        # keeps the documented clippy gate passing on Windows before merge.
+        job = ci_job_block('rust-lint-windows')
+        self.assertIn("name: Rust lint (Windows)", job)
+        self.assertIn("if: ${{ needs.changes.outputs.rust == 'true' }}", job)
+        self.assertNotIn("github.event_name", job)
+        self.assertIn('runs-on: windows-latest', job)
+        self.assertIn(
+            'cargo clippy --locked --workspace --all-targets -- -D warnings',
+            job,
+        )
+        self.assertNotIn('continue-on-error:', job)
+        self.assertIn('\n      - rust-lint-windows\n', ci_job_block('pr-gate'))
 
     def test_bootstrap_matrix_is_required_when_routed_and_preserves_safe_evidence(self) -> None:
         job = ci_job_block('bootstrap-contract')
@@ -285,6 +302,20 @@ class CheckCiWorkflowTests(unittest.TestCase):
             '        run: cargo test --locked -p coven-relay --no-fail-fast\n',
             job,
         )
+
+    def test_macos_test_cache_readers_and_writers_share_a_lean_test_profile(self) -> None:
+        # The workspace shards populate the cache that Threads and relay restore.
+        # A fallback to the old profile restores incompatible build products.
+        prefix = "${{ runner.os }}-rust-test-no-debug-v1-"
+        for name in MACOS_RUST_JOBS:
+            job = ci_job_block(name)
+            with self.subTest(job=name, contract="profile"):
+                self.assertIn('\n    env:\n      CARGO_PROFILE_TEST_DEBUG: "0"\n      CARGO_INCREMENTAL: "0"\n', job)
+                self.assertNotIn("CARGO_PROFILE_TEST_DEBUG_ASSERTIONS", job)
+                self.assertNotIn("CARGO_PROFILE_TEST_OVERFLOW_CHECKS", job)
+            with self.subTest(job=name, contract="cache"):
+                self.assertIn("key: " + prefix + "${{ hashFiles('Cargo.lock') }}\n", job)
+                self.assertEqual(re.findall(r"^            (.+-rust-test-.*)$", job, re.M), [prefix])
 
     def test_macos_workspace_shards_reuse_the_windows_predicate(self) -> None:
         # The macOS workspace suite outgrew its 30-minute hang guard as one job
@@ -944,7 +975,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
 
         # The independent native audit owns its own native link prerequisites.
         # The pull-request and queue onboarding jobs each install their own.
-        expected_invocations = 10 + 3 + 1
+        expected_invocations = 10 + 3 + 2  # Unix stress and native launch qualification
         actual_invocations = (
             CI_TEXT.count("bash scripts/install-native-link-dependencies.sh")
             + RELEASE_TEXT.count("bash scripts/install-native-link-dependencies.sh")
@@ -1056,8 +1087,14 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertEqual(stress_text.count("timeout-minutes: 42"), 2)
         self.assertIn("--suite unix --iterations 10 --command-timeout-ms 180000", stress_text)
         self.assertIn("--suite windows --iterations 10 --command-timeout-ms 180000", stress_text)
-        self.assertEqual(stress_text.count("if: ${{ always() }}"), 2)
-        self.assertEqual(stress_text.count("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"), 2)
+        self.assertEqual(stress_text.count("if: ${{ always() }}"), 3)
+        self.assertEqual(stress_text.count("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"), 3)
+        lifecycle = stress_text.split("\n  launch-lifecycle:\n", 1)[1]
+        self.assertIn("os: [ubuntu-latest, macos-26, windows-latest]", lifecycle)
+        self.assertIn("set -euo pipefail", lifecycle)
+        self.assertIn("python3 -u scripts/qualify-launches.py | tee launch-lifecycle.log", lifecycle)
+        self.assertIn("if-no-files-found: error", lifecycle)
+        self.assertNotIn("continue-on-error:", lifecycle)
 
     def test_release_governance_check_runs_read_only_with_the_dedicated_credential(self) -> None:
         text = (CI_WORKFLOW.parent / 'release-governance.yml').read_text(encoding='utf-8')

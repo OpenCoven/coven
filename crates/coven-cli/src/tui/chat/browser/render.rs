@@ -1,10 +1,17 @@
+mod components;
 mod document;
+mod palette;
+mod project;
+mod review;
+mod shelf;
+mod source;
 use super::*;
 use crate::theme::{
     ratatui_color as color, ratatui_style as ink, BORDER_DIM, DANGER, PRIMARY,
     PRIMARY_STRONG as ACCENT, SCROLL_TRACK, SUCCESS, SURFACE, SURFACE_STRONG, TEXT,
     TEXT_DIM as DIM,
 };
+pub(super) use components::ComponentLayout;
 pub(super) use document::DocumentLayout;
 use ratatui::{
     layout::{Constraint, Layout, Margin},
@@ -65,16 +72,25 @@ impl Browser {
 
     pub(in crate::tui::chat) fn render(&mut self, f: &mut Frame, active: bool) {
         self.hits.clear();
+        self.detail_area = None;
         let area = f.area();
         fill(f, area, SURFACE);
         if area.width < 32 || area.height < 12 {
             line(f, area, "Need 32×12 · Esc chat", strong());
             return;
         }
+        if let Some(i) = self.palette {
+            self.palette_view(f, area, i);
+            return;
+        }
+        if self.review.is_some() {
+            self.review_panel(f, area);
+            return;
+        }
         let w = area.width;
         let tab = self.tab();
         let wide = w >= 100;
-        let roomy = area.height >= 32 && tab != Tab::Docs;
+        let roomy = area.height >= 32 && !matches!(tab, Tab::Docs | Tab::GitHub);
         let [top, address, body, actions, prompt, status] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -97,63 +113,183 @@ impl Browser {
         line(
             f,
             top,
-            " ✦ coven ",
+            " ✦ coven ·",
             ink(PRIMARY).add_modifier(Modifier::BOLD),
         );
-        let labels = ["Run", "OS", "List", "Log", "AI", "Web", "Live", "?"];
+        self.hits
+            .push((Rect::new(top.x, top.y, 10, 1), Hit::Key(K::Char('.'))));
+        let labels = if self.state.pos.sample {
+            [
+                "Git", "Run", "OS", "List", "Log", "Page", "Web", "Live", "?",
+            ]
+        } else {
+            [
+                "Git", "Info", "Diff", "Log", "Refs", "Page", "Web", "Live", "?",
+            ]
+        };
         let mut buttons = Vec::new();
         for (i, (_, name)) in TABS.iter().enumerate() {
-            let name = if w >= 98 {
-                *name
-            } else if w >= 69 {
+            let name = if w >= 118 {
+                if self.state.pos.sample && (1..=4).contains(&i) {
+                    ["Release", "Compare", "Checklist", "Source"][i - 1]
+                } else {
+                    *name
+                }
+            } else if w >= 77 || (w >= 51 && i == tab.index()) {
                 labels[i]
             } else {
                 ""
             };
             buttons.push(if name.is_empty() {
-                format!("{}", i + 1)
+                i.to_string()
+            } else if (77..84).contains(&w) {
+                format!("{i}{name}")
             } else {
-                format!("{} {name}", i + 1)
+                format!("{i} {name}")
             });
         }
         let refs = buttons
             .iter()
             .enumerate()
-            .map(|(i, v)| ((b'1' + i as u8) as char, v.as_str()))
+            .map(|(i, v)| ((b'0' + i as u8) as char, v.as_str()))
             .collect::<Vec<_>>();
         let mut rest = top;
         rest.x += 10;
         rest.width -= 10;
-        self.buttons(f, rest, &refs, Some((b'1' + tab.index() as u8) as char));
+        if w < 45 {
+            for i in 0..TABS.len() {
+                let r = Rect::new(rest.x + i as u16 * 2, rest.y, 2, 1);
+                line(
+                    f,
+                    r,
+                    i.to_string(),
+                    if i == tab.index() {
+                        selected()
+                    } else {
+                        ink(DIM)
+                    },
+                );
+                self.hits
+                    .push((r, Hit::Key(K::Char((b'0' + i as u8) as char))));
+            }
+        } else {
+            self.buttons(f, rest, &refs, Some((b'0' + tab.index() as u8) as char));
+        }
         let provenance = match tab {
-            Tab::Release | Tab::Compare | Tab::Source | Tab::Tasks => "SAMPLE · run #482",
+            Tab::GitHub => "PUBLIC HTML · READ ONLY",
+            _ if self.live_tab() && self.panel.newer => "NEW ACTIVITY · R REFRESH",
+            _ if self.live_tab() => "DAEMON · SNAPSHOT",
+            Tab::Overview | Tab::Changes | Tab::Evidence | Tab::Activity => "SAMPLE · run #482",
+            Tab::Page if self.shelf.cursor.is_some() => "PROJECT LIBRARY",
+            Tab::Page if self.state.generated.is_none() => "LOCAL",
             Tab::Page if self.state.generated.as_ref().is_some_and(|d| d.imported) => {
                 "CHAT · unverified"
             }
-            Tab::Page => "LOCAL · generated draft",
+            Tab::Page if self.source().is_some_and(|s| s.offline) => "OFFLINE · unverified",
+            Tab::Page => "LOCAL · unverified",
             Tab::Docs => "READ ONLY",
             Tab::Sessions => "DAEMON · snapshot",
             Tab::Help => "CONTROLS",
+        };
+        let saved = if tab == Tab::Page
+            && self.shelf.cursor.is_none()
+            && self
+                .state
+                .generated
+                .as_ref()
+                .is_some_and(|d| self.shelf.saved(d.id))
+        {
+            " · SAVED SNAPSHOT"
+        } else {
+            ""
         };
         let path = format!("coven://{}", tab.name().to_ascii_lowercase());
         line(
             f,
             address,
-            format!(" {path}  ·  {provenance}"),
+            format!(" {path}  ·  {provenance}{saved}"),
             ink(DIM).bg(color(SURFACE)),
         );
         let body = body.inner(Margin::new(
             if wide { 3 } else { 1 },
             u16::from(area.height >= 29),
         ));
-        if tab == Tab::Docs && !self.reader.items().is_empty() {
+        if let Some(i) = self.shelf.cursor {
+            self.library_pages(f, body, i);
+        } else if self.live_tab() {
+            self.session_content(f, body);
+        } else if tab == Tab::GitHub {
+            self.project(f, body);
+        } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 1–8 open a tab\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nOnly G and E send text to the configured local model.\nPages, checkmarks and bookmarks last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\n. or click coven to open the command palette\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nT follow-up checklist · I import reviewed reply · S return to review\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · C offline plan · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nL pages · P save · M rename · Z forget · [ ] switch pages\nI import the latest chat list or versioned layout\nG generate a page · E revise · unchanged items keep checks\nO open coven://overview or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nP saves a page including its source snapshot. Z then type forget to remove it.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
         let items: &[(char, &str)] = match tab {
+            Tab::Changes if self.live_tab() => &[
+                ('n', "N File"),
+                ('p', "P Prev"),
+                ('[', "[ Hunk"),
+                (']', "] Hunk"),
+                ('d', "D Decision"),
+                ('r', "R Refresh"),
+                ('7', "7 Sessions"),
+            ],
+            _ if self.live_tab() => &[
+                ('1', "1 Overview"),
+                ('2', "2 Changes"),
+                ('3', "3 Activity"),
+                ('4', "4 Evidence"),
+                ('r', "R Refresh"),
+                ('7', "7 Sessions"),
+            ],
+            Tab::GitHub if self.project_view.library_index.is_some() => {
+                &[('b', "B Close"), ('o', "O Open")]
+            }
+            Tab::GitHub if self.github.failed() => &[
+                ('t', "T Retry"),
+                ('w', "W Browser"),
+                ('o', "O Open"),
+                ('[', "[ Back"),
+            ],
+            Tab::GitHub if self.github.current().is_none() => &[
+                ('o', "O Open"),
+                ('b', "B Library"),
+                ('7', "7 Sessions"),
+                ('l', "L Pages"),
+                ('.', "· Go to"),
+                ('w', "W Browser"),
+                ('?', "? Help"),
+            ],
+            Tab::GitHub if self.github.directory() => &[
+                ('x', "X Create"),
+                ('o', "O Repo"),
+                ('/', "/ Filter"),
+                ('r', "R README"),
+                ('v', "V Branch"),
+                ('p', "P Save"),
+                ('b', "B Library"),
+                ('w', "W Web"),
+                ('f', "F Find"),
+                ('?', "? Help"),
+            ],
+            Tab::GitHub => &[
+                ('x', "X Create"),
+                ('f', "F Find"),
+                if self.github.numbered() {
+                    (':', ": Line")
+                } else {
+                    ('[', "[ Back")
+                },
+                ('p', "P Save"),
+                ('b', "B Library"),
+                ('w', "W Web"),
+                ('o', "O Open"),
+                ('v', "V Branch"),
+                ('?', "? Help"),
+            ],
             Tab::Docs => &[
                 ('d', "D Coven"),
                 ('o', "O Open"),
@@ -165,14 +301,45 @@ impl Browser {
                 ('[', "[ Back"),
                 (']', "] Next"),
             ],
+            Tab::Page if self.shelf.cursor.is_some() => &[
+                ('l', "L Close"),
+                ('g', "G New"),
+                ('i', "I Reply"),
+                ('?', "? Help"),
+            ],
+            Tab::Page
+                if self
+                    .state
+                    .generated
+                    .as_ref()
+                    .is_some_and(|d| d.origin.is_some()) =>
+            {
+                &[
+                    ('s', "S Review"),
+                    ('p', "P Save"),
+                    ('l', "L Pages"),
+                    ('g', "G New"),
+                ]
+            }
+            Tab::Page if self.source().is_some() => &[
+                ('p', "P Save"),
+                ('l', "L Pages"),
+                ('s', "S Source"),
+                ('x', "X Excerpt"),
+                ('e', "E Revise"),
+                ('u', "U Undo"),
+                ('g', "G New"),
+            ],
             Tab::Page => &[
-                ('i', "I Chat list"),
+                ('l', "L Pages"),
+                ('p', "P Save"),
+                ('i', "I Reply"),
                 ('g', "G Generate"),
                 ('e', "E Revise"),
                 ('u', "U Undo"),
                 ('?', "Help"),
             ],
-            Tab::Sessions => &[('r', "R Refresh"), ('g', "G New page"), ('o', "O Open")],
+            Tab::Sessions => &[('r', "R Refresh"), ('9', "9 Sample"), ('?', "? Help")],
             _ => &[
                 ('f', "F Blockers"),
                 ('c', "C Compare"),
@@ -200,12 +367,28 @@ impl Browser {
         } else {
             let tip = if self.job.is_some() {
                 " Generating locally…  Esc cancel"
+            } else if self.panel.busy() {
+                " Reading session…  Esc cancel"
+            } else if self.github.reader().busy() {
+                " Reading GitHub…  Esc cancel"
             } else if self.reader.busy() {
                 " Reading document…  Esc cancel"
             } else {
                 ""
             };
-            if tip.is_empty() && tab == Tab::Docs {
+            if tip.is_empty() && tab == Tab::GitHub {
+                let label = if self.project_view.library_index.is_some() {
+                    " Enter opens · Delete removes · Esc closes".to_string()
+                } else {
+                    format!(" ↗ {}", self.project_url())
+                };
+                line(
+                    f,
+                    prompt,
+                    project::short(&label, prompt.width as usize),
+                    ink(ACCENT),
+                );
+            } else if tip.is_empty() && tab == Tab::Docs {
                 let text = self
                     .reader
                     .items()
@@ -231,6 +414,40 @@ impl Browser {
                         |url| format!(" ↗ {url}"),
                     );
                 line(f, prompt, text, ink(ACCENT).bg(color(SURFACE)));
+            } else if tip.is_empty() && tab == Tab::Page {
+                if self.shelf.cursor.is_some() || self.state.generated.is_none() {
+                    line(
+                        f,
+                        prompt,
+                        " Enter Open   ·   ↑↓ Select   ·   ? Help",
+                        ink(ACCENT),
+                    );
+                } else {
+                    self.buttons(
+                        f,
+                        prompt,
+                        &[
+                            ('m', "M Rename"),
+                            ('z', "Z Forget"),
+                            ('[', "[ Prev"),
+                            (']', "] Next"),
+                            ('u', "U Undo"),
+                            ('?', "? Help"),
+                        ],
+                        None,
+                    );
+                }
+            } else if tip.is_empty() && (self.live_tab() || tab == Tab::Sessions) {
+                line(
+                    f,
+                    prompt,
+                    if tab == Tab::Sessions {
+                        " Enter Inspect   ·   F3 Current   ·   Esc Chat"
+                    } else {
+                        " T Follow-up  ·  I Reply  ·  F3 Current  ·  7 Sessions  ·  ? Help"
+                    },
+                    ink(ACCENT),
+                );
             } else if tip.is_empty() {
                 let items: &[(char, &str)] = if w < 68 {
                     &[('g', "G Generate"), ('/', "/ Filter"), ('?', "? Help")]
@@ -250,18 +467,28 @@ impl Browser {
         }
         let hint = if !self.notice.is_empty() {
             &self.notice
+        } else if tab == Tab::GitHub && self.anchor.is_some() {
+            " Range active · X review selection · A clear"
+        } else if self.focus_detail {
+            " ↑↓ Scroll   Esc Collapse   . Menu"
         } else if active {
-            " Session active · Ctrl+C Stop · F2 chat"
+            " Active chat · Ctrl+C stops chat · F2 return"
+        } else if tab == Tab::GitHub {
+            if w < 64 {
+                " ↑↓ Move  ⌫ Up  . Menu  Esc Chat"
+            } else {
+                " ↑↓ Move   Enter Open   ⌫ Parent   [ ] History   ← Files   Esc Chat   . Menu   ? Help"
+            }
         } else if tab == Tab::Docs {
             if w < 64 {
                 " ↑↓ Read  Enter Follow  Esc Chat"
             } else {
-                " ↑↓ Read   Enter Follow   [ ] History   Home/End   Esc Chat   ? Help"
+                " ↑↓ Read   Enter Follow   [ ] History   Home/End   Esc Chat   . Menu   ? Help"
             }
         } else if w < 64 {
             " ↑↓ Enter · <> More · Esc chat"
         } else {
-            " ↑↓ Select  Enter Open  ← → Back/Next  < > Scroll  Esc Chat  Ctrl+D Exit"
+            " ↑↓ Select  Enter Open  ← → History  < > Scroll  . Menu  Esc Chat  Ctrl+D Exit"
         };
         line(f, status, hint, ink(DIM));
     }
@@ -283,13 +510,47 @@ impl Browser {
             );
         }
     }
+    fn session_content(&mut self, f: &mut Frame, area: Rect) {
+        let area = area.inner(Margin::new(area.width.saturating_sub(174) / 2, 0));
+        let Some(data) = self.panel.data.as_ref() else {
+            line(f, row(area, 0), self.tab().name(), strong());
+            let msg = if self.panel.busy() {
+                "Reading session records…"
+            } else {
+                self.panel
+                    .error
+                    .unwrap_or("7 Sessions · F3 current · R retry")
+            };
+            line(f, row(area, 2), msg, ink(DIM));
+            return;
+        };
+        line(
+            f,
+            row(area, 0),
+            &data.title,
+            ink(TEXT).add_modifier(Modifier::BOLD),
+        );
+        let section = self.tab().name();
+        let offset = if area.height >= 12 {
+            line(f, row(area, 1), &data.summary, ink(ACCENT));
+            if area.height >= 20 {
+                3
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+        let body = Rect::new(area.x, area.y + offset, area.width, area.height - offset);
+        self.components(f, body, section);
+    }
     fn content(&mut self, f: &mut Frame, body: Rect) {
         let tab = self.tab();
         let i = self.state.pos.index;
         let title = match tab {
-            Tab::Release => "Release review".into(),
-            Tab::Compare => "Platform comparison".into(),
-            Tab::Tasks => format!(
+            Tab::Overview => "Release review".into(),
+            Tab::Changes => "Platform comparison".into(),
+            Tab::Activity => format!(
                 "Follow-up checklist   {}/{} done",
                 self.state
                     .tasks
@@ -298,7 +559,7 @@ impl Browser {
                     .count(),
                 self.state.tasks.len()
             ),
-            Tab::Source => "Source logs · Enter adds a task".into(),
+            Tab::Evidence => "Source logs · Enter adds a task".into(),
             Tab::Page => self
                 .state
                 .generated
@@ -306,7 +567,7 @@ impl Browser {
                 .map_or_else(|| "Create a page".into(), |d| d.page.title.clone()),
             Tab::Docs => "Document reader".into(),
             Tab::Sessions => format!("Daemon sessions · {} shown", self.sessions.len()),
-            Tab::Help => return,
+            Tab::GitHub | Tab::Help => return,
         };
         line(
             f,
@@ -315,7 +576,19 @@ impl Browser {
             ink(TEXT).add_modifier(Modifier::BOLD),
         );
         let mut offset = if body.height >= 22 { 2 } else { 1 };
-        if tab == Tab::Release && self.state.chart && body.height >= 12 {
+        if let Some(source) = self.source().filter(|_| tab == Tab::Page) {
+            let path = source.excerpt.url.trim_start_matches("https://github.com/");
+            let r = row(body, 1);
+            line(
+                f,
+                r,
+                format!(" ↗ {}", project::short(path, body.width as usize - 4)),
+                ink(ACCENT),
+            );
+            self.hits.push((r, Hit::Key(K::Char('s'))));
+            offset = if body.height >= 16 { 3 } else { 2 };
+        }
+        if tab == Tab::Overview && self.state.chart && body.height >= 12 {
             let h = if body.height >= 20 { 6 } else { 3 };
             let r = Rect::new(body.x, body.y + offset, body.width, h);
             let [left, right] = Layout::horizontal([
@@ -362,7 +635,7 @@ impl Browser {
                 plot,
             );
             offset += h + u16::from(body.height >= 20);
-        } else if tab == Tab::Compare {
+        } else if tab == Tab::Changes {
             for os in ["macOS", "Linux", "Windows"] {
                 let count = CHECKS.iter().filter(|c| c.os == os).count();
                 let pass = CHECKS.iter().filter(|c| c.os == os && c.passed).count();
@@ -383,7 +656,7 @@ impl Browser {
         let ids = self.ids();
         let focus = i;
         let subtitle = match tab {
-            Tab::Release | Tab::Compare => format!(
+            Tab::Overview | Tab::Changes => format!(
                 "{} check{} · {} · {}",
                 ids.len(),
                 if ids.len() == 1 { "" } else { "s" },
@@ -394,20 +667,41 @@ impl Browser {
                     None => "All",
                 }
             ),
-            Tab::Tasks => "Space toggles · sample results stay unchanged".into(),
+            Tab::Activity => "Space toggles · sample results stay unchanged".into(),
             Tab::Docs => "Enter follows links · [ ] history".into(),
+            Tab::Page
+                if self
+                    .state
+                    .generated
+                    .as_ref()
+                    .is_some_and(|d| d.origin.is_some()) =>
+            {
+                "S Review · local notes only".into()
+            }
+            Tab::Page if self.source().is_some() => {
+                let source = self.source().unwrap();
+                format!(
+                    "S Source · {} · {}",
+                    source.purpose.label(),
+                    source.excerpt.label
+                )
+            }
             Tab::Page => "Unverified · Space toggles tasks".into(),
             _ => "↑↓ Select · < > Scroll details".into(),
         };
         let rest = Rect::new(body.x, body.y + offset, body.width, body.height - offset);
         if ids.is_empty() {
             let info = match tab {
-                Tab::Page => "Press I to import a Markdown list from chat, or G to generate locally.\n\nTry: Build a packing checklist for a weekend in Kyoto.\n\nThe optional local model can combine notes, checkboxes and percentage bars. E revises the result.",
+                Tab::Page => "L opens project pages. I imports a completed reply. G generates locally.\n\nTry: Build a packing checklist for a weekend in Kyoto.\n\nThe optional local model can combine notes, checkboxes and percentage bars. E revises the result.",
                 Tab::Sessions => "No session records. R refreshes the snapshot.\nEsc returns to chat.",
                 Tab::Docs => "D opens https://docs.opencoven.ai/docs\nEnter opens https://ratatui.rs/\nO opens an approved public document, e.g. https://docs.rs/ratatui/\n\nText and links only. Documents stay out of prompts.",
                 _ => "No matching checks. Press A to show all."
             };
             self.text(f, rest, info);
+            return;
+        }
+        if matches!(tab, Tab::Page | Tab::Sessions) {
+            self.components(f, rest, &subtitle);
             return;
         }
         let (list, info) = if body.width >= 98 {
@@ -438,28 +732,7 @@ impl Browser {
         for (j, &id) in ids.iter().skip(top).take(room).enumerate() {
             let target = row(list, (j * stride) as u16 + 1);
             let (label, tint) = match tab {
-                Tab::Page => {
-                    let d = self.state.generated.as_ref().unwrap();
-                    let r = &d.page.rows[id];
-                    let prefix = match r.kind {
-                        Kind::Task => {
-                            if d.checked[id] {
-                                "[x]".into()
-                            } else {
-                                "[ ]".into()
-                            }
-                        }
-                        Kind::Note => " • ".into(),
-                        Kind::Percent(n) => format!(
-                            "{n:>3}% {}{}",
-                            "█".repeat(n as usize / 10),
-                            "░".repeat(10 - n as usize / 10)
-                        ),
-                    };
-                    (format!("{prefix}  {}", r.label), TEXT)
-                }
-                Tab::Sessions => (self.sessions[id].label.clone(), TEXT),
-                Tab::Tasks => (
+                Tab::Activity => (
                     format!(
                         "[{}] {} · {}",
                         if self.state.checked[id] { "x" } else { " " },
@@ -497,12 +770,7 @@ impl Browser {
             self.hits.push((target, Hit::Row(id)));
         }
         let text = match tab {
-            Tab::Page => {
-                let r = &self.state.generated.as_ref().unwrap().page.rows[i];
-                format!("{}\n{}", r.label, r.detail)
-            }
-            Tab::Sessions => self.sessions[i].detail.clone(),
-            Tab::Tasks => CHECKS[i].task.to_owned(),
+            Tab::Activity => CHECKS[i].task.to_owned(),
             _ => {
                 let c = &CHECKS[i];
                 format!(

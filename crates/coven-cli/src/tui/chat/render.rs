@@ -1114,6 +1114,10 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                 ("/exit, /quit, /q", "Exit Coven chat"),
                 ("/export", "Save conversation to ~/.coven/exports/"),
                 ("/browser, F2", "Open the terminal browser"),
+                (
+                    "/browser review, F3",
+                    "Inspect this session and its changes",
+                ),
                 ("/palette", "Toggle this command palette"),
             ],
         ),

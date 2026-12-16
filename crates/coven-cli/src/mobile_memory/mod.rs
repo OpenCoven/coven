@@ -36,7 +36,9 @@ use std::{
 
 pub use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
 use url::Url;
 use uuid::Uuid;
 
@@ -801,3 +803,5 @@ mod connection_probe_tests {
         assert!(relay_connection_for_doctor(missing.path()).is_none());
     }
 }
+#[cfg(test)]
+mod test_io;

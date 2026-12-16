@@ -198,6 +198,7 @@ fn execution_response(response: ApiResponse) -> Result<ApiResponse, ResolutionEr
         "maintenance_locked" => "Session launch is blocked by maintenance.",
         "maintenance_state_invalid" => "Session maintenance state is invalid.",
         "maintenance_gate_unavailable" => "Session maintenance admission is unavailable.",
+        "project_root_reserved" => "Project root is held by a dispatched session.",
         "input_too_large" => "Input payload exceeds the daemon event writer capacity.",
         "event_preflight_failed" => "Input event capacity could not be checked.",
         "launch_failed"
@@ -252,6 +253,23 @@ fn execution_response(response: ApiResponse) -> Result<ApiResponse, ResolutionEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_held_by_a_dispatch_stays_a_conflict_without_naming_the_holder() -> anyhow::Result<()>
+    {
+        let response = crate::api::json_response(
+            409,
+            &json!({"error":{"code":"project_root_reserved","message":"hidden-sentinel-path",
+            "details":{"sessionId":"hidden-sentinel-session","requestId":"hidden-sentinel-request"}}}),
+        )?;
+        let normalized = execution_response(response)?;
+        assert_eq!(normalized.status, 409);
+        let body: Value = serde_json::from_str(&normalized.body)?;
+        assert_eq!(body["error"]["code"], "project_root_reserved");
+        assert_eq!(body["error"]["details"], Value::Null);
+        assert!(!normalized.body.contains("hidden-sentinel"));
+        Ok(())
+    }
 
     #[test]
     fn existing_admission_classes_survive_without_hidden_details_or_error_chains(

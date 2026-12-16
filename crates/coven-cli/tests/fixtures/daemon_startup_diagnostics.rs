@@ -83,6 +83,9 @@ fn startup_observation(line: &str) -> Option<String> {
             return None;
         }
         return match (fields.next()?, fields.next()) {
+            ("code=psyche-schema-unsupported", None) => {
+                Some("startup_failure code=psyche-schema-unsupported".to_owned())
+            }
             ("code=mobile-configuration", None) => {
                 Some("startup_failure code=mobile-configuration".to_owned())
             }

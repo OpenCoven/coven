@@ -15,12 +15,13 @@ fn draw(b: &mut Browser, w: u16, h: u16) -> String {
 #[test]
 fn sample_history_filters_and_undo_keep_evidence_separate() {
     let mut b = Browser::default();
+    b.key(K::Char('9'));
     b.key(K::Char('/'));
     b.event(Event::Paste("Show Linux blockers".into()));
     b.key(K::Enter);
     assert_eq!(b.ids(), [1]);
     b.key(K::Enter);
-    assert_eq!(b.tab(), Tab::Source);
+    assert_eq!(b.tab(), Tab::Evidence);
     b.key(K::Left);
     assert_eq!(b.ids(), [1]);
     b.key(K::Right);
@@ -46,6 +47,7 @@ fn cancelled_and_failed_generations_leave_the_last_page_intact() {
     tx.send(Ok(Page {
         title: "Packing".into(),
         rows: vec![Row {
+            id: "tent".into(),
             label: "Tent".into(),
             detail: "Bring poles".into(),
             kind: Kind::Task,
@@ -71,6 +73,7 @@ fn cancelled_and_failed_generations_leave_the_last_page_intact() {
 fn all_pages_survive_resize_and_empty_lists() {
     let mut b = Browser::default();
     for (tab, _) in TABS {
+        b.state.pos.sample = true;
         b.go(tab);
         for (w, h) in [
             (12, 6),
@@ -86,7 +89,7 @@ fn all_pages_survive_resize_and_empty_lists() {
             if w >= 32 {
                 assert!(text.contains("coven://"))
             }
-            if tab == Tab::Release && w >= 80 {
+            if tab == Tab::Overview && w >= 80 {
                 assert!(text.contains("SAMPLE"));
                 assert!(text.contains("Session recovery"));
                 assert!(text.contains("6 / 8 passed"));
@@ -101,7 +104,7 @@ fn sessions_and_reader_fail_closed() {
     let mut b = Browser::default();
     b.submit(Mode::Address, "http://127.0.0.1/");
     assert!(!b.busy());
-    assert_eq!(b.tab(), Tab::Release);
+    assert_eq!(b.tab(), Tab::GitHub);
     b.go(Tab::Sessions);
     b.load_sessions(None);
     assert!(b.sessions.is_empty());
@@ -143,9 +146,9 @@ fn mouse_tab_and_keyboard_selection_agree() {
         row: rect.y,
         modifiers: crossterm::event::KeyModifiers::NONE,
     }));
-    assert_eq!(b.tab(), Tab::Compare);
+    assert_eq!(b.tab(), Tab::Changes);
     b.key(K::BackTab);
-    assert_eq!(b.tab(), Tab::Release);
+    assert_eq!(b.tab(), Tab::Overview);
 }
 
 #[test]
@@ -161,4 +164,247 @@ fn browser_paints_the_canvas_and_chrome_using_theme_tokens() {
     assert!(buffer[(11, 0)]
         .modifier
         .contains(ratatui::style::Modifier::UNDERLINED));
+}
+
+#[test]
+fn github_picker_is_idle_until_explicit_open() {
+    let mut b = Browser::default();
+    assert_eq!(b.tab(), Tab::GitHub);
+    assert!(draw(&mut b, 80, 24).contains("Organization/Repo"));
+    b.key(K::Down);
+    assert_eq!(b.project_url(), "https://github.com/zed-industries/gpui");
+    b.key(K::End);
+    b.key(K::Home);
+    assert_eq!(b.project_url(), "https://github.com/OpenCoven/coven");
+    b.key(K::Char('O'));
+    b.event(Event::Paste("a/b/../../".into()));
+    b.key(K::Enter);
+    assert!(b.notice.contains("Organization/Repo"));
+    assert!(!b.busy());
+    b.key(K::Char('6'));
+    assert_eq!(b.tab(), Tab::Docs);
+    b.key(K::Char('0'));
+    assert_eq!(b.tab(), Tab::GitHub);
+    assert!(!b.busy());
+}
+
+#[test]
+fn library_and_picker_survive_narrow_terminals_without_io() {
+    let mut b = Browser::default();
+    for (w, h) in [(32, 12), (80, 24), (110, 29), (228, 70)] {
+        b.key(K::Char('b'));
+        assert!(draw(&mut b, w, h).contains("GitHub library"));
+        b.key(K::Enter);
+        assert!(!b.busy());
+        b.key(K::Esc);
+        assert!(draw(&mut b, w, h).contains("GitHub projects"));
+    }
+    b.key(K::Char('x'));
+    assert!(b.review.is_none());
+    assert!(!b.busy());
+}
+
+#[test]
+#[ignore = "reads a public GitHub file over HTTPS and measures local rendering"]
+fn live_github_navigation_and_review() {
+    use std::time::{Duration, Instant};
+    let mut b = Browser::default();
+    b.project_input("https://github.com/OpenCoven/coven/blob/main/crates/coven-cli/Cargo.toml#L2");
+    let started = Instant::now();
+    while b.busy() && started.elapsed() < Duration::from_secs(40) {
+        if !b.poll() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(b.github.numbered(), "{}", b.notice);
+    assert_eq!(b.github.reader().index(), 1);
+    assert!(b.project_url().ends_with("Cargo.toml#L2"));
+    b.key(K::Char('a'));
+    b.key(K::Down);
+    b.key(K::Char('x'));
+    assert_eq!(b.review.as_ref().unwrap().excerpt.label, "Lines 2–3");
+    b.key(K::Char('2'));
+    b.key(K::Enter);
+    assert!(b.job.is_none());
+    for (w, h) in [(32, 12), (54, 18), (80, 24), (140, 40), (228, 70)] {
+        let screen = draw(&mut b, w, h);
+        assert!(screen.contains("C Plan") || screen.contains("C Offline plan"));
+        if cfg!(feature = "local-layout") {
+            assert!(screen.contains("Y Send"));
+        }
+    }
+    let reviewed = b.review.clone();
+    b.key(K::Esc);
+    assert!(b.review.is_none() && !b.busy());
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| b.render(f, false)).unwrap();
+    let start = Instant::now();
+    for i in 0..200 {
+        b.key(if i % 80 < 40 { K::Down } else { K::Up });
+        term.draw(|f| b.render(f, false)).unwrap();
+    }
+    println!(
+        "200 local key events + 140x40 frames in {:?}",
+        start.elapsed()
+    );
+    assert!(!b.busy());
+
+    // Simulate a successful reply without submitting anything to a model.
+    b.pending_source = reviewed;
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.job = Some(rx);
+    tx.send(coven_workspace::page::from_reply("- one\n- two"))
+        .unwrap();
+    assert!(b.poll());
+    assert!(b.source().is_some());
+    b.key(K::Char('o'));
+    for ch in "example/sources".chars() {
+        b.key(K::Char(ch));
+    }
+    assert_eq!(b.input, "example/sources");
+    assert!(b.review.is_none() && !b.busy());
+    b.key(K::Esc);
+    b.key(K::Char('x'));
+    assert!(b.review.is_some());
+    b.key(K::Char('s'));
+    assert!(b.poll());
+    assert!(b.project_url().ends_with("Cargo.toml#L2"));
+}
+
+#[test]
+fn component_links_disclosures_and_atomic_import() {
+    let mut b = Browser::default();
+    let page = serde_json::json!({"version":1,"page":{"title":"Guide","rows":[
+        {"id":"jump","label":"Read details","detail":"section","kind":"link"},
+        {"id":"rust","label":"lib.rs","detail":"let s = 4;","kind":"code"},
+        {"id":"section","label":"Design","detail":"Scoped text","kind":"group"},
+        {"id":"table","label":"Files","detail":"Name|State\n例|Open","kind":"table"}
+    ]}});
+    b.import_reply(Some(&page.to_string()));
+    b.key(K::Enter);
+    assert_eq!(b.state.pos.index, 2);
+    assert!(draw(&mut b, 110, 32).contains("Enter to expand"));
+    b.key(K::Enter);
+    b.import_reply(Some("{\"version\":99}"));
+    assert!(draw(&mut b, 110, 32).contains("Scoped text"));
+    b.key(K::Down);
+    for (w, h) in [(32, 12), (60, 18), (88, 24), (160, 36)] {
+        assert!(draw(&mut b, w, h).contains("例"));
+    }
+    b.key(K::Left);
+    assert_eq!(b.state.pos.index, 0);
+}
+
+#[test]
+fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
+    let mut b = Browser::default();
+    let row = |label: &str, kind| Row {
+        id: label.into(),
+        kind,
+        label: label.into(),
+        detail: "@@ section one\n+abc\n@@ section two\n-def".into(),
+    };
+    b.panel.data = Some(session::Review {
+        title: "Live".into(),
+        summary: "codex".into(),
+        pages: [
+            vec![row("changes", Kind::Tree)],
+            vec![
+                row("first", Kind::Diff),
+                row("Decision", Kind::Card),
+                row("second", Kind::Diff),
+            ],
+            vec![],
+            vec![],
+        ],
+        target: None,
+        completed: None,
+    });
+    b.go(Tab::Overview);
+    b.key(K::Enter);
+    assert_eq!(b.tab(), Tab::Changes);
+    for (w, h) in [(32, 12), (54, 16), (80, 24), (120, 30), (220, 54)] {
+        assert!(!draw(&mut b, w, h).contains("SAMPLE"));
+    }
+    b.key(K::Char(']'));
+    let first = draw(&mut b, 96, 24);
+    assert!(first.contains("+abc") && !first.contains("-def"));
+    b.key(K::Char(']'));
+    let second = draw(&mut b, 96, 24);
+    assert!(!second.contains("+abc") && second.contains("-def"));
+    b.key(K::Char('n'));
+    assert_eq!((b.state.pos.index, b.hunk), (2, 0));
+    b.key(K::Char('p'));
+    assert_eq!(b.state.pos.index, 0);
+    b.key(K::Left);
+    assert_eq!(b.tab(), Tab::Overview);
+    b.key(K::Char('t'));
+    assert_eq!(b.tab(), Tab::Overview);
+    assert!(b.job.is_none() && b.mode.is_none());
+}
+
+#[test]
+fn menu_routes_and_snapshot_caches_are_scoped_to_visible_content() {
+    let mut b = Browser::default();
+    b.key(K::Char('.'));
+    for (w, h) in [(32, 12), (80, 20), (150, 44)] {
+        assert!(draw(&mut b, w, h).contains("Go to"));
+    }
+    b.key(K::Down);
+    b.key(K::Enter);
+    assert_eq!(b.tab(), Tab::Overview);
+    assert!(!b.busy());
+    b.import_reply(Some("- Entry: Original"));
+    assert!(draw(&mut b, 96, 24).contains("Original"));
+    b.state.generated.as_mut().unwrap().page.rows[0].detail = "Updated".into();
+    let changed = draw(&mut b, 96, 24);
+    assert!(changed.contains("Updated") && !changed.contains("Original"));
+    b.key(K::Char('.'));
+    b.key(K::Char('l'));
+    assert!(draw(&mut b, 60, 18).contains("Draft"));
+    b.key(K::Esc);
+    assert!(draw(&mut b, 96, 24).contains("Updated"));
+}
+
+#[test]
+#[ignore = "manual component latency measurement"]
+fn measure_review_paint() {
+    use std::time::Instant;
+    let mut b = Browser::default();
+    let page = Page {
+        title: "Timing".into(),
+        rows: (0..8)
+            .map(|i| Row {
+                id: i.to_string(),
+                kind: Kind::Diff,
+                label: format!("src/part-{i}.rs"),
+                detail: (0..16)
+                    .map(|j| format!("@@ -{j},1 +{j},1 @@\n-old {i}\n+new {i}\n"))
+                    .collect(),
+            })
+            .collect(),
+    };
+    b.accept(Document::new(page), false, "");
+    for (width, height) in [(40, 14), (80, 24), (140, 40), (228, 70)] {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| b.render(f, false)).unwrap();
+        let mut timings = vec![];
+        for i in 0..200 {
+            let start = Instant::now();
+            b.key(match i % 16 {
+                0..7 => K::Down,
+                7 => K::Char(']'),
+                8..15 => K::Up,
+                _ => K::Char(']'),
+            });
+            term.draw(|f| b.render(f, false)).unwrap();
+            timings.push(start.elapsed());
+        }
+        timings.sort();
+        println!(
+            "{width}x{height} 200 navigation + draw p50 {:?} p95 {:?} max {:?}",
+            timings[99], timings[189], timings[199]
+        );
+        assert!(!b.busy());
+    }
 }

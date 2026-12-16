@@ -9,6 +9,14 @@ unchanged against Coven CLI. Coven additionally emits the `output` event
 type (below) for harnesses without a native stream-json protocol; consumers
 should ignore event types they don't recognize.
 
+## Reply retention
+
+For a single native stream query, pass `--retain-final-reply` alongside `--stream-json` only with the user's consent for that chat. Each invocation defaults to off, including resumes. Detached launches and streamed input cannot request retention. This option leaves stdout and existing terminal records unchanged.
+
+After a successful run with a matching success result, Coven can record one `output` event containing only a reconstructed assistant text frame. The candidate must contain one text block of at most 64 KiB and meet the same bound after privacy redaction. Missing or ambiguous results, mixed content, tool output, reasoning, earlier drafts and failed runs produce no retained reply. The output follows the session's existing event retention rules. Turning off future collection does not delete previous events or backfill old replies.
+
+A redaction can make the stored text differ from the displayed text. Clients must leave that quotation unverified. Retention grants no additional access, continuation eligibility or evidence of tool execution.
+
 ## Event types
 
 ### `system` - emitted once at startup
@@ -49,6 +57,19 @@ contain ANSI escape sequences, carriage returns, and partial lines, and
 chunk boundaries follow PTY reads rather than line breaks. Consumers that
 want clean text should concatenate the `text` fields in order and strip
 escapes. Never emitted on the native stream pass-through path.
+
+### `coven_call` - emitted once when the run records a Coven Call
+
+```json
+{"type":"coven_call","call_id":"...","session_id":"...","caller_familiar_id":"cody","callee_familiar_id":"sage","parent_session_id":null}
+```
+
+Emitted only for `coven run --caller-familiar`, exactly once, after the
+session is live and before any harness output. `call_id` identifies the call
+in the Coven Calls ledger (`coven calls <call_id>`,
+`GET /api/v1/coven-calls/<call_id>`), which Coven closes when the run ends.
+`session_id` is this run. `parent_session_id` is the `--parent-session` value,
+or `null`.
 
 ### `result` - emitted once at end
 
@@ -132,5 +153,6 @@ This is a stable interface as of 2026-05. Additions are additive (new event
 types, new optional fields). Removals or breaking changes to existing event
 shapes require a major version bump of the CLI.
 
-The `output` event type was added 2026-07 as an additive change under this
-policy; consumers must ignore event types they don't recognize.
+The `output` event type was added 2026-07 and the `coven_call` event type
+2026-12 as additive changes under this policy; consumers must ignore event
+types they don't recognize.

@@ -1254,6 +1254,9 @@ fn dispatch_via_local_pty(
         None,
         false,
         None,
+        // caller familiar, parent session: a shell launch records no call.
+        None,
+        None,
         // model: the cast/shell path does not select a model.
         None,
         false,
@@ -1266,6 +1269,7 @@ fn dispatch_via_local_pty(
         Vec::new(),
         false,
         false,
+        false, // Reply retention requires an explicit one-shot opt-in.
         None,
         None,
         None,
@@ -2003,6 +2007,9 @@ fn run_guided_harness_session() -> Result<()> {
         None,
         false,
         None,
+        // caller familiar, parent session: a shell launch records no call.
+        None,
+        None,
         // model: the cast/shell path does not select a model.
         None,
         false,
@@ -2015,6 +2022,7 @@ fn run_guided_harness_session() -> Result<()> {
         Vec::new(),
         false,
         false,
+        false, // Reply retention requires an explicit one-shot opt-in.
         None,
         None,
         None,

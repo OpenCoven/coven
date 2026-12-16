@@ -141,7 +141,7 @@ mio = { version = "1.2", features = ["net", "os-poll"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["event", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2"

@@ -968,6 +968,7 @@ struct PostExitTestGate {
 impl PostExitTestGate {
     const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
+    #[cfg(unix)]
     fn new(readers: usize) -> Arc<Self> {
         Arc::new(Self {
             readers,
@@ -4127,6 +4128,7 @@ impl NativeStreamExit {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_harness_with_chat_policy<W: Write>(
     command: &HarnessCommand,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
@@ -4135,6 +4137,7 @@ pub(crate) fn stream_harness_with_chat_policy<W: Write>(
     ledger_session_id: &str,
     privacy: &crate::privacy::PrivacyConfig,
     out: &mut W,
+    final_reply: Option<&mut crate::final_reply::FinalReply>,
 ) -> Result<NativeStreamExit> {
     stream_harness_with_program_and_env_and_privacy(
         &command.program,
@@ -4147,6 +4150,7 @@ pub(crate) fn stream_harness_with_chat_policy<W: Write>(
         privacy,
         out,
         policy,
+        final_reply,
     )
 }
 
@@ -4418,6 +4422,7 @@ fn normalize_native_stream_line<W: Write>(
     privacy: &crate::privacy::PrivacyConfig,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
     workspace_admitted: &mut bool,
+    final_reply: Option<&mut crate::final_reply::FinalReply>,
 ) -> Result<bool> {
     if line.trim().is_empty() {
         return Ok(false);
@@ -4477,6 +4482,9 @@ fn normalize_native_stream_line<W: Write>(
         "session_id".to_string(),
         serde_json::Value::String(ledger_session_id.to_string()),
     );
+    if let Some(capture) = final_reply {
+        capture.observe(&frame, privacy);
+    }
     serde_json::to_writer(&mut *out, &frame)
         .with_context(|| format!("forwarding {harness_id} stdout"))?;
     writeln!(out).with_context(|| format!("forwarding {harness_id} stdout"))?;
@@ -4485,7 +4493,7 @@ fn normalize_native_stream_line<W: Write>(
     Ok(budget_completed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn stream_harness_with_program<W: Write>(
     program: &str,
     cwd: &Path,
@@ -4508,7 +4516,7 @@ fn stream_harness_with_program<W: Write>(
     .map(|exit| exit.exit_code)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_program_and_env<W: Write>(
     program: &str,
@@ -4531,6 +4539,7 @@ fn stream_harness_with_program_and_env<W: Write>(
         &crate::privacy::PrivacyConfig::default(),
         out,
         None,
+        None,
     )
 }
 
@@ -4546,6 +4555,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     privacy: &crate::privacy::PrivacyConfig,
     out: &mut W,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
+    mut final_reply: Option<&mut crate::final_reply::FinalReply>,
 ) -> Result<NativeStreamExit> {
     let mut command = std::process::Command::new(program);
     command
@@ -4764,6 +4774,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
                             privacy,
                             policy,
                             &mut workspace_admitted,
+                            final_reply.as_deref_mut(),
                         )? {
                             completed_budget_queries += 1;
                         }
@@ -4842,7 +4853,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_claude_args<W: Write>(
     program: &str,
@@ -4869,7 +4880,7 @@ fn stream_harness_with_claude_args<W: Write>(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 fn stream_harness_with_claude_args_and_permission_bypass<W: Write>(
     program: &str,
@@ -5749,6 +5760,9 @@ fn spawn_detached_with_observer_and_timeout(
     let mut child = slave
         .spawn_command(command.to_command_builder())
         .with_context(|| format!("failed to spawn harness `{}`", command.program()))?;
+    // Darwin can discard unread output on the last slave close before
+    // the reader is scheduled. Keep our endpoint in the concurrent waiter.
+    #[cfg(not(target_os = "macos"))]
     drop(slave);
 
     let mut reader = master
@@ -5758,7 +5772,6 @@ fn spawn_detached_with_observer_and_timeout(
     let shared_writer = spawn_shared_pty_writer(writer);
     let input: Box<dyn Write + Send> = Box::new(shared_writer.clone());
     let killer = shared_pty_killer(child.as_ref());
-    let timeout_killer = killer.clone_killer();
     let process_id = child.process_id();
 
     // 0 = waiting for meaningful output, 1 = output or exit observed,
@@ -5771,12 +5784,17 @@ fn spawn_detached_with_observer_and_timeout(
     });
     let on_output = Arc::new(Mutex::new(on_output));
 
-    if let Some(startup_timeout) = startup_timeout {
+    // A sleeping watchdog retained the job, process and observer for the
+    // full timeout even when the harness exited immediately. Wake it on
+    // either startup signal. The atomic transition still decides the race.
+    let timer = startup_timeout.map(|startup_timeout| {
+        let (wake, cancel) = mpsc::channel();
+        let timeout_killer = killer.clone_killer();
         let timeout_state = Arc::clone(&startup_state);
         let timeout_output = Arc::clone(&on_output);
-        thread::spawn(move || {
-            thread::sleep(startup_timeout);
-            if timeout_state
+        let watchdog = thread::spawn(move || {
+            if matches!(cancel.recv_timeout(startup_timeout), Err(RecvTimeoutError::Timeout))
+                && timeout_state
                 .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
@@ -5793,7 +5811,9 @@ fn spawn_detached_with_observer_and_timeout(
                 let _ = timeout_killer.kill();
             }
         });
-    }
+        (wake, watchdog)
+    });
+    let output_wake = timer.as_ref().map(|(wake, _)| wake.clone());
 
     let (child_exit_tx, child_exit_rx) = mpsc::channel();
     let child_exit_state = Arc::clone(&startup_state);
@@ -5807,7 +5827,19 @@ fn spawn_detached_with_observer_and_timeout(
         child_exit_state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok();
+        // Release the slave before publishing exit so the reader can see
+        // EOF. Waiting for the reader first would deadlock the two threads.
+        #[cfg(target_os = "macos")]
+        drop(slave);
         drop(_master);
+        if let Some((wake, watchdog)) = timer {
+            let _ = wake.send(());
+            // A timeout winner may still be calling the observer or killing
+            // the tree. Only join a cancelled timer, which cannot call out.
+            if child_exit_state.load(Ordering::Acquire) == 1 {
+                let _ = watchdog.join();
+            }
+        }
         let _ = child_exit_tx.send(result);
     });
 
@@ -5816,10 +5848,14 @@ fn spawn_detached_with_observer_and_timeout(
         let output_callback = Arc::clone(&on_output);
         let mut meaningful_detector = MeaningfulOutputDetector::default();
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
-            if meaningful_detector.push(&chunk) {
-                output_state
+            if meaningful_detector.push(&chunk)
+                && output_state
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-                    .ok();
+                    .is_ok()
+            {
+                if let Some(wake) = &output_wake {
+                    let _ = wake.send(());
+                }
             }
             if let Ok(mut callback) = output_callback.lock() {
                 callback(chunk);
@@ -6576,6 +6612,9 @@ pub(crate) fn test_macos_process_has_exited(pid: u32) -> std::io::Result<bool> {
 
 #[cfg(all(test, unix))]
 mod process_exit_test;
+
+#[cfg(test)]
+mod launch_lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -8487,7 +8526,7 @@ mod tests {
         };
 
         let mut session = spawn_detached_with_observer_and_timeout(
-            &command,
+            command,
             Some(observer),
             // Native CI can schedule ConPTY terminal replies several seconds
             // apart under load. This path must complete all four query/reply
@@ -8501,14 +8540,14 @@ mod tests {
                 let _ = session.killer.kill();
                 anyhow::bail!(
                     "{error}; trace: {:?}; observed: {:?}",
-                    std::fs::read_to_string(&trace_file),
+                    std::fs::read_to_string(trace_file),
                     String::from_utf8_lossy(&captured.lock().unwrap())
                 );
             }
         };
 
         let observed = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
-        let trace = std::fs::read_to_string(&trace_file).unwrap_or_default();
+        let trace = std::fs::read_to_string(trace_file).unwrap_or_default();
         assert_eq!(
             result.status, "completed",
             "result: {result:?}; observed output: {observed:?}; trace: {trace:?}"

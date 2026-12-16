@@ -918,7 +918,7 @@ fn policy_replacement_keeps_a_factor_but_reinstallation_retires_it() {
         revision: 1,
         previous_digest: None,
         policy: fixture.policy.clone(),
-        nonce: [94; 32],
+        nonce: rand::random::<[u8; 32]>(),
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };

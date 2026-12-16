@@ -15,14 +15,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Scope {
     pub session: String,
     pub conversation: Option<String>,
     pub harness: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Target {
     pub scope: Scope,
     pub event: String,
@@ -148,6 +150,19 @@ impl Timeline {
             scope: Some(scope),
             ..Self::default()
         };
+    }
+    pub fn session(&self) -> Option<&str> {
+        self.scope.as_ref().map(|s| s.session.as_str())
+    }
+    /// Resolve the same reply after replay. A later exit may have supplied
+    /// a receipt, but the identity of the reply must not change.
+    pub fn reply(&self, wanted: &Target) -> Option<&Target> {
+        self.replies.iter().find(|t| {
+            t.scope == wanted.scope
+                && t.event == wanted.event
+                && t.seq == wanted.seq
+                && (wanted.receipt.is_none() || wanted.receipt == t.receipt)
+        })
     }
     pub fn selected(&self) -> Option<&Target> {
         self.selected

@@ -94,6 +94,7 @@ fn create(home: &Home, project: &Path, status: &str) {
     submit_definition(home, digest_definition(project, status));
 }
 
+#[cfg(unix)]
 fn create_request(
     home: &Home,
     project: &Path,
@@ -3361,6 +3362,8 @@ mod pair_outcomes {
     enum Unconfirmed {
         /// The stop committed, but this process wrote none.
         NoStopWritten,
+        AmbiguousWrite,
+        OtherExecution,
         OtherAssignment,
         OtherRole,
         /// The answer was lost or the host timed out after the stop was written.
@@ -3372,6 +3375,8 @@ mod pair_outcomes {
     fn only_the_live_answer_to_the_written_stop_confirms_it() {
         for case in [
             Unconfirmed::NoStopWritten,
+            Unconfirmed::AmbiguousWrite,
+            Unconfirmed::OtherExecution,
             Unconfirmed::OtherAssignment,
             Unconfirmed::OtherRole,
             Unconfirmed::Lost,
@@ -3392,12 +3397,28 @@ mod pair_outcomes {
                     &|_, conn, packet, lanes| {
                         let (code, error) = stop(&home, packet, stop_key);
                         assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        if matches!(case, Unconfirmed::AmbiguousWrite) {
+                            let failure =
+                                worker::stop_running(conn, home.path(), packet, lanes, |permit| {
+                                    stops.borrow_mut().push(permit.clone());
+                                    Err(anyhow!("pipe failed after partial delivery"))
+                                })
+                                .unwrap_err();
+                            assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                            return Some(Err(failure));
+                        }
                         if !matches!(case, Unconfirmed::NoStopWritten) {
                             assert!(write_stop(conn, home.path(), packet, lanes, &stops));
                         }
                         let mut report = terminated_report(packet, 0);
                         Some(Err(match case {
+                            Unconfirmed::AmbiguousWrite => unreachable!(),
                             Unconfirmed::NoStopWritten => terminated(report),
+                            Unconfirmed::OtherExecution => {
+                                report["executionId"] =
+                                    json!("psyche-execution:01M9Z178DEESWCFV26BM0F642H");
+                                terminated(report)
+                            }
                             Unconfirmed::OtherAssignment => {
                                 report["assignmentDigest"] =
                                     json!(format!("sha256:{}", "11".repeat(32)));

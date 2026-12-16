@@ -588,3 +588,54 @@ fn early_errors_and_unwinds_report_only_bounded_startup_checkpoints() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn unknown_psyche_adjunct_refuses_startup_without_mutating_the_store() -> Result<()> {
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let temp = tempfile::Builder::new()
+        .prefix("coven-schema-")
+        .tempdir_in(base)?;
+    let root = temp.path().canonicalize()?;
+    let home = root.join("coven");
+    for directory in [&home, &root.join("user"), &root.join("tmp")] {
+        fs::create_dir(directory)?;
+    }
+    let database = home.join("coven.sqlite3");
+    rusqlite::Connection::open(&database)?.execute_batch(
+        "CREATE TABLE automation_psyche_private_marker_v2(evidence TEXT);
+         INSERT INTO automation_psyche_private_marker_v2 VALUES ('private-marker');",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
+    }
+    let original = fs::read(&database)?;
+    let _cleanup = BackgroundCleanup(&root);
+    let stderr = root.join("start.stderr");
+    let mut launch = OwnedChild(
+        command(&root, &["daemon", "start"])
+            .stderr(File::create(&stderr)?)
+            .spawn_serialized()?,
+    );
+    assert!(!wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?.success());
+    assert_eq!(fs::read(database)?, original);
+    assert!(!home.join("daemon.json").exists());
+    let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
+    let message = read_bounded(&stderr)?;
+    assert!(
+        !log.contains("private")
+            && !message.contains("private_marker")
+            && !message.contains("private-marker")
+    );
+    assert!(log.contains("code=psyche-schema-unsupported"));
+    assert!(
+        message.contains("psyche-schema-unsupported") && message.contains("pre-upgrade backup")
+    );
+    Ok(())
+}

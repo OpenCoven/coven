@@ -508,7 +508,7 @@ fn open_participant_file(path: &Path) -> std::io::Result<(fs::File, fs::Metadata
 
 #[cfg(windows)]
 fn open_participant_file(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
-    use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
 
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 

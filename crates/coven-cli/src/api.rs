@@ -49,7 +49,7 @@ use crate::{
     privacy, project, session_launch, store, ward,
 };
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub use crate::api_health::coven_version;
 pub(crate) use crate::api_health::health_response_for_authority;
 use crate::api_health::HealthResponse;
@@ -642,8 +642,7 @@ pub struct SessionLaunch {
     pub familiar_id: Option<String>,
     /// Optional id of the familiar that spawned this session (i.e. the caller in
     /// a `sessions_spawn` / `sessions_send` delegation). When set alongside
-    /// `familiar_id`, the daemon records the delegation in `cave-coven-calls.json`
-    /// so the Coven Calls graph in coven-cave has data to render.
+    /// `familiar_id`, the daemon records the delegation as a Coven Call.
     /// `None` = direct user launch, not a delegation.
     pub caller_familiar_id: Option<String>,
 }
@@ -932,6 +931,17 @@ pub fn handle_request_with_body(
     handle_request_with_runtime(method, path, coven_home, daemon, body, &NoopSessionRuntime)
 }
 
+/// Fixed, request-local observations for the conformance clock. The observer
+/// never receives request data and has no role in deciding the response.
+pub(crate) enum ActionPhase {
+    StoreOpen,
+    StoreReady,
+    RouteStart,
+    RouteEnd,
+    WakeStart,
+    WakeEnd,
+}
+
 pub(crate) fn handle_request_with_body_at(
     method: &str,
     path: &str,
@@ -939,6 +949,7 @@ pub(crate) fn handle_request_with_body_at(
     daemon: Option<DaemonStatus>,
     body: Option<&str>,
     automation_recorded_at: &str,
+    observe: &mut dyn FnMut(ActionPhase),
 ) -> Result<ApiResponse> {
     handle_request_with_runtime_authority_and_automation_time(
         method,
@@ -950,6 +961,7 @@ pub(crate) fn handle_request_with_body_at(
         RequestExecutionContext {
             authority: RequestAuthority::OwnerLocalIpc,
             automation_recorded_at: Some(automation_recorded_at),
+            action_observer: Some(observe),
             owner_ipc: None,
         },
     )
@@ -993,6 +1005,7 @@ pub(crate) fn handle_request_with_runtime_and_authority(
         RequestExecutionContext {
             authority,
             automation_recorded_at: None,
+            action_observer: None,
             owner_ipc: None,
         },
     )
@@ -1023,6 +1036,7 @@ pub(crate) fn handle_daemon_request(
         RequestExecutionContext {
             authority,
             automation_recorded_at: None,
+            action_observer: None,
             owner_ipc,
         },
     )
@@ -1031,6 +1045,7 @@ pub(crate) fn handle_daemon_request(
 struct RequestExecutionContext<'a> {
     authority: RequestAuthority,
     automation_recorded_at: Option<&'a str>,
+    action_observer: Option<&'a mut dyn FnMut(ActionPhase)>,
     /// Present only for a request accepted on the owner IPC socket.
     owner_ipc: Option<&'a crate::daemon::OwnerIpcConnection>,
 }
@@ -1044,10 +1059,29 @@ fn handle_request_with_runtime_authority_and_automation_time(
     runtime: &dyn SessionRuntime,
     context: RequestExecutionContext<'_>,
 ) -> Result<ApiResponse> {
+    // Any route that creates a session in a root a dispatch holds answers
+    // `409 project_root_reserved`, including one that does not map the
+    // store's refusal itself (#2095).
+    crate::dispatch::or_reserved(route_request(
+        method, path, coven_home, daemon, body, runtime, context,
+    ))
+    .map(|outcome| outcome.unwrap_or_else(|response| response))
+}
+
+fn route_request(
+    method: &str,
+    path: &str,
+    coven_home: &Path,
+    daemon: Option<DaemonStatus>,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+    context: RequestExecutionContext<'_>,
+) -> Result<ApiResponse> {
     let o4_deadline = std::time::Instant::now() + crate::daemon::SOCKET_IO_TIMEOUT;
     let RequestExecutionContext {
         authority,
         automation_recorded_at,
+        mut action_observer,
         owner_ipc,
     } = context;
     let (route, query) = split_path_query(path);
@@ -1185,6 +1219,12 @@ fn handle_request_with_runtime_authority_and_automation_time(
                     control_plane::doctor_existing_store(&store_path(coven_home));
                 return json_response(status, &response);
             }
+            let mut observe = |phase| {
+                if let Some(observer) = &mut action_observer {
+                    observer(phase);
+                }
+            };
+            observe(ActionPhase::StoreOpen);
             let conn = match store::open_store(&store_path(coven_home)) {
                 Ok(conn) => conn,
                 Err(error) => {
@@ -1197,6 +1237,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
                     );
                 }
             };
+            observe(ActionPhase::StoreReady);
             // Grants follow the transport that actually authenticated the request.
             let command_authority = match authority {
                 RequestAuthority::OwnerLocalIpc => {
@@ -1224,6 +1265,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 );
                 return json_response(status, &response);
             }
+            observe(ActionPhase::RouteStart);
             let (status, response) = match automation_recorded_at {
                 Some(recorded_at) => control_plane::route_action_at(
                     payload,
@@ -1239,6 +1281,7 @@ fn handle_request_with_runtime_authority_and_automation_time(
                     command_authority,
                 ),
             };
+            observe(ActionPhase::RouteEnd);
             if status == 200
                 && response.accepted
                 && matches!(
@@ -1262,7 +1305,9 @@ fn handle_request_with_runtime_authority_and_automation_time(
                         | "coven.automations.unquarantine"
                 )
             {
+                observe(ActionPhase::WakeStart);
                 crate::automations::daemon_tick::wake_automations_scheduler(coven_home);
+                observe(ActionPhase::WakeEnd);
             }
             json_response(status, &response)
         }
@@ -1356,6 +1401,21 @@ fn handle_request_with_runtime_authority_and_automation_time(
             } else {
                 threads_proposals_response(coven_home, Some(id), None)
             }
+        }
+        ("POST", path) if path.starts_with("/threads/proposals/") && path.ends_with("/restore") => {
+            let Some(owner) = owner_ipc else {
+                return api_error(
+                    403,
+                    "transport_forbidden",
+                    "Restoring a proposal requires the owner-gated local IPC transport.",
+                    Some(json!({ "requiredAuthority": "owner_local_ipc", "writeApplied": false })),
+                );
+            };
+            let id = path
+                .strip_prefix("/threads/proposals/")
+                .and_then(|s| s.strip_suffix("/restore"))
+                .unwrap_or_default();
+            window_recovery::restore(coven_home, id, body, owner)
         }
         // Owner-only: the sole writer of the outcome-unknown close
         // (coven-threads#144 option B). The prefix gate above already refuses
@@ -1498,16 +1558,46 @@ fn handle_request_with_runtime_authority_and_automation_time(
                 ),
             }
         }
-        // Coven Calls delegation ledger
+        // Coven Calls delegation ledger. A `running` record is checked
+        // against its callee session on every read; nothing is written.
         ("GET", "/coven-calls") => {
-            let calls = crate::coven_calls::load_calls(coven_home)?;
-            json_response(200, &serde_json::json!({ "ok": true, "calls": calls }))
+            let session_id = query.and_then(|q| decoded_query_param(q, "sessionId"));
+            let familiar_id = query.and_then(|q| decoded_query_param(q, "familiarId"));
+            let calls = report_coven_calls(
+                coven_home,
+                crate::coven_calls::CallFilter {
+                    session_id: session_id.as_deref(),
+                    familiar_id: familiar_id.as_deref(),
+                    ..Default::default()
+                },
+            )?;
+            json_response(
+                200,
+                &serde_json::json!({
+                    "ok": true,
+                    "lifecycle": crate::coven_calls::LIFECYCLE_CONTRACT,
+                    "calls": calls,
+                }),
+            )
         }
         ("GET", path) if path.starts_with("/coven-calls/") => {
             let call_id = path.trim_start_matches("/coven-calls/");
-            let calls = crate::coven_calls::load_calls(coven_home)?;
-            match calls.into_iter().find(|c| c.id == call_id) {
-                Some(call) => json_response(200, &serde_json::json!({ "ok": true, "call": call })),
+            let calls = report_coven_calls(
+                coven_home,
+                crate::coven_calls::CallFilter {
+                    call_id: Some(call_id),
+                    ..Default::default()
+                },
+            )?;
+            match calls.into_iter().next() {
+                Some(call) => json_response(
+                    200,
+                    &serde_json::json!({
+                        "ok": true,
+                        "lifecycle": crate::coven_calls::LIFECYCLE_CONTRACT,
+                        "call": call,
+                    }),
+                ),
                 None => api_error(
                     404,
                     "call_not_found",
@@ -1670,6 +1760,15 @@ fn handle_request_with_runtime_authority_and_automation_time(
         ),
         ("GET", "/sessions") => list_sessions_response(coven_home, query),
         ("POST", "/sessions") => launch_session(coven_home, body, runtime, authority),
+        ("POST", crate::dispatch::ROUTE) => crate::dispatch::launch(
+            coven_home,
+            body,
+            authority,
+            &mut |launch, writer| match writer {
+                Some(writer) => runtime.launch_session_with_writer(launch, writer),
+                None => runtime.launch_session(launch),
+            },
+        ),
         ("GET", "/main-session") => crate::main_session_routes::get_main_session(coven_home, query),
         ("POST", "/main-session/turn") => {
             crate::main_session_routes::turn(coven_home, body, runtime, authority)
@@ -1746,7 +1845,18 @@ fn handle_request_with_runtime_authority_and_automation_time(
             let session_id = path.strip_prefix("/sessions/").unwrap_or(path);
             let conn = store::open_store(&store_path(coven_home))?;
             match store::get_session(&conn, session_id)? {
-                Some(session) => json_response(200, &session),
+                // A dispatched session also reports who dispatched it and
+                // under which permission. Every other record is unchanged.
+                Some(session) => match crate::dispatch::attribution(&conn, &session.id)? {
+                    Some(dispatch) => json_response(
+                        200,
+                        &crate::dispatch::DispatchedSession {
+                            session: &session,
+                            dispatch,
+                        },
+                    ),
+                    None => json_response(200, &session),
+                },
                 None => api_error(
                     404,
                     "session_not_found",
@@ -2841,9 +2951,8 @@ pub(crate) fn launch_session_with_executor(
     // The root/child cross-field rule and parent correlation (below) must
     // read `callerFamiliarId` at its raw, byte-exact presence — never
     // through `SessionLaunch.caller_familiar_id`, which trims/collapses for
-    // its unrelated legacy unbound-launch display purpose (recorded to
-    // `cave-coven-calls.json` later in this function) and must keep doing
-    // so unchanged.
+    // its unrelated legacy unbound-launch display purpose (recorded as a
+    // Coven Call later in this function) and must keep doing so unchanged.
     let raw_caller_familiar_id = raw_caller_familiar_id(&payload);
     if let Some(binding) = execution_binding.as_ref() {
         if let Err(field) = validate_binding_relationship(binding, raw_caller_familiar_id) {
@@ -3032,11 +3141,21 @@ pub(crate) fn launch_session_with_executor(
                 // no child row is ever inserted on a revalidation failure.
                 return Ok(response);
             }
-            store::insert_session(&tx, &record)?;
+            // A root a dispatch holds is refused here (#2095); dropping
+            // `tx` rolls the admission back.
+            if let Err(response) =
+                crate::dispatch::or_reserved(store::insert_session(&tx, &record))?
+            {
+                return Ok(response);
+            }
             tx.commit()?;
         }
         None => {
-            store::insert_session(&conn, &record)?;
+            if let Err(response) =
+                crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
+            {
+                return Ok(response);
+            }
         }
     }
     if let Err(error) = execute(&launch, writer) {
@@ -3068,19 +3187,23 @@ pub(crate) fn launch_session_with_executor(
             Some(json!({ "sessionId": record.id })),
         );
     }
-    // Record the inter-familiar delegation in cave-coven-calls.json so the
-    // Coven Calls graph in coven-cave has data to render. Best-effort: a
+    // Record the inter-familiar delegation as a Coven Call. Best-effort: a
     // write failure must not abort a successful launch.
     if let (Some(caller_id), Some(callee_id)) = (&launch.caller_familiar_id, &launch.familiar_id) {
-        if let Err(_err) = crate::coven_calls::emit_running(
+        if let Err(_err) = crate::coven_calls::emit_running_from(
             coven_home,
+            &conn,
             caller_id,
             callee_id,
             &launch.prompt,
             Some(record.id.as_str()),
+            None,
         ) {
             eprintln!("[coven-calls] warn: failed to record delegation: {_err}");
         }
+        // A harness can be done before this point, and its exit then found
+        // no call to close.
+        crate::coven_calls::settle_session_or_warn(coven_home, &conn, &record.id, None);
     }
     json_response(201, &record)
 }
@@ -3489,7 +3612,12 @@ pub(crate) fn launch_adopted_session(
                 return Ok(Some(response));
             }
         }
-        store::insert_session(&conn, &record)?;
+        if let Err(response) = crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
+        {
+            // Nothing was written in this transaction, so the adoption key
+            // stays unused and a later retry is a first attempt.
+            return Ok(Some(response));
+        }
         store::insert_launch_adoption(
             &conn,
             &Uuid::new_v4().to_string(),
@@ -3588,15 +3716,19 @@ pub(crate) fn launch_adopted_session(
     }
 
     if let (Some(caller_id), Some(callee_id)) = (&launch.caller_familiar_id, &launch.familiar_id) {
-        if let Err(_error) = crate::coven_calls::emit_running(
+        if let Err(_error) = crate::coven_calls::emit_running_from(
             coven_home,
+            &conn,
             caller_id,
             callee_id,
             &launch.prompt,
             Some(record.id.as_str()),
+            None,
         ) {
             eprintln!("[coven-calls] warn: failed to record adopted delegation");
         }
+        // As for a plain launch: the session may already have ended.
+        crate::coven_calls::settle_session_or_warn(coven_home, &conn, &record.id, None);
     }
 
     let persisted = match store::get_session(&conn, &record.id) {
@@ -4036,7 +4168,11 @@ fn register_external_session(coven_home: &Path, body: Option<&str>) -> Result<Ap
     let conn = store::open_store(&store_path(coven_home))?;
     // Idempotent: if a row with this id already exists, return 200 with the
     // existing record rather than failing.
-    let inserted = store::insert_session_if_absent(&conn, &record)?;
+    let inserted =
+        match crate::dispatch::or_reserved(store::insert_session_if_absent(&conn, &record))? {
+            Ok(inserted) => inserted,
+            Err(response) => return Ok(response),
+        };
     let status = if inserted { 201 } else { 200 };
     // Re-read so the response always reflects the persisted row.
     let persisted = store::get_session(&conn, &record.id)?.unwrap_or(record);
@@ -4092,6 +4228,7 @@ fn complete_external_session(
                 exit_code,
                 &current_timestamp(),
             )?;
+            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
             let updated = store::get_session(&conn, session_id)?.expect("session vanished");
             json_response(200, &updated)
         }
@@ -5208,7 +5345,10 @@ fn kill_session(
         },
         &mut action,
     ) {
-        Ok(()) => json_response(202, &json!({ "ok": true, "accepted": true })),
+        Ok(()) => {
+            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
+            json_response(202, &json!({ "ok": true, "accepted": true }))
+        }
         // Same structured-error pattern as the launch + input handlers: a
         // runtime kill failure (libc::kill returning EPERM, etc.) must
         // become a 500 response, not an Err that brings down the daemon.
@@ -5250,6 +5390,19 @@ struct OverviewDto {
     average_skill_score: u32,
     research_iterations: u32,
     last_research_delta: i32,
+}
+
+fn report_coven_calls(
+    coven_home: &Path,
+    filter: crate::coven_calls::CallFilter<'_>,
+) -> Result<Vec<crate::coven_calls::CovenCallRecord>> {
+    // Read-only, and a missing store stays missing.
+    match store::open_existing_store_read_only(&store_path(coven_home)) {
+        Ok(conn) => crate::coven_calls::report_calls(coven_home, conn.as_ref(), filter),
+        // Closed calls stay readable from their copy. A linked running call
+        // needs its session, so it needs the store.
+        Err(error) => crate::coven_calls::closed_calls_in_copy(coven_home, filter)?.ok_or(error),
+    }
 }
 
 fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiResponse> {
@@ -16798,6 +16951,10 @@ pub(crate) mod tests {
         use super::*;
         include!("api_output_auto_tests.rs");
     }
+    mod coven_calls_cases {
+        use super::*;
+        include!("api_coven_calls_tests.rs");
+    }
     use super::*;
     use crate::api_routes::{COVEN_API_ROUTE_VERSION, SUPPORTED_API_ROUTE_VERSIONS};
 
@@ -24862,6 +25019,38 @@ pub(crate) mod tests {
         );
         assert_eq!(runtime.launches.borrow().len(), 2);
         assert_eq!(crate::coven_calls::load_calls(temp.path())?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_launch_into_a_root_a_dispatch_holds_is_refused_and_stays_retryable(
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        seed_familiars_toml(temp.path())?;
+        let project_root = temp.path().join("repo");
+        std::fs::create_dir_all(&project_root)?;
+        let runtime = RecordingRuntime::default();
+        let holder =
+            crate::dispatch::hold_for_tests(temp.path(), &project_root, "req-1", "sage", "cody")?;
+        let body = adopted_launch_body(&project_root, "cody", root_binding("cody"), "launch-root");
+
+        let refused = post_adopted_launch(temp.path(), &body, &runtime)?;
+        assert_eq!(refused.status, 409, "{}", refused.body);
+        let error: Value = serde_json::from_str(&refused.body)?;
+        assert_eq!(error["error"]["code"], "project_root_reserved");
+        assert_eq!(error["error"]["details"]["sessionId"], holder);
+        assert_eq!(error["error"]["details"]["requestId"], "req-1");
+        assert!(runtime.launches.borrow().is_empty());
+        assert_eq!(adoption_row_count(temp.path())?, 0);
+
+        // The adoption key was never used, so the retry after the dispatch
+        // ends is a first attempt rather than a replay or a conflict.
+        let conn = store::open_store(&store_path(temp.path()))?;
+        store::update_session_status(&conn, &holder, "completed", Some(0), &current_timestamp())?;
+        let admitted = post_adopted_launch(temp.path(), &body, &runtime)?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        assert_eq!(runtime.launches.borrow().len(), 1);
+        assert_eq!(adoption_row_count(temp.path())?, 1);
         Ok(())
     }
 

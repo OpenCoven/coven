@@ -464,6 +464,10 @@ impl Drop for RetainedOwnerGuard {
 /// daemon's error path. It never asserts that the child has actually stopped.
 #[derive(Debug)]
 struct StartupAbort {
+    // Only the unix daemon's `serve_forever` reads this, through
+    // `startup_cleanup_deadline`; other targets build the same error so the
+    // startup path stays shared.
+    #[cfg_attr(not(unix), allow(dead_code))]
     deadline: Instant,
     interrupted: bool,
 }
@@ -478,6 +482,7 @@ impl std::fmt::Display for StartupAbort {
 }
 impl std::error::Error for StartupAbort {}
 
+#[cfg(unix)]
 pub(crate) fn startup_cleanup_deadline(error: &anyhow::Error) -> Option<Instant> {
     error
         .downcast_ref::<StartupAbort>()

@@ -37,6 +37,7 @@ mod config_paths;
 mod control_plane;
 mod coven_calls;
 mod daemon;
+mod dispatch;
 mod encrypted_artifacts;
 mod engine;
 mod engine_install;
@@ -45,6 +46,7 @@ mod eval_loop;
 mod eval_loop_cli;
 mod event_writer;
 mod execution_binding;
+mod final_reply;
 mod host_cli;
 mod host_sync;
 mod install_conflict;
@@ -396,6 +398,37 @@ struct ChatWorkspaceArgs {
     chat_input_directory: Option<PathBuf>,
 }
 
+/// The familiar a run is for and, when the run is a delegated call, who made
+/// it. One boxed group: `Command::Run` is already the largest variant, and
+/// three more strings inline would put it past clippy's size bound.
+#[derive(clap::Args, Debug)]
+struct RunFamiliars {
+    #[arg(
+        long,
+        value_name = "ID",
+        help = "Familiar id to inject as identity context (e.g. charm). The identity preamble is injected via each harness's preferred mechanism (--system-prompt flag or prompt prefix)."
+    )]
+    familiar: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        conflicts_with = "detach",
+        help = "Record this run in the Coven Calls ledger as a call from this familiar to --familiar. Coven records the call and closes it when the run ends; it does not decide who may call whom. With --stream-json, one `coven_call` event carries the call id."
+    )]
+    caller_familiar: Option<String>,
+    #[arg(
+        long,
+        value_name = "ID",
+        requires = "caller_familiar",
+        help = "The caller's own Coven session, recorded on the call (requires --caller-familiar)"
+    )]
+    parent_session: Option<String>,
+}
+
+// clap parses one `Command` per process, so its size costs nothing. The
+// `Run` variant crosses clippy's 200-byte gap only on Windows, where `PathBuf`
+// is larger; boxing it would reshape every match for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
@@ -409,9 +442,10 @@ enum Command {
         native: bool,
         #[arg(
             long,
-            help = "Start in the native terminal browser (F2 switches to chat)"
+            value_name = "ORG/REPO",
+            help = "Open the terminal browser, optionally at a public GitHub project (F2 for chat)"
         )]
-        browser: bool,
+        browser: Option<Option<coven_workspace::reader::github::Project>>,
     },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
@@ -568,12 +602,8 @@ enum Command {
         visibility: Option<String>,
         #[arg(long, help = "Archive the session after the run completes")]
         archive: bool,
-        #[arg(
-            long,
-            value_name = "ID",
-            help = "Familiar id to inject as identity context (e.g. charm). The identity preamble is injected via each harness's preferred mechanism (--system-prompt flag or prompt prefix)."
-        )]
-        familiar: Option<String>,
+        #[command(flatten)]
+        familiars: Box<RunFamiliars>,
         #[arg(
             long,
             value_name = "FILE",
@@ -636,6 +666,9 @@ enum Command {
             help = "Read JSONL user messages from stdin (stream-capable harnesses only; requires --stream-json)"
         )]
         stream_json_input: bool,
+        /// Retain only a confirmed, redacted final assistant reply from this one native stream query.
+        #[arg(long, requires = "stream_json", conflicts_with_all = ["stream_json_input", "detach"])]
+        retain_final_reply: bool,
     },
     #[command(about = "List or search recent Coven sessions", alias = "session")]
     #[command(after_help = "Examples:
@@ -900,6 +933,20 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
     Calls {
         #[arg(help = "Call id for a detail view (omit to list all calls)")]
         id: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "id",
+            help = "List only the call whose callee session is this id"
+        )]
+        session: Option<String>,
+        #[arg(
+            long,
+            value_name = "ID",
+            conflicts_with = "id",
+            help = "List only calls this familiar made or received"
+        )]
+        familiar: Option<String>,
         #[arg(long, help = "Print calls as JSON (machine-readable)")]
         json: bool,
     },
@@ -934,6 +981,14 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
         expected_principal: Option<String>,
         #[command(subcommand)]
         command: missions_cli::MissionsCommand,
+    },
+    #[command(
+        hide = true,
+        about = "Recover project roots held by dispatched sessions the daemon lost"
+    )]
+    Dispatch {
+        #[command(subcommand)]
+        command: DispatchCommand,
     },
     #[command(about = "Inspect travel-mode handoff state (read-only)")]
     Travel {
@@ -2251,6 +2306,17 @@ enum MaintenanceCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum DispatchCommand {
+    #[command(
+        about = "Release the project root of a dispatched session that is orphaned and will not settle"
+    )]
+    Release {
+        #[arg(help = "Dispatched session id, or a unique prefix of one")]
+        session_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum HooksCommand {
     #[command(about = "Install pre-commit and pre-push protocol hooks")]
     Install,
@@ -2486,7 +2552,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) => run_shared_interactive_shell(false, false),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false, None),
         Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
@@ -2531,7 +2597,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             labels,
             visibility,
             archive,
-            familiar,
+            familiars,
             context_admission,
             model,
             think,
@@ -2543,6 +2609,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             chat_workspace,
             stream_json,
             stream_json_input,
+            retain_final_reply,
         }) => run_session(
             &harness,
             &prompt,
@@ -2553,7 +2620,9 @@ fn run_cli(cli: Cli) -> Result<()> {
             labels,
             visibility.as_deref(),
             archive,
-            familiar.as_deref(),
+            familiars.familiar.as_deref(),
+            familiars.caller_familiar.as_deref(),
+            familiars.parent_session.as_deref(),
             model.as_deref(),
             think,
             speed.as_deref(),
@@ -2562,6 +2631,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             add_dir,
             stream_json,
             stream_json_input,
+            retain_final_reply,
             context_admission.as_deref(),
             write_scope.as_deref(),
             chat_workspace.chat_workspace_policy_v1.as_deref(),
@@ -2777,7 +2847,12 @@ fn run_cli(cli: Cli) -> Result<()> {
             None => observe::run_memory(json),
         },
         Some(Command::Research { json }) => observe::run_research(json),
-        Some(Command::Calls { id, json }) => observe::run_calls(id.as_deref(), json),
+        Some(Command::Calls {
+            id,
+            session,
+            familiar,
+            json,
+        }) => observe::run_calls(id.as_deref(), session.as_deref(), familiar.as_deref(), json),
         Some(Command::Hub { command }) => match command {
             HubCommand::Status { json } => observe::run_hub_status(json),
             HubCommand::Nodes { id, json } => observe::run_hub_nodes(id.as_deref(), json),
@@ -2852,6 +2927,9 @@ fn run_cli(cli: Cli) -> Result<()> {
         Some(Command::Archive { session_id }) => archive_session_command(&session_id),
         Some(Command::Sacrifice { session_id, yes }) => sacrifice_session_command(&session_id, yes),
         Some(Command::Kill { session_id }) => kill_session_command(&session_id),
+        Some(Command::Dispatch {
+            command: DispatchCommand::Release { session_id },
+        }) => release_dispatch_command(&coven_home_dir()?, &session_id),
         Some(Command::Patch {
             name,
             issue,
@@ -3272,8 +3350,11 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_shared_interactive_shell(explicit_native: bool, browser: bool) -> Result<()> {
-    let native = browser
+fn run_shared_interactive_shell(
+    explicit_native: bool,
+    browser: Option<Option<coven_workspace::reader::github::Project>>,
+) -> Result<()> {
+    let native = browser.is_some()
         || explicit_native
         || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
     let stdin_is_terminal = io::stdin().is_terminal();
@@ -6240,6 +6321,8 @@ fn run_session(
     visibility: Option<&str>,
     archive: bool,
     familiar_id: Option<&str>,
+    caller_familiar: Option<&str>,
+    parent_session: Option<&str>,
     model: Option<&str>,
     think: bool,
     speed: Option<&str>,
@@ -6248,6 +6331,7 @@ fn run_session(
     add_dirs: Vec<String>,
     stream_json: bool,
     stream_json_input: bool,
+    retain_final_reply: bool,
     context_admission: Option<&Path>,
     write_scope: Option<&Path>,
     chat_workspace_policy_v1: Option<&Path>,
@@ -6300,6 +6384,10 @@ fn run_session(
     };
     let selected_harness =
         session_launch::validate_harness(harness_id, session_launch::HarnessCheck::Available)?;
+    anyhow::ensure!(
+        !retain_final_reply || selected_harness.capabilities.stream,
+        "--retain-final-reply requires a native stream harness"
+    );
     if chat_policy.is_some() {
         anyhow::ensure!(
             selected_harness.source == "bundled" && selected_harness.capabilities.stream,
@@ -6354,8 +6442,26 @@ fn run_session(
     // via that flag in build_harness_command_with_conversation; the prompt stays
     // clean. For harnesses without one (Codex), we prepend a bracketed identity
     // preamble to the prompt here so the integration layer remains harness-agnostic.
-    let familiar_ctx = session_launch::resolve_familiar(&coven_home, familiar_id)
-        .map_err(session_launch::FamiliarError::into_error)?;
+    let familiar_ctx = session_launch::resolve_familiar(&coven_home, familiar_id).map_err(
+        |error| match error {
+            // A recorded call names its refusals by stable code.
+            session_launch::FamiliarError::Unknown { error, .. } if caller_familiar.is_some() => {
+                coven_calls::rejection::error(
+                    coven_calls::rejection::UNKNOWN_FAMILIAR,
+                    format!("{error:#}"),
+                )
+            }
+            error => error.into_error(),
+        },
+    )?;
+    // Checked before the session row exists: a refused call starts nothing.
+    let run_call = coven_calls::check_run_call(
+        &coven_home,
+        &conn,
+        familiar_ctx.as_ref().map(|familiar| familiar.id.as_str()),
+        caller_familiar,
+        parent_session,
+    )?;
     let spec = Some(&selected_harness);
 
     // Resolve the requested model. Cave sends a provider-qualified id; the
@@ -6508,6 +6614,20 @@ fn run_session(
                         selected_harness.id,
                     );
                 }
+                if let Some(call) = &run_call {
+                    if source.familiar_id.as_deref()
+                        != Some(call.callee_familiar_id.as_str())
+                    {
+                        return Err(coven_calls::rejection::error(
+                            "continue_familiar_mismatch",
+                            format!(
+                                "continued session `{id}` belongs to familiar `{}`, but this call names `{}` as its callee",
+                                source.familiar_id.as_deref().unwrap_or("<none>"),
+                                call.callee_familiar_id
+                            ),
+                        ));
+                    }
+                }
                 (
                     continuation_sibling_record(&source, Uuid::new_v4().to_string(), now.clone()),
                     Some(source),
@@ -6648,6 +6768,82 @@ fn run_session(
 
     activate_direct_launch_with_runner(&conn, &record.id, || Ok(()))?;
 
+    // Record the call once the session is live, and before the harness can
+    // produce anything. A call that cannot be recorded or announced does not
+    // run: the caller asked for a record it can follow.
+    let recorded_call = match &run_call {
+        None => false,
+        Some(call) => {
+            let announced = coven_calls::emit_running_from(
+                &coven_home,
+                &conn,
+                &call.caller_familiar_id,
+                &call.callee_familiar_id,
+                &prompt,
+                Some(record.id.as_str()),
+                call.parent_session_id.as_deref(),
+            )
+            .and_then(|call_id| {
+                if stream_json {
+                    emit_stream_event(&stream_json::Event::CovenCall(stream_json::CovenCall {
+                        call_id,
+                        session_id: record.id.clone(),
+                        caller_familiar_id: call.caller_familiar_id.clone(),
+                        callee_familiar_id: call.callee_familiar_id.clone(),
+                        parent_session_id: call.parent_session_id.clone(),
+                    }))
+                } else {
+                    let stdout = io::stdout();
+                    let mut handle = stdout.lock();
+                    writeln!(handle, "  call:    {call_id}")
+                        .and_then(|()| handle.flush())
+                        .context("failed to announce the Coven Call")
+                }
+            });
+            if let Err(error) = announced {
+                store::update_session_status(
+                    &conn,
+                    &record.id,
+                    FAILED_SESSION_STATUS,
+                    None,
+                    &current_timestamp(),
+                )?;
+                coven_calls::settle_session_or_warn(&coven_home, &conn, &record.id, None);
+                let error = coven_calls::rejection::error(
+                    coven_calls::rejection::RECORD_FAILED,
+                    format!("the Coven Call could not be recorded; the harness was not started: {error:#}"),
+                );
+                // The stream has begun, so it ends like every failed run.
+                // Preserve the refusal even if stdout is already closed.
+                if stream_json {
+                    let _ =
+                        emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
+                            subtype: "error_during_execution".into(),
+                            duration_ms: stream_started.elapsed().as_millis() as u64,
+                            is_error: true,
+                            num_turns: 1,
+                            session_id: record.id.clone(),
+                            harness_session_id: None,
+                            error: Some(format!("{error:#}")),
+                            usage: None,
+                        }));
+                }
+                return Err(error);
+            }
+            true
+        }
+    };
+    // From here the run owns an open call. Each place that gives the session
+    // its final status closes it; an error return that reaches none of them
+    // ends the session and the call as failed when this is dropped.
+    let open_call =
+        recorded_call.then(|| coven_calls::OpenRunCall::new(&coven_home, &conn, &record.id));
+    let settle_call = |reply: Option<&str>| {
+        if let Some(call) = &open_call {
+            call.settle(reply);
+        }
+    };
+
     // Native stream-json harnesses pipe their JSONL events through ours between
     // the init/result frames we already emit. Codex's declared non-stream
     // JSONL protocol is one-shot and is bridged below after command
@@ -6661,6 +6857,12 @@ fn run_session(
         } else {
             Box::new(run_budget::HumanOutput::new(stdout.lock()))
         };
+        // A recorded call reads its result from passing frames independently
+        // of the optional final reply in the session event log.
+        let reply = coven_calls::TappedReply::default();
+        if recorded_call {
+            handle = Box::new(reply.tap(handle));
+        }
         let stream_conversation_hint =
             if let Some(claim) = engine_claim.as_ref().filter(|claim| claim.start_new) {
                 harness::ConversationHint::Init {
@@ -6691,6 +6893,7 @@ fn run_session(
             familiar_for_args,
             launch_options,
         );
+        let mut final_reply = retain_final_reply.then(final_reply::FinalReply::default);
         let stream_exit = command.and_then(|mut command| {
             if let Some(negotiated) = &budget_engine {
                 command.bind_run_budget_engine(negotiated);
@@ -6707,20 +6910,31 @@ fn run_session(
                 &record.id,
                 &privacy_config,
                 &mut handle,
+                final_reply.as_mut(),
             )
         });
         drop(handle);
-        let persist_terminal = |status: &'static str, exit_code, failure| {
-            event_writer::EventWriter::start(coven_home.clone())
-                .and_then(|writer| {
-                    writer.record_exit_with_error(
-                        &record.id,
-                        pty_runner::PtyRunResult { status, exit_code },
-                        failure,
-                    )
-                })
-                .context("failed to persist terminal event after native stream run")
-        };
+        let persist_terminal =
+            |status: &'static str, exit_code, failure, output: Option<String>| {
+                event_writer::EventWriter::start(coven_home.clone())
+                    .and_then(|writer| {
+                        // Still attempt the terminal event if retaining the reply failed.
+                        let retained = output
+                            .map(|data| writer.record_output(&record.id, data))
+                            .transpose();
+                        writer.record_exit_with_error(
+                            &record.id,
+                            pty_runner::PtyRunResult { status, exit_code },
+                            failure,
+                        )?;
+                        anyhow::ensure!(
+                            retained? != Some(false),
+                            "final reply could not be retained"
+                        );
+                        Ok(())
+                    })
+                    .context("failed to persist native stream evidence")
+            };
         let stream_exit = match stream_exit {
             Ok(exit) => exit,
             Err(error) => {
@@ -6753,10 +6967,13 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                // Before the terminal event: recording it closes a call that
+                // is still open, and it has no reply to give.
+                settle_call(reply.take().as_deref());
                 let failure =
                     pty_runner::native_failure_text(&format!("{error:#}"), &privacy_config);
                 let persistence =
-                    persist_terminal(FAILED_SESSION_STATUS, None, Some(failure.clone()));
+                    persist_terminal(FAILED_SESSION_STATUS, None, Some(failure.clone()), None);
                 // The original protocol/runner error remains primary even if
                 // the consumer also closed stdout before the terminal frame.
                 if stream_json {
@@ -6848,7 +7065,12 @@ fn run_session(
         )?;
         // Persist independently of stdout delivery. A disconnected client
         // must not erase terminal evidence from the session ledger.
-        let persistence = persist_terminal(status, Some(exit_code), failure.clone());
+        // Settle a recorded call before the terminal event closes it.
+        settle_call(reply.take().as_deref());
+        let output = final_reply
+            .filter(|_| !is_error)
+            .and_then(final_reply::FinalReply::into_output);
+        let persistence = persist_terminal(status, Some(exit_code), failure.clone(), output);
         let terminal = stream_json::RunResult {
             subtype: if is_error {
                 "error_during_execution".into()
@@ -6961,6 +7183,7 @@ fn run_session(
                 None,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             if stream_json {
                 emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
                     subtype: "error_during_execution".into(),
@@ -6979,7 +7202,12 @@ fn run_session(
     apply_maintenance_participant(&mut command, maintenance_writer.as_ref())?;
     if stream_json && selected_harness.id == "codex" {
         let output_session_id = record.id.clone();
+        // This bridge stores no output events, so the call's result is the
+        // last message handed to it here.
+        let reply = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let last_reply = std::rc::Rc::clone(&reply);
         let outcome = pty_runner::stream_codex_json(&command, move |text| {
+            *last_reply.borrow_mut() = Some(text.to_string());
             emit_stream_event(&stream_json::Event::Assistant(
                 stream_json::AssistantMessage {
                     message: stream_json::MessageBody {
@@ -7003,6 +7231,7 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                settle_call(reply.borrow().as_deref());
                 emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
                     subtype: "error_during_execution".into(),
                     duration_ms: stream_started.elapsed().as_millis() as u64,
@@ -7039,6 +7268,7 @@ fn run_session(
             outcome.process.exit_code,
             &current_timestamp(),
         )?;
+        settle_call(reply.borrow().as_deref());
         emit_stream_event(&stream_json::Event::Result(stream_json::RunResult {
             subtype: if is_error {
                 "error_during_execution".into()
@@ -7083,6 +7313,7 @@ fn run_session(
                     None,
                     &current_timestamp(),
                 )?;
+                settle_call(None);
                 return Err(error).context("failed to start attached session event writer");
             }
         })
@@ -7157,6 +7388,7 @@ fn run_session(
                 result.exit_code,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             exit_event?;
             if stream_json {
                 let is_error = result.exit_code.is_some_and(|c| c != 0);
@@ -7207,6 +7439,7 @@ fn run_session(
                 None,
                 &current_timestamp(),
             )?;
+            settle_call(None);
             if let Err(persistence_error) = exit_event {
                 return Err(persistence_error).context(format!(
                     "failed to persist terminal event after attached run error: {error:#}"
@@ -7356,6 +7589,29 @@ fn confirm_sacrifice(session_id: &str, yes: bool) -> Result<()> {
 /// the PTY), then let the daemon record the `killed` status and kill event.
 /// Store-only verbs like archive/sacrifice can't do this: killing needs the
 /// live runtime.
+/// `coven dispatch release`: the owner's way out of a hold that will never
+/// settle (#2095). The daemon has no process to ask about an orphaned
+/// session, so only the owner can say its project root is free.
+fn release_dispatch_command(coven_home: &Path, session_ref: &str) -> Result<()> {
+    let conn = store::open_store(&coven_home.join(STORE_FILE_NAME))?;
+    let session = resolve_session_ref(&conn, session_ref)?;
+    match dispatch::release(&conn, &session.id, &current_timestamp())? {
+        dispatch::Release::Released => println!(
+            "released {} held by dispatched session {}",
+            session.project_root, session.id
+        ),
+        dispatch::Release::AlreadyReleased => println!(
+            "dispatched session {} was already released; {} is not held by it",
+            session.id, session.project_root
+        ),
+        dispatch::Release::NotHolding => println!(
+            "dispatched session {} is {} and no longer holds {}",
+            session.id, session.status, session.project_root
+        ),
+    }
+    Ok(())
+}
+
 fn kill_session_command(session_id: &str) -> Result<()> {
     let home = coven_home_dir()?;
     let conn = store::open_store(&home.join(STORE_FILE_NAME))?;
@@ -7406,17 +7662,27 @@ fn attach_session(session_id: &str) -> Result<()> {
     let conn = store::open_store(&store_path)?;
     let session = resolve_session_ref(&conn, session_id)?;
     let session_id = session.id.as_str();
+    let session_id_redacted = {
+        let chars: Vec<char> = session_id.chars().collect();
+        if chars.len() <= 8 {
+            "<redacted>".to_string()
+        } else {
+            let prefix: String = chars[..4].iter().collect();
+            let suffix: String = chars[chars.len() - 4..].iter().collect();
+            format!("{prefix}…{suffix}")
+        }
+    };
 
     eprintln!(
         "attached to session {} ({}, \"{}\", status: {})",
-        session_id, session.harness, session.title, session.status
+        session_id_redacted, session.harness, session.title, session.status
     );
     if session.status == RUNNING_SESSION_STATUS {
         eprintln!("following live output; Ctrl+C detaches (the session keeps running)");
     } else {
         eprintln!(
             "session is not running; replaying its recorded output (resume it with `coven run {} --continue {}`)",
-            session.harness, session_id
+            session.harness, session_id_redacted
         );
     }
 
@@ -7721,11 +7987,33 @@ mod tests {
             Some(Command::Research { json: false })
         ));
         match Cli::parse_from(["coven", "calls", "call-1", "--json"]).command {
-            Some(Command::Calls { id, json }) => {
+            Some(Command::Calls { id, json, .. }) => {
                 assert_eq!(id.as_deref(), Some("call-1"));
                 assert!(json);
             }
             other => panic!("expected calls command, got {other:?}"),
+        }
+        match Cli::parse_from(["coven", "calls", "--session", "s-1", "--familiar", "sage"]).command
+        {
+            Some(Command::Calls {
+                id,
+                session,
+                familiar,
+                json,
+            }) => {
+                assert_eq!(id, None);
+                assert_eq!(session.as_deref(), Some("s-1"));
+                assert_eq!(familiar.as_deref(), Some("sage"));
+                assert!(!json);
+            }
+            other => panic!("expected calls command, got {other:?}"),
+        }
+        // A filter narrows the list; it has no meaning beside one call id.
+        for filter in ["--session", "--familiar"] {
+            assert!(
+                Cli::try_parse_from(["coven", "calls", "call-1", filter, "x"]).is_err(),
+                "`coven calls <id> {filter}` must be refused"
+            );
         }
         assert!(matches!(
             Cli::parse_from(["coven", "doctor"]).command,
@@ -9022,7 +9310,7 @@ mod tests {
         match cli.command {
             Some(Command::Tui {
                 native: false,
-                browser: false,
+                browser: None,
             }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
@@ -9036,7 +9324,7 @@ mod tests {
             cli.command,
             Some(Command::Tui {
                 native: true,
-                browser: false
+                browser: None
             })
         ));
     }
@@ -9047,10 +9335,23 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Tui {
-                browser: true,
+                browser: Some(None),
                 native: false
             })
         ));
+    }
+
+    #[test]
+    fn cli_accepts_github_project_only_as_browser_argument() {
+        let cli = Cli::parse_from(["coven", "tui", "--browser", "OpenCoven/coven"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                browser: Some(Some(_)),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["coven", "tui", "--browser", "https://example.org"]).is_err());
     }
 
     #[test]
