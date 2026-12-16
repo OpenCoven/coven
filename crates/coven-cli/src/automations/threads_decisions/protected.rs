@@ -1,4 +1,4 @@
-//! Owner-local, single-use decision artifacts for the protected marker profile.
+//! Owner-local single-use decision artifacts for distinct protected profiles.
 use super::*;
 use crate::timestamp::UtcTime;
 use coven_threads_core::automation_authority::{validate_proposal, verify_dispatch};
@@ -112,6 +112,49 @@ pub(crate) fn consent(
     requested: &Value,
     now: UtcTime,
 ) -> Result<Value> {
+    anyhow::ensure!(
+        d.request["versions"]["manifest"] != super::artifact::PROFILE,
+        "separate artifact confirmation required"
+    );
+    consent_for(
+        conn,
+        home,
+        d,
+        requested,
+        now,
+        "Record the owner-confirmed fixture marker.",
+    )
+}
+
+pub(super) fn artifact_consent(
+    conn: &Connection,
+    home: &Path,
+    d: &ThreadsDecision,
+    requested: &Value,
+    now: UtcTime,
+) -> Result<Value> {
+    anyhow::ensure!(
+        d.request["versions"]["manifest"] == super::artifact::PROFILE,
+        "wrong artifact profile"
+    );
+    consent_for(
+        conn,
+        home,
+        d,
+        requested,
+        now,
+        "Apply the owner-confirmed disposable rehearsal state revision.",
+    )
+}
+
+fn consent_for(
+    conn: &Connection,
+    home: &Path,
+    d: &ThreadsDecision,
+    requested: &Value,
+    now: UtcTime,
+    reason: &str,
+) -> Result<Value> {
     let r = &d.request;
     let owner = r["principal"]["id"].as_str().context("missing owner")?;
     let key = authority_keys::existing_signing_key(conn, home, AuthorityKeyRole::OwnerPrincipal)?
@@ -131,7 +174,7 @@ pub(crate) fn consent(
             "scopes":r["scopes"],"project_id":r["context"]["project_id"],"workspace_id":r["context"]["workspace_id"],
             "runtime_id":runtime["id"],"runtime_descriptor_digest":runtime["descriptor_digest"],"runtime_capabilities":runtime["capabilities"],
             "versions":r["versions"],"use":{"kind":"single_use"},"issued_at":at,"expires_at":r["replay"]["expires_at"],
-            "nonce":format!("approve:{}",uuid::Uuid::new_v4()),"rationale":{"text":"Record the owner-confirmed fixture marker.","privacy":"internal"}
+            "nonce":format!("approve:{}",uuid::Uuid::new_v4()),"rationale":{"text":reason,"privacy":"internal"}
         }),
         Domain::Approval,
         &RoleSigner(&key),

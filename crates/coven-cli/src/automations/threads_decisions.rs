@@ -46,6 +46,7 @@ use super::contract::authority::{
     AuthorityCapabilities, AuthorityOutcome, AuthorityThreadsBinding, RiskClass,
 };
 use super::owner_grants;
+pub(crate) mod artifact;
 pub(crate) mod protected;
 
 pub(crate) const AUTOMATION_THREADS_DECISIONS_SCHEMA_SQL: &str = "
