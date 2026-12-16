@@ -442,3 +442,42 @@ fn a_record_made_during_an_interrupted_import_follows_the_entire_history() {
     assert_eq!(ids(&rows(home.path())), ids(&expected));
     assert_eq!(copy(home.path()), expected);
 }
+
+#[test]
+fn a_replacement_immediately_after_publication_is_imported() {
+    let home = home();
+    let conn = store(home.path());
+    let first = call("first", "completed", None);
+    let external = call("external", "completed", None);
+    record(home.path(), &conn, &first).unwrap();
+    fs::remove_file(calls_path(home.path())).unwrap();
+    let mut replaced = false;
+    refresh_with(home.path(), &conn, |path, file| {
+        let identity = save_file(path, file)?;
+        if !replaced {
+            replaced = true;
+            older_coven_writes(home.path(), |calls| calls.push(external.clone()));
+        }
+        Ok(identity)
+    })
+    .unwrap();
+    assert!(replaced);
+    assert_eq!(rows(home.path()), [first, external]);
+    assert_eq!(copy(home.path()), rows(home.path()));
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_preparation_refuses_a_link_to_another_store() {
+    let source = home();
+    let target = home();
+    let conn = store(source.path());
+    record(source.path(), &conn, &call("private", "completed", None)).unwrap();
+    std::os::unix::fs::symlink(
+        crate::api::store_path(source.path()),
+        crate::api::store_path(target.path()),
+    )
+    .unwrap();
+    assert!(prepare_reset(target.path()).is_err());
+    assert!(!calls_path(target.path()).exists());
+}

@@ -137,12 +137,11 @@ pub(super) fn has_open_call(conn: &Connection, session_id: &str) -> Result<bool>
 
 /// Close the `running` call of `session_id`. Returns whether one changed.
 pub(super) fn close_session_call(
-    coven_home: &Path,
     conn: &Connection,
     session_id: &str,
     closing: &Closing<'_>,
 ) -> Result<bool> {
-    close_where(coven_home, conn, "session_id", session_id, closing)
+    close_where(conn, "session_id", session_id, closing)
 }
 
 /// Close one call by its id. Returns whether it changed.
@@ -153,11 +152,14 @@ pub(super) fn close_call(
     call_id: &str,
     closing: &Closing<'_>,
 ) -> Result<bool> {
-    close_where(coven_home, conn, "id", call_id, closing)
+    let changed = close_where(conn, "id", call_id, closing)?;
+    if changed {
+        warn_stale_copy(refresh_copy(coven_home, conn));
+    }
+    Ok(changed)
 }
 
 fn close_where(
-    coven_home: &Path,
     conn: &Connection,
     column: &str,
     value: &str,
@@ -187,7 +189,6 @@ fn close_where(
     transaction
         .commit()
         .context("failed to commit a closed Coven Call")?;
-    warn_stale_copy(refresh_copy(coven_home, conn));
     Ok(true)
 }
 
@@ -314,6 +315,14 @@ fn table_exists(conn: &Connection) -> Result<bool> {
 /// Bring the file and the table together: take in what someone else wrote to
 /// the file, then write the file if it does not hold the newest change.
 pub(super) fn refresh_copy(coven_home: &Path, conn: &Connection) -> Result<()> {
+    refresh_with(coven_home, conn, save_file)
+}
+
+fn refresh_with(
+    coven_home: &Path,
+    conn: &Connection,
+    mut publish: impl FnMut(&Path, &CovenCallsFile) -> Result<String>,
+) -> Result<()> {
     let _writing = lock_ledger(coven_home)?;
     let path = calls_path(coven_home);
     loop {
@@ -327,13 +336,13 @@ pub(super) fn refresh_copy(coven_home: &Path, conn: &Connection) -> Result<()> {
         let revision = copy_state(&snapshot)?.revision;
         let calls = select(&snapshot, CallFilter::default())?;
         drop(snapshot);
-        save_file(&path, &CovenCallsFile { version: 1, calls })?;
+        let published = publish(&path, &CovenCallsFile { version: 1, calls })?;
         let transaction = begin(conn)?;
         finish_deferred(&transaction)?;
         transaction
             .execute(
                 "UPDATE coven_calls_copy SET copied_revision = ?1, copied_file = ?2",
-                params![revision, file_identity(&path)?],
+                params![revision, published],
             )
             .context("failed to note which Coven Calls were copied")?;
         transaction.commit()?;
@@ -350,7 +359,7 @@ fn is_current(path: &Path, state: &CopyState) -> Result<bool> {
 }
 
 /// Say that the copy is behind. The call itself is safe in the store.
-fn warn_stale_copy(result: Result<()>) {
+pub(super) fn warn_stale_copy(result: Result<()>) {
     if let Err(error) = result {
         // Not `eprintln!`: it panics when stderr is closed, and this runs on
         // the daemon's settlement worker.
@@ -392,6 +401,16 @@ fn import(coven_home: &Path, conn: &Connection, incomplete: &mut bool) -> Result
         transaction
             .commit()
             .context("failed to commit imported Coven Calls")?;
+    }
+    // A session may have exited before its batch was visible. After all
+    // batches commit, either this pass or the normal exit callback sees it.
+    // A crash before the import marker commits retries this pass on restart.
+    for call in &file.calls {
+        if is_running(call) {
+            if let Some(session) = call.session_id.as_deref() {
+                super::settle_in_store(coven_home, conn, session, None)?;
+            }
+        }
     }
     let transaction = begin(conn)?;
     finish_deferred(&transaction)?;
@@ -463,7 +482,7 @@ fn written_by_someone_else(coven_home: &Path, conn: &Connection) -> Result<bool>
 
 /// What the file looks like without opening it. Every writer replaces the
 /// file, so a new one differs in its identity, its time or its size.
-fn file_identity(path: &Path) -> Result<Option<String>> {
+pub(super) fn file_identity(path: &Path) -> Result<Option<String>> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -596,6 +615,9 @@ pub(crate) fn forget_after_reset(coven_home: &Path) -> Result<()> {
 /// or bring one up to date.
 fn open_for_reset(coven_home: &Path) -> Result<Option<Connection>> {
     let path = crate::api::store_path(coven_home);
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("{} is a symbolic link", path.display());
+    }
     match crate::store::open_existing_store_read_only(&path)? {
         Some(conn) if table_exists(&conn)? => {}
         _ => return Ok(None),

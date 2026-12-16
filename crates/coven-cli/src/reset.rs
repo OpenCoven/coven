@@ -1227,7 +1227,7 @@ fn finish_calls(home: &Path, calls: StoredCalls, report: &ResetReport) {
         StoredCalls::Kept => "they are not in the backup".to_string(),
     };
     eprintln!(
-        "warning: Coven Calls are still in the session store and will be listed again: {problem}. `coven reset --feature sessions --apply` removes them with the sessions."
+        "warning: Coven Calls are still in the session store and will be listed again: {problem}. After fixing the copy problem, retry `coven reset --feature metadata --apply` to back up and clear the calls."
     );
 }
 
@@ -2168,7 +2168,15 @@ mod tests {
             .join(report.backup.expect("apply creates a backup"))
             .join("metadata/cave-coven-calls.json");
         assert_eq!(fs::read_to_string(backup)?, "{ not json");
-        assert_eq!(listed_calls(&home)?, [call]);
+        assert_eq!(listed_calls(&home)?, [call.as_str()]);
+        let retry = execute(home.clone(), request(&["metadata"], false, true))?;
+        let copy = home
+            .join(retry.backup.unwrap())
+            .join("metadata/cave-coven-calls.json");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(copy)?)?;
+        assert_eq!(saved["calls"][0]["id"], call);
+        assert_eq!(stored_call_count(&home)?, 0);
+        assert!(listed_calls(&home)?.is_empty());
         Ok(())
     }
 

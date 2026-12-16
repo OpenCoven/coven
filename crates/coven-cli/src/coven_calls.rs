@@ -280,6 +280,21 @@ pub fn settle_session(
     session_id: &str,
     artifact: Option<&str>,
 ) -> Result<bool> {
+    let changed = settle_in_store(coven_home, conn, session_id, artifact)?;
+    if changed {
+        ledger::warn_stale_copy(ledger::refresh_copy(coven_home, conn));
+    }
+    Ok(changed)
+}
+
+// Import already holds the copy lock. Reuse the same terminal status and
+// artifact rules there, leaving the single copy rewrite to the importer.
+fn settle_in_store(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+) -> Result<bool> {
     // The daemon asks this for every session that exits, and most have no
     // call: that costs one indexed lookup however many calls are stored.
     if !ledger::has_open_call(conn, session_id)? {
@@ -301,7 +316,6 @@ pub fn settle_session(
     let artifact = artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
     let capped = artifact.as_deref().map(cap_artifact);
     ledger::close_session_call(
-        coven_home,
         conn,
         session_id,
         &closing(status, &session.updated_at, &capped),
@@ -906,7 +920,7 @@ fn load_file(path: &Path) -> Result<CovenCallsFile> {
     }
 }
 
-fn save_file(path: &Path, file: &CovenCallsFile) -> Result<()> {
+fn save_file(path: &Path, file: &CovenCallsFile) -> Result<String> {
     // Ensure parent directory exists.
     if let Some(parent) = path.parent() {
         if !parent.is_dir() {
@@ -927,9 +941,12 @@ fn save_file(path: &Path, file: &CovenCallsFile) -> Result<()> {
         .and_then(|()| staged.sync_all())
         .with_context(|| format!("failed to write tmp {}", tmp.display()))?;
     drop(staged);
+    // Identify the bytes we wrote, not a replacement that could arrive
+    // immediately after publication. Windows finalizes mtime on close.
+    let identity = ledger::file_identity(&tmp)?.context("staged calls copy disappeared")?;
     fs::rename(&tmp, path)
         .with_context(|| format!("failed to rename {} → {}", tmp.display(), path.display()))?;
-    Ok(())
+    Ok(identity)
 }
 
 fn now_iso() -> String {
@@ -1293,6 +1310,24 @@ mod tests {
 
         assert_eq!(home.stored(&first).status, "completed");
         assert_eq!(home.stored(&second).status, "running");
+    }
+
+    #[test]
+    fn import_settles_a_session_that_exited_before_its_call_was_visible() {
+        let home = Home::new();
+        let old = Home::new();
+        let id = old.call("legacy");
+        fs::copy(calls_path(old.path()), calls_path(home.path())).unwrap();
+        home.session("legacy", "completed");
+        home.output("legacy", &assistant_frame("Finished during import."));
+        assert!(!settle_session(home.path(), &home.conn, "legacy", None).unwrap());
+        reconcile_copy(home.path()).unwrap();
+        let call = home.stored(&id);
+        assert_eq!(call.status, "completed");
+        assert_eq!(call.artifact.as_deref(), Some("Finished during import."));
+        assert!(call.ended_at.is_some());
+        assert_eq!(load_file(&calls_path(home.path())).unwrap().calls, [call]);
+        assert!(!settle_session(home.path(), &home.conn, "legacy", None).unwrap());
     }
 
     #[test]
