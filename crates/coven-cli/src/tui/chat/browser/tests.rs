@@ -15,13 +15,13 @@ fn draw(b: &mut Browser, w: u16, h: u16) -> String {
 #[test]
 fn sample_history_filters_and_undo_keep_evidence_separate() {
     let mut b = Browser::default();
-    b.key(K::Char('1'));
+    b.key(K::Char('9'));
     b.key(K::Char('/'));
     b.event(Event::Paste("Show Linux blockers".into()));
     b.key(K::Enter);
     assert_eq!(b.ids(), [1]);
     b.key(K::Enter);
-    assert_eq!(b.tab(), Tab::Source);
+    assert_eq!(b.tab(), Tab::Evidence);
     b.key(K::Left);
     assert_eq!(b.ids(), [1]);
     b.key(K::Right);
@@ -73,6 +73,7 @@ fn cancelled_and_failed_generations_leave_the_last_page_intact() {
 fn all_pages_survive_resize_and_empty_lists() {
     let mut b = Browser::default();
     for (tab, _) in TABS {
+        b.state.pos.sample = true;
         b.go(tab);
         for (w, h) in [
             (12, 6),
@@ -88,7 +89,7 @@ fn all_pages_survive_resize_and_empty_lists() {
             if w >= 32 {
                 assert!(text.contains("coven://"))
             }
-            if tab == Tab::Release && w >= 80 {
+            if tab == Tab::Overview && w >= 80 {
                 assert!(text.contains("SAMPLE"));
                 assert!(text.contains("Session recovery"));
                 assert!(text.contains("6 / 8 passed"));
@@ -145,9 +146,9 @@ fn mouse_tab_and_keyboard_selection_agree() {
         row: rect.y,
         modifiers: crossterm::event::KeyModifiers::NONE,
     }));
-    assert_eq!(b.tab(), Tab::Compare);
+    assert_eq!(b.tab(), Tab::Changes);
     b.key(K::BackTab);
-    assert_eq!(b.tab(), Tab::Release);
+    assert_eq!(b.tab(), Tab::Overview);
 }
 
 #[test]
@@ -288,4 +289,51 @@ fn component_links_disclosures_and_atomic_import() {
     }
     b.key(K::Left);
     assert_eq!(b.state.pos.index, 0);
+}
+
+#[test]
+fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
+    let mut b = Browser::default();
+    let row = |label: &str, kind| Row {
+        id: label.into(),
+        kind,
+        label: label.into(),
+        detail: "@@ section one\n+abc\n@@ section two\n-def".into(),
+    };
+    b.panel.data = Some(session::Review {
+        title: "Live".into(),
+        summary: "codex".into(),
+        pages: [
+            vec![row("changes", Kind::Tree)],
+            vec![
+                row("first", Kind::Diff),
+                row("Decision", Kind::Card),
+                row("second", Kind::Diff),
+            ],
+            vec![],
+            vec![],
+        ],
+        target: None,
+    });
+    b.go(Tab::Overview);
+    b.key(K::Enter);
+    assert_eq!(b.tab(), Tab::Changes);
+    for (w, h) in [(32, 12), (54, 16), (80, 24), (120, 30), (220, 54)] {
+        assert!(!draw(&mut b, w, h).contains("SAMPLE"));
+    }
+    b.key(K::Char(']'));
+    let first = draw(&mut b, 96, 24);
+    assert!(first.contains("+abc") && !first.contains("-def"));
+    b.key(K::Char(']'));
+    let second = draw(&mut b, 96, 24);
+    assert!(!second.contains("+abc") && second.contains("-def"));
+    b.key(K::Char('n'));
+    assert_eq!((b.state.pos.index, b.hunk), (2, 0));
+    b.key(K::Char('p'));
+    assert_eq!(b.state.pos.index, 0);
+    b.key(K::Left);
+    assert_eq!(b.tab(), Tab::Overview);
+    b.key(K::Char('t'));
+    assert_eq!(b.tab(), Tab::Overview);
+    assert!(b.job.is_none() && b.mode.is_none());
 }

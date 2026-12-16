@@ -108,12 +108,24 @@ impl Browser {
             " ✦ coven ",
             ink(PRIMARY).add_modifier(Modifier::BOLD),
         );
-        let labels = ["Git", "Run", "OS", "List", "Log", "AI", "Web", "Live", "?"];
+        let labels = if self.state.pos.sample {
+            [
+                "Git", "Run", "OS", "List", "Log", "Page", "Web", "Live", "?",
+            ]
+        } else {
+            [
+                "Git", "Info", "Diff", "Log", "Refs", "Page", "Web", "Live", "?",
+            ]
+        };
         let mut buttons = Vec::new();
         for (i, (_, name)) in TABS.iter().enumerate() {
-            let name = if w >= 110 {
-                *name
-            } else if w >= 76 {
+            let name = if w >= 118 {
+                if self.state.pos.sample && (1..=4).contains(&i) {
+                    ["Release", "Compare", "Checklist", "Source"][i - 1]
+                } else {
+                    *name
+                }
+            } else if w >= 84 {
                 labels[i]
             } else {
                 ""
@@ -153,7 +165,9 @@ impl Browser {
         }
         let provenance = match tab {
             Tab::GitHub => "PUBLIC HTML · READ ONLY",
-            Tab::Release | Tab::Compare | Tab::Source | Tab::Tasks => "SAMPLE · run #482",
+            _ if self.live_tab() && self.panel.newer => "NEW ACTIVITY · R REFRESH",
+            _ if self.live_tab() => "DAEMON · SNAPSHOT",
+            Tab::Overview | Tab::Changes | Tab::Evidence | Tab::Activity => "SAMPLE · run #482",
             Tab::Page if self.state.generated.as_ref().is_some_and(|d| d.imported) => {
                 "CHAT · unverified"
             }
@@ -173,16 +187,35 @@ impl Browser {
             if wide { 3 } else { 1 },
             u16::from(area.height >= 29),
         ));
-        if tab == Tab::GitHub {
+        if self.live_tab() {
+            self.session_content(f, body);
+        } else if tab == Tab::GitHub {
             self.project(f, body);
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\nTab / Shift+Tab   cycle pages · 0–8 open a tab\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nGitHub saves local bookmarks and history. Other pages last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nGitHub saves local bookmarks and history. Other pages last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
         let items: &[(char, &str)] = match tab {
+            Tab::Changes if self.live_tab() => &[
+                ('n', "N File"),
+                ('p', "P Prev"),
+                ('[', "[ Hunk"),
+                (']', "] Hunk"),
+                ('d', "D Decision"),
+                ('r', "R Refresh"),
+                ('7', "7 Sessions"),
+            ],
+            _ if self.live_tab() => &[
+                ('1', "1 Overview"),
+                ('2', "2 Changes"),
+                ('3', "3 Activity"),
+                ('4', "4 Evidence"),
+                ('r', "R Refresh"),
+                ('7', "7 Sessions"),
+            ],
             Tab::GitHub if self.project_view.library_index.is_some() => {
                 &[('b', "B Close"), ('o', "O Open")]
             }
@@ -250,7 +283,7 @@ impl Browser {
                 ('u', "U Undo"),
                 ('?', "Help"),
             ],
-            Tab::Sessions => &[('r', "R Refresh"), ('g', "G New page"), ('o', "O Open")],
+            Tab::Sessions => &[('r', "R Refresh"), ('9', "9 Sample"), ('?', "? Help")],
             _ => &[
                 ('f', "F Blockers"),
                 ('c', "C Compare"),
@@ -278,6 +311,8 @@ impl Browser {
         } else {
             let tip = if self.job.is_some() {
                 " Generating locally…  Esc cancel"
+            } else if self.panel.busy() {
+                " Reading session…  Esc cancel"
             } else if self.github.reader().busy() {
                 " Reading GitHub…  Esc cancel"
             } else if self.reader.busy() {
@@ -323,6 +358,17 @@ impl Browser {
                         |url| format!(" ↗ {url}"),
                     );
                 line(f, prompt, text, ink(ACCENT).bg(color(SURFACE)));
+            } else if tip.is_empty() && (self.live_tab() || tab == Tab::Sessions) {
+                line(
+                    f,
+                    prompt,
+                    if tab == Tab::Sessions {
+                        " Enter Inspect   ·   F3 Current   ·   Esc Chat"
+                    } else {
+                        " Enter Explore   ·   F3 Current   ·   7 Sessions   ·   ? Help"
+                    },
+                    ink(ACCENT),
+                );
             } else if tip.is_empty() {
                 let items: &[(char, &str)] = if w < 68 {
                     &[('g', "G Generate"), ('/', "/ Filter"), ('?', "? Help")]
@@ -383,13 +429,47 @@ impl Browser {
             );
         }
     }
+    fn session_content(&mut self, f: &mut Frame, area: Rect) {
+        let area = area.inner(Margin::new(area.width.saturating_sub(174) / 2, 0));
+        let Some(data) = self.panel.data.as_ref() else {
+            line(f, row(area, 0), self.tab().name(), strong());
+            let msg = if self.panel.busy() {
+                "Reading session records…"
+            } else {
+                self.panel
+                    .error
+                    .unwrap_or("7 Sessions · F3 current · R retry")
+            };
+            line(f, row(area, 2), msg, ink(DIM));
+            return;
+        };
+        line(
+            f,
+            row(area, 0),
+            &data.title,
+            ink(TEXT).add_modifier(Modifier::BOLD),
+        );
+        let section = self.tab().name();
+        let offset = if area.height >= 12 {
+            line(f, row(area, 1), &data.summary, ink(ACCENT));
+            if area.height >= 20 {
+                3
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+        let body = Rect::new(area.x, area.y + offset, area.width, area.height - offset);
+        self.components(f, body, section);
+    }
     fn content(&mut self, f: &mut Frame, body: Rect) {
         let tab = self.tab();
         let i = self.state.pos.index;
         let title = match tab {
-            Tab::Release => "Release review".into(),
-            Tab::Compare => "Platform comparison".into(),
-            Tab::Tasks => format!(
+            Tab::Overview => "Release review".into(),
+            Tab::Changes => "Platform comparison".into(),
+            Tab::Activity => format!(
                 "Follow-up checklist   {}/{} done",
                 self.state
                     .tasks
@@ -398,7 +478,7 @@ impl Browser {
                     .count(),
                 self.state.tasks.len()
             ),
-            Tab::Source => "Source logs · Enter adds a task".into(),
+            Tab::Evidence => "Source logs · Enter adds a task".into(),
             Tab::Page => self
                 .state
                 .generated
@@ -427,7 +507,7 @@ impl Browser {
             self.hits.push((r, Hit::Key(K::Char('s'))));
             offset = if body.height >= 16 { 3 } else { 2 };
         }
-        if tab == Tab::Release && self.state.chart && body.height >= 12 {
+        if tab == Tab::Overview && self.state.chart && body.height >= 12 {
             let h = if body.height >= 20 { 6 } else { 3 };
             let r = Rect::new(body.x, body.y + offset, body.width, h);
             let [left, right] = Layout::horizontal([
@@ -474,7 +554,7 @@ impl Browser {
                 plot,
             );
             offset += h + u16::from(body.height >= 20);
-        } else if tab == Tab::Compare {
+        } else if tab == Tab::Changes {
             for os in ["macOS", "Linux", "Windows"] {
                 let count = CHECKS.iter().filter(|c| c.os == os).count();
                 let pass = CHECKS.iter().filter(|c| c.os == os && c.passed).count();
@@ -495,7 +575,7 @@ impl Browser {
         let ids = self.ids();
         let focus = i;
         let subtitle = match tab {
-            Tab::Release | Tab::Compare => format!(
+            Tab::Overview | Tab::Changes => format!(
                 "{} check{} · {} · {}",
                 ids.len(),
                 if ids.len() == 1 { "" } else { "s" },
@@ -506,7 +586,7 @@ impl Browser {
                     None => "All",
                 }
             ),
-            Tab::Tasks => "Space toggles · sample results stay unchanged".into(),
+            Tab::Activity => "Space toggles · sample results stay unchanged".into(),
             Tab::Docs => "Enter follows links · [ ] history".into(),
             Tab::Page if self.source().is_some() => {
                 let source = self.source().unwrap();
@@ -562,7 +642,7 @@ impl Browser {
         for (j, &id) in ids.iter().skip(top).take(room).enumerate() {
             let target = row(list, (j * stride) as u16 + 1);
             let (label, tint) = match tab {
-                Tab::Tasks => (
+                Tab::Activity => (
                     format!(
                         "[{}] {} · {}",
                         if self.state.checked[id] { "x" } else { " " },
@@ -600,7 +680,7 @@ impl Browser {
             self.hits.push((target, Hit::Row(id)));
         }
         let text = match tab {
-            Tab::Tasks => CHECKS[i].task.to_owned(),
+            Tab::Activity => CHECKS[i].task.to_owned(),
             _ => {
                 let c = &CHECKS[i];
                 format!(

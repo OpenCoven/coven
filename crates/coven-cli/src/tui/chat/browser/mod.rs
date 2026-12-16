@@ -6,6 +6,7 @@ mod library;
 mod render;
 mod sample;
 mod selection;
+mod session;
 use coven_workspace::{
     page::{Kind, Page, Row},
     reader::{
@@ -22,10 +23,10 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 enum Tab {
     #[default]
     GitHub,
-    Release,
-    Compare,
-    Tasks,
-    Source,
+    Overview,
+    Changes,
+    Activity,
+    Evidence,
     Page,
     Docs,
     Sessions,
@@ -33,10 +34,10 @@ enum Tab {
 }
 const TABS: [(Tab, &str); 9] = [
     (Tab::GitHub, "GitHub"),
-    (Tab::Release, "Release"),
-    (Tab::Compare, "Compare"),
-    (Tab::Tasks, "Checklist"),
-    (Tab::Source, "Source"),
+    (Tab::Overview, "Overview"),
+    (Tab::Changes, "Changes"),
+    (Tab::Activity, "Activity"),
+    (Tab::Evidence, "Evidence"),
     (Tab::Page, "Page"),
     (Tab::Docs, "Docs"),
     (Tab::Sessions, "Sessions"),
@@ -52,6 +53,7 @@ impl Tab {
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Location {
+    sample: bool,
     tab: Tab,
     index: usize,
     filter: Option<bool>,
@@ -95,6 +97,7 @@ impl Default for State {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    Decision,
     Ask,
     Address,
     Project,
@@ -108,6 +111,7 @@ enum Mode {
 impl Mode {
     fn label(self) -> &'static str {
         match self {
+            Self::Decision => "Proposal ID",
             Self::Ask => "Filter",
             Self::Address => "Open",
             Self::Project => "GitHub",
@@ -145,6 +149,7 @@ pub(super) struct Browser {
     github: Explorer,
     project_view: github::View,
     suggestion: usize,
+    panel: session::Panel,
     sessions: Vec<Row>,
     job: Option<Receiver<Reply>>,
     anchor: Option<usize>,
@@ -169,9 +174,12 @@ impl Browser {
     }
     fn ids(&self) -> Vec<usize> {
         let loc = self.state.pos;
+        if self.live_tab() {
+            return (0..self.session_rows().len()).collect();
+        }
         match loc.tab {
-            Tab::Source => (0..CHECKS.len()).collect(),
-            Tab::Tasks => self.state.tasks.clone(),
+            Tab::Evidence => (0..CHECKS.len()).collect(),
+            Tab::Activity => self.state.tasks.clone(),
             Tab::Page => (0..self
                 .state
                 .generated
@@ -179,7 +187,7 @@ impl Browser {
                 .map_or(0, |d| d.page.rows.len()))
                 .collect(),
             Tab::Sessions => (0..self.sessions.len()).collect(),
-            Tab::Release | Tab::Compare => CHECKS
+            Tab::Overview | Tab::Changes => CHECKS
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| {
@@ -210,6 +218,15 @@ impl Browser {
     }
     fn go(&mut self, tab: Tab) {
         let mut pos = self.state.pos;
+        if !matches!(
+            tab,
+            Tab::Overview | Tab::Changes | Tab::Activity | Tab::Evidence
+        ) {
+            pos.sample = false;
+        }
+        if tab != pos.tab && !pos.sample {
+            pos.index = 0;
+        }
         if tab != pos.tab
             && (matches!(
                 tab,
@@ -283,10 +300,15 @@ impl Browser {
             .take(100)
             .map(|s| Row {
                 id: s.id.clone(),
-                label: format!("{} · {}", short(&s.harness), short(&s.status)),
+                label: format!("{} · {}", short(&s.status), short(&s.title)),
                 detail: format!(
                     "{}\n{}\n{}",
-                    short(&s.title),
+                    format_args!(
+                        "{} · {}\n{}",
+                        short(&s.harness),
+                        short(s.familiar_id.as_deref().unwrap_or("Unbound")),
+                        short(&s.title)
+                    ),
                     short(&s.id),
                     short(&s.updated_at)
                 ),
@@ -315,9 +337,12 @@ impl Browser {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        self.github.reader().busy() || self.reader.busy() || self.job.is_some()
+        self.panel.busy() || self.github.reader().busy() || self.reader.busy() || self.job.is_some()
     }
     pub(super) fn poll(&mut self) -> bool {
+        if self.poll_panel() {
+            return true;
+        }
         if let Some(result) = self.github.poll() {
             self.arrived(result);
             return true;
@@ -353,6 +378,7 @@ impl Browser {
     pub(super) fn cancel(&mut self) -> bool {
         if self.review.take().is_some()
             || self.mode.take().is_some()
+            || self.panel.cancel()
             || self.github.cancel()
             || self.reader.cancel()
             || self.job.take().is_some()
@@ -375,6 +401,7 @@ impl Browser {
         self.mode = Some(mode);
         self.input.clear();
         self.notice = match mode {
+            Mode::Decision => "Read an independent Ward proposal for this familiar",
             Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
             Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
             Mode::Edit => "Local model · revise the current generated page",
@@ -427,6 +454,7 @@ impl Browser {
                 self.notice = self.github.find(line).err().unwrap_or("Match").into()
             }
             Mode::Find => self.notice = self.reader.find(line).err().unwrap_or("Match").into(),
+            Mode::Decision => self.choose_decision(line),
             Mode::Ask => self.command(line),
             Mode::Generate | Mode::Edit => {
                 #[cfg(feature = "local-layout")]
@@ -475,13 +503,13 @@ impl Browser {
             }
             self.checkpoint();
             self.state.tasks = tasks;
-            self.go(Tab::Tasks);
+            self.go(Tab::Activity);
         } else if has(&["chart", "trend"]) {
             self.checkpoint();
             self.state.chart = !has(&["hide", "remove"]);
-            self.go(Tab::Release)
+            self.go(Tab::Overview)
         } else if has(&["source", "log"]) {
-            self.go(Tab::Source)
+            self.go(Tab::Evidence)
         } else if has(&["session"]) {
             self.go(Tab::Sessions)
         } else if has(&["undo"]) {
@@ -498,11 +526,11 @@ impl Browser {
                 None
             };
             let tab = if has(&["compare", "platforms"]) {
-                Tab::Compare
+                Tab::Changes
             } else {
-                Tab::Release
+                Tab::Overview
             };
-            if tab == Tab::Release
+            if tab == Tab::Overview
                 && os.is_none()
                 && filter.is_none()
                 && !has(&["all", "reset", "release"])
@@ -513,6 +541,7 @@ impl Browser {
             self.checkpoint();
             self.visit(Location {
                 tab,
+                sample: true,
                 filter,
                 os,
                 index: 0,
@@ -521,6 +550,10 @@ impl Browser {
     }
     fn activate(&mut self) {
         let i = self.state.pos.index;
+        if self.live_tab() {
+            self.open_record();
+            return;
+        }
         if self.tab() == Tab::GitHub {
             self.project_activate();
             return;
@@ -541,7 +574,7 @@ impl Browser {
             return;
         }
         match self.tab() {
-            Tab::Tasks => {
+            Tab::Activity => {
                 self.checkpoint();
                 self.state.checked[i] = !self.state.checked[i];
             }
@@ -577,15 +610,18 @@ impl Browser {
                     _ => self.focus_detail = !self.focus_detail,
                 }
             }
-            Tab::Source => {
+            Tab::Evidence => {
                 self.checkpoint();
                 if !self.state.tasks.contains(&i) {
                     self.state.tasks.push(i)
                 }
-                self.go(Tab::Tasks)
+                self.go(Tab::Activity)
             }
-            Tab::Sessions => self.refresh = true,
-            _ => self.go(Tab::Source),
+            Tab::Sessions => {
+                let id = self.sessions[i].id.clone();
+                self.open_session(Some(&id), None);
+            }
+            _ => self.go(Tab::Evidence),
         }
     }
     fn edit_input(&mut self, s: &str) {
@@ -633,6 +669,7 @@ impl Browser {
                         Hit::Row(i) => {
                             if !self.busy() {
                                 self.scroll = 0;
+                                self.hunk = 0;
                                 if self.tab() == Tab::GitHub {
                                     if self.github.current().is_none() {
                                         self.suggestion = i;
@@ -729,6 +766,17 @@ impl Browser {
             self.scroll = 0;
             return;
         }
+        if self.hunk_key(key) {
+            return;
+        }
+        if key == K::Char('9') {
+            self.visit(Location {
+                tab: Tab::Overview,
+                sample: !self.state.pos.sample,
+                ..Location::default()
+            });
+            return;
+        }
         if key == K::Char('>') {
             self.scroll = self.scroll.saturating_add(2);
             return;
@@ -739,6 +787,9 @@ impl Browser {
         }
         self.scroll = 0;
         self.hunk = 0;
+        if self.live_tab() && self.live_key(key) {
+            return;
+        }
         if self.tab() == Tab::GitHub && self.project_key(key) {
             return;
         }
@@ -758,7 +809,7 @@ impl Browser {
             K::PageUp => self.step(-6),
             K::PageDown => self.step(6),
             K::Enter | K::Char(' ') => self.activate(),
-            K::Char('/') => self.start(Mode::Ask),
+            K::Char('/') if self.state.pos.sample => self.start(Mode::Ask),
             K::Char('o') => self.start(Mode::Address),
             K::Char('i') => self.import = true,
             K::Char('e')
@@ -835,6 +886,7 @@ impl Browser {
                     self.notice = "P bookmarks a view".into()
                 }
             }
+            _ if !self.state.pos.sample => {}
             K::Char('a') => self.command("all"),
             K::Char('f') => self.command("show blockers"),
             K::Char('c') => self.command("compare platforms"),

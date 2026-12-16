@@ -16,6 +16,10 @@ pub(super) struct View {
 impl Browser {
     pub(in crate::tui::chat) fn for_home(home: Option<&std::path::Path>) -> Self {
         Self {
+            panel: session::Panel {
+                home: home.map(std::path::Path::to_owned),
+                ..Default::default()
+            },
             project_view: View {
                 library: library::Library::load(home),
                 ..View::default()

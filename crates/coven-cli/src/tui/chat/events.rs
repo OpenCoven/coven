@@ -83,6 +83,7 @@ pub(super) fn run_event_loop(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
                     match key.code {
+                        KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if ctrl => app.workspace.toggle(),
                         KeyCode::Char('c') if ctrl => {
                             app.interrupt_active_session();
@@ -156,6 +157,7 @@ pub(super) fn run_event_loop(
 
                     match key.code {
                         KeyCode::F(2) => app.browser.open = true,
+                        KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             app.workspace.toggle()
                         }

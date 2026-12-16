@@ -88,6 +88,10 @@ fn body_lines(item: &Row, expanded: bool, width: usize, hunk: usize) -> Vec<Line
             .lines()
             .map(|s| Line::styled(format!("  ├  {s}"), ink(TEXT)))
             .collect(),
+        Kind::Source | Kind::Event | Kind::Card => detail
+            .lines()
+            .map(|s| Line::styled(s.to_string(), ink(TEXT)))
+            .collect(),
         _ => detail
             .lines()
             .map(|s| {
@@ -168,6 +172,15 @@ impl Browser {
             .filter(|_| self.tab() == Tab::Page)
         {
             (&d.page.rows[..], &d.checked[..])
+        } else if self.live_tab() {
+            let section = self.tab().index() - 1;
+            (
+                self.panel
+                    .data
+                    .as_ref()
+                    .map_or(&[][..], |r| &r.pages[section][..]),
+                &[][..],
+            )
         } else {
             (&self.sessions[..], &[][..])
         };
@@ -221,6 +234,8 @@ impl Browser {
         let suffix = if selected_row.kind == Kind::Diff && count > 0 {
             if self.hunk > 0 {
                 format!("   ·   hunk {} / {count}", self.hunk)
+            } else if count == 1 {
+                "   ·   1 hunk".into()
             } else {
                 format!("   ·   {count} hunks")
             }
