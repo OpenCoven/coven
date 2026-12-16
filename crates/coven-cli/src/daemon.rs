@@ -740,6 +740,7 @@ impl LiveSessionRuntime {
                     .find(|candidate| crate::install_conflict::is_runnable(candidate))
             })
             .with_context(|| format!("`{}` is not on PATH", program.display()))
+            .context(crate::automations::missions::MissingHarness)
     }
 
     /// Admits a scoped read launch for `projection` through
@@ -1317,7 +1318,7 @@ impl SessionRuntime for LiveSessionRuntime {
                 coven_home, envelope, &program,
             )
             .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("{error}"));
+            .map_err(anyhow::Error::new);
         }
         let _ = harness;
         anyhow::ensure!(

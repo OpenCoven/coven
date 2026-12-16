@@ -2411,6 +2411,8 @@ pub enum CommandName {
     MissionGet,
     #[serde(rename = "mission.cancel.v1")]
     MissionCancel,
+    #[serde(rename = "mission.recover.v1")]
+    MissionRecover,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2546,6 +2548,7 @@ pub enum CommandPayload {
     MissionSubmit(MissionSubmitPayload),
     MissionGet(MissionGetPayload),
     MissionCancel(MissionCancelPayload),
+    MissionRecover(MissionRecoverPayload),
 }
 
 impl CommandPayload {
@@ -2594,6 +2597,7 @@ impl CommandPayload {
             CommandName::LegacyImport => Ok(Self::LegacyImport(serde_json::from_value(value)?)),
             CommandName::MissionSubmit => Ok(Self::MissionSubmit(serde_json::from_value(value)?)),
             CommandName::MissionGet => Ok(Self::MissionGet(serde_json::from_value(value)?)),
+            CommandName::MissionRecover => Ok(Self::MissionRecover(serde_json::from_value(value)?)),
             CommandName::MissionCancel => Ok(Self::MissionCancel(serde_json::from_value(value)?)),
         }
     }
@@ -2622,6 +2626,7 @@ impl CommandPayload {
             Self::LegacyImport(_) => CommandName::LegacyImport,
             Self::MissionSubmit(_) => CommandName::MissionSubmit,
             Self::MissionGet(_) => CommandName::MissionGet,
+            Self::MissionRecover(_) => CommandName::MissionRecover,
             Self::MissionCancel(_) => CommandName::MissionCancel,
         }
     }
@@ -2942,6 +2947,22 @@ pub struct MissionLimits {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MissionGetPayload {
     pub mission_id: MissionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MissionRecoverPayload {
+    pub mission_id: MissionId,
+    pub expected_principal_id: PrincipalId,
+    pub attempt_id: AttemptId,
+    pub evidence_digest: Sha256Digest,
+    pub disposition: MissionRecoveryDisposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionRecoveryDisposition {
+    FenceStoppedAttempt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

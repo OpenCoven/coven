@@ -420,7 +420,8 @@ export type CommandName =
   | "legacy.import.v1"
   | "mission.submit.v1"
   | "mission.get.v1"
-  | "mission.cancel.v1";
+  | "mission.cancel.v1"
+  | "mission.recover.v1";
 
 export interface CommandOrigin {
   principal: PrincipalRef;
@@ -480,6 +481,7 @@ export interface CommandPayloadByCommand {
   "legacy.import.v1": { source: "codex-automation-toml"; dryRun?: boolean };
   "mission.submit.v1": MissionSubmitPayload;
   "mission.get.v1": { missionId: MissionId };
+  "mission.recover.v1": MissionRecoverPayload;
   "mission.cancel.v1": { missionId: MissionId; reason?: string };
 }
 
@@ -490,6 +492,46 @@ export interface CommandPayloadByCommand {
 
 /** "mission-" + the first 32 hex digits of sha256(adoptionKey) of the submit. */
 export type MissionId = string;
+
+export interface MissionRecoverPayload {
+  missionId: MissionId;
+  expectedPrincipalId: string;
+  attemptId: string;
+  evidenceDigest: string;
+  disposition: "fence_stopped_attempt";
+}
+
+export interface MissionFence {
+  missionId: MissionId;
+  principalId: string;
+  occurrenceId: string;
+  attemptId: string;
+  evidenceDigest: string;
+  runId: string;
+  sessionId: string;
+  disposition: "cancelled" | "timed_out" | "failed" | "ambiguous";
+  execution: "unknown";
+  retryAllowed: false;
+  capacity: "released";
+}
+
+export interface MissionInspectionRequest {
+  action: "coven.automations.mission.get.v1";
+  expectedPrincipalId: string;
+  missionId: MissionId;
+  inspection: true;
+}
+
+export interface MissionInspection extends Partial<Omit<MissionFence, "capacity">> {
+  inspectionVersion: 1;
+  missionId: MissionId;
+  principalId: string;
+  occurrenceId: string;
+  capacity?: "held" | "released";
+  blocker?: string;
+  cause?: "harness_missing" | "harness_unsupported" | "key_missing" | "scopes_missing" | "machine_policy" | "project_unsupported" | "unknown";
+  action?: "install_harness" | "select_admitted_build" | "configure_provider" | "supply_read_scopes" | "review_machine_policy" | "choose_project" | "inspect_store" | "review_evidence" | "fence_stopped_attempt" | "submit_new_mission";
+}
 
 export interface FamiliarRevisionRef {
   /** familiar:<32 hex> */

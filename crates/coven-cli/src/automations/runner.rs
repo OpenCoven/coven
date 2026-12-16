@@ -270,6 +270,25 @@ pub(crate) fn cleanup_terminal_containment_receipts(
                 format!("failed to inspect session `{session_id}` for receipt cleanup: {error}")
             })?;
         if removable {
+            // Keep the guardian's quiescence proof for a failed/interrupted
+            // mission. An exit without a successful wait is also "failed".
+            // These bytes alone never authorize capacity release.
+            let needed: bool = conn
+                .query_row(
+                    "SELECT EXISTS (
+                SELECT 1 FROM automation_runs r
+                JOIN automation_missions m ON m.occurrence_id=r.occurrence_id
+                JOIN sessions s ON s.id=r.session_id
+                WHERE s.id=?1 AND s.status IN ('failed','killed')
+                  AND r.status='running' AND r.authority_profile IS NOT NULL
+                  AND m.envelope_id='r0-read.2')",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "cannot determine mission containment retention")?;
+            if needed {
+                continue;
+            }
             std::fs::remove_file(&path).map_err(|error| {
                 format!(
                     "failed to remove terminal containment receipt `{}`: {error}",

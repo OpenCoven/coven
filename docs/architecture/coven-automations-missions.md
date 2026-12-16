@@ -76,7 +76,7 @@ the command matrix. Both forms go through the same command envelope, adoption
 and error handling.
 
 ```ts
-type MissionCommandName = "mission.submit.v1" | "mission.get.v1" | "mission.cancel.v1";
+type MissionCommandName = "mission.submit.v1" | "mission.get.v1" | "mission.cancel.v1" | "mission.recover.v1";
 
 interface MissionSubmitPayload {
   familiar: { rootId: string; revisionId: string };
@@ -476,9 +476,7 @@ what.
   under a key derived from the mission, so it is asked once. Until the stop
   lands the view is `cancelling`. The stop lands behind the run's stop fence,
   which leaves the run `recovery_required`, so the view is then `reconciling`
-  / `familiar_revision_revoked`, not terminal (M-12). The mission still holds
-  its project's one active slot, because the stopped run may not be over;
-  only Runtime Authority recovery, which is not built yet, settles it. The
+  / `familiar_revision_revoked`, not terminal (M-12). The slot stays held unless the owner explicitly fences a verified stopped attempt under the capacity rules below. The
   stop counts as a revocation only while the revision is withdrawn, and it
   never overrides an outcome the run reached first. The store gate already
   withholds every read from the moment of revocation.
@@ -531,3 +529,43 @@ what.
    mission-specific `RetentionClass`.
 3. **Concurrency per familiar root and project.** M0 allows one active mission per
    familiar root in each project (fail-closed rule 8).
+
+## Owner inspection and interrupted work (#1313)
+
+Read `coven missions owner --json` and keep the reviewed principal with the prepared submission, adoption key and original request bytes. If the submitting client loses the reply, replay the exact request and key against that principal. A new key means new work. A missing owner, changed principal, unknown reply or inaccessible daemon requires reconciliation before another submit.
+
+For an existing mission, use `coven missions --expected-principal "$owner" inspect "$mission" --json`. This is the owner-local flat action `coven.automations.mission.get.v1` with `inspection: true`, `missionId` and `expectedPrincipalId`. Ordinary get, watch, submit and cancel views retain their existing shape. Require `inspectionVersion: 1` and matching identities. An older daemon rejects the flag. An older CLI rejects the subcommand. A client should keep the original status visible and offer an upgrade when it cannot inspect.
+
+### Explaining unavailable work
+
+Use the inspection only for the mission being displayed. The daemon persists a bounded code at refusal. Inspection accepts only the exact versioned representation. It never interprets old error prose as evidence. Display a generic explanation for legacy data, unknown fields or unsupported codes. Never display a raw launch error or ask a client to repeat the harness admission logic.
+
+| Cause | Action | Suggested presentation |
+|---|---|---|
+| `harness_missing` | `install_harness` | Make the admitted Claude Code executable available to the daemon and restart it. |
+| `harness_unsupported` | `select_admitted_build` | Select the exact admitted executable. A matching version number alone is insufficient. |
+| `key_missing` | `configure_provider` | Save the provider key through `coven automations api-key set` on the owner machine. |
+| `scopes_missing` | `supply_read_scopes` | Prepare a new request with explicit project read scopes. |
+| `project_unsupported` | `choose_project` | Choose a project directory below the home folder or a separate project directory. |
+| `machine_policy` | `review_machine_policy` | Ask the administrator to review managed settings or use a supported machine. |
+| `unknown` | `inspect_store` | Coven could not establish the launch prerequisites. Check the owner daemon. |
+
+Invalid scope syntax and projects inside COVEN_HOME fail validation before a mission exists. For accepted submissions, expiration and revision standing precede runtime preflight. Executable resolution precedes socket-path and machine-policy checks, binary and version admission, then provider configuration. Expiration wins at the end of preflight. Missing scopes and project suitability are checked after preflight. The launch still enforces the signed grant and current policy.
+
+### Capacity after interruption
+
+A stopped process can leave result, delivery or side effects unknown. The normal mission view remains `reconciling` in that case. A verified receipt continues to control conclusive settlement. A queued cancellation or conclusive terminal result needs no capacity fence. Neither a failed exit code alone nor a stop request, lease expiry or timeout clock proves that a worker stopped.
+
+Inspection reports `capacity: held` for a recovery hold. Present a fence confirmation only for `action: fence_stopped_attempt`. Show the attempt and signed disposition and explain that the outcome will remain unknown. Obtain a new unique adoption key and persist it with the reviewed tuple before sending this command.
+
+```sh
+coven missions --expected-principal "$owner" recover "$mission" --attempt-id "$attempt" --evidence-digest "$digest" --fence-stopped-attempt --adoption-key "$key" --json
+```
+
+The owner-only command `mission.recover.v1` binds `expectedPrincipalId`, `missionId`, `attemptId`, `evidenceDigest` and `disposition: fence_stopped_attempt`. The digest is the 64-character lowercase hexadecimal integrity value of the verified terminal observation. The daemon verifies correlation, the pinned binding and the terminal observer signature in the same immediate transaction as command adoption. Confirmed cancellation and confirmed timeout require matching terminal session states. A failed exit or ambiguous restart also needs the guardian's quiescence record. Some historical sessions have already lost that record. If verification fails, preserve the store and seek operator review. Do not manufacture or restore isolated evidence files.
+
+A committed response and an identical replay record `capacity: released`, `execution: unknown` and `retryAllowed: false`. The immutable adoption fences the stopped attempt. A changed replay is rejected. Another key cannot claim the same release. Inspection keeps the original mission and evidence identities. If a reply is lost, replay the identical request and check inspection before proceeding. A blocker, conflicting record or unsupported response requires review. Never infer that an interrupted action can be repeated.
+
+A subsequent submission needs a new key, a currently authorized revision, fresh limits, scopes and an independent authority decision. Revocation remains effective. Another active mission still occupies its slot. The old run stays held for evidence review and its read service cannot authorize further work. The generic occurrence recovery and retry rules remain unchanged.
+
+There is no database migration. Preserve a consistent backup of the stopped disposable store and authority material for upgrade tests. Older binaries cannot interpret a capacity decision and conservatively count the unresolved occurrence. Keep the newer store intact when testing rollback on a separate copy. The first supported consumer pin must include both the CLI and daemon changes. The published v0.5.3 pair lacks inspection and fencing.

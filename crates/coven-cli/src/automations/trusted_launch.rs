@@ -619,7 +619,7 @@ pub(crate) mod test_support {
             anyhow::ensure!(harness == envelope.harness, "another harness");
             crate::automations::scoped_read::admission::preflight(coven_home, envelope, program)
                 .map(|_| ())
-                .map_err(|error| anyhow::anyhow!("{error}"))
+                .map_err(anyhow::Error::new)
         }
 
         fn launch_authorized_contained_adopted_session(
