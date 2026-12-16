@@ -10113,6 +10113,12 @@ while :; do sleep 1; done
     const NATIVE_STREAM_SIGTERM_TEST_WATCHDOG: Duration = Duration::from_secs(30);
     #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
     const NATIVE_STREAM_SIGTERM_REAPING_GRACE: Duration = Duration::from_secs(1);
+    // How long the fixture waits to be cancelled before it ends itself. Longer
+    // than the startup watchdog, so a slow start is still reported as one.
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    const NATIVE_STREAM_SIGTERM_FIXTURE_LIFETIME_SECS: u32 = 60;
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    const NATIVE_STREAM_SIGTERM_FIXTURE_EXPIRED: &str = "fixture-expired";
 
     #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
     const NATIVE_STREAM_SIGTERM_FIXTURES: [(&str, &str); 2] =
@@ -10853,7 +10859,60 @@ while :; do sleep 1; done
     #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn native_stream_sigterm_cancels_and_reaps_process_tree() -> Result<()> {
+        run_native_stream_sigterm_case(NATIVE_STREAM_SIGTERM_FIXTURE_LIFETIME_SECS)
+    }
+
+    /// A launcher that blocks SIGTERM passes that mask on, so the signal stays
+    /// pending and cancels nothing. The case must then fail, not hang (#2128).
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn native_stream_sigterm_case_fails_when_the_signal_never_arrives() {
+        // The mask belongs to this thread alone, so no other test inherits it.
+        let result = thread::spawn(|| {
+            let mut sigterm: libc::sigset_t = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::sigemptyset(&mut sigterm);
+                libc::sigaddset(&mut sigterm, libc::SIGTERM);
+                assert_eq!(
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &sigterm, std::ptr::null_mut()),
+                    0
+                );
+            }
+            let result = run_native_stream_sigterm_case(3);
+            // Consume the undelivered signal while it is still blocked.
+            unsafe {
+                let mut pending: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigpending(&mut pending), 0);
+                if libc::sigismember(&pending, libc::SIGTERM) == 1 {
+                    let mut received = 0;
+                    assert_eq!(libc::sigwait(&sigterm, &mut received), 0);
+                }
+            }
+            result
+        })
+        .join()
+        .expect("blocked SIGTERM case panicked");
+
+        let failure = format!("{:#}", result.expect_err("a blocked SIGTERM must fail"));
+        assert!(
+            failure.contains("SIGTERM did not cancel the native stream within 3s"),
+            "unexpected failure: {failure}"
+        );
+        assert!(
+            !failure.contains("alive"),
+            "the fixture left a process behind: {failure}"
+        );
+    }
+
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    fn run_native_stream_sigterm_case(fixture_lifetime_secs: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
+
+        // Only one lifecycle observer can be armed at a time.
+        static CASE_LOCK: Mutex<()> = Mutex::new(());
+        let _case = CASE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let temp_dir = tempfile::tempdir()?;
         let fake_harness = temp_dir.path().join("long-lived-stream");
@@ -10875,9 +10934,16 @@ while :; do sleep 1; done
 printf '%s\n' "$$" > harness.pid
 sleep 120 </dev/null >/dev/null 2>&1 &
 printf '%s\n' "$!" > descendant.pid
-while :; do sleep 1; done
+remaining={fixture_lifetime_secs}
+while [ "$remaining" -gt 0 ]; do
+  sleep 1
+  remaining=$((remaining - 1))
+done
+printf '%s\n' "$$" > {expired}
+kill -KILL 0
 "#,
-                cleanup_token = fixture_cleanup.token
+                cleanup_token = fixture_cleanup.token,
+                expired = NATIVE_STREAM_SIGTERM_FIXTURE_EXPIRED
             ),
         )?;
         let mut permissions = std::fs::metadata(&fake_harness)?.permissions();
@@ -11057,6 +11123,18 @@ while :; do sleep 1; done
         failures.extend(finish_native_stream_sigterm_cleanup_sentinel(
             &mut cleanup_sentinel,
         ));
+        if temp_dir
+            .path()
+            .join(NATIVE_STREAM_SIGTERM_FIXTURE_EXPIRED)
+            .exists()
+        {
+            failures.insert(
+                0,
+                format!(
+                    "SIGTERM did not cancel the native stream within {fixture_lifetime_secs}s, so the fixture ended itself; check whether the process that launched this test blocks SIGTERM"
+                ),
+            );
+        }
         if let Err(error) = signal_result {
             failures.push(format!("native stream signal thread failed: {error:#}"));
         }

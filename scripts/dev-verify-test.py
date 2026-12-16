@@ -4,10 +4,40 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+
+# A hung check with a grandchild in its own group and another in its own
+# session, as Coven's supervised harnesses are. Each records its PID. They
+# ignore SIGTERM and end by themselves, so a broken runner cannot leak them.
+HUNG_CHECK = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if len(sys.argv) == 1:
+    for name in ('same-group', 'own-session'):
+        subprocess.Popen([sys.executable, __file__, name], start_new_session=name == 'own-session')
+name = sys.argv[1] if len(sys.argv) > 1 else 'check'
+Path(name + '.partial').write_text(str(os.getpid()))
+os.rename(name + '.partial', name + '.pid')
+time.sleep(60)
+"""
+HUNG_PIDS = ('check.pid', 'same-group.pid', 'own-session.pid')
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A killed orphan can stay a zombie until init reaps it.
+    state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(state) and not state.startswith('Z')
 
 
 class ExecutionTests(unittest.TestCase):
@@ -87,6 +117,74 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(status, 143)
         self.assertIn("FAIL signal (exit 143)", output)
 
+    def hung_check(self):
+        script = self.root / 'hung.py'
+        script.write_text(HUNG_CHECK)
+        return [sys.executable, str(script)]
+
+    def wait_until(self, ready, what):
+        deadline = time.monotonic() + 30  # Hang guard only.
+        while not ready():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    def assert_no_process_left(self):
+        pids = [int((self.root / name).read_text()) for name in HUNG_PIDS]
+        self.wait_until(lambda: not any(map(running, pids)), f'processes left over: {pids}')
+
+    @unittest.skipUnless(os.name == 'posix', 'process groups are POSIX-only')
+    def test_hung_check_is_killed_with_its_grandchildren_and_later_checks_run(self):
+        # Expire once every process is up, so the limit cannot race startup.
+        real_wait = subprocess.Popen.wait
+
+        def expire_when_ready(process, timeout=None):
+            if timeout is None or process.args != hung:
+                return real_wait(process, timeout)
+            self.wait_until(lambda: all((self.root / name).exists() for name in HUNG_PIDS), 'fixture did not start')
+            return real_wait(process, 0.01)
+
+        hung = self.hung_check()
+        output = io.StringIO()
+        from unittest.mock import patch
+        with contextlib.redirect_stdout(output), patch.object(subprocess.Popen, 'wait', expire_when_ready):
+            status = self.runner.run_checks([
+                dict(name='hung', argv=hung, cwd='.', needs=[], limit=5),
+                dict(name='dependent', argv=[sys.executable, '-c', 'pass'], cwd='.', needs=['hung']),
+                dict(name='independent', argv=[sys.executable, '-c', 'pass'], cwd='.', needs=[]),
+            ], self.root)
+        self.assertEqual(status, 124)
+        self.assertIn('TIMEOUT hung: still running after 5s', output.getvalue())
+        self.assertIn('FAIL hung (exit 124)', output.getvalue())
+        self.assertIn('SKIP dependent', output.getvalue())
+        self.assertIn('PASS independent', output.getvalue())
+        self.assert_no_process_left()
+
+    @unittest.skipUnless(os.name == 'posix', 'process groups are POSIX-only')
+    def test_terminating_the_runner_kills_the_running_check(self):
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import dev_verify; "
+            "from pathlib import Path; dev_verify.relay_signals(); "
+            "dev_verify.execute([('hung', sys.argv[3:])], Path(sys.argv[2]))"
+        )
+        runner = subprocess.Popen(
+            [sys.executable, '-c', code, str(Path(__file__).parent), str(self.root), *self.hung_check()],
+            stdout=subprocess.DEVNULL)
+        self.addCleanup(runner.wait)
+        self.addCleanup(runner.kill)
+        self.wait_until(lambda: all((self.root / name).exists() for name in HUNG_PIDS), 'fixture did not start')
+        runner.send_signal(signal.SIGTERM)
+        self.assertEqual(runner.wait(timeout=30), 143)
+        self.assert_no_process_left()
+
+    @unittest.skipUnless(hasattr(signal, 'SIGHUP'), 'SIGHUP is POSIX-only')
+    def test_a_hangup_ignored_by_the_caller_stays_ignored(self):
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, number, signal.getsignal(number))
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.runner.relay_signals()
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), self.runner.interrupt)
+
     def test_child_output_is_streamed(self):
         # Capture OS-level stdout/stderr in an outer process, as real callers do.
         code = (
@@ -118,6 +216,13 @@ class TierTests(unittest.TestCase):
         self.assertIn(['python3', 'scripts/check-coven-privacy.py', '--range', 'origin/main...HEAD'], commands)
         self.assertNotIn(['cargo', 'test', '--workspace', '--locked'], commands)
         self.assertTrue(any('quick' in skip for skip in skips))
+
+    def test_every_planned_check_has_a_time_limit(self):
+        checks, _ = self.runner.plan('full', 'base...HEAD', [], Path(__file__).resolve().parents[1], 'Darwin')
+        limits = {check['name']: check['limit'] for check in checks}
+        self.assertTrue(all(limit > 0 for limit in limits.values()))
+        self.assertEqual(limits['workspace-tests'], self.runner.TEST_LIMIT)
+        self.assertEqual(limits['clippy'], self.runner.CHECK_LIMIT)
 
     def test_pr_retains_security_and_routes_package_changes(self):
         checks, skips = self.runner.plan('pr', 'base...HEAD', ['packages/channels/src/index.ts'], Path(__file__).resolve().parents[1], 'Darwin')
