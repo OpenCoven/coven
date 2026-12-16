@@ -9,8 +9,6 @@ use crate::mobile_memory::introduction::{IntroductionPolicy, IntroductionRequest
 use crate::mobile_memory::owner_policy::{OwnerPolicyStore, PolicyApproval, PolicyProposal};
 use crate::mobile_memory::registry::{DeviceRecord, DeviceRegistry};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
-use rand::rngs::OsRng;
-use rand::RngCore;
 
 const AUDIENCE: [u8; 32] = [7; 32];
 
@@ -83,13 +81,11 @@ impl Fixture {
             )
             .unwrap();
         let store = OwnerPolicyStore::open(home.path(), AUDIENCE).unwrap();
-        let mut proposal_nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut proposal_nonce);
         let proposal = PolicyProposal {
             revision: 1,
             previous_digest: None,
             policy: policy(),
-            nonce: proposal_nonce,
+            nonce: rand::random(),
             issued_at: now,
             expires_at: now + jiff::SignedDuration::from_secs(60),
         };
