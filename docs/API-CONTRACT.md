@@ -272,6 +272,7 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
     "sessionHandoff": true,
     "sessionLaunchPolicy": true,
     "sessionClaudeWriteScope": true,
+    "sessionDispatch": true,
     "afs": true,
     "afsMount": false,
     "afsCommit": true,
@@ -333,9 +334,9 @@ durability.
 
 ### Capability fields
 
-The health example contains all 24 common capability fields.
+The health example contains all 25 common capability fields.
 
-Windows adds the optional 25th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 24 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 26th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 25 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
@@ -351,6 +352,7 @@ Windows adds the optional 25th capability field, `lifecycleShutdown: "observed-w
 | `sessionHandoff` | boolean | Durable generation-fenced session handoff routes are available. |
 | `sessionLaunchPolicy` | boolean | Owner-gated local IPC accepts the exact unattended Codex launch policy. Always `false` over TCP. |
 | `sessionClaudeWriteScope` | boolean | Owner-local IPC accepts the separate Claude `writeScope` v1 shape. Always `false` over TCP. This advertises parsing, not a qualified local executable or a grant. |
+| `sessionDispatch` | boolean | Owner-local IPC accepts `POST /api/v1/dispatched-sessions`. Always `false` over TCP. This advertises the route, not that a harness can enforce a requested permission. |
 | `sessionPolicyContracts` | string array | Refusal-only admission contracts. Currently `["coven.session-policy.v1"]` over owner-local IPC and `[]` over TCP. Missing on older daemons; absence means unavailable. This is not a supported enforcement profile, identity proof, or grant. |
 | `afs` | boolean | The AFS route family is available. |
 | `afsMount` | string or `false` | Active mount backend, or `false` when mount-backed access is unavailable. |
@@ -474,6 +476,9 @@ API errors use the following stable envelope. Clients must branch on `error.code
 | `main_session_not_found` | 404 | No main-session pointer exists for the requested scope; send a first turn with `projectRoot`. |
 | `main_session_mismatch` | 409 | A turn named a `harness`, `familiarId`, or `projectRoot` that differs from the existing pointer. `details.fields` lists them; reset to change them. |
 | `main_session_project_root_missing` | 409 | The pointer predates project roots and cannot relaunch; reset it with `projectRoot`. |
+| `dispatch_permission_unsupported` | 400 | A dispatch named an unknown permission, one its harness cannot enforce, or `read-only` for an interactive launch. `details.harness`, `details.permission` and `details.launchMode` echo the request. Nothing was reserved or started. |
+| `project_root_reserved` | 409 | The canonical project root conflicts with a root a dispatch holds, or, for a dispatch, with any active session. `details.sessionId` names the holder; `details.requestId` is present when the holder was dispatched. Returned by the dispatch route and by every route that starts a session. Nothing was reserved or started. |
+| `dispatch_request_conflict` | 409 | A dispatch reused a `requestId` with a different request, or its original session no longer exists. `details.requestId` echoes it. Nothing is launched. |
 
 ## Capability catalog shape (`v1`)
 
@@ -1627,6 +1632,188 @@ its accepted-response/lifecycle contract require separate review and a newly
 negotiated revision; existing Codex workspace-write flags and automation authority
 do not satisfy this profile.
 
+## Dispatched sessions (`POST /api/v1/dispatched-sessions`)
+
+A dispatch is one familiar asking the daemon to launch another in a project
+root. The daemon enforces the requested permission itself and holds the
+canonical project root for the launched session.
+
+Clients must observe `capabilities.sessionDispatch === true` first. The route is
+owner-local IPC only: TCP returns `403 forbidden` before the body is read, and
+Host and Origin allowlists do not grant it. The daemon authenticates the
+transport. It does not decide who may dispatch whom: `callerFamiliarId` is
+attribution, not delegation authority, and that decision stays with the client.
+
+The body is a closed object of at most 1,048,576 bytes. Unknown, duplicate and
+missing members, and an array in place of the object, return
+`400 invalid_request` before anything is reserved or started.
+
+```json
+{
+  "requestId": "1f0c2a9e5b7d4c3e8a6f0b1d2c3e4f5a",
+  "callerFamiliarId": "nova",
+  "familiarId": "cody",
+  "projectRoot": "/repo",
+  "permission": "read-only",
+  "harness": "codex",
+  "launchMode": "nonInteractive",
+  "prompt": "Review the change.",
+  "model": "openai/gpt-5.6-sol",
+  "title": "Review"
+}
+```
+
+| Member | Required | Rule |
+| --- | --- | --- |
+| `requestId` | Yes | 1 to 128 characters of `a-z`, `0-9` or `-`. The idempotency key. |
+| `callerFamiliarId`, `familiarId` | Yes | Ids in the daemon roster, without surrounding whitespace. They must differ. |
+| `projectRoot` | Yes | An absolute path to an existing directory, at most 4,096 bytes. The daemon canonicalizes it and launches there. |
+| `permission` | Yes | `full` or `read-only`. There is no default. |
+| `harness` | Yes | A configured harness id. |
+| `launchMode` | Yes | `interactive`, `nonInteractive` or `stream`. |
+| `prompt` | Yes | Non-empty, at most 1,000,000 bytes. |
+| `model` | No | A provider-qualified id, forwarded as on an ordinary launch. |
+| `title` | No | Non-blank, at most 512 bytes. Defaults to the prompt. |
+
+`launchPolicy`, `writeScope`, `executionBinding`, `requestAdoption`,
+`sessionPolicy` and `cwd` are not members of this body.
+
+### Permission
+
+The daemon builds the harness's sandbox arguments from the adapter's declared
+mapping. Nothing in the request reaches them, and the
+`COVEN_CLAUDE_BYPASS_PERMISSIONS` opt-in adds no second permission flag to a
+dispatched launch. A mode is supported only for an adapter that declares a
+mapping for it: the bundled `codex`, `claude`, `coven-code` and `copilot` do.
+
+`read-only` is refused for `launchMode: "interactive"`. An interactive
+session's own input can leave the harness's read-only mode (approve a plan,
+switch modes, grant an escalation), so the daemon could not hold it there.
+`nonInteractive` and `stream` launches take `read-only`; `full` takes any mode.
+
+An unknown mode, a harness that cannot apply it, or a launch mode it cannot be
+held in returns `400 dispatch_permission_unsupported` with `details.harness`,
+`details.permission` and `details.launchMode`. The launch is never run
+unrestricted instead.
+
+`read-only` is the harness's own read-only mode, the same one
+`coven run --permission read-only` selects (Claude plan mode, the Codex
+read-only sandbox). It is not the `workspace-readonly-no-network.v1` profile and
+it is not OS-verified containment.
+
+### Root reservation
+
+Two roots conflict when they are the same directory or one contains the other.
+Canonical paths are compared first. Directory identity (device and inode on
+Unix, volume serial and file id on Windows) then catches a second spelling of
+the same directory or of a containing one. A session whose root was stored as
+it was given, as external registration does, is resolved before it is compared,
+so a link into or above a root counts. A reservation also records its root's
+identity, so a held directory that is renamed is still held. Sibling
+directories do not conflict, including sibling git worktrees of one checkout.
+
+A dispatch is refused with `409 project_root_reserved` when its root conflicts
+with:
+
+- a dispatched session that is `created`, `running` or `orphaned` and has not
+  been released, or
+- any other session that is `created` or `running`, including an external
+  session registered as running.
+
+`details.sessionId` names the holder, and `details.requestId` is present when
+the holder was dispatched. An `orphaned` session that was not dispatched does not
+hold a root: the daemon lost that process at a restart and nothing settles the
+row afterwards.
+
+The conflict check, the reservation and the session row commit in one SQLite
+`IMMEDIATE` transaction, so of several concurrent dispatches into one root
+exactly one is admitted. A reservation is active exactly while its session is:
+exit, kill and a failed start release the root through the session's status,
+with no separate release step.
+
+While a dispatch holds a root, every other way of starting a session there is
+refused. `POST /api/v1/sessions`, `POST /api/v1/adopted-sessions`,
+`POST /api/v1/sessions/external` and `POST /api/v1/main-session/turn` return
+`409 project_root_reserved` with the same details and record nothing; a refused
+adopted launch leaves its adoption key unused.
+`POST /api/v1/adoption-resolution/adopted-sessions` returns the same status and
+code with no details, as that route does for every refusal. `coven run` and
+patch sessions fail with a message naming the holder and start nothing. An
+automation occurrence is settled as failed before launch, with the reason in
+the scheduler's report. The check runs where the session row is inserted, in
+the same transaction, so a launch path cannot skip it. With no active reservation it is one read and these paths
+behave exactly as before; sessions that were not dispatched still never hold a
+root against each other.
+
+Writers the daemon cannot see (editors, other tools, processes started outside
+Coven) are never covered.
+
+### After a daemon restart
+
+A daemon that restarts marks the sessions its predecessor was hosting
+`orphaned`, and its liveness sweep does the same for a session whose process it
+can no longer find. The daemon keeps no process id, so it cannot tell whether an
+orphaned session is still writing. A dispatched session therefore keeps its
+root while `orphaned`: a dispatch or an ordinary launch into that root is
+refused with `409 project_root_reserved`, the record still carries `dispatch`,
+and a repeated `requestId` still returns it.
+
+Nothing settles an orphaned session on its own. The owner frees the root with
+
+```sh
+coven dispatch release <sessionId>
+```
+
+which records the release time as `dispatch.releasedAt` and leaves the session
+record otherwise unchanged. It runs against the local store, so it is available
+to the owner of the Coven home and to nobody else. It refuses a session that is
+still `created` or `running`, because killing that session is what releases a
+live hold, and it refuses a session that was not dispatched. A session that has
+already settled reports that it no longer holds its root.
+
+### Responses
+
+| Status | Body | Meaning |
+| --- | --- | --- |
+| `201` | `SessionRecord` with `dispatch` | Admitted and launched. |
+| `200` | `SessionRecord` with `dispatch` | `requestId` was already admitted for the same request. The record is the original session as it is now; nothing is launched. |
+| `400` | `invalid_request`, `unknown_familiar` or `dispatch_permission_unsupported` | Refused before anything was reserved or started. |
+| `403` | `forbidden` | The request arrived over TCP. |
+| `409` | `project_root_reserved` or `dispatch_request_conflict` | The root is held, or `requestId` was already used with a different request or its session no longer exists. |
+| `423` | `maintenance_locked`, `maintenance_state_invalid` or `maintenance_gate_unavailable` | As for an ordinary launch. |
+| `500` | `launch_failed` | The session row is marked `failed`, which releases the root. `details.sessionId` names it. |
+
+A request is recognized as the same by its members as sent: `requestId`, both
+familiars, the root, the permission, harness, launch mode, model, prompt and
+title. Member order does not matter. A repeated request is answered before
+anything about the present is checked, so a retry still returns its session
+after the root, a familiar or the harness has been removed. The same
+`requestId` with a different spelling of the root is a different request.
+
+A dispatched session's record carries one extra member, on this route and on
+`GET /api/v1/sessions/:id`:
+
+```json
+{
+  "dispatch": {
+    "requestId": "1f0c2a9e5b7d4c3e8a6f0b1d2c3e4f5a",
+    "callerFamiliarId": "nova",
+    "permission": "read-only",
+    "reservedAt": "2026-12-15T16:00:00Z"
+  }
+}
+```
+
+`dispatch.releasedAt` is present only after the owner released the root of an
+orphaned session.
+
+The attribution belongs to the session the dispatch created. A later session
+that reuses the id of a deleted dispatched session, which external registration
+allows, has no `dispatch` member and holds nothing.
+
+A session that was not dispatched has no `dispatch` member, and its record is
+byte-for-byte what it was before this route existed.
+
 ## Session record shape (`v1`)
 
 In `v1`, session responses stay as raw JSON objects using the Rust daemon's snake_case field names.
@@ -1637,6 +1824,8 @@ Endpoints that return this shape:
   [Session list pagination (`v1`)](#session-list-pagination-v1)
 - `POST /api/v1/sessions` → `SessionRecord`
 - `POST /api/v1/adopted-sessions` → `SessionRecord`
+- `POST /api/v1/dispatched-sessions` → `SessionRecord` with `dispatch`, see
+  [Dispatched sessions](#dispatched-sessions-post-apiv1dispatched-sessions)
 - `GET /api/v1/sessions/:id` → `SessionRecord`
 - `POST /api/v1/sessions/external` → `SessionRecord`
 - `POST /api/v1/sessions/:id/complete` → `SessionRecord`
