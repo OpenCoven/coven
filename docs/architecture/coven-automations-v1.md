@@ -393,6 +393,7 @@ This producer does not implement the whole catalog. `automations/command_matrix.
 | `mission.submit.v1` | implemented | `coven.automations.mission.submit.v1` |
 | `mission.get.v1` | implemented | `coven.automations.mission.get.v1` |
 | `mission.cancel.v1` | implemented | `coven.automations.mission.cancel.v1` |
+| `mission.recover.v1` | implemented | `coven.automations.mission.recover.v1` |
 
 #### Command envelope over the control-action wire
 

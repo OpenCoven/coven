@@ -38,6 +38,12 @@
 //! in the capability catalog, and the mission envelope list is the only thing
 //! a client learns about it.
 
+pub(crate) mod fence;
+mod inspection;
+pub const RECOVER_ACTION: &str = "coven.automations.mission.recover.v1";
+#[cfg(unix)]
+pub(crate) use inspection::MissingHarness;
+
 use crate::timestamp::Rfc3339;
 use crate::timestamp::UtcTime;
 use std::collections::BTreeMap;
@@ -286,10 +292,13 @@ pub(crate) fn launch_mission(
         return refuse(EXPIRED_BEFORE_DISPATCH_REASON, preflighted);
     }
     if let Err(error) = preflight {
-        return refuse(
-            &format!("{AUTHORITY_UNAVAILABLE_REASON}: {error:#}"),
-            preflighted,
-        );
+        return refuse(&inspection::preflight_reason(&error), preflighted);
+    }
+    let grant = dispatch_grant(conn, mission_id)
+        .map_err(|_| "mission grant unavailable")?
+        .ok_or("missing mission grant")?;
+    if let Some(reason) = inspection::before_dispatch(&definition, grant.scopes.is_empty()) {
+        return refuse(&reason, preflighted);
     }
     // A refusal is already recorded on the occurrence, with its reason.
     let _ = super::runner::dispatch_mission_occurrence(
@@ -532,7 +541,7 @@ pub fn execute_mission_cancel(
         .map_err(|error| format!("failed to begin mission.cancel reservation: {error}"))?;
     let request = serde_json::from_value::<MissionCancelPayload>(payload);
     if let Ok(request) = &request {
-        if let Some(error) = wrong_cancellation_owner(&transaction, request.mission_id.as_str())? {
+        if let Some(error) = wrong_mission_owner(&transaction, request.mission_id.as_str())? {
             return Ok(MissionExecution::Rejected(error));
         }
     }
@@ -580,7 +589,7 @@ pub fn execute_mission_cancel(
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| format!("failed to begin mission.cancel: {error}"))?;
     // The same key may have been adopted while the cancellation ran.
-    if let Some(error) = wrong_cancellation_owner(&transaction, &mission_id)? {
+    if let Some(error) = wrong_mission_owner(&transaction, &mission_id)? {
         return Ok(MissionExecution::Rejected(error));
     }
     if let Some(answer) = adopted(&transaction, CANCEL_COMMAND, &adoption_key, &digest)? {
@@ -620,12 +629,12 @@ pub fn execute_mission_cancel(
     })
 }
 
-fn wrong_cancellation_owner(
+fn wrong_mission_owner(
     conn: &Connection,
     mission_id: &str,
 ) -> Result<Option<ErrorEnvelope>, String> {
     let owner = super::owner_grants::read_owner_principal_id(conn)
-        .map_err(|_| "failed to read the mission cancellation owner")?;
+        .map_err(|_| "failed to read the mission owner")?;
     let different_owner: bool = conn
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM automation_missions AS mission WHERE mission.mission_id = ?1
@@ -633,7 +642,7 @@ fn wrong_cancellation_owner(
             params![mission_id, owner],
             |row| row.get(0),
         )
-        .map_err(|_| "failed to read the mission cancellation owner")?;
+        .map_err(|_| "failed to read the mission owner")?;
     Ok(different_owner
         .then(|| typed_error(ErrorCode::NotFound, format!("no mission `{mission_id}`"))))
 }
@@ -712,6 +721,8 @@ fn cancel(
                 .filter(|view| view["terminal"] == json!(true))
             {
                 Some(view) => nothing_to_cancel(view),
+                None if view["state"]=="reconciling" && error.code()==ErrorCode::IllegalTransition =>
+                    typed_error(ErrorCode::IllegalTransition,"This mission needs owner inspection. Use coven missions inspect with the reviewed principal."),
                 None => error,
             },
         ));
@@ -871,6 +882,7 @@ pub fn execute_mission_get(
     if let Some(extra) = body.as_object().and_then(|object| {
         object.keys().find(|key| {
             key.as_str() != "missionId"
+                && key.as_str() != "inspection"
                 && key.as_str() != "expectedPrincipalId"
                 && !ROUTING_KEYS.contains(&key.as_str())
         })
@@ -903,6 +915,15 @@ pub fn execute_mission_get(
     let Some(principal) = principal else {
         return not_found(mission_id);
     };
+    if let Some(flag) = body.get("inspection") {
+        if flag != &Value::Bool(true) || expected.is_none() {
+            return Ok(MissionExecution::Rejected(typed_error(
+                ErrorCode::ValidationFailed,
+                "Inspection needs inspection=true and a reviewed owner.",
+            )));
+        }
+        return inspection::read(snapshot, mission_id, &principal);
+    }
     let view = mission_view_in(snapshot, mission_id, Some(&principal), None)?;
     match view {
         Some(view) => Ok(MissionExecution::Success {
@@ -1332,19 +1353,29 @@ fn familiar_head(conn: &Connection, root_id: &str) -> Result<Option<FamiliarHead
 }
 
 fn active_mission_in_scope(conn: &Connection, root_id: &str, cwd: &str) -> Result<bool, String> {
-    conn.query_row(
-        "SELECT 1 FROM automation_missions AS mission
+    let mut stmt = conn.prepare(
+        "SELECT mission.mission_id, mission.principal_id, occurrence.state
+         FROM automation_missions AS mission
          JOIN automation_occurrences AS occurrence ON occurrence.id = mission.occurrence_id
          WHERE mission.familiar_root_id = ?1 AND mission.project_cwd = ?2
-           AND occurrence.state NOT IN ('succeeded', 'failed', 'cancelled', 'timed_out',
-                                        'skipped', 'superseded')
-         LIMIT 1",
-        params![root_id, cwd],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|row| row.is_some())
-    .map_err(|error| format!("failed to read active missions: {error}"))
+           AND occurrence.state NOT IN ('succeeded','failed','cancelled','timed_out','skipped','superseded')")
+        .map_err(|_| "cannot inspect mission capacity")?;
+    let rows = stmt
+        .query_map(params![root_id, cwd], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| "cannot query mission capacity")?;
+    for row in rows {
+        let (id, owner, state) = row.map_err(|_| "invalid mission capacity")?;
+        if state != "recovery_required" || !fence::released(conn, &id, &owner) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The mission as its records stand in one snapshot, or `None` when there is
@@ -2131,6 +2162,28 @@ mod tests {
 
     fn view_of(fixture: &Fixture, mission_id: &str) -> Value {
         view(fixture, mission_id)
+    }
+
+    #[test]
+    fn owner_examples_validate_and_reject_overrides() {
+        use super::super::contract::types::MissionRecoverPayload;
+        let examples: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../conformance/automations/runner/mission-recovery.examples.json"
+        )))
+        .unwrap();
+        assert!(spec_validator("missionInspectionRequest").is_valid(&examples["inspectionRequest"]));
+        let inspection = spec_validator("missionInspection");
+        for case in ["unavailable", "blocked"] {
+            assert!(inspection.is_valid(&examples[case]), "{case}");
+        }
+        let recovery = spec_validator("missionRecover");
+        assert!(recovery.is_valid(&examples["recover"]));
+        serde_json::from_value::<MissionRecoverPayload>(examples["recover"].clone()).unwrap();
+        for bad in examples["refuse"].as_array().unwrap() {
+            assert!(!recovery.is_valid(bad));
+            assert!(serde_json::from_value::<MissionRecoverPayload>(bad.clone()).is_err());
+        }
     }
 
     fn assert_mission_view(view: &Value) {
@@ -3499,6 +3552,42 @@ mod tests {
             assert_eq!(fixture.threads_rows(), (1, 1, 1));
         }
 
+        fn inspection(fixture: &Fixture, view: &Value) -> Value {
+            let request = json!({"missionId":view["missionId"], "inspection":true,
+                "expectedPrincipalId":view["principal"]["principalId"]});
+            committed(
+                execute_mission_get(&fixture.home.conn, CommandAuthority::OwnerLocal, &request)
+                    .unwrap(),
+            )
+            .0
+        }
+
+        #[test]
+        fn unavailable_inspection_is_typed_and_owner_bound() {
+            let fixture = Fixture::new();
+            let at = real_now();
+            let key = "adopt:mission:unavailable";
+            let mut request = body(&fixture, key, at);
+            request.as_object_mut().unwrap().remove("scopes");
+            committed(submit_on(&fixture, &fixture.runtime(), request, at));
+            let view = view_at(&fixture, &mission_id_for(key));
+            assert!(view.get("cause").is_none());
+            let info = inspection(&fixture, &view);
+            assert_eq!(info["cause"], "scopes_missing");
+            assert_eq!(info["action"], "supply_read_scopes");
+            assert!(info.get("project").is_none());
+            for flag in [json!(true), json!(false), json!("yes"), Value::Null] {
+                let bad = json!({"missionId":view["missionId"], "inspection":flag});
+                assert_eq!(
+                    refused(
+                        execute_mission_get(&fixture.home.conn, CommandAuthority::OwnerLocal, &bad)
+                            .unwrap()
+                    )["code"],
+                    "VALIDATION_FAILED"
+                );
+            }
+        }
+
         #[test]
         fn a_failed_preflight_settles_unavailable_and_decides_nothing() {
             // A runtime that cannot launch the scoped read envelope, and one
@@ -3651,6 +3740,105 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(session, "cancelled");
+            let initial = inspection(&fixture, view);
+            assert_eq!(initial["capacity"], "held");
+            assert_eq!(initial["blocker"], "channel_unresolved");
+            fixture
+                .home
+                .conn
+                .execute_batch(crate::automations::scoped_read_settlement::SCHEMA)
+                .unwrap();
+            crate::automations::scoped_read_settlement::record(
+                &fixture.home.conn,
+                view["attempts"][0]["attemptId"].as_str().unwrap(),
+                "closed-test-channel",
+                &[],
+                at,
+            )
+            .unwrap();
+            let info = inspection(&fixture, view);
+            assert_eq!(info["capacity"], "held");
+            assert_eq!(info["action"], "fence_stopped_attempt");
+            assert_eq!(info["disposition"], "cancelled");
+            assert_eq!(info["attemptId"], view["attempts"][0]["attemptId"]);
+            assert_eq!(info["evidenceDigest"].as_str().unwrap().len(), 64);
+            let request = json!({
+                "action": RECOVER_ACTION,"adoptionKey":"owner:capacity:001",
+                "missionId":mission_id,"expectedPrincipalId":info["principalId"],
+                "attemptId":info["attemptId"],"evidenceDigest":info["evidenceDigest"],
+                "disposition":"fence_stopped_attempt"
+            });
+            let conn = &fixture.home.conn;
+            let recover =
+                |body: Value| fence::recover(conn, CommandAuthority::OwnerLocal, body, at).unwrap();
+            // Read-only fault views stand in for inconsistent persisted snapshots.
+            // No production evidence is modified.
+            for (table, projection) in [
+                (
+                    "sessions",
+                    "SELECT id,'running' AS status FROM main.sessions",
+                ),
+                (
+                    "automation_stop_fences",
+                    "SELECT id AS run_id,session_id FROM main.automation_runs",
+                ),
+                (
+                    "automation_runtime_terminal_evidence",
+                    "SELECT * FROM main.automation_runtime_terminal_evidence WHERE 0",
+                ),
+                (
+                    "automation_receipts",
+                    "SELECT occurrence_id,run_id,id AS attempt_id FROM main.automation_attempts",
+                ),
+            ] {
+                conn.execute_batch(&format!("CREATE TEMP VIEW {table} AS {projection}"))
+                    .unwrap();
+                let held = inspection(&fixture, view);
+                assert_eq!(held["capacity"], "held", "{table}");
+                assert_eq!(held["action"], "review_evidence", "{table}");
+                assert!(held.get("evidenceDigest").is_none());
+                conn.execute_batch(&format!("DROP VIEW temp.{table}"))
+                    .unwrap();
+            }
+            let mut wrong = request.clone();
+            wrong["expectedPrincipalId"] = json!("principal:other");
+            assert_eq!(refused(recover(wrong))["code"], "AUTHORITY_REQUIRED");
+            let mut stale = request.clone();
+            stale["adoptionKey"] = json!("owner:stale:001");
+            stale["evidenceDigest"] = json!("0".repeat(64));
+            assert_eq!(refused(recover(stale))["code"], "ILLEGAL_TRANSITION");
+            assert_eq!(inspection(&fixture, view)["capacity"], "held");
+            conn.execute_batch("CREATE TEMP TRIGGER interrupt_fence BEFORE INSERT ON automation_command_adoptions
+                WHEN new.command='mission.recover.v1' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+            assert!(
+                fence::recover(conn, CommandAuthority::OwnerLocal, request.clone(), at).is_err()
+            );
+            conn.execute_batch("DROP TRIGGER interrupt_fence").unwrap();
+            assert_eq!(inspection(&fixture, view)["capacity"], "held");
+            let (result, replay) = committed(recover(request.clone()));
+            assert!(!replay);
+            assert_eq!(result["execution"], "unknown");
+            assert_eq!(result["retryAllowed"], false);
+            assert_eq!(committed(recover(request.clone())), (result, true));
+            let mut changed = request.clone();
+            changed["evidenceDigest"] = json!("f".repeat(64));
+            assert_eq!(
+                refused(recover(changed))["code"],
+                "ADOPTION_REPLAY_MISMATCH"
+            );
+            let mut second = request;
+            second["adoptionKey"] = json!("owner:capacity:002");
+            assert_eq!(refused(recover(second))["code"], "ILLEGAL_TRANSITION");
+            assert_eq!(inspection(&fixture, view)["capacity"], "released");
+            assert_eq!(view_at(&fixture, &mission_id)["state"], "reconciling");
+            assert_eq!(fixture.home.count("automation_receipts"), 0);
+            let fresh = "adopt:mission:independent";
+            committed(submit_on(&fixture, &runtime, body(&fixture, fresh, at), at));
+            let new_view = view_at(&fixture, &mission_id_for(fresh));
+            assert_eq!(new_view["state"], "running");
+            assert_ne!(new_view["attempts"][0]["attemptId"], info["attemptId"]);
+            assert_eq!(fixture.home.count("automation_attempts"), 2);
+            assert_eq!(launched(&runtime), 2);
         }
 
         #[test]
@@ -3684,6 +3872,9 @@ mod tests {
                 view.get("result").is_none(),
                 "never terminal without evidence"
             );
+            let held = inspection(&fixture, &view);
+            assert_eq!(held["capacity"], "held");
+            assert_eq!(held["action"], "review_evidence");
         }
 
         #[test]

@@ -77,6 +77,7 @@
         { "if": { "properties": { "command": { "const": "mission.submit.v1" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/missionSubmit" } } } },
         { "if": { "properties": { "command": { "const": "mission.get.v1" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/missionGet" } } } },
         { "if": { "properties": { "command": { "const": "mission.cancel.v1" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/missionCancel" } } } },
+        { "if": { "properties": { "command": { "const": "mission.recover.v1" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/missionRecover" } } } },
         { "if": { "properties": { "command": { "enum": ["definition.revise.v1", "definition.activate.v1", "definition.pause.v1", "definition.disable.v1", "definition.tombstone.v1"] } } }, "then": { "required": ["expectedRevision"] }, "else": { "not": { "required": ["expectedRevision"] } } }
       ]
     },
@@ -102,7 +103,8 @@
         "legacy.import.v1",
         "mission.submit.v1",
         "mission.get.v1",
-        "mission.cancel.v1"
+        "mission.cancel.v1",
+        "mission.recover.v1"
       ]
     },
     "definitionCreate": {
@@ -382,6 +384,51 @@
       "required": ["missionId"],
       "properties": {
         "missionId": { "$ref": "#/$defs/missionId" }
+      }
+    },
+    "missionInspectionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "missionId", "expectedPrincipalId", "inspection"],
+      "properties": {
+        "action": { "const": "coven.automations.mission.get.v1" },
+        "missionId": { "$ref": "#/$defs/missionId" },
+        "expectedPrincipalId": { "$ref": "common.schema.json#/$defs/principalRef/properties/principalId" },
+        "inspection": { "const": true }
+      }
+    },
+    "missionInspection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["inspectionVersion", "missionId", "principalId", "occurrenceId"],
+      "properties": {
+        "inspectionVersion": { "const": 1 },
+        "missionId": { "$ref": "#/$defs/missionId" },
+        "principalId": { "$ref": "common.schema.json#/$defs/principalRef/properties/principalId" },
+        "occurrenceId": { "$ref": "common.schema.json#/$defs/occurrenceId" },
+        "cause": { "enum": ["harness_missing", "harness_unsupported", "key_missing", "machine_policy", "project_unsupported", "scopes_missing", "unknown"] },
+        "action": { "enum": ["install_harness", "select_admitted_build", "configure_provider", "review_machine_policy", "choose_project", "supply_read_scopes", "inspect_store", "review_evidence", "fence_stopped_attempt", "submit_new_mission"] },
+        "capacity": { "enum": ["released", "held"] },
+        "blocker": { "type": "string", "pattern": "^[a-z_]{1,64}$" },
+        "execution": { "const": "unknown" },
+        "retryAllowed": { "const": false },
+        "attemptId": { "$ref": "common.schema.json#/$defs/attemptId" },
+        "sessionId": { "type": "string" },
+        "runId": { "$ref": "common.schema.json#/$defs/runId" },
+        "disposition": { "enum": ["cancelled", "timed_out", "failed", "ambiguous"] },
+        "evidenceDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "missionRecover": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["missionId", "expectedPrincipalId", "attemptId", "evidenceDigest", "disposition"],
+      "properties": {
+        "missionId": { "$ref": "#/$defs/missionId" },
+        "expectedPrincipalId": { "$ref": "common.schema.json#/$defs/principalRef/properties/principalId" },
+        "attemptId": { "$ref": "common.schema.json#/$defs/attemptId" },
+        "evidenceDigest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "disposition": { "const": "fence_stopped_attempt" }
       }
     },
     "missionCancel": {

@@ -58,6 +58,7 @@ pub const COMMAND_MATRIX: &[CommandEntry] = &[
     entry("mission.submit.v1", Implemented),
     entry("mission.get.v1", Implemented),
     entry("mission.cancel.v1", Implemented),
+    entry("mission.recover.v1", Implemented),
 ];
 
 /// Versioned read actions this producer adds outside the command enum. They

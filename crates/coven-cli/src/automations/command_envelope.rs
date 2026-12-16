@@ -92,7 +92,7 @@ pub(crate) fn route(
     if let Some(expected) = object.get("expectedPrincipalId") {
         if !matches!(
             command,
-            CommandName::MissionSubmit | CommandName::MissionCancel
+            CommandName::MissionSubmit | CommandName::MissionCancel | CommandName::MissionRecover
         ) {
             return refuse(
                 ErrorCode::ValidationFailed,
@@ -117,6 +117,7 @@ pub(crate) fn route(
             | CommandName::RunCancel
             | CommandName::MissionSubmit
             | CommandName::MissionCancel
+            | CommandName::MissionRecover
     ) {
         return stable_run_control(conn, runtime, envelope, command, &command_name, authority);
     }
@@ -320,6 +321,17 @@ fn stable_run_control(
                     super::missions::MissionExecution::Rejected(error) => Err(error),
                 }),
             "automations.mission.submit",
+        ),
+        CommandName::MissionRecover => (
+            super::missions::fence::recover(conn, authority, body, UtcTime::now()).map(|answer| {
+                match answer {
+                    super::missions::MissionExecution::Success { payload, replayed } => {
+                        Ok((payload, replayed, None))
+                    }
+                    super::missions::MissionExecution::Rejected(error) => Err(error),
+                }
+            }),
+            "automations.mission.recover",
         ),
         CommandName::MissionCancel => (
             super::missions::execute_mission_cancel(conn, runtime, authority, body, UtcTime::now())
