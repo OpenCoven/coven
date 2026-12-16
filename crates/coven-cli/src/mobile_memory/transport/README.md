@@ -8,6 +8,8 @@ The [shared Rust library](../../../../coven-mobile-transport/src/lib.rs) owns th
 
 Source-adjacent implementation notes for #787 / #1527. The outbound relay client, daemon relay workers and operator configuration commands shipped in #1551. Rendezvous recovery beyond the current slot (#1526), complete client UX and an independent human security review remain open under #787. Passing local controlled-broker and real-router fixtures is not NAT/mobile acceptance.
 
+[Build the Swift example](../../../../coven-mobile-apple/README.md) to exercise the shared V2 endpoint against a disposable Rust host.
+
 ## Cryptographic and authority boundary
 
 The device initiates `Noise_NK_25519_ChaChaPoly_SHA256` against a pairing-scoped responder key authenticated by the existing pinned P-256 installation identity. NK messages have empty payloads; no application request or stable device identity is sent before the channel exists. Each connection generates fresh ephemeral keys and challenges. The relay credential authorizes room routing only.

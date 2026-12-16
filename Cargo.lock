@@ -970,6 +970,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "coven-mobile-apple"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "coven-mobile-transport",
+ "p256",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "coven-mobile-transport"
 version = "0.1.0"
 dependencies = [
