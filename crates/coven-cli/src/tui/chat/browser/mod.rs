@@ -152,6 +152,8 @@ pub(super) struct Browser {
     pending_source: Option<selection::Source>,
     hits: Vec<(Rect, Hit)>,
     scroll: u16,
+    focus_detail: bool,
+    hunk: usize,
     doc_top: usize,
     document_layout: render::DocumentLayout,
 }
@@ -195,6 +197,9 @@ impl Browser {
         }
     }
     fn visit(&mut self, pos: Location) {
+        self.focus_detail = false;
+        self.hunk = 0;
+        self.scroll = 0;
         if self.state.pos != pos {
             remember(&mut self.back, self.state.pos);
             self.forward.clear();
@@ -277,6 +282,7 @@ impl Browser {
             .into_iter()
             .take(100)
             .map(|s| Row {
+                id: s.id.clone(),
                 label: format!("{} · {}", short(&s.harness), short(&s.status)),
                 detail: format!(
                     "{}\n{}\n{}",
@@ -540,16 +546,35 @@ impl Browser {
                 self.state.checked[i] = !self.state.checked[i];
             }
             Tab::Page => {
-                if self
+                let Some(r) = self
                     .state
                     .generated
                     .as_ref()
-                    .is_some_and(|d| d.page.rows[i].kind == Kind::Task)
-                {
-                    self.checkpoint();
-                    if let Some(d) = &mut self.state.generated {
-                        d.checked[i] = !d.checked[i]
+                    .and_then(|d| d.page.rows.get(i))
+                else {
+                    return;
+                };
+                match r.kind {
+                    Kind::Task | Kind::Group => {
+                        self.checkpoint();
+                        if let Some(d) = &mut self.state.generated {
+                            d.checked[i] = !d.checked[i]
+                        }
                     }
+                    Kind::Link => {
+                        if let Some(index) = self
+                            .state
+                            .generated
+                            .as_ref()
+                            .and_then(|d| d.page.rows.iter().position(|t| t.id == r.detail))
+                        {
+                            self.visit(Location {
+                                index,
+                                ..self.state.pos
+                            });
+                        }
+                    }
+                    _ => self.focus_detail = !self.focus_detail,
                 }
             }
             Tab::Source => {
@@ -699,6 +724,11 @@ impl Browser {
             self.library_key(key);
             return;
         }
+        if self.focus_detail && matches!(key, K::Esc | K::Backspace) {
+            self.focus_detail = false;
+            self.scroll = 0;
+            return;
+        }
         if key == K::Char('>') {
             self.scroll = self.scroll.saturating_add(2);
             return;
@@ -708,6 +738,7 @@ impl Browser {
             return;
         }
         self.scroll = 0;
+        self.hunk = 0;
         if self.tab() == Tab::GitHub && self.project_key(key) {
             return;
         }

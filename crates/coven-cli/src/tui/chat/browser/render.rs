@@ -1,3 +1,4 @@
+mod components;
 mod document;
 mod project;
 mod review;
@@ -529,6 +530,10 @@ impl Browser {
             self.text(f, rest, info);
             return;
         }
+        if matches!(tab, Tab::Page | Tab::Sessions) {
+            self.components(f, rest, &subtitle);
+            return;
+        }
         let (list, info) = if body.width >= 98 {
             let [a, b] =
                 Layout::horizontal([Constraint::Percentage(56), Constraint::Min(1)]).areas(rest);
@@ -557,27 +562,6 @@ impl Browser {
         for (j, &id) in ids.iter().skip(top).take(room).enumerate() {
             let target = row(list, (j * stride) as u16 + 1);
             let (label, tint) = match tab {
-                Tab::Page => {
-                    let d = self.state.generated.as_ref().unwrap();
-                    let r = &d.page.rows[id];
-                    let prefix = match r.kind {
-                        Kind::Task => {
-                            if d.checked[id] {
-                                "[x]".into()
-                            } else {
-                                "[ ]".into()
-                            }
-                        }
-                        Kind::Note => " • ".into(),
-                        Kind::Percent(n) => format!(
-                            "{n:>3}% {}{}",
-                            "█".repeat(n as usize / 10),
-                            "░".repeat(10 - n as usize / 10)
-                        ),
-                    };
-                    (format!("{prefix}  {}", r.label), TEXT)
-                }
-                Tab::Sessions => (self.sessions[id].label.clone(), TEXT),
                 Tab::Tasks => (
                     format!(
                         "[{}] {} · {}",
@@ -616,11 +600,6 @@ impl Browser {
             self.hits.push((target, Hit::Row(id)));
         }
         let text = match tab {
-            Tab::Page => {
-                let r = &self.state.generated.as_ref().unwrap().page.rows[i];
-                format!("{}\n{}", r.label, r.detail)
-            }
-            Tab::Sessions => self.sessions[i].detail.clone(),
             Tab::Tasks => CHECKS[i].task.to_owned(),
             _ => {
                 let c = &CHECKS[i];
