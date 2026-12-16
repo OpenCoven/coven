@@ -24,7 +24,9 @@ def historical_issuer_refusal(home, previous_coven):
     """Prove that the former issuer refuses a store initialized by the current issuer."""
     refused = subprocess.run([previous_coven, "daemon", "serve"], env=home.env, cwd=home.root,
                              capture_output=True, timeout=15, check=False)
-    assert refused.returncode != 0 and HISTORICAL_SCHEMA_REFUSAL.encode() in refused.stderr
+    expected = f"Error: {HISTORICAL_SCHEMA_REFUSAL}\n".encode()
+    if refused.returncode != 1 or refused.stdout or refused.stderr != expected:
+        raise AssertionError(f"unexpected historical issuer response (exit {refused.returncode})")
     return HISTORICAL_SCHEMA_REFUSAL
 
 
@@ -47,6 +49,8 @@ def qualify_predecessors(home, previous_coven, previous_psyche, coven, profile, 
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("event qualification requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True, help="Psyche's qualify_installed.py")
     parser.add_argument("--coven", type=Path, required=True)
@@ -115,6 +119,8 @@ def main():
         assert verified["result"] == receipt["result"]
         previous_refusal, legacy_host = qualify_predecessors(
             home, args.previous_coven, args.previous_psyche, coven, profile, query, home.dispatch, result)
+        assert checkpoint(db_path, key) == committed
+        assert home.operator("verify", "--receipt", str(receipt_file)) == verified
         report = dict(execution=execution, stream=third["checkpoint"]["streamId"],
                       sequences=[page["checkpoint"]["sequence"] for page in (first, second, third)],
                       receipt=verified["receiptId"], hostCounts=counts,

@@ -82,6 +82,10 @@ class EventPredecessors(unittest.TestCase):
         run.assert_called_once_with([self.previous_coven, "daemon", "serve"], env=home.env, cwd=home.root,
                                     capture_output=True, timeout=15, check=False)
         for result in (subprocess.CompletedProcess([], 0, b"", b""),
+                       subprocess.CompletedProcess([], 2, b"", refused.stderr),
+                       subprocess.CompletedProcess([], -9, b"", refused.stderr),
+                       subprocess.CompletedProcess([], 1, b"unexpected", refused.stderr),
+                       subprocess.CompletedProcess([], 1, b"", refused.stderr + b"another failure\n"),
                        subprocess.CompletedProcess([], 1, b"", b"another failure")):
             with self.subTest(result=result), mock.patch.object(events.subprocess, "run", return_value=result), \
                     self.assertRaises(AssertionError):
