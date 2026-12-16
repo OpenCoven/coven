@@ -864,6 +864,7 @@ dependencies = [
  "mio",
  "opencoven-coven-client",
  "p256",
+ "parking_lot",
  "portable-pty",
  "qrcode",
  "rand 0.10.5",

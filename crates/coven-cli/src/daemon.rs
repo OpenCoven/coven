@@ -261,6 +261,7 @@ fn recover_startup_after_launch_error(
 
 #[derive(Default)]
 pub struct LiveSessionRuntime {
+    registration: crate::store::registration::RegistrationWriter,
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
@@ -692,6 +693,7 @@ impl LiveSessionRuntime {
         // snapshot; each request still checks durable continuity itself.
         let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
+            registration: Default::default(),
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
@@ -1256,6 +1258,10 @@ fn ensure_dir_trusted_in_config(config_path: &std::path::Path, dir: &str) {
 static CLAUDE_JSON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl SessionRuntime for LiveSessionRuntime {
+    fn registration_writer(&self) -> Option<&crate::store::registration::RegistrationWriter> {
+        Some(&self.registration)
+    }
+
     fn host_worker(&self) -> Option<&crate::host_sync::Workers> {
         self.host_worker.as_ref()
     }

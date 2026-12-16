@@ -704,6 +704,10 @@ pub(crate) const RUNTIME_AUTHORITY_PROJECTION_UNSUPPORTED: &str =
     "runtime does not accept automation authority projections; no process started";
 
 pub trait SessionRuntime {
+    fn registration_writer(&self) -> Option<&store::registration::RegistrationWriter> {
+        None
+    }
+
     fn host_worker(&self) -> Option<&crate::host_sync::Workers> {
         None
     }
@@ -1782,7 +1786,7 @@ fn route_request(
         ("POST", "/adopted-sessions") => {
             launch_adopted_session(coven_home, body, runtime, authority, None, None)
         }
-        ("POST", "/sessions/external") => register_external_session(coven_home, body),
+        ("POST", "/sessions/external") => register_external_session(coven_home, body, runtime),
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/adopted-input") => {
             let session_id = session_action_id(path, "/adopted-input");
             record_adopted_input(coven_home, session_id, body, runtime, None, None)
@@ -4100,7 +4104,11 @@ fn external_session_labels(payload: &Value) -> Result<Vec<String>> {
     Ok(parsed)
 }
 
-fn register_external_session(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
+fn register_external_session(
+    coven_home: &Path,
+    body: Option<&str>,
+    runtime: &dyn SessionRuntime,
+) -> Result<ApiResponse> {
     let payload = match parse_body(body) {
         Ok(payload) => payload,
         Err(error) => return api_error(400, "invalid_request", &error.to_string(), None),
@@ -4165,17 +4173,30 @@ fn register_external_session(coven_home: &Path, body: Option<&str>) -> Result<Ap
         external: true,
         transcript_path,
     };
-    let conn = store::open_store(&store_path(coven_home))?;
+    let path = store_path(coven_home);
+    match runtime.registration_writer() {
+        Some(writer) => {
+            writer.with_connection(&path, |conn| persist_external_session(conn, record))
+        }
+        None => persist_external_session(&store::open_store(&path)?, record),
+    }
+}
+
+fn persist_external_session(
+    conn: &rusqlite::Connection,
+    record: store::SessionRecord,
+) -> Result<ApiResponse> {
     // Idempotent: if a row with this id already exists, return 200 with the
     // existing record rather than failing.
     let inserted =
-        match crate::dispatch::or_reserved(store::insert_session_if_absent(&conn, &record))? {
+        match crate::dispatch::or_reserved(store::insert_session_if_absent(conn, &record))? {
             Ok(inserted) => inserted,
             Err(response) => return Ok(response),
         };
     let status = if inserted { 201 } else { 200 };
     // Re-read so the response always reflects the persisted row.
-    let persisted = store::get_session(&conn, &record.id)?.unwrap_or(record);
+    let persisted =
+        store::get_session(conn, &record.id)?.context("registered session missing after commit")?;
     // If the insert was skipped (inserted == false) and the existing row is
     // NOT external, a daemon-managed session already holds this id — reject
     // rather than silently aliasing it.
@@ -47777,6 +47798,61 @@ tier = 0
         assert_eq!(response.status, 404);
         let body: serde_json::Value = serde_json::from_str(&response.body)?;
         assert_eq!(body["error"]["code"], "call_not_found");
+        Ok(())
+    }
+
+    #[test]
+    fn register_external_session_race_keeps_one_winner_across_runtime_restart() -> anyhow::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let runtime = crate::daemon::LiveSessionRuntime::default();
+        let clients = 8;
+        let ready = std::sync::Barrier::new(clients);
+        let register = |runtime: &crate::daemon::LiveSessionRuntime, index: usize| {
+            let body = json!({
+                "id": "external-race",
+                "projectRoot": home.path(),
+                "harness": "engine",
+                "title": format!("client-{index}"),
+            })
+            .to_string();
+            handle_request_with_runtime(
+                "POST",
+                "/api/v1/sessions/external",
+                home.path(),
+                None,
+                Some(&body),
+                runtime,
+            )
+        };
+        let replies = std::thread::scope(|scope| {
+            let threads = (0..clients)
+                .map(|index| {
+                    let ready = &ready;
+                    let runtime = &runtime;
+                    scope.spawn(move || {
+                        ready.wait();
+                        register(runtime, index)
+                    })
+                })
+                .collect::<Vec<_>>();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().expect("registration worker"))
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?;
+        assert_eq!(replies.iter().filter(|r| r.status == 201).count(), 1);
+        assert_eq!(
+            replies.iter().filter(|r| r.status == 200).count(),
+            clients - 1
+        );
+        for reply in &replies {
+            assert_eq!(reply.body, replies[0].body);
+        }
+        drop(runtime);
+        let retry = register(&crate::daemon::LiveSessionRuntime::default(), clients)?;
+        assert_eq!(retry.status, 200);
+        assert_eq!(retry.body, replies[0].body);
         Ok(())
     }
 
