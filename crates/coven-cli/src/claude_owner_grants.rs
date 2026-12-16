@@ -323,6 +323,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_grants(home: &Path, value: Value) -> PathBuf {
         let file = home.join(OWNER_GRANTS_FILE);
         let _ = fs::remove_file(&file);
@@ -389,6 +390,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn refused(f: &Fixture, value: Value) -> String {
         let (write, protected) = roots(f);
         write_grants(&f.home, value);
