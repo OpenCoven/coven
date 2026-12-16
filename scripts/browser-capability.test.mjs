@@ -6,6 +6,16 @@ import test from 'node:test';
 
 const moduleUrl = new URL('./browser-capability.mjs', import.meta.url);
 
+function sanitizeForJsCodeConstruction(value) {
+  return JSON.stringify(value).replace(/[<>/\u2028\u2029]/g, ch => (
+    ch === '<' ? '\\u003C'
+      : ch === '>' ? '\\u003E'
+        : ch === '/' ? '\\u002F'
+          : ch === '\u2028' ? '\\u2028'
+            : '\\u2029'
+  ));
+}
+
 function fixture(t, manifest, files = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'coven-browser-contract-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -208,7 +218,7 @@ test('readiness classifies simulated missing OS libraries and closes a launched 
   writeFileSync(entry, "exports.chromium = { launch: async () => { throw new Error('Host system is missing dependencies'); } };\n");
   assert.throws(() => verifyBrowser(root, { cache: path.join(tmpdir(), 'coven-mock-browser-cache') }), { code: 'system-libraries-missing' });
   const closed = path.join(root, 'closed');
-  writeFileSync(entry, `exports.chromium = { launch: async () => ({ newPage: async () => ({setContent:async()=>{}, title:async()=> 'Coven browser readiness'}), close: async () => require('node:fs').writeFileSync(${JSON.stringify(closed)}, 'closed') }) };`);
+  writeFileSync(entry, `exports.chromium = { launch: async () => ({ newPage: async () => ({setContent:async()=>{}, title:async()=> 'Coven browser readiness'}), close: async () => require('node:fs').writeFileSync(${sanitizeForJsCodeConstruction(closed)}, 'closed') }) };`);
   assert.equal(verifyBrowser(root, { cache: path.join(tmpdir(), 'coven-mock-browser-cache') }).status, 'ready');
   assert.equal(readFileSync(closed, 'utf8'), 'closed');
 });

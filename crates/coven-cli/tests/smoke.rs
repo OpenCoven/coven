@@ -1310,6 +1310,58 @@ fn daemon_restart_uses_only_platform_safe_base_fallback() -> anyhow::Result<()> 
 }
 
 #[test]
+fn parallel_sessions_have_independent_live_descendants() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let project_root = temp_dir.path().join("project");
+    let fake_bin = temp_dir.path().join("bin");
+
+    fs::create_dir_all(&project_root)?;
+    fs::create_dir_all(&fake_bin)?;
+    write_shutdown_fake_codex(&fake_bin, Path::new("descendant.pid"))?;
+    let path = prepend_path(&fake_bin);
+    let coven = coven_bin();
+    let _daemon_guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: coven_home.clone(),
+        path: path.clone(),
+    };
+
+    let start = run_coven(&coven, &coven_home, &path, &["daemon", "start"])?;
+    assert_success("daemon start for shutdown containment", &start);
+    wait_for_daemon_health(&coven_home)?;
+    let launch = |name: &str| -> anyhow::Result<u32> {
+        let root = project_root.join(name);
+        fs::create_dir_all(&root)?;
+        let body = json!({
+            "projectRoot": root,
+            "harness": "codex",
+            "launchMode": "nonInteractive",
+            "prompt": "hold for daemon shutdown",
+            "title": name,
+        })
+        .to_string();
+        let (status, response) = unix_http_request(&coven_home, "POST", "/sessions", Some(&body))?;
+        assert_eq!(status, 201, "unexpected launch response: {response}");
+        wait_for_shutdown_descendant_pid(&root.join("descendant.pid"))
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| launch("first"));
+        let second = launch("second");
+        (first.join().unwrap(), second)
+    });
+    let (first, second) = (first?, second?);
+    assert_ne!(first, second);
+    assert!(pid_is_alive(first) && pid_is_alive(second));
+    let stop = run_coven(&coven, &coven_home, &path, &["daemon", "stop"])?;
+    assert_success("daemon stop with two live sessions", &stop);
+    wait_until("both session descendants terminated", || {
+        Ok(!pid_is_alive(first) && !pid_is_alive(second))
+    })?;
+    Ok(())
+}
+
+#[test]
 fn daemon_stop_terminates_live_piped_session_descendants() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");

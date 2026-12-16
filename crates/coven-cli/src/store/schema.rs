@@ -697,6 +697,8 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
         .context("failed to initialize coven_calls schema")?;
     conn.execute_batch(crate::main_session::MAIN_SESSIONS_SCHEMA_SQL)
         .context("failed to initialize main_sessions schema")?;
+    conn.execute_batch(crate::dispatch::DISPATCH_RESERVATIONS_SCHEMA_SQL)
+        .context("failed to initialize dispatch_reservations schema")?;
     crate::main_session::ensure_main_session_columns(conn)?;
     conn.execute_batch(crate::main_session_notices::SESSION_NOTICES_SCHEMA_SQL)
         .context("failed to initialize session_notices schema")?;

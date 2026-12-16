@@ -62,7 +62,7 @@ fn prose(raw: &str) -> String {
 }
 
 struct Article<'a> {
-    url: &'a Url,
+    link_base: Option<&'a Url>,
     page: Page,
     flow: Flow,
 }
@@ -87,8 +87,12 @@ impl Page {
             (Some(article), None) => article,
             _ => main,
         };
+        Self::from_element(&url, content, true)
+    }
+
+    pub(super) fn from_element(url: &Url, content: ElementRef<'_>, links: bool) -> Result<Self> {
         let mut article = Article {
-            url: &url,
+            link_base: links.then_some(url),
             page: Page {
                 origin: url.to_string(),
                 ..Page::default()
@@ -204,11 +208,11 @@ impl Article<'_> {
             }
             return;
         }
-        let link = (name == "a")
-            .then(|| el.attr("href"))
-            .flatten()
-            .and_then(|h| address(h, Some(self.url)).ok())
-            .filter(|u| u != self.url);
+        let link = self.link_base.filter(|_| name == "a").and_then(|base| {
+            address(el.attr("href")?, Some(base))
+                .ok()
+                .filter(|url| url != base)
+        });
         let kind = match name {
             _ if parent == Code || parent == Card => None,
             "pre" => Some(Code),

@@ -37,6 +37,7 @@ mod config_paths;
 mod control_plane;
 mod coven_calls;
 mod daemon;
+mod dispatch;
 mod encrypted_artifacts;
 mod engine;
 mod engine_install;
@@ -423,6 +424,10 @@ struct RunFamiliars {
     parent_session: Option<String>,
 }
 
+// clap parses one `Command` per process, so its size costs nothing. The
+// `Run` variant crosses clippy's 200-byte gap only on Windows, where `PathBuf`
+// is larger; boxing it would reshape every match for no measurable gain.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
@@ -436,9 +441,10 @@ enum Command {
         native: bool,
         #[arg(
             long,
-            help = "Start in the native terminal browser (F2 switches to chat)"
+            value_name = "ORG/REPO",
+            help = "Open the terminal browser, optionally at a public GitHub project (F2 for chat)"
         )]
-        browser: bool,
+        browser: Option<Option<coven_workspace::reader::github::Project>>,
     },
     #[command(
         about = "Check local setup and print next steps (exits 1 when a blocking problem is found)"
@@ -971,6 +977,14 @@ Exit codes: 0 ok · 3 refused (JSON {refused, detail}) · 1 error")]
         expected_principal: Option<String>,
         #[command(subcommand)]
         command: missions_cli::MissionsCommand,
+    },
+    #[command(
+        hide = true,
+        about = "Recover project roots held by dispatched sessions the daemon lost"
+    )]
+    Dispatch {
+        #[command(subcommand)]
+        command: DispatchCommand,
     },
     #[command(about = "Inspect travel-mode handoff state (read-only)")]
     Travel {
@@ -2288,6 +2302,17 @@ enum MaintenanceCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum DispatchCommand {
+    #[command(
+        about = "Release the project root of a dispatched session that is orphaned and will not settle"
+    )]
+    Release {
+        #[arg(help = "Dispatched session id, or a unique prefix of one")]
+        session_id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum HooksCommand {
     #[command(about = "Install pre-commit and pre-push protocol hooks")]
     Install,
@@ -2523,7 +2548,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
-        None | Some(Command::Chat) => run_shared_interactive_shell(false, false),
+        None | Some(Command::Chat) => run_shared_interactive_shell(false, None),
         Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),
         Some(Command::Setup {
@@ -2896,6 +2921,9 @@ fn run_cli(cli: Cli) -> Result<()> {
         Some(Command::Archive { session_id }) => archive_session_command(&session_id),
         Some(Command::Sacrifice { session_id, yes }) => sacrifice_session_command(&session_id, yes),
         Some(Command::Kill { session_id }) => kill_session_command(&session_id),
+        Some(Command::Dispatch {
+            command: DispatchCommand::Release { session_id },
+        }) => release_dispatch_command(&coven_home_dir()?, &session_id),
         Some(Command::Patch {
             name,
             issue,
@@ -3316,8 +3344,11 @@ fn run_sessions_search(query: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn run_shared_interactive_shell(explicit_native: bool, browser: bool) -> Result<()> {
-    let native = browser
+fn run_shared_interactive_shell(
+    explicit_native: bool,
+    browser: Option<Option<coven_workspace::reader::github::Project>>,
+) -> Result<()> {
+    let native = browser.is_some()
         || explicit_native
         || tui_opt_in_enabled(std::env::var("COVEN_NATIVE_TUI").ok().as_deref());
     let stdin_is_terminal = io::stdin().is_terminal();
@@ -7533,6 +7564,29 @@ fn confirm_sacrifice(session_id: &str, yes: bool) -> Result<()> {
 /// the PTY), then let the daemon record the `killed` status and kill event.
 /// Store-only verbs like archive/sacrifice can't do this: killing needs the
 /// live runtime.
+/// `coven dispatch release`: the owner's way out of a hold that will never
+/// settle (#2095). The daemon has no process to ask about an orphaned
+/// session, so only the owner can say its project root is free.
+fn release_dispatch_command(coven_home: &Path, session_ref: &str) -> Result<()> {
+    let conn = store::open_store(&coven_home.join(STORE_FILE_NAME))?;
+    let session = resolve_session_ref(&conn, session_ref)?;
+    match dispatch::release(&conn, &session.id, &current_timestamp())? {
+        dispatch::Release::Released => println!(
+            "released {} held by dispatched session {}",
+            session.project_root, session.id
+        ),
+        dispatch::Release::AlreadyReleased => println!(
+            "dispatched session {} was already released; {} is not held by it",
+            session.id, session.project_root
+        ),
+        dispatch::Release::NotHolding => println!(
+            "dispatched session {} is {} and no longer holds {}",
+            session.id, session.status, session.project_root
+        ),
+    }
+    Ok(())
+}
+
 fn kill_session_command(session_id: &str) -> Result<()> {
     let home = coven_home_dir()?;
     let conn = store::open_store(&home.join(STORE_FILE_NAME))?;
@@ -9221,7 +9275,7 @@ mod tests {
         match cli.command {
             Some(Command::Tui {
                 native: false,
-                browser: false,
+                browser: None,
             }) => {}
             other => panic!("expected tui command, got {other:?}"),
         }
@@ -9235,7 +9289,7 @@ mod tests {
             cli.command,
             Some(Command::Tui {
                 native: true,
-                browser: false
+                browser: None
             })
         ));
     }
@@ -9246,10 +9300,23 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Tui {
-                browser: true,
+                browser: Some(None),
                 native: false
             })
         ));
+    }
+
+    #[test]
+    fn cli_accepts_github_project_only_as_browser_argument() {
+        let cli = Cli::parse_from(["coven", "tui", "--browser", "OpenCoven/coven"]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::Tui {
+                browser: Some(Some(_)),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["coven", "tui", "--browser", "https://example.org"]).is_err());
     }
 
     #[test]
