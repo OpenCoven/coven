@@ -95,6 +95,16 @@ fn request(vector: Value) -> Value {
     request_for(CAPABILITY_NEGOTIATION_SUITE, vector)
 }
 
+/// Scoped reads run only on Unix, so only a Unix target offers their suites.
+#[cfg(unix)]
+const RUNTIME_AUTHORITY_SUITES: &[&str] = &[
+    "runtime-authority-terminal-recovery",
+    "scoped-read-authority",
+    "scoped-read-process-crash-recovery",
+];
+#[cfg(not(unix))]
+const RUNTIME_AUTHORITY_SUITES: &[&str] = &["runtime-authority-terminal-recovery"];
+
 #[test]
 fn capability_advertises_the_native_structural_suites() {
     assert_eq!(
@@ -161,7 +171,7 @@ fn capability_advertises_the_native_structural_suites() {
                 },
                 {
                     "profile": "runtime_authority",
-                    "suites": ["runtime-authority-terminal-recovery"]
+                    "suites": RUNTIME_AUTHORITY_SUITES
                 }
             ]
         })

@@ -49,6 +49,8 @@
     { "profile": "scheduler_reliability", "suiteId": "no-process-receipt-process-crash-recovery", "vectorFile": "no-process-receipt-process-crash-recovery.vectors.json" },
     { "profile": "scheduler_reliability", "suiteId": "event-feed-process-crash-recovery", "vectorFile": "event-feed-process-crash-recovery.vectors.json" },
     { "profile": "scheduler_reliability", "suiteId": "cancellation-timeout-process-crash-recovery", "vectorFile": "cancellation-timeout-process-crash-recovery.vectors.json" },
-    { "profile": "runtime_authority", "suiteId": "runtime-authority-terminal-recovery", "vectorFile": "runtime-authority-terminal-recovery.vectors.json" }
+    { "profile": "runtime_authority", "suiteId": "runtime-authority-terminal-recovery", "vectorFile": "runtime-authority-terminal-recovery.vectors.json" },
+    { "profile": "runtime_authority", "suiteId": "scoped-read-authority", "vectorFile": "scoped-read-authority.vectors.json" },
+    { "profile": "runtime_authority", "suiteId": "scoped-read-process-crash-recovery", "vectorFile": "scoped-read-process-crash-recovery.vectors.json" }
   ]
 }

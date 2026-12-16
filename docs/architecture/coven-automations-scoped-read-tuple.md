@@ -20,11 +20,11 @@ lift the definition opt-in, or describe a release. Activation, release
 
 | Element | Value |
 | --- | --- |
-| Daemon | Current main plus #1637's own scoped read changes. The #1604 trusted adapter, #1671 settlement reconciliation (#1606) and #1674 launch cleanup (#1607) are already on main. The evidence packet must name the candidate source SHA and packed artifact digest |
+| Daemon | Current main. It holds the #1604 trusted adapter, #1671 settlement reconciliation (#1606), #1674 launch cleanup (#1607) and the admission refusals, binary pin and recovery holds from #1889. The evidence packet must name the candidate source SHA and packed artifact digest |
 | Harness | Claude Code **2.1.305**, the native `darwin-arm64` build. The npm package is `claude-code-darwin-arm64`, version 2.1.305, in the Anthropic scope. Tarball sha256 `c53676323f3b4e150e10507b26d914264fd6e11fdb7240b47b36e3601e887b42` (matches the registry's integrity), binary sha256 `ea3ea3c08d2a9634a4651e687fcf900d410c489bce2b00f22bd7352b91ba704f` |
 | Adapter | `trusted_launch::prepare` with `StoreGate`, settlement reconciliation (#1606) and the admission refusals below |
 | Envelope | `r0-read.2` (`CLAUDE_R0_SCOPED_READ`), descriptor digest `bb98895d2eceb4b926a25b1bc51cbfa03ed311c76dd7eb97f2e1c19beb47c2a2`, pinned by `runtime_envelope::tests::the_scoped_read_descriptor_digest_is_pinned` |
-| OS and kernel | macOS **27.2 (26B123)**, arm64. Record the actual Darwin kernel version in the new evidence packet |
+| OS and kernel | macOS **27.2.1 (26B131)**, arm64, Darwin 27.2.0 |
 | Filesystem | APFS. Project folder and `COVEN_HOME` on the same local volume |
 | OS enforcement backend | **None.** See below |
 | Configuration | No machine policy for the harness; owner's API key saved; project folder beneath, or outside, the owner's home |
@@ -33,8 +33,10 @@ Any other harness version, build, platform or envelope is a different tuple
 and is unsupported until it has its own evidence.
 
 The owner's [2026-11-04 direction](https://github.com/OpenCoven/coven/issues/1608#issuecomment-6638744347)
-selected this OS target, the resolved binary digest and recovery holds. It
-did not approve the tuple. The original installed-harness evidence was
+selected macOS 27.2 (26B123), the resolved binary digest and recovery holds.
+The [2026-12-16 decision](https://github.com/OpenCoven/coven/issues/1608#issuecomment-7764732594)
+moved the OS target to 27.2.1 (26B131) and kept the rest. Neither approved the
+tuple. The original installed-harness evidence was
 collected on macOS 27.0.1 (26A434), Darwin 27.0.0, arm64; it does not certify
 the new target. Use a dedicated, non-updating Claude Code installation so a
 general-purpose installation's update cannot silently change the tested bytes.
@@ -112,6 +114,23 @@ reconciled. Settlement now holds such a run for recovery
 close, so after restart the run neither settles nor gets a receipt
 (`a_crash_after_commit_keeps_the_row_and_restart_sweeps_the_channel`).
 
+## Independent runner suites
+
+The #858 runner tests the shipped `coven` binary, which accepts only the
+pinned Claude Code build. Its two scoped read suites therefore use a stand-in
+harness behind the production dispatch, launch checks, gate, channel, relay,
+observer, settlement and receipt code:
+
+| Suite | Covers |
+| --- | --- |
+| `scoped-read-authority` | Reads inside and outside the grant, withdrawal before launch, between reads and before a commitment, decision and run expiry, tampered stream, evidence and receipts, and refusal to fall back to BaseV1 |
+| `scoped-read-process-crash-recovery` | A process kill at seven boundaries from a read in flight to a finished settlement, then daemon recovery |
+
+The [runner guide](https://github.com/OpenCoven/coven/blob/main/conformance/automations/runner/README.md#scoped-read-audit-boundary)
+lists the cases. They show what Coven enforces whatever the harness does. What
+Claude Code 2.1.305 itself does is shown only by the installed-harness tests,
+which the runner does not run. The evidence for the tuple needs both.
+
 ## The claim to verify on the target
 
 > Under the tuple above, with a harness that behaves as Claude Code 2.1.305
@@ -128,15 +147,13 @@ backend exists.
 
 ## Remaining certification work
 
-1. Re-run the installed-harness positive and adversarial suites on the
-   selected macOS target with the pinned native executable.
-2. Run the exact packed daemon/harness artifacts through the #858 independent
-   runner, including withdrawal, expiry, crash/recovery, genuine terminal and
-   receipt verification, and the BaseV1-fallback negative case.
-3. Publish a profile-scoped evidence packet with source/dependency pins,
+1. Run both runner suites against the exact packed daemon artifact, and the
+   installed-harness positive and adversarial tests against the same source
+   with the pinned native executable, on the selected macOS target.
+2. Publish a profile-scoped evidence packet with source/dependency pins,
    artifact and descriptor digests, platform/kernel/filesystem details,
    actual case counts, first failures and skipped checks.
-4. Obtain the owner's tuple approval after that evidence is available.
+3. Obtain the owner's tuple approval after that evidence is available.
 
 The binary pin and recovery-hold choices are already decided. A withheld
 operation remains held for recovery; it cannot yield a succeeded run or a
@@ -157,6 +174,7 @@ contract need their own issuance, consumption and revocation-race evidence.
   is observed, not enforced.
 - Linux machine-policy paths are implemented (`/etc/claude-code`), but no
   Linux harness build is admitted by the selected binary pin.
-- CI does not run the installed-harness tests. Historical macOS jobs on the
+- CI runs the runner suites on Linux with the stand-in harness. It does not
+  run the installed-harness tests. Historical macOS jobs on the
   old adapter stack were skipped; historical local test counts remain in
   the pull request and do not establish a pass for this candidate.

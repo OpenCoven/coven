@@ -74,6 +74,12 @@ owns the distinction between authorization, execution, and verification.
   seeds a correlated post-launch fixture rather than launching a harness.
   It does not provide a production authority adapter, consume authenticated
   terminal evidence, or certify authorized execution.
+- The `scoped-read-authority` and `scoped-read-process-crash-recovery` suites
+  (#1608) run scoped read attempts through production dispatch, launch checks,
+  store gate, channel, terminal observer, settlement and receipt verification,
+  with a stand-in harness. They cover withdrawal, expiry, tampering, crash
+  recovery and refusal of a BaseV1 fallback. They do not run Claude Code or
+  claim process containment.
 - #1054 now explicitly owns executable contract work deferred when #855
   closed. Closed specification issues no longer hide this implementation gap.
 - OpenCoven/coven-runtimes#48 now owns the missing authenticated terminal
@@ -90,7 +96,7 @@ implemented. Unsupported is not passed.
 | --- | --- | --- |
 | Structural | Definition parsing/lifecycle, RRULE vocabulary, adoption replay/conflict, command-envelope outcomes across a restart, occurrence uniqueness, terminal immutability, event reduction, receipt integrity, capability negotiation | Full supported command matrix, randomized operation sequences, typed transport/domain parity, packed consumer compatibility |
 | Scheduler reliability | Calendar/DST, misfire, lease recovery, overlap, retry/backoff/quarantine, leadership fencing, startup/wake, cancellation/timeout arbitration, command write-lock refusal/recovery, SQLite page-quota failure/rollback/retry/replay, deliberate SQLite header and definition B-tree corruption refused at cold open, and adoption-table corruption refused by the command with full transaction rollback, each with fixture recovery; result delivery deferral, discharge rollback, final gate failure, unreadable-result isolation, and process kill inside one delivery, one scheduler tick, one plain settlement, one scheduled launch with or without a no-process receipt, one operator retry, one owner recovery, one owner run cancellation, one owner occurrence or attempt cancellation, one timeout enforcement, one held-for-retry settlement, one automatic retry, one waiting retry's timeout, one owner cancellation of a waiting retry, one flat or envelope run-now request, one client following the event feed, or one owner cancellation racing a deadline | Process kill at every other durable/external boundary, physical disk exhaustion, permission loss, I/O faults, other corruption modes, bounded load and retention |
-| Runtime Authority | Terminal-evidence recovery hold only | Authenticated production dispatch, revocation/approval races, runtime capability downgrade, signed terminal producer and trusted verification |
+| Runtime Authority | Terminal-evidence recovery hold; for R0 scoped reads with a stand-in harness, trusted dispatch, grant enforcement, withdrawal before launch, between reads and before a commitment, decision and run expiry, envelope downgrade, signed terminal evidence, receipt verification, process kill from a read to its settlement, and refusal of a BaseV1 fallback | Approval races, R1 and write grants, real harness execution and process containment in the portable inventory |
 | Continuity | No native portable profile advertised | Exact familiar root/revision, alias ambiguity, historical rehydration, and direct/Psyche correlation |
 | Privacy | No native portable profile advertised | Principal-aware history/changefeed access, redaction/omission, retention/erasure, leakage tests on actual producer/consumer paths |
 | Interoperability | No native portable profile advertised | Current immutable SDK/Cave/Psyche/Familiar/Threads/runtime artifacts, real receipt reads, reconnect/replay, installed-package canaries |

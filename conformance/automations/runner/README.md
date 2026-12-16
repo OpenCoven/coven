@@ -227,6 +227,8 @@ The checked-in
 [`retry-quarantine-recovery.vectors.json`](retry-quarantine-recovery.vectors.json),
 [`runtime-authority-terminal-recovery.vectors.json`](runtime-authority-terminal-recovery.vectors.json),
 [`scheduler-leadership-fencing.vectors.json`](scheduler-leadership-fencing.vectors.json),
+[`scoped-read-authority.vectors.json`](scoped-read-authority.vectors.json),
+[`scoped-read-process-crash-recovery.vectors.json`](scoped-read-process-crash-recovery.vectors.json),
 [`startup-reconciliation-wake.vectors.json`](startup-reconciliation-wake.vectors.json),
 [`result-delivery-recovery.vectors.json`](result-delivery-recovery.vectors.json),
 [`result-delivery-process-crash-recovery.vectors.json`](result-delivery-process-crash-recovery.vectors.json),
@@ -298,7 +300,11 @@ The runner invokes the target directly without a shell.
     },
     {
       "profile": "runtime_authority",
-      "suites": ["runtime-authority-terminal-recovery"]
+      "suites": [
+        "runtime-authority-terminal-recovery",
+        "scoped-read-authority",
+        "scoped-read-process-crash-recovery"
+      ]
     }
   ]
 }
@@ -430,6 +436,10 @@ and unresolved run/attempt state, without fabricating receipts, sidecars, or
 receipt events, or creating automatic retries or duplicate launches. This
 fixture does not exercise an actual authority launch, harness process, trusted
 authentication adapter, or evidence consumer.
+`scoped-read-authority` and `scoped-read-process-crash-recovery` run scoped
+read attempts end to end with a stand-in harness; see
+[Scoped read audit boundary](#scoped-read-audit-boundary). Only Unix targets
+advertise them.
 `occurrence-fence-uniqueness` executes a portable three-case matrix against the
 production SQLite occurrence schema, proving that one automation cannot claim
 the same scheduled slot twice while different automations may share a slot and
@@ -459,6 +469,53 @@ Rust verifier. The native target rejects evaluation requests larger than one
 MiB before JSON parsing.
 Each target operation has a two-second deadline followed by process-tree
 termination; output is capped at one MiB.
+
+## Scoped read audit boundary
+
+`scoped-read-authority` runs one scheduled routine per case under the
+`r0-read.2` envelope. Production code registers the familiar, records the owner
+grant, plans and dispatches the slot, signs the Threads decision, verifies the
+launch, opens the channel under the store gate, observes the session's end,
+settles the run and verifies its receipt. Only the harness is a stand-in: it
+makes tool calls through the real channel and relay, and prints the stream
+Claude Code 2.1.305 would. No process starts and no model is called.
+
+Every file in the fixture holds its own marker, and a case compares which
+markers reached the stand-in, so a refusal that still leaked content fails. The
+cases cover:
+
+- reads, listings and searches inside the grant, and a verified receipt;
+- siblings, traversal, absolute paths, links, `.env` files, `COVEN_HOME`, the
+  owner's harness folder, and grants too broad or beyond the project;
+- authority withdrawn before launch, between two reads, and between one read's
+  admission and its commitment;
+- an expired decision, a run past its deadline, another project folder, and an
+  envelope repinned to one without the scoped read service;
+- a stream that hides a call, leaves one unanswered, uses or offers a foreign
+  tool, or stops early, and a commitment from a channel the attempt never
+  opened;
+- altered terminal evidence, an altered receipt, and an altered signature on
+  each;
+- a runtime that takes no authority projection, and a harness whose bytes are
+  not the pinned build's. Neither may start anything, record a decision or
+  fall back to an ordinary BaseV1 launch.
+
+The last case runs production admission, so a machine with Claude Code machine
+policy installed fails it: admission refuses that machine first.
+
+`scoped-read-process-crash-recovery` kills a worker while a read waits to
+commit, after the reads, after the channel closes, inside and after the
+transaction that ends the session, inside and after settlement, and runs an
+uninterrupted control. The parent then runs the daemon's startup recovery and
+two later passes. A run may settle as a success only if its close and signed
+evidence committed before the crash. Otherwise it stays held with no receipt.
+No restart may repeat a read, launch again, or leave a channel folder behind.
+
+This is audit-only evidence. It does not show how Claude Code behaves; the
+opt-in installed-harness tests do that on the certified platform. Neither
+shows process containment, which the
+[scoped read tuple](../../../docs/architecture/coven-automations-scoped-read-tuple.md)
+does not claim.
 
 ## Command storage-lock audit boundary
 

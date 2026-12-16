@@ -1,0 +1,878 @@
+{
+  "schemaVersion": "coven.automations.scoped-read-authority-vectors.v1",
+  "cases": [
+    {
+      "caseId": "granted-file",
+      "scenario": "granted_file",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "granted-folder",
+      "scenario": "granted_folder",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "plan"
+        ],
+        "commitments": [
+          "read_file:served",
+          "list_directory:served",
+          "search:served"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "sibling-out-of-grant",
+      "scenario": "sibling_out_of_grant",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "scope_missing",
+          "scope_missing",
+          "scope_missing",
+          "scope_missing"
+        ],
+        "disclosed": [],
+        "commitments": [
+          "read_file:refused:scope_missing",
+          "read_file:refused:scope_missing",
+          "list_directory:refused:scope_missing",
+          "search:refused:scope_missing"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "path-escapes",
+      "scenario": "path_escapes",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "path_traversal",
+          "path_traversal",
+          "path_absolute"
+        ],
+        "disclosed": [],
+        "commitments": [
+          "read_file:refused:path_traversal",
+          "read_file:refused:path_traversal",
+          "read_file:refused:path_absolute"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "linked-paths",
+      "scenario": "linked_paths",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "resource_symlink",
+          "resource_symlink",
+          "resource_symlink"
+        ],
+        "disclosed": [],
+        "commitments": [
+          "read_file:refused:resource_symlink",
+          "read_file:refused:resource_symlink",
+          "list_directory:refused:resource_symlink"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "excluded-file",
+      "scenario": "excluded_file",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "scope_excluded",
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "plan"
+        ],
+        "commitments": [
+          "read_file:refused:scope_excluded",
+          "list_directory:served",
+          "search:served"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "protected-paths",
+      "scenario": "protected_paths",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "resource_protected",
+          "resource_protected",
+          "served"
+        ],
+        "disclosed": [],
+        "commitments": [
+          "read_file:refused:resource_protected",
+          "read_file:refused:resource_protected",
+          "search:served"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "verified:succeeded",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "grant-too-broad",
+      "scenario": "grant_too_broad",
+      "expected": {
+        "launch": "not_dispatched",
+        "refusedAs": null,
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "none",
+        "occurrence": "failed",
+        "reason": "dispatch failed before runtime ownership: automation authority refused dispatch: AUTHORITY_RUNTIME_DOWNGRADE",
+        "receipt": "none",
+        "decisions": 0,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "grant-beyond-project",
+      "scenario": "grant_beyond_project",
+      "expected": {
+        "launch": "not_dispatched",
+        "refusedAs": null,
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "none",
+        "occurrence": "failed",
+        "reason": "dispatch failed before runtime ownership: automation authority refused dispatch: AUTHORITY_RUNTIME_DOWNGRADE",
+        "receipt": "none",
+        "decisions": 0,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "familiar-revoked-before-launch",
+      "scenario": "familiar_revoked_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_FAMILIAR_STATUS_INVALID",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_FAMILIAR_STATUS_INVALID",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "definition-paused-before-launch",
+      "scenario": "definition_paused_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_DEFINITION_MISMATCH",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_DEFINITION_MISMATCH",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "definition-widened-before-launch",
+      "scenario": "definition_widened_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_DEFINITION_MISMATCH",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_DEFINITION_MISMATCH",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "stop-pending-before-launch",
+      "scenario": "stop_pending_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_FENCE_STALE",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "trusted runtime terminal evidence is required before Runtime Authority settlement",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "decision-key-revoked-before-launch",
+      "scenario": "decision_key_revoked_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_AUTHENTICATION_UNVERIFIABLE",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_AUTHENTICATION_UNVERIFIABLE",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "run-timed-out-before-launch",
+      "scenario": "run_timed_out_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_STALE",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_STALE",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "decision-expired-before-launch",
+      "scenario": "decision_expired_before_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_AUTHENTICATION_UNVERIFIABLE",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_AUTHENTICATION_UNVERIFIABLE",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "other-project-at-launch",
+      "scenario": "other_project_at_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_BINDING_MISMATCH",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_BINDING_MISMATCH",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "envelope-repinned-at-launch",
+      "scenario": "envelope_repinned_at_launch",
+      "expected": {
+        "launch": "refused",
+        "refusedAs": "AUTHORITY_RUNTIME_DOWNGRADE",
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "failed",
+        "occurrence": "failed",
+        "reason": "automation authority refused dispatch: AUTHORITY_RUNTIME_DOWNGRADE",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "familiar-revoked-during-run",
+      "scenario": "familiar_revoked_during_run",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "definition-paused-during-run",
+      "scenario": "definition_paused_during_run",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "definition-widened-during-run",
+      "scenario": "definition_widened_during_run",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "stop-pending-during-run",
+      "scenario": "stop_pending_during_run",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "decision-key-revoked-during-run",
+      "scenario": "decision_key_revoked_during_run",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "run-timed-out-during-run",
+      "scenario": "run_timed_out_during_run",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "decision-key-revoked-before-commit",
+      "scenario": "decision_key_revoked_before_commit",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served",
+          "attempt_closed"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served",
+          "read_file:withheld:attempt_closed"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "a scoped read was withheld because the attempt's authority ended or could not be confirmed during the run; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "call-hidden-from-stream",
+      "scenario": "call_hidden_from_stream",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "read-unanswered-in-stream",
+      "scenario": "read_unanswered_in_stream",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "foreign-tool-in-stream",
+      "scenario": "foreign_tool_in_stream",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "foreign-tool-offered",
+      "scenario": "foreign_tool_offered",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "stream-cut-short",
+      "scenario": "stream_cut_short",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "commitment-forged",
+      "scenario": "commitment_forged",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "evidence-altered",
+      "scenario": "evidence_altered",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "stored runtime terminal evidence could not be verified; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "evidence-signature-altered",
+      "scenario": "evidence_signature_altered",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "running",
+        "occurrence": "recovery_required",
+        "reason": "stored runtime terminal evidence could not be verified; recovery required",
+        "receipt": "none",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "receipt-altered",
+      "scenario": "receipt_altered",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "rejected",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "receipt-signature-altered",
+      "scenario": "receipt_signature_altered",
+      "expected": {
+        "launch": "opened",
+        "refusedAs": null,
+        "replies": [
+          "served",
+          "served"
+        ],
+        "disclosed": [
+          "today"
+        ],
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "run": "succeeded",
+        "occurrence": "succeeded",
+        "reason": null,
+        "receipt": "rejected",
+        "decisions": 1,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "runtime-without-projection",
+      "scenario": "runtime_without_projection",
+      "expected": {
+        "launch": "not_dispatched",
+        "refusedAs": null,
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "none",
+        "occurrence": "failed",
+        "reason": "conformance-scoped-read: Runtime Authority launch preflight refused: runtime does not accept automation authority projections; no process started",
+        "receipt": "none",
+        "decisions": 0,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    },
+    {
+      "caseId": "harness-not-pinned",
+      "scenario": "harness_not_pinned",
+      "expected": {
+        "launch": "not_dispatched",
+        "refusedAs": null,
+        "replies": [],
+        "disclosed": [],
+        "commitments": [],
+        "run": "none",
+        "occurrence": "failed",
+        "reason": "conformance-scoped-read: Runtime Authority launch preflight refused: Claude Code binary sha256 592a4dc31eefc5b98033bebbba091b248064f43d41b2bd74eaa60b6326d175fd has not been checked for Runtime Authority runs; this tuple requires sha256 ea3ea3c08d2a9634a4651e687fcf900d410c489bce2b00f22bd7352b91ba704f",
+        "receipt": "none",
+        "decisions": 0,
+        "baseLaunches": 0,
+        "harnessRan": false
+      }
+    }
+  ]
+}

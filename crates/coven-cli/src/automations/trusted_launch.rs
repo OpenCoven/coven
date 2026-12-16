@@ -30,6 +30,7 @@ use super::contract::authority::{
 };
 use super::runtime_envelope::{self, RuntimeEnvelope};
 use super::scoped_read::admission::{self, AdmissionError, Prepared};
+use super::scoped_read::channel::Channel;
 use super::scoped_read::service::Gate;
 use super::store_gate::{self, Held, StoreGate};
 use super::threads_decisions;
@@ -277,18 +278,75 @@ pub(crate) fn prepare(
     now: UtcTime,
 ) -> Result<Prepared, LaunchRefusal> {
     prepare_gated(conn, launch, now, |authorized| {
-        let service = authorized
-            .envelope
-            .service
-            .as_ref()
-            .context("a scoped envelope binds its service")?;
-        Ok(Box::new(StoreGate::open(
-            launch.coven_home,
-            authorized.held.clone(),
-            service.operation_time,
-            launch.deadline,
-        )?))
+        store_gate_for(launch, authorized)
     })
+}
+
+/// The production gate: a [`StoreGate`] over what the launch verified.
+fn store_gate_for(
+    launch: &ScopedLaunch<'_>,
+    authorized: &Authorized,
+) -> anyhow::Result<Box<dyn Gate>> {
+    let service = authorized
+        .envelope
+        .service
+        .as_ref()
+        .context("a scoped envelope binds its service")?;
+    Ok(Box::new(StoreGate::open(
+        launch.coven_home,
+        authorized.held.clone(),
+        service.operation_time,
+        launch.deadline,
+    )?))
+}
+
+/// Verifies one trusted launch and opens its channel as [`prepare`] does, but
+/// admits and starts no harness: the conformance target stands in for one at
+/// the far end of the channel, because the shipped binary admits only the
+/// pinned Claude Code build. `launch_root` is the folder a launch would have
+/// used, and is protected like one.
+///
+/// It returns only a channel, never the arguments or environment a harness
+/// needs, so it cannot be used to launch one past admission. The gate is
+/// always the production [`StoreGate`].
+pub(super) fn open_channel_without_harness(
+    conn: &Connection,
+    launch: &ScopedLaunch<'_>,
+    launch_root: &Path,
+    now: UtcTime,
+) -> Result<Channel, LaunchRefusal> {
+    let authorized = launch_scopes(conn, launch, now)?;
+    let gate = store_gate_for(launch, &authorized)
+        .map_err(|error| LaunchRefusal::Unavailable(format!("{error:#}")))?;
+    let service = authorized
+        .envelope
+        .service
+        .as_ref()
+        .ok_or(LaunchRefusal::NotScoped)?;
+    admission::open_channel(
+        &admission_request(launch, &authorized),
+        service,
+        launch_root,
+        gate,
+    )
+    .map_err(LaunchRefusal::Admission)
+}
+
+/// What admission is asked for: the launch, under its decision's scopes.
+fn admission_request<'a>(
+    launch: &ScopedLaunch<'a>,
+    authorized: &'a Authorized,
+) -> admission::Request<'a> {
+    admission::Request {
+        coven_home: launch.coven_home,
+        envelope: authorized.envelope,
+        program: launch.program,
+        relay: launch.relay,
+        scopes: &authorized.scopes,
+        project: launch.project,
+        owner_home: launch.owner_home,
+        deadline: launch.deadline,
+    }
 }
 
 /// [`prepare`] with the gate `gate` builds, so tests can pause it.
@@ -311,20 +369,8 @@ fn prepare_gated(
     let authorized = launch_scopes(conn, launch, now)?;
     let gate =
         gate(&authorized).map_err(|error| LaunchRefusal::Unavailable(format!("{error:#}")))?;
-    admission::prepare(
-        admission::Request {
-            coven_home: launch.coven_home,
-            envelope: authorized.envelope,
-            program: launch.program,
-            relay: launch.relay,
-            scopes: &authorized.scopes,
-            project: launch.project,
-            owner_home: launch.owner_home,
-            deadline: launch.deadline,
-        },
-        gate,
-    )
-    .map_err(LaunchRefusal::Admission)
+    admission::prepare(admission_request(launch, &authorized), gate)
+        .map_err(LaunchRefusal::Admission)
 }
 
 #[cfg(test)]
