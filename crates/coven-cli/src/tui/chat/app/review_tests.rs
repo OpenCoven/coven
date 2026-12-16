@@ -104,3 +104,96 @@ fn review_follow_up_is_an_editable_draft_bound_to_the_origin_across_restart() {
     app.clear_transcript();
     assert!(open().origins.is_empty());
 }
+
+#[test]
+fn codex_header_after_startup_diagnostics_restores_the_review_origin() {
+    let home = tempfile::tempdir().unwrap();
+    let root = std::env::current_dir().unwrap();
+    let thread = Uuid::new_v4().to_string();
+    let header = format!(
+        "2026-12-16T19:00:08.420942Z ERROR transport: offline\n\
+         2026-12-16T19:00:08.421013Z  WARN startup: retry\n\
+         OpenAI Codex v0.177.4\r\n--------\r\nworkdir: /tmp\r\nmodel: example\r\n\
+         session id: {thread}\r\n--------\r\nuser\r\nhello\r\n"
+    );
+    for split in [
+        0,
+        20,
+        header.find("Codex").unwrap(),
+        header.find(&thread).unwrap() + 9,
+    ] {
+        let client = RecordingChatClient::default();
+        let (mut app, _) = app_with_persistence(client.clone(), home.path(), &root);
+        app.insert_str("hello");
+        app.handle_input();
+        let session = app.active_session_id().unwrap().to_string();
+        let (first, second) = header.split_at(split);
+        app.push_event_message(&output_event(1, &session, first));
+        assert!(!app.harness_conversation_ids.contains_key("codex"));
+        app.push_event_message(&output_event(2, &session, second));
+        app.push_event_message(&terminal_event(3, &session, "exit"));
+        drop(app);
+        let (mut reopened, _) = app_with_persistence(client, home.path(), &root);
+        assert_eq!(
+            reopened.harness_conversation_ids.get("codex"),
+            Some(&thread),
+            "split {split}"
+        );
+        let mut record = test_session(&session, "codex", "hello", "completed");
+        record.project_root = root.to_string_lossy().into_owned();
+        reopened.stage_follow_up(record, "sample.py".into());
+        assert!(reopened.drafting_follow_up());
+        reopened.clear_transcript();
+    }
+}
+
+#[test]
+fn codex_header_cannot_reopen_from_later_output_or_after_reset() {
+    let thread = Uuid::new_v4();
+    let banner = format!("OpenAI Codex v1\nsession id: {thread}\n");
+    for boundary in [
+        "user",
+        "codex",
+        "exec",
+        "apply patch",
+        "unrelated output",
+        "session id: invalid",
+        "/new",
+        "/clear",
+    ] {
+        let (mut app, _) = app_with_client(RecordingChatClient::default());
+        app.active_agent = Some(0);
+        app.insert_str("hello");
+        app.handle_input();
+        let session = app.active_session_id().unwrap().to_string();
+        app.push_event_message(&output_event(1, &session, "OpenAI Codex v1\n"));
+        match boundary {
+            "/new" => app.start_new_conversation(),
+            "/clear" => app.clear_transcript(),
+            _ => app.push_event_message(&output_event(2, &session, &format!("{boundary}\n"))),
+        }
+        app.push_event_message(&output_event(3, &session, &banner));
+        assert!(
+            !app.harness_conversation_ids.contains_key("codex"),
+            "{boundary}"
+        );
+        assert!(app.origins.is_empty());
+    }
+}
+
+#[test]
+fn codex_header_waits_for_complete_lines_and_ignores_unrelated_sessions() {
+    let (mut app, _) = app_with_client(RecordingChatClient::default());
+    app.active_agent = Some(0);
+    app.insert_str("hello");
+    app.handle_input();
+    let session = app.active_session_id().unwrap().to_string();
+    let thread = Uuid::new_v4().to_string();
+    let unrelated = format!("session id: {}\n", Uuid::new_v4());
+    app.push_event_message(&output_event(1, "another-session", &unrelated));
+    app.push_event_message(&output_event(2, &session, &format!("session id: {thread}")));
+    assert!(!app.harness_conversation_ids.contains_key("codex"));
+    app.push_event_message(&terminal_event(3, &session, "exit"));
+    assert_eq!(app.harness_conversation_ids.get("codex"), Some(&thread));
+    assert_eq!(app.origins[0].session, session);
+}

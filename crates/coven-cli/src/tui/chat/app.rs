@@ -276,6 +276,8 @@ pub(super) struct App {
     /// Harness id of `active_session_id`. Used to decide whether output from
     /// the active session is worth scanning for a codex session-id banner.
     active_session_harness: Option<String>,
+    /// Only the opening lines of an owned first turn may establish a thread.
+    codex_header_open: bool,
     /// Most recent user prompt the chat sent through `run_harness_prompt`,
     /// stashed so stale-id recovery can auto-resend it with no hint instead
     /// of asking the user to retype.
@@ -526,6 +528,7 @@ impl App {
             project_root,
             chat_owns_active_session: false,
             active_session_harness: None,
+            codex_header_open: false,
             last_chat_prompt: None,
             auto_retry_consumed: false,
             suppressed_session_ids: HashSet::new(),
@@ -890,6 +893,7 @@ impl App {
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
+        self.codex_header_open = false;
         self.origins.clear();
         self.work = None;
         self.follow_up = None;
@@ -921,6 +925,7 @@ impl App {
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
+        self.codex_header_open = false;
         self.origins.clear();
         self.work = None;
         self.follow_up = None;
@@ -1506,6 +1511,8 @@ impl App {
             Ok(session) => {
                 self.browser.reset_review();
                 self.workspace.bind(&session);
+                self.codex_header_open =
+                    harness == "codex" && !self.harness_conversation_ids.contains_key("codex");
                 self.remember_origin(harness, &session.id);
                 self.persist_conversations();
                 self.active_session_id = Some(session.id.clone());
@@ -2058,26 +2065,20 @@ impl App {
         !repeated_error
     }
 
-    /// Codex auto-assigns a session id on its first turn and prints it in
-    /// the run header (`session id: <uuid>`). When this chat owns a running
-    /// codex session and we haven't captured its id yet, scan the chunk for
-    /// the banner so the *next* turn can `codex exec resume <id> <prompt>`.
-    fn maybe_capture_codex_session_id(&mut self, data: &str) {
-        if !self.chat_owns_active_session {
+    /// Feed complete PTY lines only. Startup warnings and the banner can share
+    /// a read, and a single UUID can span several reads.
+    fn maybe_capture_codex_session_id(&mut self, session_id: &str, lines: &str) {
+        if !self.codex_header_open
+            || !self.chat_owns_active_session
+            || self.active_session_id.as_deref() != Some(session_id)
+            || self.active_session_harness.as_deref() != Some("codex")
+        {
             return;
         }
-        if self.active_session_harness.as_deref() != Some("codex") {
-            return;
-        }
-        if self.harness_conversation_ids.contains_key("codex") {
-            return;
-        }
-        if let Some(id) = extract_codex_session_id(data) {
+        if let Some(id) = extract_codex_session_id(lines, &mut self.codex_header_open) {
             self.harness_conversation_ids
                 .insert("codex".to_string(), id);
-            if let Some(session) = self.active_session_id.clone() {
-                self.remember_origin("codex", &session);
-            }
+            self.remember_origin("codex", session_id);
             self.persist_conversations();
         }
     }
@@ -2479,6 +2480,7 @@ impl App {
             match rest.find('\n') {
                 Some(idx) => {
                     state.tail.push_str(&rest[..=idx]);
+                    self.maybe_capture_codex_session_id(session_id, &state.tail);
                     let new_cleaned = clean_terminal_output_text(&state.tail);
                     force_emit_visible |= self.reconcile_pre_emitted_pty_line(
                         &mut state,
@@ -2511,6 +2513,7 @@ impl App {
         };
         let complete = std::mem::replace(&mut state.tail, fragment);
         if !complete.is_empty() {
+            self.maybe_capture_codex_session_id(session_id, &complete);
             let classified = human_facing_pty_output(
                 &complete,
                 &mut self.agent_output_mode,
@@ -2562,6 +2565,7 @@ impl App {
         let mut visible = String::new();
 
         if !state.tail.is_empty() && state.emitted_len == 0 {
+            self.maybe_capture_codex_session_id(session_id, &state.tail);
             if let Some(text) = human_facing_pty_output(
                 &state.tail,
                 &mut self.agent_output_mode,
@@ -2640,7 +2644,6 @@ impl App {
         match event.kind.as_str() {
             "output" => {
                 if let Some(data) = data {
-                    self.maybe_capture_codex_session_id(&data);
                     // Stale-id detection is scoped per-mode to avoid
                     // false-positive auto-retries on assistant text
                     // that happens to quote the error phrase. Stream
@@ -3217,33 +3220,36 @@ fn detect_stale_session(harness: &str, data: &str) -> bool {
     }
 }
 
-/// Scan `data` (a chunk of cleaned-but-not-line-filtered harness output) for a
-/// codex session-id banner line and return the uuid if present. Codex prints
-/// `session id: <uuid>` in the header of every `codex exec` run; we capture
-/// it so the next chat turn can `codex exec resume <id> <prompt>`.
-fn extract_codex_session_id(data: &str) -> Option<String> {
-    const PREFIX: &str = "session id:";
-    let header = data.trim_start();
-    if ![PREFIX, "OpenAI Codex ", "workdir:"]
-        .iter()
-        .any(|prefix| header.starts_with(prefix))
-    {
-        return None;
-    }
-    for line in header.lines() {
-        if matches!(line.trim(), "user" | "codex" | "exec" | "apply patch") {
-            break;
-        }
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(PREFIX) else {
+/// Stop permanently at the first non-header line, even if a later output
+/// event starts with an apparent banner quoted by a user, tool or assistant.
+fn extract_codex_session_id(data: &str, header_open: &mut bool) -> Option<String> {
+    for line in data.lines().map(str::trim) {
+        if line.is_empty() {
             continue;
-        };
-        let id = rest.trim();
-        if !id.is_empty() {
+        }
+        if let Some(rest) = line.strip_prefix("session id:") {
+            *header_open = false;
+            let id = rest.trim();
+            Uuid::parse_str(id).ok()?;
             return Some(id.to_string());
+        }
+        if !is_codex_metadata_line(line) && !is_codex_startup_diagnostic(line) {
+            *header_open = false;
+            break;
         }
     }
     None
+}
+
+fn is_codex_startup_diagnostic(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    let Some(timestamp) = fields.next() else {
+        return false;
+    };
+    matches!(
+        fields.next(),
+        Some("ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE")
+    ) && crate::timestamp::parse_rfc3339(timestamp).is_ok()
 }
 
 fn format_cast_plan_for_chat(plan: &CastPlan) -> String {
@@ -7141,23 +7147,27 @@ pub(super) mod tests {
 
     #[test]
     fn extract_codex_session_id_parses_banner_lines_only() {
+        let extract = |data: &str| {
+            let mut open = true;
+            extract_codex_session_id(data, &mut open)
+        };
         for data in [
             "codex\nsession id: quoted",
             "exec\nsession id: tool",
             "OpenAI Codex v1\nuser\nsession id: quoted",
         ] {
-            assert_eq!(extract_codex_session_id(data), None);
+            assert_eq!(extract(data), None);
         }
         assert_eq!(
-            extract_codex_session_id("session id: 019e5998-7130-7872-8d96-a6b67c5b6406"),
+            extract("session id: 019e5998-7130-7872-8d96-a6b67c5b6406"),
             Some("019e5998-7130-7872-8d96-a6b67c5b6406".to_string())
         );
         assert_eq!(
-            extract_codex_session_id("workdir: /tmp\n--------\nsession id: abc-123\n"),
-            Some("abc-123".to_string())
+            extract("workdir: /tmp\n--------\nsession id: abc-123\n"),
+            None
         );
-        assert_eq!(extract_codex_session_id("session id:\n"), None);
-        assert_eq!(extract_codex_session_id("hello world"), None);
+        assert_eq!(extract("session id:\n"), None);
+        assert_eq!(extract("hello world"), None);
     }
 
     #[test]
