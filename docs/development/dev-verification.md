@@ -57,8 +57,7 @@ The existing secret scanner inspects tracked working contents and committed
 history; it does not independently scan index contents or untracked files.
 Stage new files and commit the intended changes, then verify the exact committed
 checkout before publication. Working-file privacy coverage does not substitute
-for this secret-scan boundary. CI's cargo-deny action defaults to `--all-features`;
-the local audit passes that flag explicitly.
+for this secret-scan boundary. CI and the local audit both pass `--all-features` explicitly. The Linux job verifies the pinned cargo-deny release archive against its SHA-256 before extracting the executable.
 
 ## Prerequisites and effects
 
@@ -152,7 +151,7 @@ local run instead of skipping:
 | Host condition | Local symptom | CI equivalent |
 | --- | --- | --- |
 | `python3` resolves to Python older than 3.11 (for example Xcode's 3.9) | `scripts/cloud/*-test.py` fail with `No module named 'tomllib'` or the tarfile security-filter `ProvisionError` | `actions/setup-python` provides current 3.x |
-| `cargo-deny` not installed | `dependency-audit` fails: `no such command: deny` | `cargo-deny-action` provisions it |
+| `cargo-deny` not installed | `dependency-audit` fails: `no such command: deny` | CI verifies and runs the pinned Linux release |
 | pnpm differs from the `packageManager` pin | `pnpm-pin` fails; OpenClaw install/build/test and browser readiness `SKIP` on that prerequisite | the OpenClaw job installs the pinned pnpm |
 | Heavily loaded shared host | daemon smoke tests can exceed the per-request `lifecycle-health` budget | dedicated runners; never widen the budget to compensate |
 

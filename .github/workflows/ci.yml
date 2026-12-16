@@ -1136,9 +1136,27 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          command: check advisories licenses bans sources
+          toolchain: 1.99.1
+      - name: Verify cargo-deny and audit all features
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the archive and its SHA-256 together on upgrades. Avoid the
+          # Docker Hub dependency of the container action (#2156).
+          repository=EmbarkStudios/cargo-deny
+          version=0.22.2
+          digest=9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+          package="cargo-deny-$version-x86_64-unknown-linux-musl"
+          dir="$(mktemp -d "$RUNNER_TEMP/cargo-deny.XXXXXXXX")"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/$repository/releases/download/$version/$package.tar.gz" \
+            --output "$dir/archive.tar.gz"
+          echo "$digest  $dir/archive.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/archive.tar.gz" -C "$dir" "$package/cargo-deny"
+          "$dir/$package/cargo-deny" --log-level warn --manifest-path ./Cargo.toml \
+            --all-features check advisories licenses bans sources
 
   bootstrap-contract:
     name: Bootstrap contract (${{ matrix.image }})
