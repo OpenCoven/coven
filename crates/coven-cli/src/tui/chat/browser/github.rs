@@ -22,6 +22,7 @@ impl Browser {
             shelf: pages::Shelf::load(home, root),
             panel: session::Panel {
                 home: home.map(std::path::Path::to_owned),
+                root: root.and_then(|p| crate::project::canonical_project_root(p).ok()),
                 ..Default::default()
             },
             project_view: View {

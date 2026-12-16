@@ -1,6 +1,8 @@
 //! Native pages live inside the existing chat event loop. Only explicit
 //! generation can use a local model. The only repository input is an explicitly
 //! reviewed excerpt. Document text is never interpreted as a command.
+mod checkout;
+mod edits;
 mod github;
 mod library;
 mod pages;
@@ -143,6 +145,7 @@ impl Mode {
 #[derive(Clone, Copy)]
 enum Hit {
     Key(K),
+    SourceLine(usize),
     Row(usize),
     Entry(usize),
     Page(usize),
@@ -164,11 +167,13 @@ pub(super) struct Browser {
     mode: Option<Mode>,
     input: String,
     notice: String,
+    pub(super) draft: Option<(crate::store::SessionRecord, String)>,
     reader: Reader,
     github: Explorer,
     project_view: github::View,
     suggestion: usize,
     panel: session::Panel,
+    checkout: checkout::View,
     sessions: Vec<Row>,
     job: Option<Receiver<Reply>>,
     anchor: Option<usize>,
@@ -191,6 +196,9 @@ fn remember<T>(stack: &mut Vec<T>, entry: T) {
     stack.push(entry)
 }
 impl Browser {
+    pub(super) fn message(&mut self, s: &str) {
+        self.notice = s.into();
+    }
     fn tab(&self) -> Tab {
         self.state.pos.tab
     }
@@ -387,10 +395,14 @@ impl Browser {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        self.panel.busy() || self.github.reader().busy() || self.reader.busy() || self.job.is_some()
+        self.checkout.pending.is_some()
+            || self.panel.busy()
+            || self.github.reader().busy()
+            || self.reader.busy()
+            || self.job.is_some()
     }
     pub(super) fn poll(&mut self) -> bool {
-        if self.poll_panel() {
+        if self.poll_checkout() || self.poll_panel() {
             return true;
         }
         if let Some(result) = self.github.poll() {
@@ -427,6 +439,10 @@ impl Browser {
         true
     }
     pub(super) fn cancel(&mut self) -> bool {
+        if self.checkout.source.take().is_some() || self.checkout.pending.take().is_some() {
+            self.notice.clear();
+            return true;
+        }
         if self.palette.take().is_some()
             || self.review.take().is_some()
             || self.mode.take().is_some()
@@ -722,6 +738,12 @@ impl Browser {
                     };
                     match *key {
                         Hit::Key(k) => k,
+                        Hit::SourceLine(i) => {
+                            if let Some(view) = &mut self.checkout.source {
+                                view.cursor = i;
+                            }
+                            return;
+                        }
                         Hit::Entry(i) => {
                             if !self.busy() {
                                 self.open_entry(i);
@@ -785,6 +807,14 @@ impl Browser {
             K::Char(c) if self.mode.is_none() => K::Char(c.to_ascii_lowercase()),
             other => other,
         };
+        if let Some(view) = &mut self.checkout.source {
+            if matches!(key, K::Char('s' | 'q') | K::Esc | K::Backspace | K::Enter) {
+                self.checkout.source = None;
+            } else {
+                view.key(key);
+            }
+            return;
+        }
         if key == K::Esc && self.cancel() {
             return;
         }
@@ -892,7 +922,10 @@ impl Browser {
             self.scroll = self.scroll.saturating_sub(2);
             return;
         }
-        if !matches!(key, K::Char('e' | 'g' | 'i' | '+' | 'q') | K::Esc | K::F(2)) {
+        if !matches!(
+            key,
+            K::Char('e' | 'g' | 'i' | '+' | 'q' | 's' | 'f') | K::Esc | K::F(2)
+        ) {
             self.scroll = 0;
             self.hunk = 0;
         }

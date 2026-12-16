@@ -1,6 +1,7 @@
 //! Chat application state, behavior, and helpers. Owns `App` and all of its
 //! methods; provides `discover_agents` and the spinner-frame data.
 
+mod turns;
 use super::workspace::ChatWorkspace;
 use crate::timestamp::UtcTime;
 use std::collections::{HashMap, HashSet};
@@ -245,6 +246,9 @@ pub(super) struct App {
     pub(super) input_history: Vec<String>,
     pub(super) history_index: Option<usize>,
     pending_cast_confirmation: Option<CastPlan>,
+    work: Option<turns::Work>,
+    follow_up: Option<store::SessionRecord>,
+    origins: Vec<persistence::Origin>,
     pub(super) show_diagnostics: bool,
     streaming_mode: StreamingMode,
     pending_agent_buffer: Option<(String, String)>,
@@ -351,6 +355,10 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/help",
         summary: "Toggle the command palette",
+    },
+    SlashCommand {
+        name: "/work",
+        summary: "Review access for one Codex workspace-write turn",
     },
     SlashCommand {
         name: "/browser",
@@ -463,10 +471,11 @@ impl App {
                 .unwrap_or_else(|error| ChatDaemonStatus::Unavailable {
                     message: error.to_string(),
                 });
-        let harness_conversation_ids = match (coven_home.as_deref(), project_root.as_deref()) {
-            (Some(home), Some(root)) => persistence::load_for_project(home, root),
-            _ => HashMap::new(),
+        let stored = match (coven_home.as_deref(), project_root.as_deref()) {
+            (Some(home), Some(root)) => persistence::load_state(home, root),
+            _ => Default::default(),
         };
+        let harness_conversation_ids = stored.conversations;
         let mut app = App {
             messages: Vec::new(),
             input: String::new(),
@@ -502,6 +511,9 @@ impl App {
             input_history: Vec::new(),
             history_index: None,
             pending_cast_confirmation: None,
+            work: None,
+            follow_up: None,
+            origins: stored.origins,
             show_diagnostics: false,
             streaming_mode,
             pending_agent_buffer: None,
@@ -774,6 +786,17 @@ impl App {
         self.event_poll_paused_for_api_mismatch = false;
         // Each user message gets a fresh auto-retry budget.
         self.auto_retry_consumed = false;
+        if self.work_pending() {
+            self.resolve_work(&raw);
+            return Some(SlashCommandResult::Handled);
+        }
+        if let Some(origin) = self.follow_up.take() {
+            if matches!(raw.as_str(), "/clear" | "/cls" | "/new") {
+                return Some(self.handle_slash_command(&raw));
+            }
+            self.send_follow_up(&origin, &raw);
+            return Some(SlashCommandResult::Handled);
+        }
 
         if self.pending_cast_confirmation.is_some() {
             // A pending confirmation normally routes every keystroke through
@@ -867,6 +890,9 @@ impl App {
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
+        self.origins.clear();
+        self.work = None;
+        self.follow_up = None;
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -895,6 +921,9 @@ impl App {
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
+        self.origins.clear();
+        self.work = None;
+        self.follow_up = None;
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -963,6 +992,10 @@ impl App {
         let arg = parts.get(1).map(|s| s.trim()).unwrap_or("");
 
         match cmd.as_str() {
+            "/work" => {
+                self.request_work(arg);
+                SlashCommandResult::Handled
+            }
             "/browser" => {
                 self.browser.open = true;
                 if arg == "review" {
@@ -1298,6 +1331,7 @@ impl App {
 
         // Draft first: clearing it protects live work and does not arm exit.
         if !self.input.is_empty() {
+            self.follow_up = None;
             self.input.clear();
             self.cursor_pos = 0;
             self.slash_suggestion_index = 0;
@@ -1368,6 +1402,12 @@ impl App {
     }
 
     pub(super) fn cancel_pending_cast_confirmation(&mut self) -> bool {
+        if self.work.take().is_some() || self.follow_up.take().is_some() {
+            self.input.clear();
+            self.cursor_pos = 0;
+            self.push_system_message("Cancelled. Nothing sent.");
+            return true;
+        }
         if self.pending_cast_confirmation.take().is_some() {
             self.push_system_message("Cancelled Cast confirmation.");
             true
@@ -1394,6 +1434,14 @@ impl App {
     }
 
     fn run_harness_prompt(&mut self, harness: &str, prompt: &str) -> Option<store::SessionRecord> {
+        self.run_turn(harness, prompt, None)
+    }
+    fn run_turn(
+        &mut self,
+        harness: &str,
+        prompt: &str,
+        work_root: Option<&std::path::Path>,
+    ) -> Option<store::SessionRecord> {
         self.is_responding = true;
         self.responding_since = Some(Instant::now());
         self.agent_output_mode = AgentOutputMode::Unknown;
@@ -1443,6 +1491,7 @@ impl App {
         };
         let result = LaunchRequest::for_current_dir(harness, prompt).map(|mut request| {
             request.launch_mode = launch_mode;
+            request.work_root = work_root.map(ToOwned::to_owned);
             let request = match hint {
                 Some(hint) => request.with_conversation(hint),
                 None => request,
@@ -1457,6 +1506,8 @@ impl App {
             Ok(session) => {
                 self.browser.reset_review();
                 self.workspace.bind(&session);
+                self.remember_origin(harness, &session.id);
+                self.persist_conversations();
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = true;
@@ -1523,7 +1574,7 @@ impl App {
             return;
         };
         if let Err(error) =
-            persistence::save_for_project(home, root, &self.harness_conversation_ids)
+            persistence::save_state(home, root, &self.harness_conversation_ids, &self.origins)
         {
             self.push_system_message(&format!(
                 "Could not persist chat conversation ids: {error}. Resume across restarts may not work."
@@ -1778,6 +1829,7 @@ impl App {
             .or_else(|| timeline.session());
         let target = timeline
             .selected()
+            .filter(|_| self.workspace.open)
             .filter(|t| Some(t.scope.session.as_str()) == id)
             .cloned();
         self.browser.open_session(id, target);
@@ -1791,6 +1843,10 @@ impl App {
         }
 
         self.browser.event(event);
+        if let Some((session, subject)) = self.browser.draft.take() {
+            self.stage_follow_up(session, subject);
+            return;
+        }
         if self.browser.import {
             self.import_page();
         }
@@ -2019,6 +2075,9 @@ impl App {
         if let Some(id) = extract_codex_session_id(data) {
             self.harness_conversation_ids
                 .insert("codex".to_string(), id);
+            if let Some(session) = self.active_session_id.clone() {
+                self.remember_origin("codex", &session);
+            }
             self.persist_conversations();
         }
     }
@@ -2043,6 +2102,7 @@ impl App {
             return;
         }
         self.harness_conversation_ids.remove(&harness);
+        self.origins.retain(|o| o.harness != harness);
         // The dying stream session (if any) can't be reused: claude rejected
         // its --resume id and is about to exit. Drop it (and its JSON
         // line buffer) so the auto-retry cold-starts a fresh stream
@@ -2761,7 +2821,11 @@ impl App {
     }
 
     pub(super) fn tick_timeout(&self) -> Option<Duration> {
-        if self.is_responding || self.workspace.open || self.browser.busy() {
+        if self.is_responding
+            || self.workspace.open
+            || self.browser.busy()
+            || self.browser.following()
+        {
             return Some(CHAT_TICK_INTERVAL.saturating_sub(self.last_tick.elapsed()));
         }
 
@@ -3083,6 +3147,7 @@ fn is_chat_local_slash(input: &str) -> bool {
     matches!(
         command.as_str(),
         "/help"
+            | "/work"
             | "/browser"
             | "/diagnostics"
             | "/workspace"
@@ -3157,7 +3222,17 @@ fn detect_stale_session(harness: &str, data: &str) -> bool {
 /// it so the next chat turn can `codex exec resume <id> <prompt>`.
 fn extract_codex_session_id(data: &str) -> Option<String> {
     const PREFIX: &str = "session id:";
-    for line in data.lines() {
+    let header = data.trim_start();
+    if ![PREFIX, "OpenAI Codex ", "workdir:"]
+        .iter()
+        .any(|prefix| header.starts_with(prefix))
+    {
+        return None;
+    }
+    for line in header.lines() {
+        if matches!(line.trim(), "user" | "codex" | "exec" | "apply patch") {
+            break;
+        }
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix(PREFIX) else {
             continue;
@@ -3609,7 +3684,8 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    include!("app/review_tests.rs");
     use super::*;
     use crate::store::{EventRecord, SessionRecord};
     use crate::tui::chat::client::{
@@ -3641,11 +3717,11 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct RecordingChatClient {
-        calls: Rc<RefCell<Vec<String>>>,
+    pub(in crate::tui::chat) struct RecordingChatClient {
+        pub(in crate::tui::chat) calls: Rc<RefCell<Vec<String>>>,
         launched: Rc<RefCell<Vec<LaunchRequest>>>,
-        sessions: Rc<RefCell<Vec<SessionRecord>>>,
-        events: Rc<RefCell<Vec<EventRecord>>>,
+        pub(in crate::tui::chat) sessions: Rc<RefCell<Vec<SessionRecord>>>,
+        pub(in crate::tui::chat) events: Rc<RefCell<Vec<EventRecord>>>,
         event_limits: Rc<RefCell<Vec<Option<i64>>>>,
         daemon_status: Rc<RefCell<ChatDaemonStatus>>,
         event_error: Rc<RefCell<Option<String>>>,
@@ -3654,7 +3730,7 @@ mod tests {
     }
 
     impl RecordingChatClient {
-        fn with_session(session: SessionRecord) -> Self {
+        pub(in crate::tui::chat) fn with_session(session: SessionRecord) -> Self {
             let client = Self::default();
             client.sessions.borrow_mut().push(session);
             client
@@ -3812,7 +3888,12 @@ mod tests {
         (app, mirror)
     }
 
-    fn test_session(id: &str, harness: &str, title: &str, status: &str) -> SessionRecord {
+    pub(in crate::tui::chat) fn test_session(
+        id: &str,
+        harness: &str,
+        title: &str,
+        status: &str,
+    ) -> SessionRecord {
         SessionRecord {
             id: id.to_string(),
             project_root: "/tmp/project".to_string(),
@@ -3833,7 +3914,11 @@ mod tests {
         }
     }
 
-    fn output_event(seq: i64, session_id: &str, data: &str) -> EventRecord {
+    pub(in crate::tui::chat) fn output_event(
+        seq: i64,
+        session_id: &str,
+        data: &str,
+    ) -> EventRecord {
         EventRecord {
             seq,
             id: format!("event-{seq}"),
@@ -7055,6 +7140,13 @@ mod tests {
 
     #[test]
     fn extract_codex_session_id_parses_banner_lines_only() {
+        for data in [
+            "codex\nsession id: quoted",
+            "exec\nsession id: tool",
+            "OpenAI Codex v1\nuser\nsession id: quoted",
+        ] {
+            assert_eq!(extract_codex_session_id(data), None);
+        }
         assert_eq!(
             extract_codex_session_id("session id: 019e5998-7130-7872-8d96-a6b67c5b6406"),
             Some("019e5998-7130-7872-8d96-a6b67c5b6406".to_string())

@@ -305,6 +305,8 @@ fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
         detail: "@@ section one\n+abc\n@@ section two\n-def".into(),
     };
     b.panel.data = Some(session::Review {
+        session: super::super::app::tests::test_session("s", "codex", "Live", "running"),
+        edits: vec![],
         title: "Live".into(),
         summary: "codex".into(),
         pages: [

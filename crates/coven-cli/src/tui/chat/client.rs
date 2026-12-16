@@ -41,6 +41,7 @@ pub(crate) enum ChatDaemonStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchRequest {
+    pub(crate) work_root: Option<PathBuf>,
     pub(crate) id: String,
     pub(crate) project_root: String,
     pub(crate) cwd: String,
@@ -65,6 +66,7 @@ impl LaunchRequest {
         let cwd = std::env::current_dir().context("failed to read current directory")?;
         let cwd = cwd.to_string_lossy().into_owned();
         Ok(Self {
+            work_root: None,
             id: Uuid::new_v4().to_string(),
             project_root: cwd.clone(),
             cwd,
@@ -516,6 +518,26 @@ impl ChatClient for DaemonChatClient {
             body.as_object_mut()
                 .expect("json! literal is an object")
                 .insert("conversationId".to_string(), json!(conversation_id));
+        }
+        if let Some(root) = request.work_root {
+            anyhow::ensure!(
+                request.harness == "codex"
+                    && request.launch_mode == harness::HarnessLaunchMode::NonInteractive
+                    && root.to_str() == Some(&request.project_root)
+                    && request.cwd == request.project_root
+                    && std::env::current_dir()? == root,
+                "Project or harness changed. Review access again."
+            );
+            self.ensure_api_contract()?;
+            let client = self.daemon_client()?;
+            anyhow::ensure!(
+                client.health()?.capabilities.session_launch_policy,
+                "Daemon cannot enforce requested launch policy."
+            );
+            body["launchPolicy"] = json!({"approval":"never","sandbox":"workspace-write"});
+            return client
+                .post_json(WriteEndpoint::Sessions, &body)
+                .map_err(|e| self.mutation_error(e));
         }
         self.post_json(WriteEndpoint::Sessions, &body)
     }
@@ -1351,6 +1373,52 @@ mod tests {
 
         assert!(error.to_string().contains("capabilities.sessions"));
         assert_eq!(requests, vec![None]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn work_declines_a_daemon_without_policy_support_before_posting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().to_owned();
+        let listener = bind_test_daemon(&home);
+        let status = daemon::DaemonStatus {
+            pid: std::process::id(),
+            started_at: "fixed".into(),
+            socket: daemon::daemon_socket_path(&home.canonicalize()?)
+                .to_string_lossy()
+                .into_owned(),
+            process_creation_time: None,
+        };
+        daemon::write_status(&home, &status)?;
+        let body = test_health(&status);
+        let endpoint = DaemonEndpoint::discover(&home)?;
+        let server = std::thread::spawn(move || {
+            // The identity check may probe the socket without HTTP.
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                if let Some(path) = read_request_path_if_present(&mut stream) {
+                    assert_eq!(path, "/api/v1/health");
+                    write_response(&mut stream, 200, &body);
+                    break;
+                }
+            }
+        });
+        let mut client = DaemonChatClient {
+            coven_home: home,
+            api_checked: true,
+            daemon_identity: Some(status),
+            daemon_client: Some(DaemonClient::new(endpoint)),
+        };
+        let mut request = LaunchRequest::for_current_dir("codex", "task")?;
+        request.work_root = Some(std::env::current_dir()?);
+        let err = client.launch_session(request).unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.to_string()
+                .contains("cannot enforce requested launch policy"),
+            "{err:#}"
+        );
         Ok(())
     }
 
