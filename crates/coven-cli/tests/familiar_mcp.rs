@@ -139,6 +139,7 @@ impl Mcp {
         Ok(result)
     }
 
+    #[cfg(unix)]
     fn ok_tool(&mut self, name: &str, args: Value) -> Result<Value> {
         let result = self.tool(name, args)?;
         anyhow::ensure!(result["isError"] != true, "{name}: {result}");
