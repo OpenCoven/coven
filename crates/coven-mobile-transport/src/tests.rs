@@ -94,3 +94,24 @@ fn v2_signed_preimages_bind_generation_host_floor_and_room() {
         }
     }
 }
+
+#[test]
+fn platform_signatures_are_checked_before_transmission() {
+    struct BrokenSigner(SigningKey);
+    impl DeviceSigner for BrokenSigner {
+        fn public_key(&self) -> &VerifyingKey {
+            self.0.verifying_key()
+        }
+
+        fn sign_bytes(&self, _: &[u8]) -> Result<[u8; 64]> {
+            self.0.sign_bytes(b"different preimage")
+        }
+    }
+
+    let key = SigningKey::from_slice(&[7; 32]).unwrap();
+    let bytes = b"possession preimage";
+    let pinned = *key.verifying_key();
+    let proof = device_proof(&key, &pinned, bytes).unwrap();
+    assert_eq!(proof.as_slice(), sign(&key, bytes));
+    assert!(device_proof(&BrokenSigner(key), &pinned, bytes).is_err());
+}

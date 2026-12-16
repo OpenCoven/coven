@@ -165,6 +165,35 @@ fn encode(fields: Vec<Value>) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
+/// A device can prove possession without exporting its private key.
+/// Implementations must sign the exact preimage using P-256/SHA-256 and
+/// return the fixed-width r || s encoding, never an ASN.1 container.
+pub trait DeviceSigner: Send + Sync {
+    fn public_key(&self) -> &VerifyingKey;
+    fn sign_bytes(&self, preimage: &[u8]) -> Result<[u8; 64]>;
+}
+
+impl DeviceSigner for SigningKey {
+    fn public_key(&self) -> &VerifyingKey {
+        self.verifying_key()
+    }
+
+    fn sign_bytes(&self, preimage: &[u8]) -> Result<[u8; 64]> {
+        let signature: Signature = self.try_sign(preimage)?;
+        Ok(signature.to_bytes().into())
+    }
+}
+
+fn device_proof(
+    device: &dyn DeviceSigner,
+    pinned: &VerifyingKey,
+    preimage: &[u8],
+) -> Result<[u8; 64]> {
+    let proof = device.sign_bytes(preimage)?;
+    verify(pinned, preimage, &proof)?;
+    Ok(proof)
+}
+
 pub fn sign(key: &SigningKey, message: &[u8]) -> Vec<u8> {
     let signature: Signature = key.sign(message);
     signature.to_bytes().to_vec()
@@ -338,13 +367,13 @@ pub fn connect<R: Records>(
     mut records: R,
     pairing: &Pairing,
     noise_binding: &[u8],
-    device: &SigningKey,
+    device: &dyn DeviceSigner,
     context: &[u8; 32],
     direct: bool,
 ) -> Result<Channel<R>> {
     pairing.verify_noise_binding(noise_binding)?;
     ensure!(
-        device.verifying_key() == &pairing.device_key,
+        device.public_key() == &pairing.device_key,
         "device identity mismatch"
     );
     let deadline = Instant::now() + HANDSHAKE_BUDGET;
@@ -374,10 +403,11 @@ pub fn connect<R: Records>(
         &host_proof,
     )?;
     channel.send(
-        &sign(
+        &device_proof(
             device,
+            &pairing.device_key,
             &pairing.proof("device", &hash, &host_nonce, &device_nonce)?,
-        ),
+        )?,
         deadline,
     )?;
     ensure!(

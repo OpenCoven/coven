@@ -8,7 +8,7 @@ use p256::ecdsa::SigningKey;
 pub struct DeviceAdmission<'a> {
     pub pairing: &'a Pairing,
     pub binding: &'a [u8],
-    pub device: &'a SigningKey,
+    pub device: &'a dyn super::super::DeviceSigner,
     pub context: &'a [u8; 32],
     pub direct: bool,
     pub state: DeviceState,
@@ -68,7 +68,7 @@ pub fn connect<R: Records>(
     state.room()?;
     pairing.verify_noise_binding(binding)?;
     ensure!(
-        device.verifying_key() == &pairing.device_key,
+        device.public_key() == &pairing.device_key,
         "device identity mismatch"
     );
     let deadline = Instant::now() + HANDSHAKE_BUDGET;
@@ -109,10 +109,11 @@ pub fn connect<R: Records>(
     ensure!(Instant::now() < deadline, "possession deadline expired");
     persist(next)?;
     channel.send(
-        &sign(
+        &device_proof(
             device,
+            &pairing.device_key,
             &pairing.proof_v2("device", &hash, &host_nonce, &device_nonce, proof)?,
-        ),
+        )?,
         deadline,
     )?;
     ensure!(
