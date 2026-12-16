@@ -177,14 +177,14 @@ class AllocationTests(GitFixture):
         self.assertNotIn('fix/42', self.git('branch', '--format=%(refname:short)'))
 
     def test_detached_worktrees_count_toward_cap(self):
-        for n in range(15):
+        for n in range(23):
             self.git('worktree', 'add', '--detach', str(self.root / f'held-{n}'), 'HEAD')
         result = self.run_tool('create', '--issue', '42', '--branch', 'fix/42', '--path', str(self.root / 'task'))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.run_tool('check').returncode, 0)
         result = self.run_tool('create', '--issue', '43', '--branch', 'fix/43', '--path', str(self.root / 'extra'))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('task worktrees: 17 > 16', result.stderr)
+        self.assertIn('task worktrees: 25 > 24', result.stderr)
         self.assertFalse((self.root / 'extra').exists())
         self.assertNotIn('fix/43', self.git('branch', '--format=%(refname:short)'))
 
@@ -222,7 +222,7 @@ class AllocationTests(GitFixture):
         self.stray(3)
         report = self.counts()
         self.assertEqual(report['counts']['stray remote refs'], 3)
-        self.assertEqual(report['limits'], {'task worktrees': 16, 'local branches': 36, 'origin branches': 48, 'stray remote refs': 0})
+        self.assertEqual(report['limits'], {'task worktrees': 24, 'local branches': 36, 'origin branches': 48, 'stray remote refs': 0})
 
     def test_clean_checkout_has_no_stray_remote_refs_and_passes_check(self):
         self.assertEqual(self.counts()['counts']['stray remote refs'], 0)
