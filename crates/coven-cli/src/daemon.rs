@@ -34,6 +34,7 @@ use crate::{
 #[cfg(all(test, unix))]
 #[path = "daemon_scoped_launch_tests.rs"]
 mod scoped_launch_tests;
+mod slots;
 mod startup_failure;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6749,10 +6750,8 @@ pub fn serve_forever(
     // cannot spawn unbounded threads or pin the accept loop with a stream. Per-connection
     // errors stay isolated (logged, loop continues) so one malformed request
     // can't bring the daemon down or orphan the socket.
-    const MAX_INFLIGHT: usize = 64;
-    let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slots = Arc::new(slots::Slots::default());
     let shutdown_connections = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
-    use std::sync::atomic::Ordering;
     // Entry alone does not prove authenticated health or readiness.
     startup.append(coven_home, StartupCheckpoint::ApiAcceptLoopEnter);
     startup_store.close_after_readiness();
@@ -6781,21 +6780,20 @@ pub fn serve_forever(
         };
         let conn_status = Some(status.clone());
 
-        if inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT {
-            // Never run a long-lived stream on the accept thread at capacity.
-            // Close this request so the client can retry; worker count stays bounded.
+        let Some(permit) = slots.acquire() else {
             drop(stream);
             continue;
+        };
+        if daemon_termination_requested() {
+            break;
         }
-
-        inflight.fetch_add(1, Ordering::Relaxed);
         let conn_home = coven_home.to_path_buf();
         let conn_runtime = Arc::clone(&runtime);
-        let conn_inflight = Arc::clone(&inflight);
         let conn_shutdown_connections = Arc::clone(&shutdown_connections);
         let spawn_result = std::thread::Builder::new()
             .name("coven-unix-api".into())
             .spawn(move || {
+                let _permit = permit;
                 match serve_accepted_connection(
                     stream,
                     &conn_home,
@@ -6816,13 +6814,8 @@ pub fn serve_forever(
                         }
                     }
                 }
-                conn_inflight.fetch_sub(1, Ordering::Relaxed);
             });
         if let Err(error) = spawn_result {
-            // Thread budget exhausted: the closure (and the connection) is
-            // dropped, so undo the counter we optimistically bumped. Rare; the
-            // client simply retries.
-            inflight.fetch_sub(1, Ordering::Relaxed);
             eprintln!("coven daemon: failed to spawn unix handler thread: {error:#}");
             append_daemon_recovery_log(
                 coven_home,
@@ -7853,10 +7846,6 @@ fn serve_forever_with_lifetime_job_installer(
         local_socket::{prelude::*, GenericNamespaced, ListenerNonblockingMode, ListenerOptions},
         os::windows::local_socket::ListenerOptionsExt,
     };
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
 
     let _ = tcp_addr; // TCP not wired on Windows in this prototype
     let _ = allowed_hosts; // only meaningful on the (Unix) TCP transport
@@ -7930,8 +7919,7 @@ fn serve_forever_with_lifetime_job_installer(
     })?;
     startup.append(coven_home, StartupCheckpoint::MobileGatewayEnd);
 
-    const MAX_INFLIGHT: usize = 64;
-    let inflight = Arc::new(AtomicUsize::new(0));
+    let slots = Arc::new(slots::Slots::default());
     startup.append(coven_home, StartupCheckpoint::ApiAcceptLoopEnter);
     startup_store.close_after_readiness();
     let shutdown_connections =
@@ -7958,17 +7946,18 @@ fn serve_forever_with_lifetime_job_installer(
         let conn_home = coven_home.to_path_buf();
         let conn_status = status.clone();
         let conn_runtime = Arc::clone(&runtime);
-        if inflight.load(Ordering::Relaxed) >= MAX_INFLIGHT {
+        let Some(permit) = slots.acquire() else {
             drop(stream);
             continue;
+        };
+        if daemon_termination_requested() {
+            break;
         }
-
-        inflight.fetch_add(1, Ordering::Relaxed);
-        let conn_inflight = Arc::clone(&inflight);
         let conn_shutdown_connections = Arc::clone(&shutdown_connections);
         let spawn_result = std::thread::Builder::new()
             .name("coven-windows-api".into())
             .spawn(move || {
+                let _permit = permit;
                 match serve_named_pipe_connection(
                     &stream,
                     &conn_home,
@@ -7985,10 +7974,8 @@ fn serve_forever_with_lifetime_job_installer(
                         }
                     }
                 }
-                conn_inflight.fetch_sub(1, Ordering::Relaxed);
             });
         if let Err(error) = spawn_result {
-            inflight.fetch_sub(1, Ordering::Relaxed);
             eprintln!("coven daemon: failed to spawn pipe handler: {error:#}");
         }
     }
