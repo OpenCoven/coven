@@ -3916,12 +3916,14 @@ fn evaluate_startup_reconciliation_wake(vector: &Value) -> Result<bool, &'static
 }
 
 struct SchedulerConformanceRuntime {
+    first_launch: std::sync::OnceLock<StdInstant>,
     launches: AtomicUsize,
     started: SyncSender<()>,
 }
 
 impl SchedulerConformanceRuntime {
     fn record_launch(&self) -> anyhow::Result<()> {
+        let _ = self.first_launch.set(StdInstant::now());
         self.launches.fetch_add(1, Ordering::SeqCst);
         match self.started.try_send(()) {
             Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => Ok(()),
@@ -3992,6 +3994,7 @@ struct SchedulerConformanceClock {
     /// the scheduler's next clock read, which is the timestamp argument of its
     /// shutdown reconciliation; only store work follows it.
     pass_ended: std::sync::OnceLock<StdInstant>,
+    wait_returned: std::sync::OnceLock<StdInstant>,
     shutdown_started: std::sync::OnceLock<StdInstant>,
 }
 
@@ -4023,6 +4026,7 @@ impl super::daemon_tick::AutomationClock for SchedulerConformanceClock {
             wake,
             observed_generation,
         );
+        let _ = self.wait_returned.set(StdInstant::now());
         *self
             .first_reason
             .lock()
@@ -4106,6 +4110,7 @@ fn startup_reconciliation_wake_case_in_home(
 
     let (started_tx, started_rx) = sync_channel(4);
     let runtime = Arc::new(SchedulerConformanceRuntime {
+        first_launch: std::sync::OnceLock::new(),
         launches: AtomicUsize::new(0),
         started: started_tx,
     });
@@ -4127,6 +4132,7 @@ fn startup_reconciliation_wake_case_in_home(
         waits: AtomicUsize::new(0),
         first_reason: Mutex::new(None),
         pass_ended: std::sync::OnceLock::new(),
+        wait_returned: std::sync::OnceLock::new(),
         shutdown_started: std::sync::OnceLock::new(),
     });
     let handle = observed!(
@@ -4170,16 +4176,23 @@ fn startup_reconciliation_wake_case_in_home(
             .changed_at
             .as_deref()
             .ok_or("conformance vector is invalid")?;
-        let response = observed!(
-            Action,
-            crate::api::handle_request_with_body_at(
-                "POST",
-                "/api/v1/actions",
-                scheduler_home.path(),
-                None,
-                Some(&body),
-                changed_at,
-            )
+        trace.event(StartupWakePhase::Action, StartupWakeOutcome::Begin);
+        let response = crate::api::handle_request_with_body_at(
+            "POST",
+            "/api/v1/actions",
+            scheduler_home.path(),
+            None,
+            Some(&body),
+            changed_at,
+            &mut |phase| trace.action_phase(phase),
+        );
+        trace.event(
+            StartupWakePhase::Action,
+            if response.is_ok() {
+                StartupWakeOutcome::Ok
+            } else {
+                StartupWakeOutcome::Error
+            },
         );
         action_accepted = response.as_ref().is_ok_and(|response| {
             if response.status != 200 {
@@ -4228,6 +4241,14 @@ fn startup_reconciliation_wake_case_in_home(
     );
     // Read after the joins: an unjoined thread may still set a marker later,
     // and only what it had reached by then explains the missed deadline.
+    trace.marker(
+        StartupWakePhase::WaitReturned,
+        clock.wait_returned.get().copied(),
+    );
+    trace.marker(
+        StartupWakePhase::FirstLaunch,
+        runtime.first_launch.get().copied(),
+    );
     trace.marker(
         StartupWakePhase::SchedulerPassEnd,
         clock.pass_ended.get().copied(),
@@ -5239,6 +5260,7 @@ mod scheduler_conformance_runtime_tests {
     fn launch_observation_does_not_block_when_the_notification_channel_is_full() {
         let (started, _started_rx) = sync_channel(1);
         let runtime = Arc::new(SchedulerConformanceRuntime {
+            first_launch: std::sync::OnceLock::new(),
             launches: AtomicUsize::new(0),
             started,
         });

@@ -932,6 +932,17 @@ pub fn handle_request_with_body(
     handle_request_with_runtime(method, path, coven_home, daemon, body, &NoopSessionRuntime)
 }
 
+/// Fixed, request-local observations for the conformance clock. The observer
+/// never receives request data and has no role in deciding the response.
+pub(crate) enum ActionPhase {
+    StoreOpen,
+    StoreReady,
+    RouteStart,
+    RouteEnd,
+    WakeStart,
+    WakeEnd,
+}
+
 pub(crate) fn handle_request_with_body_at(
     method: &str,
     path: &str,
@@ -939,6 +950,7 @@ pub(crate) fn handle_request_with_body_at(
     daemon: Option<DaemonStatus>,
     body: Option<&str>,
     automation_recorded_at: &str,
+    observe: &mut dyn FnMut(ActionPhase),
 ) -> Result<ApiResponse> {
     handle_request_with_runtime_authority_and_automation_time(
         method,
@@ -950,6 +962,7 @@ pub(crate) fn handle_request_with_body_at(
         RequestExecutionContext {
             authority: RequestAuthority::OwnerLocalIpc,
             automation_recorded_at: Some(automation_recorded_at),
+            action_observer: Some(observe),
             owner_ipc: None,
         },
     )
@@ -993,6 +1006,7 @@ pub(crate) fn handle_request_with_runtime_and_authority(
         RequestExecutionContext {
             authority,
             automation_recorded_at: None,
+            action_observer: None,
             owner_ipc: None,
         },
     )
@@ -1023,6 +1037,7 @@ pub(crate) fn handle_daemon_request(
         RequestExecutionContext {
             authority,
             automation_recorded_at: None,
+            action_observer: None,
             owner_ipc,
         },
     )
@@ -1031,6 +1046,7 @@ pub(crate) fn handle_daemon_request(
 struct RequestExecutionContext<'a> {
     authority: RequestAuthority,
     automation_recorded_at: Option<&'a str>,
+    action_observer: Option<&'a mut dyn FnMut(ActionPhase)>,
     /// Present only for a request accepted on the owner IPC socket.
     owner_ipc: Option<&'a crate::daemon::OwnerIpcConnection>,
 }
@@ -1066,6 +1082,7 @@ fn route_request(
     let RequestExecutionContext {
         authority,
         automation_recorded_at,
+        mut action_observer,
         owner_ipc,
     } = context;
     let (route, query) = split_path_query(path);
@@ -1203,6 +1220,12 @@ fn route_request(
                     control_plane::doctor_existing_store(&store_path(coven_home));
                 return json_response(status, &response);
             }
+            let mut observe = |phase| {
+                if let Some(observer) = &mut action_observer {
+                    observer(phase);
+                }
+            };
+            observe(ActionPhase::StoreOpen);
             let conn = match store::open_store(&store_path(coven_home)) {
                 Ok(conn) => conn,
                 Err(error) => {
@@ -1215,6 +1238,7 @@ fn route_request(
                     );
                 }
             };
+            observe(ActionPhase::StoreReady);
             // Grants follow the transport that actually authenticated the request.
             let command_authority = match authority {
                 RequestAuthority::OwnerLocalIpc => {
@@ -1242,6 +1266,7 @@ fn route_request(
                 );
                 return json_response(status, &response);
             }
+            observe(ActionPhase::RouteStart);
             let (status, response) = match automation_recorded_at {
                 Some(recorded_at) => control_plane::route_action_at(
                     payload,
@@ -1257,6 +1282,7 @@ fn route_request(
                     command_authority,
                 ),
             };
+            observe(ActionPhase::RouteEnd);
             if status == 200
                 && response.accepted
                 && matches!(
@@ -1280,7 +1306,9 @@ fn route_request(
                         | "coven.automations.unquarantine"
                 )
             {
+                observe(ActionPhase::WakeStart);
                 crate::automations::daemon_tick::wake_automations_scheduler(coven_home);
+                observe(ActionPhase::WakeEnd);
             }
             json_response(status, &response)
         }
