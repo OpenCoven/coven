@@ -240,10 +240,17 @@ async function runtimeHealthSnapshot(socketPath, request = socketRequest) {
   return { eventWriter: health.eventWriter };
 }
 
-async function observeWriterHealth(socketPath, samples, isRunning) {
-  while (isRunning()) {
-    samples.push(await runtimeHealthSnapshot(socketPath));
-    await new Promise((resolve) => setTimeout(resolve, POLL_DELAY_MS));
+// Attach the rejection handler immediately. Otherwise a dropped health
+// socket can terminate Node while the measured launches are still in flight,
+// before the scenario's finally block has a chance to stop its daemon.
+export async function observeWriterHealth(socketPath, samples, isRunning, request = socketRequest) {
+  try {
+    while (isRunning()) {
+      samples.push(await runtimeHealthSnapshot(socketPath, request));
+      await new Promise((resolve) => setTimeout(resolve, POLL_DELAY_MS));
+    }
+  } catch (cause) {
+    return new Error(`writer health observation failed: ${cause.message}`, { cause });
   }
 }
 
@@ -444,6 +451,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
     const startedAt = process.hrtime.bigint();
     let observing = true;
     const observation = observeWriterHealth(socketPath, runtimeSamples, () => observing);
+    let observationError;
     let elapsedMs;
     let cancellationMs;
     let launches;
@@ -494,14 +502,15 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
         })
       );
       cancellationMs = Number(process.hrtime.bigint() - cancellationStartedAt) / 1_000_000;
+      ids = [];
     } finally {
       // Keep the periodic 25ms observer sampling through launch AND cancellation
       // so the sampled queue/RSS maxima cover the full measured interval; only
       // tear it down once cancellation timing has been captured.
       observing = false;
-      await observation;
+      observationError = await observation;
     }
-    ids = [];
+    if (observationError) throw observationError;
     const footprintAfter = await storeFootprint(covenHome);
     runtimeSamples.push(await fullRuntimeSnapshot({ binary, covenHome, env, socketPath }));
 
