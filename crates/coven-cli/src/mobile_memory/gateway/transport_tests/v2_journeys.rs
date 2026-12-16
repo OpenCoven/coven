@@ -605,12 +605,21 @@ struct Live {
 }
 impl Live {
     fn exchange(&mut self, wire: &[u8]) -> Result<Reply> {
-        let deadline = Instant::now() + HANG_GUARD;
+        let started = Instant::now();
+        let deadline = started + HANG_GUARD;
+        let profile = if self.slot.is_some() {
+            "direct"
+        } else {
+            "relay"
+        };
+        let context = |phase: &str| format!("{profile} {phase} after {:?}", started.elapsed());
         self.channel
-            .send_message(wire, MAX_MOBILE_REQUEST_BYTES, deadline)?;
+            .send_message(wire, MAX_MOBILE_REQUEST_BYTES, deadline)
+            .map_err(|error| error.context(context("send")))?;
         let reply = self
             .channel
-            .receive_message(MAX_MOBILE_RESPONSE_BYTES, deadline)?;
+            .receive_message(MAX_MOBILE_RESPONSE_BYTES, deadline)
+            .map_err(|error| error.context(context("receive")))?;
         Ok(Reply::parse(&reply))
     }
 }
@@ -1034,6 +1043,9 @@ impl Phone {
 }
 
 /// A possession-signed read that must be served.
+// Distinguish the initial read, a reconnect and later reads in the same
+// journey without logging request bytes or changing the exchange budget.
+#[track_caller]
 fn read_device(phone: &Phone, live: &mut Live) {
     assert_eq!(
         live.exchange(&phone.request("GET", DEVICE, &[]))
