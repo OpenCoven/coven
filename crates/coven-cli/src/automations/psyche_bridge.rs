@@ -36,8 +36,8 @@ mod recovery;
 mod schema;
 pub(super) mod stop;
 mod worker;
-pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
+pub(crate) use schema::{check_existing_schema, UnsupportedBridgeSchema};
 
 pub(crate) const ACTIONS: &[&str] = &[
     "coven.automations.psyche.protected.prepare.v1",

@@ -2204,7 +2204,62 @@ pub fn get_scheduler_loop_state(
     .with_context(|| format!("failed to read loop state {loop_id}"))
 }
 
+/// Runs `insert` for `record` unless a dispatch holds its project root
+/// (#2095). The check and the insert share one transaction: the caller's
+/// when there is one, otherwise an `IMMEDIATE` one opened here. Every caller
+/// that brings its own opens it `IMMEDIATE`; a deferred one would stay
+/// correct, because SQLite refuses to upgrade a read that another writer has
+/// since overtaken, but it would fail instead of waiting.
+/// `Existing::Kept` is the idempotent insert, which leaves a row that is
+/// already there alone and so has nothing to refuse.
+fn admit_session<T>(
+    conn: &Connection,
+    record: &SessionRecord,
+    existing: Existing,
+    insert: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let admit = || -> Result<T> {
+        let kept = existing == Existing::Kept
+            && conn
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1",
+                    params![record.id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .with_context(|| format!("failed to look up session {}", record.id))?
+                .is_some();
+        if !kept {
+            crate::dispatch::ensure_root_unreserved(conn, record)?;
+        }
+        insert()
+    };
+    if !conn.is_autocommit() {
+        return admit();
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .with_context(|| format!("failed to begin admission of session {}", record.id))?;
+    let value = admit()?;
+    tx.commit()
+        .with_context(|| format!("failed to commit session {}", record.id))?;
+    Ok(value)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    /// A row with this id is an error the insert itself reports.
+    Rejected,
+    /// A row with this id is kept as it is.
+    Kept,
+}
+
 pub fn insert_session(conn: &Connection, record: &SessionRecord) -> Result<()> {
+    admit_session(conn, record, Existing::Rejected, || {
+        insert_session_row(conn, record)
+    })
+}
+
+fn insert_session_row(conn: &Connection, record: &SessionRecord) -> Result<()> {
     let labels_json: Option<String> = if record.labels.is_empty() {
         None
     } else {
@@ -2247,6 +2302,12 @@ pub fn insert_session(conn: &Connection, record: &SessionRecord) -> Result<()> {
 }
 
 pub fn insert_session_if_absent(conn: &Connection, record: &SessionRecord) -> Result<bool> {
+    admit_session(conn, record, Existing::Kept, || {
+        insert_session_row_if_absent(conn, record)
+    })
+}
+
+fn insert_session_row_if_absent(conn: &Connection, record: &SessionRecord) -> Result<bool> {
     let labels_json: Option<String> = if record.labels.is_empty() {
         None
     } else {
