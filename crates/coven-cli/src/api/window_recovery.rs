@@ -3,6 +3,9 @@
 //! anything the scheduler could see, including across a crash at publication.
 use super::*;
 
+mod owner_restore;
+pub(super) use owner_restore::restore;
+
 pub(super) fn visibility_interrupted(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=?1 AND visibility_interrupted=1)",
@@ -87,6 +90,9 @@ enum ReplayCopy {
     Absent,
     /// The window may or may not have one.
     Any,
+    /// Owner retry after committing validation but before file publication.
+    /// The caller checks the entire excluded receipt in the same transaction.
+    RestoreRetry(i64),
 }
 
 /// Proposals whose committed history is exactly one post-marker scheduled
@@ -105,11 +111,15 @@ fn post_marker_receipt_pairs(
     only: Option<&str>,
     due_by: Option<&str>,
 ) -> Result<BTreeSet<String>> {
+    let retry = match replay {
+        ReplayCopy::RestoreRetry(row) => Some(row),
+        _ => None,
+    };
     let replay = match replay {
         ReplayCopy::Absent => {
             "AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)"
         }
-        ReplayCopy::Any => "",
+        ReplayCopy::Any | ReplayCopy::RestoreRetry(_) => "",
     };
     let mut statement = conn.prepare(&format!(
         "SELECT o.proposal_id
@@ -128,7 +138,7 @@ fn post_marker_receipt_pairs(
            AND o.approver IS NULL AND s.approver IS NULL
            AND o.thread_id IS NULL AND s.thread_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM ward_audit x WHERE x.proposal_id=o.proposal_id
-                           AND x.id NOT IN (o.id,s.id))
+                           AND x.id NOT IN (o.id,s.id) AND x.id IS NOT ?3)
            {replay}
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations
                            WHERE instr(token,o.proposal_id)>0)
@@ -137,7 +147,7 @@ fn post_marker_receipt_pairs(
                 THEN coalesce(julianday(json_extract(o.detail,'$.deadline'))<=julianday(?2),1)
                 ELSE 1 END)",
     ))?;
-    let ids = statement.query_map(rusqlite::params![only, due_by], |row| row.get(0))?;
+    let ids = statement.query_map(rusqlite::params![only, due_by, retry], |row| row.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -171,7 +181,8 @@ struct OrphanReceipts {
 }
 
 /// A window whose two committed receipts were checked against each other and
-/// whose original deadline has passed. Its close binds to these values.
+/// whose deadline is derived from the submission. Automatic closes additionally
+/// require that deadline to have passed. Owner review can precede it.
 struct ProvenWindow {
     familiar: String,
     hash: Vec<u8>,
@@ -180,6 +191,7 @@ struct ProvenWindow {
     channel: coven_threads_core::Channel,
     /// The submission receipt's `windowReplayV1` digest of the staged bytes.
     replay_digest: String,
+    evidence_hash: String,
 }
 
 fn settle_one_orphan(
@@ -187,7 +199,7 @@ fn settle_one_orphan(
     id: &str,
     now: time::OffsetDateTime,
 ) -> Result<bool> {
-    let Some(window) = proven_window(conn, id, now)? else {
+    let Some(window) = proven_window(conn, id, Some(now))? else {
         return Ok(false);
     };
     append_recovery_close(
@@ -236,7 +248,7 @@ fn append_recovery_close(
 fn proven_window(
     conn: &rusqlite::Connection,
     id: &str,
-    now: time::OffsetDateTime,
+    due_at: Option<time::OffsetDateTime>,
 ) -> Result<Option<ProvenWindow>> {
     let OrphanReceipts { submission, opening, staged, familiar, hash, targets, channel, tier } = conn.query_row(
         "SELECT s.detail,o.detail,s.submitted_at,s.familiar_id,s.ward_hash,s.files_touched,s.channel,s.tier
@@ -274,7 +286,7 @@ fn proven_window(
         return Ok(None);
     };
     let expected = committed_opening_detail(&classification, deadline, earliest);
-    if now < deadline
+    if due_at.is_some_and(|now| now < deadline)
         || actual != serde_json::to_value(&expected)?
         || receipt["veto_deadline"] != serde_json::to_value(deadline)?
         || receipt["earliest_close"] != serde_json::to_value(earliest)?
@@ -306,6 +318,7 @@ fn proven_window(
         approval_path_label: expected.approval_path_label,
         channel: classification.channel,
         replay_digest,
+        evidence_hash: expected.evidence_replay_hash_hex,
     }))
 }
 
@@ -399,55 +412,53 @@ fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> 
     let Ok(proposal) = Uuid::parse_str(id) else {
         return Ok(None);
     };
-    crate::proposal_store::with_store_lock(home, || {
-        let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(home, proposal)?
-        else {
-            return Ok(None);
+    crate::proposal_store::with_store_lock(home, || damaged_artifacts_locked(home, proposal))
+}
+
+fn damaged_artifacts_locked(home: &Path, proposal: Uuid) -> Result<Option<DamagedArtifacts>> {
+    let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(home, proposal)?
+    else {
+        return Ok(None);
+    };
+    if artifacts.pending + artifacts.claims > 0 || artifacts.quarantine + artifacts.untrusted == 0 {
+        return Ok(None);
+    }
+    let pending = home.join("pending");
+    let mut copies = Vec::new();
+    for (directory, quarantine) in [(pending.clone(), false), (pending.join("quarantine"), true)] {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
         };
-        if artifacts.pending + artifacts.claims > 0
-            || artifacts.quarantine + artifacts.untrusted == 0
-        {
-            return Ok(None);
-        }
-        let pending = home.join("pending");
-        let mut copies = Vec::new();
-        for (directory, quarantine) in
-            [(pending.clone(), false), (pending.join("quarantine"), true)]
-        {
-            let entries = match fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return Ok(None);
             };
-            for entry in entries {
-                let entry = entry?;
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    return Ok(None);
-                };
-                let Some((owner, suffix)) = crate::ward_audit_census::artifact_id(&name) else {
-                    continue;
-                };
-                if owner != proposal {
-                    continue;
-                }
-                if suffix.contains(".deciding") {
-                    return Ok(None);
-                }
-                let path = entry.path();
-                let metadata = fs::symlink_metadata(&path)?;
-                if quarantine
-                    && metadata.is_file()
-                    && metadata.len() <= crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
-                {
-                    copies.push(path);
-                }
+            let Some((owner, suffix)) = crate::ward_audit_census::artifact_id(&name) else {
+                continue;
+            };
+            if owner != proposal {
+                continue;
+            }
+            if suffix.contains(".deciding") {
+                return Ok(None);
+            }
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if quarantine
+                && metadata.is_file()
+                && metadata.len() <= crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
+            {
+                copies.push(path);
             }
         }
-        Ok(Some(DamagedArtifacts {
-            quarantined: artifacts.quarantine > 0,
-            copies,
-        }))
-    })
+    }
+    Ok(Some(DamagedArtifacts {
+        quarantined: artifacts.quarantine > 0,
+        copies,
+    }))
 }
 
 // Decide outside the write transaction, which a held window never opens.
@@ -462,7 +473,7 @@ fn settle_one_quarantined(
         return Ok(false);
     };
     crate::store::durable_transaction(conn, || {
-        let Some(window) = proven_window(conn, id, now)? else {
+        let Some(window) = proven_window(conn, id, Some(now))? else {
             return Ok(false);
         };
         if quarantine_close(home, conn, id, now)?.as_ref() != Some(&reason) {
@@ -486,7 +497,7 @@ fn quarantine_close(
     if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), Some(&due_by))?.contains(id) {
         return Ok(None);
     }
-    let Some(window) = proven_window(conn, id, now)? else {
+    let Some(window) = proven_window(conn, id, Some(now))? else {
         return Ok(None);
     };
     let Some(damaged) = damaged_artifacts(home, id)? else {
@@ -659,6 +670,15 @@ pub(super) fn deadline_replay_matches(
     {
         return Ok(None);
     }
+    replay_matches(home, conn, document, scheduled)
+}
+
+fn replay_matches(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    document: &ProposalEnvelopeDocument,
+    scheduled: &crate::proposal_scheduler::ScheduledProposal,
+) -> Result<Option<bool>> {
     let Some(familiar) = human_familiar_id_for_weave(home, document.pending().familiar_id)? else {
         return Ok(None);
     };

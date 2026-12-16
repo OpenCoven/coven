@@ -113,6 +113,10 @@ def publish(args):
         if not branch or branch == 'main':
             raise ValueError('publish requires a checked-out task branch; main and detached HEAD are refused')
         head = git('rev-parse', 'HEAD')
+        if args.expected_branch is not None and args.expected_branch != branch:
+            raise ValueError('task branch changed since verification; rerun preflight')
+        if args.expected_head is not None and args.expected_head != head:
+            raise ValueError('HEAD changed since verification; verify the new commit before publication')
         # Count the actual push destination, which may differ from the fetch
         # URL. Multiple destinations cannot share one observed budget.
         destinations = git('remote', 'get-url', '--push', '--all', 'origin').splitlines()
@@ -147,6 +151,8 @@ def main():
     allocation.add_argument('--path', required=True)
     publication = commands.add_parser('publish')
     publication.add_argument('--issue', type=int, required=True)
+    publication.add_argument('--expected-head', help='refuse unless HEAD still matches this full verified SHA')
+    publication.add_argument('--expected-branch', help='refuse unless still on this task branch')
     publication.add_argument('--exception-issue', type=int)
     publication.add_argument('--reason')
     args = parser.parse_args()
