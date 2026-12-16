@@ -34,11 +34,18 @@ SHA = re.compile(r"[0-9a-f]{40}")
 PROFILE = "profiles/authenticated-automation"
 COVEN_BINS = ("coven",)
 PSYCHE_BINS = ("psyche", "psyche-digest-worker", "psyche-verifier-worker")
+PSYCHE_EXAMPLES = ("psyche-fault-worker",)
 # The matched earlier pair each route replays against: the pre-opt-in digest pair, the pair before
 # event pages, and the readers that knew the first protected profile.
 PREDECESSORS = ("digest", "events", "protected")
 CLOSE_CASES = ("expiry", "expiry-race", "withdrawal", "approval", "race", "issued", "rollback")
 MISMATCH_CASES = ("digest", "unpinned", "newer-host")
+OUTCOME_CASES = ("match", "mismatch", "lost-ack")
+CHECKER_CASES = ("match", "mismatch")
+STOP_CASES = ("before", "between", "race")
+TIMEOUT_CASES = ("timeout", "ambiguous")
+ROLE_CASES = ("pair", "before", "between", "race")
+ROLE_INTERRUPT_CASES = ("before", "control", "lost-ack")
 
 
 class Refusal(Exception):
@@ -121,9 +128,10 @@ class Builder:
             raise Refusal(f"{path} has local changes; remove it to rebuild")
         return path
 
-    def build(self, repository: str, revision: str, package: str, bins) -> dict:
+    def build(self, repository: str, revision: str, package: str, bins, examples=()) -> dict:
         path = self.clone(repository, revision)
         outputs = {name: path / "target" / "debug" / name for name in bins}
+        outputs.update({name: path / "target" / "debug" / "examples" / name for name in examples})
         stamp = path / "target" / "debug" / ".qualified-build"
         if not (stamp.is_file() and stamp.read_text() == revision and all(p.is_file() for p in outputs.values())):
             env = toolchain_env()
@@ -132,6 +140,8 @@ class Builder:
             command = [self.cargo, "build", "--locked", "-p", package]
             for name in bins:
                 command += ["--bin", name]
+            for name in examples:
+                command += ["--example", name]
             done = subprocess.run(command, cwd=path, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             if done.returncode or not all(p.is_file() for p in outputs.values()):
                 tail = done.stderr.decode(errors="replace").strip().splitlines()[-3:]
@@ -157,10 +167,13 @@ def counts(value, found):
 
 def run_route(name: str, script: Path, arguments, timeout: int, logs: Path | None = None) -> dict:
     started = time.monotonic()
-    # Assertions carry the checks in several route scripts, so never pass -O.
+    # Assertions carry the checks in several route scripts. A caller's environment must not
+    # silently disable them even though this command itself never passes -O.
     command = [sys.executable, "-B", script, *arguments]
+    env = toolchain_env()
+    env.pop("PYTHONOPTIMIZE", None)
     try:
-        done = run(command, cwd=script.parent, timeout=timeout, env=toolchain_env())
+        done = run(command, cwd=script.parent, timeout=timeout, env=env)
         code, out, err = done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired as expired:
         code, out, err = None, expired.stdout or b"", expired.stderr or b""
@@ -208,6 +221,26 @@ def routes(coven: dict, psyche: dict, before: dict):
     for case in MISMATCH_CASES:
         yield (f"mismatch-{case}", coven["source"] / "scripts" / "qualify-psyche-mismatch.py",
                ["--profile", profile / "qualify_installed.py", *pair, "--only", case])
+    for case in OUTCOME_CASES:
+        arguments = [*pair, *workers, "--expectation", "mismatch" if case == "lost-ack" else case]
+        if case == "lost-ack":
+            arguments.append("--lose-dispatch-ack")
+        yield f"outcome-{case}", profile / "qualify_outcome.py", arguments
+    for case in CHECKER_CASES:
+        yield (f"checker-{case}", coven["source"] / "scripts" / "qualify-psyche-checker.py",
+               ["--profile", profile, *pair, *workers, "--expectation", case, "--lose-dispatch-ack"])
+    for case in STOP_CASES:
+        yield f"stop-{case}", profile / "qualify_stop.py", [*pair, *workers, "--case", case]
+    for case in TIMEOUT_CASES:
+        arguments = [*pair, *workers]
+        if case == "timeout":
+            arguments += ["--fault-worker", exe(psyche, "psyche-fault-worker")]
+        yield f"timeout-{case}", profile / "qualify_timeout.py", [*arguments, "--case", case]
+    for case in ROLE_CASES:
+        yield f"role-{case}", profile / "qualify_role.py", [*pair, *workers, "--case", case]
+    for case in ROLE_INTERRUPT_CASES:
+        yield (f"role-interrupt-{case}", profile / "qualify_role_interrupt.py",
+               [*pair, *workers, "--case", case])
 
 
 def identity(build: dict) -> dict:
@@ -217,7 +250,7 @@ def identity(build: dict) -> dict:
 
 def qualify(record: dict, coven_revision: str, builder: Builder, only, timeout: int, logs: Path | None = None) -> dict:
     coven = builder.build("coven", coven_revision, "coven-cli", COVEN_BINS)
-    psyche = builder.build("psyche", record["psyche"]["revision"], "psyche-cli", PSYCHE_BINS)
+    psyche = builder.build("psyche", record["psyche"]["revision"], "psyche-cli", PSYCHE_BINS, PSYCHE_EXAMPLES)
     previous = {}
     for name, pair in record["predecessors"].items():
         previous[name] = (builder.build("coven", pair["coven"], "coven-cli", COVEN_BINS),

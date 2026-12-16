@@ -1,5 +1,6 @@
 //! Owner-local subscription progress. Only the independent terminal receipt settles an attempt.
 use super::*;
+use crate::timestamp::UtcTime;
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
@@ -134,7 +135,7 @@ fn checkpoint(conn: &Connection, key: &str) -> Result<Option<Cursor>> {
 }
 
 fn epoch() -> Result<u32> {
-    Ok(u32::try_from(Utc::now().timestamp().div_euclid(86400))?)
+    Ok(u32::try_from(UtcTime::now().timestamp().div_euclid(86400))?)
 }
 
 pub(super) fn poll(

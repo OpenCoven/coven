@@ -1,4 +1,6 @@
 //! Bounded conformance observations; no provider values, paths or raw errors.
+#[cfg(test)]
+use crate::timestamp::UtcTime;
 use std::fmt::Write as _;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
@@ -31,6 +33,14 @@ labels!(StartupWakePhase {
     LaunchCountBeforeWait => "launch-count-before-wait",
     GateRelease => "gate-release",
     Action => "definition-action",
+    ActionStoreOpen => "action-store-open",
+    ActionStoreReady => "action-store-ready",
+    ActionRouteStart => "action-route-start",
+    ActionRouteEnd => "action-route-end",
+    ActionWakeStart => "action-wake-start",
+    ActionWakeEnd => "action-wake-end",
+    WaitReturned => "scheduler-wait-returned",
+    FirstLaunch => "scheduler-first-launch",
     ActionOutcome => "action-outcome",
     LaunchReceive => "launch-receive",
     FirstJoin => "first-join",
@@ -80,6 +90,7 @@ pub(super) struct StartupWakeTrace {
     started: Instant,
     scenario: &'static str,
     deadline: Option<Instant>,
+    shared_deadline: Option<Instant>,
     records: Vec<Record>,
     overflow: bool,
 }
@@ -93,13 +104,14 @@ impl StartupWakeTrace {
                 StartupReconciliationWakeScenario::DefinitionChangeWake => "definition-change",
             },
             deadline: None,
+            shared_deadline: None,
             records: Vec::with_capacity(MAX_RECORDS),
             overflow: false,
         }
     }
 
     fn record(&mut self, phase: StartupWakePhase, outcome: StartupWakeOutcome, value: Option<u64>) {
-        self.record_at(phase, outcome, value, Instant::now());
+        self.record_at(phase, outcome, value, Instant::now(), self.deadline);
     }
 
     fn record_at(
@@ -108,6 +120,7 @@ impl StartupWakeTrace {
         outcome: StartupWakeOutcome,
         value: Option<u64>,
         now: Instant,
+        deadline: Option<Instant>,
     ) {
         if self.records.len() == MAX_RECORDS {
             self.overflow = true;
@@ -117,8 +130,7 @@ impl StartupWakeTrace {
             phase,
             outcome,
             elapsed_us: now.saturating_duration_since(self.started).as_micros(),
-            remaining_us: self
-                .deadline
+            remaining_us: deadline
                 .map(|deadline| deadline.saturating_duration_since(now).as_micros()),
             value,
         });
@@ -135,13 +147,32 @@ impl StartupWakeTrace {
     /// Records when another thread reached a point, timed at that moment and
     /// not when it is read, or that it had not reached it.
     pub(super) fn marker(&mut self, phase: StartupWakePhase, reached_at: Option<Instant>) {
-        match reached_at {
-            Some(at) => self.record_at(phase, StartupWakeOutcome::Reached, None, at),
-            None => self.event(phase, StartupWakeOutcome::NotReached),
-        }
+        // Markers are read after both joins. A later cleanup deadline must
+        // never give the scheduler extra apparent time on its original pass.
+        let (outcome, at) = match reached_at {
+            Some(at) => (StartupWakeOutcome::Reached, at),
+            None => (StartupWakeOutcome::NotReached, Instant::now()),
+        };
+        self.record_at(phase, outcome, None, at, self.shared_deadline);
+    }
+
+    pub(super) fn action_phase(&mut self, phase: crate::api::ActionPhase) {
+        use crate::api::ActionPhase;
+        let phase = match phase {
+            ActionPhase::StoreOpen => StartupWakePhase::ActionStoreOpen,
+            ActionPhase::StoreReady => StartupWakePhase::ActionStoreReady,
+            ActionPhase::RouteStart => StartupWakePhase::ActionRouteStart,
+            ActionPhase::RouteEnd => StartupWakePhase::ActionRouteEnd,
+            ActionPhase::WakeStart => StartupWakePhase::ActionWakeStart,
+            ActionPhase::WakeEnd => StartupWakePhase::ActionWakeEnd,
+        };
+        self.event(phase, StartupWakeOutcome::Reached);
     }
 
     pub(super) fn set_deadline(&mut self, phase: StartupWakePhase, deadline: Instant) {
+        if matches!(phase, StartupWakePhase::SharedDeadline) {
+            self.shared_deadline = Some(deadline);
+        }
         self.deadline = Some(deadline);
         self.event(phase, StartupWakeOutcome::Ok);
     }
@@ -340,10 +371,8 @@ mod tests {
             release: Mutex<std::sync::mpsc::Receiver<()>>,
         }
         impl AutomationClock for ControlledClock {
-            fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
-                chrono::DateTime::parse_from_rfc3339("2099-09-03T12:00:00Z")
-                    .unwrap()
-                    .with_timezone(&chrono::Utc)
+            fn now_utc(&self) -> UtcTime {
+                crate::timestamp::parse_rfc3339("2099-09-03T12:00:00Z").unwrap()
             }
             fn monotonic_now(&self) -> MonotonicInstant {
                 self.system.monotonic_now()
@@ -457,6 +486,26 @@ mod tests {
         );
     }
 
+    fn assert_definition_change(trace: &StartupWakeTrace, result: Result<bool, &'static str>) {
+        assert!(
+            result == Ok(true),
+            "definition change did not reconcile: {}",
+            trace
+                .failure_report(&result)
+                .as_deref()
+                .unwrap_or("no failure trace")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "phase=scheduler-shutdown-start outcome=not-reached")]
+    fn definition_change_failure_includes_the_scheduler_marker() {
+        let mut trace =
+            StartupWakeTrace::new(StartupReconciliationWakeScenario::DefinitionChangeWake);
+        trace.marker(StartupWakePhase::SchedulerShutdownStart, None);
+        assert_definition_change(&trace, Err("conformance suite execution failed"));
+    }
+
     #[test]
     fn real_definition_change_case_marks_where_the_scheduler_thread_got_to() {
         let vectors: super::super::StartupReconciliationWakeVectorSet = serde_json::from_str(
@@ -468,7 +517,7 @@ mod tests {
         assert_eq!(trace.scenario, "definition-change");
         let home = tempfile::tempdir().unwrap();
         let result = super::super::startup_reconciliation_wake_case_in_home(case, home, &mut trace);
-        assert_eq!(result, Ok(true));
+        assert_definition_change(&trace, result);
         let at = |phase: &str, outcome: &str| {
             trace
                 .records
@@ -476,14 +525,67 @@ mod tests {
                 .find(|record| record.phase.label() == phase && record.outcome.label() == outcome)
                 .map(|record| record.elapsed_us)
         };
+        // Pass --show-output to compare successful cases with the filtered
+        // production failure report. Emit only fixed labels and timings.
+        for record in &trace.records {
+            eprintln!(
+                "phase={} outcome={} elapsed_us={} remaining_us={:?}",
+                record.phase.label(),
+                record.outcome.label(),
+                record.elapsed_us,
+                record.remaining_us,
+            );
+        }
+        let mut previous = at("definition-action", "begin").unwrap();
+        for phase in [
+            "action-store-open",
+            "action-store-ready",
+            "action-route-start",
+            "action-route-end",
+            "action-wake-start",
+            "action-wake-end",
+        ] {
+            let now = at(phase, "reached").unwrap_or_else(|| panic!("missing {phase}"));
+            assert!(previous <= now, "{phase} at {now} before {previous}");
+            previous = now;
+        }
+        assert!(previous <= at("definition-action", "ok").unwrap());
+        assert!(!trace.overflow);
         let pass_end = at("scheduler-pass-end", "reached").expect("wake pass end not marked");
         let shutdown =
             at("scheduler-shutdown-start", "reached").expect("shutdown reconciliation not marked");
         let joined = at("first-join", "ok").expect("scheduler did not join");
+        let returned = at("scheduler-wait-returned", "reached").unwrap();
+        let launched = at("scheduler-first-launch", "reached").unwrap();
+        assert!(
+            returned <= launched && launched <= pass_end,
+            "{returned} {launched} {pass_end}"
+        );
         // The real scheduler reaches both points, in order, before it can be
         // joined, so a missed join names which side of them it was stuck on.
         assert!(pass_end <= shutdown, "{pass_end} > {shutdown}");
         assert!(shutdown <= joined, "{shutdown} > {joined}");
+    }
+
+    #[test]
+    fn scheduler_markers_keep_the_shared_budget_after_cleanup_begins() {
+        let mut trace = trace();
+        let shared = trace.started + Duration::from_secs(5);
+        trace.set_deadline(StartupWakePhase::SharedDeadline, shared);
+        trace.set_deadline(
+            StartupWakePhase::CleanupDeadline,
+            shared + Duration::from_secs(5),
+        );
+        trace.marker(
+            StartupWakePhase::SchedulerPassEnd,
+            Some(shared - Duration::from_millis(2)),
+        );
+        trace.marker(
+            StartupWakePhase::SchedulerShutdownStart,
+            Some(shared + Duration::from_millis(1)),
+        );
+        assert_eq!(trace.records[2].remaining_us, Some(2_000));
+        assert_eq!(trace.records[3].remaining_us, Some(0));
     }
 
     #[test]

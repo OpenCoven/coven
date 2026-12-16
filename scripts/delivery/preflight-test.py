@@ -20,7 +20,9 @@ TOKEN = "".join(["gh", "o_", "R" * 36])
 # Every command the preflight may run: reads only, plus the patch and bundle
 # that go to an explicit --handoff-dir.
 READ_ONLY = (
-    ("git", "--version"), ("git", "rev-parse"), ("git", "symbolic-ref"), ("git", "remote", "get-url"),
+    ("git", "--version"), ("git", "rev-parse"), ("git", "branch", "--show-current"), ("git", "ls-remote"),
+    ("git", "--no-optional-locks", "status", "--porcelain"),
+    (sys.executable, str((HERE.parent / "task-worktree.py").resolve()), "inventory"), ("git", "remote", "get-url"),
     ("git", "merge-base"), ("git", "diff", "--stat"), ("git", "format-patch", "--stdout"),
     ("git", "bundle", "create"), ("git", "worktree", "list", "--porcelain"),
     ("git", "for-each-ref", "--format=%(refname:short)", "refs/heads"), ("gh", "--version"), ("gh", "auth", "status"), ("gh", "api"),
@@ -50,6 +52,8 @@ class Fake:
     def __call__(self, argv):
         self.calls.append(argv)
         joined = " ".join(argv)
+        if argv[0] == sys.executable:
+            joined = "python3 scripts/task-worktree.py inventory"
         if joined not in self.responses:
             return subprocess.CompletedProcess(argv, 127, "", f"{argv[0]}: command not found {TOKEN}")
         code, stdout, stderr = self.responses[joined]
@@ -68,7 +72,7 @@ def execute(scenario, *extra, runner=None):
         env = {"USER": "fixture", "COVEN_ENVIRONMENT": "fixture runner", **scenario.get("env", {})}
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            code = preflight.main(["--issue", "#1452", "--json", *paths, *extra], runner=runner, env=env)
+            code = preflight.main(["--issue", "#1452", "--owner", "@fixture", "--json", *paths, *extra], runner=runner, env=env)
         text = out.getvalue()
         return code, (json.loads(text) if text.startswith("{") else text), runner
 
@@ -121,9 +125,9 @@ class StateTests(unittest.TestCase):
         # open, ready, and already carries this exact HEAD (#1452).
         local, other = "a" * 40, "b" * 40
         def commands(**pull):
-            facts = {"branch": "fix/x", "full_sha": local, "merge_queue": True,
+            facts = {"branch": "fix/x", "full_sha": local, "remote_sha": local, "merge_queue": True,
                      "pulls": [{"number": 123, "state": "open", "merged": False, "draft": False, **pull}]}
-            return "\n".join(preflight.next_commands(facts, [], "OpenCoven/coven", "main"))
+            return "\n".join(preflight.next_commands(facts, [], "OpenCoven/coven", "main", "#1452"))
         self.assertIn(f"gh pr merge 123 --match-head-commit {local}", commands(head_sha=local))
         for name, pull in {"other head": {"head_sha": other}, "unknown head": {"head_sha": None},
                            "draft": {"head_sha": local, "draft": True},
@@ -153,6 +157,85 @@ class StateTests(unittest.TestCase):
 
 
 class SafetyTests(unittest.TestCase):
+    def test_no_raw_publication_and_no_actions_on_blocked_paths(self):
+        for scenario in FIXTURE["scenarios"]:
+            with self.subTest(scenario=scenario["name"]):
+                _, report, _ = execute(scenario)
+                commands = "\n".join(report["next"])
+                self.assertNotIn("git push", commands)
+                if report["delivery"] == "handoff":
+                    for action in (" publish ", "gh pr merge", "-X POST"):
+                        self.assertNotIn(action, commands)
+        _, clean, _ = execute({})
+        self.assertIn(f"publish --issue 1452 --expected-head {SHA} --expected-branch {BRANCH}",
+                      "\n".join(clean["next"]))
+        self.assertIn("dev-verify.sh --pr &&", "\n".join(clean["next"]))
+
+    def test_incomplete_reads_and_ambiguous_issue_block_delivery(self):
+        for key in FIXTURE["baseline"]:
+            if key.startswith(("gh api repos/", "git merge-base", "git rev-parse HEAD")):
+                with self.subTest(key=key):
+                    self.assertEqual(execute({"override": {key: None}})[0], 5)
+        for issue in ("", "#0", "#1452; echo", "other/repo#1452"):
+            self.assertEqual(execute({}, "--issue", issue)[0], 5)
+
+    def test_overlap_remote_movement_and_unavailable_capacity_stop_unsafe_advice(self):
+        pulls = "gh api repos/OpenCoven/coven/pulls?state=open&per_page=100"
+        remote = f"git ls-remote --heads origin refs/heads/{BRANCH}"
+        other = {"number": 123, "state": "open", "title": "Fix #1452", "head": {"ref": "different"}}
+        for override in ({pulls: [0, json.dumps([other]), ""]}, {remote: None},
+                         {remote: [0, f"{'b' * 40}\trefs/heads/{BRANCH}", ""]},
+                         {"git --no-optional-locks status --porcelain": [0, " M pending", ""]}):
+            code, report, _ = execute({"override": override})
+            self.assertEqual(code, 5)
+            self.assertNotIn(" publish ", "\n".join(report["next"]))
+        _, report, _ = execute({"override": {remote: [0, f"{SHA}\trefs/heads/{BRANCH}", ""]}})
+        self.assertIn("-X POST", "\n".join(report["next"]))
+        self.assertNotIn(" publish ", "\n".join(report["next"]))
+
+    def test_private_metadata_and_failed_bundle_writes_are_visible_without_leaking(self):
+        _, report, _ = execute({"override": {"gh --version": None}}, "--owner", TOKEN)
+        self.assertNotIn(TOKEN, json.dumps(report))
+        self.assertTrue(report["handoff"]["checkpoint_errors"])
+        with tempfile.TemporaryDirectory() as out:
+            code, report, _ = execute({"env": {"COVEN_PUBLICATION_INTEGRATION": "connected"},
+                                       "override": {"gh --version": None}}, "--handoff-dir", out)
+            self.assertNotEqual(code, 0)
+            self.assertIn("bundle_error", report["handoff"])
+
+    def test_later_page_matching_and_failed_next_page_block_creation(self):
+        key = "gh api repos/OpenCoven/coven/pulls?state=open&per_page=100"
+        overrides = {key: [0, json.dumps([{"head": {"ref": "unrelated"}}] * 100), ""]}
+        self.assertEqual(execute({"override": overrides})[0], 5)
+        overrides[key + "&page=2"] = [0, json.dumps([{"number": 92, "body": "Refs #1452",
+                                                       "head": {"ref": "other"}}]), ""]
+        _, report, _ = execute({"override": overrides})
+        self.assertIn("overlap", {s["state"] for s in report["states"]})
+
+    def test_maintainer_instructions_use_guarded_publication(self):
+        for skill in ("coven-cloud-maintainer", "coven-parallel-work"):
+            text = (HERE.parents[1] / "skills" / skill / "SKILL.md").read_text()
+            with self.subTest(skill=skill):
+                self.assertNotIn("git push", text)
+                self.assertIn("task-worktree.py publish --issue", text)
+                self.assertIn("--expected-head", text)
+
+    def test_default_branch_and_detached_recovery_do_not_duplicate_an_existing_pr(self):
+        for branch in ("main", ""):
+            row = {"number": 97, "state": "open", "title": "Fix #1452", "head": {"ref": "other"}}
+            overrides = {"git branch --show-current": [0, branch, ""],
+                         "gh api repos/OpenCoven/coven/pulls?state=open&per_page=100": [0, json.dumps([row]), ""]}
+            _, report, _ = execute({"override": overrides})
+            self.assertIn("overlap", {s["state"] for s in report["states"]})
+            self.assertNotIn("task-worktree.py create", "\n".join(report["next"]))
+
+    def test_identity_and_environment_are_private_by_default(self):
+        private = "private-identifier"
+        _, report, _ = execute({"env": {"USER": private, "COVEN_AGENT_ID": private,
+                                        "COVEN_ENVIRONMENT": private, "COVEN_PUBLICATION_INTEGRATION": private},
+                                "override": {"gh --version": None, "git rev-parse --show-toplevel": [0, private, ""]}})
+        self.assertNotIn(private, json.dumps(report))
+
     def test_nothing_but_reads_is_ever_run_and_graphql_is_never_called(self):
         for scenario in FIXTURE["scenarios"]:
             _, _, runner = execute(scenario)
@@ -215,29 +298,40 @@ class RealGitTests(unittest.TestCase):
     def runner(self, argv):
         if argv[0] == "gh":
             return subprocess.CompletedProcess(argv, 127, "", "gh: command not found")
-        if argv[0] == "git":
-            argv = ["git", "-C", str(self.root), *argv[1:]]
-        return subprocess.run(argv, capture_output=True, text=True, check=False)
+        return subprocess.run(argv, cwd=self.root, capture_output=True, text=True, check=False)
 
     def status(self):
         return self.git("status", "--porcelain", "--ignored"), self.git("for-each-ref"), self.git("config", "--list", "--local")
 
+    def test_no_delta_and_changed_head_never_produce_a_mislabelled_bundle(self):
+        with tempfile.TemporaryDirectory() as out:
+            report = preflight.Preflight("OpenCoven/coven", "main", self.runner, base_ref=self.head).probe([])
+            self.assertIn("no-changes", {s["state"] for s in report["states"]})
+            bundle = preflight.handoff(report, self.runner, Path(out), {})
+            self.assertFalse(list(Path(out).iterdir()))
+            self.assertIsNone(bundle["bundle_command"])
+            report["facts"]["merge_base"] = None
+            self.git("checkout", "--detach", "HEAD~1")
+            bundle = preflight.handoff(report, self.runner, Path(out), {})
+            self.assertNotIn("bundle", bundle)
+            self.assertIn("bundle_error", bundle)
+
     def test_a_checkout_without_a_remote_hands_off_a_verifiable_patch_and_bundle(self):
         before = self.status()
         with tempfile.TemporaryDirectory() as out:
-            report = preflight.Preflight("OpenCoven/coven", "main", self.runner).probe([])
+            report = preflight.Preflight("OpenCoven/coven", "main", self.runner, issue="#1452").probe([])
             self.assertEqual(report["delivery"], "handoff")
             self.assertEqual({s["state"] for s in report["states"]}, {"missing-remote", "missing-tool"})
             report["facts"]["merge_base"] = self.git("rev-parse", "HEAD~1").strip()
             bundle = preflight.handoff(report, self.runner, Path(out), {
                 "issue": "#1452", "owner": "fixture", "environment": "fixture checkout"})
             self.assertEqual(bundle["checkpoint_errors"], [])
-            patch = Path(bundle["patch"]["path"])
+            patch = Path(out) / bundle["patch"]["path"]
             self.assertEqual(bundle["patch"]["sha256"], hashlib.sha256(patch.read_bytes()).hexdigest())
             self.assertIn("+two", patch.read_text())
             clone = Path(out) / "clone"
             subprocess.run(["git", "clone", "-q", str(self.root), str(clone)], check=True)
-            subprocess.run(["git", "-C", str(clone), "fetch", "-q", bundle["bundle"]["path"],
+            subprocess.run(["git", "-C", str(clone), "fetch", "-q", str(Path(out) / bundle["bundle"]["path"]),
                             "HEAD:refs/heads/handed-off"], check=True)
             fetched = subprocess.run(["git", "-C", str(clone), "rev-parse", "handed-off"],
                                      check=True, capture_output=True, text=True).stdout.strip()
@@ -253,7 +347,7 @@ class RealGitTests(unittest.TestCase):
             self.assertIn("--base-ref", bundle["patch_omitted"])
             clone = Path(out) / "clone"
             subprocess.run(["git", "init", "-q", str(clone)], check=True)
-            subprocess.run(["git", "-C", str(clone), "fetch", "-q", bundle["bundle"]["path"],
+            subprocess.run(["git", "-C", str(clone), "fetch", "-q", str(Path(out) / bundle["bundle"]["path"]),
                             "HEAD:refs/heads/handed-off"], check=True)
             fetched = subprocess.run(["git", "-C", str(clone), "rev-parse", "handed-off"],
                                      check=True, capture_output=True, text=True).stdout.strip()
@@ -292,13 +386,18 @@ class RealGitTests(unittest.TestCase):
 
     def test_a_detached_head_is_refused_as_a_pr_source(self):
         self.git("checkout", "-q", "--detach")
-        report = preflight.Preflight("OpenCoven/coven", "main", self.runner).probe([])
+        report = preflight.Preflight("OpenCoven/coven", "main", self.runner, issue="#1452").probe([])
         self.assertIn("detached-head", {s["state"] for s in report["states"]})
+        # Even the allocator subprocess must inspect the fixture, independent
+        # of other sessions filling or freeing slots in the parent checkout.
+        self.assertEqual(report["facts"]["allocation"]["counts"],
+                         {"task worktrees": 0, "local branches": 1, "origin branches": 0, "stray remote refs": 0})
         # The way back to a branch is the guarded allocator, never a raw
         # branch that bypasses its budget and lock (#1452).
         commands = "\n".join(report["next"])
-        self.assertIn("python3 scripts/task-worktree.py create --issue <issue> --branch <task-branch>", commands)
-        self.assertIn(f"merge --ff-only {self.head}", commands)
+        # Without a remote or gh there is no proof that a PR is absent.
+        self.assertNotIn("task-worktree.py create", commands)
+        self.assertIn("Restore gh", commands)
         self.assertNotIn("git switch", commands)
 
 

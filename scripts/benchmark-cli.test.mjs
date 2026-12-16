@@ -755,7 +755,12 @@ test('measureSessionLists isolates every requested fixture size', async () => {
     },
     seed: async ({ count, socketPath, concurrency }) =>
       calls.push(['seed', count, socketPath, concurrency]),
-    measure: async ({ socketPath, path }) => {
+    measure: async ({ socketPath, path, validateResponse }) => {
+      if (path === '/api/v1/overview') {
+        const count = socketPath.includes('/s-2/') ? 2 : 3;
+        validateResponse(JSON.stringify({ open_sessions: count }));
+        assert.throws(() => validateResponse('{}'), /unexpected open session count/);
+      }
       calls.push(['measure', socketPath, path]);
       return {
         samplesMs: [1],
@@ -767,17 +772,19 @@ test('measureSessionLists isolates every requested fixture size', async () => {
     stop: ({ covenHome }) => calls.push(['stop', covenHome])
   });
 
-  assert.deepEqual(Object.keys(reports), ['sessions_2', 'sessions_3']);
+  assert.deepEqual(Object.keys(reports), ['sessions_2', 'overview_2', 'sessions_3', 'overview_3']);
   assert.deepEqual(calls, [
     ['mkdir', '/fixture/root/s-2/user-home'],
     ['start', '/fixture/root/s-2', '/fixture/root/s-2'],
     ['seed', 2, '/fixture/root/s-2/coven.sock', 2],
     ['measure', '/fixture/root/s-2/coven.sock', '/api/v1/sessions?limit=100'],
+    ['measure', '/fixture/root/s-2/coven.sock', '/api/v1/overview'],
     ['stop', '/fixture/root/s-2'],
     ['mkdir', '/fixture/root/s-3/user-home'],
     ['start', '/fixture/root/s-3', '/fixture/root/s-3'],
     ['seed', 3, '/fixture/root/s-3/coven.sock', 2],
     ['measure', '/fixture/root/s-3/coven.sock', '/api/v1/sessions?limit=100'],
+    ['measure', '/fixture/root/s-3/coven.sock', '/api/v1/overview'],
     ['stop', '/fixture/root/s-3']
   ]);
 });

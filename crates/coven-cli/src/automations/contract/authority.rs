@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use chrono::DateTime;
 use serde::ser::Serializer;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -478,7 +477,7 @@ fn matches_timestamp(value: &str) -> bool {
     let shape = (value.len() == 20 || value.len() == 24)
         && value.ends_with('Z')
         && (value.len() != 24 || value.as_bytes().get(19) == Some(&b'.'));
-    shape && DateTime::parse_from_rfc3339(value).is_ok()
+    shape && crate::timestamp::parse_rfc3339(value).is_ok()
 }
 
 validated_text!(AuthorityOpaqueIdentifier, matches_opaque_identifier);
@@ -1644,7 +1643,7 @@ pub(in crate::automations) fn validate_integrity<T: Serialize>(
 }
 
 fn timestamp_millis(value: &AuthorityTimestamp) -> Result<i64, AuthorityProfileError> {
-    DateTime::parse_from_rfc3339(value.as_str())
+    crate::timestamp::parse_rfc3339(value.as_str())
         .map(|value| value.timestamp_millis())
         .map_err(|_| schema_error("authority timestamp is invalid"))
 }

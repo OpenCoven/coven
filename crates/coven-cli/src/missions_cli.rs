@@ -40,6 +40,26 @@ pub(crate) enum MissionsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Permanently fence one verified stopped attempt. Its outcome remains unknown.
+    Recover {
+        mission_id: String,
+        #[arg(long)]
+        attempt_id: String,
+        #[arg(long)]
+        evidence_digest: String,
+        #[arg(long, required = true)]
+        fence_stopped_attempt: bool,
+        #[arg(long)]
+        adoption_key: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a mission's bounded diagnosis under the reviewed store owner.
+    Inspect {
+        mission_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Open one mission's retained and verified Markdown report.
     Report {
         mission_id: String,
@@ -123,6 +143,65 @@ pub(crate) fn run(command: MissionsCommand, expected_principal: Option<String>) 
                     stdout,
                     "{}",
                     owner["principalId"].as_str().context("missing owner")?
+                )?;
+            }
+            Ok(())
+        }
+        MissionsCommand::Recover {
+            mission_id,
+            attempt_id,
+            evidence_digest,
+            adoption_key,
+            fence_stopped_attempt,
+            json: _,
+        } => {
+            anyhow::ensure!(
+                fence_stopped_attempt,
+                "explicit fence confirmation required"
+            );
+            mission_id_for(&adoption_key)?;
+            let principal = daemon
+                .expected
+                .as_deref()
+                .context("recovery needs --expected-principal")?;
+            let command = "mission.recover.v1";
+            let body = json!({"action":ENVELOPE_ACTION,"envelope":{"schemaVersion":SCHEMA_VERSION,"command":command,
+                "adoptionKey":adoption_key,"origin":origin(None),
+                "intent":{"statement":"Fence one verified stopped attempt without resolving its outcome."},
+                "payload":{"missionId":mission_id,"attemptId":attempt_id,"expectedPrincipalId":principal,
+                    "evidenceDigest":evidence_digest,"disposition":"fence_stopped_attempt"}}});
+            finish_command(
+                daemon.send(&body),
+                command,
+                &adoption_key,
+                Some(&mission_id),
+                stdout,
+            )
+        }
+        MissionsCommand::Inspect { mission_id, json } => {
+            let expected = daemon
+                .expected
+                .clone()
+                .context("inspection needs --expected-principal")?;
+            let body = json!({"action":GET_ACTION,"missionId":mission_id,"inspection":true});
+            let info = daemon
+                .read_action(body, &mission_id)
+                .map_err(|e| read_failed(e, json, stdout))?;
+            if info["missionId"] != mission_id
+                || info["principalId"] != expected
+                || info["inspectionVersion"] != 1
+            {
+                bail!("unsupported mission inspection or identity mismatch");
+            }
+            if json {
+                writeln!(stdout, "{info}")?;
+            } else {
+                writeln!(
+                    stdout,
+                    "{}  {}  {}",
+                    mission_id,
+                    info["cause"].as_str().unwrap_or("unknown"),
+                    info["action"].as_str().unwrap_or("inspect_store")
                 )?;
             }
             Ok(())

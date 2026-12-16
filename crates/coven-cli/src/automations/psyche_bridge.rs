@@ -1,6 +1,6 @@
 //! Owner-local producer for the negotiated Psyche digest operation.
+use crate::timestamp::UtcTime;
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use chrono::{TimeDelta, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,6 +28,7 @@ use super::scoped_read::{
 use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
+mod checker;
 mod events;
 mod host;
 mod protected;
@@ -35,8 +36,8 @@ mod recovery;
 mod schema;
 pub(super) mod stop;
 mod worker;
-pub(crate) use schema::check_existing_schema;
 use schema::ensure_schema;
+pub(crate) use schema::{check_existing_schema, UnsupportedBridgeSchema};
 
 pub(crate) const ACTIONS: &[&str] = &[
     "coven.automations.psyche.protected.prepare.v1",
@@ -313,13 +314,7 @@ fn run(
             let mut result = json!({"principalId":principal,"missionId":mission_id,"attemptId":attempt_id,"verdict":"unresolved"});
             if let Some(receipt) = read_receipt(&tx, home, &packet, &attempt.key)? {
                 let checked = exchange(home, &packet, HostOperation::Inspect)?;
-                ensure!(
-                    checked["receiptId"].is_string()
-                        && checked["receiptId"] == receipt["baseReceipt"]["receiptId"]
-                        && checked["receiptId"].as_str() == attempt.receipt_id.as_deref()
-                        && checked["result"] == receipt["result"],
-                    "receipt not verified by pinned host"
-                );
+                check_mission_receipt(attempt.receipt_id.as_deref(), &receipt, &checked)?;
                 result["verdict"] = json!("verified");
                 result["receiptId"] = checked["receiptId"].clone();
                 result["report"] = receipt["result"]["report"].clone();
@@ -367,7 +362,7 @@ fn run(
                     conn,
                     home,
                     AuthorityKeyRole::DispatchAuthority,
-                    Utc::now(),
+                    UtcTime::now(),
                 )?
                 .record()
                 .clone(),
@@ -379,9 +374,7 @@ fn run(
             adoption_key,
         } => {
             check(profile.clone())?;
-            let packet = required_packet(conn, adoption_key.as_str())?;
-            check_packet_profile(&packet, &profile)?;
-            recovery::reconcile(conn, home, adoption_key.as_str(), exchange)
+            recovery::reconcile(conn, home, adoption_key.as_str(), &profile, exchange)
         }
         Command::Dispatch {
             profile,
@@ -475,7 +468,7 @@ fn run(
                                 .any(|operation| operation == Operation::RetentionReport.version())
                         });
                 }
-                authority_keys::ensure_role_keys(conn, home, Utc::now())?;
+                authority_keys::ensure_role_keys(conn, home, UtcTime::now())?;
             }
             let (packet, fresh) = crate::store::durable_transaction(conn, || {
                 let found = match packet(conn, key)? {
@@ -525,6 +518,25 @@ fn run(
                     if fresh && !delivery.started.get() {
                         recovery::record_withholding(conn, &packet)?;
                     }
+                    // Only the live, authenticated answer to the one stop this process wrote
+                    // confirms it. A replayed lookup, a lost answer or a report for another
+                    // worker leaves the stop pending.
+                    if let (
+                        Some(host::LookupFailure::Terminated(report)),
+                        Some(stopped),
+                        HostOperation::Adopt(..),
+                    ) = (
+                        error.downcast_ref::<host::LookupFailure>(),
+                        delivery.lanes.as_ref().and_then(worker::Sequence::stopped),
+                        operation,
+                    ) {
+                        if stop::acknowledge_terminated(conn, &packet, &stopped, report)? {
+                            return Err(refused(
+                                ErrorCode::CancelPending,
+                                "Owner stop terminated the running Psyche worker. Replay the stop for its confirmation.",
+                            ));
+                        }
+                    }
                     if error.downcast_ref::<Refused>().is_some() {
                         return Err(error);
                     }
@@ -535,7 +547,12 @@ fn run(
                 }
             };
             validate_result(&packet, &result)?;
-            recovery::check_observation(conn, &packet)?;
+            // Reopen the registration and issuance together after the exchange.
+            // A replay can race a restore or a change of signer trust.
+            let tx = conn.unchecked_transaction()?;
+            ensure_same(&required_packet(&tx, key)?, &packet)?;
+            recovery::check_observation(&tx, &packet)?;
+            tx.commit()?;
             Ok(json!({"packet":packet,"result":result}))
         }
         Command::Lookup {
@@ -606,6 +623,33 @@ fn run(
             Ok(evidence)
         }
     }
+}
+
+fn check_mission_receipt(
+    attempt_receipt_id: Option<&str>,
+    receipt: &Value,
+    checked: &Value,
+) -> Result<()> {
+    let id = &receipt["baseReceipt"]["receiptId"];
+    ensure!(
+        id.as_str().is_some_and(|id| !id.is_empty())
+            && id.as_str() == attempt_receipt_id
+            && receipt["result"].is_object()
+            && checked["result"] == receipt["result"],
+        "mission receipt evidence mismatch"
+    );
+    // Inspect normalizes a matching result without host verification to an explicit null.
+    if checked.get("receiptId") == Some(&Value::Null) {
+        return Err(refused(
+            ErrorCode::IllegalTransition,
+            "The installed Psyche has not yet verified this mission receipt.",
+        ));
+    }
+    ensure!(
+        checked.get("receiptId") == Some(id),
+        "receipt not verified by pinned host"
+    );
+    Ok(())
 }
 
 /// Select the owner's exact attempt, or the sole settlement of the one-shot retention mission.
@@ -734,7 +778,7 @@ fn authorize_host_entry(conn: &Connection, packet: &Value) -> Result<()> {
     let decision = binding["threads"]["decisionId"]
         .as_str()
         .context("missing decision")?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let refused_grant = || {
         refused(
             ErrorCode::AuthorityRequired,
@@ -783,12 +827,12 @@ fn host_admission(tx: &Connection, home: &Path, packet: &Value, nonce: &str) -> 
     );
     stop::check(tx, packet)?;
     authorize_host_entry(tx, packet)?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let binding = &packet["executionBinding"];
     let until = binding["authorization"]["validUntil"]
         .as_str()
         .context("missing authority deadline")?
-        .parse::<chrono::DateTime<Utc>>()?;
+        .parse::<UtcTime>()?;
     ensure!(now < until, "authorization window closed");
     recovery::require_original_signer(tx, home, packet)?;
     TrustedAuthority::new(tx, home, now).psyche_host_admission(inv, nonce)
@@ -804,6 +848,16 @@ fn ensure_same(a: &Value, b: &Value) -> Result<()> {
     Ok(())
 }
 fn packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
+    let stored = stored_packet(conn, key)?;
+    if let Some(packet) = &stored {
+        checker::verify(conn, key, packet)?;
+    }
+    Ok(stored)
+}
+
+// Only reconciliation may inspect unverified metadata, to report a retained
+// receipt ID after signer revocation without returning an authenticated result.
+fn stored_packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
     if !schema::installed(conn)? {
         return Ok(None);
     }
@@ -1035,7 +1089,7 @@ fn reserve(
             "Host did not advertise retention-report.1.",
         ));
     }
-    let now = Utc::now();
+    let now = UtcTime::now();
     let mission: Option<(String, String)> = conn
         .query_row(
             "SELECT occurrence_id,envelope_id FROM automation_missions WHERE automation_id=?1",
@@ -1078,7 +1132,8 @@ fn reserve(
             session_id: None,
             familiar_id: definition.familiar_id.as_deref(),
             runtime: RUNTIME,
-            timeout_at: now + TimeDelta::minutes(i64::from(definition.timeout_minutes)),
+            timeout_at: now
+                + jiff::SignedDuration::from_mins(i64::from(definition.timeout_minutes)),
         },
         now,
     )?;
@@ -1157,6 +1212,8 @@ fn reserve(
         "INSERT INTO automation_psyche_invocations_v1(adoption_key,attempt_id,packet) VALUES(?1,?2,?3)",
         params![key,attempt,serde_json::to_string(&packet)?],
     )?;
+    // Check the stored registration before any permit can leave the writer.
+    checker::verify(conn, key, &packet)?;
     conn.execute(
         "INSERT INTO automation_psyche_admission_v2(adoption_key,stage) VALUES(?1,'prepared')",
         [key],
@@ -1190,7 +1247,7 @@ fn settle(
     let run = binding.base.run_id.as_str();
     let attempt = binding.base.attempt_id.as_str();
     let occurrence = binding.base.occurrence_id.as_str();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let familiar:String=conn.query_row("SELECT familiar_id FROM automation_runs WHERE id=?1 AND status='running' AND runtime='psyche'",[run],|r|r.get(0))?;
     // The caller validated the result against the signed packet, so the terminal state
     // follows from the signed request alone. A failed attempt is never retried: every
@@ -1275,6 +1332,9 @@ fn read_receipt(
     let Some((id, result)) = record else {
         return Ok(None);
     };
+    if packet["invocation"]["profile"] == OUTCOME_PAIR_PROFILE {
+        recovery::check_observation(conn, packet)?;
+    }
     let unavailable = || {
         refused(ErrorCode::AuthorityRequired, "Original receipt signer is untrusted. Preserve the retained receipt and inspect its historical pin.")
     };
@@ -1291,14 +1351,10 @@ fn read_receipt(
     let retained = receipts::read_authorized_receipt(
         conn,
         &id,
-        &TrustedAuthority::new(conn, home, Utc::now()),
+        &TrustedAuthority::new(conn, home, UtcTime::now()),
     )?
     .context("authorized receipt missing")?;
-    let produced = retained
-        .receipt
-        .produced_at
-        .as_str()
-        .parse::<chrono::DateTime<Utc>>()?;
+    let produced = retained.receipt.produced_at.as_str().parse::<UtcTime>()?;
     if produced < record.valid_from || record.valid_until.is_some_and(|end| produced >= end) {
         return Err(unavailable());
     }

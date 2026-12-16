@@ -59,7 +59,7 @@ coven reset --all --apply
 | `caches` | `cache/`, `capabilities-cache.json` | Standard | Coven recreates local cache data only through normal use; reset performs no refresh. |
 | `sessions` | SQLite ledger files, `session-artifacts/`, `chat-conversations/`, and `keys/session-artifacts.key` | Sensitive | Keeps encrypted records and the key generation that decrypts them in one backup. |
 | `mobile` | `mobile/` gateway configuration, pairings, host identity, and audit state | Sensitive | Devices must pair again after reset. |
-| `metadata` | Local calls, research, travel, pending, executor, and recovery metadata | Standard | Does not reset daemon connection settings or external services. |
+| `metadata` | Local calls, research, travel, pending, executor, and recovery metadata | Standard | Does not reset daemon connection settings or external services. Calls are also removed from the session store, after the backup holds them. |
 
 `--all` expands only to this explicit allowlist. It does not mean “delete all
 files in `COVEN_HOME`.” New features must be registered in the client before

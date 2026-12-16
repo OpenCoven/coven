@@ -23,12 +23,12 @@
 // Author: Sage 🌿 · 2026-06-05
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -283,7 +283,7 @@ pub fn enqueue_run(coven_home: &Path, familiar_id: &str, track: &str) -> Result<
         run_id: Uuid::new_v4().to_string(),
         familiar_id: familiar_id.to_string(),
         track: track.to_string(),
-        requested_at: Utc::now().millis_z(),
+        requested_at: UtcTime::now().millis_z(),
     };
 
     // Write spec first, then lock — the familiar watches for lock disappearance
@@ -392,20 +392,15 @@ pub(crate) fn eval_loop_lock(workspace: &Path) -> EvalLoopLockDto {
         .metadata()
         .and_then(|meta| meta.modified())
         .ok()
-        .map(|modified| {
-            let dt: DateTime<Utc> = modified.into();
-            dt.millis_z()
-        });
+        .and_then(UtcTime::from_system)
+        .map(|dt| dt.millis_z());
     let stale = locked
         && (!run_json_exists
             || requested_at
                 .as_deref()
-                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .and_then(|raw| crate::timestamp::parse_rfc3339(raw).ok())
                 .map(|dt| {
-                    Utc::now()
-                        .signed_duration_since(dt.with_timezone(&Utc))
-                        .num_seconds()
-                        > STALE_LOCK_AFTER_SECS
+                    UtcTime::now().signed_duration_since(dt).as_secs() > STALE_LOCK_AFTER_SECS
                 })
                 .unwrap_or(false));
 
@@ -693,7 +688,7 @@ mod tests {
         let eval_dir = workspace.join(EVAL_LOOP_DIR);
         fs::create_dir_all(&eval_dir).unwrap();
         fs::write(workspace.join(RESULTS_TSV), "").unwrap();
-        let requested_at = (Utc::now() - chrono::Duration::hours(2)).millis_z();
+        let requested_at = (UtcTime::now() - jiff::SignedDuration::from_hours(2)).millis_z();
         fs::write(
             eval_dir.join(RUN_SPEC_FILE),
             format!(r#"{{"runId":"old-run","requestedAt":"{requested_at}"}}"#),
@@ -757,7 +752,7 @@ mod tests {
         let eval_dir = workspace.join(EVAL_LOOP_DIR);
         fs::create_dir_all(&eval_dir).unwrap();
         let lock_path = eval_dir.join(RUN_LOCK_FILE);
-        let requested_at = (Utc::now() - chrono::Duration::hours(2)).millis_z();
+        let requested_at = (UtcTime::now() - jiff::SignedDuration::from_hours(2)).millis_z();
         fs::write(
             eval_dir.join(RUN_SPEC_FILE),
             format!(r#"{{"runId":"old-run","requestedAt":"{requested_at}"}}"#),

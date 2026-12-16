@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6,7 +7,6 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant as StdInstant};
 
-use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -3074,7 +3074,7 @@ fn calendar_schedule_resolution_case_matches(
     }))
     .map_err(|_| "conformance vector is invalid")?;
     let from = canonical_timestamp(&case.from).ok_or("conformance vector is invalid")?;
-    let observed = super::schedule::next_due(&definition.rrule, definition.timezone, from);
+    let observed = super::schedule::next_due(&definition.rrule, &definition.timezone, from);
 
     Ok(match (&case.expected, observed) {
         (ExpectedCalendarScheduleResolution::Scheduled { next_due_at }, Ok(Some(observed))) => {
@@ -3483,7 +3483,8 @@ fn evaluate_retry_backoff_timing(vector: &Value) -> Result<bool, &'static str> {
                 && first.delay_seconds <= case.expected.maximum_delay_seconds
                 && first.ceiling_seconds == case.expected.ceiling_seconds
                 && first.not_before
-                    == observed_at + Duration::seconds(i64::from(first.delay_seconds))
+                    == observed_at
+                        + jiff::SignedDuration::from_secs(i64::from(first.delay_seconds))
                 && first.not_before == expected_not_before
                 && deterministic == case.expected.deterministic,
         );
@@ -3915,12 +3916,14 @@ fn evaluate_startup_reconciliation_wake(vector: &Value) -> Result<bool, &'static
 }
 
 struct SchedulerConformanceRuntime {
+    first_launch: std::sync::OnceLock<StdInstant>,
     launches: AtomicUsize,
     started: SyncSender<()>,
 }
 
 impl SchedulerConformanceRuntime {
     fn record_launch(&self) -> anyhow::Result<()> {
+        let _ = self.first_launch.set(StdInstant::now());
         self.launches.fetch_add(1, Ordering::SeqCst);
         match self.started.try_send(()) {
             Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => Ok(()),
@@ -3981,7 +3984,7 @@ impl SchedulerWaitHandshake {
 }
 
 struct SchedulerConformanceClock {
-    now: DateTime<Utc>,
+    now: UtcTime,
     system: super::daemon_tick::SystemAutomationClock,
     waits: AtomicUsize,
     first_reason: Mutex<Option<super::daemon_tick::WakeReason>>,
@@ -3991,11 +3994,12 @@ struct SchedulerConformanceClock {
     /// the scheduler's next clock read, which is the timestamp argument of its
     /// shutdown reconciliation; only store work follows it.
     pass_ended: std::sync::OnceLock<StdInstant>,
+    wait_returned: std::sync::OnceLock<StdInstant>,
     shutdown_started: std::sync::OnceLock<StdInstant>,
 }
 
 impl super::daemon_tick::AutomationClock for SchedulerConformanceClock {
-    fn now_utc(&self) -> DateTime<Utc> {
+    fn now_utc(&self) -> UtcTime {
         if self.pass_ended.get().is_some() {
             let _ = self.shutdown_started.set(StdInstant::now());
         }
@@ -4022,6 +4026,7 @@ impl super::daemon_tick::AutomationClock for SchedulerConformanceClock {
             wake,
             observed_generation,
         );
+        let _ = self.wait_returned.set(StdInstant::now());
         *self
             .first_reason
             .lock()
@@ -4105,6 +4110,7 @@ fn startup_reconciliation_wake_case_in_home(
 
     let (started_tx, started_rx) = sync_channel(4);
     let runtime = Arc::new(SchedulerConformanceRuntime {
+        first_launch: std::sync::OnceLock::new(),
         launches: AtomicUsize::new(0),
         started: started_tx,
     });
@@ -4126,6 +4132,7 @@ fn startup_reconciliation_wake_case_in_home(
         waits: AtomicUsize::new(0),
         first_reason: Mutex::new(None),
         pass_ended: std::sync::OnceLock::new(),
+        wait_returned: std::sync::OnceLock::new(),
         shutdown_started: std::sync::OnceLock::new(),
     });
     let handle = observed!(
@@ -4169,16 +4176,23 @@ fn startup_reconciliation_wake_case_in_home(
             .changed_at
             .as_deref()
             .ok_or("conformance vector is invalid")?;
-        let response = observed!(
-            Action,
-            crate::api::handle_request_with_body_at(
-                "POST",
-                "/api/v1/actions",
-                scheduler_home.path(),
-                None,
-                Some(&body),
-                changed_at,
-            )
+        trace.event(StartupWakePhase::Action, StartupWakeOutcome::Begin);
+        let response = crate::api::handle_request_with_body_at(
+            "POST",
+            "/api/v1/actions",
+            scheduler_home.path(),
+            None,
+            Some(&body),
+            changed_at,
+            &mut |phase| trace.action_phase(phase),
+        );
+        trace.event(
+            StartupWakePhase::Action,
+            if response.is_ok() {
+                StartupWakeOutcome::Ok
+            } else {
+                StartupWakeOutcome::Error
+            },
         );
         action_accepted = response.as_ref().is_ok_and(|response| {
             if response.status != 200 {
@@ -4227,6 +4241,14 @@ fn startup_reconciliation_wake_case_in_home(
     );
     // Read after the joins: an unjoined thread may still set a marker later,
     // and only what it had reached by then explains the missed deadline.
+    trace.marker(
+        StartupWakePhase::WaitReturned,
+        clock.wait_returned.get().copied(),
+    );
+    trace.marker(
+        StartupWakePhase::FirstLaunch,
+        runtime.first_launch.get().copied(),
+    );
     trace.marker(
         StartupWakePhase::SchedulerPassEnd,
         clock.pass_ended.get().copied(),
@@ -4388,7 +4410,7 @@ fn scheduler_conformance_tempdir() -> Result<tempfile::TempDir, &'static str> {
 fn scheduler_leadership_contender_acquired(
     scheduler_home: &std::path::Path,
     _conn: &Connection,
-    second_attempt_at: DateTime<Utc>,
+    second_attempt_at: UtcTime,
 ) -> Result<bool, &'static str> {
     let output = std::process::Command::new(
         std::env::current_exe().map_err(|_| "conformance suite execution failed")?,
@@ -4415,7 +4437,7 @@ fn scheduler_leadership_contender_acquired(
 fn scheduler_leadership_contender_acquired(
     scheduler_home: &std::path::Path,
     conn: &Connection,
-    second_attempt_at: DateTime<Utc>,
+    second_attempt_at: UtcTime,
 ) -> Result<bool, &'static str> {
     match super::leadership::SchedulerLeadership::acquire(scheduler_home, conn, second_attempt_at) {
         Ok(_) => Ok(true),
@@ -4593,19 +4615,19 @@ fn misfire_latest_planning_case_is_valid(case: &MisfireLatestPlanningVectorCase)
 
 fn scheduled_after(
     definition: &super::definition::RoutineDefinition,
-    instant: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    super::schedule::next_due(&definition.rrule, definition.timezone, instant)
+    instant: UtcTime,
+) -> Option<UtcTime> {
+    super::schedule::next_due(&definition.rrule, &definition.timezone, instant)
         .ok()
         .flatten()
 }
 
 fn latest_scheduled_at_or_before(
     definition: &super::definition::RoutineDefinition,
-    created_at: DateTime<Utc>,
-    observed_at: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    let bounded_start = observed_at.checked_sub_signed(Duration::days(15))?;
+    created_at: UtcTime,
+    observed_at: UtcTime,
+) -> Option<UtcTime> {
+    let bounded_start = observed_at.checked_sub(jiff::SignedDuration::from_hours(15 * 24))?;
     let mut cursor = created_at.max(bounded_start);
     let mut latest = None;
 
@@ -4710,10 +4732,9 @@ fn plan_outcome_matches(
     )
 }
 
-fn canonical_timestamp(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
+fn canonical_timestamp(value: &str) -> Option<UtcTime> {
+    crate::timestamp::parse_rfc3339(value)
         .ok()
-        .map(|timestamp| timestamp.with_timezone(&Utc))
         .filter(|timestamp| timestamp.millis_z() == value)
 }
 
@@ -4758,8 +4779,8 @@ fn evaluate_occurrence_fence_uniqueness(vector: &Value) -> Result<bool, &'static
 fn valid_occurrence_fence_input(input: &OccurrenceFenceInput) -> bool {
     OccurrenceId::new(input.occurrence_id.clone()).is_ok()
         && AutomationId::new(input.automation_id.clone()).is_ok()
-        && DateTime::parse_from_rfc3339(&input.scheduled_for)
-            .is_ok_and(|timestamp| timestamp.with_timezone(&Utc).millis_z() == input.scheduled_for)
+        && crate::timestamp::parse_rfc3339(&input.scheduled_for)
+            .is_ok_and(|timestamp| timestamp.millis_z() == input.scheduled_for)
 }
 
 fn occurrence_fence_scenario_matches(case: &OccurrenceFenceVectorCase) -> bool {
@@ -4850,7 +4871,7 @@ pub(super) fn evaluate_run_terminal_monotonicity_case_counts(
         .map_err(|_| "conformance suite execution failed")?;
     conn.execute_batch(super::runs::AUTOMATION_RUNS_SCHEMA_SQL)
         .map_err(|_| "conformance suite execution failed")?;
-    let now = DateTime::<Utc>::from_timestamp(0, 0).ok_or("conformance suite execution failed")?;
+    let now = UtcTime::from_timestamp(0, 0).ok_or("conformance suite execution failed")?;
 
     let mut passed_cases = 0;
     for (index, case) in vectors.cases.iter().enumerate() {
@@ -4863,7 +4884,7 @@ fn run_terminal_case_matches(
     conn: &Connection,
     case: &RunTerminalVectorCase,
     index: usize,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, &'static str> {
     let run_id = format!("conformance-run-{index}");
     record_run_start(
@@ -4876,7 +4897,7 @@ fn run_terminal_case_matches(
             session_id: None,
             familiar_id: None,
             runtime: "coven-code",
-            timeout_at: now + Duration::minutes(30),
+            timeout_at: now + jiff::SignedDuration::from_mins(30),
         },
         now,
     )
@@ -4904,7 +4925,7 @@ fn run_terminal_case_matches(
             log_json: None,
             output_commit: None,
         },
-        now + Duration::seconds(1),
+        now + jiff::SignedDuration::from_secs(1),
     )
     .map_err(|_| "conformance suite execution failed")?;
     let final_status = conn
@@ -5239,6 +5260,7 @@ mod scheduler_conformance_runtime_tests {
     fn launch_observation_does_not_block_when_the_notification_channel_is_full() {
         let (started, _started_rx) = sync_channel(1);
         let runtime = Arc::new(SchedulerConformanceRuntime {
+            first_launch: std::sync::OnceLock::new(),
             launches: AtomicUsize::new(0),
             started,
         });

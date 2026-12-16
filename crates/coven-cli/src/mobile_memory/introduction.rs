@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -119,8 +119,8 @@ pub struct IntroductionRequest {
     pub device_context: String,
     pub grant: DeviceGrant,
     pub nonce: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 impl IntroductionRequest {
@@ -192,8 +192,8 @@ pub struct ThresholdIntroductionRequest {
     pub device_context: String,
     pub grant: DeviceGrant,
     pub nonce: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 impl ThresholdIntroductionRequest {
@@ -309,11 +309,11 @@ impl IntroductionTranscript {
         self.terms().nonce
     }
 
-    pub fn issued_at(&self) -> DateTime<Utc> {
+    pub fn issued_at(&self) -> UtcTime {
         self.terms().issued_at
     }
 
-    pub fn expires_at(&self) -> DateTime<Utc> {
+    pub fn expires_at(&self) -> UtcTime {
         self.terms().expires_at
     }
 }
@@ -331,8 +331,8 @@ struct IntroductionTerms<'a> {
     device_context: &'a str,
     grant: &'a DeviceGrant,
     nonce: [u8; 32],
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    issued_at: UtcTime,
+    expires_at: UtcTime,
 }
 
 impl IntroductionTerms<'_> {
@@ -374,8 +374,8 @@ pub(super) fn validate_destination(
     destination_public_key: &str,
     device_name: &str,
     device_context: &str,
-    issued_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    issued_at: UtcTime,
+    expires_at: UtcTime,
 ) -> Result<()> {
     if grant.id.is_nil() || grant.revocation_epoch != 0 || grant.issued_at != issued_at {
         bail!("invalid introduction request");
@@ -391,7 +391,7 @@ pub(super) fn validate_destination(
         }
     }
     let lifetime = expires_at - issued_at;
-    if lifetime <= chrono::Duration::zero() || lifetime > chrono::Duration::seconds(300) {
+    if lifetime <= jiff::SignedDuration::ZERO || lifetime > jiff::SignedDuration::from_secs(300) {
         bail!("invalid introduction lifetime");
     }
     Ok(())
@@ -475,8 +475,8 @@ impl IntroductionAuthority {
         self.policy.digest()
     }
 
-    pub(super) fn maximum_step_up_age(&self) -> chrono::Duration {
-        chrono::Duration::seconds(i64::from(self.policy.maximum_step_up_age_seconds))
+    pub(super) fn maximum_step_up_age(&self) -> jiff::SignedDuration {
+        jiff::SignedDuration::from_secs(i64::from(self.policy.maximum_step_up_age_seconds))
     }
 
     /// Reuses runtime stores so registry waits observe runtime shutdown.
@@ -523,7 +523,7 @@ impl IntroductionAuthority {
         &self,
         request: &IntroductionRequest,
         destination_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         self.admit_terms(
             &request.terms(),
@@ -537,7 +537,7 @@ impl IntroductionAuthority {
         &self,
         request: &ThresholdIntroductionRequest,
         destination_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         self.admit_terms(
             &request.terms(),
@@ -550,7 +550,7 @@ impl IntroductionAuthority {
     pub fn issue_challenge(
         &self,
         request: &IntroductionRequest,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge> {
         request.validate()?;
         self.issue_challenge_for(&request.terms(), request.introducer_id, now)
@@ -560,7 +560,7 @@ impl IntroductionAuthority {
         &self,
         request: &ThresholdIntroductionRequest,
         approver: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge> {
         request.validate()?;
         self.issue_challenge_for(&request.terms(), approver, now)
@@ -571,7 +571,7 @@ impl IntroductionAuthority {
         request: &IntroductionRequest,
         destination_signature: &str,
         approval: &IntroductionApproval,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceAuthorizationRecord> {
         let action = request.action()?;
         self.audited_introduce(now, || {
@@ -593,7 +593,7 @@ impl IntroductionAuthority {
         request: &ThresholdIntroductionRequest,
         destination_signature: &str,
         approvals: &[(Uuid, &IntroductionApproval)],
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceAuthorizationRecord> {
         self.introduce_threshold_with_passkey(request, destination_signature, approvals, None, now)
     }
@@ -606,7 +606,7 @@ impl IntroductionAuthority {
         destination_signature: &str,
         approvals: &[(Uuid, &IntroductionApproval)],
         passkey: Option<&PasskeyAssertion>,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceAuthorizationRecord> {
         let action = request.action()?;
         self.audited_introduce(now, || {
@@ -625,7 +625,7 @@ impl IntroductionAuthority {
         &self,
         transcript: &IntroductionTranscript,
         destination_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         match transcript {
             IntroductionTranscript::Single(request) => {
@@ -643,7 +643,7 @@ impl IntroductionAuthority {
         destination_signature: &str,
         approvals: &[(Uuid, &IntroductionApproval)],
         passkey: Option<&PasskeyAssertion>,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceAuthorizationRecord> {
         match transcript {
             IntroductionTranscript::Single(request) => match approvals {
@@ -671,7 +671,7 @@ impl IntroductionAuthority {
         terms: &IntroductionTerms<'_>,
         possession_bytes: &[u8],
         destination_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         self.validate_request(terms, now)?;
         for approver in &terms.approvers {
@@ -692,7 +692,7 @@ impl IntroductionAuthority {
         &self,
         terms: &IntroductionTerms<'_>,
         approver_id: Uuid,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge> {
         self.validate_request(terms, now)?;
         let approver = terms
@@ -718,7 +718,7 @@ impl IntroductionAuthority {
 
     fn audited_introduce(
         &self,
-        now: DateTime<Utc>,
+        now: UtcTime,
         commit: impl FnOnce() -> Result<(DeviceAuthorizationRecord, IntroductionTransition)>,
     ) -> Result<DeviceAuthorizationRecord> {
         let (destination, transition) = match commit() {
@@ -750,7 +750,7 @@ impl IntroductionAuthority {
         destination_signature: &str,
         approvals: &[(Uuid, &IntroductionApproval)],
         passkey: Option<&PasskeyAssertion>,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(DeviceAuthorizationRecord, IntroductionTransition)> {
         if passkey.map(|assertion| assertion.credential_id.as_str()) != terms.passkey_approver {
             bail!("introduction passkey approval does not match the named passkey");
@@ -833,7 +833,7 @@ impl IntroductionAuthority {
         source: &DeviceAuthorizationRecord,
         key: &DeviceAuthorizationKeyRecord,
         approval: &IntroductionApproval,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         self.validate_source(terms, approver, source, key, now)?;
         verify_assurance_signature(
@@ -868,7 +868,7 @@ impl IntroductionAuthority {
 
     /// Reconcile only committed outbox records. Never retry enrollment or infer
     /// a grant from a consumed challenge, matching name, or cached device.
-    pub fn reconcile_audits(&self, now: DateTime<Utc>) -> Result<usize> {
+    pub fn reconcile_audits(&self, now: UtcTime) -> Result<usize> {
         let pending = self.registry.pending_introduction_audits()?;
         for transition in &pending {
             let receipt = append_introduction_event(&self.home, transition)?;
@@ -878,7 +878,7 @@ impl IntroductionAuthority {
     }
 
     /// Request-level checks shared by every approver.
-    fn validate_request(&self, terms: &IntroductionTerms<'_>, now: DateTime<Utc>) -> Result<()> {
+    fn validate_request(&self, terms: &IntroductionTerms<'_>, now: UtcTime) -> Result<()> {
         terms.validate()?;
         if terms.audience != self.audience || terms.policy_digest != self.policy.digest()? {
             bail!("introduction audience or owner policy mismatch");
@@ -912,7 +912,7 @@ impl IntroductionAuthority {
         approver: &IntroductionApprover,
         source: &DeviceAuthorizationRecord,
         key: &DeviceAuthorizationKeyRecord,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         if source.device.id != approver.device_id
             || source.grant.id != approver.grant_id
@@ -944,7 +944,9 @@ impl IntroductionAuthority {
         if grant.not_before > now
             || now >= expiry
             || expiry - grant.issued_at
-                > chrono::Duration::seconds(i64::from(self.policy.maximum_grant_lifetime_seconds))
+                > jiff::SignedDuration::from_secs(i64::from(
+                    self.policy.maximum_grant_lifetime_seconds,
+                ))
             || source.grant.expires_at.is_some_and(|limit| expiry > limit)
             || grant.minimum_assurance < source.grant.minimum_assurance
             || (source.grant.restrictions.transport == GrantTransportConstraint::DirectOnly
@@ -981,8 +983,8 @@ pub(super) struct IntroductionTransition {
     #[serde(default, skip_serializing_if = "TransitionKind::is_introduction")]
     pub kind: TransitionKind,
     pub nonce_digest: String,
-    pub occurred_at: DateTime<Utc>,
-    pub audited_at: Option<DateTime<Utc>>,
+    pub occurred_at: UtcTime,
+    pub audited_at: Option<UtcTime>,
 }
 
 /// Which operation consumed a nonce. Both share one ledger, so a recovery

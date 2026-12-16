@@ -5,125 +5,69 @@
 //! The planner in `occurrences.rs` walks this function forward to find the
 //! latest due slot for misfire-latest semantics.
 
-use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, TimeZone, Utc, Weekday};
+use crate::timestamp::UtcTime;
+use jiff::tz::AmbiguousOffset;
 
 use super::definition::RoutineTimezone;
-use super::rrule::{parse_rrule, ParsedRrule, RruleFrequency};
+use super::rrule::{parse_rrule, RruleFrequency};
 
-/// The earliest schedule instant strictly after `from`, or `None` when the
-/// recurrence vocabulary cannot produce one (unreachable for the supported
-/// DAILY/WEEKLY subset, kept for forward compatibility).
+/// Schedules and local date placeholders only need whole seconds. Keep the
+/// original cursor for strict comparisons, including fractional instants.
+pub(super) fn schedule_second(instant: UtcTime) -> Result<jiff::Timestamp, String> {
+    jiff::Timestamp::from_second(instant.timestamp())
+        .map_err(|e| format!("instant outside the supported schedule range: {e}"))
+}
+
+/// Earliest schedule instant strictly after the cursor. A weekly slot can
+/// disappear in a gap, so search through the following week (up to 14 days).
 pub fn next_due(
     rrule_text: &str,
-    timezone: RoutineTimezone,
-    from: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>, String> {
-    if timezone == RoutineTimezone::Local {
-        return Err(
-            "timezone `local` must be resolved to an exact IANA timezone before scheduling"
-                .to_string(),
-        );
-    }
+    timezone: &RoutineTimezone,
+    from: UtcTime,
+) -> Result<Option<UtcTime>, String> {
+    let zone = timezone.zone()?;
     let parsed = parse_rrule(rrule_text)?;
-    Ok(next_due_parsed(&parsed, timezone, from))
-}
-
-/// Interprets a naive local date+hour in the definition's timezone and
-/// returns the UTC instant, skipping wall-clock times that do not exist
-/// (DST spring-forward gaps).
-fn resolve_local(timezone: RoutineTimezone, date: NaiveDate, hour: u8) -> Option<DateTime<Utc>> {
-    let naive = date.and_hms_opt(hour as u32, 0, 0)?;
-    match timezone {
-        RoutineTimezone::Utc => Some(Utc.from_utc_datetime(&naive)),
-        RoutineTimezone::Iana(timezone) => match timezone.from_local_datetime(&naive) {
-            LocalResult::Single(instant) => Some(instant.with_timezone(&Utc)),
-            // DST fall-back repeats the hour: take the earliest (first pass).
-            LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
-            LocalResult::None => None,
-        },
-        RoutineTimezone::Local => None,
-    }
-}
-
-fn weekday_index(weekday: Weekday) -> u32 {
-    weekday.num_days_from_monday()
-}
-
-fn next_due_parsed(
-    parsed: &ParsedRrule,
-    timezone: RoutineTimezone,
-    from: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    next_due_parsed_with(parsed, timezone, from, resolve_local)
-}
-
-fn next_due_parsed_with(
-    parsed: &ParsedRrule,
-    timezone: RoutineTimezone,
-    from: DateTime<Utc>,
-    mut resolve: impl FnMut(RoutineTimezone, NaiveDate, u8) -> Option<DateTime<Utc>>,
-) -> Option<DateTime<Utc>> {
-    // A weekly local-time slot can disappear during a clock transition.
-    // Search through the following week's slot so the maximum gap is 14 days.
-    let window_start = match timezone {
-        RoutineTimezone::Utc | RoutineTimezone::Local => from.date_naive(),
-        RoutineTimezone::Iana(timezone) => {
-            timezone.from_utc_datetime(&from.naive_utc()).date_naive()
-        }
-    };
-
-    let allowed_days: Vec<u32> = match parsed.frequency {
-        RruleFrequency::Daily => (0..7).collect(),
-        RruleFrequency::Weekly => {
-            let mut days: Vec<u32> = parsed
-                .by_day
-                .iter()
-                .filter_map(|day| match day.as_str() {
-                    "MO" => Some(0),
-                    "TU" => Some(1),
-                    "WE" => Some(2),
-                    "TH" => Some(3),
-                    "FR" => Some(4),
-                    "SA" => Some(5),
-                    "SU" => Some(6),
-                    _ => None,
-                })
-                .collect();
-            days.sort_unstable();
-            days
-        }
-    };
+    let window_start = zone.to_datetime(schedule_second(from)?).date();
 
     for offset in 0..15i64 {
-        let date = window_start + Duration::days(offset);
-        let is_allowed_day = match parsed.frequency {
-            RruleFrequency::Daily => true,
-            RruleFrequency::Weekly => allowed_days.contains(&weekday_index(date.weekday())),
-        };
-        if !is_allowed_day {
-            continue;
+        let date = window_start
+            .checked_add(jiff::Span::new().days(offset))
+            .map_err(|e| e.to_string())?;
+        if parsed.frequency == RruleFrequency::Weekly {
+            let day = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+                [date.weekday().to_monday_zero_offset() as usize];
+            if !parsed.by_day.iter().any(|allowed| allowed == day) {
+                continue;
+            }
         }
 
         for hour in &parsed.by_hour {
-            if let Some(instant) = resolve(timezone, date, *hour) {
-                if instant > from {
-                    return Some(instant);
-                }
+            // BYHOUR is validated as 0..=23. Never shift a nonexistent
+            // hour into the next slot or replay the second half of a fold.
+            let wall = date.at(*hour as i8, 0, 0, 0);
+            let candidate = zone.to_ambiguous_timestamp(wall);
+            if matches!(candidate.offset(), AmbiguousOffset::Gap { .. }) {
+                continue;
+            }
+            let instant = candidate.earlier().map_err(|e| e.to_string())?;
+            let instant = UtcTime::from_timestamp(instant.as_second(), 0)
+                .ok_or("schedule instant out of range")?;
+            if instant > from {
+                return Ok(Some(instant));
             }
         }
     }
 
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use serde_json::json;
 
-    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(y, m, d, h, min, 0).unwrap()
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(y, m, d, h, min, 0).unwrap()
     }
 
     fn timezone(value: &str) -> RoutineTimezone {
@@ -145,10 +89,82 @@ mod tests {
     }
 
     #[test]
+    fn bundled_rules_correct_changed_zones_and_aliases() {
+        // Representative whole-hour differences between the old 2025b and bundled 2026f rules.
+        for (name, expected_hour) in [
+            ("America/Vancouver", 16),
+            ("Canada/Pacific", 16),
+            ("America/Edmonton", 15),
+            ("America/Inuvik", 15),
+            ("America/Yellowknife", 15),
+            ("Canada/Mountain", 15),
+            ("America/Winnipeg", 14),
+            ("America/Rainy_River", 14),
+            ("Canada/Central", 14),
+            ("America/Havana", 13),
+            ("Cuba", 13),
+        ] {
+            assert_eq!(
+                next_due(
+                    "FREQ=DAILY;BYHOUR=9",
+                    &timezone(name),
+                    utc(2026, 11, 1, 12, 0)
+                )
+                .unwrap(),
+                Some(utc(2026, 11, 1, expected_hour, 0)),
+                "{name}"
+            );
+        }
+        for name in ["Africa/Casablanca", "Africa/El_Aaiun"] {
+            assert_eq!(
+                next_due(
+                    "FREQ=DAILY;BYHOUR=2",
+                    &timezone(name),
+                    utc(2026, 9, 20, 0, 0)
+                )
+                .unwrap(),
+                Some(utc(2026, 9, 20, 2, 0)),
+                "{name}"
+            );
+        }
+        for name in ["Europe/Chisinau", "Europe/Tiraspol"] {
+            assert_eq!(
+                next_due(
+                    "FREQ=DAILY;BYHOUR=2",
+                    &timezone(name),
+                    utc(2024, 3, 30, 23, 0)
+                )
+                .unwrap(),
+                Some(utc(2024, 3, 31, 0, 0)),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn walking_the_cursor_never_replays_a_fold_or_shifts_a_gap() {
+        for (month, day, hour, first, second) in
+            [(3, 7, 2, (7, 7), (9, 6)), (11, 1, 1, (1, 5), (2, 6))]
+        {
+            let mut cursor = utc(2026, month, day, 0, 0);
+            for (d, h) in [first, second] {
+                cursor = next_due(
+                    &format!("FREQ=DAILY;BYHOUR={hour}"),
+                    &timezone("America/New_York"),
+                    cursor,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(cursor, utc(2026, month, d, h, 0));
+            }
+        }
+    }
+
+    #[test]
     fn daily_nine_after_ten_is_next_morning() {
         let next = next_due(
             "FREQ=DAILY;BYHOUR=9",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 8, 28, 10, 0),
         )
         .unwrap()
@@ -160,7 +176,7 @@ mod tests {
     fn daily_nine_before_nine_is_today() {
         let next = next_due(
             "FREQ=DAILY;BYHOUR=9",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 8, 28, 8, 0),
         )
         .unwrap()
@@ -172,7 +188,7 @@ mod tests {
     fn twice_daily_picks_the_next_of_two_hours() {
         let next = next_due(
             "FREQ=DAILY;BYHOUR=9,17",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 8, 28, 12, 0),
         )
         .unwrap()
@@ -185,7 +201,7 @@ mod tests {
         // 2026-08-28 is a Friday. MO,WE,FR -> next is Monday 08-31.
         let next = next_due(
             "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=8",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 8, 28, 9, 0),
         )
         .unwrap()
@@ -197,7 +213,7 @@ mod tests {
     fn weekly_same_day_later_hour() {
         let next = next_due(
             "FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=8,17",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 8, 28, 9, 0),
         )
         .unwrap()
@@ -207,7 +223,7 @@ mod tests {
 
     #[test]
     fn default_hour_is_nine() {
-        let next = next_due("FREQ=DAILY", RoutineTimezone::Utc, utc(2026, 8, 28, 10, 0))
+        let next = next_due("FREQ=DAILY", &RoutineTimezone::Utc, utc(2026, 8, 28, 10, 0))
             .unwrap()
             .unwrap();
         assert_eq!(next, utc(2026, 8, 29, 9, 0));
@@ -215,33 +231,21 @@ mod tests {
 
     #[test]
     fn weekly_search_crosses_a_skipped_local_slot() {
-        let parsed = parse_rrule("FREQ=WEEKLY;BYDAY=SU;BYHOUR=2").unwrap();
-        let skipped_date = NaiveDate::from_ymd_opt(2026, 3, 8).unwrap();
-        let from = utc(2026, 3, 1, 12, 0);
-
-        let next = next_due_parsed_with(
-            &parsed,
-            RoutineTimezone::Local,
-            from,
-            |_timezone, date, hour| {
-                if date == skipped_date {
-                    None
-                } else {
-                    date.and_hms_opt(hour as u32, 0, 0)
-                        .map(|naive| Utc.from_utc_datetime(&naive))
-                }
-            },
+        let next = next_due(
+            "FREQ=WEEKLY;BYDAY=SU;BYHOUR=2",
+            &timezone("America/New_York"),
+            utc(2026, 3, 1, 12, 0),
         )
-        .expect("search should continue through the skipped weekly slot");
-
-        assert_eq!(next, utc(2026, 3, 15, 2, 0));
+        .unwrap()
+        .unwrap();
+        assert_eq!(next, utc(2026, 3, 15, 6, 0));
     }
 
     #[test]
     fn spring_forward_nonexistent_wall_time_is_skipped() {
         let next = next_due(
             "FREQ=DAILY;BYHOUR=2",
-            timezone("America/New_York"),
+            &timezone("America/New_York"),
             utc(2026, 3, 7, 8, 0),
         )
         .unwrap()
@@ -254,7 +258,7 @@ mod tests {
     fn fall_back_ambiguous_wall_time_uses_the_first_occurrence() {
         let next = next_due(
             "FREQ=DAILY;BYHOUR=1",
-            timezone("America/New_York"),
+            &timezone("America/New_York"),
             utc(2026, 11, 1, 4, 0),
         )
         .unwrap()
@@ -266,10 +270,10 @@ mod tests {
     #[test]
     fn pinned_iana_zone_keeps_its_wall_time_across_offset_changes() {
         let zone = timezone("America/New_York");
-        let winter = next_due("FREQ=DAILY;BYHOUR=9", zone, utc(2026, 1, 15, 13, 0))
+        let winter = next_due("FREQ=DAILY;BYHOUR=9", &zone, utc(2026, 1, 15, 13, 0))
             .unwrap()
             .unwrap();
-        let summer = next_due("FREQ=DAILY;BYHOUR=9", zone, utc(2026, 7, 15, 12, 0))
+        let summer = next_due("FREQ=DAILY;BYHOUR=9", &zone, utc(2026, 7, 15, 12, 0))
             .unwrap()
             .unwrap();
 
@@ -281,14 +285,14 @@ mod tests {
     fn daily_schedule_crosses_leap_day_month_and_year_boundaries() {
         let leap_day = next_due(
             "FREQ=DAILY;BYHOUR=9",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2028, 2, 28, 10, 0),
         )
         .unwrap()
         .unwrap();
         let new_year = next_due(
             "FREQ=DAILY;BYHOUR=9",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 12, 31, 10, 0),
         )
         .unwrap()
@@ -302,7 +306,7 @@ mod tests {
     fn weekly_schedule_crosses_a_year_boundary() {
         let next = next_due(
             "FREQ=WEEKLY;BYDAY=FR;BYHOUR=8",
-            RoutineTimezone::Utc,
+            &RoutineTimezone::Utc,
             utc(2026, 12, 31, 12, 0),
         )
         .unwrap()

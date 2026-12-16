@@ -147,6 +147,9 @@ pub fn probe_version(
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     apply_launch_context(&mut command, request);
+    // A probe can run beside other daemon launches. Keep their descriptors
+    // out of the child without changing the probe's managed process group.
+    crate::child_descriptors::seal_inherited_descriptors(&mut command);
     let mut process = spawn_managed(&mut command)?;
     let stdout = process
         .child
@@ -755,22 +758,18 @@ mod version_extraction_tests {
 mod macos_cleanup_tests {
     use super::*;
 
-    #[test]
-    fn cleanup_reaps_a_zombie_process_group_before_reporting_permission_denied() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "exit 0"]);
-        let mut process = spawn_managed(&mut command).expect("spawn fixture");
+    fn observe_exit(child: &Child) {
         // WNOWAIT observes completion without reaping. This deterministically
         // retains the all-zombie group that macOS reports as EPERM to killpg.
         // SAFETY: waitid initializes this output structure before it is read.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         loop {
             // SAFETY: our live child id and valid output pointer are supplied;
-            // WNOWAIT leaves ownership and reaping with SystemRunningProcess.
+            // WNOWAIT leaves ownership and reaping with the caller.
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
-                    process.child.id(),
+                    child.id(),
                     &mut info,
                     libc::WEXITED | libc::WNOWAIT,
                 )
@@ -781,6 +780,55 @@ mod macos_cleanup_tests {
             let error = io::Error::last_os_error();
             assert_eq!(error.kind(), io::ErrorKind::Interrupted, "waitid: {error}");
         }
+    }
+
+    #[test]
+    fn cleanup_retains_permission_error_while_a_second_zombie_survives_escalation() {
+        use std::os::unix::process::CommandExt;
+
+        // Keep the group leader alive until its peer joins. The test owns both
+        // children, so setup can reap only the leader during the 250 ms grace.
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "read line || exit 0"])
+            .stdin(Stdio::piped());
+        let mut leader = spawn_managed(&mut command).expect("spawn group leader");
+        let mut peer =
+            spawn_serialized(Command::new("/usr/bin/true").process_group(leader.process_group))
+                .expect("join fixture group");
+        drop(leader.child.stdin.take());
+        observe_exit(&leader.child);
+        observe_exit(&peer);
+
+        let start = Instant::now();
+        let cleanup = leader.terminate_tree();
+        let elapsed = start.elapsed();
+        // The same unreaped peer is still present after escalation.
+        observe_exit(&peer);
+        let leader_status = leader.wait();
+        let peer_status = peer.wait();
+        assert_eq!(leader_status.expect("wait leader"), ProcessExit::Exited(0));
+        assert!(peer_status.expect("wait peer").success());
+        assert_eq!(
+            cleanup
+                .expect_err("unreaped peer must preserve EPERM at escalation")
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+        // Reject returning the initial EPERM before the full grace period.
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "cleanup gave up after only {elapsed:?}"
+        );
+        assert!(!process_group_is_alive(leader.process_group));
+    }
+
+    #[test]
+    fn cleanup_reaps_a_zombie_process_group_before_reporting_permission_denied() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut process = spawn_managed(&mut command).expect("spawn fixture");
+        observe_exit(&process.child);
         assert_eq!(
             signal_process_group(process.process_group, libc::SIGTERM)
                 .expect_err("macOS zombie-only group must reproduce EPERM")

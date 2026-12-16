@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -10,7 +11,7 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use chrono::{Duration, Utc};
+use jiff::SignedDuration as Duration;
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -22,13 +23,19 @@ use crate::{
     privacy::{self, PrivacyConfig},
 };
 
+pub(crate) mod direct_owner;
 mod durability;
 mod schema;
+
+/// Use the initialization classifier and reference guard in one caller-owned read snapshot.
+pub(crate) fn inspect_audit_schema(conn: &Connection) -> Result<String> {
+    let state = schema::load_ward_audit_schema_state(conn)?;
+    schema::ensure_no_dangling_ward_audit_references(conn, "compatibility check")?;
+    Ok(state)
+}
 pub(crate) use durability::{barrier as durable_barrier, transaction as durable_transaction};
 
-// Keep these public paths stable for callers while schema owns the defaults.
-#[allow(unused_imports)]
-pub use schema::{DEFAULT_WARD_AUDIT_CAPACITY_BYTES, WARD_AUDIT_WAL_LIMIT_BYTES};
+pub use schema::WARD_AUDIT_WAL_LIMIT_BYTES;
 
 const MAINTENANCE_LAST_PRUNE_KEY: &str = "maintenance_last_prune_at";
 const MAINTENANCE_LAST_CHECKPOINT_KEY: &str = "maintenance_last_checkpoint_at";
@@ -157,6 +164,8 @@ impl std::error::Error for AdoptionRetentionError {}
 #[derive(Debug)]
 pub enum AdoptionResolution {
     Absent,
+    Fenced,
+    AuthorityLost,
     Replay {
         adoption_id: String,
         session: SessionRecord,
@@ -168,6 +177,8 @@ pub enum AdoptionResolution {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputAdoptionResult {
+    Fenced,
+    AuthorityLost,
     Adopted {
         adoption_id: String,
         lease_id: String,
@@ -1264,7 +1275,7 @@ pub fn open_existing_store_read_only(path: &Path) -> Result<Option<Connection>> 
     Ok(Some(conn))
 }
 
-fn open_existing_store_writable(path: &Path) -> Result<Option<Connection>> {
+pub(crate) fn open_existing_store_writable(path: &Path) -> Result<Option<Connection>> {
     if !existing_store_file_present(path)? {
         return Ok(None);
     }
@@ -2193,7 +2204,62 @@ pub fn get_scheduler_loop_state(
     .with_context(|| format!("failed to read loop state {loop_id}"))
 }
 
+/// Runs `insert` for `record` unless a dispatch holds its project root
+/// (#2095). The check and the insert share one transaction: the caller's
+/// when there is one, otherwise an `IMMEDIATE` one opened here. Every caller
+/// that brings its own opens it `IMMEDIATE`; a deferred one would stay
+/// correct, because SQLite refuses to upgrade a read that another writer has
+/// since overtaken, but it would fail instead of waiting.
+/// `Existing::Kept` is the idempotent insert, which leaves a row that is
+/// already there alone and so has nothing to refuse.
+fn admit_session<T>(
+    conn: &Connection,
+    record: &SessionRecord,
+    existing: Existing,
+    insert: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let admit = || -> Result<T> {
+        let kept = existing == Existing::Kept
+            && conn
+                .query_row(
+                    "SELECT 1 FROM sessions WHERE id = ?1",
+                    params![record.id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .with_context(|| format!("failed to look up session {}", record.id))?
+                .is_some();
+        if !kept {
+            crate::dispatch::ensure_root_unreserved(conn, record)?;
+        }
+        insert()
+    };
+    if !conn.is_autocommit() {
+        return admit();
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .with_context(|| format!("failed to begin admission of session {}", record.id))?;
+    let value = admit()?;
+    tx.commit()
+        .with_context(|| format!("failed to commit session {}", record.id))?;
+    Ok(value)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Existing {
+    /// A row with this id is an error the insert itself reports.
+    Rejected,
+    /// A row with this id is kept as it is.
+    Kept,
+}
+
 pub fn insert_session(conn: &Connection, record: &SessionRecord) -> Result<()> {
+    admit_session(conn, record, Existing::Rejected, || {
+        insert_session_row(conn, record)
+    })
+}
+
+fn insert_session_row(conn: &Connection, record: &SessionRecord) -> Result<()> {
     let labels_json: Option<String> = if record.labels.is_empty() {
         None
     } else {
@@ -2236,6 +2302,12 @@ pub fn insert_session(conn: &Connection, record: &SessionRecord) -> Result<()> {
 }
 
 pub fn insert_session_if_absent(conn: &Connection, record: &SessionRecord) -> Result<bool> {
+    admit_session(conn, record, Existing::Kept, || {
+        insert_session_row_if_absent(conn, record)
+    })
+}
+
+fn insert_session_row_if_absent(conn: &Connection, record: &SessionRecord) -> Result<bool> {
     let labels_json: Option<String> = if record.labels.is_empty() {
         None
     } else {
@@ -2368,22 +2440,28 @@ pub fn update_session_conversation_id(
 }
 
 pub fn mark_running_sessions_orphaned(conn: &Connection, updated_at: &str) -> Result<usize> {
-    let updated = conn
-        .execute(
-            "UPDATE sessions
-             SET status = 'orphaned',
-                 updated_at = ?1
-             WHERE status = 'running'
-               AND external = 0",
-            params![updated_at],
-        )
-        .context("failed to mark running sessions orphaned")?;
+    // Snapshot IDs before probing. A direct launch starting during recovery
+    // either owns its lock already or is outside this snapshot. Recheck
+    // status and external ownership in the write, permitting a racing exit.
+    let mut query =
+        conn.prepare("SELECT id FROM sessions WHERE status = 'running' AND external = 0")?;
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut updated = 0;
+    for id in ids {
+        updated += direct_owner::recover(conn, &id, || {
+            Ok(usize::from(mark_session_orphaned_if_running(
+                conn, &id, updated_at,
+            )?))
+        })?;
+    }
     Ok(updated)
 }
 
-/// Live-daemon counterpart to [`mark_running_sessions_orphaned`] for one
-/// session (#1196). The row changes only while it is still `running` and
-/// daemon-hosted, so a late exit write or an external owner always wins.
+/// Guarded write shared by startup recovery and the daemon's own live
+/// sweep (#1196). Callers establish loss of ownership first. Recheck the
+/// status and external flag so a racing completion or external owner wins.
 /// Returns whether the row changed.
 pub fn mark_session_orphaned_if_running(
     conn: &Connection,
@@ -2408,7 +2486,7 @@ pub fn mark_session_orphaned_if_running(
 /// inserts the session row as `created` and only flips it to `running`
 /// right before launching the harness. A run process that dies between
 /// those two writes (fork exhaustion, missing adapter, crash) leaves a row
-/// no process owns, so only age can prove it dead. Rows created before the
+/// no process owns. Check direct ownership as well as age. Rows created before the
 /// cutoff become `failed`; newer rows stay untouched so a slow-but-live
 /// launch is never clobbered. Launch adoptions, historical reservations, and
 /// correlated automation runs are durable ownership evidence, so those rows
@@ -2418,25 +2496,35 @@ pub fn mark_stale_created_sessions_failed(
     created_before: &str,
     updated_at: &str,
 ) -> Result<usize> {
-    let updated = conn
-        .execute(
-            "UPDATE sessions
-             SET status = 'failed',
-                 updated_at = ?2
-             WHERE status = 'created' AND created_at < ?1
-               AND NOT EXISTS (
-                 SELECT 1 FROM request_adoptions
-                 WHERE request_adoptions.session_id = sessions.id
-                  AND request_adoptions.operation = 'launch'
-               )
-               AND NOT EXISTS (
-                 SELECT 1 FROM automation_runs
-                 WHERE automation_runs.session_id = sessions.id
-                   AND automation_runs.status = 'running'
-               )",
-            params![created_before, updated_at],
-        )
-        .context("failed to mark stale created sessions failed")?;
+    let mut query = conn.prepare(
+        "SELECT id FROM sessions WHERE status = 'created' AND created_at < ?1 AND external = 0",
+    )?;
+    let ids = query
+        .query_map([created_before], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut updated = 0;
+    for id in ids {
+        updated += direct_owner::recover(conn, &id, || {
+            conn.execute(
+                "UPDATE sessions
+                 SET status = 'failed',
+                     updated_at = ?2
+                 WHERE id = ?3 AND external = 0 AND status = 'created' AND created_at < ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM request_adoptions
+                     WHERE request_adoptions.session_id = sessions.id
+                      AND request_adoptions.operation = 'launch'
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM automation_runs
+                     WHERE automation_runs.session_id = sessions.id
+                       AND automation_runs.status = 'running'
+                   )",
+                params![created_before, updated_at, id],
+            )
+            .context("failed to mark stale created sessions failed")
+        })?;
+    }
     Ok(updated)
 }
 
@@ -2482,6 +2570,32 @@ pub fn get_latest_session_by_conversation_id(
 
 pub fn list_sessions(conn: &Connection) -> Result<Vec<SessionRecord>> {
     list_sessions_with_archive_filter(conn, false)
+}
+
+/// Count open sessions without sorting or retaining history. Decode every
+/// unarchived row as the list route does, including closed sessions, so a
+/// corrupt record still fails the overview.
+pub(crate) fn open_session_summary(conn: &Connection) -> Result<(u32, HashSet<String>)> {
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions WHERE archived_at IS NULL"
+        ))
+        .context("failed to prepare session list query")?;
+    let sessions = statement
+        .query_map([], session_record_from_row)
+        .context("failed to query sessions")?;
+    let mut count = 0usize;
+    let mut familiars = HashSet::new();
+    for row in sessions {
+        let session = row.context("failed to read sessions")?;
+        if matches!(session.status.as_str(), "running" | "active") {
+            count += 1;
+            if let Some(id) = session.familiar_id {
+                familiars.insert(id);
+            }
+        }
+    }
+    Ok((count as u32, familiars))
 }
 
 pub fn list_sessions_including_archived(conn: &Connection) -> Result<Vec<SessionRecord>> {
@@ -2834,16 +2948,14 @@ where
         .transpose()
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn load_request_adoption_by_key(
+pub(crate) fn load_request_adoption_by_key(
     conn: &Connection,
     adoption_key: &str,
 ) -> Result<Option<RequestAdoptionRecord>> {
     load_request_adoption(conn, "adoption_key = ?1", [adoption_key])
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn load_launch_adoption_by_scope(
+pub(crate) fn load_launch_adoption_by_scope(
     conn: &Connection,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2876,8 +2988,7 @@ fn load_launch_adoption_for_session(
     )
 }
 
-#[cfg(test)]
-fn load_request_adoption_by_id(
+pub(crate) fn load_request_adoption_by_id(
     conn: &Connection,
     adoption_id: &str,
 ) -> Result<Option<RequestAdoptionRecord>> {
@@ -2893,7 +3004,6 @@ fn load_request_adoption_by_id(
 // rather than propagated. Adding context on top would not be enough: the
 // original message would still render in the debug/`{:#}` chain, so the
 // source error is discarded, not wrapped.
-#[cfg_attr(not(test), allow(dead_code))]
 fn replay_resolution(
     conn: &Connection,
     record: RequestAdoptionRecord,
@@ -2914,8 +3024,7 @@ fn replay_resolution(
 // Distinct scope from a *different* key colliding with an in-flight launch
 // attempt (see `load_launch_adoption_by_scope`), which stays reported at
 // `executionBinding.attemptId`.
-#[cfg_attr(not(test), allow(dead_code))]
-fn keyed_adoption_mismatch(
+pub(crate) fn keyed_adoption_mismatch(
     record: &RequestAdoptionRecord,
     operation: RequestAdoptionOperation,
     session_id: Option<&str>,
@@ -2965,12 +3074,30 @@ fn launch_adoption_key_miss_test_hook() {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn resolve_launch_adoption(
     conn: &Connection,
     request: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<AdoptionResolution> {
+    resolve_launch_adoption_with_authority(conn, request, binding, None)
+}
+
+pub fn resolve_launch_adoption_with_authority(
+    conn: &Connection,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
+) -> Result<AdoptionResolution> {
+    if let Some(expected) = expected_authority_id {
+        match crate::adoption_resolution::store::check_authority(conn, expected) {
+            Ok(()) => {}
+            Err(crate::adoption_resolution::ResolutionError::AuthorityLost) => {
+                return Ok(AdoptionResolution::AuthorityLost)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     if let Some(record) = load_request_adoption_by_key(conn, &request.key)? {
         if let Some(field) = keyed_adoption_mismatch(
             &record,
@@ -2985,6 +3112,16 @@ pub fn resolve_launch_adoption(
     }
     #[cfg(test)]
     launch_adoption_key_miss_test_hook();
+    let exclusion = exclusion_admission_resolution(
+        conn,
+        RequestAdoptionOperation::Launch,
+        None,
+        request,
+        binding,
+    )?;
+    if !matches!(exclusion, AdoptionResolution::Absent) {
+        return Ok(exclusion);
+    }
     if load_launch_adoption_by_scope(conn, binding)?.is_some() {
         return Ok(AdoptionResolution::Conflict {
             field: "executionBinding.attemptId",
@@ -2993,15 +3130,40 @@ pub fn resolve_launch_adoption(
     Ok(AdoptionResolution::Absent)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn resolve_input_adoption(
     conn: &Connection,
     session_id: &str,
     request: &crate::request_adoption::RequestAdoption,
     binding: &crate::execution_binding::ExecutionBinding,
 ) -> Result<AdoptionResolution> {
+    resolve_input_adoption_with_authority(conn, session_id, request, binding, None)
+}
+
+pub fn resolve_input_adoption_with_authority(
+    conn: &Connection,
+    session_id: &str,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    expected_authority_id: Option<&str>,
+) -> Result<AdoptionResolution> {
+    if let Some(expected) = expected_authority_id {
+        match crate::adoption_resolution::store::check_authority(conn, expected) {
+            Ok(()) => {}
+            Err(crate::adoption_resolution::ResolutionError::AuthorityLost) => {
+                return Ok(AdoptionResolution::AuthorityLost)
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let Some(record) = load_request_adoption_by_key(conn, &request.key)? else {
-        return Ok(AdoptionResolution::Absent);
+        return exclusion_admission_resolution(
+            conn,
+            RequestAdoptionOperation::Input,
+            Some(session_id),
+            request,
+            binding,
+        );
     };
     if let Some(field) = keyed_adoption_mismatch(
         &record,
@@ -3015,7 +3177,25 @@ pub fn resolve_input_adoption(
     replay_resolution(conn, record)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+fn exclusion_admission_resolution(
+    conn: &Connection,
+    operation: RequestAdoptionOperation,
+    session_id: Option<&str>,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+) -> Result<AdoptionResolution> {
+    use crate::adoption_resolution::ResolutionError;
+    match crate::adoption_resolution::store::exclusion_denial(
+        conn, operation, session_id, request, binding,
+    )? {
+        None => Ok(AdoptionResolution::Absent),
+        Some(ResolutionError::Fenced) => Ok(AdoptionResolution::Fenced),
+        Some(ResolutionError::AuthorityLost) => Ok(AdoptionResolution::AuthorityLost),
+        Some(ResolutionError::Conflict(field)) => Ok(AdoptionResolution::Conflict { field }),
+        Some(error) => Err(error.into()),
+    }
+}
+
 fn validated_adoption_binding_json(
     conn: &Connection,
     session_id: &str,
@@ -3044,7 +3224,6 @@ fn validated_adoption_binding_json(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_launch_adoption(
     conn: &Connection,
     adoption_id: &str,
@@ -3084,7 +3263,6 @@ pub fn insert_launch_adoption(
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn insert_input_adoption(
     conn: &Connection,
     adoption_id: &str,
@@ -3190,6 +3368,7 @@ fn session_has_request_adoption(conn: &Connection, session_id: &str) -> Result<b
     conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM request_adoptions WHERE session_id = ?1
+             UNION ALL SELECT 1 FROM adoption_exclusions WHERE session_id = ?1
          )",
         [session_id],
         |row| row.get(0),
@@ -4184,53 +4363,64 @@ pub fn acquire_session_input_lease_and_adopt(
     binding: &crate::execution_binding::ExecutionBinding,
     now: &str,
 ) -> Result<InputAdoptionResult> {
-    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    match resolve_input_adoption(&transaction, session_id, request, binding)? {
-        AdoptionResolution::Replay { .. } => {
-            transaction.commit()?;
-            return Ok(InputAdoptionResult::Replay);
-        }
-        AdoptionResolution::Conflict { .. } => {
-            transaction.commit()?;
-            return Ok(InputAdoptionResult::Conflict);
-        }
-        AdoptionResolution::Absent => {}
-    }
-    let status = transaction
-        .query_row(
-            "SELECT status FROM sessions WHERE id = ?1",
-            [session_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()
-        .context("failed to check adopted input session liveness")?;
-    if status.as_deref() != Some(crate::RUNNING_SESSION_STATUS) {
-        transaction.rollback()?;
-        return Ok(InputAdoptionResult::NotLive);
-    }
-    if session_input_handoff_fenced(&transaction, session_id)? {
-        transaction.commit()?;
-        return Ok(InputAdoptionResult::HandoffFenced);
-    }
+    acquire_session_input_lease_and_adopt_with_authority(
+        conn, session_id, request, binding, now, None,
+    )
+}
 
-    let adoption_id = uuid::Uuid::new_v4().to_string();
-    let lease_id = uuid::Uuid::new_v4().to_string();
-    transaction.execute(
-        "INSERT INTO session_input_leases (id, session_id, created_at) VALUES (?1, ?2, ?3)",
-        params![&lease_id, session_id, now],
-    )?;
-    insert_input_adoption(
-        &transaction,
-        &adoption_id,
-        session_id,
-        request,
-        binding,
-        now,
-    )?;
-    transaction.commit()?;
-    Ok(InputAdoptionResult::Adopted {
-        adoption_id,
-        lease_id,
+pub fn acquire_session_input_lease_and_adopt_with_authority(
+    conn: &mut Connection,
+    session_id: &str,
+    request: &crate::request_adoption::RequestAdoption,
+    binding: &crate::execution_binding::ExecutionBinding,
+    now: &str,
+    expected_authority_id: Option<&str>,
+) -> Result<InputAdoptionResult> {
+    crate::adoption_resolution::before_admission_commit();
+    durable_transaction(conn, || {
+        match resolve_input_adoption_with_authority(
+            conn,
+            session_id,
+            request,
+            binding,
+            expected_authority_id,
+        )? {
+            AdoptionResolution::Replay { .. } => {
+                return Ok(InputAdoptionResult::Replay);
+            }
+            AdoptionResolution::Conflict { .. } => {
+                return Ok(InputAdoptionResult::Conflict);
+            }
+            AdoptionResolution::Fenced => return Ok(InputAdoptionResult::Fenced),
+            AdoptionResolution::AuthorityLost => return Ok(InputAdoptionResult::AuthorityLost),
+            AdoptionResolution::Absent => {}
+        }
+        let status = conn
+            .query_row(
+                "SELECT status FROM sessions WHERE id = ?1",
+                [session_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("failed to check adopted input session liveness")?;
+        if status.as_deref() != Some(crate::RUNNING_SESSION_STATUS) {
+            return Ok(InputAdoptionResult::NotLive);
+        }
+        if session_input_handoff_fenced(conn, session_id)? {
+            return Ok(InputAdoptionResult::HandoffFenced);
+        }
+
+        let adoption_id = uuid::Uuid::new_v4().to_string();
+        let lease_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO session_input_leases (id, session_id, created_at) VALUES (?1, ?2, ?3)",
+            params![&lease_id, session_id, now],
+        )?;
+        insert_input_adoption(conn, &adoption_id, session_id, request, binding, now)?;
+        Ok(InputAdoptionResult::Adopted {
+            adoption_id,
+            lease_id,
+        })
     })
 }
 
@@ -4517,7 +4707,7 @@ pub fn get_sensitive_artifact(
     .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn count_sensitive_artifacts(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT COUNT(*) FROM sensitive_artifacts", [], |row| {
         row.get(0)
@@ -4975,7 +5165,7 @@ fn storage_health_with_free_disk(
     let config = privacy::load_with_settings(coven_home, crate::settings::cached())
         .context("failed to load privacy settings for storage health")?;
     let retention_cutoff =
-        retention_cutoff(&Utc::now().nanos_z(), config.log_retention_days.max(1))?;
+        retention_cutoff(&UtcTime::now().nanos_z(), config.log_retention_days.max(1))?;
     parse_rfc3339_utc(&retention_cutoff).context("failed to parse calculated retention cutoff")?;
     let store_path = coven_home.join("coven.sqlite3");
     let conn = open_existing_store_read_only(&store_path)?
@@ -5022,7 +5212,7 @@ fn storage_health_snapshot_from_connection(
     let config = privacy::load_with_settings(coven_home, crate::settings::cached())
         .context("failed to load privacy settings for storage health")?;
     let retention_cutoff =
-        retention_cutoff(&Utc::now().nanos_z(), config.log_retention_days.max(1))?;
+        retention_cutoff(&UtcTime::now().nanos_z(), config.log_retention_days.max(1))?;
     let retention_cutoff = parse_rfc3339_utc(&retention_cutoff)
         .context("failed to parse calculated retention cutoff")?;
     // `MIN(created_at)` is NULL on an empty ledger, so the column type has to be
@@ -5134,17 +5324,14 @@ fn public_maintenance_error(value: Option<String>) -> Option<String> {
 
 fn maintenance_age_seconds(timestamp: Option<&str>) -> Option<u64> {
     let timestamp = timestamp?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).ok()?;
-    (Utc::now() - parsed.with_timezone(&Utc))
-        .to_std()
+    let parsed = crate::timestamp::parse_rfc3339(timestamp).ok()?;
+    std::time::Duration::try_from(UtcTime::now() - parsed)
         .ok()
         .map(|duration| duration.as_secs())
 }
 
-fn parse_rfc3339_utc(timestamp: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(timestamp)
-        .ok()
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
+fn parse_rfc3339_utc(timestamp: &str) -> Option<UtcTime> {
+    crate::timestamp::parse_rfc3339(timestamp).ok()
 }
 
 fn wal_path(store_path: &Path) -> PathBuf {
@@ -5181,25 +5368,26 @@ fn set_store_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 fn retention_duration(days: u64) -> Result<Duration> {
     let days = i64::try_from(days).context("retention days exceed the supported integer range")?;
-    Duration::try_days(days).context("retention days exceed the supported duration range")
+    let millis = days
+        .checked_mul(86_400_000)
+        .context("retention days exceed the supported duration range")?;
+    Ok(jiff::SignedDuration::from_millis(millis))
 }
 
 pub fn retention_cutoff(now: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(now)
-        .map(|dt| dt.with_timezone(&Utc))
-        .context("invalid retention cutoff timestamp")?;
+    let parsed =
+        crate::timestamp::parse_rfc3339(now).context("invalid retention cutoff timestamp")?;
     let cutoff = parsed
-        .checked_sub_signed(retention_duration(days)?)
+        .checked_sub(retention_duration(days)?)
         .context("retention cutoff timestamp exceeds the supported date range")?;
     Ok(cutoff.nanos_z())
 }
 
 fn retention_expires_at(created_at: &str, days: u64) -> Result<String> {
-    let parsed = chrono::DateTime::parse_from_rfc3339(created_at)
-        .map(|dt| dt.with_timezone(&Utc))
+    let parsed = crate::timestamp::parse_rfc3339(created_at)
         .context("invalid retention expiry timestamp")?;
     let expires_at = parsed
-        .checked_add_signed(retention_duration(days)?)
+        .checked_add(retention_duration(days)?)
         .context("retention expiry timestamp exceeds the supported date range")?;
     Ok(expires_at.nanos_z())
 }
@@ -7449,6 +7637,105 @@ END;
     }
 
     #[test]
+    fn direct_owner_protects_only_its_own_row_during_recovery() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let conn = open_store(&path)?;
+        let now = "2026-04-27T07:00:00Z";
+        let owners = ["direct", "slow"]
+            .map(|id| direct_owner::claim(home.path(), id))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        for (id, status, external) in [
+            ("direct", "running", false),
+            ("slow", "created", false),
+            ("daemon", "running", false),
+            ("external", "running", true),
+            ("done", "completed", false),
+            ("legacy", "created", false),
+        ] {
+            let mut row = session_record(id, "2026-04-27T06:00:00Z");
+            row.status = status.into();
+            row.external = external;
+            row.conversation_id = Some("shared-history".into());
+            insert_session(&conn, &row)?;
+        }
+        let other = open_store(&path)?;
+        assert_eq!(mark_running_sessions_orphaned(&other, now)?, 1);
+        assert_eq!(mark_stale_created_sessions_failed(&other, now, now)?, 1);
+        assert_eq!(mark_running_sessions_orphaned(&other, now)?, 0);
+        assert_eq!(mark_stale_created_sessions_failed(&other, now, now)?, 0);
+        for (id, expected) in [
+            ("direct", "running"),
+            ("slow", "created"),
+            ("daemon", "orphaned"),
+            ("external", "running"),
+            ("done", "completed"),
+            ("legacy", "failed"),
+        ] {
+            assert_eq!(get_session(&conn, id)?.unwrap().status, expected);
+        }
+        // An owner can finish between the snapshot and the guarded write.
+        update_session_status(&conn, "direct", "completed", Some(0), now)?;
+        drop(owners);
+        assert!(!mark_session_orphaned_if_running(&other, "direct", now)?);
+        assert_eq!(mark_stale_created_sessions_failed(&other, now, now)?, 1);
+        assert_eq!(get_session(&conn, "direct")?.unwrap().exit_code, Some(0));
+        // A durable exit arriving after recovery can resolve an orphan once.
+        assert!(update_session_terminal_if_active(
+            &conn,
+            "daemon",
+            "completed",
+            Some(0),
+            now,
+        )?);
+        assert!(!update_session_terminal_if_active(
+            &other,
+            "daemon",
+            "failed",
+            Some(1),
+            now,
+        )?);
+        assert_eq!(mark_running_sessions_orphaned(&other, now)?, 0);
+        assert_eq!(get_session(&conn, "daemon")?.unwrap().status, "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_owner_racing_exit_and_recovery_converge_on_real_exit() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let conn = open_store(&path)?;
+        let other = open_store(&path)?;
+        let now = "2026-04-27T07:00:00Z";
+        let mut row = session_record("racing", now);
+        row.status = "running".into();
+        insert_session(&conn, &row)?;
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let start = &barrier;
+            let recovery = scope.spawn(move || {
+                start.wait();
+                mark_running_sessions_orphaned(&other, now)
+            });
+            barrier.wait();
+            assert!(update_session_terminal_if_active(
+                &conn,
+                "racing",
+                "completed",
+                Some(0),
+                now,
+            )?);
+            assert!(recovery.join().unwrap()? <= 1);
+            Ok(())
+        })?;
+        let resolved = get_session(&conn, "racing")?.unwrap();
+        assert_eq!(resolved.status, "completed");
+        assert_eq!(resolved.exit_code, Some(0));
+        Ok(())
+    }
+
+    #[test]
     fn marks_only_running_sessions_orphaned() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let conn = open_store(&temp_dir.path().join("coven.db"))?;
@@ -8812,10 +9099,9 @@ END;
 
         let payload = "x".repeat(2_048);
         let mut pages_at_steady_state = None;
-        let start =
-            chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")?.with_timezone(&Utc);
+        let start = crate::timestamp::parse_rfc3339("2026-01-01T00:00:00Z")?;
         for day in 0..65 {
-            let created_at = (start + Duration::days(day)).nanos_z();
+            let created_at = (start + jiff::SignedDuration::from_hours(day * 24)).nanos_z();
             let conn = open_store(&path)?;
             insert_event(
                 &conn,
@@ -10606,7 +10892,16 @@ END;
         {
             let conn = open_initialized_store(&path)?;
             conn.execute_batch(
-                "DROP TRIGGER request_adoptions_no_update;
+                "-- This fixture exercises pre-O4 repair. Modern initialization also
+                 -- installs O4, so remove that synthetic layer before preparing
+                 -- the historical schema. An actual O4 store cannot discard or
+                 -- reconstruct retained discovery evidence after such deletion.
+                 DROP TRIGGER o4_adoption_guard;
+                 DROP TRIGGER o4_adoption_index;
+                 DROP TABLE adoption_resolution_entries;
+                 DROP TABLE adoption_exclusions;
+                 DROP TABLE adoption_resolution_authority;
+                 DROP TRIGGER request_adoptions_no_update;
                  DROP TRIGGER request_adoptions_no_delete;
                  DELETE FROM request_adoptions WHERE session_id IN ('bound-2', 'bound-3');",
             )?;

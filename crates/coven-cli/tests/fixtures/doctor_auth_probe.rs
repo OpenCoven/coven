@@ -1,5 +1,3 @@
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::process::{self, Command};
 use std::thread;
 use std::time::Duration;
@@ -103,28 +101,36 @@ fn record_descendant_pid(pid: u32) {
 }
 
 fn record_invocation(invoked_as: &str, args: &[String]) {
-    let log_path = std::env::var_os("COVEN_DOCTOR_PROBE_LOG").expect("probe log path");
-    let mut log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .expect("open probe log");
-    writeln!(
-        log,
-        "{invoked_as}\t{}\t{}",
+    send_record(&format!(
+        "{invoked_as}\t{}\t{}\n",
         process::id(),
         args.join("\u{1f}")
-    )
-    .expect("record probe invocation");
+    ));
 }
 
 fn record_timeout_completion() {
-    let log_path = std::env::var_os("COVEN_DOCTOR_PROBE_LOG").expect("probe log path");
-    let mut log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .expect("open probe log");
-    writeln!(log, "timeout-completed\t{}\t", process::id())
-        .expect("record unexpected timeout completion");
+    send_record(&format!("timeout-completed\t{}\t\n", process::id()));
+}
+
+fn send_record(record: &str) {
+    let path = std::env::var_os("COVEN_DOCTOR_PROBE_LOG").expect("probe log path");
+    #[cfg(unix)]
+    {
+        let socket = std::os::unix::net::UnixDatagram::unbound().expect("create local recorder");
+        let sent = socket
+            .send_to(record.as_bytes(), path)
+            .expect("send probe invocation");
+        assert_eq!(sent, record.len());
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .expect("open probe log")
+            .write_all(record.as_bytes())
+            .expect("record probe invocation");
+    }
 }

@@ -133,21 +133,31 @@ impl Installed {
                 command.arg("lookup").arg("--packet").arg(input.path());
             }
         }
-        let mut child = command
-            .current_dir(home.join("psyche-bridge"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let result = frames(&mut child, home, packet, operation);
-        // Reap on every exit, including malformed frames, timeouts and a revoked
-        // grant. Stderr is discarded and structured refusal never returns stdout.
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-        result
+        command.current_dir(home.join("psyche-bridge"));
+        converse(command, home, packet, operation)
     }
+}
+
+/// Runs one consumer process to its end over its stdin and stdout.
+pub(super) fn converse(
+    mut command: std::process::Command,
+    home: &Path,
+    packet: &Value,
+    operation: HostOperation<'_>,
+) -> Result<Value> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let result = frames(&mut child, home, packet, operation);
+    // Reap on every exit, including malformed frames, timeouts and a revoked
+    // grant. Stderr is discarded and structured refusal never returns stdout.
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    result
 }
 
 #[cfg(unix)]
@@ -266,14 +276,18 @@ fn frames(
         );
         let permit = super::recovery::commit_issuance(conn, home, packet, nonce)?;
         if delivery.lanes.is_some() {
-            let admitted = admit_lanes(child, conn, home, packet, &permit, delivery, &next);
+            let admitted = admit_lanes(
+                child, conn, home, packet, &permit, delivery, &recv, deadline,
+            );
             // Reap a child that was refused or went quiet before reporting anything.
             if admitted.is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
             }
-            admitted?;
-            return finish(child, next()?, &recv, deadline, operation);
+            let (input, report) = admitted?;
+            // The child's stdin stays open until its report, so a stop can reach the last lane.
+            drop(input);
+            return finish(child, report, &recv, deadline, operation);
         }
         return super::recovery::deliver_issued(conn, home, packet, &permit, delivery, || {
             let completed = (|| {
@@ -293,7 +307,10 @@ fn frames(
 
 /// A host that asks per worker gets the host permit, then one decision for each lane in
 /// order. The writer gate covers each pipe write and nothing longer, so an owner stop can
-/// commit while a worker runs and withholds the next lane.
+/// commit while a worker runs and withholds the next lane. While an admitted worker runs,
+/// a committed stop of this exact attempt is written to the child once (#2015). Returns the
+/// still open stdin and the host's report.
+#[allow(clippy::too_many_arguments)]
 fn admit_lanes(
     child: &mut Child,
     conn: &rusqlite::Connection,
@@ -301,8 +318,9 @@ fn admit_lanes(
     packet: &Value,
     permit: &Value,
     delivery: &super::Delivery,
-    next: &dyn Fn() -> Result<Value>,
-) -> Result<()> {
+    recv: &Frames,
+    deadline: Instant,
+) -> Result<(std::process::ChildStdin, Value)> {
     let lanes = delivery
         .lanes
         .as_ref()
@@ -313,12 +331,50 @@ fn admit_lanes(
     })?;
     for _ in super::worker::Role::ORDER {
         // A host that advertised the capability and reports without asking is refused.
-        let frame = next()?;
+        let frame = await_frame(recv, deadline, || {
+            super::worker::stop_running(conn, home, packet, lanes, |stop| {
+                write_frame(&mut input, stop)
+            })
+        })?;
+        // After a stop, the host may answer it in place of the next request. A request
+        // that still arrives is decided as usual, and the committed stop refuses it.
+        if lanes.stopped().is_some() && frame["status"] != "worker_admission_challenge" {
+            return Ok((input, frame));
+        }
         super::worker::admit(conn, home, packet, lanes, &frame, |admission| {
             write_frame(&mut input, admission)
         })?;
     }
-    Ok(())
+    let report = await_frame(recv, deadline, || {
+        super::worker::stop_running(conn, home, packet, lanes, |stop| {
+            write_frame(&mut input, stop)
+        })
+    })?;
+    Ok((input, report))
+}
+
+type Frames = mpsc::Receiver<std::result::Result<Value, &'static str>>;
+
+/// How often a running worker's owner stop is looked for while the host is quiet.
+const STOP_POLL: Duration = Duration::from_millis(25);
+
+/// The host's next frame. Each quiet interval first offers `stop` the chance to write the
+/// running worker's stop.
+fn await_frame(
+    recv: &Frames,
+    deadline: Instant,
+    mut stop: impl FnMut() -> Result<bool>,
+) -> Result<Value> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match recv.recv_timeout(remaining.min(STOP_POLL)) {
+            Ok(frame) => return frame.map_err(anyhow::Error::msg),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {
+                stop()?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -351,21 +407,47 @@ fn write_live_permit(child: &mut Child, permit: &Value) -> Result<()> {
 pub(super) enum LookupFailure {
     NotFound,
     Indeterminate,
+    /// The host terminated a worker on a verified producer stop. The value is the exact
+    /// report, which names the worker. It is never a result.
+    Terminated(Value),
 }
 impl std::fmt::Display for LookupFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotFound => "not_found",
             Self::Indeterminate => "indeterminate",
+            Self::Terminated(_) => "worker_terminated",
         })
     }
 }
 impl std::error::Error for LookupFailure {}
 
+/// Exactly the host's report of a worker it terminated on a verified stop.
+fn terminated(response: &Value) -> bool {
+    let digest = |v: &Value| {
+        v.as_str()
+            .and_then(|v| v.strip_prefix("sha256:"))
+            .is_some_and(|v| {
+                v.len() == 64
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    };
+    response.as_object().is_some_and(|o| o.len() == 4)
+        && response["status"] == "worker_terminated"
+        && response["executionId"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("psyche-execution:") && e.len() <= 128)
+        && response["role"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty() && r.len() <= 64)
+        && digest(&response["assignmentDigest"])
+}
+
 fn finish(
     child: &mut Child,
     response: Value,
-    recv: &mpsc::Receiver<std::result::Result<Value, &'static str>>,
+    recv: &Frames,
     deadline: Instant,
     operation: HostOperation<'_>,
 ) -> Result<Value> {
@@ -414,6 +496,14 @@ fn finish(
         return Err(super::events::host_error(&response));
     }
     if !status.success() {
+        if matches!(
+            operation,
+            HostOperation::Adopt(..) | HostOperation::Lookup | HostOperation::Inspect
+        ) && status.code() == Some(4)
+            && terminated(&response)
+        {
+            return Err(LookupFailure::Terminated(response).into());
+        }
         if matches!(operation, HostOperation::Lookup | HostOperation::Inspect) {
             if status.code() == Some(5) && response == serde_json::json!({"status":"not_found"}) {
                 return Err(LookupFailure::NotFound.into());

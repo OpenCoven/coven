@@ -29,21 +29,25 @@ pub(super) enum Generation {
 pub(super) enum Adjunct {
     /// Owner stop fences for exact sessionless attempts.
     Stop,
+    /// Authenticated host terminations that confirm a stop of a running worker.
+    Termination,
 }
 
 impl Adjunct {
-    const ALL: [Self; 1] = [Self::Stop];
+    const ALL: [Self; 2] = [Self::Stop, Self::Termination];
 
     /// The exact table every object of this adjunct belongs to.
     fn table(self) -> &'static str {
         match self {
             Self::Stop => "automation_psyche_stops_v1",
+            Self::Termination => "automation_psyche_terminations_v1",
         }
     }
 
     fn ddl(self) -> &'static str {
         match self {
             Self::Stop => super::stop::SCHEMA,
+            Self::Termination => super::stop::TERMINATION_SCHEMA,
         }
     }
 }
@@ -94,6 +98,19 @@ fn canonical() -> Result<&'static Canonical> {
     }))
 }
 
+/// Only an exact fingerprint rejection has rollback guidance. I/O and SQLite
+/// errors must retain their own classification.
+#[derive(Debug)]
+pub(crate) struct UnsupportedBridgeSchema;
+
+impl std::fmt::Display for UnsupportedBridgeSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unsupported Psyche bridge schema fingerprint")
+    }
+}
+
+impl std::error::Error for UnsupportedBridgeSchema {}
+
 fn layout(conn: &Connection) -> Result<Layout> {
     let mut actual = forms(conn)?;
     if actual.is_empty() {
@@ -108,7 +125,7 @@ fn layout(conn: &Connection) -> Result<Layout> {
         let own = take(&mut actual, adjunct);
         ensure!(
             own.is_empty() || own == known.adjuncts[index],
-            "unsupported Psyche bridge schema fingerprint"
+            UnsupportedBridgeSchema
         );
         adjuncts[index] = !own.is_empty();
     }
@@ -120,17 +137,17 @@ fn layout(conn: &Connection) -> Result<Layout> {
     } else if &actual == recovery {
         Generation::Recovery
     } else {
-        ensure!(
-            &actual == base,
-            "unsupported Psyche bridge schema fingerprint"
-        );
+        ensure!(&actual == base, UnsupportedBridgeSchema);
         Generation::Base
     };
     // An adjunct is only ever installed after the recovery tables it relies on.
     ensure!(
         generation != Generation::Base || adjuncts == [false; Adjunct::ALL.len()],
-        "unsupported Psyche bridge schema fingerprint"
+        UnsupportedBridgeSchema
     );
+    // A termination only ever confirms a retained stop.
+    let [stop, termination] = adjuncts;
+    ensure!(stop || !termination, UnsupportedBridgeSchema);
     Ok(Layout {
         generation,
         adjuncts,

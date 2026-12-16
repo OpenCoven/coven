@@ -1,7 +1,9 @@
 //! Read-only sources. Documents never enter a chat input, command or model request.
 use crate::{clean, review::Record, Scope};
 use reqwest::{blocking::Client, redirect, Url};
-use scraper::Html;
+mod document;
+pub mod github;
+pub use document::BlockKind;
 use std::{io::Read, sync::mpsc, time::Duration};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -60,6 +62,7 @@ fn address(raw: &str, base: Option<&Url>) -> Result<Url> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
+    pub kind: BlockKind,
     pub text: String,
     pub link: Option<Url>,
 }
@@ -68,6 +71,10 @@ struct Page {
     origin: String,
     local: Option<Record>,
     items: Vec<Item>,
+    readme: Vec<Item>,
+    branch: String,
+    numbered: bool,
+    colors: Vec<Vec<github::Highlight>>,
     shortened: bool,
     index: usize,
 }
@@ -88,65 +95,17 @@ impl Page {
             self.shortened = true;
         }
         self.items.push(Item {
+            kind: BlockKind::Paragraph,
             text: excerpt,
             link,
         });
         true
     }
-    fn parse(url: Url, html: &str) -> Result<Self> {
-        if html.len() as u64 > LIMIT {
-            return Err("Page too large");
-        }
-        let doc = Html::parse_document(html);
-        let mut page = Page {
-            origin: url.to_string(),
-            ..Page::default()
-        };
-        'items: for node in doc.tree.nodes() {
-            let Some(text) = node.value().as_text() else {
-                continue;
-            };
-            let mut link = None;
-            for (depth, parent) in node.ancestors().enumerate() {
-                if depth >= 64 {
-                    page.shortened = true;
-                    continue 'items;
-                }
-                if let Some(el) = parent.value().as_element() {
-                    if el.attr("hidden").is_some()
-                        || matches!(
-                            el.name(),
-                            "script"
-                                | "style"
-                                | "noscript"
-                                | "head"
-                                | "template"
-                                | "iframe"
-                                | "form"
-                                | "svg"
-                                | "object"
-                        )
-                    {
-                        continue 'items;
-                    }
-                    if el.name() == "a" {
-                        link = el
-                            .attr("href")
-                            .and_then(|h| address(h, Some(&url)).ok())
-                            .filter(|u| u != &url);
-                    }
-                }
-            }
-            if !page.add(text, link) {
-                break;
-            }
-        }
-        if page.items.is_empty() {
-            return Err("No readable text");
-        }
-        Ok(page)
-    }
     fn fetch(url: Url) -> Result<Self> {
+        let html = Self::fetch_html(&url)?;
+        Self::parse(url, &html)
+    }
+    fn fetch_html(url: &Url) -> Result<String> {
         let client = Client::builder()
             .https_only(true)
             .no_proxy()
@@ -179,15 +138,18 @@ impl Page {
         {
             return Err(FAILED);
         }
+        Self::read_html(response)
+    }
+    fn read_html(response: impl Read) -> Result<String> {
         let mut bytes = vec![];
         response
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| FAILED)?;
-        Self::parse(
-            url,
-            std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8")?,
-        )
+        if bytes.len() as u64 > LIMIT {
+            return Err("Page too large");
+        }
+        String::from_utf8(bytes).map_err(|_| "Expected UTF-8")
     }
 }
 
@@ -259,14 +221,16 @@ impl Reader {
         }
     }
     pub fn open(&mut self, raw: &str) -> Result<()> {
-        let url = address(raw, None)?;
+        self.load(address(raw, None)?, Page::fetch)
+    }
+    fn load(&mut self, url: Url, fetch: fn(Url) -> Result<Page>) -> Result<()> {
         if self.busy() {
             return Err("Esc cancels current request");
         }
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         std::thread::spawn(move || {
-            let _ = tx.send(Page::fetch(url));
+            let _ = tx.send(fetch(url));
         });
         Ok(())
     }
@@ -407,6 +371,18 @@ mod tests {
     use super::*;
     fn docs() -> Url {
         address("https://docs.rs/item/", None).unwrap()
+    }
+    #[test]
+    fn body_limit_is_enforced_before_parsing_and_despite_missing_length() {
+        let data = vec![b'x'; LIMIT as usize + 8];
+        let mut stream = data.as_slice();
+        assert_eq!(Page::read_html(&mut stream), Err("Page too large"));
+        assert_eq!(stream.len(), 7);
+        assert_eq!(
+            Page::read_html(&data[..LIMIT as usize]).unwrap().len(),
+            LIMIT as usize
+        );
+        assert_eq!(Page::read_html(&[0xff][..]), Err("Expected UTF-8"));
     }
     #[test]
     fn reject_ambient_access_and_path_confusion() {

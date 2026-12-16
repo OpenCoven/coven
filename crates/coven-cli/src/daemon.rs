@@ -1,4 +1,5 @@
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashMap;
 use std::io::Write;
 #[cfg(unix)]
@@ -263,6 +264,7 @@ pub struct LiveSessionRuntime {
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
+    adoption_resolution: Option<crate::adoption_resolution::ResolutionHealth>,
     sessions: Arc<Mutex<HashMap<String, LiveSessionHandle>>>,
     main_session_starts: Mutex<HashMap<String, Arc<crate::main_session_start::StartupMonitor>>>,
     shutting_down: AtomicBool,
@@ -272,7 +274,7 @@ pub struct LiveSessionRuntime {
     liveness: Mutex<HashMap<String, TrackedRegistration>>,
     /// The harness a test's scoped read launches run, in place of the one
     /// `PATH` resolves.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     scoped_harness: Option<PathBuf>,
 }
 
@@ -685,22 +687,27 @@ impl LiveSessionRuntime {
 
     pub fn try_with_coven_home(coven_home: PathBuf) -> Result<Self> {
         let event_writer = crate::event_writer::EventWriter::start(coven_home.clone())?;
+        // The ready event writer retains its initialized connection throughout
+        // service, including WAL reader state. Health uses only this immutable
+        // snapshot; each request still checks durable continuity itself.
+        let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
+            adoption_resolution,
             sessions: Arc::default(),
             main_session_starts: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             launch_gate: Arc::default(),
             liveness: Mutex::default(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             scoped_harness: None,
         })
     }
 
     /// Runs scoped read launches with `harness`, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn with_scoped_harness(mut self, harness: PathBuf) -> Self {
         self.scoped_harness = Some(harness);
         self
@@ -733,6 +740,7 @@ impl LiveSessionRuntime {
                     .find(|candidate| crate::install_conflict::is_runnable(candidate))
             })
             .with_context(|| format!("`{}` is not on PATH", program.display()))
+            .context(crate::automations::missions::MissingHarness)
     }
 
     /// Admits a scoped read launch for `projection` through
@@ -778,7 +786,7 @@ impl LiveSessionRuntime {
             owner_home: owner_home.as_deref(),
             deadline: run_deadline(&conn, projection.attempt_id.as_str()),
         };
-        crate::automations::trusted_launch::prepare(&conn, &scoped, chrono::Utc::now())
+        crate::automations::trusted_launch::prepare(&conn, &scoped, UtcTime::now())
             .map_err(|refusal| refused(refusal.code(), refusal.to_string()))
     }
 
@@ -1140,10 +1148,8 @@ fn run_deadline(conn: &rusqlite::Connection, attempt_id: &str) -> Option<Instant
         .ok()
         .flatten()
         .flatten()?;
-    let timeout_at = chrono::DateTime::parse_from_rfc3339(&timeout_at).ok()?;
-    let remaining = (timeout_at.with_timezone(&chrono::Utc) - chrono::Utc::now())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
+    let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at).ok()?;
+    let remaining = Duration::try_from(timeout_at - UtcTime::now()).unwrap_or(Duration::ZERO);
     Some(Instant::now() + remaining)
 }
 
@@ -1312,7 +1318,7 @@ impl SessionRuntime for LiveSessionRuntime {
                 coven_home, envelope, &program,
             )
             .map(|_| ())
-            .map_err(|error| anyhow::anyhow!("{error}"));
+            .map_err(anyhow::Error::new);
         }
         let _ = harness;
         anyhow::ensure!(
@@ -1518,6 +1524,10 @@ impl SessionRuntime for LiveSessionRuntime {
         self.event_writer
             .as_ref()
             .map(crate::event_writer::EventWriter::health)
+    }
+
+    fn adoption_resolution_health(&self) -> Option<crate::adoption_resolution::ResolutionHealth> {
+        self.adoption_resolution.clone()
     }
 }
 
@@ -2151,6 +2161,10 @@ impl LiveSessionRuntime {
                 input
                     .write_all(data.as_bytes())
                     .context("failed to write input to live session")?;
+                #[cfg(all(test, unix))]
+                crate::adoption_resolution::faults::pause(
+                    crate::adoption_resolution::faults::FaultBoundary::DuringInputDelivery,
+                );
                 input
                     .flush()
                     .context("failed to flush live session input")?;
@@ -2360,7 +2374,7 @@ fn output_observer_with_cleanup(
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if *closed {
                 eprintln!(
-                    "coven daemon: discarded output observed after exit barrier for session `{output_session_id}`"
+                    "coven daemon: discarded output observed after exit barrier for a session"
                 );
                 return;
             }
@@ -2368,10 +2382,10 @@ fn output_observer_with_cleanup(
                 match writer.record_output(&output_session_id, text) {
                     Ok(true) => {}
                     Ok(false) => eprintln!(
-                        "coven daemon: event writer is pressured; raw output for session `{output_session_id}` was rejected"
+                        "coven daemon: event writer is pressured; raw output was rejected"
                     ),
                     Err(error) => eprintln!(
-                        "coven daemon: event writer failed while recording output for session `{output_session_id}`: {error:#}"
+                        "coven daemon: event writer failed while recording output: {error:#}"
                     ),
                 }
             }
@@ -2395,9 +2409,7 @@ fn output_observer_with_cleanup(
             }
             if let Some(writer) = exit_writer.as_ref() {
                 if let Err(error) = writer.record_exit(&exit_session_id, result) {
-                    eprintln!(
-                        "coven daemon: failed to persist exit for session `{exit_session_id}`: {error:#}"
-                    );
+                    eprintln!("coven daemon: failed to persist exit: {error:#}");
                 }
             }
             drop(closed);
@@ -2492,9 +2504,10 @@ fn ensure_socket_path_fits(coven_home: &Path) -> Result<()> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonIpcPlatform {
+    // Each variant is constructed only under its own cfg and in tests; the
+    // enum keeps the pipe-vs-socket rule exercised on every platform.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Unix,
-    // Constructed only under cfg(windows) and in tests; the enum keeps the
-    // pipe-vs-socket rule exercised on every platform.
     #[cfg_attr(not(windows), allow(dead_code))]
     Windows,
 }
@@ -2836,7 +2849,7 @@ pub fn background_server_spec(
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 pub fn start_background_server(
     coven_home: &Path,
     current_exe: &Path,
@@ -3341,29 +3354,30 @@ fn recover_orphaned_afs_mounts(coven_home: &Path) {
 /// TTL before a `created` row with no live owner is declared dead (#342).
 /// Generous on purpose: `coven run` writes the store directly, so a launch
 /// can be legitimately mid-registration while the daemon boots or serves —
-/// a blanket sweep would clobber it, an age check cannot.
+/// so the sweep checks direct ownership in addition to age.
 pub const STALE_CREATED_TTL_SECS: i64 = 600;
 
 /// Companion to [`recover_orphaned_sessions`] for the other unowned state:
 /// rows a dead `coven run` left in `created` (registered, never launched —
 /// fork exhaustion, missing adapter, crash). Nothing owns such a row, so no
-/// exit path will ever fail it; only age proves it dead.
+/// exit path will ever fail it. A live direct owner still wins after the TTL.
 pub fn recover_stale_created_sessions(coven_home: &Path, updated_at: &str) -> Result<usize> {
     let conn = crate::store::open_store(&coven_home.join("coven.sqlite3"))?;
-    let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(STALE_CREATED_TTL_SECS)).nanos_z();
+    let cutoff =
+        (UtcTime::now() - jiff::SignedDuration::from_secs(STALE_CREATED_TTL_SECS)).nanos_z();
     crate::store::mark_stale_created_sessions_failed(&conn, &cutoff, updated_at)
 }
 
 pub fn write_status(coven_home: &Path, status: &DaemonStatus) -> Result<()> {
     #[cfg(windows)]
     {
-        return write_windows_status(
+        write_windows_status(
             coven_home,
             status,
             std::env::var_os("COVEN_WINDOWS_STATUS_STAGING_DIR"),
             std::env::var_os("COVEN_WINDOWS_STATUS_STAGING_SUPERVISOR_SID"),
             std::env::var_os("OPENCOVEN_WINDOWS_BOOTSTRAP_ROOT"),
-        );
+        )
     }
     #[cfg(not(windows))]
     {
@@ -3555,7 +3569,7 @@ fn validate_windows_external_status_configuration(
     configured_supervisor_sid: Option<std::ffi::OsString>,
     configured_bootstrap_root: Option<std::ffi::OsString>,
 ) -> Result<()> {
-    ensure_same_windows_status_volume(coven_home, &staging_directory)?;
+    ensure_same_windows_status_volume(coven_home, staging_directory)?;
     let supervisor_sid = configured_supervisor_sid
         .filter(|value| !value.is_empty())
         .context("COVEN_WINDOWS_STATUS_STAGING_SUPERVISOR_SID is required with external staging")?;
@@ -3577,7 +3591,7 @@ fn validate_windows_external_status_configuration(
         }
     }
     validate_windows_supervised_status_directory(coven_home, &supervisor_sid, false, false)?;
-    validate_windows_supervised_status_directory(&staging_directory, &supervisor_sid, true, true)?;
+    validate_windows_supervised_status_directory(staging_directory, &supervisor_sid, true, true)?;
     Ok(())
 }
 
@@ -3770,7 +3784,7 @@ pub fn read_status(coven_home: &Path) -> Result<Option<DaemonStatus>> {
             return Ok(None);
         };
         let status = parse_daemon_status(&json)?;
-        return Ok(Some(status));
+        Ok(Some(status))
     }
 
     #[cfg(not(windows))]
@@ -4125,6 +4139,52 @@ impl SystemDaemonStartController {
             Err(error) => format!("child=observation-error kind={:?}", error.kind()),
         }
     }
+
+    /// The startup health wait that `wait_for_running_daemon` enriches with
+    /// startup-failure diagnostics.
+    fn await_running_daemon(
+        &self,
+        coven_home: &Path,
+        status: &DaemonStatus,
+        deadline: LifecycleDeadline,
+    ) -> Result<Option<DaemonStatus>> {
+        #[cfg(unix)]
+        {
+            if !unix_status_matches_selected_home(coven_home, status) {
+                return Ok(None);
+            }
+            loop {
+                let remaining = deadline.remaining("waiting for Coven daemon startup health")?;
+                if let Some(live) = unix_authenticated_daemon_status(coven_home, status, remaining)?
+                {
+                    return Ok(Some(live));
+                }
+                let remaining = deadline.remaining("waiting for Coven daemon startup health")?;
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = coven_home;
+            wait_for_windows_running_daemon_with_identity_probe_until(
+                status,
+                deadline,
+                |pipe_name, deadline| {
+                    Ok(daemon_status_from_windows_pipe_until(pipe_name, deadline)?
+                        .and_then(|live| resolved_windows_daemon_status(status, &live)))
+                },
+            )
+            .map(Some)
+            .with_context(|| self.child_observation())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = coven_home;
+            let _ = status;
+            let _ = deadline;
+            Ok(Some(status.clone()))
+        }
+    }
 }
 
 impl DaemonStartController for SystemDaemonStartController {
@@ -4163,47 +4223,7 @@ impl DaemonStartController for SystemDaemonStartController {
         deadline: LifecycleDeadline,
     ) -> Result<Option<DaemonStatus>> {
         let diagnostics = startup_failure::Observer::start(coven_home, status, deadline);
-        let result = (|| {
-            #[cfg(unix)]
-            {
-                if !unix_status_matches_selected_home(coven_home, status) {
-                    return Ok(None);
-                }
-                loop {
-                    let remaining =
-                        deadline.remaining("waiting for Coven daemon startup health")?;
-                    if let Some(live) =
-                        unix_authenticated_daemon_status(coven_home, status, remaining)?
-                    {
-                        return Ok(Some(live));
-                    }
-                    let remaining =
-                        deadline.remaining("waiting for Coven daemon startup health")?;
-                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
-                }
-            }
-            #[cfg(windows)]
-            {
-                let _ = coven_home;
-                wait_for_windows_running_daemon_with_identity_probe_until(
-                    status,
-                    deadline,
-                    |pipe_name, deadline| {
-                        Ok(daemon_status_from_windows_pipe_until(pipe_name, deadline)?
-                            .and_then(|live| resolved_windows_daemon_status(status, &live)))
-                    },
-                )
-                .map(Some)
-                .with_context(|| self.child_observation())
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                let _ = coven_home;
-                let _ = status;
-                let _ = deadline;
-                Ok(Some(status.clone()))
-            }
-        })();
+        let result = self.await_running_daemon(coven_home, status, deadline);
         diagnostics.enrich(result, deadline)
     }
 }
@@ -6461,6 +6481,26 @@ fn close_startup_store(
     Ok(())
 }
 
+/// Wake on a queued connection without losing the bounded termination check
+/// when a signal reaches another thread. Keep accept nonblocking because
+/// readiness can go stale. A polling failure falls back to the old backoff.
+#[cfg(unix)]
+fn wait_for_api_connection(listener: &impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+    let timeout = Timespec::try_from(INTERVAL).expect("25 ms fits in a timespec");
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => false,
+        Ok(_) if fds[0].revents().contains(PollFlags::IN) => true,
+        _ => {
+            std::thread::sleep(INTERVAL);
+            false
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn serve_forever(
     coven_home: &Path,
@@ -6485,7 +6525,6 @@ pub fn serve_forever(
     // Synthetic fixture builds only: observe store syncs before the first open.
     #[cfg(feature = "threads-test-clock")]
     crate::ward_power_loss_fixture::activate_for_daemon(coven_home)?;
-    let mut startup_store = initialize_daemon_store(coven_home)?;
     let status = DaemonStatus {
         pid: std::process::id(),
         started_at: started_at.clone(),
@@ -6498,6 +6537,8 @@ pub fn serve_forever(
             .to_owned(),
         process_creation_time: None,
     };
+    let mut startup_store = initialize_daemon_store(coven_home)
+        .inspect_err(|error| startup_failure::record_store_failure(coven_home, &status, error))?;
     let socket_path = daemon_socket_path(coven_home);
     let status_path = daemon_status_path(coven_home);
     // Install the shutdown hooks before anything else that can fail: a panic
@@ -6552,6 +6593,7 @@ pub fn serve_forever(
     startup.append(coven_home, StartupCheckpoint::StaleCreatedSessionsEnd);
     recover_orphaned_afs_mounts(coven_home);
     startup.append(coven_home, StartupCheckpoint::AfsRecoveryEnd);
+    let _ = crate::coven_calls::reconcile_copy_at_start(coven_home);
     recover_stale_scoped_read_channels(coven_home);
     recover_stale_scoped_launch_folders(coven_home);
     let runtime = Arc::new(LiveSessionRuntime::try_with_coven_home(
@@ -6620,7 +6662,7 @@ pub fn serve_forever(
                         let stream = match tcp_listener.accept() {
                             Ok((stream, _)) => stream,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                wait_for_api_connection(&tcp_listener);
                                 continue;
                             }
                             Err(error) => {
@@ -6727,7 +6769,7 @@ pub fn serve_forever(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                wait_for_api_connection(&unix_listener);
                 continue;
             }
             Err(error) => {
@@ -6883,7 +6925,12 @@ fn cancel_active_tcp_connection(active: &Mutex<std::collections::HashMap<u64, Tc
 #[derive(Clone, Copy)]
 enum HostGuard<'a> {
     Disabled,
-    Loopback { allowed_hosts: &'a [String] },
+    // Outside tests only the unix TCP transport constructs this; other
+    // targets still match on it so the dispatch rules stay shared.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Loopback {
+        allowed_hosts: &'a [String],
+    },
 }
 
 /// Proof that a request was accepted on the daemon's owner-gated local IPC
@@ -6932,6 +6979,9 @@ mod owner_ipc_proof_tests {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LifecycleControl {
+    // Outside tests only the unix TCP transport constructs this; other
+    // targets still match on it so the dispatch rules stay shared.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Disabled,
     OwnerLocal,
 }
@@ -7051,7 +7101,7 @@ where
                 Ok(body) => crate::session_policy::restricted_response(
                     body.as_deref().map(str::as_bytes),
                     authority,
-                    chrono::Utc::now().timestamp_millis(),
+                    UtcTime::now().timestamp_millis(),
                 )?,
                 Err(error) if error.downcast_ref::<std::string::FromUtf8Error>().is_some() => {
                     crate::session_policy::invalid_request(
@@ -7063,6 +7113,18 @@ where
         };
         write_api_response(&mut write, &response)?;
         return Ok(HttpStreamOutcome::Complete);
+    }
+    if crate::dispatch::is_route(method, path) {
+        // Refuse a dispatch the transport cannot carry before reading its
+        // body, as for a restricted session.
+        let authority = match guard {
+            HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
+            HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
+        };
+        if let Some(response) = crate::dispatch::preflight(authority, headers.content_length)? {
+            write_api_response(&mut write, &response)?;
+            return Ok(HttpStreamOutcome::Complete);
+        }
     }
     if let Some(max) = max_body_bytes {
         if headers.content_length > max {
@@ -7831,7 +7893,8 @@ fn serve_forever_with_lifetime_job_installer(
     // Claim the pipe before mutating shared daemon/session state. A duplicate
     // daemon must fail at bind without replacing the incumbent's daemon.json
     // or marking sessions owned by that live daemon orphaned.
-    let mut startup_store = initialize_daemon_store(coven_home)?;
+    let mut startup_store = initialize_daemon_store(coven_home)
+        .inspect_err(|error| startup_failure::record_store_failure(coven_home, &status, error))?;
     write_startup_status(coven_home, &status)?;
     // Match the Unix runtime interval; status publication is not readiness.
     let mut startup = StartupCheckpointObserver::new(Instant::now());
@@ -7842,6 +7905,7 @@ fn serve_forever_with_lifetime_job_installer(
     startup.append(coven_home, StartupCheckpoint::StaleCreatedSessionsEnd);
     recover_orphaned_afs_mounts(coven_home);
     startup.append(coven_home, StartupCheckpoint::AfsRecoveryEnd);
+    let _ = crate::coven_calls::reconcile_copy_at_start(coven_home);
 
     let runtime = Arc::new(LiveSessionRuntime::try_with_coven_home(
         coven_home.to_path_buf(),
@@ -9144,6 +9208,28 @@ mod tests {
         assert_eq!(status["hubId"], hub_id);
         assert_eq!(status["nodesTotal"], 0);
         assert_eq!(status["nodesAvailable"], 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_listener_wait_observes_pending_connections_without_consuming_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wait.sock");
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        assert!(!wait_for_api_connection(&listener));
+        let _client = UnixStream::connect(&path)?;
+        assert!(wait_for_api_connection(&listener));
+        listener.accept()?;
+        assert!(!wait_for_api_connection(&listener));
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+        tcp.set_nonblocking(true)?;
+        let _peer = std::net::TcpStream::connect(tcp.local_addr()?)?;
+        assert!(wait_for_api_connection(&tcp));
+        tcp.accept()?;
+        assert!(!wait_for_api_connection(&tcp));
         Ok(())
     }
 
@@ -10672,7 +10758,7 @@ mod tests {
                     "created",
                     "running",
                     None,
-                    &chrono::Utc::now().rfc3339_offset(),
+                    &UtcTime::now().rfc3339_offset(),
                 )?;
                 anyhow::ensure!(changed, "created row did not publish running");
                 let _ = published_tx.send(());
@@ -13359,12 +13445,61 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_http_is_refused_over_tcp_before_its_body_is_read() {
+        for path in [
+            "/api/v1/dispatched-sessions",
+            "/dispatched-sessions",
+            "/api/v1/dispatched-sessions?source=cave",
+        ] {
+            // The declared body never arrives: an answer proves it was not
+            // awaited. Over owner-local IPC only an oversize length is
+            // refused this early.
+            for (guard, length, status, code) in [
+                (
+                    HostGuard::Loopback { allowed_hosts: &[] },
+                    512,
+                    "HTTP/1.1 403 Forbidden",
+                    "forbidden",
+                ),
+                (
+                    HostGuard::Disabled,
+                    1_048_577,
+                    "HTTP/1.1 400 Bad Request",
+                    "invalid_request",
+                ),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().join("must-not-exist");
+                let request = format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\n\r\n"
+                );
+                let mut output = Vec::new();
+                handle_http_stream(
+                    std::io::Cursor::new(request),
+                    &mut output,
+                    &home,
+                    None,
+                    &PolicyUntouchedRuntime,
+                    Some(MAX_SOCKET_BODY_BYTES),
+                    guard,
+                )
+                .unwrap();
+                assert!(!home.exists(), "refused dispatch created store/home");
+                let output = String::from_utf8(output).unwrap();
+                assert!(output.starts_with(status), "{output}");
+                let payload: serde_json::Value =
+                    serde_json::from_str(output.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(payload["error"]["code"], code);
+            }
+        }
+    }
+
+    #[test]
     fn session_policy_http_preserves_exact_refusal_digest_and_inert_discovery() -> Result<()> {
         let mut value: serde_json::Value = serde_json::from_str(include_str!(
             "../../../spec/coven-session-policy/v1/fixtures/request.json"
         ))?;
-        value["expiresAtUnixMs"] =
-            serde_json::json!(chrono::Utc::now().timestamp_millis() + 300_000);
+        value["expiresAtUnixMs"] = serde_json::json!(UtcTime::now().timestamp_millis() + 300_000);
         value["launch"]["title"] = serde_json::json!("caf\u{e9}");
         let compact = value.to_string();
         let padded = format!(" \n{compact}\n ");

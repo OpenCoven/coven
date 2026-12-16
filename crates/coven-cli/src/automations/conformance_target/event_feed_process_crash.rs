@@ -7,10 +7,10 @@
 //! last page it received and must see every committed event exactly once, in
 //! order, and no event the killed transaction wrote. Every launch goes through
 //! a no-op runtime; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -231,10 +231,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. A claim boundary is installed once
@@ -295,7 +293,7 @@ impl Delivered {
 /// Runs the scheduler's fenced tick; it must plan and claim one slot.
 fn tick(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     leadership: &SchedulerLeadership,
 ) -> Result<(), &'static str> {
     let tick =

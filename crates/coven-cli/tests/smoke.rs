@@ -699,7 +699,20 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
     assert_eq!(reference["author"]["familiarId"], "nova");
     assert_eq!(reference["author"]["harness"], "claude");
 
-    // The daemon restarts. Nothing a client holds survives but the reference.
+    assert_eq!(
+        reference["author"]["bindingDigest"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(minted["reply"]["eventId"], reply);
+    assert_eq!(reference["request"], minted["request"]);
+    let resolve = json!({ "reference": reference });
+    let before = {
+        let mut reader = DaemonClient::new(DaemonEndpoint::discover(&home)?);
+        reader.resolve_reply_attribution(&resolve)?
+    };
+    assert!(before.verified && before.can_continue, "{before:?}");
+
+    // Recreate the reader from the citation alone after the restart.
     assert_success(
         "attribution daemon restart",
         &run_coven(&coven, &home, &path, &["daemon", "restart"])?,
@@ -716,6 +729,7 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
         .iter()
         .any(|contract| contract == REPLY_ATTRIBUTION_CONTRACT));
     let shown = second_client.resolve_reply_attribution(&json!({ "reference": reference }))?;
+    assert_eq!(shown, before);
     assert!(shown.verified, "{shown:?}");
     assert_eq!(shown.label, PresentationLabel::DirectQuotation);
     assert_eq!(shown.speaker.as_deref(), Some("nova"));
@@ -806,6 +820,56 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
             .is_some_and(|text| text.contains("the tide turns at nine")),
         "{original}"
     );
+
+    assert_eq!(original["reply"], minted["reply"]);
+    for field in ["request", "author", "conversationId", "sessionId"] {
+        assert_eq!(original[field], reference[field], "{field}");
+    }
+
+    // Race two distinct turns against the live, streaming fixture. Both
+    // must reach this session once, regardless of lock acquisition order.
+    let barrier = std::sync::Barrier::new(2);
+    let prompts = ["first concurrent turn", "second concurrent turn"];
+    let send = |prompt: &str| {
+        barrier.wait();
+        json_request(
+            &home,
+            "POST",
+            "/api/v1/attribution/continue",
+            Some(&json!({"reference": reference, "prompt": prompt})),
+        )
+    };
+    let responses = std::thread::scope(|scope| {
+        let other = scope.spawn(|| send(prompts[1]));
+        [send(prompts[0]), other.join().expect("continuation worker")]
+    });
+    for response in responses {
+        let (status, turn) = response?;
+        assert_eq!(status, 202, "{turn}");
+        assert_eq!(turn["session"]["id"], second_session);
+        assert_eq!(turn["conversationId"], NATIVE);
+        assert_eq!(turn["author"], reference["author"]);
+    }
+    let (status, events) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/events?sessionId={second_session}"),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    let rows = events
+        .get("events")
+        .unwrap_or(&events)
+        .as_array()
+        .context("event list")?;
+    let mut inputs = Vec::new();
+    for row in rows.iter().filter(|row| row["kind"] == "input") {
+        let payload: Value =
+            serde_json::from_str(row["payload_json"].as_str().context("input payload")?)?;
+        inputs.push(payload["data"].as_str().context("input data")?.to_owned());
+    }
+    inputs.sort();
+    assert_eq!(inputs, prompts);
 
     assert_success(
         "attribution daemon stop",
@@ -1310,6 +1374,58 @@ fn daemon_restart_uses_only_platform_safe_base_fallback() -> anyhow::Result<()> 
 }
 
 #[test]
+fn parallel_sessions_have_independent_live_descendants() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let project_root = temp_dir.path().join("project");
+    let fake_bin = temp_dir.path().join("bin");
+
+    fs::create_dir_all(&project_root)?;
+    fs::create_dir_all(&fake_bin)?;
+    write_shutdown_fake_codex(&fake_bin, Path::new("descendant.pid"))?;
+    let path = prepend_path(&fake_bin);
+    let coven = coven_bin();
+    let _daemon_guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: coven_home.clone(),
+        path: path.clone(),
+    };
+
+    let start = run_coven(&coven, &coven_home, &path, &["daemon", "start"])?;
+    assert_success("daemon start for shutdown containment", &start);
+    wait_for_daemon_health(&coven_home)?;
+    let launch = |name: &str| -> anyhow::Result<u32> {
+        let root = project_root.join(name);
+        fs::create_dir_all(&root)?;
+        let body = json!({
+            "projectRoot": root,
+            "harness": "codex",
+            "launchMode": "nonInteractive",
+            "prompt": "hold for daemon shutdown",
+            "title": name,
+        })
+        .to_string();
+        let (status, response) = unix_http_request(&coven_home, "POST", "/sessions", Some(&body))?;
+        assert_eq!(status, 201, "unexpected launch response: {response}");
+        wait_for_shutdown_descendant_pid(&root.join("descendant.pid"))
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| launch("first"));
+        let second = launch("second");
+        (first.join().unwrap(), second)
+    });
+    let (first, second) = (first?, second?);
+    assert_ne!(first, second);
+    assert!(pid_is_alive(first) && pid_is_alive(second));
+    let stop = run_coven(&coven, &coven_home, &path, &["daemon", "stop"])?;
+    assert_success("daemon stop with two live sessions", &stop);
+    wait_until("both session descendants terminated", || {
+        Ok(!pid_is_alive(first) && !pid_is_alive(second))
+    })?;
+    Ok(())
+}
+
+#[test]
 fn daemon_stop_terminates_live_piped_session_descendants() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");
@@ -1360,6 +1476,125 @@ fn daemon_stop_terminates_live_piped_session_descendants() -> anyhow::Result<()>
         !coven_home.join("daemon.json").exists(),
         "graceful shutdown should remove its status file"
     );
+    Ok(())
+}
+
+/// #1914: a call the daemon records is closed by the daemon. The session's
+/// exit gives `completed`, when it ended and its final assistant text; a kill
+/// gives `cancelled`. Both are in the ledger file itself, not derived on read.
+#[test]
+fn daemon_launched_coven_call_closes_on_exit_and_on_kill() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let project_root = temp_dir.path().join("project");
+    let fake_bin = temp_dir.path().join("bin");
+    let hold = temp_dir.path().join("hold");
+    fs::create_dir_all(&coven_home)?;
+    fs::create_dir_all(&project_root)?;
+    fs::create_dir_all(&fake_bin)?;
+    fs::write(
+        coven_home.join("familiars.toml"),
+        "[[familiar]]\nid = \"cody\"\ndisplay_name = \"Cody\"\nrole = \"Code\"\ndescription = \"Builds.\"\n\n\
+         [[familiar]]\nid = \"sage\"\ndisplay_name = \"Sage\"\nrole = \"Research\"\ndescription = \"Reads.\"\n",
+    )?;
+    // Replies and exits, or holds until killed once the `hold` file exists.
+    let codex = fake_bin.join("codex");
+    fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\ncat >/dev/null || exit 1\nif [ -e '{}' ]; then\n  printf 'holding\\n'\n  exec sleep 300\nfi\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"Research is done.\"}}]}}}}'\n",
+            hold.display()
+        ),
+    )?;
+    let mut permissions = fs::metadata(&codex)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&codex, permissions)?;
+    let path = prepend_path(&fake_bin);
+    let coven = coven_bin();
+    let _daemon_guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: coven_home.clone(),
+        path: path.clone(),
+    };
+    let start = run_coven(&coven, &coven_home, &path, &["daemon", "start"])?;
+    assert_success("daemon start for coven calls", &start);
+    wait_for_daemon_health(&coven_home)?;
+
+    let launch = |prompt: &str| -> anyhow::Result<String> {
+        let body = json!({
+            "projectRoot": project_root,
+            "harness": "codex",
+            "launchMode": "nonInteractive",
+            "prompt": prompt,
+            "title": "Delegated work",
+            "familiarId": "sage",
+            "callerFamiliarId": "cody",
+        })
+        .to_string();
+        let (status, response) = unix_http_request(&coven_home, "POST", "/sessions", Some(&body))?;
+        anyhow::ensure!(status == 201, "unexpected launch response: {response}");
+        let session: serde_json::Value = serde_json::from_str(&response)?;
+        Ok(session["id"].as_str().context("session id")?.to_string())
+    };
+    // The record as the ledger file holds it, so a status the API derived
+    // from the session on read cannot pass for a closed call.
+    let stored_call = |session_id: &str| -> anyhow::Result<serde_json::Value> {
+        let ledger: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+            coven_home.join("cave-coven-calls.json"),
+        )?)?;
+        ledger["calls"]
+            .as_array()
+            .context("calls array")?
+            .iter()
+            .find(|call| call["sessionId"] == session_id)
+            .cloned()
+            .context("the launch recorded a call")
+    };
+
+    let finished = launch("summarize the notes")?;
+    wait_until("the exited session's call to close", || {
+        Ok(stored_call(&finished)?["status"] != "running")
+    })?;
+    let call = stored_call(&finished)?;
+    assert_eq!(call["status"], "completed", "{call}");
+    assert_eq!(call["callerFamiliarId"], "cody", "{call}");
+    assert_eq!(call["calleeFamiliarId"], "sage", "{call}");
+    assert_eq!(call["artifact"], "Research is done.", "{call}");
+    let (status, session) =
+        unix_http_request(&coven_home, "GET", &format!("/sessions/{finished}"), None)?;
+    assert_eq!(status, 200, "{session}");
+    let session: serde_json::Value = serde_json::from_str(&session)?;
+    assert_eq!(
+        call["endedAt"], session["updated_at"],
+        "the call ends when its session did: {call} {session}"
+    );
+
+    fs::write(&hold, "")?;
+    let held = launch("hold until told to stop")?;
+    assert_eq!(stored_call(&held)?["status"], "running");
+    let (status, response) =
+        unix_http_request(&coven_home, "POST", &format!("/sessions/{held}/kill"), None)?;
+    assert_eq!(status, 202, "unexpected kill response: {response}");
+    let call = stored_call(&held)?;
+    assert_eq!(call["status"], "cancelled", "{call}");
+    assert!(call["endedAt"].is_string(), "{call}");
+
+    // A reader sees the same two outcomes, and the filter finds each call.
+    for (session_id, expected) in [(&finished, "completed"), (&held, "cancelled")] {
+        let (status, body) = unix_http_request(
+            &coven_home,
+            "GET",
+            &format!("/api/v1/coven-calls?sessionId={session_id}"),
+            None,
+        )?;
+        assert_eq!(status, 200, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body)?;
+        let calls = body["calls"].as_array().context("calls array")?;
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0]["status"], expected, "{body}");
+        assert!(calls[0].get("statusSource").is_none(), "{body}");
+    }
     Ok(())
 }
 
@@ -4050,4 +4285,54 @@ fn unix_http_request_with_read_timeout(
         .map(|(_, body)| body.to_string())
         .unwrap_or_default();
     Ok((status, body))
+}
+#[test]
+fn reply_attribution_conformance_native_retention_requires_per_run_opt_in() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, "unused")?;
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fixture 1.0.0'; exit 0; fi
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"draft-only"}]}}'
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}],"metadata":"private-only"}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final answer"}'
+"#,
+    )?;
+    let coven = coven_bin();
+    for retain in [false, true, false] {
+        let mut args = vec!["run", "claude", "--stream-json", "--familiar", "nova"];
+        if retain {
+            args.push("--retain-final-reply");
+        }
+        args.extend(["--", "request-only"]);
+        let output = run_coven_in(&coven, &home, &path, &root.join("project"), &[], &args)?;
+        assert_success("stream", &output);
+        assert_stdout_contains("stream", &output, "draft-only");
+        let init: Value = serde_json::from_str(
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .next()
+                .context("init")?,
+        )?;
+        let id = init["session_id"].as_str().context("session id")?;
+        let list = run_coven(&coven, &home, &path, &["sessions", "events", id, "--json"])?;
+        assert_success("events", &list);
+        let result = parse_stdout_json("events", &list)?;
+        let rows = result["events"].as_array().context("events")?;
+        assert_eq!(rows.len(), if retain { 2 } else { 1 });
+        assert_eq!(rows.last().unwrap()["kind"], "exit");
+        if retain {
+            assert_eq!(rows[0]["kind"], "output");
+            let payload: Value =
+                serde_json::from_str(rows[0]["payload_json"].as_str().context("payload")?)?;
+            let frame: Value = serde_json::from_str(payload["data"].as_str().context("frame")?)?;
+            assert_eq!(
+                frame,
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}]}})
+            );
+        }
+    }
+    Ok(())
 }

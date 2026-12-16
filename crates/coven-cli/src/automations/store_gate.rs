@@ -29,11 +29,11 @@
 //! rows (#1606).
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 
@@ -152,7 +152,7 @@ pub(crate) struct Withdrawal {
 pub(crate) fn authorized(
     conn: &Connection,
     held: &Held,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<(), Withdrawal>> {
     let withdrawn = |code, why| Ok(Err(Withdrawal { code, why }));
 
@@ -196,7 +196,7 @@ pub(super) fn authorized_live_attempt(
     conn: &Connection,
     held: &Held,
     timeout_at: Option<String>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<(), Withdrawal>> {
     let withdrawn = |code, why| Ok(Err(Withdrawal { code, why }));
     // 2. The binding.
@@ -305,7 +305,7 @@ pub(super) fn authorized_live_attempt(
 
     // 7. The run's time.
     if let Some(timeout_at) = timeout_at {
-        let timeout_at = DateTime::parse_from_rfc3339(&timeout_at)
+        let timeout_at = crate::timestamp::parse_rfc3339(&timeout_at)
             .context("the run's timeout_at is a timestamp")?;
         if now >= timeout_at {
             return withdrawn(AuthorityProfileErrorCode::Stale, "the run's time is up");
@@ -501,16 +501,16 @@ impl StoreGate {
 #[derive(Default)]
 struct Clock {
     #[cfg(test)]
-    replaced: Option<Box<dyn Fn() -> DateTime<Utc> + Send>>,
+    replaced: Option<Box<dyn Fn() -> UtcTime + Send>>,
 }
 
 impl Clock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> UtcTime {
         #[cfg(test)]
         if let Some(now) = &self.replaced {
             return now();
         }
-        Utc::now()
+        UtcTime::now()
     }
 }
 

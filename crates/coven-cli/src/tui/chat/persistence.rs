@@ -17,9 +17,10 @@ const DIR_NAME: &str = "chat-conversations";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StoredConversations {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) origins: Vec<Origin>,
     /// Display copy of the project root that produced this file's key.
-    /// Stored for human inspection / collision debugging — not used to look
-    /// the file back up.
+    /// Check this before trusting any stored thread bindings.
     #[serde(default)]
     pub(super) project_root: String,
     /// Harness id → conversation id (e.g. `"claude" → "<uuid>"`).
@@ -52,23 +53,48 @@ fn temporary_conversations_file(coven_home: &Path, project_root: &Path) -> PathB
 /// set on any error (missing file, corrupt JSON, permissions). Conversation
 /// state is best-effort — a failure to read must not block the chat from
 /// coming up.
+#[cfg(test)]
 pub(super) fn load_for_project(coven_home: &Path, project_root: &Path) -> HashMap<String, String> {
+    load_state(coven_home, project_root).conversations
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Origin {
+    pub(super) session: String,
+    pub(super) harness: String,
+    pub(super) thread: String,
+}
+
+pub(super) fn load_state(coven_home: &Path, project_root: &Path) -> StoredConversations {
     let path = conversations_file(coven_home, project_root);
     let Ok(data) = std::fs::read(&path) else {
-        return HashMap::new();
+        return StoredConversations::default();
     };
     serde_json::from_slice::<StoredConversations>(&data)
-        .map(|stored| stored.conversations)
+        .ok()
+        .filter(|stored| {
+            stored.project_root == project_root.to_string_lossy() && stored.origins.len() <= 32
+        })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+pub(super) fn save_for_project(
+    home: &Path,
+    root: &Path,
+    conversations: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    save_state(home, root, conversations, &[])
 }
 
 /// Persist `conversations` for `project_root` atomically. Returns the
 /// underlying io error so callers can log it; chat should *not* abort the
 /// turn on a persistence failure (the in-memory state is still authoritative).
-pub(super) fn save_for_project(
+pub(super) fn save_state(
     coven_home: &Path,
     project_root: &Path,
     conversations: &HashMap<String, String>,
+    origins: &[Origin],
 ) -> std::io::Result<()> {
     if !coven_home.is_dir() {
         crate::durable_fs::create_dir_all(coven_home).map_err(std::io::Error::other)?;
@@ -78,6 +104,7 @@ pub(super) fn save_for_project(
     let stored = StoredConversations {
         project_root: project_root.to_string_lossy().into_owned(),
         conversations: conversations.clone(),
+        origins: origins.to_vec(),
     };
     let body = serde_json::to_vec_pretty(&stored)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;

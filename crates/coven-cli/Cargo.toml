@@ -55,12 +55,11 @@ required-features = ["threads-test-clock"]
 [dependencies]
 coven-workspace = { path = "../coven-workspace", version = "0.1.0" }
 # Rust Castle reconciliation and the independently runnable authenticated peer.
-coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "e455ee4e41d4add8baf0da12488c4817ccd65a8f", version = "0.1.0" }
+coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "ce25a672f825099050985a05f815333c55c93cdf", version = "0.1.0" }
 coven-afs = { path = "../coven-afs", version = "0.1.0" }
 coven-client = { package = "opencoven-coven-client", path = "../coven-client", version = "0.1.0" }
 anyhow = "1"
 base64 = "0.23"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 # Runtime capability model shared with the coven-runtimes registry. Pinned to
@@ -71,11 +70,10 @@ coven-runtime-spec = { git = "https://github.com/OpenCoven/coven-runtimes", tag 
 # The authority-boundary gate layer for familiar protected surfaces
 # (PHASE-0-DESIGN.md in OpenCoven/coven-threads; RFC-0001 §5). The daemon is
 # the only caller: familiar-controlled processes never reach this crate.
-# DRAFT PIN (#1949): the exact head of draft coven-threads#148, the 0.3.0
-# owner-attested outcome-unknown close and ward_audit `current_v030`
-# (coven-threads#144). It is not a release. Before this branch can merge, it
-# must move to the reviewed, tagged 0.3.0 revision (Val's release decision).
-coven-threads-core = { git = "https://github.com/OpenCoven/coven-threads", rev = "9484d5b65e1fbac695c293858e10635521fe819f", version = "0.3.0" }
+# Threads v0.3.0 (coven-threads#148) adds the owner-attested outcome-unknown
+# close and ward_audit `current_v030`. Pin the release commit by full revision
+# so the upstream daemon compatibility check can verify the dependency.
+coven-threads-core = { git = "https://github.com/OpenCoven/coven-threads", rev = "5a4f2321419b079ce97f822b7ed3bf97d7b25017", version = "0.3.0" }
 # The Familiar Contract's own `familiar.embodiment_binding.v1` verifier, owned
 # and vector-tested in the contract repository (Runtime Authority Decision 2).
 # Pinned by revision: the crate embeds the contract's schemas and is never
@@ -108,6 +106,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 serde_jcs = "0.4"
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+# Git blob identity for checkout comparisons only.
+sha1 = "0.11"
 sha2 = "0.11"
 similar = "3"
 toml = "1.1"
@@ -127,7 +127,7 @@ textwrap = "0.16"
 unicode-casefold = "0.2.0"
 # Shares the already-locked Unicode property data used by the URL stack.
 icu_properties = "2.2.0"
-chrono-tz = "0.10.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always", "tz-system"] }
 iana-time-zone = "0.1.65"
 tempfile = "3"
 # Noise framework for the candidate E2EE profile; enable only its required primitives.
@@ -143,7 +143,13 @@ mio = { version = "1.2", features = ["net", "os-poll"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["event", "fs"] }
+
+# On macOS a simultaneous resize and keypress can leave input pending in
+# the edge-triggered reader until another key arrives. Crossterm's poll
+# backend preserves unread input without waking the terminal while idle.
+[target.'cfg(target_os = "macos")'.dependencies]
+crossterm = { version = "0.29", features = ["use-dev-tty"] }
 
 [target.'cfg(windows)'.dependencies]
 interprocess = "2"

@@ -5,6 +5,7 @@
 
 #[cfg(test)]
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -12,7 +13,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(60);
 #[cfg(test)]
@@ -43,7 +43,10 @@ pub(crate) enum WakeReason {
 }
 
 pub(crate) trait AutomationClock: Send + Sync {
-    fn now_utc(&self) -> chrono::DateTime<chrono::Utc>;
+    #[cfg(test)]
+    fn scheduler_phase(&self, _phase: &'static str) {}
+
+    fn now_utc(&self) -> UtcTime;
     fn monotonic_now(&self) -> MonotonicInstant;
     fn sleep_until_or_wake(
         &self,
@@ -77,8 +80,8 @@ impl SystemAutomationClock {
 }
 
 impl AutomationClock for SystemAutomationClock {
-    fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
-        chrono::Utc::now()
+    fn now_utc(&self) -> UtcTime {
+        UtcTime::now()
     }
 
     fn monotonic_now(&self) -> MonotonicInstant {
@@ -246,7 +249,7 @@ fn process_automations_pass(
     runtime: &dyn crate::api::SessionRuntime,
     clock: &dyn AutomationClock,
     wake: &AutomationWakeSignal,
-    startup_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    startup_cutoff: Option<UtcTime>,
 ) -> Result<super::occurrences::TickReport> {
     process_automations_pass_inner(coven_home, runtime, clock, wake, startup_cutoff, None)
         .map(|report| report.tick)
@@ -258,7 +261,7 @@ pub(super) fn process_automations_pass_with_scheduler(
     runtime: &dyn crate::api::SessionRuntime,
     clock: &dyn AutomationClock,
     wake: &AutomationWakeSignal,
-    startup_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    startup_cutoff: Option<UtcTime>,
     fence: &super::leadership::SchedulerFence,
     pass: SchedulerPassContext<'_>,
 ) -> Result<super::occurrences::TickReport> {
@@ -281,7 +284,11 @@ pub(super) fn process_automations_pass_with_scheduler(
     )
     .context("automations scheduler pass duration exceeds supported range")?;
     let store_path = crate::api::store_path(coven_home);
+    #[cfg(test)]
+    clock.scheduler_phase("diagnostics-store-opening");
     let conn = crate::store::open_store(&store_path)?;
+    #[cfg(test)]
+    clock.scheduler_phase("diagnostics-store-open");
     match result {
         Ok(report) => {
             let record = super::diagnostics::SchedulerPassRecord {
@@ -339,7 +346,7 @@ pub(super) fn process_automations_pass_with_scheduler(
 #[derive(Clone, Copy)]
 pub(super) struct SchedulerPassContext<'a> {
     pub(super) trigger: &'a str,
-    pub(super) scheduled_at: DateTime<Utc>,
+    pub(super) scheduled_at: UtcTime,
 }
 
 struct CompletedAutomationPass {
@@ -357,12 +364,16 @@ fn process_automations_pass_inner(
     runtime: &dyn crate::api::SessionRuntime,
     clock: &dyn AutomationClock,
     wake: &AutomationWakeSignal,
-    startup_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    startup_cutoff: Option<UtcTime>,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> std::result::Result<CompletedAutomationPass, FailedAutomationPass> {
     let store_path = crate::api::store_path(coven_home);
+    #[cfg(test)]
+    clock.scheduler_phase("pass-store-opening");
     let conn = crate::store::open_store(&store_path)
         .map_err(|error| FailedAutomationPass { tick: None, error })?;
+    #[cfg(test)]
+    clock.scheduler_phase("pass-store-open");
     let now = clock.now_utc();
     if let Some(fence) = scheduler_fence {
         let current = fence
@@ -415,8 +426,8 @@ pub(super) fn reconcile_automation_runs(
     coven_home: &Path,
     conn: &rusqlite::Connection,
     runtime: &dyn crate::api::SessionRuntime,
-    now: chrono::DateTime<chrono::Utc>,
-    startup_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    now: UtcTime,
+    startup_cutoff: Option<UtcTime>,
 ) -> Result<()> {
     if let Some(startup_cutoff) = startup_cutoff {
         super::runner::fail_unlaunched_manual_claims(conn, now, startup_cutoff)
@@ -588,7 +599,7 @@ fn run_automations_scheduler(
     Ok(())
 }
 
-fn record_shutdown_reconciliation(coven_home: &Path, now: DateTime<Utc>) {
+fn record_shutdown_reconciliation(coven_home: &Path, now: UtcTime) {
     let result = crate::store::open_store(&crate::api::store_path(coven_home)).and_then(|conn| {
         super::runner::mark_active_attempts_for_restart_reconciliation(&conn, now)
             .map(|_| ())
@@ -612,8 +623,8 @@ fn run_automations_scheduler_after_startup(
 ) {
     loop {
         let scheduled_at = clock.now_utc()
-            + chrono::Duration::from_std(SCHEDULER_INTERVAL)
-                .expect("scheduler interval must fit chrono duration");
+            + jiff::SignedDuration::try_from(SCHEDULER_INTERVAL)
+                .expect("scheduler interval must fit a signed duration");
         let deadline = clock.monotonic_now().saturating_add(SCHEDULER_INTERVAL);
         let wake_reason = clock.sleep_until_or_wake(deadline, wake, observed_generation);
         match wake_reason {
@@ -653,7 +664,7 @@ fn run_automations_scheduler_after_startup(
 pub(super) fn recover_before_startup_pass(
     coven_home: &Path,
     conn: &rusqlite::Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     super::runner::recover_no_process_preownership_launches(coven_home, conn, now)
         .map_err(anyhow::Error::msg)?;
@@ -685,7 +696,11 @@ pub(crate) fn start_automations_scheduler_with_clock(
     let registration = register_scheduler_wake(coven_home, Arc::downgrade(&wake))?;
 
     let store_path = crate::api::store_path(coven_home);
+    #[cfg(test)]
+    clock.scheduler_phase("startup-store-opening");
     let conn = crate::store::open_store(&store_path)?;
+    #[cfg(test)]
+    clock.scheduler_phase("startup-store-open");
     let recovery_now = clock.now_utc();
     let leadership =
         super::leadership::SchedulerLeadership::acquire(coven_home, &conn, recovery_now)?;
@@ -699,6 +714,8 @@ pub(crate) fn start_automations_scheduler_with_clock(
     let thread = std::thread::Builder::new()
         .name("coven-automations-scheduler".into())
         .spawn(move || {
+            #[cfg(test)]
+            clock.scheduler_phase("scheduler-thread-started");
             let _registration = registration;
             let mut leadership = leadership;
             let fence = leadership.fence();
@@ -719,6 +736,8 @@ pub(crate) fn start_automations_scheduler_with_clock(
                     &format!("automations startup tick failed: {error:#}"),
                 );
             }
+            #[cfg(test)]
+            clock.scheduler_phase("first-pass-finished");
             if !thread_wake.is_shutdown() {
                 run_automations_scheduler_after_startup(
                     &home,
@@ -752,7 +771,6 @@ mod tests {
     use super::*;
     use crate::automations::definition::RoutineDefinition;
     use crate::automations::store::insert_definition;
-    use chrono::{TimeZone, Utc};
     use serde_json::json;
     use std::collections::{BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -760,13 +778,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     struct FailingDispatchClock {
-        now: chrono::DateTime<Utc>,
+        now: UtcTime,
         store_path: std::path::PathBuf,
         calls: AtomicUsize,
     }
 
     impl AutomationClock for FailingDispatchClock {
-        fn now_utc(&self) -> chrono::DateTime<Utc> {
+        fn now_utc(&self) -> UtcTime {
             let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call == 3 {
                 let conn = crate::store::open_store(&self.store_path).unwrap();
@@ -799,7 +817,7 @@ mod tests {
         let conn = crate::store::open_store(&store_path).unwrap();
         insert_definition(&conn, &definition("partial-pass")).unwrap();
         set_created_at(&conn, "partial-pass", "2026-08-31T08:00:00.000Z");
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 10, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 10, 0, 0).unwrap();
         let leadership =
             super::super::leadership::SchedulerLeadership::acquire(home, &conn, now).unwrap();
         let clock = FailingDispatchClock {
@@ -887,7 +905,7 @@ mod tests {
         let handle =
             start_automations_scheduler(home, Arc::new(crate::api::NoopSessionRuntime)).unwrap();
         let clock = FixedSystemClock {
-            now: Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap(),
+            now: UtcTime::from_ymd_hms(2026, 9, 1, 12, 0, 0).unwrap(),
             system: SystemAutomationClock::default(),
         };
         let wake = AutomationWakeSignal::default();
@@ -931,7 +949,7 @@ mod tests {
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         insert_definition(&conn, &definition("daily")).unwrap();
         // Backdate creation so the 09:00 slot is due at any tick hour.
-        let old_created = (chrono::Utc::now() - chrono::Duration::days(1)).millis_z();
+        let old_created = (UtcTime::now() - jiff::SignedDuration::from_hours(24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -971,7 +989,7 @@ mod tests {
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         let routine = definition("preclaimed");
         insert_definition(&conn, &routine).unwrap();
-        let now = chrono::Utc::now();
+        let now = UtcTime::now();
         assert!(super::super::occurrences::insert_claimed_occurrence(
             &conn,
             "preexisting-daemon-claim",
@@ -1008,15 +1026,15 @@ mod tests {
     }
 
     struct ScriptedClockState {
-        now: chrono::DateTime<Utc>,
+        now: UtcTime,
         monotonic: MonotonicInstant,
-        waits: VecDeque<(chrono::Duration, Duration, WakeReason)>,
+        waits: VecDeque<(jiff::SignedDuration, Duration, WakeReason)>,
     }
 
     impl ScriptedClock {
         fn new(
-            now: chrono::DateTime<Utc>,
-            waits: impl IntoIterator<Item = (chrono::Duration, Duration, WakeReason)>,
+            now: UtcTime,
+            waits: impl IntoIterator<Item = (jiff::SignedDuration, Duration, WakeReason)>,
         ) -> Self {
             Self {
                 state: Mutex::new(ScriptedClockState {
@@ -1029,7 +1047,7 @@ mod tests {
     }
 
     impl AutomationClock for ScriptedClock {
-        fn now_utc(&self) -> chrono::DateTime<Utc> {
+        fn now_utc(&self) -> UtcTime {
             self.state.lock().unwrap().now
         }
 
@@ -1053,12 +1071,12 @@ mod tests {
     }
 
     struct FixedSystemClock {
-        now: chrono::DateTime<Utc>,
+        now: UtcTime,
         system: SystemAutomationClock,
     }
 
     impl AutomationClock for FixedSystemClock {
-        fn now_utc(&self) -> chrono::DateTime<Utc> {
+        fn now_utc(&self) -> UtcTime {
             self.now
         }
 
@@ -1078,13 +1096,17 @@ mod tests {
     }
 
     struct ControlledShutdownClock {
-        now: chrono::DateTime<Utc>,
-        wait_started: SyncSender<()>,
+        now: UtcTime,
+        phases: std::sync::mpsc::Sender<(&'static str, Instant)>,
         release: Mutex<Receiver<()>>,
     }
 
     impl AutomationClock for ControlledShutdownClock {
-        fn now_utc(&self) -> chrono::DateTime<Utc> {
+        fn scheduler_phase(&self, phase: &'static str) {
+            let _ = self.phases.send((phase, Instant::now()));
+        }
+
+        fn now_utc(&self) -> UtcTime {
             self.now
         }
 
@@ -1098,9 +1120,63 @@ mod tests {
             _wake: &AutomationWakeSignal,
             _observed_generation: u64,
         ) -> WakeReason {
-            let _ = self.wait_started.send(());
+            self.scheduler_phase("clock-wait");
             let _ = self.release.lock().unwrap().recv();
             WakeReason::Shutdown
+        }
+    }
+
+    fn wait_for_controlled_clock(
+        phases: Receiver<(&'static str, Instant)>,
+        started: Instant,
+        guard: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + guard;
+        let mut observed = Vec::new();
+        loop {
+            match phases.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(("clock-wait", _)) => return Ok(()),
+                Ok((phase, at)) => observed.push((phase, at.duration_since(started))),
+                Err(error) => {
+                    let reason = match error {
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "scheduler exited before clock wait"
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "scheduler readiness guard expired"
+                        }
+                    };
+                    anyhow::bail!(
+                        "{reason} after {:?}; phases: {observed:?}",
+                        started.elapsed()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn controlled_clock_reports_early_exit_and_stalled_phase_separately() {
+        for exited in [true, false] {
+            let started = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(("pass-store-opening", Instant::now())).unwrap();
+            if exited {
+                drop(tx);
+            }
+            // A zero guard deterministically inspects the already queued phase.
+            let message = wait_for_controlled_clock(rx, started, Duration::ZERO)
+                .unwrap_err()
+                .to_string();
+            let expected = if exited {
+                "scheduler exited"
+            } else {
+                "guard expired"
+            };
+            assert!(
+                message.contains(expected) && message.contains("pass-store-opening"),
+                "{message}"
+            );
         }
     }
 
@@ -1108,11 +1184,12 @@ mod tests {
     fn strict_scheduler_shutdown_reports_a_join_deadline() {
         let temp = tempfile::tempdir().unwrap();
         crate::daemon::ensure_private_coven_home(temp.path()).unwrap();
-        let (wait_started_tx, wait_started_rx) = sync_channel(1);
+        let started = Instant::now();
+        let (phases, observed) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = sync_channel(1);
         let clock = Arc::new(ControlledShutdownClock {
-            now: Utc.with_ymd_and_hms(2026, 9, 1, 10, 0, 0).unwrap(),
-            wait_started: wait_started_tx,
+            now: UtcTime::from_ymd_hms(2026, 9, 1, 10, 0, 0).unwrap(),
+            phases,
             release: Mutex::new(release_rx),
         });
         let mut handle = start_automations_scheduler_with_clock(
@@ -1121,9 +1198,9 @@ mod tests {
             clock,
         )
         .unwrap();
-        wait_started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("scheduler should reach its wait");
+        // Initialization includes a real store and first pass. Only guard against
+        // a wedged worker here; the blocked join below is the deadline under test.
+        wait_for_controlled_clock(observed, started, Duration::from_secs(60)).unwrap();
 
         let error = handle
             .shutdown_and_join_until(Instant::now() + Duration::from_millis(25))
@@ -1276,9 +1353,9 @@ mod tests {
         drop(conn);
 
         let clock = ScriptedClock::new(
-            Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap(),
             [(
-                chrono::Duration::zero(),
+                jiff::SignedDuration::ZERO,
                 Duration::ZERO,
                 WakeReason::Shutdown,
             )],
@@ -1310,8 +1387,8 @@ mod tests {
         let conn = crate::store::open_store(&home.join("coven.sqlite3")).unwrap();
         let routine = definition("startup-order");
         insert_definition(&conn, &routine).unwrap();
-        let previous_started = Utc::now();
-        let created_at = (previous_started - chrono::Duration::days(2)).millis_z();
+        let previous_started = UtcTime::now();
+        let created_at = (previous_started - jiff::SignedDuration::from_hours(2 * 24)).millis_z();
         set_created_at(&conn, "startup-order", &created_at);
         let previous = super::super::runner::run_routine_now(
             &conn,
@@ -1320,7 +1397,7 @@ mod tests {
             previous_started,
         )
         .unwrap();
-        let previous_finished = previous_started + chrono::Duration::seconds(1);
+        let previous_finished = previous_started + jiff::SignedDuration::from_secs(1);
         crate::store::update_session_terminal_if_active(
             &conn,
             previous.session_id.as_deref().unwrap(),
@@ -1332,7 +1409,7 @@ mod tests {
         drop(conn);
 
         let clock = FixedSystemClock {
-            now: previous_started + chrono::Duration::days(1),
+            now: previous_started + jiff::SignedDuration::from_hours(24),
             system: SystemAutomationClock::default(),
         };
         let wake = AutomationWakeSignal::default();
@@ -1383,15 +1460,15 @@ mod tests {
         drop(conn);
 
         let clock = ScriptedClock::new(
-            Utc.with_ymd_and_hms(2026, 8, 30, 8, 30, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 8, 30, 8, 30, 0).unwrap(),
             [
                 (
-                    chrono::Duration::minutes(90),
+                    jiff::SignedDuration::from_mins(90),
                     Duration::from_secs(1),
                     WakeReason::Signaled,
                 ),
                 (
-                    chrono::Duration::zero(),
+                    jiff::SignedDuration::ZERO,
                     Duration::ZERO,
                     WakeReason::Shutdown,
                 ),
@@ -1438,7 +1515,7 @@ mod tests {
             second_started: second_started_tx,
         });
         let clock = Arc::new(FixedSystemClock {
-            now: Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap(),
+            now: UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap(),
             system: SystemAutomationClock::default(),
         });
         let wake = Arc::new(AutomationWakeSignal::default());
@@ -1536,7 +1613,7 @@ mod tests {
             release: Mutex::new(release_rx),
         });
         let clock = Arc::new(FixedSystemClock {
-            now: Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap(),
+            now: UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap(),
             system: SystemAutomationClock::default(),
         });
         let wake = Arc::new(AutomationWakeSignal::default());
@@ -1586,13 +1663,13 @@ mod tests {
     // real process exit. It does not certify native process-tree containment.
 
     struct RecoveryGateClock {
-        now: DateTime<Utc>,
+        now: UtcTime,
         ready: SyncSender<()>,
         release: Mutex<Receiver<()>>,
     }
 
     impl AutomationClock for RecoveryGateClock {
-        fn now_utc(&self) -> DateTime<Utc> {
+        fn now_utc(&self) -> UtcTime {
             self.now
         }
 
@@ -1693,7 +1770,7 @@ mod tests {
         }
     }
 
-    fn recovery_gate(now: DateTime<Utc>) -> (Arc<RecoveryGateClock>, Receiver<()>, SyncSender<()>) {
+    fn recovery_gate(now: UtcTime) -> (Arc<RecoveryGateClock>, Receiver<()>, SyncSender<()>) {
         let (ready_tx, ready_rx) = sync_channel(1);
         let (release_tx, release_rx) = sync_channel(1);
         (
@@ -1713,8 +1790,8 @@ mod tests {
         const TEST_NAME: &str = "automations::daemon_tick::tests::detached_scheduler_process_exit_preserves_attempts_for_startup_recovery";
         // Completion guard only. No production deadline or test parallelism change.
         const HANG_GUARD: Duration = Duration::from_secs(60);
-        let launched_at = Utc.with_ymd_and_hms(2026, 9, 1, 10, 0, 0).unwrap();
-        let restarted_at = launched_at + chrono::Duration::seconds(1);
+        let launched_at = UtcTime::from_ymd_hms(2026, 9, 1, 10, 0, 0).unwrap();
+        let restarted_at = launched_at + jiff::SignedDuration::from_secs(1);
 
         if let Some(home) = std::env::var_os(CHILD_HOME) {
             let home = PathBuf::from(home);

@@ -1,5 +1,6 @@
 //! Point-in-time native filesystem estimate, separate from the SQLite snapshot.
 use super::MAX_SAFE;
+use crate::timestamp::UtcTime;
 use rusqlite::Connection;
 use std::{io, path::Path};
 
@@ -14,7 +15,7 @@ pub(super) fn inspect(conn: &Connection) -> Observation {
     inspect_with(
         conn,
         |path| fs2::available_space(path),
-        || chrono::Utc::now().timestamp_millis(),
+        || UtcTime::now().timestamp_millis(),
     )
 }
 

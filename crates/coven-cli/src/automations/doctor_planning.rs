@@ -1,6 +1,6 @@
 //! Bounded retained planning metadata, never runtime-start or SLO evidence.
+use crate::timestamp::UtcTime;
 use anyhow::{ensure, Result};
-use chrono::{DateTime, FixedOffset};
 use rusqlite::Connection;
 
 use super::{Fact, Gap, Observation, MAX_SAFE};
@@ -19,12 +19,12 @@ pub(super) enum Measurement {
     BudgetExceeded,
 }
 
-fn instant(bytes: Option<Vec<u8>>) -> Option<DateTime<FixedOffset>> {
+fn instant(bytes: Option<Vec<u8>>) -> Option<UtcTime> {
     let bytes = bytes?;
     if bytes.len() > 64 {
         return None;
     }
-    let instant = DateTime::parse_from_rfc3339(std::str::from_utf8(&bytes).ok()?).ok()?;
+    let instant = crate::timestamp::parse_rfc3339(std::str::from_utf8(&bytes).ok()?).ok()?;
     u64::try_from(instant.timestamp_millis())
         .ok()
         .filter(|value| *value <= MAX_SAFE)?;
@@ -63,7 +63,7 @@ pub(super) fn inspect(conn: &Connection) -> Result<Measurement> {
         let (Some(scheduled), Some(created)) = (instant(row.get(1)?), instant(row.get(2)?)) else {
             return Ok(Measurement::InvalidMetadata);
         };
-        let delay = (created - scheduled).num_milliseconds().max(0) as u64;
+        let delay = (created - scheduled).as_millis().max(0) as u64;
         if delay > MAX_SAFE {
             return Ok(Measurement::InvalidMetadata);
         }

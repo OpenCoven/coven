@@ -1,5 +1,6 @@
 //! Owner-local, single-use decision artifacts for the protected marker profile.
 use super::*;
+use crate::timestamp::UtcTime;
 use coven_threads_core::automation_authority::{validate_proposal, verify_dispatch};
 
 fn sign(
@@ -109,7 +110,7 @@ pub(crate) fn consent(
     home: &Path,
     d: &ThreadsDecision,
     requested: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Value> {
     let r = &d.request;
     let owner = r["principal"]["id"].as_str().context("missing owner")?;

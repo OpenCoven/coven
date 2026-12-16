@@ -41,6 +41,7 @@ pub(crate) enum ChatDaemonStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchRequest {
+    pub(crate) work_root: Option<PathBuf>,
     pub(crate) id: String,
     pub(crate) project_root: String,
     pub(crate) cwd: String,
@@ -65,6 +66,7 @@ impl LaunchRequest {
         let cwd = std::env::current_dir().context("failed to read current directory")?;
         let cwd = cwd.to_string_lossy().into_owned();
         Ok(Self {
+            work_root: None,
             id: Uuid::new_v4().to_string(),
             project_root: cwd.clone(),
             cwd,
@@ -517,6 +519,26 @@ impl ChatClient for DaemonChatClient {
                 .expect("json! literal is an object")
                 .insert("conversationId".to_string(), json!(conversation_id));
         }
+        if let Some(root) = request.work_root {
+            anyhow::ensure!(
+                request.harness == "codex"
+                    && request.launch_mode == harness::HarnessLaunchMode::NonInteractive
+                    && root.to_str() == Some(&request.project_root)
+                    && request.cwd == request.project_root
+                    && std::env::current_dir()? == root,
+                "Project or harness changed. Review access again."
+            );
+            self.ensure_api_contract()?;
+            let client = self.daemon_client()?;
+            anyhow::ensure!(
+                client.health()?.capabilities.session_launch_policy,
+                "Daemon cannot enforce requested launch policy."
+            );
+            body["launchPolicy"] = json!({"approval":"never","sandbox":"workspace-write"});
+            return client
+                .post_json(WriteEndpoint::Sessions, &body)
+                .map_err(|e| self.mutation_error(e));
+        }
         self.post_json(WriteEndpoint::Sessions, &body)
     }
 
@@ -666,6 +688,47 @@ fn session_title(prompt: &str) -> String {
     } else {
         title
     }
+}
+
+// Retention tests use a real bound session and the same validated input
+// adoption writer as the store. A placeholder binding is not a valid row.
+#[cfg(test)]
+pub(super) fn insert_retained_input(
+    conn: &rusqlite::Connection,
+    mut session: store::SessionRecord,
+) -> Result<store::SessionRecord> {
+    let binding = crate::execution_binding::ExecutionBinding {
+        contract: crate::execution_binding::CONTRACT.to_owned(),
+        principal_ref: "principal:operator".to_owned(),
+        familiar_id: "sage".to_owned(),
+        familiar_snapshot_digest: format!("sha256:{}", "a".repeat(64)),
+        project_digest: format!("sha256:{}", "b".repeat(64)),
+        graph_id: "graph-1".to_owned(),
+        node_id: "node-1".to_owned(),
+        attempt_id: "attempt-1".to_owned(),
+        request_digest: format!("sha256:{}", "c".repeat(64)),
+        policy_revision: "policy:1".to_owned(),
+        expires_at: "2099-01-01T00:00:00Z".to_owned(),
+        parent: None,
+        delegation_digest: None,
+    };
+    session.familiar_id = Some(binding.familiar_id.clone());
+    session.execution_binding = Some(binding.clone());
+    store::insert_session(conn, &session)?;
+    let request = crate::request_adoption::RequestAdoption {
+        contract: crate::request_adoption::CONTRACT.to_owned(),
+        key: "input-key".to_owned(),
+        request_digest: format!("sha256:{}", "d".repeat(64)),
+    };
+    store::insert_input_adoption(
+        conn,
+        "retained-input",
+        &session.id,
+        &request,
+        &binding,
+        &session.created_at,
+    )?;
+    Ok(session)
 }
 
 #[cfg(test)]
@@ -1315,6 +1378,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn work_declines_a_daemon_without_policy_support_before_posting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().to_owned();
+        let listener = bind_test_daemon(&home);
+        let status = daemon::DaemonStatus {
+            pid: std::process::id(),
+            started_at: "fixed".into(),
+            socket: daemon::daemon_socket_path(&home.canonicalize()?)
+                .to_string_lossy()
+                .into_owned(),
+            process_creation_time: None,
+        };
+        daemon::write_status(&home, &status)?;
+        let body = test_health(&status);
+        let endpoint = DaemonEndpoint::discover(&home)?;
+        let server = std::thread::spawn(move || {
+            // The identity check may probe the socket without HTTP.
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                if let Some(path) = read_request_path_if_present(&mut stream) {
+                    assert_eq!(path, "/api/v1/health");
+                    write_response(&mut stream, 200, &body);
+                    break;
+                }
+            }
+        });
+        let mut client = DaemonChatClient {
+            coven_home: home,
+            api_checked: true,
+            daemon_identity: Some(status),
+            daemon_client: Some(DaemonClient::new(endpoint)),
+        };
+        let mut request = LaunchRequest::for_current_dir("codex", "task")?;
+        request.work_root = Some(std::env::current_dir()?);
+        let err = client.launch_session(request).unwrap_err();
+        server.join().unwrap();
+        assert!(
+            err.to_string()
+                .contains("cannot enforce requested launch policy"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn daemon_instance_change_retries_once_for_mutations_without_duplicate_send() -> Result<()> {
         use std::time::{Duration, Instant};
 
@@ -1578,9 +1687,9 @@ mod tests {
         const DENIAL: &str = "session adoption evidence is retained; sacrifice is unavailable until an approved retention/fence contract resolves it";
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
-        store::insert_session(
+        insert_retained_input(
             &conn,
-            &store::SessionRecord {
+            store::SessionRecord {
                 id: "session-1".to_string(),
                 project_root: "/repo".to_string(),
                 harness: "codex".to_string(),
@@ -1598,17 +1707,6 @@ mod tests {
                 external: false,
                 transcript_path: None,
             },
-        )?;
-        conn.execute(
-            "INSERT INTO request_adoptions (
-                id, adoption_key, contract, operation, request_digest, session_id,
-                execution_binding_json, adopted_at
-             ) VALUES (
-                'retained-input', 'input-key', 'psyche.request_adoption.v1', 'input',
-                'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-                'session-1', '{}', '2026-08-16T00:00:00Z'
-             )",
-            [],
         )?;
         drop(conn);
         let mut client = DaemonChatClient::with_coven_home(home.path().to_path_buf());

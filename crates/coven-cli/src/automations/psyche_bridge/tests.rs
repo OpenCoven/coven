@@ -1,8 +1,41 @@
 use super::*;
+use crate::timestamp::UtcTime;
 use crate::{
     api::NoopSessionRuntime, control_plane::route_action_with_authority,
     familiar_ledger::tests::Home,
 };
+
+#[test]
+fn mission_inspection_distinguishes_pending_verification_from_inconsistent_evidence() {
+    let result = json!({"executionId": "execution-1", "report": "original"});
+    let receipt = json!({"baseReceipt": {"receiptId": "r1"}, "result": result});
+    let pending = json!({"receiptId": null, "result": result});
+    let verified = json!({"receiptId": "r1", "result": result});
+    check_mission_receipt(Some("r1"), &receipt, &verified).unwrap();
+    let error = check_mission_receipt(Some("r1"), &receipt, &pending).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Refused>(),
+        Some(Refused(ErrorCode::IllegalTransition, _))
+    ));
+
+    for (attempt_id, checked) in [
+        (None, pending.clone()),
+        (Some("other"), pending),
+        (Some("r1"), json!({"result": result})),
+        (Some("r1"), json!({"receiptId": "other", "result": result})),
+        (
+            Some("r1"),
+            json!({"receiptId": null, "result": {"report": "changed"}}),
+        ),
+        (
+            Some("r1"),
+            json!({"receiptId": "r1", "result": {"report": "changed"}}),
+        ),
+    ] {
+        let error = check_mission_receipt(attempt_id, &receipt, &checked).unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_none());
+    }
+}
 
 fn command(value: Value) -> Command {
     serde_json::from_value(value).unwrap()
@@ -61,6 +94,7 @@ fn create(home: &Home, project: &Path, status: &str) {
     submit_definition(home, digest_definition(project, status));
 }
 
+#[cfg(unix)]
 fn create_request(
     home: &Home,
     project: &Path,
@@ -310,7 +344,7 @@ fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
         home.path(),
         &owner.key_id,
         "retired for restart test",
-        Utc::now(),
+        UtcTime::now(),
     )
     .unwrap();
     let replay = run(request(key), &reopened, home.path(), host).unwrap();
@@ -417,7 +451,7 @@ fn grant_withdrawal_between_reservation_and_challenge_refuses_live_permit() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
-    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
     let packet = crate::store::durable_transaction(&home.conn, || {
         reserve(
             &home.conn,
@@ -479,7 +513,7 @@ fn first_reservation_rolls_back_its_schema_with_the_attempt() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(project.path().join(INPUT), "public").unwrap();
     create(&home, project.path(), "ACTIVE");
-    authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+    authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
     let failed: Result<()> = crate::store::durable_transaction(&home.conn, || {
         reserve(
             &home.conn,
@@ -592,6 +626,46 @@ fn partial_or_incompatible_adjunct_is_never_repaired_in_place() {
 }
 
 #[test]
+fn the_termination_adjunct_is_recognized_only_exactly_and_beside_its_stop() {
+    let recovered = || {
+        let conn = Connection::open_in_memory().unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        ensure_schema(&tx).unwrap();
+        tx.commit().unwrap();
+        conn
+    };
+    let conn = recovered();
+    let tx = conn.unchecked_transaction().unwrap();
+    schema::ensure_adjunct(&tx, schema::Adjunct::Stop).unwrap();
+    schema::ensure_adjunct(&tx, schema::Adjunct::Termination).unwrap();
+    schema::ensure_adjunct(&tx, schema::Adjunct::Termination).unwrap();
+    tx.commit().unwrap();
+    check_existing_schema(&conn).unwrap();
+    assert!(schema::has(&conn, schema::Adjunct::Termination).unwrap());
+    for ddl in [
+        // A termination never stands without the stop it confirms.
+        stop::TERMINATION_SCHEMA.to_owned(),
+        format!(
+            "{}{}",
+            stop::SCHEMA,
+            stop::TERMINATION_SCHEMA.replace(
+                "CREATE TRIGGER automation_psyche_termination_immutable",
+                "CREATE TRIGGER automation_psyche_termination_changed",
+            )
+        ),
+        format!(
+            "{}{}",
+            stop::SCHEMA,
+            stop::TERMINATION_SCHEMA.replace("CHECK(length(stop_permit_digest)=71)", "")
+        ),
+    ] {
+        let conn = recovered();
+        conn.execute_batch(&ddl).unwrap();
+        assert!(check_existing_schema(&conn).is_err());
+    }
+}
+
+#[test]
 fn legacy_psyche_harness_still_plans_and_launches_manually() {
     let home = Home::new();
     let project = tempfile::tempdir().unwrap();
@@ -604,12 +678,12 @@ fn legacy_psyche_harness_still_plans_and_launches_manually() {
         CommandAuthority::OwnerLocal,
     );
     assert!(response.accepted);
-    let now = Utc::now();
+    let now = UtcTime::now();
     let planned = occurrences::plan_latest_due_occurrence(
         &home.conn,
         &definition,
         now,
-        now + TimeDelta::hours(25),
+        now + jiff::SignedDuration::from_hours(25),
     )
     .unwrap();
     assert!(matches!(planned, occurrences::PlanOutcome::Planned(_)));
@@ -697,9 +771,9 @@ fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovisio
     let home = Home::new();
     let role = AuthorityKeyRole::DispatchAuthority;
     let initial =
-        authority_keys::current_signing_key(&home.conn, home.path(), role, Utc::now()).unwrap();
+        authority_keys::current_signing_key(&home.conn, home.path(), role, UtcTime::now()).unwrap();
     let id = initial.record().key_id.clone();
-    let at = initial.record().valid_from + TimeDelta::seconds(1);
+    let at = initial.record().valid_from + jiff::SignedDuration::from_secs(1);
     authority_keys::rotate_signing_key(&home.conn, home.path(), role, at).unwrap();
     let inspect = || {
         run(
@@ -718,7 +792,7 @@ fn named_pin_preserves_rotation_and_revocation_without_private_key_or_reprovisio
     assert_eq!(retired["validUntil"], at.millis_z());
     assert!(retired["revokedAt"].is_null());
     assert_eq!(changes, home.conn.total_changes());
-    let revoked = at + TimeDelta::seconds(1);
+    let revoked = at + jiff::SignedDuration::from_secs(1);
     authority_keys::revoke_key(
         &home.conn,
         home.path(),
@@ -809,7 +883,7 @@ mod recovery_cases {
     }
 
     fn reserve_only(home: &Home) -> Value {
-        authority_keys::ensure_role_keys(&home.conn, home.path(), Utc::now()).unwrap();
+        authority_keys::ensure_role_keys(&home.conn, home.path(), UtcTime::now()).unwrap();
         crate::store::durable_transaction(&home.conn, || {
             reserve(
                 &home.conn,
@@ -1083,7 +1157,7 @@ mod recovery_cases {
         let attempt = &p["invocation"]["attemptId"];
         let key = "exact-stop:legacy";
         let original = crate::automations::cancel_commands::execute_attempt_cancel(&home.conn,&NoopSessionRuntime,
-            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),Utc::now()).unwrap();
+            json!({"action":"coven.automations.attempt.cancel.v1","attemptId":attempt,"adoptionKey":key}),UtcTime::now()).unwrap();
         assert!(
             matches!(original,crate::automations::cancel_commands::CancelExecution::Rejected(err) if err.code()==ErrorCode::CancelPending)
         );
@@ -1270,7 +1344,7 @@ mod recovery_cases {
         let (home, project) = setup();
         let owner = crate::automations::owner_grants::owner_principal_id(
             &home.conn,
-            &Utc::now().millis_z(),
+            &UtcTime::now().millis_z(),
         )
         .unwrap();
         let mut def = digest_definition(project.path(), "ACTIVE");
@@ -1452,7 +1526,7 @@ mod recovery_cases {
                 if let HostOperation::Adopt(conn, delivery_started) = mode {
                     let permit = recovery::commit_issuance(conn, home, p, &fresh_host_nonce())?;
                     let id = permit["authentication"]["keyId"].as_str().unwrap();
-                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
                     if revoke {
                         authority_keys::revoke_key(conn, home, id, "incident", at)?;
                     } else {
@@ -1513,7 +1587,7 @@ mod recovery_cases {
             let id = out["packet"]["invocation"]["authentication"]["keyId"]
                 .as_str()
                 .unwrap();
-            let at = Utc::now() + TimeDelta::milliseconds(1);
+            let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
             authority_keys::rotate_signing_key(
                 &home.conn,
                 home.path(),
@@ -1531,7 +1605,7 @@ mod recovery_cases {
                     home.path(),
                     id,
                     "historical compromise",
-                    at + TimeDelta::milliseconds(1),
+                    at + jiff::SignedDuration::from_millis(1),
                 )
                 .unwrap();
                 let report = reconcile(&home.conn, home.path());
@@ -1619,7 +1693,7 @@ fn event_subscription_commits_only_a_contiguous_authenticated_prefix() {
     let stream = json!({"attemptId":inv["attemptId"],"producerInstance":inv["producerInstance"],"invocationKey":key,
         "requestDigest":inv["requestDigest"],"executionId":execution});
     let id = digest(&stream).unwrap();
-    let epoch = Utc::now().timestamp() / 86400;
+    let epoch = UtcTime::now().timestamp() / 86400;
     let page = |after: u8, last: u8, more: bool| {
         let kinds = ["reserved", "result_available", "receipt_verified"];
         let events = (after + 1..=last)
@@ -2035,10 +2109,292 @@ mod pair_outcomes {
     }
 
     fn no_receipt(home: &Home) {
-        let packet = required_packet(&home.conn, KEY).unwrap();
+        // This helper also runs after signer withdrawal. Inspect the retained row
+        // directly so the assertion does not require current checker authority.
+        let packet = stored_packet(&home.conn, KEY).unwrap().unwrap();
         assert!(read_receipt(&home.conn, home.path(), &packet, KEY)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn unsettled_checker_cannot_be_downgraded_by_a_partial_restore() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let before = durable(&home);
+        let mut changed = accepted["packet"].clone();
+        changed["request"] = pair_request(ORIGINAL, None);
+        changed["invocation"]["profile"] = json!(ORIGINAL);
+        changed["executionBinding"]["runtime"]["descriptorVersion"] = json!(PAIR_VERSION);
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_invocation_immutable")
+            .unwrap();
+        home.conn
+            .execute(
+                "UPDATE automation_psyche_invocations_v1 SET packet=?1",
+                [changed.to_string()],
+            )
+            .unwrap();
+        home.conn.execute_batch(SCHEMA).unwrap();
+        home.conn
+            .execute_batch("DROP TRIGGER automation_attempt_authority_immutable")
+            .unwrap();
+        assert_eq!(home.conn.execute("UPDATE automation_attempts SET authority_extension_json=json_set(authority_extension_json,'$.executionBinding.runtime.descriptorVersion',?1)", [PAIR_VERSION]).unwrap(),1);
+        let lookup = command(json!({
+            "action":"coven.automations.psyche.lookup.v1","profile":ORIGINAL,"adoptionKey":KEY
+        }));
+        for cmd in [lookup, dispatch(ORIGINAL)] {
+            let failure = run(cmd, &home.conn, home.path(), |_, _, _| {
+                panic!("downgraded attempt reached host")
+            })
+            .unwrap_err();
+            assert_code(failure, ErrorCode::AuthorityRequired);
+        }
+        assert_eq!(durable(&home), before);
+    }
+
+    #[test]
+    fn checker_recovery_never_projects_a_substituted_key_or_attempt() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let receipt = run(
+            settle(OUTCOME, &accepted["result"]),
+            &home.conn,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        let mut changed = accepted["packet"].clone();
+        changed["invocation"]["invocationKey"] = json!("foreign:key");
+        changed["invocation"]["attemptId"] = json!("foreign-attempt");
+        home.conn
+            .execute_batch("DROP TRIGGER automation_psyche_invocation_immutable")
+            .unwrap();
+        home.conn
+            .execute(
+                "UPDATE automation_psyche_invocations_v1 SET packet=?1",
+                [changed.to_string()],
+            )
+            .unwrap();
+        home.conn.execute_batch(SCHEMA).unwrap();
+        let inspect = command(json!({
+            "action":"coven.automations.psyche.reconcile.v1","profile":OUTCOME,"adoptionKey":KEY
+        }));
+        let report = run(inspect, &home.conn, home.path(), |_, _, _| {
+            panic!("corrupt packet reached host")
+        })
+        .unwrap();
+        assert_eq!(report["invocationKey"], KEY);
+        assert_eq!(report["receiptId"], receipt["baseReceipt"]["receiptId"]);
+        assert_eq!(report["disposition"], "retained_receipt_unverified");
+        assert!(!report.to_string().contains("foreign"));
+        for key in [
+            "permitDigest",
+            "attemptId",
+            "stop",
+            "result",
+            "receipt",
+            "signerKeyId",
+        ] {
+            assert!(report[key].is_null(), "{key}");
+        }
+    }
+
+    #[test]
+    fn checker_replay_reopens_the_grant_after_host_lookup() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let before = durable(&home);
+        let failure = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            |path, packet, operation| {
+                assert!(matches!(operation, HostOperation::Lookup));
+                let result = pair_host(path, packet, operation)?;
+                assert_eq!(
+                    home.conn
+                        .execute("DELETE FROM automation_owner_grants", [])?,
+                    1
+                );
+                Ok(result)
+            },
+        )
+        .unwrap_err();
+        assert_code(failure, ErrorCode::AuthorityRequired);
+        assert_eq!(durable(&home), before);
+    }
+
+    #[test]
+    fn checker_cannot_use_legacy_missing_issuance_or_a_drifted_run() {
+        for sql in [
+            "UPDATE automation_runs SET automation_revision=automation_revision+1",
+            "UPDATE automation_runs SET definition_digest=lower(hex(zeroblob(32)))",
+            "DROP TRIGGER automation_psyche_admission_retained; DELETE FROM automation_psyche_admission_v2; CREATE TRIGGER automation_psyche_admission_retained BEFORE DELETE ON automation_psyche_admission_v2 BEGIN SELECT RAISE(ABORT,'retained Psyche admission decision'); END;",
+        ] {
+            let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+            let accepted=run(dispatch(OUTCOME),&home.conn,home.path(),pair_host).unwrap();
+            let before=durable(&home);
+            home.conn.execute_batch(sql).unwrap();
+            assert!(run(dispatch(OUTCOME),&home.conn,home.path(),pair_host).is_err());
+            assert!(run(settle(OUTCOME,&accepted["result"]),&home.conn,home.path(),pair_host).is_err());
+            assert_eq!(durable(&home),before);
+        }
+    }
+
+    #[test]
+    fn retained_checker_packet_is_authenticated_before_lookup_or_replay() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("another input"))));
+        let run_command = |cmd| run(cmd, &home.conn, home.path(), pair_host);
+        let accepted = run_command(dispatch(OUTCOME)).unwrap();
+        let receipt = run_command(settle(OUTCOME, &accepted["result"])).unwrap();
+        let lookup = || {
+            command(json!({
+                "action": "coven.automations.psyche.lookup.v1", "profile": OUTCOME, "adoptionKey": KEY
+            }))
+        };
+        assert_eq!(run_command(lookup()).unwrap()["receipt"], receipt);
+
+        // Simulate an inconsistent restore. Keep the original authority, result and
+        // schema intact. A valid terminal alone cannot vouch for a different packet.
+        let restore = |packet: &Value| {
+            home.conn
+                .execute_batch("DROP TRIGGER automation_psyche_invocation_immutable")
+                .unwrap();
+            home.conn
+                .execute(
+                    "UPDATE automation_psyche_invocations_v1 SET packet=?1 WHERE adoption_key=?2",
+                    params![packet.to_string(), KEY],
+                )
+                .unwrap();
+            home.conn.execute_batch(SCHEMA).unwrap();
+        };
+        for (path, value) in [
+            ("/invocation/audience", "other.audience"),
+            ("/invocation/authentication/proofRef", "other:proof"),
+            ("/invocation/workerEnrollment/verifier/id", "other:verifier"),
+            ("/invocation/invocationKey", "other:key"),
+            ("/request/expectedDigest", &sha("a second mismatch")),
+        ] {
+            let mut changed = accepted["packet"].clone();
+            *changed.pointer_mut(path).unwrap() = json!(value);
+            restore(&changed);
+            assert!(run_command(lookup()).is_err(), "accepted altered {path}");
+            assert!(run_command(settle(OUTCOME, &accepted["result"])).is_err());
+            assert!(run_command(dispatch(OUTCOME)).is_err());
+            assert_eq!(durable(&home), settled("failed"));
+        }
+        for tag in [Some(ORIGINAL), None] {
+            let mut changed = accepted["packet"].clone();
+            for field in ["request", "invocation"] {
+                if let Some(replacement) = tag {
+                    changed[field]["profile"] = json!(replacement);
+                } else {
+                    changed[field].as_object_mut().unwrap().remove("profile");
+                }
+            }
+            changed["executionBinding"]["runtime"]["descriptorVersion"] = json!(PAIR_VERSION);
+            restore(&changed);
+            assert!(required_packet(&home.conn, KEY).is_err());
+            assert!(run_command(dispatch(ORIGINAL)).is_err());
+            assert_eq!(durable(&home), settled("failed"));
+        }
+        restore(&accepted["packet"]);
+        assert_eq!(run_command(lookup()).unwrap()["receipt"], receipt);
+    }
+
+    #[test]
+    fn missing_or_substituted_activation_cannot_settle_an_authentic_observation() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let before = durable(&home);
+        for mutation in [
+            "UPDATE automation_owner_grants SET request_digest = lower(hex(zeroblob(32)))",
+            "UPDATE automation_owner_grants SET adoption_key='other:activation'",
+            "UPDATE automation_owner_grants SET command='definition.revise.v1'",
+            "UPDATE automation_owner_grants SET principal_id = 'principal:other'",
+            "DELETE FROM automation_owner_grants",
+        ] {
+            home.conn
+                .execute_batch("SAVEPOINT incomplete_backup")
+                .unwrap();
+            assert_eq!(home.conn.execute(mutation, []).unwrap(), 1);
+            let denied = run(
+                settle(OUTCOME, &accepted["result"]),
+                &home.conn,
+                home.path(),
+                |_, _, _| panic!("invalid registration reached the host"),
+            );
+            assert!(matches!(
+                denied.unwrap_err().downcast_ref::<Refused>(),
+                Some(Refused(ErrorCode::AuthorityRequired, _))
+            ));
+            assert_eq!(durable(&home), before);
+            let count: i64 = home
+                .conn
+                .query_row(
+                    "SELECT count(*) FROM automation_psyche_results_v1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0);
+            home.conn
+                .execute_batch("ROLLBACK TO incomplete_backup; RELEASE incomplete_backup")
+                .unwrap();
+        }
+        run(
+            settle(OUTCOME, &accepted["result"]),
+            &home.conn,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+    }
+
+    #[test]
+    fn retired_checker_signer_preserves_history_and_revocation_keeps_only_the_receipt_id() {
+        let (home, _project) = setup(pair_request(OUTCOME, Some(&sha("public"))));
+        let run_command = |cmd| run(cmd, &home.conn, home.path(), pair_host);
+        let accepted = run_command(dispatch(OUTCOME)).unwrap();
+        let receipt = run_command(settle(OUTCOME, &accepted["result"])).unwrap();
+        let key_id = accepted["packet"]["invocation"]["authentication"]["keyId"]
+            .as_str()
+            .unwrap();
+        let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
+        authority_keys::rotate_signing_key(
+            &home.conn,
+            home.path(),
+            AuthorityKeyRole::DispatchAuthority,
+            at,
+        )
+        .unwrap();
+        let reconcile = || {
+            command(json!({
+                "action": "coven.automations.psyche.reconcile.v1", "profile": OUTCOME, "adoptionKey": KEY
+            }))
+        };
+        let retired = run_command(reconcile()).unwrap();
+        assert_eq!(retired["signerStatus"], "retired");
+        assert_eq!(retired["receipt"], receipt);
+        authority_keys::revoke_key(
+            &home.conn,
+            home.path(),
+            key_id,
+            "compromised",
+            at + jiff::SignedDuration::from_millis(1),
+        )
+        .unwrap();
+        let revoked = run(reconcile(), &home.conn, home.path(), |_, _, _| {
+            panic!("revoked attempt reached host")
+        })
+        .unwrap();
+        assert_eq!(revoked["signerStatus"], "revoked");
+        assert_eq!(revoked["disposition"], "retained_receipt_unverified");
+        assert_eq!(revoked["receiptId"], receipt["baseReceipt"]["receiptId"]);
+        assert!(revoked["receipt"].is_null() && revoked["result"].is_null());
+        assert_eq!(durable(&home), settled("succeeded"));
     }
 
     #[test]
@@ -2413,6 +2769,7 @@ mod pair_outcomes {
     // One admission per worker assignment (#1882).
 
     use std::cell::RefCell;
+    use std::time::{Duration, Instant};
 
     const ROLES: [&str; 2] = ["digest", "verifier"];
 
@@ -2590,7 +2947,7 @@ mod pair_outcomes {
                 );
                 // The lane permit is no host permit, in name or in signature domain.
                 let mut retagged = permit.clone();
-                TrustedAuthority::new(&home.conn, home.path(), Utc::now())
+                TrustedAuthority::new(&home.conn, home.path(), UtcTime::now())
                     .seal(&mut retagged, b"opencoven:coven-psyche-host-admission:v1")
                     .unwrap();
                 assert_ne!(retagged["integrity"], permit["integrity"]);
@@ -2749,6 +3106,551 @@ mod pair_outcomes {
         assert_eq!(late, "ILLEGAL_TRANSITION");
     }
 
+    // Stop of a running worker (#2015, Psyche #99 row 15).
+
+    /// Runs while lane `index`'s worker runs. `Some` is the host's whole answer.
+    type During<'a> =
+        &'a dyn Fn(usize, &Connection, &Value, &worker::Sequence) -> Option<Result<Value>>;
+    type Host<'a> = &'a dyn Fn(&Path, &Value, HostOperation) -> Result<Value>;
+
+    /// An installed pair that asks before each lane, as [`lane_host`], and lets `during`
+    /// act while each admitted worker runs. Lookups are answered by `lookup`.
+    fn stopping_host<'a>(
+        frames: &'a RefCell<Vec<Value>>,
+        during: During<'a>,
+        lookup: Host<'a>,
+    ) -> impl Fn(&Path, &Value, HostOperation) -> Result<Value> + 'a {
+        move |home, packet, mode| match mode {
+            HostOperation::NegotiatePair(_) => Ok(json!({
+                "workerEnrollment": enrollment(), "workerAdmission": WORKER_ADMISSION
+            })),
+            HostOperation::Adopt(conn, delivery) => {
+                let lanes = delivery
+                    .lanes
+                    .as_ref()
+                    .expect("negotiated worker admission");
+                let permit = recovery::commit_issuance(conn, home, packet, &fresh_host_nonce())?;
+                recovery::deliver_issued(conn, home, packet, &permit, delivery, || Ok(()))?;
+                for index in 0..2 {
+                    let frame = lane_frame(packet, index);
+                    frames.borrow_mut().push(frame.clone());
+                    ask(conn, home, packet, lanes, index, &frame)?;
+                    if let Some(answer) = during(index, conn, packet, lanes) {
+                        return answer;
+                    }
+                }
+                std::fs::write(
+                    home.join("observed"),
+                    serde_json::to_vec(&aggregate(packet))?,
+                )?;
+                Ok(aggregate(packet))
+            }
+            HostOperation::Lookup | HostOperation::Inspect => lookup(home, packet, mode),
+            _ => panic!("a pair dispatch reached another host operation"),
+        }
+    }
+
+    /// Offers the producer the chance to stop the running worker, as the host loop does.
+    fn write_stop(
+        conn: &Connection,
+        home: &Path,
+        packet: &Value,
+        lanes: &worker::Sequence,
+        stops: &RefCell<Vec<Value>>,
+    ) -> bool {
+        worker::stop_running(conn, home, packet, lanes, |stop| {
+            assert!(
+                !conn.is_autocommit(),
+                "a worker stop left outside the writer gate"
+            );
+            stops.borrow_mut().push(stop.clone());
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// The host's exact answer after terminating lane `index`'s worker.
+    fn terminated_report(packet: &Value, index: usize) -> Value {
+        json!({
+            "status": "worker_terminated", "executionId": EXECUTION, "role": ROLES[index],
+            "assignmentDigest": aggregate(packet)["workers"][index]["assignmentDigest"]
+        })
+    }
+
+    fn terminated(report: Value) -> anyhow::Error {
+        host::LookupFailure::Terminated(report).into()
+    }
+
+    /// An owner stop of the exact attempt, returning the whole answer.
+    fn stop_answer(home: &Home, packet: &Value, key: &str) -> (u16, Value) {
+        let (code, body) = route_action_with_authority(
+            json!({
+                "action": "coven.automations.attempt.cancel.v1",
+                "attemptId": packet["invocation"]["attemptId"], "adoptionKey": key
+            }),
+            &reopen(home),
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        (code, body.result.unwrap_or(Value::Null))
+    }
+
+    /// The stop is the admission envelope without the dependency, bound to the stopped
+    /// worker's own challenge nonce and sealed in the stop domain only.
+    fn check_stop_permit(home: &Home, packet: &Value, permit: &Value, frame: &Value) {
+        let invocation = &packet["invocation"];
+        assert_eq!(
+            *permit,
+            json!({
+                "profile": "coven.psyche.worker-stop.v1",
+                "audience": "psyche.automation.v1",
+                "producerInstance": invocation["producerInstance"],
+                "invocationKey": invocation["invocationKey"],
+                "attemptId": invocation["attemptId"],
+                "requestDigest": invocation["requestDigest"],
+                "bindingDigest": invocation["bindingDigest"],
+                "invocationDigest": format!("sha256:{}", invocation["integrity"]["value"].as_str().unwrap()),
+                "executionId": frame["executionId"], "role": frame["role"],
+                "assignmentDigest": frame["assignmentDigest"], "nonce": frame["nonce"],
+                "issuedAt": permit["issuedAt"],
+                "integrity": permit["integrity"], "authentication": permit["authentication"]
+            })
+        );
+        let issued = permit["issuedAt"].as_str().unwrap();
+        assert!(issued.len() == 24 && issued.as_bytes()[19] == b'.' && issued.ends_with('Z'));
+        assert_eq!(
+            permit["authentication"]["keyId"],
+            invocation["authentication"]["keyId"]
+        );
+        let authority = TrustedAuthority::new(&home.conn, home.path(), UtcTime::now());
+        let mut resealed = permit.clone();
+        authority
+            .seal(&mut resealed, b"opencoven:coven-psyche-worker-stop:v1")
+            .unwrap();
+        assert_eq!(resealed, *permit);
+        for domain in [
+            &b"opencoven:coven-psyche-worker-admission:v1"[..],
+            b"opencoven:coven-psyche-host-admission:v1",
+        ] {
+            let mut retagged = permit.clone();
+            authority.seal(&mut retagged, domain).unwrap();
+            assert_ne!(retagged["integrity"], permit["integrity"]);
+        }
+    }
+
+    fn cancelled() -> (String, Option<String>, String, String, [i64; 3]) {
+        (
+            "cancelled".into(),
+            Some("cancelled".into()),
+            "cancelled".into(),
+            "cancelled".into(),
+            [1, 1, 1],
+        )
+    }
+
+    fn terminations(home: &Home) -> Vec<(String, String, String, String)> {
+        if !schema::has(&home.conn, schema::Adjunct::Termination).unwrap() {
+            return Vec::new();
+        }
+        let mut statement = home
+            .conn
+            .prepare("SELECT execution_id,role,assignment_digest,stop_permit_digest FROM automation_psyche_terminations_v1")
+            .unwrap();
+        statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn reconcile_with(conn: &Connection, home: &Path, lookup: Host<'_>) -> Value {
+        run(
+            command(json!({
+                "action": "coven.automations.psyche.reconcile.v1", "profile": OUTCOME,
+                "adoptionKey": KEY
+            })),
+            conn,
+            home,
+            |home, packet, mode| {
+                assert!(matches!(mode, HostOperation::Inspect));
+                lookup(home, packet, mode)
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_committed_stop_terminates_the_running_worker_and_settles_cancelled() {
+        for lane in 0..2 {
+            let (home, _project) = setup(outcome_request());
+            let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let stop_key = "stop:running-worker";
+            let answered = |_: &Path, packet: &Value, _: HostOperation| {
+                Err(terminated(terminated_report(packet, lane)))
+            };
+            let dispatched = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                stopping_host(
+                    &frames,
+                    &|index, conn, packet, lanes| {
+                        // Nothing is written before the owner stop commits.
+                        assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                        if index != lane {
+                            return None;
+                        }
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        assert!(write_stop(conn, home.path(), packet, lanes, &stops));
+                        // At most one stop per dispatch.
+                        assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                        Some(Err(terminated(terminated_report(packet, lane))))
+                    },
+                    &answered,
+                ),
+            );
+            assert_code(dispatched.unwrap_err(), ErrorCode::CancelPending);
+            let packet = required_packet(&home.conn, KEY).unwrap();
+            let (frames, stops) = (frames.into_inner(), stops.into_inner());
+            assert_eq!(frames.len(), lane + 1);
+            assert_eq!(stops.len(), 1);
+            check_stop_permit(&home, &packet, &stops[0], &frames[lane]);
+            assert_eq!(durable(&home), cancelled());
+            no_receipt(&home);
+            let report = terminated_report(&packet, lane);
+            assert_eq!(
+                terminations(&home),
+                vec![(
+                    EXECUTION.to_owned(),
+                    ROLES[lane].to_owned(),
+                    report["assignmentDigest"].as_str().unwrap().to_owned(),
+                    digest(&stops[0]).unwrap()
+                )]
+            );
+            // The retained termination is immutable and never deleted.
+            for sql in [
+                "UPDATE automation_psyche_terminations_v1 SET role='other'",
+                "DELETE FROM automation_psyche_terminations_v1",
+            ] {
+                assert!(home.conn.execute(sql, []).is_err());
+            }
+
+            // The confirmation survives a restart: the stop replays as cancelled, and
+            // reconciliation shows the host's own report.
+            let reopened = reopen(&home);
+            let (code, body) = stop_answer(&home, &packet, stop_key);
+            assert_eq!(code, 200, "{body}");
+            assert_eq!(body["status"], "cancelled", "{body}");
+            let observed = reconcile_with(&reopened, home.path(), &answered);
+            assert_eq!(observed["hostStatus"], "worker_terminated");
+            assert_eq!(observed["stop"]["state"], "confirmed_terminated");
+            assert_eq!(observed["admission"], "issuance_committed");
+            assert!(observed["receiptId"].is_null());
+            // A replayed dispatch only reads, and changes nothing.
+            let replay = run(dispatch(OUTCOME), &reopened, home.path(), &answered);
+            assert_code(replay.unwrap_err(), ErrorCode::IllegalTransition);
+            assert_eq!(durable(&home), cancelled());
+            // A store holding the termination still opens.
+            schema::check_existing_schema(&reopened).unwrap();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Unconfirmed {
+        /// The stop committed, but this process wrote none.
+        NoStopWritten,
+        AmbiguousWrite,
+        OtherExecution,
+        OtherAssignment,
+        OtherRole,
+        /// The answer was lost or the host timed out after the stop was written.
+        Lost,
+        Indeterminate,
+    }
+
+    #[test]
+    fn only_the_live_answer_to_the_written_stop_confirms_it() {
+        for case in [
+            Unconfirmed::NoStopWritten,
+            Unconfirmed::AmbiguousWrite,
+            Unconfirmed::OtherExecution,
+            Unconfirmed::OtherAssignment,
+            Unconfirmed::OtherRole,
+            Unconfirmed::Lost,
+            Unconfirmed::Indeterminate,
+        ] {
+            let (home, _project) = setup(outcome_request());
+            let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+            let stop_key = "stop:unconfirmed";
+            let answered = |_: &Path, packet: &Value, _: HostOperation| {
+                Err(terminated(terminated_report(packet, 0)))
+            };
+            let dispatched = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                stopping_host(
+                    &frames,
+                    &|_, conn, packet, lanes| {
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        if matches!(case, Unconfirmed::AmbiguousWrite) {
+                            let failure =
+                                worker::stop_running(conn, home.path(), packet, lanes, |permit| {
+                                    stops.borrow_mut().push(permit.clone());
+                                    Err(anyhow!("pipe failed after partial delivery"))
+                                })
+                                .unwrap_err();
+                            assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                            return Some(Err(failure));
+                        }
+                        if !matches!(case, Unconfirmed::NoStopWritten) {
+                            assert!(write_stop(conn, home.path(), packet, lanes, &stops));
+                        }
+                        let mut report = terminated_report(packet, 0);
+                        Some(Err(match case {
+                            Unconfirmed::AmbiguousWrite => unreachable!(),
+                            Unconfirmed::NoStopWritten => terminated(report),
+                            Unconfirmed::OtherExecution => {
+                                report["executionId"] =
+                                    json!("psyche-execution:01M9Z178DEESWCFV26BM0F642H");
+                                terminated(report)
+                            }
+                            Unconfirmed::OtherAssignment => {
+                                report["assignmentDigest"] =
+                                    json!(format!("sha256:{}", "11".repeat(32)));
+                                terminated(report)
+                            }
+                            Unconfirmed::OtherRole => terminated(terminated_report(packet, 1)),
+                            Unconfirmed::Lost => anyhow!("consumer deadline"),
+                            Unconfirmed::Indeterminate => host::LookupFailure::Indeterminate.into(),
+                        }))
+                    },
+                    &answered,
+                ),
+            );
+            assert_code(dispatched.unwrap_err(), ErrorCode::IllegalTransition);
+            assert_eq!(
+                stops.borrow().len(),
+                usize::from(!matches!(case, Unconfirmed::NoStopWritten)),
+                "{case:?}"
+            );
+            assert_eq!(durable(&home), live(), "{case:?}");
+            no_receipt(&home);
+            assert!(terminations(&home).is_empty());
+            assert!(!schema::has(&home.conn, schema::Adjunct::Termination).unwrap());
+            // A later lookup may show the host's termination. It never settles the stop.
+            let reopened = reopen(&home);
+            let observed = reconcile_with(&reopened, home.path(), &answered);
+            assert_eq!(observed["hostStatus"], "worker_terminated", "{case:?}");
+            assert_eq!(observed["stop"]["state"], "requested", "{case:?}");
+            assert_eq!(observed["disposition"], "indeterminate", "{case:?}");
+            let replay = run(dispatch(OUTCOME), &reopened, home.path(), &answered);
+            assert_code(replay.unwrap_err(), ErrorCode::IllegalTransition);
+            let (code, error) = stop(&home, &packet_of(&home), stop_key);
+            assert_eq!((code, error), (409, json!("CANCEL_PENDING")), "{case:?}");
+            assert_eq!(durable(&home), live(), "{case:?}");
+        }
+    }
+
+    fn packet_of(home: &Home) -> Value {
+        required_packet(&home.conn, KEY).unwrap()
+    }
+
+    #[test]
+    fn a_result_retained_before_the_stop_is_answered_still_wins() {
+        let (home, _project) = setup(outcome_request());
+        let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let stop_key = "stop:after-result";
+        let completed = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            stopping_host(
+                &frames,
+                &|index, conn, packet, lanes| {
+                    if index == 1 {
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        // The stop crosses the pipe, but the worker's result was read first.
+                        assert!(write_stop(conn, home.path(), packet, lanes, &stops));
+                    }
+                    None
+                },
+                &pair_host,
+            ),
+        )
+        .unwrap();
+        let packet = packet_of(&home);
+        assert_eq!(completed["result"], aggregate(&packet));
+        assert_eq!(stops.borrow().len(), 1);
+        assert_eq!(durable(&home), live());
+        assert!(terminations(&home).is_empty());
+        let reopened = reopen(&home);
+        let report = reconcile(&reopened, home.path(), OUTCOME);
+        assert_eq!(report["stop"]["state"], "effect_observed");
+        assert_eq!(report["disposition"], "result_available");
+        run(
+            settle(OUTCOME, &completed["result"]),
+            &reopened,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+        let (_, late) = stop(&home, &packet, stop_key);
+        assert_eq!(late, "ILLEGAL_TRANSITION");
+        assert!(terminations(&home).is_empty());
+    }
+
+    #[test]
+    fn a_stop_that_cannot_be_prepared_leaves_the_worker_to_finish() {
+        let (home, _project) = setup(outcome_request());
+        let (frames, stops) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+        let stop_key = "stop:unprepared";
+        let completed = run(
+            dispatch(OUTCOME),
+            &home.conn,
+            home.path(),
+            stopping_host(
+                &frames,
+                &|index, conn, packet, lanes| {
+                    if index == 1 {
+                        let (code, error) = stop(&home, packet, stop_key);
+                        assert_eq!((code, error), (409, json!("CANCEL_PENDING")));
+                        // Another writer holds the gate, so the recheck under it fails.
+                        let holder = reopen(&home);
+                        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+                        conn.busy_timeout(Duration::from_millis(1)).unwrap();
+                        assert!(!write_stop(conn, home.path(), packet, lanes, &stops));
+                        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+                        holder.execute_batch("ROLLBACK").unwrap();
+                        assert!(stops.borrow().is_empty());
+                    }
+                    // The worker's result is read before any later quiet interval.
+                    None
+                },
+                &pair_host,
+            ),
+        )
+        .unwrap();
+        let packet = packet_of(&home);
+        assert_eq!(completed["result"], aggregate(&packet));
+        assert_eq!(frames.borrow().len(), 2);
+        assert!(stops.borrow().is_empty());
+        assert!(terminations(&home).is_empty());
+        assert_eq!(durable(&home), live());
+        let reopened = reopen(&home);
+        run(
+            settle(OUTCOME, &completed["result"]),
+            &reopened,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        assert_eq!(durable(&home), settled("succeeded"));
+        let (_, late) = stop(&home, &packet, stop_key);
+        assert_eq!(late, "ILLEGAL_TRANSITION");
+    }
+
+    /// The live channel itself: a scripted child stands in for the installed pair, so the
+    /// producer's own pipe reader, stop poll and exit classification run unchanged.
+    #[test]
+    fn the_live_channel_carries_one_stop_and_its_exact_answer() {
+        for exit in [4, 0] {
+            let (home, _project) = setup(outcome_request());
+            let root = home.path().to_path_buf();
+            let scratch = tempfile::tempdir().unwrap();
+            let dir = scratch.path().to_path_buf();
+            let frame = RefCell::new(Value::Null);
+            let stop_key = "stop:live-channel";
+            let dispatched = run(
+                dispatch(OUTCOME),
+                &home.conn,
+                home.path(),
+                |home_path: &Path, packet: &Value, mode: HostOperation| match mode {
+                    HostOperation::NegotiatePair(_) => Ok(json!({
+                        "workerEnrollment": enrollment(), "workerAdmission": WORKER_ADMISSION
+                    })),
+                    HostOperation::Adopt(..) => {
+                        let lane = lane_frame(packet, 0);
+                        *frame.borrow_mut() = lane.clone();
+                        let challenge =
+                            json!({"status": "admission_challenge", "nonce": fresh_host_nonce()});
+                        let report = terminated_report(packet, 0);
+                        let script = format!(
+                            "printf '%s\\n' '{challenge}'\n\
+                             IFS= read -r permit || exit 9\n\
+                             printf '%s\\n' '{lane}'\n\
+                             IFS= read -r admitted || exit 9\n\
+                             : > '{dir}/admitted'\n\
+                             IFS= read -r stop || exit 9\n\
+                             printf '%s\\n' \"$stop\" > '{dir}/stop.json'\n\
+                             printf '%s\\n' '{report}'\n\
+                             exit {exit}\n",
+                            dir = dir.display()
+                        );
+                        let mut command = std::process::Command::new("/bin/sh");
+                        command.arg("-c").arg(script);
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                // The owner stops the attempt on its own connection while
+                                // the admitted worker runs.
+                                let deadline = Instant::now() + Duration::from_secs(8);
+                                while !dir.join("admitted").exists() {
+                                    if Instant::now() > deadline {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                                let conn = crate::store::open_store(&crate::api::store_path(&root))
+                                    .unwrap();
+                                let (code, body) = route_action_with_authority(
+                                    json!({
+                                        "action": "coven.automations.attempt.cancel.v1",
+                                        "attemptId": packet["invocation"]["attemptId"],
+                                        "adoptionKey": stop_key
+                                    }),
+                                    &conn,
+                                    &NoopSessionRuntime,
+                                    CommandAuthority::OwnerLocal,
+                                );
+                                assert_eq!(code, 409);
+                                assert_eq!(body.error.unwrap()["code"], "CANCEL_PENDING");
+                            });
+                            host::converse(command, home_path, packet, mode)
+                        })
+                    }
+                    _ => panic!("a pair dispatch reached another host operation"),
+                },
+            );
+            let packet = packet_of(&home);
+            let written: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("stop.json")).unwrap()).unwrap();
+            check_stop_permit(&home, &packet, &written, &frame.borrow());
+            if exit == 4 {
+                assert_code(dispatched.unwrap_err(), ErrorCode::CancelPending);
+                assert_eq!(durable(&home), cancelled());
+                assert_eq!(terminations(&home).len(), 1);
+                let (code, body) = stop_answer(&home, &packet, stop_key);
+                assert_eq!(
+                    (code, &body["status"]),
+                    (200, &json!("cancelled")),
+                    "{body}"
+                );
+            } else {
+                // The same report without the host's unavailable exit confirms nothing.
+                assert_code(dispatched.unwrap_err(), ErrorCode::IllegalTransition);
+                assert_eq!(durable(&home), live());
+                assert!(terminations(&home).is_empty());
+            }
+            no_receipt(&home);
+        }
+    }
+
     #[test]
     fn a_lane_is_admitted_only_for_the_exact_signed_assignment() {
         let (home, _project) = setup(outcome_request());
@@ -2861,7 +3763,7 @@ mod pair_outcomes {
                     let id = packet["invocation"]["authentication"]["keyId"]
                         .as_str()
                         .unwrap();
-                    let at = Utc::now() + TimeDelta::milliseconds(1);
+                    let at = UtcTime::now() + jiff::SignedDuration::from_millis(1);
                     if revoke {
                         authority_keys::revoke_key(&conn, home.path(), id, "incident", at).unwrap();
                     } else {

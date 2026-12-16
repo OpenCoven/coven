@@ -80,6 +80,7 @@ jobs:
         with:
           node-version-file: .node-version
       - run: python scripts/check-coven-privacy-test.py
+      - run: python3 scripts/check-chat-release-test.py
       - run: python scripts/check-secrets-test.py
       - run: python3 scripts/check-api-contract-docs-test.py
       - run: python3 scripts/check-api-contract-docs.py
@@ -269,6 +270,33 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # #1961: the Linux job above never compiles `cfg(windows)` code, and the
+  # Windows test legs neither lint nor run on pull requests. This check-only
+  # leg keeps the documented clippy gate passing on Windows before merge.
+  rust-lint-windows:
+    name: Rust lint (Windows)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1
+          components: clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-rust-lint-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-rust-lint-
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   # Native audit and each workspace shard retain independent 20-minute
   # acceptance budgets; all are required before the stable PR gate can pass.
@@ -539,17 +567,20 @@ jobs:
   # macOS runner. Before this existed the macOS workspace suite had no CI job at
   # all -- only AFS mount coverage -- so that leg of the release reliability gate
   # depended on an operator remembering to run it locally.
+  # Cold builds alone have taken 28 minutes (#2119). Skip debug symbols
+  # and incremental artifacts on disposable runners. Keep the same profile
+  # and cache namespace in the restore-only Threads and relay job below.
   rust-test-macos:
     name: Rust tests (macOS, ${{ matrix.shard }})
     needs: changes
     if: ${{ github.event_name == 'push' && needs.changes.outputs.rust == 'true' }}
     runs-on: macos-26
-    # 30 minutes is a hang guard, not a measured budget. The unsplit workspace
-    # plus Threads job outgrew it: main pushes 34a60ab5 and 3058b30b were
-    # cancelled at the limit (#1687), with the workspace step alone at
-    # 1,088-1,399 s. The workspace is split with the Windows predicate below and
-    # the Threads feature build moved to `threads-test-macos`, so each job keeps
-    # the same guard with headroom and the same tests run exactly once.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    # Keep the #1687 split and its hang guard. The rest shard ran out of
+    # time during or after relay tests on three pushes (#2042). Run that
+    # package once alongside Threads, outside both workspace shards.
     timeout-minutes: 30
     # Same predicate as `rust-test-windows`: `named` runs every test whose name
     # contains a token and `rest` skips exactly those. `fail-fast: false` keeps
@@ -573,25 +604,27 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-rust-test-no-debug-v1-
       # `--no-fail-fast`: cargo stops after the first failing test target, and
       # this job is the only place the macOS-only crates run at all. Without it
       # one flaky target hides every target ordered after it -- the Seatbelt
       # conformance suite in `coven-restricted-runtime-macos` had never once
       # executed in CI, because runs kept dying earlier in `coven-client`.
-      - run: cargo test --workspace --locked --no-fail-fast -- ${{ matrix.test-args }}
+      - run: cargo test --workspace --locked --no-fail-fast --exclude coven-relay -- ${{ matrix.test-args }}
 
-  # The Threads feature build is a second build profile; like
-  # `threads-test-windows`, it runs in its own job so the workspace shards
-  # cannot consume its budget (#1687). Push-only for the same billing reason as
-  # `rust-test-macos`.
+  # The separate Threads profile (#1687) had room for the relay suite
+  # in the measured push window (#2042). Both run on the same macOS
+  # runner without adding a job or changing the push-only route.
   threads-test-macos:
-    name: Threads daemon tests (macOS)
+    name: Threads daemon and relay tests (macOS)
     needs: changes
     if: ${{ github.event_name == 'push' && needs.changes.outputs.rust == 'true' }}
     runs-on: macos-26
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -604,17 +637,22 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-rust-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-rust-test-no-debug-v1-
       - name: Exercise isolated Threads clock feature
         if: ${{ !cancelled() }}
         run: cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_
       - name: Exercise real-daemon Threads journeys
         if: ${{ !cancelled() }}
         run: cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock --test threads_identity_invariants --test threads_protected_intake --test threads_terminal_recovery --no-fail-fast
+      # Run even after a Threads failure to retain the independent result.
+      # Do not enable the Threads clock feature for this package.
+      - name: Run the relay suite
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p coven-relay --no-fail-fast
 
-  # `rust-test-macos` runs the whole workspace but only on `push`, because
+  # Full macOS workspace coverage runs only on `push`, because
   # macOS runners bill at ~10x Linux. That split is right for the workspace and
   # wrong for one crate: `coven-restricted-runtime-macos` holds the Seatbelt
   # kernel-conformance evidence and compiles to nothing off macOS, so no Linux
@@ -1171,6 +1209,7 @@ jobs:
       - automations-protocol-bundle
       - automations-authority-profile-bundle
       - rust-lint-linux
+      - rust-lint-windows
       - native-audit-linux
       - rust-test-linux
       - threads-test-linux
@@ -1211,6 +1250,8 @@ jobs:
               required_jobs.extend(["native-audit-linux", "rust-test-linux"])
               if os.environ["GITHUB_EVENT_NAME"] != "pull_request":
                   required_jobs.extend(["rust-test-windows", "relay-test-windows", "threads-test-windows"])
+              if os.environ["GITHUB_EVENT_NAME"] == "push":
+                  required_jobs.extend(["rust-test-macos", "threads-test-macos"])
           if os.environ["GITHUB_EVENT_NAME"] == "push":
               required_jobs.append("npm-onboarding-main")
           elif jobs["changes"]["outputs"].get("npm_packaging") == "true":

@@ -530,7 +530,10 @@ fn search_path(program: &Path) -> Result<String, AdmissionError> {
 /// Refuses a project folder that is the filesystem root, the owner's home
 /// or a folder holding it, after links and `..` are resolved. A folder that
 /// cannot be resolved is left to the reader, which refuses it.
-fn supported_project(project: &Path, owner_home: Option<&Path>) -> Result<(), AdmissionError> {
+pub(crate) fn supported_project(
+    project: &Path,
+    owner_home: Option<&Path>,
+) -> Result<(), AdmissionError> {
     let Ok(project) = fs::canonicalize(project) else {
         return Ok(());
     };

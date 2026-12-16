@@ -24,6 +24,97 @@ Press Enter again on a detail to read local excerpts. Use O or `/open https://do
 
 External content is untrusted. The reader uses query-free HTTPS on docs.rs, gpui.rs, ratatui.rs, docs.opencoven.ai and the five GitHub repository roots in `reader.rs`. It refuses redirects and proxy inheritance, executes no scripts and submits no forms. There is a four-second connection timeout and a ten-second request timeout. HTML input is limited to 2,000,000 bytes and the display to 350 excerpts of 260 characters each. Truncated pages can omit matches. Reading or pinning never submits text for inference.
 
+## Terminal browser
+
+Run `coven tui --browser` or press F2 in native chat. Esc returns to the previous view and preserves the draft. Use Tab or the numbers to switch tabs. Press the period key or click Coven for a command menu. Press ? for help. At 32 × 12 and above, narrow windows stack the list and detail. Enter expands a detail, arrows or the wheel scroll it, and Esc collapses it. The release sample is available separately on 9.
+
+### Inspect a session
+
+From chat or the Ctrl+G inspector, F3 opens the current session or the selected reply. Chat also accepts `/browser review`. Use 7 and Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.
+
+The selected review follows new daemon events while its tab is visible. The reader checks running sessions about every 600 ms and idle streams every two seconds. It loads up to 2,048 events per request cycle, then continues from the cursor. A quiet cycle reuses the rendered review. Exit and kill records stop live polling. R reloads from the beginning through the normal local daemon client. After a connection failure the reader retries up to three times. A changed identity or archive invalidates the review.
+
+| Key | View | What to look for |
+| --- | --- | --- |
+| 1 | Overview | Request, harness, project, status, reply and outstanding questions. Enter jumps from a summary to its records. |
+| 2 | Changes | N and P move between files. Brackets cycle through text hunks and the full excerpt. Enter expands the patch. A jumps to a reported edit’s event in recent activity. D looks up a Ward proposal by ID. |
+| 3 | Activity | The latest 128 events with up to 1,024 characters per input or output excerpt. Stay at the top to follow new events or select an older event to hold your place. |
+| 4 | Evidence | Handoff, signals, reply provenance, daemon exit code or kill event. A process exit alone cannot prove that a check passed or a file was written. |
+
+### Compare reported edits
+
+The review separates harness reports from AgentFS records. It recognizes completed Codex text patches and matching Claude Code Edit or Write calls and results. It keeps the latest supported report for up to 24 paths per session. Reports are unverified, including when a reply is selected. Shell commands, edits made by other processes, binary changes, oversized frames and unsupported paths can be missing. Activity helps explain missing reports. A dirty working tree alone never attributes a change to an agent.
+
+Press S on a file to read a snapshot from this terminal’s project. Brackets move between hunks, arrows scroll, and S returns to the diff. Comparison uses the reported Git blob ID or the after text reconstructed from a matching tool result. Matching bytes establish agreement with the report only. Later edits can make the line numbers stale. Source reads require an explicit keypress, a matching project and a regular UTF-8 file of at most 512 KiB. Hidden paths, symlinks and multiply linked files are excluded. No source is sent to a model by this action.
+
+AgentFS retains the inspector’s session binding checks and limits of two deltas and four files per delta. A write receipt names the recorded commit. A Ward decision belongs to its proposal and establishes no session link. Missing or stale evidence stays visible. If a selected reply cannot be matched on replay, refresh or reopen the session.
+
+### Start work and follow up
+
+For a live trial, open native chat in a disposable Git project with Codex available. Enter `/work use apply_patch to add a short README.md`. Review the project and requested access. If Cast asks for confirmation, accepting takes you to a separate access prompt. Type `work` to authorize one Codex workspace-write turn, or press Esc to cancel. This policy permits commands and edits without individual prompts. Temporary directories and network access may be available. The request adds no extra directories and permits no escalation. An incompatible daemon cannot launch that turn. Ordinary chat keeps its existing launch policy.
+
+Press F on a review after the reply settles to draft a question in its original chat. Changes can include the selected filename and hunk line in the draft. Ctrl+U clears the suggested wording, Esc discards the draft, and Enter sends it after rechecking the session and conversation. Follow-ups never carry a one-turn write grant. The project’s conversation file retains up to 32 session-to-thread bindings created by native chat. Attached sessions, a different project, a changed thread and an existing draft prevent redirection. Use `/clear` or `/new` to forget those bindings.
+
+T makes a local follow-up checklist from a verified review. I imports a compatible completed reply from that review. S on either page requests the original session and validates the reference again. A page can outlive its source. Its checkboxes never change execution, decisions or receipts.
+
+### Resize regression check
+
+On macOS, review a completed session with a reported file edit in a 118 × 32 terminal. Resize to 208 × 48 and immediately press S once. The file should appear without a second key. Press S again to return. When automating with a pseudo-terminal, resize before draining the last diff redraw and submit the first S during the wide redraw. Repeat at narrow sizes down to 32 × 12. Check for a restored terminal on exit.
+
+### GitHub projects
+
+Tab 0 opens the GitHub project picker. It makes no network request until you choose a project. Press O and enter `Organization/Repo`, paste a canonical GitHub tree or blob URL, or select a suggestion. In native chat use `/browser OpenCoven/coven`. You can also open a project or file from the command line.
+
+```sh
+coven tui --browser OpenCoven/coven
+coven tui --browser 'https://github.com/OpenCoven/coven/blob/main/Cargo.toml#L3'
+```
+
+Use the arrows and Enter or click a file or folder. Slash filters the current file list. Press F to find a name or text, R to read a README and `:` to jump to a numbered source line. Use Home, End and Page Up or Page Down to move quickly. Long lines wrap. Use < and > to read a block taller than the pane. A wide window shows files beside the README or open file. Left focuses the previously visited folder and Right returns to the file. Backspace or the breadcrumb opens the parent. Brackets move through cached history. V accepts a branch name. Submit an empty branch to return to the default. If GitHub does not identify the branch, parent navigation can return to the repository root.
+
+T refreshes the page or retries an unsuccessful request. Esc discards a pending result. W opens the displayed address with your system browser, which can handle sign-in and files GitHub omits from its HTML. The terminal uses GitHub’s public HTML without credentials, scripts, proxies or redirects. It follows file and directory links within the chosen project. The separate docs allowlist stays unchanged. Each request has the reader’s timeout and 2,000,000-byte limit. The explorer shows up to 1,000 directory entries or 4,000 source lines of 1,024 characters each. Markdown uses the reader’s excerpt limits. Source colors follow the token classes in the HTML when available.
+
+P toggles a bookmark for the current page and position. B shows bookmarks and recent projects. Enter resumes a location, Delete removes it, and Esc returns. The local profile keeps up to 20 bookmarks, 12 recent repositories and 40 reading positions in `github-reading.json`. This file stores URLs and row numbers. No page bodies or generated answers are saved there. Positions can shift when the branch changes. To forget all saved locations, close the UI and remove that file from your Coven home.
+
+### From source to an interactive page
+
+Browse without a model, or configure the optional local model described below. On a directory, X previews a sample of the directory listing and README. In a file, X previews up to 40 rows starting at the cursor. For an exact range, press A at one end, move to the other and press X. The excerpt is limited to 4 KiB. Inspect it with the arrows. Press C to create a local reading plan without any inference. For model assistance, choose 1 for an overview, 2 for an onboarding checklist or 3 for an explanation. Only Y submits this excerpt and the chosen instruction to the local model. Esc closes the review without sending. Cancelling after submission discards the response but cannot retract input already sent.
+
+The page on tab 5 is an unverified draft. Space toggles tasks locally. X shows the original excerpt, and S returns to the source position. A live URL may change after the snapshot. E sends the previous draft with the revision request. No command inside an excerpt or model response is executed. Neither browsing nor generation grants permission to change a repository.
+
+### Other pages
+
+On tab 6 press D for the Coven manual or O for an approved URL. The reader groups headings, paragraphs, code and links. Wide terminals also show an outline. Use N for the next heading, L for the next link, Enter to follow it and brackets for document history. Press F to find text, P to pin the current block and B to browse pins. The same source restrictions and size limits apply as in the inspector.
+
+Ask for a Markdown list in chat, then use `/browser reply` or press I in the browser. Tab 5 accepts up to 32 list items. A line like `- [ ] Pack boots` creates a checkbox and `- 40% Food` creates a bar. Imported checkboxes start unchecked. Space toggles the selected task and U undoes a change. Imported pages are unverified local notes. They cannot run commands or authorize actions.
+
+With the optional local model configured below, G sends a one-line instruction for a new page and E sends the revision instruction and previous locally generated page. These explicit page requests are separate from `/ai`. G and E never automatically attach a chat list, reader content or daemon record. A revised page can contain text derived from an excerpt you previously submitted. The reply can contain up to 12 rows. Revising keeps checks and focus on unambiguous rows whose kind, label and content are unchanged. Esc discards a pending result. Revise an imported page through chat and import it again.
+
+### Keep or forget a page
+
+Press L for project pages, or use tab 5 and B. L in Docs retains its link shortcut. Arrows and Enter open a page. Brackets cycle pages except on a diff, where they select hunks. Left and Right revisit locations. P saves the current page including its original GitHub excerpt or session reference. M renames it. Use Z or Delete and type `forget` to remove it. GitHub browsing history has its own controls.
+
+The library accepts 24 open pages including up to 12 explicitly saved pages. Saved changes and reading positions are written on navigation or clean exit. Drafts can be discarded by a conversation reset or exit. Saved pages survive both. Files are local plaintext under the selected Coven home, scoped by a hash of the canonical project path. Treat them like the source material. The 1 MiB library uses a private temporary file and atomic replacement. Close competing clients and reopen before saving after a conflict. If the file is invalid, the client leaves it untouched. To clear an entire library, close clients and remove only its `terminal-pages-<project hash>.json`. A previous CLI that lacks this feature ignores the library.
+
+### Propose an interactive layout
+
+Use I on a completed assistant message containing a single JSON object or a fenced `coven-page` block. The following example creates a jump and a local task.
+
+```json
+{
+  "version": 1,
+  "page": {
+    "title": "First review",
+    "rows": [
+      {"id":"jump","kind":"link","label":"Read the checklist","detail":"verify"},
+      {"id":"verify","kind":"task","label":"Verify the change","detail":"Check the diff and receipt separately."}
+    ]
+  }
+}
+```
+
+Each row needs a unique ASCII ID of up to 64 letters, digits, dots, underscores or hyphens. A link names another row in the same page. Use `heading`, `note`, `group`, `task`, `chart`, `table`, `tree`, `source`, `code`, `diff`, `event`, `card` and `link` or a progress value such as `{"percent":40}` for the kind. Chart detail contains up to 64 space-separated integers from 0 to 100. Tables use pipe-separated columns with a header. Use a filename as the code label for highlighting. The renderer treats all fields as untrusted data, including cards and source labels. Unknown fields, invalid links, unsupported versions, oversized input and malformed rows leave the previous page intact. Limits are 64 KiB of input, 64 rows, 48 KiB across row strings and 8 KiB per detail.
+
 ## Optional layout proposals
 
 The default CLI contains no desktop or inference adapter. The optional desktop companion remains a separate experiment tracked on #2012. Test the common controller and explicitly exercise the public reader with these commands.

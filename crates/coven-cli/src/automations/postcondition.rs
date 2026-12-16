@@ -6,9 +6,10 @@
 //! with a `postcondition_unmet:` or `blocked:` reason instead of `succeeded`.
 //! Routines that declare no postcondition keep exit-code success.
 
+use crate::timestamp::UtcTime;
 use std::path::{Component, Path};
 
-use chrono::{DateTime, Days, NaiveDate, Utc};
+use jiff::civil::Date;
 use regex::{Regex, RegexBuilder};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -75,7 +76,7 @@ fn is_false(value: &bool) -> bool {
 pub(crate) struct RunContext<'a> {
     pub cwd: Option<&'a str>,
     pub timezone: RoutineTimezone,
-    pub started_at: DateTime<Utc>,
+    pub started_at: UtcTime,
     /// The session's clean output.
     pub output: &'a str,
 }
@@ -149,7 +150,7 @@ impl RoutinePostcondition {
         if final_line.starts_with(FAILED_PREFIX) {
             return unmet("the final output line reports failure");
         }
-        let (today, yesterday) = match local_dates(run.timezone, run.started_at) {
+        let (today, yesterday) = match local_dates(run.timezone.clone(), run.started_at) {
             Ok(dates) => dates,
             Err(_) => return unmet("the run's local date could not be resolved"),
         };
@@ -200,7 +201,10 @@ impl RoutinePostcondition {
                 let Ok(modified) = metadata.modified() else {
                     return unmet("the declared file's modification time could not be read");
                 };
-                if DateTime::<Utc>::from(modified) + MTIME_SLACK < run.started_at {
+                let Some(modified) = UtcTime::from_system(modified) else {
+                    return unmet("the declared file's modification time could not be represented");
+                };
+                if modified + MTIME_SLACK < run.started_at {
                     return unmet("the declared file was not modified during this run");
                 }
             }
@@ -211,10 +215,10 @@ impl RoutinePostcondition {
 
 /// Filesystems stamp writes from a coarse clock that can trail the system
 /// clock; a run's own write must never look older than its start.
-const MTIME_SLACK: chrono::Duration = chrono::Duration::seconds(2);
+const MTIME_SLACK: jiff::SignedDuration = jiff::SignedDuration::from_secs(2);
 
-fn sample_date() -> NaiveDate {
-    NaiveDate::from_ymd_opt(2000, 1, 1).expect("a valid sample date")
+fn sample_date() -> Date {
+    Date::new(2000, 1, 1).expect("a valid sample date")
 }
 
 /// The values a run substitutes for each placeholder.
@@ -225,12 +229,12 @@ struct Placeholders {
 }
 
 impl Placeholders {
-    fn new(cwd: Option<&str>, today: NaiveDate, yesterday: NaiveDate) -> Self {
+    fn new(cwd: Option<&str>, today: Date, yesterday: Date) -> Self {
         Self {
             // `{cwd}/x` must not become `//x` for a cwd with a trailing slash.
             cwd: cwd.map(|cwd| cwd.trim_end_matches(['/', '\\']).to_owned()),
-            today: today.format("%Y-%m-%d").to_string(),
-            yesterday: yesterday.format("%Y-%m-%d").to_string(),
+            today: today.to_string(),
+            yesterday: yesterday.to_string(),
         }
     }
 
@@ -289,18 +293,14 @@ fn has_parent_component(path: &str) -> bool {
 }
 
 /// The run's start date and the day before it, in `timezone`.
-fn local_dates(
-    timezone: RoutineTimezone,
-    started_at: DateTime<Utc>,
-) -> Result<(NaiveDate, NaiveDate), String> {
-    let today = match timezone.resolve_for_persistence()? {
-        RoutineTimezone::Utc => started_at.date_naive(),
-        RoutineTimezone::Iana(timezone) => started_at.with_timezone(&timezone).date_naive(),
-        RoutineTimezone::Local => return Err("timezone did not resolve".to_string()),
-    };
+fn local_dates(timezone: RoutineTimezone, started_at: UtcTime) -> Result<(Date, Date), String> {
+    let zone = timezone.resolve_for_persistence()?.zone()?;
+    let today = zone
+        .to_datetime(super::schedule::schedule_second(started_at)?)
+        .date();
     let yesterday = today
-        .checked_sub_days(Days::new(1))
-        .ok_or_else(|| "the run's start date has no previous day".to_string())?;
+        .yesterday()
+        .map_err(|_| "the run's start date has no previous day".to_string())?;
     Ok((today, yesterday))
 }
 
@@ -352,7 +352,7 @@ pub(crate) fn check_run(
     let Some(Ok(started_at)) = started_at
         .as_deref()
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .map(DateTime::parse_from_rfc3339)
+        .map(crate::timestamp::parse_rfc3339)
     else {
         return unmet("the run's start time could not be read");
     };
@@ -366,7 +366,7 @@ pub(crate) fn check_run(
     Ok(postcondition.unmet_reason(&RunContext {
         cwd: definition.get("cwd").and_then(Value::as_str),
         timezone,
-        started_at: started_at.with_timezone(&Utc),
+        started_at,
         output: &output,
     }))
 }
@@ -374,7 +374,6 @@ pub(crate) fn check_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
     use serde_json::json;
 
     fn echo_shape() -> Value {
@@ -395,12 +394,12 @@ mod tests {
     }
 
     /// 2026-11-22T18:00Z is 12:00 in Chicago, so yesterday is 2026-11-21.
-    fn noon_chicago() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 22, 18, 0, 0).unwrap()
+    fn noon_chicago() -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 11, 22, 18, 0, 0).unwrap()
     }
 
     fn chicago() -> RoutineTimezone {
-        RoutineTimezone::Iana("America/Chicago".parse().unwrap())
+        RoutineTimezone::parse("America/Chicago").unwrap()
     }
 
     struct Workspace {
@@ -426,11 +425,11 @@ mod tests {
 
         /// A run that started `offset` from now, so a file written now was
         /// written during it (negative) or before it (positive).
-        fn run<'a>(&'a self, output: &'a str, offset: chrono::Duration) -> RunContext<'a> {
+        fn run<'a>(&'a self, output: &'a str, offset: jiff::SignedDuration) -> RunContext<'a> {
             RunContext {
                 cwd: Some(&self.cwd),
                 timezone: RoutineTimezone::Utc,
-                started_at: Utc::now() + offset,
+                started_at: UtcTime::now() + offset,
                 output,
             }
         }
@@ -450,12 +449,12 @@ mod tests {
         parse(value)
     }
 
-    fn before_start() -> chrono::Duration {
-        chrono::Duration::seconds(60)
+    fn before_start() -> jiff::SignedDuration {
+        jiff::SignedDuration::from_secs(60)
     }
 
-    fn after_start() -> chrono::Duration {
-        chrono::Duration::seconds(-60)
+    fn after_start() -> jiff::SignedDuration {
+        jiff::SignedDuration::from_secs(-60)
     }
 
     fn assert_reason(reason: Option<String>, prefix: &str, detail: &str) {
@@ -659,7 +658,7 @@ mod tests {
 
         // At 03:00Z it is still the 21st in Chicago, so yesterday is the 20th.
         let early = RunContext {
-            started_at: Utc.with_ymd_and_hms(2026, 11, 22, 3, 0, 0).unwrap(),
+            started_at: UtcTime::from_ymd_hms(2026, 11, 22, 3, 0, 0).unwrap(),
             ..run
         };
         assert_reason(
@@ -709,8 +708,8 @@ mod tests {
         assert_eq!(
             local_dates(chicago(), noon_chicago()).unwrap(),
             (
-                NaiveDate::from_ymd_opt(2026, 11, 22).unwrap(),
-                NaiveDate::from_ymd_opt(2026, 11, 21).unwrap()
+                Date::new(2026, 11, 22).unwrap(),
+                Date::new(2026, 11, 21).unwrap()
             )
         );
     }

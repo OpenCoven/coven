@@ -8,10 +8,10 @@
 //! across ticks, replicas, and restarts.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use super::definition::{RoutineDefinition, RoutineStatus};
@@ -104,9 +104,8 @@ pub fn ensure_occurrence_kind(conn: &Connection) -> Result<()> {
             rows
         };
         for (id, automation_id, scheduled_for) in rows {
-            let scheduled_at = chrono::DateTime::parse_from_rfc3339(&scheduled_for)
-                .with_context(|| format!("occurrence `{id}` has invalid scheduled_for"))?
-                .with_timezone(&Utc);
+            let scheduled_at = crate::timestamp::parse_rfc3339(&scheduled_for)
+                .with_context(|| format!("occurrence `{id}` has invalid scheduled_for"))?;
             let scheduled_id = format!("{automation_id}-{}", scheduled_at.timestamp_millis());
             if id == scheduled_id {
                 continue;
@@ -165,7 +164,7 @@ pub(crate) const SCHEDULER_PASS_BATCH_LIMIT: usize = 64;
 
 fn supersede_stale_misfires(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<()> {
     let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
@@ -249,7 +248,7 @@ pub fn claim_due_occurrence(
     automation_id: &str,
     owner: &str,
     lease_minutes: i64,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Option<String>, String> {
     claim_due_occurrence_inner(conn, automation_id, owner, lease_minutes, now, None, true)
 }
@@ -259,7 +258,7 @@ fn claim_due_occurrence_with_scheduler_fence(
     automation_id: &str,
     owner: &str,
     lease_minutes: i64,
-    now: DateTime<Utc>,
+    now: UtcTime,
     fence: &super::leadership::SchedulerFence,
 ) -> Result<Option<String>, String> {
     claim_due_occurrence_inner(
@@ -278,14 +277,14 @@ fn claim_due_occurrence_inner(
     automation_id: &str,
     owner: &str,
     lease_minutes: i64,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
     supersede_stale: bool,
 ) -> Result<Option<String>, String> {
     if lease_minutes <= 0 || lease_minutes > 24 * 60 {
         return Err("lease minutes must be 1..=1440".to_string());
     }
-    let expires = now + chrono::Duration::minutes(lease_minutes);
+    let expires = now + jiff::SignedDuration::from_mins(lease_minutes);
     let now_iso = iso(now);
     let expires_iso = iso(expires);
     let transaction = conn
@@ -536,12 +535,12 @@ pub fn insert_claimed_occurrence(
     automation_id: &str,
     owner: &str,
     lease_minutes: i64,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     if lease_minutes <= 0 || lease_minutes > 24 * 60 {
         return Err("lease minutes must be 1..=1440".to_string());
     }
-    let expires = now + chrono::Duration::minutes(lease_minutes);
+    let expires = now + jiff::SignedDuration::from_mins(lease_minutes);
     let now_iso = iso(now);
     let manual_scheduled_for = now.nanos_z();
     let expires_iso = iso(expires);
@@ -583,7 +582,7 @@ pub fn insert_claimed_occurrence(
 /// Marks pre-dispatch claims whose lease has expired as failed. Once runtime
 /// ownership is published, only terminal session evidence may settle the
 /// occurrence; an execution lease is not completion evidence.
-pub fn recover_expired_leases(conn: &Connection, now: DateTime<Utc>) -> Result<usize, String> {
+pub fn recover_expired_leases(conn: &Connection, now: UtcTime) -> Result<usize, String> {
     let now_iso = iso(now);
     let changed = conn
         .execute(
@@ -609,7 +608,7 @@ pub fn recover_expired_leases(conn: &Connection, now: DateTime<Utc>) -> Result<u
 
 pub(crate) fn recover_expired_leases_with_scheduler_fence(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     fence: &super::leadership::SchedulerFence,
 ) -> Result<usize, String> {
     let now_iso = iso(now);
@@ -658,7 +657,7 @@ pub fn settle_occurrence(
     occurrence_id: &str,
     terminal_state: &str,
     failure_reason: Option<&str>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     if !OCCURRENCE_TERMINAL_STATES.contains(&terminal_state) {
         return Err(format!(
@@ -686,7 +685,7 @@ pub fn settle_occurrence(
 pub fn mark_occurrence_running(
     conn: &Connection,
     occurrence_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<bool, String> {
     let changed = conn
         .execute(
@@ -701,13 +700,13 @@ pub fn mark_occurrence_running(
 
 /// One full tick: plan due slots, recover expired leases, then claim the
 /// earliest due occurrence of every ACTIVE routine that has one.
-pub fn tick(conn: &Connection, now: DateTime<Utc>) -> Result<TickReport> {
+pub fn tick(conn: &Connection, now: UtcTime) -> Result<TickReport> {
     tick_inner(conn, now, None)
 }
 
 pub(crate) fn tick_with_scheduler_fence(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     fence: &super::leadership::SchedulerFence,
 ) -> Result<TickReport> {
     if !fence.is_current(conn)? {
@@ -818,7 +817,7 @@ impl RecordedAssignedAuthority {
 fn recover_stale_scheduler_claims(
     conn: &Connection,
     fence: &super::leadership::SchedulerFence,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<usize> {
     let recovered = conn
         .execute(
@@ -843,7 +842,7 @@ fn recover_stale_scheduler_claims(
 
 fn tick_inner(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<TickReport> {
     let planning = plan_bounded_definition_page(conn, now, scheduler_fence)?;
@@ -901,7 +900,7 @@ fn tick_inner(
     Ok(report)
 }
 
-pub(crate) fn iso(instant: DateTime<Utc>) -> String {
+pub(crate) fn iso(instant: UtcTime) -> String {
     instant.millis_z()
 }
 
@@ -1157,7 +1156,7 @@ pub(crate) fn planning_cursor_definition_id(conn: &Connection) -> Result<Option<
 
 fn plan_bounded_definition_page(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     scheduler_fence: Option<&super::leadership::SchedulerFence>,
 ) -> Result<PlanningPass> {
     let page = planning_definition_page(conn)?;
@@ -1253,7 +1252,7 @@ fn active_definitions(conn: &Connection) -> Result<(Vec<RoutineDefinition>, Vec<
 pub(crate) fn verified_revision(
     current: &super::store::RoutineRecord,
     definition: &RoutineDefinition,
-) -> std::result::Result<(String, DateTime<Utc>), String> {
+) -> std::result::Result<(String, UtcTime), String> {
     let Some(current_digest) = current.definition_digest.clone() else {
         return Err(format!(
             "routine `{}` has unverifiable definition metadata",
@@ -1283,9 +1282,8 @@ pub(crate) fn verified_revision(
             definition.id
         ));
     }
-    let revision_updated_at = DateTime::parse_from_rfc3339(&current.updated_at)
-        .map(|timestamp| timestamp.with_timezone(&Utc))
-        .map_err(|error| {
+    let revision_updated_at =
+        crate::timestamp::parse_rfc3339(&current.updated_at).map_err(|error| {
             format!(
                 "routine `{}` has invalid revision updated_at: {error}",
                 definition.id
@@ -1333,7 +1331,7 @@ pub(crate) struct EligibleOccurrence {
 
 pub(crate) fn eligible_occurrences(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     limit: usize,
 ) -> Result<Vec<EligibleOccurrence>> {
     let active_definition_ids = active_definition_ids(conn)?;
@@ -1345,7 +1343,7 @@ pub(crate) fn eligible_occurrences(
 /// inside it, so the limit bounds the automation's rows, not a global page.
 pub(crate) fn eligible_occurrences_for_automation(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     limit: usize,
     automation_id: &str,
 ) -> Result<Vec<EligibleOccurrence>> {
@@ -1514,7 +1512,7 @@ impl std::fmt::Display for InvalidEligibleDefinition {
 impl std::error::Error for InvalidEligibleDefinition {}
 
 /// The caller owns the read snapshot spanning definition validation and this count.
-pub(crate) fn eligible_occurrence_count(conn: &Connection, now: DateTime<Utc>) -> Result<u64> {
+pub(crate) fn eligible_occurrence_count(conn: &Connection, now: UtcTime) -> Result<u64> {
     let (definitions, failures) = active_definitions(conn)?;
     // Scheduler claiming may skip invalid definitions. A diagnostic count must
     // not turn those failures into apparently complete empty/partial evidence.
@@ -1550,7 +1548,7 @@ pub(crate) fn eligible_occurrence_count(conn: &Connection, now: DateTime<Utc>) -
             return Err(InvalidEligibleTimestamp.into());
         }
         let timestamp = std::str::from_utf8(&timestamp).map_err(|_| InvalidEligibleTimestamp)?;
-        DateTime::parse_from_rfc3339(timestamp).map_err(|_| InvalidEligibleTimestamp)?;
+        crate::timestamp::parse_rfc3339(timestamp).map_err(|_| InvalidEligibleTimestamp)?;
         count = count
             .checked_add(1)
             .context("eligible automation count overflow")?;
@@ -1560,7 +1558,7 @@ pub(crate) fn eligible_occurrence_count(conn: &Connection, now: DateTime<Utc>) -
 
 fn eligible_occurrences_for_active_definition_ids(
     conn: &Connection,
-    now: DateTime<Utc>,
+    now: UtcTime,
     limit: usize,
     active_definition_ids: &BTreeSet<String>,
     automation_id: Option<&str>,
@@ -1594,7 +1592,7 @@ fn eligible_occurrences_for_active_definition_ids(
     candidates
         .into_iter()
         .map(|(id, automation_id, scheduled_for)| {
-            chrono::DateTime::parse_from_rfc3339(&scheduled_for).with_context(|| {
+            crate::timestamp::parse_rfc3339(&scheduled_for).with_context(|| {
                 format!("invalid scheduled occurrence timestamp `{scheduled_for}`")
             })?;
             Ok(EligibleOccurrence {
@@ -1606,7 +1604,7 @@ fn eligible_occurrences_for_active_definition_ids(
         .collect()
 }
 
-fn definition_created_at(conn: &Connection, id: &str) -> Result<DateTime<Utc>> {
+fn definition_created_at(conn: &Connection, id: &str) -> Result<UtcTime> {
     let created: String = conn
         .query_row(
             "SELECT created_at FROM automation_definitions WHERE id = ?1",
@@ -1614,8 +1612,7 @@ fn definition_created_at(conn: &Connection, id: &str) -> Result<DateTime<Utc>> {
             |row| row.get(0),
         )
         .with_context(|| format!("routine `{id}` has no definition row"))?;
-    chrono::DateTime::parse_from_rfc3339(&created)
-        .map(|parsed| parsed.with_timezone(&Utc))
+    crate::timestamp::parse_rfc3339(&created)
         .context("routine created_at is not a valid RFC3339 timestamp")
 }
 
@@ -1624,16 +1621,16 @@ fn definition_created_at(conn: &Connection, id: &str) -> Result<DateTime<Utc>> {
 /// `None` when the next slot is still in the future.
 pub(crate) fn latest_due_slot_after(
     definition: &RoutineDefinition,
-    cursor: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Result<Option<DateTime<Utc>>, String> {
+    cursor: UtcTime,
+    now: UtcTime,
+) -> Result<Option<UtcTime>, String> {
     // A weekly local-time slot can be skipped by a DST gap, making the next
     // valid occurrence two weeks later. Starting just beyond that maximum
     // gap finds the latest slot without replaying the entire downtime.
-    let mut walk = cursor.max(now - chrono::Duration::days(15));
-    let mut latest: Option<DateTime<Utc>> = None;
+    let mut walk = cursor.max(now - jiff::SignedDuration::from_hours(15 * 24));
+    let mut latest: Option<UtcTime> = None;
 
-    while let Some(next) = next_due(&definition.rrule, definition.timezone, walk)? {
+    while let Some(next) = next_due(&definition.rrule, &definition.timezone, walk)? {
         if next <= walk {
             return Err("schedule did not advance while finding the latest due slot".to_string());
         }
@@ -1651,9 +1648,9 @@ pub(crate) fn latest_due_slot_after(
 /// revision took effect, advanced to the latest slot that revision has already
 /// scheduled. Slots at or before it are never planned again.
 pub(crate) fn planning_cursor(
-    revision_effective_at: DateTime<Utc>,
-    latest_scheduled: Option<DateTime<Utc>>,
-) -> DateTime<Utc> {
+    revision_effective_at: UtcTime,
+    latest_scheduled: Option<UtcTime>,
+) -> UtcTime {
     latest_scheduled.map_or(revision_effective_at, |latest| {
         revision_effective_at.max(latest)
     })
@@ -1661,7 +1658,7 @@ pub(crate) fn planning_cursor(
 
 /// The id that fences one schedule slot. Planning creates at most one
 /// occurrence under it, whatever revision is current.
-pub(crate) fn scheduled_occurrence_id(automation_id: &str, slot: DateTime<Utc>) -> String {
+pub(crate) fn scheduled_occurrence_id(automation_id: &str, slot: UtcTime) -> String {
     format!("{automation_id}-{}", slot.timestamp_millis())
 }
 
@@ -1670,7 +1667,7 @@ pub(crate) fn latest_scheduled_slot(
     automation_id: &str,
     automation_revision: u64,
     definition_digest: &str,
-) -> Result<Option<DateTime<Utc>>, String> {
+) -> Result<Option<UtcTime>, String> {
     let latest: Option<String> = conn
         .query_row(
             "SELECT MAX(scheduled_for)
@@ -1690,8 +1687,7 @@ pub(crate) fn latest_scheduled_slot(
         .map_err(|error| format!("failed to read latest scheduled occurrence: {error}"))?;
     latest
         .map(|timestamp| {
-            DateTime::parse_from_rfc3339(&timestamp)
-                .map(|timestamp| timestamp.with_timezone(&Utc))
+            crate::timestamp::parse_rfc3339(&timestamp)
                 .map_err(|error| {
                     format!(
                         "routine `{automation_id}` has an invalid scheduled occurrence timestamp: {error}"
@@ -1716,8 +1712,8 @@ pub enum PlanOutcome {
 pub fn plan_latest_due_occurrence(
     conn: &Connection,
     definition: &RoutineDefinition,
-    created_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    created_at: UtcTime,
+    now: UtcTime,
 ) -> Result<PlanOutcome, String> {
     let owns_transaction = conn.is_autocommit();
     if owns_transaction {
@@ -1770,8 +1766,8 @@ pub fn plan_latest_due_occurrence(
 fn plan_latest_due_occurrence_in_transaction(
     conn: &Connection,
     definition: &RoutineDefinition,
-    created_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    created_at: UtcTime,
+    now: UtcTime,
 ) -> Result<PlanOutcome, String> {
     if definition.status != RoutineStatus::Active || definition.declares_psyche_action() {
         return Ok(PlanOutcome::NotDue);
@@ -1852,7 +1848,7 @@ fn plan_latest_due_occurrence_in_transaction(
 /// occurrence fence. Production ticks go through `tick`, which adds lease
 /// recovery and claiming; this stays public for planning-only callers and
 /// tests.
-pub fn tick_planning(conn: &Connection, now: DateTime<Utc>) -> Result<PlanTickReport> {
+pub fn tick_planning(conn: &Connection, now: UtcTime) -> Result<PlanTickReport> {
     let mut report = plan_bounded_definition_page(conn, now, None)?.report;
 
     // Count paused routines for observability.
@@ -1874,7 +1870,6 @@ mod tests {
     use crate::automations::definition::RoutineDefinition;
     use crate::automations::store::{insert_definition, update_definition};
     use crate::store::initialize_store;
-    use chrono::{TimeZone, Timelike};
     use serde_json::json;
 
     fn temp_store() -> (tempfile::TempDir, Connection) {
@@ -1890,12 +1885,12 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("leader-takeover", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 9, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
              WHERE id = ?2",
-            rusqlite::params![iso(now - chrono::Duration::days(1)), routine.id],
+            rusqlite::params![iso(now - jiff::SignedDuration::from_hours(24)), routine.id],
         )
         .unwrap();
 
@@ -1913,12 +1908,15 @@ mod tests {
         let second = crate::automations::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
-        let second_tick =
-            tick_with_scheduler_fence(&conn, now + chrono::Duration::seconds(1), &second.fence())
-                .unwrap();
+        let second_tick = tick_with_scheduler_fence(
+            &conn,
+            now + jiff::SignedDuration::from_secs(1),
+            &second.fence(),
+        )
+        .unwrap();
 
         assert_eq!(second_tick.recovered, 1);
         assert_eq!(second_tick.claimed, vec![occurrence_id.clone()]);
@@ -1938,7 +1936,7 @@ mod tests {
     #[test]
     fn stale_scheduler_generation_cannot_tick_after_takeover() {
         let (temp, conn) = temp_store();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 9, 30, 0).unwrap();
         let first =
             crate::automations::leadership::SchedulerLeadership::acquire(temp.path(), &conn, now)
                 .unwrap();
@@ -1947,13 +1945,16 @@ mod tests {
         let _second = crate::automations::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
 
-        let error =
-            tick_with_scheduler_fence(&conn, now + chrono::Duration::seconds(1), &stale_fence)
-                .unwrap_err();
+        let error = tick_with_scheduler_fence(
+            &conn,
+            now + jiff::SignedDuration::from_secs(1),
+            &stale_fence,
+        )
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("scheduler fence is stale"),
@@ -1966,7 +1967,7 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("stale-direct-claim", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 9, 30, 0).unwrap();
         conn.execute(
             "INSERT INTO automation_occurrences
                 (id, automation_id, automation_revision, definition_digest,
@@ -1986,7 +1987,7 @@ mod tests {
         let _second = crate::automations::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
 
@@ -1995,7 +1996,7 @@ mod tests {
             &routine.id,
             "daemon",
             60,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
             &stale_fence,
         )
         .unwrap_err();
@@ -2018,12 +2019,12 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("successor-claim", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 9, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
              WHERE id = ?2",
-            rusqlite::params![iso(now - chrono::Duration::days(1)), routine.id],
+            rusqlite::params![iso(now - jiff::SignedDuration::from_hours(24)), routine.id],
         )
         .unwrap();
         let first =
@@ -2034,17 +2035,23 @@ mod tests {
         let second = crate::automations::leadership::SchedulerLeadership::acquire(
             temp.path(),
             &conn,
-            now + chrono::Duration::seconds(1),
+            now + jiff::SignedDuration::from_secs(1),
         )
         .unwrap();
-        let report =
-            tick_with_scheduler_fence(&conn, now + chrono::Duration::seconds(1), &second.fence())
-                .unwrap();
+        let report = tick_with_scheduler_fence(
+            &conn,
+            now + jiff::SignedDuration::from_secs(1),
+            &second.fence(),
+        )
+        .unwrap();
         let occurrence_id = report.claimed.first().unwrap();
 
-        let error =
-            recover_stale_scheduler_claims(&conn, &stale_fence, now + chrono::Duration::seconds(2))
-                .unwrap_err();
+        let error = recover_stale_scheduler_claims(
+            &conn,
+            &stale_fence,
+            now + jiff::SignedDuration::from_secs(2),
+        )
+        .unwrap_err();
 
         assert!(
             error.to_string().contains("scheduler fence is stale"),
@@ -2068,14 +2075,14 @@ mod tests {
         let (temp, conn) = temp_store();
         let routine = definition("expired-manual", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &routine).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 9, 1, 9, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 9, 30, 0).unwrap();
         assert!(insert_claimed_occurrence(
             &conn,
             "expired-manual-occurrence",
             &routine.id,
             "manual",
             60,
-            now - chrono::Duration::minutes(61),
+            now - jiff::SignedDuration::from_mins(61),
         )
         .unwrap());
         let leader =
@@ -2117,7 +2124,7 @@ mod tests {
             );",
         )
         .unwrap();
-        let slot = Utc.with_ymd_and_hms(2026, 8, 30, 9, 0, 0).unwrap();
+        let slot = UtcTime::from_ymd_hms(2026, 8, 30, 9, 0, 0).unwrap();
         let scheduled_id = format!("daily-{}", slot.timestamp_millis());
         conn.execute(
             "INSERT INTO automation_occurrences
@@ -2224,8 +2231,41 @@ mod tests {
     /// The definition row is stamped with the real current time by
     /// insert_definition, so every test ticks at the real now (or later) to
     /// stay past the routine's creation.
-    fn real_now() -> DateTime<Utc> {
-        Utc::now()
+    fn real_now() -> UtcTime {
+        UtcTime::now()
+    }
+
+    #[test]
+    fn persisted_pacific_alias_keeps_one_fence_per_morning_across_restart() {
+        let (temp, conn) = temp_store();
+        let mut routine = definition("pacific", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
+        routine.timezone = serde_json::from_value(json!("Canada/Pacific")).unwrap();
+        let stored =
+            super::super::store::insert_definition_at(&conn, &routine, "2026-10-31T15:00:00.000Z")
+                .unwrap();
+        drop(conn);
+        for (month, day) in [(10, 31), (11, 1), (11, 2)] {
+            let instant = UtcTime::from_ymd_hms(2026, month, day, 16, 0, 0).unwrap();
+            let path = temp.path().join("store.sqlite");
+            let conn = crate::store::open_store(&path).unwrap();
+            let reloaded = super::super::store::get_definition(&conn, "pacific")
+                .unwrap()
+                .unwrap();
+            assert_eq!(reloaded.definition_digest, stored.definition_digest);
+            assert_eq!(reloaded.definition_json, stored.definition_json);
+            let report = tick_planning(&conn, instant).unwrap();
+            assert_eq!(report.planned.len(), 1, "{instant}");
+            assert_eq!(
+                report.planned[0],
+                scheduled_occurrence_id("pacific", instant)
+            );
+            drop(conn);
+            let reopened = crate::store::open_store(&path).unwrap();
+            let retry =
+                tick_planning(&reopened, instant + jiff::SignedDuration::from_hours(1)).unwrap();
+            assert!(retry.planned.is_empty());
+            assert_eq!(retry.already_fenced, 1);
+        }
     }
 
     #[test]
@@ -2235,7 +2275,7 @@ mod tests {
         // Backdate creation one day so at least one 09:00 slot is missed at
         // any tick hour (today's 09:00 when now is past it, yesterday's
         // otherwise).
-        let old_created = (real_now() - chrono::Duration::days(1)).millis_z();
+        let old_created = (real_now() - jiff::SignedDuration::from_hours(24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2264,8 +2304,8 @@ mod tests {
         routine.prompt = "Revision two.".to_string();
         let revised = update_definition(&conn, &routine).unwrap().unwrap();
         let expected_digest = revised.definition_digest.unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 29, 8, 0, 0).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 29, 8, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions SET updated_at = ?1 WHERE id = ?2",
             rusqlite::params![iso(created_at), routine.id],
@@ -2283,7 +2323,7 @@ mod tests {
             "pinned",
             "operator",
             60,
-            now + chrono::Duration::minutes(1),
+            now + jiff::SignedDuration::from_mins(1),
         )
         .unwrap());
 
@@ -2308,8 +2348,8 @@ mod tests {
         insert_definition(&conn, &stale).unwrap();
         let paused = definition("planning-race", "PAUSED", "FREQ=DAILY;BYHOUR=10");
         update_definition(&conn, &paused).unwrap().unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 29, 8, 0, 0).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 29, 8, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap();
 
         let error = plan_latest_due_occurrence(&conn, &stale, created_at, now).unwrap_err();
 
@@ -2346,8 +2386,8 @@ mod tests {
         let outcome = plan_latest_due_occurrence(
             &conn,
             &definition,
-            Utc.with_ymd_and_hms(2026, 8, 29, 8, 0, 0).unwrap(),
-            Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 8, 29, 8, 0, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap(),
         )
         .unwrap();
 
@@ -2359,7 +2399,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         // Simulate a routine created four days ago.
-        let old_created = (real_now() - chrono::Duration::days(4)).millis_z();
+        let old_created = (real_now() - jiff::SignedDuration::from_hours(4 * 24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2385,11 +2425,9 @@ mod tests {
         assert!(scheduled.ends_with("T09:00:00.000Z"), "{scheduled}");
         // The fenced slot is within the last day-and-a-half, not a four-day
         // backfill of every missed morning.
-        let scheduled_at = chrono::DateTime::parse_from_rfc3339(&scheduled)
-            .unwrap()
-            .with_timezone(&Utc);
+        let scheduled_at = crate::timestamp::parse_rfc3339(&scheduled).unwrap();
         assert!(
-            scheduled_at > real_now() - chrono::Duration::hours(36),
+            scheduled_at > real_now() - jiff::SignedDuration::from_hours(36),
             "{scheduled}"
         );
     }
@@ -2403,8 +2441,8 @@ mod tests {
             "FREQ=DAILY;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23",
         );
         insert_definition(&conn, &routine).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 20, 0, 0, 0).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 23, 30, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 20, 0, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 23, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2424,20 +2462,20 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("clock-jump", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &routine).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 1, 1, 8, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 1, 1, 8, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
             rusqlite::params![iso(created_at), routine.id],
         )
         .unwrap();
 
-        let first_now = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+        let first_now = UtcTime::from_ymd_hms(2026, 1, 1, 10, 0, 0).unwrap();
         assert!(matches!(
             plan_latest_due_occurrence(&conn, &routine, created_at, first_now).unwrap(),
             PlanOutcome::Planned(_)
         ));
 
-        let forward_now = Utc.with_ymd_and_hms(2026, 1, 5, 12, 0, 0).unwrap();
+        let forward_now = UtcTime::from_ymd_hms(2026, 1, 5, 12, 0, 0).unwrap();
         let PlanOutcome::Planned(forward) =
             plan_latest_due_occurrence(&conn, &routine, created_at, forward_now).unwrap()
         else {
@@ -2445,7 +2483,7 @@ mod tests {
         };
         assert_eq!(forward.scheduled_for, "2026-01-05T09:00:00.000Z");
 
-        let backward_now = Utc.with_ymd_and_hms(2026, 1, 3, 12, 0, 0).unwrap();
+        let backward_now = UtcTime::from_ymd_hms(2026, 1, 3, 12, 0, 0).unwrap();
         assert_eq!(
             plan_latest_due_occurrence(&conn, &routine, created_at, backward_now).unwrap(),
             PlanOutcome::NotDue
@@ -2472,7 +2510,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let initial = definition("future-only", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &initial).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 30, 8, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 30, 8, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2480,7 +2518,7 @@ mod tests {
             rusqlite::params![iso(created_at), initial.id],
         )
         .unwrap();
-        let first_now = Utc.with_ymd_and_hms(2026, 8, 30, 10, 0, 0).unwrap();
+        let first_now = UtcTime::from_ymd_hms(2026, 8, 30, 10, 0, 0).unwrap();
         let PlanOutcome::Planned(first) =
             plan_latest_due_occurrence(&conn, &initial, created_at, first_now).unwrap()
         else {
@@ -2490,20 +2528,20 @@ mod tests {
 
         let revised = definition("future-only", "ACTIVE", "FREQ=DAILY;BYHOUR=11");
         update_definition(&conn, &revised).unwrap().unwrap();
-        let revised_at = Utc.with_ymd_and_hms(2026, 8, 30, 12, 0, 0).unwrap();
+        let revised_at = UtcTime::from_ymd_hms(2026, 8, 30, 12, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions SET updated_at = ?1 WHERE id = ?2",
             rusqlite::params![iso(revised_at), revised.id],
         )
         .unwrap();
 
-        let same_day = Utc.with_ymd_and_hms(2026, 8, 30, 12, 30, 0).unwrap();
+        let same_day = UtcTime::from_ymd_hms(2026, 8, 30, 12, 30, 0).unwrap();
         assert_eq!(
             plan_latest_due_occurrence(&conn, &revised, created_at, same_day).unwrap(),
             PlanOutcome::NotDue
         );
 
-        let older_revision_slot = Utc.with_ymd_and_hms(2026, 8, 31, 11, 0, 0).unwrap();
+        let older_revision_slot = UtcTime::from_ymd_hms(2026, 8, 31, 11, 0, 0).unwrap();
         conn.execute(
             "INSERT INTO automation_occurrences (
                 id, automation_id, automation_revision, scheduled_for, kind,
@@ -2516,13 +2554,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let duplicate_time = Utc.with_ymd_and_hms(2026, 8, 31, 11, 30, 0).unwrap();
+        let duplicate_time = UtcTime::from_ymd_hms(2026, 8, 31, 11, 30, 0).unwrap();
         assert_eq!(
             plan_latest_due_occurrence(&conn, &revised, created_at, duplicate_time).unwrap(),
             PlanOutcome::AlreadyFenced
         );
 
-        let next_day = Utc.with_ymd_and_hms(2026, 9, 1, 11, 30, 0).unwrap();
+        let next_day = UtcTime::from_ymd_hms(2026, 9, 1, 11, 30, 0).unwrap();
         let PlanOutcome::Planned(next) =
             plan_latest_due_occurrence(&conn, &revised, created_at, next_day).unwrap()
         else {
@@ -2557,8 +2595,8 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("migrated-revision-one", "ACTIVE", "FREQ=DAILY;BYHOUR=11");
         insert_definition(&conn, &routine).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 1, 8, 0, 0).unwrap();
-        let updated_at = Utc.with_ymd_and_hms(2026, 8, 30, 12, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 1, 8, 0, 0).unwrap();
+        let updated_at = UtcTime::from_ymd_hms(2026, 8, 30, 12, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?2
@@ -2567,7 +2605,7 @@ mod tests {
         )
         .unwrap();
 
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 12, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 12, 30, 0).unwrap();
 
         assert_eq!(
             plan_latest_due_occurrence(&conn, &routine, created_at, now).unwrap(),
@@ -2580,7 +2618,7 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("reused-id", "ACTIVE", "FREQ=DAILY;BYHOUR=13");
         let record = insert_definition(&conn, &routine).unwrap();
-        let effective_at = Utc.with_ymd_and_hms(2026, 8, 30, 12, 0, 0).unwrap();
+        let effective_at = UtcTime::from_ymd_hms(2026, 8, 30, 12, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2601,7 +2639,7 @@ mod tests {
         )
         .unwrap();
 
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 13, 30, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 13, 30, 0).unwrap();
         let PlanOutcome::Planned(planned) =
             plan_latest_due_occurrence(&conn, &routine, effective_at, now).unwrap()
         else {
@@ -2638,8 +2676,8 @@ mod tests {
             "FREQ=DAILY;BYHOUR=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23",
         );
         insert_definition(&conn, &routine).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 20, 0, 0, 0).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 23, 30, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 20, 0, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 23, 30, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2708,7 +2746,7 @@ mod tests {
         ));
         insert_definition(&conn, &valid).unwrap();
         insert_definition(&conn, &invalid).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 28, 8, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 28, 8, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions SET created_at = ?1, updated_at = ?1",
             rusqlite::params![iso(created_at)],
@@ -2716,7 +2754,7 @@ mod tests {
         .unwrap();
 
         let report =
-            tick_planning(&conn, Utc.with_ymd_and_hms(2026, 8, 28, 10, 0, 0).unwrap()).unwrap();
+            tick_planning(&conn, UtcTime::from_ymd_hms(2026, 8, 28, 10, 0, 0).unwrap()).unwrap();
 
         assert_eq!(report.planned.len(), 1);
         assert!(report.planned[0].starts_with("valid-"));
@@ -2731,7 +2769,7 @@ mod tests {
         let now = real_now();
         // A slot strictly later today (wrapping into tomorrow when late in
         // the evening) is in the future for this routine.
-        let future_hour = (now.hour() + 2) % 24;
+        let future_hour = (now.utc_hour() + 2) % 24;
         let rrule = format!("FREQ=DAILY;BYHOUR={future_hour}");
         insert_definition(&conn, &definition("future", "ACTIVE", &rrule)).unwrap();
 
@@ -2747,7 +2785,7 @@ mod tests {
     fn claims_the_earliest_due_occurrence_with_a_lease() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
-        let old_created = (real_now() - chrono::Duration::days(1)).millis_z();
+        let old_created = (real_now() - jiff::SignedDuration::from_hours(24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2769,7 +2807,7 @@ mod tests {
     fn terminal_manual_occurrences_do_not_supersede_a_scheduled_plan() {
         for manual_state in ["failed", "succeeded"] {
             let (_temp, conn) = temp_store();
-            let now = Utc.with_ymd_and_hms(2026, 8, 30, 11, 0, 0).unwrap();
+            let now = UtcTime::from_ymd_hms(2026, 8, 30, 11, 0, 0).unwrap();
             conn.execute(
                 "INSERT INTO automation_occurrences
                     (id, automation_id, scheduled_for, state, attempt, created_at, updated_at)
@@ -2791,7 +2829,7 @@ mod tests {
     #[test]
     fn claimed_manual_occurrence_does_not_supersede_a_scheduled_plan() {
         let (_temp, conn) = temp_store();
-        let now = Utc.with_ymd_and_hms(2026, 8, 30, 11, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 30, 11, 0, 0).unwrap();
         conn.execute(
             "INSERT INTO automation_occurrences
                 (id, automation_id, scheduled_for, state, lease_owner, lease_expires_at,
@@ -2799,7 +2837,7 @@ mod tests {
              VALUES
                 ('scheduled', 'daily', '2026-08-30T09:00:00.000Z', 'planned', NULL, NULL, 0, ?1, ?1),
                 ('manual', 'daily', '2026-08-30T10:00:00.000Z', 'claimed', 'manual', ?2, 1, ?1, ?1)",
-            rusqlite::params![iso(now), iso(now + chrono::Duration::minutes(60))],
+            rusqlite::params![iso(now), iso(now + jiff::SignedDuration::from_mins(60))],
         )
         .unwrap();
 
@@ -2823,8 +2861,8 @@ mod tests {
             let (_temp, conn) = temp_store();
             let routine = definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
             insert_definition(&conn, &routine).unwrap();
-            let created_at = Utc.with_ymd_and_hms(2026, 8, 29, 8, 0, 0).unwrap();
-            let now = Utc.with_ymd_and_hms(2026, 8, 30, 9, 59, 0).unwrap();
+            let created_at = UtcTime::from_ymd_hms(2026, 8, 29, 8, 0, 0).unwrap();
+            let now = UtcTime::from_ymd_hms(2026, 8, 30, 9, 59, 0).unwrap();
             conn.execute(
                 "UPDATE automation_definitions
                  SET created_at = ?1, updated_at = ?1
@@ -2840,7 +2878,7 @@ mod tests {
                 rusqlite::params![
                     routine.id,
                     manual_state,
-                    iso(now + chrono::Duration::minutes(60))
+                    iso(now + jiff::SignedDuration::from_mins(60))
                 ],
             )
             .unwrap();
@@ -2859,8 +2897,8 @@ mod tests {
         let (_temp, conn) = temp_store();
         let routine = definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9");
         insert_definition(&conn, &routine).unwrap();
-        let created_at = Utc.with_ymd_and_hms(2026, 8, 29, 8, 0, 0).unwrap();
-        let slot = Utc.with_ymd_and_hms(2026, 8, 30, 9, 0, 0).unwrap();
+        let created_at = UtcTime::from_ymd_hms(2026, 8, 29, 8, 0, 0).unwrap();
+        let slot = UtcTime::from_ymd_hms(2026, 8, 30, 9, 0, 0).unwrap();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2882,7 +2920,7 @@ mod tests {
             "manual-exact-slot",
             "failed",
             Some("synthetic manual failure"),
-            slot + chrono::Duration::minutes(1),
+            slot + jiff::SignedDuration::from_mins(1),
         )
         .unwrap());
 
@@ -2890,7 +2928,7 @@ mod tests {
             &conn,
             &routine,
             created_at,
-            slot + chrono::Duration::minutes(2),
+            slot + jiff::SignedDuration::from_mins(2),
         )
         .unwrap();
 
@@ -2931,7 +2969,7 @@ mod tests {
     fn recovers_expired_leases_to_failed() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
-        let old_created = (real_now() - chrono::Duration::days(1)).millis_z();
+        let old_created = (real_now() - jiff::SignedDuration::from_hours(24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -2965,14 +3003,14 @@ mod tests {
     fn lease_is_expired_at_its_exact_deadline() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
-        let now = Utc.with_ymd_and_hms(2026, 8, 28, 10, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 8, 28, 10, 0, 0).unwrap();
         assert!(insert_claimed_occurrence(
             &conn,
             "deadline",
             "daily",
             "daemon",
             60,
-            now - chrono::Duration::minutes(60),
+            now - jiff::SignedDuration::from_mins(60),
         )
         .unwrap());
 
@@ -3050,7 +3088,7 @@ mod tests {
             "daily",
             "daemon-a",
             60,
-            Utc.with_ymd_and_hms(2026, 8, 28, 10, 0, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 8, 28, 10, 0, 0).unwrap(),
         )
         .unwrap_err();
 
@@ -3091,7 +3129,7 @@ mod tests {
             insert_definition(&conn, &definition(id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         }
         let now = real_now();
-        let created_at = (now - chrono::Duration::days(1)).millis_z();
+        let created_at = (now - jiff::SignedDuration::from_hours(24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
@@ -3160,7 +3198,7 @@ mod tests {
             let id = format!("doctor-eligible-{index:03}");
             insert_definition(&conn, &definition(&id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
             for (suffix, offset) in [("older", -2), ("latest", -1), ("future", 1)] {
-                let at = iso(now + chrono::Duration::seconds(offset));
+                let at = iso(now + jiff::SignedDuration::from_secs(offset));
                 conn.execute(
                     "INSERT INTO automation_occurrences
                     (id, automation_id, scheduled_for, created_at, updated_at)
@@ -3187,14 +3225,14 @@ mod tests {
         conn.execute("INSERT INTO automation_runs
             (id, automation_id, occurrence_id, status, started_at, timeout_at)
             VALUES ('doctor-retry', 'doctor-eligible-003', 'doctor-eligible-003-latest', 'running', ?1, ?2)",
-            params![iso(now), iso(now + chrono::Duration::seconds(1))]).unwrap();
+            params![iso(now), iso(now + jiff::SignedDuration::from_secs(1))]).unwrap();
         conn.execute(
             "INSERT INTO automation_attempts
             (id, run_id, occurrence_id, attempt_number, adoption_key, occurrence_fence_generation,
              state, retry_classification, not_before, opened_at)
             VALUES ('doctor-retry', 'doctor-retry', 'doctor-eligible-003-latest', 1,
                 'doctor-retry-key', 1, 'adopted', 'initial', ?1, ?2)",
-            params![iso(now + chrono::Duration::seconds(1)), iso(now)],
+            params![iso(now + jiff::SignedDuration::from_secs(1)), iso(now)],
         )
         .unwrap();
         assert_eq!(eligible_occurrence_count(&conn, now).unwrap(), 101);
@@ -3236,7 +3274,7 @@ mod tests {
             WHERE id = 'doctor-eligible-005-latest'",
             [format!(
                 "{}\0PRIVATE-DOCTOR-SCHEDULE",
-                iso(now - chrono::Duration::seconds(1))
+                iso(now - jiff::SignedDuration::from_secs(1))
             )],
         )
         .unwrap();
@@ -3260,7 +3298,7 @@ mod tests {
             )
             .unwrap();
             let occurrence_id = format!("occurrence-{index:02}");
-            let scheduled_for = now - chrono::Duration::seconds(65 - i64::from(index));
+            let scheduled_for = now - jiff::SignedDuration::from_secs(65 - i64::from(index));
             let scheduled_for = iso(scheduled_for);
             conn.execute(
                 "INSERT INTO automation_occurrences
@@ -3300,8 +3338,8 @@ mod tests {
             &definition("retry-order", "ACTIVE", "FREQ=DAILY;BYHOUR=9"),
         )
         .unwrap();
-        let old_scheduled = iso(now - chrono::Duration::minutes(10));
-        let new_scheduled = iso(now - chrono::Duration::minutes(5));
+        let old_scheduled = iso(now - jiff::SignedDuration::from_mins(10));
+        let new_scheduled = iso(now - jiff::SignedDuration::from_mins(5));
         conn.execute_batch(&format!(
             "INSERT INTO automation_occurrences
                 (id, automation_id, automation_revision, definition_digest, scheduled_for,
@@ -3328,7 +3366,7 @@ mod tests {
                 ('retry-attempt', 'retry-run', 'retry-old', 2, 'retry-order-key', 1,
                  'adopted', 1, 'failed', 'automatic_retry',
                  '{old_scheduled}', '{old_scheduled}');",
-            iso(now + chrono::Duration::minutes(20))
+            iso(now + jiff::SignedDuration::from_mins(20))
         ))
         .unwrap();
 
@@ -3360,7 +3398,7 @@ mod tests {
             ("latest-misfire", 5, "planned"),
             ("active-occurrence", 1, "running"),
         ] {
-            let scheduled_for = iso(now - chrono::Duration::minutes(minutes));
+            let scheduled_for = iso(now - jiff::SignedDuration::from_mins(minutes));
             conn.execute(
                 "INSERT INTO automation_occurrences
                     (id, automation_id, automation_revision, definition_digest, scheduled_for,
@@ -3410,7 +3448,7 @@ mod tests {
         .unwrap();
         for index in 0..66 {
             let occurrence_id = format!("backlog-{index:02}");
-            let scheduled_for = iso(now - chrono::Duration::seconds(67 - i64::from(index)));
+            let scheduled_for = iso(now - jiff::SignedDuration::from_secs(67 - i64::from(index)));
             conn.execute(
                 "INSERT INTO automation_occurrences
                     (id, automation_id, automation_revision, definition_digest, scheduled_for,
@@ -3471,7 +3509,7 @@ mod tests {
             let id = format!("planning-load-{index:02}");
             insert_definition(&conn, &definition(&id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         }
-        let created_at = iso(now - chrono::Duration::days(1));
+        let created_at = iso(now - jiff::SignedDuration::from_hours(24));
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1",
@@ -3506,7 +3544,7 @@ mod tests {
             let id = format!("planning-restart-{index:02}");
             insert_definition(&conn, &definition(&id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         }
-        let created_at = iso(now - chrono::Duration::days(1));
+        let created_at = iso(now - jiff::SignedDuration::from_hours(24));
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1",
@@ -3558,7 +3596,7 @@ mod tests {
             let id = format!("planning-cursor-recovery-{index:02}");
             insert_definition(&conn, &definition(&id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         }
-        let created_at = iso(now - chrono::Duration::days(1));
+        let created_at = iso(now - jiff::SignedDuration::from_hours(24));
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1",
@@ -3609,7 +3647,7 @@ mod tests {
             let id = format!("planning-tail-active-{index:02}");
             insert_definition(&conn, &definition(&id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         }
-        let created_at = iso(now - chrono::Duration::days(1));
+        let created_at = iso(now - jiff::SignedDuration::from_hours(24));
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1",
@@ -3633,7 +3671,7 @@ mod tests {
             let id = format!("planning-claim-safety-{index:02}");
             insert_definition(&conn, &definition(&id, "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
         }
-        let created_at = iso(now - chrono::Duration::days(1));
+        let created_at = iso(now - jiff::SignedDuration::from_hours(24));
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1",
@@ -3648,7 +3686,7 @@ mod tests {
                     'scheduled', 'planned', 0, ?1, ?1
              FROM automation_definitions
              WHERE id = 'planning-claim-safety-64'",
-            [iso(now - chrono::Duration::days(2))],
+            [iso(now - jiff::SignedDuration::from_hours(2 * 24))],
         )
         .unwrap();
 
@@ -3730,7 +3768,7 @@ mod tests {
         .unwrap();
         for index in 0..130 {
             let occurrence_id = format!("bounded-direct-claim-{index:03}");
-            let scheduled_for = iso(now - chrono::Duration::seconds(131 - i64::from(index)));
+            let scheduled_for = iso(now - jiff::SignedDuration::from_secs(131 - i64::from(index)));
             conn.execute(
                 "INSERT INTO automation_occurrences
                     (id, automation_id, automation_revision, definition_digest, scheduled_for,
@@ -3766,7 +3804,7 @@ mod tests {
     fn settles_claimed_work_but_never_planned() {
         let (_temp, conn) = temp_store();
         insert_definition(&conn, &definition("daily", "ACTIVE", "FREQ=DAILY;BYHOUR=9")).unwrap();
-        let old_created = (real_now() - chrono::Duration::days(1)).millis_z();
+        let old_created = (real_now() - jiff::SignedDuration::from_hours(24)).millis_z();
         conn.execute(
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1

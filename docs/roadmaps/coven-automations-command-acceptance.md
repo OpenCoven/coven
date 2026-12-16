@@ -19,8 +19,8 @@ or replace any original acceptance criterion.
 Coven main `365013d54a86923d230753d94510821f48d5e492` implements all **19/19
 base command names** in `crates/coven-cli/src/automations/command_matrix.rs`.
 The historical 15/19 checkpoint is superseded. The matrix lists every command
-in `command-envelope.schema.json`, so it now also carries the three mission
-commands (`mission.submit.v1`, `mission.get.v1`, `mission.cancel.v1`; Coven
+in `command-envelope.schema.json`, so it now also carries the four mission
+commands (`mission.submit.v1`, `mission.get.v1`, `mission.cancel.v1`, `mission.recover.v1`; Coven
 #1313, #1347), which are outside this packet's 19-command scope. A supported command name does
 not establish support for every payload variant, wire form or authority profile.
 `command_envelope.rs` now routes envelope `run.cancel.v1` through the correlated

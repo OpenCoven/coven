@@ -1,10 +1,10 @@
 use crate::timestamp::Rfc3339;
 use std::path::{Path, PathBuf};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -26,7 +26,7 @@ pub struct DeviceGrantPolicy {
     pub scopes: Vec<DeviceScope>,
     pub restrictions: DeviceGrantRestrictions,
     pub minimum_assurance: AssuranceLevel,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Serialize)]
@@ -39,15 +39,12 @@ struct DeviceGrantPolicyIdentity<'a> {
 }
 
 impl DeviceGrantPolicy {
-    fn identity(&self, issued_at: DateTime<Utc>) -> Result<String> {
+    fn identity(&self, issued_at: UtcTime) -> Result<String> {
         let identity = DeviceGrantPolicyIdentity {
             scopes: &self.scopes,
             restrictions: &self.restrictions,
             minimum_assurance: self.minimum_assurance,
-            lifetime_seconds: self
-                .expires_at
-                .signed_duration_since(issued_at)
-                .num_seconds(),
+            lifetime_seconds: self.expires_at.signed_duration_since(issued_at).as_secs(),
         };
         let canonical =
             serde_jcs::to_vec(&identity).context("failed to canonicalize device grant policy")?;
@@ -105,20 +102,20 @@ pub struct DeviceAuthorizationKeyView {
 pub struct DeviceView {
     pub id: Uuid,
     pub display_name: String,
-    pub paired_at: DateTime<Utc>,
+    pub paired_at: UtcTime,
     pub status: DeviceLifecycleStatus,
     pub grant_status: DeviceGrantStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<UtcTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub suspended_at: Option<DateTime<Utc>>,
+    pub suspended_at: Option<UtcTime>,
     pub grant_id: Uuid,
     pub scopes: Vec<DeviceScope>,
     pub transport: GrantTransportConstraint,
     pub require_fresh_user_verification_for: Vec<DeviceScope>,
     pub minimum_assurance: AssuranceLevel,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<UtcTime>,
     pub revocation_epoch: u64,
     pub authorization_key: DeviceAuthorizationKeyView,
     /// Assurance attribute only; never identity or authority.
@@ -138,7 +135,7 @@ impl DeviceAuthority {
         })
     }
 
-    pub fn list(&self, now: DateTime<Utc>) -> Result<Vec<DeviceView>> {
+    pub fn list(&self, now: UtcTime) -> Result<Vec<DeviceView>> {
         self.registry.reload()?;
         self.registry
             .list_status()?
@@ -153,17 +150,12 @@ impl DeviceAuthority {
             .collect()
     }
 
-    pub fn inspect(&self, selector: &str, now: DateTime<Utc>) -> Result<DeviceView> {
+    pub fn inspect(&self, selector: &str, now: UtcTime) -> Result<DeviceView> {
         let record = self.resolve(selector)?;
         self.project(record, now)
     }
 
-    pub fn rename(
-        &self,
-        selector: &str,
-        display_name: &str,
-        now: DateTime<Utc>,
-    ) -> Result<DeviceView> {
+    pub fn rename(&self, selector: &str, display_name: &str, now: UtcTime) -> Result<DeviceView> {
         let record = self.resolve(selector)?;
         self.registry
             .rename(record.device.id, display_name.to_owned())?;
@@ -180,7 +172,7 @@ impl DeviceAuthority {
         &self,
         selector: &str,
         reason: DeviceRevocationReason,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceView> {
         let record = self.resolve(selector)?;
         self.flush_pending_grant_reissue_audit(record.device.id, now)?;
@@ -202,7 +194,7 @@ impl DeviceAuthority {
     /// grant the device already held -- never more than that, because the grant
     /// is still evaluated per request against its own scopes, assurance floor
     /// and time window.
-    pub fn suspend(&self, selector: &str, now: DateTime<Utc>) -> Result<DeviceView> {
+    pub fn suspend(&self, selector: &str, now: UtcTime) -> Result<DeviceView> {
         let record = self.resolve(selector)?;
         self.registry.suspend(record.device.id, now)?;
         append_event(
@@ -216,7 +208,7 @@ impl DeviceAuthority {
 
     /// Lifts a suspension. Does not extend, refresh or re-authorize the grant.
     pub fn resume(&self, selector: &str) -> Result<DeviceView> {
-        let now = Utc::now();
+        let now = UtcTime::now();
         let record = self.resolve(selector)?;
         self.registry.resume(record.device.id)?;
         append_event(
@@ -232,7 +224,7 @@ impl DeviceAuthority {
         &self,
         selector: &str,
         policy: DeviceGrantPolicy,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceView> {
         let requested_policy_digest = policy.identity(now)?;
         let mut record = self.resolve(selector)?;
@@ -268,7 +260,7 @@ impl DeviceAuthority {
     fn audit_grant_reissue(
         &self,
         transition: &DeviceGrantReissueAuditTransition,
-        audited_at: DateTime<Utc>,
+        audited_at: UtcTime,
     ) -> Result<()> {
         let receipt = append_grant_reissue_event(&self.coven_home, transition)?;
         self.registry
@@ -279,7 +271,7 @@ impl DeviceAuthority {
         &self,
         source_selector: &str,
         replacement_selector: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceView> {
         self.flush_pending_rotation_audits(now)?;
         let source = self.resolve(source_selector)?;
@@ -300,7 +292,7 @@ impl DeviceAuthority {
     fn flush_pending_grant_reissue_audit(
         &self,
         device_id: Uuid,
-        audited_at: DateTime<Utc>,
+        audited_at: UtcTime,
     ) -> Result<bool> {
         let Some(transition) = self.registry.pending_grant_reissue_audit(device_id)? else {
             return Ok(false);
@@ -309,7 +301,7 @@ impl DeviceAuthority {
         Ok(true)
     }
 
-    fn flush_pending_rotation_audits(&self, audited_at: DateTime<Utc>) -> Result<()> {
+    fn flush_pending_rotation_audits(&self, audited_at: UtcTime) -> Result<()> {
         for transition in self.registry.pending_rotation_audits()? {
             self.audit_rotation(&transition, audited_at)?;
         }
@@ -319,7 +311,7 @@ impl DeviceAuthority {
     fn audit_rotation(
         &self,
         transition: &DeviceRotationAuditTransition,
-        audited_at: DateTime<Utc>,
+        audited_at: UtcTime,
     ) -> Result<()> {
         let receipt = append_rotation_event(&self.coven_home, transition)?;
         self.registry.mark_rotation_audited(&receipt, audited_at)
@@ -349,7 +341,7 @@ impl DeviceAuthority {
         }
     }
 
-    fn project(&self, record: DeviceAuthorizationRecord, now: DateTime<Utc>) -> Result<DeviceView> {
+    fn project(&self, record: DeviceAuthorizationRecord, now: UtcTime) -> Result<DeviceView> {
         let active_key = self.registry.authorization_key(record.device.id)?;
         let authorization_key = if let Some(key) = active_key {
             DeviceAuthorizationKeyView {
@@ -434,7 +426,7 @@ impl DeviceRevocationReason {
 
 pub fn run_list(json: bool) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let devices = authority.list(Utc::now())?;
+    let devices = authority.list(UtcTime::now())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&devices)?);
     } else if devices.is_empty() {
@@ -452,7 +444,7 @@ pub fn run_list(json: bool) -> Result<()> {
 
 pub fn run_inspect(selector: &str, json: bool) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let device = authority.inspect(selector, Utc::now())?;
+    let device = authority.inspect(selector, UtcTime::now())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&device)?);
     } else {
@@ -463,21 +455,21 @@ pub fn run_inspect(selector: &str, json: bool) -> Result<()> {
 
 pub fn run_rename(selector: &str, display_name: &str) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let device = authority.rename(selector, display_name, Utc::now())?;
+    let device = authority.rename(selector, display_name, UtcTime::now())?;
     println!("Renamed device {} to {}.", device.id, device.display_name);
     Ok(())
 }
 
 pub fn run_revoke(selector: &str, reason: DeviceRevocationReason) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let device = authority.revoke(selector, reason, Utc::now())?;
+    let device = authority.revoke(selector, reason, UtcTime::now())?;
     println!("Revoked device {}.", device.id);
     Ok(())
 }
 
 pub fn run_suspend(selector: &str) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let device = authority.suspend(selector, Utc::now())?;
+    let device = authority.suspend(selector, UtcTime::now())?;
     println!(
         "Suspended device {}. Its grant is unchanged; resume restores it without re-pairing.",
         device.id
@@ -501,7 +493,7 @@ pub fn run_reissue_grant(
     direct_only: bool,
 ) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let now = Utc::now();
+    let now = UtcTime::now();
     let device = authority.reissue_grant(
         selector,
         DeviceGrantPolicy {
@@ -515,7 +507,7 @@ pub fn run_reissue_grant(
                 require_fresh_user_verification_for,
             },
             minimum_assurance,
-            expires_at: now + chrono::Duration::days(i64::from(expires_in_days)),
+            expires_at: now + jiff::SignedDuration::from_hours(i64::from(expires_in_days) * 24),
         },
         now,
     )?;
@@ -528,7 +520,8 @@ pub fn run_reissue_grant(
 
 pub fn run_rotate(source_selector: &str, replacement_selector: &str) -> Result<()> {
     let authority = DeviceAuthority::load(&crate::coven_home_dir()?)?;
-    let replacement = authority.rotate_device(source_selector, replacement_selector, Utc::now())?;
+    let replacement =
+        authority.rotate_device(source_selector, replacement_selector, UtcTime::now())?;
     println!(
         "Re-enrolled authority on replacement device {} with grant {}.",
         replacement.id, replacement.grant_id
@@ -571,13 +564,8 @@ fn print_device(device: &DeviceView) {
     println!("Revocation epoch: {}", device.revocation_epoch);
     println!("Attestation: {}", device.attestation.as_str());
     println!(
-        "Authorization key: {:?}{}",
+        "Authorization key: {:?} (redacted)",
         device.authorization_key.status,
-        device
-            .authorization_key
-            .assurance_class
-            .map(|class| format!(" ({})", class.as_str()))
-            .unwrap_or_default()
     );
 }
 
@@ -585,9 +573,10 @@ fn print_device(device: &DeviceView) {
 mod tests {
     use std::fs;
 
+    use crate::timestamp::UtcTime;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    use chrono::{DateTime, Duration, Utc};
+    use jiff::SignedDuration;
     use p256::elliptic_curve::sec1::ToSec1Point;
     use uuid::Uuid;
 
@@ -604,7 +593,7 @@ mod tests {
         URL_SAFE_NO_PAD.encode(signing_key.public_key().to_sec1_point(false).as_bytes())
     }
 
-    fn device(id: Uuid, name: &str, key_seed: u8, now: DateTime<Utc>) -> DeviceRecord {
+    fn device(id: Uuid, name: &str, key_seed: u8, now: UtcTime) -> DeviceRecord {
         DeviceRecord {
             id,
             display_name: name.to_owned(),
@@ -653,7 +642,7 @@ mod tests {
             .unwrap();
     }
 
-    fn policy(now: DateTime<Utc>) -> DeviceGrantPolicy {
+    fn policy(now: UtcTime) -> DeviceGrantPolicy {
         DeviceGrantPolicy {
             scopes: vec![
                 DeviceScope::MemoryRead,
@@ -665,14 +654,14 @@ mod tests {
                 require_fresh_user_verification_for: vec![DeviceScope::ToolExecutionApprove],
             },
             minimum_assurance: AssuranceLevel::RecentUserVerification,
-            expires_at: now + Duration::days(30),
+            expires_at: now + SignedDuration::from_hours(30 * 24),
         }
     }
 
     #[test]
     fn grant_reissue_creates_fresh_identity_and_advances_revocation_state() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let id = Uuid::from_u128(1);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(&registry, device(id, "Primary phone", 1, now), Some(2));
@@ -701,7 +690,7 @@ mod tests {
     #[test]
     fn grant_reissue_rejects_noncanonical_restrictions_and_bad_expiry_without_mutation() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let id = Uuid::from_u128(1);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(&registry, device(id, "Primary phone", 1, now), None);
@@ -738,7 +727,7 @@ mod tests {
             .is_err());
 
         let mut invalid = policy(now);
-        invalid.expires_at = now + Duration::days(366);
+        invalid.expires_at = now + SignedDuration::from_hours(366 * 24);
         assert!(authority
             .reissue_grant("Primary phone", invalid, now)
             .is_err());
@@ -756,7 +745,7 @@ mod tests {
     #[test]
     fn broadened_grant_audit_failure_persists_outbox_and_retry_does_not_reissue() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let id = Uuid::from_u128(1);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(&registry, device(id, "Primary phone", 1, now), None);
@@ -765,7 +754,7 @@ mod tests {
             scopes: vec![DeviceScope::MemoryRead, DeviceScope::MessageSend],
             restrictions: DeviceGrantRestrictions::default(),
             minimum_assurance: AssuranceLevel::Possession,
-            expires_at: now + Duration::days(30),
+            expires_at: now + SignedDuration::from_hours(30 * 24),
         };
         let audit_path = temp.path().join("mobile/audit.jsonl");
         fs::create_dir(&audit_path).unwrap();
@@ -797,9 +786,9 @@ mod tests {
         assert!(transition["auditedAt"].is_null());
 
         fs::remove_dir(&audit_path).unwrap();
-        let retry_at = now + Duration::seconds(1);
+        let retry_at = now + SignedDuration::from_secs(1);
         let mut identical_retry = broadened;
-        identical_retry.expires_at = retry_at + Duration::days(30);
+        identical_retry.expires_at = retry_at + SignedDuration::from_hours(30 * 24);
         let retried = authority
             .reissue_grant("Primary phone", identical_retry, retry_at)
             .unwrap();
@@ -823,7 +812,7 @@ mod tests {
     #[test]
     fn different_policy_after_pending_broadened_reissue_audits_then_reissues_restrictively() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let id = Uuid::from_u128(1);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(&registry, device(id, "Primary phone", 1, now), None);
@@ -832,13 +821,13 @@ mod tests {
             scopes: vec![DeviceScope::MemoryRead, DeviceScope::MessageSend],
             restrictions: DeviceGrantRestrictions::default(),
             minimum_assurance: AssuranceLevel::Possession,
-            expires_at: now + Duration::days(30),
+            expires_at: now + SignedDuration::from_hours(30 * 24),
         };
         let restrictive = DeviceGrantPolicy {
             scopes: vec![DeviceScope::MemoryRead],
             restrictions: DeviceGrantRestrictions::default(),
             minimum_assurance: AssuranceLevel::Possession,
-            expires_at: now + Duration::days(7),
+            expires_at: now + SignedDuration::from_hours(7 * 24),
         };
         let audit_path = temp.path().join("mobile/audit.jsonl");
         fs::create_dir(&audit_path).unwrap();
@@ -859,7 +848,11 @@ mod tests {
 
         fs::remove_dir(&audit_path).unwrap();
         let narrowed = authority
-            .reissue_grant("Primary phone", restrictive, now + Duration::seconds(1))
+            .reissue_grant(
+                "Primary phone",
+                restrictive,
+                now + SignedDuration::from_secs(1),
+            )
             .unwrap();
 
         assert_eq!(narrowed.scopes, [DeviceScope::MemoryRead]);
@@ -887,7 +880,7 @@ mod tests {
     #[test]
     fn rotation_transfers_policy_to_enrolled_replacement_and_revokes_source() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let old_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -909,7 +902,11 @@ mod tests {
             .grant;
 
         let rotated = authority
-            .rotate_device("Old phone", "Replacement phone", now + Duration::seconds(1))
+            .rotate_device(
+                "Old phone",
+                "Replacement phone",
+                now + SignedDuration::from_secs(1),
+            )
             .unwrap();
 
         assert_eq!(rotated.scopes, old_policy.scopes);
@@ -931,7 +928,7 @@ mod tests {
     #[test]
     fn atomic_rotation_rejects_a_source_policy_changed_after_snapshot() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let old_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let stale = DeviceRegistry::load(temp.path()).unwrap();
@@ -952,7 +949,7 @@ mod tests {
                     scopes: vec![DeviceScope::MemoryRead],
                     restrictions: DeviceGrantRestrictions::default(),
                     minimum_assurance: AssuranceLevel::Possession,
-                    expires_at: now + Duration::days(7),
+                    expires_at: now + SignedDuration::from_hours(7 * 24),
                 },
                 now,
             )
@@ -962,7 +959,7 @@ mod tests {
             .rotate_devices_atomically(
                 DeviceGrantRevision::from(&source_snapshot),
                 DeviceGrantRevision::from(&replacement_snapshot),
-                now + Duration::seconds(1),
+                now + SignedDuration::from_secs(1),
             )
             .is_err());
         stale.reload().unwrap();
@@ -980,7 +977,7 @@ mod tests {
     #[test]
     fn atomic_rotation_rejects_a_replacement_grant_changed_after_snapshot() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let old_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let stale = DeviceRegistry::load(temp.path()).unwrap();
@@ -1001,7 +998,7 @@ mod tests {
                     scopes: vec![DeviceScope::MemoryRead],
                     restrictions: DeviceGrantRestrictions::default(),
                     minimum_assurance: AssuranceLevel::Possession,
-                    expires_at: now + Duration::days(7),
+                    expires_at: now + SignedDuration::from_hours(7 * 24),
                 },
                 now,
             )
@@ -1011,7 +1008,7 @@ mod tests {
             .rotate_devices_atomically(
                 DeviceGrantRevision::from(&source_snapshot),
                 DeviceGrantRevision::from(&replacement_snapshot),
-                now + Duration::seconds(1),
+                now + SignedDuration::from_secs(1),
             )
             .is_err());
         stale.reload().unwrap();
@@ -1030,7 +1027,7 @@ mod tests {
     #[test]
     fn rotation_rejects_same_unknown_or_revoked_replacement_without_widening_authority() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let old_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -1068,7 +1065,7 @@ mod tests {
     #[test]
     fn rotation_preflight_rejects_replacement_that_cannot_satisfy_transferred_assurance() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(
             &registry,
@@ -1105,7 +1102,7 @@ mod tests {
             .rotate_device(
                 "Biometric source",
                 "User verification replacement",
-                now + Duration::seconds(1),
+                now + SignedDuration::from_secs(1),
             )
             .is_err());
         assert_eq!(
@@ -1132,7 +1129,7 @@ mod tests {
             .rotate_device(
                 "Fresh restriction source",
                 "Possession-only replacement",
-                now + Duration::seconds(1),
+                now + SignedDuration::from_secs(1),
             )
             .is_err());
         assert_eq!(
@@ -1150,7 +1147,7 @@ mod tests {
     #[test]
     fn possession_only_rotation_allows_replacement_without_step_up_key() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(
             &registry,
@@ -1184,7 +1181,7 @@ mod tests {
     #[test]
     fn rotation_authorization_store_failure_mutates_neither_device() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let old_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -1238,7 +1235,7 @@ mod tests {
     #[test]
     fn pending_rotation_retry_completes_authorization_key_cleanup_after_secondary_store_failure() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let source_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -1299,7 +1296,7 @@ mod tests {
     #[test]
     fn pending_rotation_cleanup_survives_later_replacement_reissue_without_overwrite() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let source_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -1330,13 +1327,17 @@ mod tests {
                     scopes: vec![DeviceScope::MemoryRead],
                     restrictions: DeviceGrantRestrictions::default(),
                     minimum_assurance: AssuranceLevel::Possession,
-                    expires_at: now + Duration::days(7),
+                    expires_at: now + SignedDuration::from_hours(7 * 24),
                 },
-                now + Duration::seconds(1),
+                now + SignedDuration::from_secs(1),
             )
             .unwrap();
         let retried = authority
-            .rotate_device("Old phone", "Replacement phone", now + Duration::seconds(2))
+            .rotate_device(
+                "Old phone",
+                "Replacement phone",
+                now + SignedDuration::from_secs(2),
+            )
             .unwrap();
 
         assert_eq!(retried.grant_id, reissued.grant_id);
@@ -1357,7 +1358,7 @@ mod tests {
     #[test]
     fn pending_rotation_cleanup_survives_later_replacement_revocation_without_overwrite() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let source_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -1385,11 +1386,15 @@ mod tests {
             .revoke(
                 "Replacement phone",
                 DeviceRevocationReason::Retired,
-                now + Duration::seconds(1),
+                now + SignedDuration::from_secs(1),
             )
             .unwrap();
         let retried = authority
-            .rotate_device("Old phone", "Replacement phone", now + Duration::seconds(2))
+            .rotate_device(
+                "Old phone",
+                "Replacement phone",
+                now + SignedDuration::from_secs(2),
+            )
             .unwrap();
 
         assert_eq!(retried.grant_id, revoked.grant_id);
@@ -1410,7 +1415,7 @@ mod tests {
     #[test]
     fn rotation_audit_failure_is_durable_and_retry_converges_without_rotating_twice() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let source_id = Uuid::from_u128(1);
         let replacement_id = Uuid::from_u128(2);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
@@ -1475,7 +1480,7 @@ mod tests {
     #[test]
     fn privacy_safe_views_include_policy_and_authorization_key_class_without_identifiers() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let id = Uuid::from_u128(1);
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(&registry, device(id, "Primary phone", 1, now), Some(2));
@@ -1512,7 +1517,7 @@ mod tests {
     #[test]
     fn management_actions_emit_only_coarse_audit_events() {
         let temp = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_788_950_400, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_788_950_400, 0).unwrap();
         let registry = DeviceRegistry::load(temp.path()).unwrap();
         register_device(
             &registry,

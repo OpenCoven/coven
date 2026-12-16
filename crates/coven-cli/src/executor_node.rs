@@ -18,6 +18,7 @@
 //!   differ in the role and capabilities they advertise.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -27,7 +28,6 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -665,7 +665,7 @@ fn rejected_envelope(job_id: &str, error: String) -> ExecutorResultEnvelope {
 }
 
 fn current_timestamp() -> String {
-    Utc::now().millis_z()
+    UtcTime::now().millis_z()
 }
 
 fn run_process_with_timeout(

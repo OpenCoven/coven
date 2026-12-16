@@ -9,7 +9,23 @@ import {
   unsupportedDaemonReplyPresentation,
   type ReplyPresentation,
 } from "./attribution.js";
+import {
+  parseResolutionJSON,
+  redactedResolutionError,
+  resolutionMethods,
+  type ResolutionMethods,
+} from "./adoption-resolution.js";
 import { lstatIfExists, pathIsInside } from "./path-utils.js";
+
+export {
+  PSYCHE_ADOPTION_RESOLUTION_V1,
+  type CovenResolutionPin,
+  type CovenResolutionRequest,
+  type CovenResolutionQuery,
+  type CovenResolutionData,
+  type CovenResolutionItem,
+  type CovenResolutionPage,
+} from "./adoption-resolution.js";
 
 /**
  * Contract name for the Psyche opaque execution-binding tuple that Coven
@@ -93,6 +109,9 @@ export type CovenHealthCapabilities = {
   structuredErrors?: unknown;
   executionBindingContracts?: unknown;
   requestAdoptionContracts?: unknown;
+  adoptionResolutionContracts?: unknown;
+  adoptionResolutionAuthorityId?: unknown;
+  adoptionResolutionRetention?: unknown;
   replyAttributionContracts?: unknown;
 };
 
@@ -162,7 +181,7 @@ export type LaunchAdoptedCovenSessionInput = LaunchCovenSessionInput & {
   requestAdoption: CovenRequestAdoption;
 };
 
-export interface CovenClient {
+export interface CovenClient extends ResolutionMethods {
   health(signal?: AbortSignal): Promise<CovenHealthResponse>;
   launchSession(input: LaunchCovenSessionInput, signal?: AbortSignal): Promise<CovenSessionRecord>;
   launchAdoptedSession(
@@ -853,6 +872,9 @@ function normalizeHealthResponse(value: unknown): CovenHealthResponse {
           executionBindingContracts:
             capabilities.executionBindingContracts ?? capabilities.execution_binding_contracts,
           requestAdoptionContracts,
+          adoptionResolutionContracts: capabilities.adoptionResolutionContracts,
+          adoptionResolutionAuthorityId: capabilities.adoptionResolutionAuthorityId,
+          adoptionResolutionRetention: capabilities.adoptionResolutionRetention,
           replyAttributionContracts: Object.hasOwn(capabilities, "replyAttributionContracts")
             ? capabilities.replyAttributionContracts
             : capabilities.reply_attribution_contracts,
@@ -1010,6 +1032,37 @@ export function createCovenClient(
 
   return {
     health,
+    ...resolutionMethods(
+      async (route, body, signal) => {
+        const negotiating = route === "health";
+        const response = await requestOverSocket({
+          socketPath,
+          socketRoot: clientOptions.socketRoot,
+          method: negotiating ? "GET" : "POST",
+          path: COVEN_API_BASE_PATH + (negotiating ? "/health" : "/adoption-resolution/" + route),
+          body,
+          signal,
+        });
+        if (response.status < 200 || response.status >= 300) {
+          // Never surface an untrusted peer's body in an error.
+          throw new CovenApiError(
+            response.status,
+            redactedResolutionError(response.status, response.body),
+          );
+        }
+        return { status: response.status, body: parseResolutionJSON(response.body) };
+      },
+      {
+        binding: normalizeExecutionBinding,
+        adoption: normalizeRequestAdoption,
+        session: normalizeSessionRecord,
+        launch: snapshotAdoptedLaunchInput,
+        input: normalizeAdoptionResult,
+        opaque: validOpaque,
+        digest: validDigest,
+        expiry: validCanonicalExpiry,
+      },
+    ),
     async launchSession(input, signal) {
       // Snapshot `executionBinding` exactly once: it may be a getter, and
       // re-reading it later (e.g. implicitly during JSON.stringify) could

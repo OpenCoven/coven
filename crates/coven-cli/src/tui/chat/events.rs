@@ -36,7 +36,17 @@ fn read_terminal_event(wait: TerminalWait) -> Result<Option<Event>> {
 }
 
 fn terminal_event_requests_redraw(input_event: &Event) -> bool {
-    !matches!(input_event, Event::Key(key) if key.kind != KeyEventKind::Press)
+    use crossterm::event::{MouseButton, MouseEventKind};
+    match input_event {
+        Event::Key(key) => key.kind == KeyEventKind::Press,
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+        ),
+        _ => true,
+    }
 }
 
 pub(super) fn run_event_loop(
@@ -55,10 +65,25 @@ pub(super) fn run_event_loop(
                 needs_redraw = true;
             }
             match input_event {
+                Event::Key(key)
+                    if app.browser.open
+                        && key.kind == KeyEventKind::Press
+                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    match key.code {
+                        KeyCode::Char('d') => return Ok(()),
+                        KeyCode::Char('c') if !app.browser.cancel() => {
+                            app.interrupt_active_session();
+                        }
+                        _ => {}
+                    }
+                }
+                event if app.browser.open => app.browse(event),
                 Event::Key(key) if app.workspace.open && key.kind == KeyEventKind::Press => {
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
                     match key.code {
+                        KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if ctrl => app.workspace.toggle(),
                         KeyCode::Char('c') if ctrl => {
                             app.interrupt_active_session();
@@ -131,6 +156,8 @@ pub(super) fn run_event_loop(
                     }
 
                     match key.code {
+                        KeyCode::F(2) => app.browser.open = true,
+                        KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             app.workspace.toggle()
                         }
@@ -334,6 +361,23 @@ mod tests {
             next_terminal_wait(Some(Duration::from_millis(37))),
             TerminalWait::Timed(Duration::from_millis(37))
         );
+    }
+
+    #[test]
+    fn pointer_motion_is_idle_but_clicks_and_wheel_redraw() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let redraw = |kind| {
+            terminal_event_requests_redraw(&Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::empty(),
+            }))
+        };
+        assert!(!redraw(MouseEventKind::Moved));
+        assert!(!redraw(MouseEventKind::Up(MouseButton::Left)));
+        assert!(redraw(MouseEventKind::Down(MouseButton::Left)));
+        assert!(redraw(MouseEventKind::ScrollDown));
     }
 
     #[test]

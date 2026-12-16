@@ -5,10 +5,10 @@
 //! after the run's deadline and the manual claim's lease must not launch it
 //! again. Every launch goes through a no-op runtime; no runtime process
 //! starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -319,10 +319,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+pub(super) fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// The manual occurrence the owner's key names.
@@ -736,7 +734,7 @@ pub(super) fn snapshot(
 fn reissue(
     conn: &Connection,
     runtime: &CountingRuntime,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Answer, &'static str> {
     let before = snapshot(conn)?;
     let launches = runtime.launches();
@@ -764,10 +762,7 @@ fn reissue(
 
 /// Ends the session the re-sent request launched, the way a runtime reports a
 /// clean exit.
-pub(super) fn end_relaunched_session(
-    conn: &Connection,
-    now: DateTime<Utc>,
-) -> Result<(), &'static str> {
+pub(super) fn end_relaunched_session(conn: &Connection, now: UtcTime) -> Result<(), &'static str> {
     let session_id: String = conn
         .query_row("SELECT id FROM sessions", [], |row| row.get(0))
         .map_err(|_| FAILED)?;
@@ -801,7 +796,7 @@ struct Recovery {
     replay_is_noop: bool,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Recovery, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Recovery, &'static str> {
     // One runtime counts every stop and launch for the restart, each pass and
     // each re-sent request.
     let runtime = CountingRuntime::default();

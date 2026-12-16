@@ -1,7 +1,7 @@
 //! A manual run of a routine that cannot be retried, refused at launch, is
 //! settled at once instead of being held for a retry that is always refused
 //! (coven#1793, owner decision option A).
-use chrono::{DateTime, Duration, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -78,7 +78,7 @@ fn paused_routine_refused_manual_run_settles_and_admits_the_next_manual_run() {
     let (_temp, conn) = store();
     let paused = routine("PAUSED");
     insert_definition(&conn, &paused).unwrap();
-    let now: DateTime<Utc> = Utc::now();
+    let now: UtcTime = UtcTime::now();
 
     let refused = run_routine_now(&conn, &RefusingRuntime, &paused, now).unwrap();
     // The refused run is terminal at once, with its failure class kept.
@@ -109,7 +109,7 @@ fn paused_routine_refused_manual_run_settles_and_admits_the_next_manual_run() {
         &conn,
         &crate::api::NoopSessionRuntime,
         &paused,
-        now + Duration::seconds(30),
+        now + jiff::SignedDuration::from_secs(30),
     )
     .unwrap();
     assert_eq!(second.status, "running", "{second:?}");
@@ -122,7 +122,7 @@ fn active_routine_refused_manual_run_is_still_held_for_a_retry() {
     let (_temp, conn) = store();
     let active = routine("ACTIVE");
     insert_definition(&conn, &active).unwrap();
-    let now = Utc::now();
+    let now = UtcTime::now();
 
     let refused = run_routine_now(&conn, &RefusingRuntime, &active, now).unwrap();
     assert_eq!(refused.status, "running", "{refused:?}");
@@ -140,7 +140,7 @@ fn active_routine_refused_manual_run_is_still_held_for_a_retry() {
         &conn,
         &crate::api::NoopSessionRuntime,
         &active,
-        now + Duration::seconds(30),
+        now + jiff::SignedDuration::from_secs(30),
     )
     .unwrap();
     assert_eq!(overlapping.status, "failed");

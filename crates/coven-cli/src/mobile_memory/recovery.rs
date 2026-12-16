@@ -6,9 +6,9 @@
 use crate::timestamp::Rfc3339;
 use std::path::{Path, PathBuf};
 
+use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -45,8 +45,8 @@ pub struct AccessRecoveryRequest {
     pub device_context: String,
     pub grant: DeviceGrant,
     pub nonce: [u8; 32],
-    pub issued_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub issued_at: UtcTime,
+    pub expires_at: UtcTime,
 }
 
 impl AccessRecoveryRequest {
@@ -136,7 +136,7 @@ impl AccessRecoveryAuthority {
         request: &AccessRecoveryRequest,
         destination_signature: &str,
         root_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<DeviceAuthorizationRecord> {
         let committed = self.recover_inner(request, destination_signature, root_signature, now);
         let (destination, transition) = match committed {
@@ -166,7 +166,7 @@ impl AccessRecoveryAuthority {
         request: &AccessRecoveryRequest,
         destination_signature: &str,
         root_signature: &str,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<(
         DeviceAuthorizationRecord,
         super::introduction::IntroductionTransition,
@@ -223,7 +223,7 @@ impl AccessRecoveryAuthority {
         &self,
         request: &AccessRecoveryRequest,
         head: &InstalledPolicy,
-        now: DateTime<Utc>,
+        now: UtcTime,
     ) -> Result<()> {
         if request.audience != self.audience
             || request.policy_revision != head.revision
@@ -240,7 +240,7 @@ impl AccessRecoveryAuthority {
         if grant.not_before > now
             || now >= expiry
             || expiry - grant.issued_at
-                > chrono::Duration::seconds(i64::from(policy.maximum_grant_lifetime_seconds))
+                > jiff::SignedDuration::from_secs(i64::from(policy.maximum_grant_lifetime_seconds))
             || grant
                 .scopes
                 .iter()
@@ -299,7 +299,7 @@ pub(super) fn render_recovery_review(
     out
 }
 
-fn timestamp(value: DateTime<Utc>) -> String {
+fn timestamp(value: UtcTime) -> String {
     value.millis_z()
 }
 
@@ -336,7 +336,7 @@ pub fn run_recover(envelope_path: &Path, root_key: &Path, assume_yes: bool) -> R
         &envelope.request,
         &envelope.destination_signature,
         &signature,
-        Utc::now(),
+        UtcTime::now(),
     )?;
     // Recovery enrolls exactly the requested id. Print it from the request so
     // nothing read back from the key-bearing registry record reaches stdout.

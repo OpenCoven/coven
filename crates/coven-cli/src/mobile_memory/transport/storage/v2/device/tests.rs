@@ -300,7 +300,9 @@ fn real_channel_consumption(transport: Transport) {
         let channel = channel::accept(
             server,
             admission,
-            |pairing, direct| authority::check_current(&f.registry, pairing, direct, Utc::now()),
+            |pairing, direct| {
+                authority::check_current(&f.registry, pairing, direct, UtcTime::now())
+            },
             |proof, deadline| {
                 refresh_proof(
                     f.home.path(),
@@ -385,7 +387,7 @@ fn exchange_with_directory_failure(
                 },
                 admission,
                 |pairing, direct| {
-                    authority::check_current(&f.registry, pairing, direct, Utc::now())
+                    authority::check_current(&f.registry, pairing, direct, UtcTime::now())
                 },
                 |proof, deadline| {
                     refresh_proof(

@@ -504,3 +504,7 @@ unadvertised until slice 6.
    needs authority-evidenced receipts, so it follows with the adapter.
 8. **Certification.** #858 Runtime Authority certification, then SDK Phase 3
    authority-bearing commands.
+
+### Mission capacity
+
+[Mission owner recovery](coven-automations-missions.md#owner-inspection-and-interrupted-work-1313) permits one explicit capacity decision for a stopped scoped-read mission with verified evidence. It leaves the occurrence in recovery, preserves the observation and never creates a terminal receipt. The read channel must reconcile before capacity can be released. Generic Runtime Authority retry and occurrence settlement still require their own authority evidence.

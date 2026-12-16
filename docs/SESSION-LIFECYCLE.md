@@ -1,6 +1,7 @@
 ---
 title: "Session lifecycle"
 summary: "How a Coven session moves through created, running, idle, and terminal states, with archive visibility and summon behavior."
+source_adjacent_reason: "Defines durable session and adoption transitions alongside Rust storage and runtime behavior."
 read_when:
   - Understanding session states
   - Implementing attach, archive, summon, or sacrifice behavior
@@ -103,6 +104,8 @@ redispatch. The marker exists only on synchronous HTTP failures returned after
 commit. Later asynchronous exit-event/status-persistence failures are logged
 and cannot retroactively change an already returned response; neither path
 claims delivery or completion.
+
+[O4 adoption resolution](./API-CONTRACT.md#psyche-adoption-resolution-contract-v1) preserves exact adoption and permanent admission exclusions across restart. A retained `created` row can still reach runtime. A restarted `orphaned` row cannot establish containment. Keep uncertain work blocked until the original authority and any required runtime outcome are reconciled. Never infer safe replacement from an empty lookup, a copied authority id or a historical reservation.
 
 Once execution starts, output and exit data are written as events. Harness exit
 persists the exit code and authoritative status: `idle` for a clean

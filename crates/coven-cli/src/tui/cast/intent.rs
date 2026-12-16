@@ -14,6 +14,7 @@ pub(crate) use crate::observe::ObserveView;
 pub(crate) enum CastHarness {
     Codex,
     Claude,
+    Copilot,
 }
 
 impl CastHarness {
@@ -21,6 +22,7 @@ impl CastHarness {
         match self {
             CastHarness::Codex => "codex",
             CastHarness::Claude => "claude",
+            CastHarness::Copilot => "copilot",
         }
     }
 
@@ -28,12 +30,14 @@ impl CastHarness {
         match self {
             CastHarness::Codex => "Codex",
             CastHarness::Claude => "Claude Code",
+            CastHarness::Copilot => "GitHub Copilot CLI",
         }
     }
 
     pub(crate) fn from_token(token: &str) -> Option<Self> {
         match token.to_ascii_lowercase().as_str() {
             "codex" => Some(CastHarness::Codex),
+            "copilot" => Some(CastHarness::Copilot),
             "claude" | "claude-code" | "claudecode" => Some(CastHarness::Claude),
             _ => None,
         }
@@ -150,6 +154,7 @@ fn parse_slash_command(input: &str) -> Result<Option<CastIntent>> {
         "/run" => parse_run_slash(rest)?,
         "/codex" => parse_harness_slash(CastHarness::Codex, rest)?,
         "/claude" => parse_harness_slash(CastHarness::Claude, rest)?,
+        "/copilot" => parse_harness_slash(CastHarness::Copilot, rest)?,
         "/attach" => session_id_intent(rest, "/attach", |session_id| CastIntent::AttachSession {
             session_id,
         })?,
@@ -734,12 +739,12 @@ mod tests {
         let result = parse_spell(":codex fix this").unwrap();
         assert!(
             !matches!(result, CastIntent::FamiliarSpell { .. }),
-            ":codex should not produce FamiliarSpell; got: {result:?}"
+            ":codex should not produce FamiliarSpell"
         );
         let result2 = parse_spell(":claude write a test").unwrap();
         assert!(
             !matches!(result2, CastIntent::FamiliarSpell { .. }),
-            ":claude should not produce FamiliarSpell; got: {result2:?}"
+            ":claude should not produce FamiliarSpell"
         );
     }
 
@@ -793,6 +798,19 @@ mod tests {
                 prompt: "quest".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn explicit_copilot_never_routes_to_the_default_harness() {
+        for line in ["/run copilot review", "/copilot review"] {
+            assert_eq!(
+                parse_spell(line).unwrap(),
+                CastIntent::HarnessSpell {
+                    harness: CastHarness::Copilot,
+                    prompt: "review".into()
+                }
+            );
+        }
     }
 
     #[test]

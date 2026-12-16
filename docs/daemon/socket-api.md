@@ -47,6 +47,7 @@ GET /api/v1/health
     "sessionHandoff": true,
     "sessionLaunchPolicy": true,
     "sessionClaudeWriteScope": true,
+    "sessionDispatch": true,
     "afs": true,
     "afsMount": false,
     "afsCommit": true,
@@ -54,6 +55,9 @@ GET /api/v1/health
     "afsCommitReceipt": true,
     "executionBindingContracts": ["psyche.execution_binding.v1"],
     "requestAdoptionContracts": ["psyche.request_adoption.v1"],
+    "adoptionResolutionContracts": [],
+    "adoptionResolutionAuthorityId": null,
+    "adoptionResolutionRetention": null,
     "sessionPolicyContracts": ["coven.session-policy.v1"],
     "replyAttributionContracts": ["coven.reply_attribution.v1"]
   },
@@ -65,9 +69,9 @@ GET /api/v1/health
 }
 ```
 
-This example contains all 21 common health capability fields: `hostSync`, `sessions`, `events`, `travel`, `scheduler`, `hub`, `executorDispatch`, `eventCursor`, `structuredErrors`, `sessionHandoff`, `sessionLaunchPolicy`, `sessionClaudeWriteScope`, `afs`, `afsMount`, `afsCommit`, `afsCommitDryRun`, `afsCommitReceipt`, `executionBindingContracts`, `requestAdoptionContracts`, `sessionPolicyContracts`, and `replyAttributionContracts`.
+This example contains all 25 common health capability fields: `hostSync`, `sessions`, `events`, `travel`, `scheduler`, `hub`, `executorDispatch`, `eventCursor`, `structuredErrors`, `sessionHandoff`, `sessionLaunchPolicy`, `sessionClaudeWriteScope`, `sessionDispatch`, `afs`, `afsMount`, `afsCommit`, `afsCommitDryRun`, `afsCommitReceipt`, `executionBindingContracts`, `requestAdoptionContracts`, `adoptionResolutionContracts`, `adoptionResolutionAuthorityId`, `adoptionResolutionRetention`, `sessionPolicyContracts`, and `replyAttributionContracts`.
 
-Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination. See [Windows lifecycle shutdown](../API-CONTRACT.md#windows-lifecycle-shutdown) for owner validation, the required `202` acknowledgement, and the explicit `404`/`405` legacy-only fallback.
+Windows adds the optional 26th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 25 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination. See [Windows lifecycle shutdown](../API-CONTRACT.md#windows-lifecycle-shutdown) for owner validation, the required `202` acknowledgement, and the explicit `404`/`405` legacy-only fallback.
 
 `sessionPolicyContracts` is `["coven.session-policy.v1"]` over owner-local IPC
 and `[]` over TCP. It advertises only the refusal-only restricted admission
@@ -99,6 +103,7 @@ diagnostic whose literal `v1` values are not proof of named-contract support.
 | `GET /api/v1/health` | Check daemon health and metadata. |
 | `GET /api/v1/session-policy` | Read inert refusal-only discovery: enforcement unavailable, no supported profiles. |
 | `POST /api/v1/sessions/restricted` | Owner-local-only closed request; a valid request returns a correlated HTTP 409 refusal with exact raw-body SHA-256 and `admission: "not_started"`. No positive backend exists. |
+| `POST /api/v1/dispatched-sessions` | Owner-local-only closed request: launch one familiar on behalf of another under a daemon-enforced `full` or `read-only` permission, holding the canonical project root for the session. See the [API contract](../API-CONTRACT.md#dispatched-sessions-post-apiv1dispatched-sessions). |
 | `GET /api/v1/capabilities` | Discover routable capabilities and owning adapters. |
 | `POST /api/v1/actions` | Send a known intent through the control plane. |
 | `GET /api/v1/sessions` | List sessions. |

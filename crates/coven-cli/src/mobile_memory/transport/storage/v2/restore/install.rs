@@ -444,7 +444,7 @@ mod tests {
         f.commit(&old);
         let registry_path = f.home.path().join("mobile/devices.json");
         let snapshot_registry = fs::read(&registry_path).unwrap();
-        f.registry.revoke(f.id, Utc::now()).unwrap();
+        f.registry.revoke(f.id, UtcTime::now()).unwrap();
         let backup = tempfile::tempdir().unwrap();
         let authority = ensure_private_mobile_dir(backup.path())
             .unwrap()
@@ -569,7 +569,7 @@ mod tests {
         assert!(format!("{error:#}").contains("stop the daemon"));
         assert!(!exists(&f.home.path().join("mobile").join(JOURNAL)).unwrap());
         drop(shared);
-        f.registry.revoke(f.id, Utc::now()).unwrap();
+        f.registry.revoke(f.id, UtcTime::now()).unwrap();
         let error = install(f.home.path(), &path, pin, Uuid::new_v4()).unwrap_err();
         assert!(format!("{error:#}").contains("predates retained grant epoch"));
         assert!(!exists(&f.home.path().join("mobile").join(JOURNAL)).unwrap());
@@ -654,7 +654,7 @@ mod tests {
     fn restore_installer_does_not_clear_retained_suspension_from_an_older_export() {
         let f = Fixture::new();
         let (_backup, path, pin) = exported(&f);
-        f.registry.suspend(f.id, Utc::now()).unwrap();
+        f.registry.suspend(f.id, UtcTime::now()).unwrap();
         let error = install(f.home.path(), &path, pin, Uuid::new_v4()).unwrap_err();
         assert!(format!("{error:#}").contains("retained grant"));
         assert!(!exists(&f.home.path().join("mobile").join(JOURNAL)).unwrap());
@@ -704,7 +704,7 @@ mod snapshot_install_tests {
         f.commit(&old);
         let snapshot = copy_snapshot(&f);
         let snapshot_before = fs::read(snapshot.path().join("mobile/devices.json")).unwrap();
-        f.registry.revoke(f.id, Utc::now()).unwrap();
+        f.registry.revoke(f.id, UtcTime::now()).unwrap();
         let backup = tempfile::tempdir().unwrap();
         let authority = ensure_private_mobile_dir(backup.path())
             .unwrap()

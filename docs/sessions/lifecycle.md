@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Defines the session state transitions implemented and tested by the CLI store and daemon recovery."
 summary: "Harness-session lifecycle statuses, plus archive visibility, summon, and sacrifice behavior."
 read_when:
   - Designing a client that follows session state
@@ -28,7 +29,7 @@ stateDiagram-v2
   Running --> Failed: harness exits non-zero
   Running --> Failed: external complete with nonzero exitCode
   Running --> Killed: kill dispatch accepted
-  Running --> Orphaned: daemon-owned runtime ownership lost
+  Running --> Orphaned: daemon or direct supervisor lost without an exit
   Created --> [*]: sacrifice eligible unadopted row
   Idle --> [*]: sacrifice eligible unadopted row
   Completed --> [*]: sacrifice eligible unadopted row
@@ -77,7 +78,7 @@ Content-Type: application/json
 }
 ```
 
-For the unbound socket path, the daemon inserts a new row as `running` before launching the runtime; a successful request returns `201 SessionRecord`, while a launch failure transitions that new row from `running` to `failed`. The new row shares a prior conversation's grouping only when the caller explicitly supplies the same `conversationId`; a resume hint alone does not derive it. The prior row is unchanged. A new direct CLI `coven run` inserts a `created` row, transitions it to `running` only when direct execution activates, and launches the harness. CLI continuation follows the same created-to-running activation path on a fresh sibling row while preserving the selected row exactly. A detached CLI run records the row but spawns no harness and establishes no runtime ownership, so it remains `created`. When an activated harness exits, the direct CLI persists its result, normally `completed` on success, on the new row. The Rust authority layer validates `projectRoot` and `cwd` on each entry path before spawning the PTY. See [Authority boundary](/concepts/authority-boundary).
+For the unbound socket path, the daemon inserts a new row as `running` before launching the runtime; a successful request returns `201 SessionRecord`, while a launch failure transitions that new row from `running` to `failed`. The new row shares a prior conversation's grouping only when the caller explicitly supplies the same `conversationId`; a resume hint alone does not derive it. The prior row is unchanged. A new direct CLI `coven run` inserts a `created` row, transitions it to `running` only when direct execution activates, and launches the harness. CLI continuation follows the same created-to-running activation path on a fresh sibling row while preserving the selected row exactly. A detached CLI run records the row but spawns no harness and establishes no runtime ownership, so it remains `created`. When an activated harness exits, the direct CLI persists its result, normally `completed` on success, on the new row. The Rust authority layer validates `projectRoot` and `cwd` on each entry path before spawning the PTY. See [Authority boundary](../concepts/authority-boundary.md).
 
 Adopted `POST /api/v1/adopted-sessions` instead commits a `created` row and
 its launch adoption in one transaction before runtime work. Runtime ownership
@@ -141,16 +142,20 @@ When the daemon starts, it recovers stale unowned rows:
 
 1. Reads the session ledger.
 2. Marks only stale unowned `created` rows without launch-adoption or historical reservation evidence as `failed`.
-3. Marks stale daemon-owned `running` rows as `orphaned`, preserving their unresolved outcome. Externally registered running sessions are exempt because the daemon does not own their lifecycle.
+3. Marks `running` rows left behind by the previous daemon or a dead direct supervisor as `orphaned`, preserving their unresolved outcome. Externally registered running sessions are exempt because the daemon does not own their lifecycle.
 4. Refuses to re-attach to a PTY it no longer owns.
+
+A direct CLI launch holds an exclusive file lock in `COVEN_HOME` from before publishing its session until it finishes writing the outcome. Each new ledger ID gets its own lock, including when continuing an existing conversation. A suspended supervisor retains the lock. The OS releases it on death, so a leftover file or reused process ID cannot keep a dead session running. Recovery skips held locks, defers unreadable or invalid markers and checks the row again before writing. A real exit can still resolve an orphaned row.
+
+There is no ledger migration. Rows without a lock file retain the previous recovery rules, including the age and reservation checks for `created` rows. Older CLI versions leave no evidence that distinguishes a live direct run from a lost daemon session. Let those runs finish before upgrading and use matching CLI and daemon versions.
 
 While it runs, the daemon repeats the `running` check for the sessions it launched. A session whose harness has been gone for two minutes without a recorded exit becomes `orphaned`. That holds whether the session left the live registry or, on Unix, its process group disappeared. A restart is no longer the only way out of a phantom `running` row.
 
-See [Orphan recovery](/daemon/orphan-recovery).
+See [Orphan recovery](../daemon/orphan-recovery.md).
 
 ## Related
 
-- [Events](/sessions/events)
-- [comux JSON sessions](/sessions/comux-json)
-- [Rituals](/rituals)
-- [CLI: coven sessions](/reference/cli-sessions)
+- [Events](events.md)
+- [comux JSON sessions](comux-json.md)
+- [Rituals](../rituals/index.md)
+- [CLI: coven sessions](../reference/cli-sessions.md)

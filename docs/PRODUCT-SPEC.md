@@ -80,7 +80,7 @@ flowchart LR
   Router --> PTY[Harness PTYs]
 ```
 
-For fuller diagrams, see [Architecture diagrams](/ARCHITECTURE).
+For fuller diagrams, see [Architecture diagrams](ARCHITECTURE.md).
 
 ## Relationship to CastCodes and advanced clients
 

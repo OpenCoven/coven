@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -133,7 +133,7 @@ pub struct MobileMemorySummary {
     pub id: Uuid,
     pub familiar_id: String,
     pub title: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: UtcTime,
     pub relative_updated_at: String,
     pub excerpt: String,
     pub source: MobileMemorySource,
@@ -144,9 +144,9 @@ pub struct MobileMemorySummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileOverview {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: UtcTime,
     pub totals: MobileOverviewTotals,
-    pub last_updated_at: Option<DateTime<Utc>>,
+    pub last_updated_at: Option<UtcTime>,
     pub capabilities: MobileMemoryCapabilities,
     pub verification: MobileOverviewVerification,
 }
@@ -175,7 +175,7 @@ pub struct MobileMemoryCapabilities {
 #[serde(rename_all = "camelCase")]
 pub struct MobileOverviewVerification {
     pub state: MobileVerificationState,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: UtcTime,
     pub manifest: String,
     pub index: String,
     pub issues: Vec<String>,
@@ -215,7 +215,7 @@ pub struct MobileMemoryDetail {
     pub id: Uuid,
     pub familiar_id: String,
     pub title: String,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: UtcTime,
     pub source: MobileMemorySource,
     pub content: String,
     pub content_format: MobileContentFormat,
@@ -255,14 +255,14 @@ pub struct MobilePairingRequest {
 pub struct MobilePendingPairing {
     pub pairing_id: Uuid,
     pub phrase: Vec<String>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MobileAssuranceChallenge {
     pub challenge: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: UtcTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -282,7 +282,7 @@ pub enum MobileDeviceScope {
 pub struct MobilePairedDevice {
     pub id: Uuid,
     pub display_name: String,
-    pub paired_at: DateTime<Utc>,
+    pub paired_at: UtcTime,
     pub scopes: Vec<MobileDeviceScope>,
 }
 
@@ -295,7 +295,7 @@ mod tests {
             id: Uuid::nil(),
             familiar_id: "synthetic".to_owned(),
             title: "Synthetic note".to_owned(),
-            updated_at: DateTime::from_timestamp(1_785_326_400, 0).unwrap(),
+            updated_at: UtcTime::from_timestamp(1_785_326_400, 0).unwrap(),
             source: MobileMemorySource {
                 kind: "coven-origin".to_owned(),
                 label: "Coven origin".to_owned(),

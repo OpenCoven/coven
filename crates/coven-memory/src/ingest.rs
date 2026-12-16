@@ -54,7 +54,7 @@ pub fn ingest_file(
             chunk: chunk.clone(),
             chunk_offset: *offset,
             content_hash: hash,
-            ingested_at: chrono::Utc::now().timestamp(),
+            ingested_at: crate::ingestion_second(jiff::Timestamp::now()),
         };
         let id = db.insert(&doc)?;
         ids.push(id);

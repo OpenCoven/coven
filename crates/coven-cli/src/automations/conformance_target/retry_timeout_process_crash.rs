@@ -5,10 +5,10 @@
 //! settles it. The parent restarts the daemon's scheduler over its store once
 //! both the deadline and the backoff have passed, then runs a further pass.
 //! Every launch goes through a no-op runtime; no runtime process starts.
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -188,10 +188,8 @@ fn validate(case: &Case) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn base() -> Result<DateTime<Utc>, &'static str> {
-    Ok(DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc))
+fn base() -> Result<UtcTime, &'static str> {
+    crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)
 }
 
 /// Where the worker parks inside SQLite. The slot's launch commits first, and
@@ -463,7 +461,7 @@ struct Restarted {
     stops: u64,
 }
 
-fn recover(home: &Path, path: &Path, base: DateTime<Utc>) -> Result<Restarted, &'static str> {
+fn recover(home: &Path, path: &Path, base: UtcTime) -> Result<Restarted, &'static str> {
     // One runtime counts every stop and launch for the restart and the pass.
     let runtime = CountingRuntime::default();
     let before_restart = snapshot(&crate::store::open_store(path).map_err(|_| FAILED)?)?;
