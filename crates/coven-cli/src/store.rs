@@ -25,6 +25,7 @@ use crate::{
 
 pub(crate) mod direct_owner;
 mod durability;
+pub(crate) mod registration;
 mod schema;
 
 /// Use the initialization classifier and reference guard in one caller-owned read snapshot.
