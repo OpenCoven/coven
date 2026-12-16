@@ -2848,6 +2848,7 @@ pub(crate) fn launch_session(
         coven_home,
         body,
         authority,
+        runtime.registration_writer(),
         &mut |launch, writer| match writer {
             Some(writer) => runtime.launch_session_with_writer(launch, writer),
             None => runtime.launch_session(launch),
@@ -2859,6 +2860,7 @@ pub(crate) fn launch_session_with_executor(
     coven_home: &Path,
     body: Option<&str>,
     authority: RequestAuthority,
+    registration: Option<&store::registration::RegistrationWriter>,
     execute: &mut dyn FnMut(
         &SessionLaunch,
         Option<crate::maintenance_gate::WriterLease>,
@@ -3113,55 +3115,67 @@ pub(crate) fn launch_session_with_executor(
         labels: Vec::new(),
         visibility: None,
     });
-    // Reuse the connection opened for a child binding's parent lookup, if
-    // any; otherwise open (and thereby initialize) the store only now, after
-    // the maintenance gate has already admitted this launch. Root/unbound
-    // launches take the `None` arm here and below, preserving the existing
-    // maintenance-before-store-open precedence unchanged: no parent to
-    // revalidate means no reason to pay for a transaction.
-    let mut conn = match opened_conn {
-        Some(conn) => conn,
-        None => store::open_store(&store_path(coven_home))?,
+    // Bound launches own their parent transaction. Delegations keep their
+    // connection for Calls settlement. Only an independent launch borrows
+    // the daemon writer, after maintenance admission and before execution.
+    let path = store_path(coven_home);
+    let shared = registration
+        .filter(|_| record.execution_binding.is_none() && launch.caller_familiar_id.is_none());
+    let dedicated = if let Some(shared) = shared {
+        let result = shared.with_connection(&path, |conn| {
+            crate::dispatch::or_reserved(store::insert_session(conn, &record))
+        })?;
+        if let Err(response) = result {
+            return Ok(response);
+        }
+        None
+    } else {
+        let mut conn = match opened_conn {
+            Some(conn) => conn,
+            None => store::open_store(&path)?,
+        };
+        match record
+            .execution_binding
+            .as_ref()
+            .and_then(|binding| binding.parent.as_ref())
+        {
+            Some(parent) => {
+                // BLOCKER 1 (#728 final review): the pre-gate correlation above
+                // is advisory only — a concurrent writer can sacrifice/delete
+                // `parent`'s session between that check and this insert. Re-read
+                // and revalidate it here, inside a SQLite IMMEDIATE transaction
+                // on the very connection that performs the insert, and commit
+                // both together. That makes final parent validation and child
+                // admission a single atomic unit against concurrent writers,
+                // with no persistent FK/uniqueness constraint added to the
+                // schema.
+                let caller_familiar_id = raw_caller_familiar_id.as_str();
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Err(response) = correlate_child_parent(&tx, parent, caller_familiar_id)? {
+                    // Dropping `tx` without calling `commit()` rolls it back:
+                    // no child row is ever inserted on a revalidation failure.
+                    return Ok(response);
+                }
+                // A root a dispatch holds is refused here (#2095); dropping
+                // `tx` rolls the admission back.
+                if let Err(response) =
+                    crate::dispatch::or_reserved(store::insert_session(&tx, &record))?
+                {
+                    return Ok(response);
+                }
+                tx.commit()?;
+            }
+            None => {
+                if let Err(response) =
+                    crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
+                {
+                    return Ok(response);
+                }
+            }
+        }
+        Some(conn)
     };
-    match record
-        .execution_binding
-        .as_ref()
-        .and_then(|binding| binding.parent.as_ref())
-    {
-        Some(parent) => {
-            // BLOCKER 1 (#728 final review): the pre-gate correlation above
-            // is advisory only — a concurrent writer can sacrifice/delete
-            // `parent`'s session between that check and this insert. Re-read
-            // and revalidate it here, inside a SQLite IMMEDIATE transaction
-            // on the very connection that performs the insert, and commit
-            // both together. That makes final parent validation and child
-            // admission a single atomic unit against concurrent writers,
-            // with no persistent FK/uniqueness constraint added to the
-            // schema.
-            let caller_familiar_id = raw_caller_familiar_id.as_str();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Err(response) = correlate_child_parent(&tx, parent, caller_familiar_id)? {
-                // Dropping `tx` without calling `commit()` rolls it back:
-                // no child row is ever inserted on a revalidation failure.
-                return Ok(response);
-            }
-            // A root a dispatch holds is refused here (#2095); dropping
-            // `tx` rolls the admission back.
-            if let Err(response) =
-                crate::dispatch::or_reserved(store::insert_session(&tx, &record))?
-            {
-                return Ok(response);
-            }
-            tx.commit()?;
-        }
-        None => {
-            if let Err(response) =
-                crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
-            {
-                return Ok(response);
-            }
-        }
-    }
     if let Err(error) = execute(&launch, writer) {
         // Don't propagate to the accept loop — that crashes the daemon.
         // Runtime launch failures are user-facing (missing harness CLI,
@@ -3175,6 +3189,12 @@ pub(crate) fn launch_session_with_executor(
             .downcast_ref::<crate::daemon::RuntimeOwnershipRetainedError>()
             .is_some();
         if !ownership_retained {
+            // Reopen only on the uncommon failure path. A fresh connection
+            // also avoids queueing cleanup behind unrelated launches.
+            let conn = match dedicated {
+                Some(conn) => conn,
+                None => store::open_store(&path)?,
+            };
             let _ = store::update_session_status_if_current(
                 &conn,
                 &record.id,
@@ -3193,7 +3213,9 @@ pub(crate) fn launch_session_with_executor(
     }
     // Record the inter-familiar delegation as a Coven Call. Best-effort: a
     // write failure must not abort a successful launch.
-    if let (Some(caller_id), Some(callee_id)) = (&launch.caller_familiar_id, &launch.familiar_id) {
+    if let (Some(caller_id), Some(callee_id), Some(conn)) =
+        (&launch.caller_familiar_id, &launch.familiar_id, dedicated)
+    {
         if let Err(_err) = crate::coven_calls::emit_running_from(
             coven_home,
             &conn,
@@ -28259,6 +28281,58 @@ pub(crate) mod tests {
             response.body
         );
         assert!(runtime.launches.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_launch_commits_and_returns_the_writer_before_execution() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = store_path(home.path());
+        let project_root = home.path().join("repo");
+        std::fs::create_dir(&project_root)?;
+        let body =
+            json!({"projectRoot":project_root,"harness":"codex","prompt":"hello"}).to_string();
+        let writer = store::registration::RegistrationWriter::default();
+        for cancel in [false, true] {
+            let mut observed = None;
+            let response = launch_session_with_executor(
+                home.path(),
+                Some(&body),
+                RequestAuthority::OwnerLocalIpc,
+                Some(&writer),
+                &mut |launch, _lease| {
+                    // An independent reader must see the commit before the
+                    // runtime starts. The same writer must be available too.
+                    let reader =
+                        store::open_existing_store_read_only(&path)?.context("missing database")?;
+                    assert_eq!(
+                        store::get_session(&reader, &launch.id)?.unwrap().status,
+                        "running"
+                    );
+                    writer.with_connection(&path, |conn| {
+                        if cancel {
+                            store::update_session_status_if_current(
+                                conn,
+                                &launch.id,
+                                "running",
+                                "killed",
+                                None,
+                                &current_timestamp(),
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                    observed = Some(launch.id.clone());
+                    anyhow::bail!("fixture launch failed")
+                },
+            )?;
+            assert_eq!(response.status, 500);
+            assert!(response.body.contains("launch_failed"));
+            let conn = store::open_store(&path)?;
+            let row =
+                store::get_session(&conn, &observed.context("runtime did not run")?)?.unwrap();
+            assert_eq!(row.status, if cancel { "killed" } else { "failed" });
+        }
         Ok(())
     }
 

@@ -547,6 +547,7 @@ fn turn_inner(
             coven_home,
             Some(&launch.to_string()),
             authority,
+            runtime.registration_writer(),
             &mut |launch, writer| {
                 match runtime.launch_main_session(launch, writer) {
                     Ok(outcome) => startup = Some(outcome),
