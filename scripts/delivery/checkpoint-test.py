@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
@@ -43,7 +44,7 @@ def errors_for(**overrides):
 
 def cli(*args, stdin=None):
     out = io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+    with patch("sys.stdin", io.StringIO(stdin or "")), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
         code = checkpoint.main(list(args))
     return code, out.getvalue()
 
@@ -57,7 +58,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(parsed["NEXT"].splitlines()[1], "feed the matrix result into the #1443 parity audit")
 
     def test_render_round_trips_multiline_values_in_canonical_order(self):
-        text = checkpoint.render(fields(CHECKS="first -> 0\nsecond -> 1", FILES="a.py"))
+        text = checkpoint.render(fields(TREE=OTHER_SHA, CHECKS="first -> 0\nsecond -> 1", FILES="a.py"))
         parsed, errors, _ = checkpoint.validate(text)
         self.assertEqual(errors, [])
         self.assertEqual(parsed["CHECKS"], "first -> 0\nsecond -> 1")
@@ -100,6 +101,19 @@ class SchemaTests(unittest.TestCase):
         self.assertNotIn(sample, " ".join(errors))
         self.assertIn("checkpoint contains a home directory path; remove it before posting",
                       errors_for(OWNER="@BunsDev in " + "/" + "Users/someone/coven"))
+
+    def test_resume_requires_live_evidence_and_consistent_identity(self):
+        original = checkpoint.render(fields())
+        self.assertNotEqual(cli("validate", "-", "--head", "", stdin=original)[0], 0)
+        for key in ("ISSUE", "PR"):
+            self.assertTrue(errors_for(**{key: "#1451x"}))
+        self.assertTrue(errors_for(PR="#1451 and #1452"))
+        self.assertTrue(errors_for(TREE="invalid"))
+        self.assertNotEqual(cli("validate", "-", "--tree", OTHER_SHA, stdin=original)[0], 0)
+        current = checkpoint.render(fields(TREE=OTHER_SHA))
+        self.assertEqual(cli("validate", "-", "--tree", OTHER_SHA, "--issue", "1451", stdin=current)[0], 0)
+        self.assertEqual(cli("validate", "-", "--tree", SHA, stdin=current)[0], 3)
+        self.assertNotEqual(cli("validate", "-", "--issue", "311", stdin=current)[0], 0)
 
     def test_stale_sha_is_reported_against_the_live_head(self):
         text = checkpoint.render(fields())
@@ -210,13 +224,30 @@ class ConflictTests(unittest.TestCase):
         comments = [posted(30)]
         branches = [{"ref": "refs/heads/fix/311-output-polish", "sha": OTHER_SHA}]
         findings = checkpoint.decide(state(comments=comments, remote_branches=branches), now=NOW)
-        self.assertIn(("stale-checkpoint", False), kinds(findings))
+        self.assertIn(("stale-checkpoint", True), kinds(findings))
         self.assertIn(f"is now {OTHER_SHA}, not {SHA}", findings[-1]["detail"])
 
     def test_only_the_newest_valid_checkpoint_counts(self):
         broken = posted(0.1, FULL_SHA=SHA[:7], ENVIRONMENT="Codex Cloud task")
         findings = checkpoint.decide(state(comments=[posted(30), broken]), now=NOW)
         self.assertEqual(kinds(findings)[0], ("checkpoint", False))
+
+    def test_inconsistent_or_recent_unreadable_checkpoint_blocks_clearance(self):
+        wrong = posted(1)
+        wrong["body"] = wrong["body"].replace("ISSUE: #311", "ISSUE: #312")
+        for item in (wrong, posted(1, FULL_SHA="short")):
+            self.assertTrue(any(f["blocking"] for f in checkpoint.decide(state(comments=[item]), now=NOW)))
+        self.assertTrue(any(f["blocking"] for f in checkpoint.decide(state(issue={"number": 311, "state": "closed"}))))
+
+    def test_expired_claim_does_not_override_a_different_assignee(self):
+        snapshot = state(claims=[{"branch": "issue-311", "agent": "old", "state": "expired"}], owner="Other")
+        self.assertIn(("assignee", True), kinds(checkpoint.decide(snapshot)))
+        snapshot["owner"] = "bunsdev"
+        self.assertFalse(any(f["blocking"] for f in checkpoint.decide(snapshot)))
+
+    def test_matching_environment_cannot_hide_a_different_branch(self):
+        body = posted(1)["body"]
+        self.assertNotEqual(cli("validate", "-", "--branch", "fix/other", stdin=body)[0], 0)
 
     def test_conflicts_cli_exits_nonzero_on_a_blocking_finding(self):
         blocking = state(pulls=[{"number": 9, "state": "open", "title": "x", "body": "Closes #311", "head": {"ref": "y"}}])
@@ -250,6 +281,34 @@ class GatherTests(unittest.TestCase):
             "coven claim status": (0, "branch agent state expires\nissue-311 buns@coven-a active 2026-10-24T08:00:00Z\n", ""),
         }
 
+    def test_later_pages_reveal_a_live_claim_and_open_pr(self):
+        responses = self.responses()
+        for path, row, last in [
+            ("issues/311/comments?", posted(10), posted(1, ENVIRONMENT="other VM")),
+            ("pulls?state=all&", {"number": 1, "state": "closed"},
+             {"number": 1976, "state": "open", "head": {"ref": "fix/311"}}),
+        ]:
+            key = "gh api repos/OpenCoven/coven/" + path + "per_page=100"
+            responses[key] = (0, json.dumps([row] * 100), "")
+            responses[key + "&page=2"] = (0, json.dumps([last]), "")
+        data = checkpoint.gather("OpenCoven/coven", 311, "local", runner=Fake(responses))
+        findings = kinds(checkpoint.decide(data, now=NOW))
+        self.assertIn(("recent-checkpoint-elsewhere", True), findings)
+        self.assertIn(("open-pr", True), findings)
+        del responses[key + "&page=2"]
+        with self.assertRaises(RuntimeError):
+            checkpoint.gather("OpenCoven/coven", 311, "local", runner=Fake(responses))
+
+    def test_failed_or_malformed_ownership_reads_cannot_clear_work(self):
+        for command in ("git ls-remote --heads origin", "coven claim status"):
+            for result in [(127, "", "private error"), (0, "unexpected", "")]:
+                with self.subTest(command=command, result=result):
+                    responses = self.responses()
+                    responses[command] = result
+                    with self.assertRaises(RuntimeError) as error:
+                        checkpoint.gather("OpenCoven/coven", 311, "local", runner=Fake(responses))
+                    self.assertNotIn("private error", str(error.exception))
+
     def test_gather_reads_rest_only_and_parses_local_state(self):
         fake = Fake(self.responses())
         result = checkpoint.gather("OpenCoven/coven", 311, "local", runner=fake)
@@ -277,6 +336,7 @@ class GatherTests(unittest.TestCase):
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@users.noreply.github.com",
                 "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "fixture")
             head = git("rev-parse", "HEAD").strip()
+            tree = git("rev-parse", "HEAD^{tree}").strip()
             git("checkout", "-q", "--detach")
             argv = ["python3", str(HERE / "checkpoint.py"), "render", "--from-git"] + [
                 f"{key}={value}" for key, value in fields(BRANCH=None, FULL_SHA=None).items()]
@@ -284,6 +344,7 @@ class GatherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BRANCH: (detached HEAD)", result.stdout)
         self.assertIn(f"FULL_SHA: {head}", result.stdout)
+        self.assertIn(f"TREE: {tree}", result.stdout)
 
 
 if __name__ == "__main__":

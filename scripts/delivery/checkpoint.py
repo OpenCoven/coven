@@ -20,17 +20,17 @@ from typing import Callable, Iterable
 
 REQUIRED = ("ISSUE", "OWNER", "ENVIRONMENT", "BRANCH", "FULL_SHA", "PR",
             "COMPLETED", "CHECKS", "DECISIONS", "BLOCKERS", "NEXT")
-OPTIONAL = ("FILES",)
-KEYS = REQUIRED[:6] + OPTIONAL + REQUIRED[6:]
+KEYS = REQUIRED[:5] + ("TREE", "PR", "FILES") + REQUIRED[6:]
 # Fields where "none" is a real answer; everywhere else it hides missing state.
 NONE_ALLOWED = {"PR", "COMPLETED", "DECISIONS", "BLOCKERS", "FILES"}
 DETACHED = "(detached HEAD)"
 
 FENCE = re.compile(r"^```checkpoint[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
 KEY_LINE = re.compile(r"^([A-Z][A-Z_]*):(?:[ \t]+(.*))?$")
-ISSUE_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#\d+(?!\d)")
+ISSUE_REF = re.compile(r"^(?:[\w.-]+/[\w.-]+)?#([1-9]\d*)(?: \([^\n]*\))?$")
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
-PR_REF = re.compile(r"^(?:none\b|#\d+(?!\d)|https://github\.com/[\w.-]+/[\w.-]+/pull/\d+(?!\d))", re.I)
+PR_REF = re.compile(r"^(?:none|#[1-9]\d*|https://github\.com/[\w.-]+/[\w.-]+/pull/[1-9]\d*)"
+                    r"(?: \([^#\n]*\))?$", re.I)
 BRANCH = re.compile(r"^(?!-)(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]+(?<![/.])$")
 # Values a checkpoint must never carry. Kept small and literal; the repository
 # secret scan stays authoritative for committed files.
@@ -70,7 +70,7 @@ def parse(text: str) -> tuple[Checkpoint | None, list[str]]:
             continue
         match = KEY_LINE.match(line)
         if not match:
-            errors.append(f"line {number}: expected FIELD: value, got {line[:40]!r}")
+            errors.append(f"line {number}: expected FIELD: value")
             current = None
             continue
         key, value = match.group(1), (match.group(2) or "").strip()
@@ -88,7 +88,8 @@ def parse(text: str) -> tuple[Checkpoint | None, list[str]]:
     return checkpoint, errors
 
 
-def validate(text: str, head: str | None = None) -> tuple[Checkpoint | None, list[str], list[str]]:
+def validate(text: str, head: str | None = None, *, tree: str | None = None,
+             issue: int | None = None) -> tuple[Checkpoint | None, list[str], list[str]]:
     """Return (checkpoint, errors, stale). Errors make the checkpoint unusable."""
     checkpoint, errors = parse(text)
     if checkpoint is None:
@@ -103,6 +104,11 @@ def validate(text: str, head: str | None = None) -> tuple[Checkpoint | None, lis
     value = checkpoint.get
     if value("ISSUE") and not ISSUE_REF.match(value("ISSUE")):
         errors.append("ISSUE must start with an issue reference such as #1451")
+    reference = ISSUE_REF.fullmatch(value("ISSUE", ""))
+    if issue is not None and (not reference or reference[1] != str(issue)):
+        errors.append("ISSUE does not match the requested issue")
+    if ("TREE" in checkpoint or tree is not None) and not FULL_SHA.fullmatch(value("TREE", "")):
+        errors.append("TREE must be exactly 40 lowercase hex characters")
     sha = value("FULL_SHA")
     if sha and not FULL_SHA.match(sha):
         if re.fullmatch(r"[0-9a-fA-F]{4,39}", sha):
@@ -119,7 +125,14 @@ def validate(text: str, head: str | None = None) -> tuple[Checkpoint | None, lis
         if pattern.search(body):
             errors.append(f"checkpoint contains a {label}; remove it before posting")
     stale = []
-    if head and sha and FULL_SHA.match(sha) and head != sha:
+    for name, live in (("head", head), ("tree", tree)):
+        if live is not None and not FULL_SHA.fullmatch(live):
+            errors.append(f"live {name} is missing or malformed")
+    if errors:
+        return checkpoint, errors, []
+    if tree is not None and tree != value("TREE"):
+        stale.append("stale: checkpoint TREE differs from the live commit tree")
+    if head is not None and head != sha:
         stale.append(f"stale: checkpoint FULL_SHA {sha} but the live head is {head}; "
                      "read the new commits before continuing")
     return checkpoint, errors, stale
@@ -195,9 +208,21 @@ def decide(state: dict, now: dt.datetime | None = None, fresh_hours: float = 2.0
                 and claim.get("agent") != state.get("agent"):
             findings.append({"kind": "local-claim", "blocking": True,
                              "detail": f"issue-{issue} is held by {claim.get('agent')} in this checkout"})
+    if state["issue"].get("state") != "open":
+        findings.append({"kind": "inactive-issue", "blocking": True, "detail": "confirm the issue is open"})
+    owner = state.get("owner", "").removeprefix("@").casefold()
+    assigned = state["issue"].get("assignees", [])
+    if assigned and owner and owner not in {name.casefold() for name in assigned}:
+        findings.append({"kind": "assignee", "blocking": True,
+                         "detail": "coordinate with the GitHub assignee before claiming this issue"})
     latest = None
+    invalid = False
     for comment in state.get("comments", []):
-        checkpoint, errors, _ = validate(comment.get("body", ""))
+        body = comment.get("body") or ""
+        if "```checkpoint" not in body:
+            continue
+        checkpoint, errors, _ = validate(body, issue=issue)
+        invalid = bool(errors)
         if checkpoint is not None and not errors:
             latest = (comment, checkpoint)
     if latest is None:
@@ -219,9 +244,12 @@ def decide(state: dict, now: dt.datetime | None = None, fresh_hours: float = 2.0
                 for branch in state.get("remote_branches", [])}
         head = live.get(checkpoint["BRANCH"])
         if head and head != checkpoint["FULL_SHA"]:
-            findings.append({"kind": "stale-checkpoint", "blocking": False,
+            findings.append({"kind": "stale-checkpoint", "blocking": True,
                              "detail": f"{checkpoint['BRANCH']} is now {head}, not {checkpoint['FULL_SHA']}; "
                                        "reconcile the new commits before resuming"})
+    if invalid:
+        findings.append({"kind": "invalid-checkpoint", "blocking": True,
+                         "detail": "reconcile the latest malformed or mismatched checkpoint before continuing"})
     return findings
 
 
@@ -236,6 +264,8 @@ def default_agent(runner: Runner) -> str:
     """Coven's fallback claim identity: $USER@<worktree directory name>."""
     top = runner(["git", "rev-parse", "--show-toplevel"])
     slug = os.path.basename(top.stdout.strip()) if top.returncode == 0 else ""
+    if not slug:
+        raise RuntimeError("cannot determine claim identity")
     return f"{os.environ.get('USER', '')}@{slug}"
 
 
@@ -246,27 +276,46 @@ def gather(repo: str, issue: int, environment: str, runner: Runner = run) -> dic
         if result.returncode != 0:
             raise RuntimeError(f"gh api {path} failed (exit {result.returncode})")
         return json.loads(result.stdout)
+    def pages(path: str):
+        rows = []
+        page = 1
+        while True:
+            batch = api(path if page == 1 else f"{path}&page={page}")
+            if not isinstance(batch, list) or any(not isinstance(item, dict) for item in batch):
+                raise RuntimeError("malformed GitHub list")
+            rows.extend(batch)
+            if len(batch) < 100:
+                return rows
+            page += 1
+
     data = api(f"repos/{repo}/issues/{issue}")
     state = {
         "issue": {"number": issue, "state": data.get("state"),
                   "assignees": [user["login"] for user in data.get("assignees", [])]},
-        "comments": api(f"repos/{repo}/issues/{issue}/comments?per_page=100"),
-        "pulls": api(f"repos/{repo}/pulls?state=all&per_page=100"),
+        "comments": pages(f"repos/{repo}/issues/{issue}/comments?per_page=100"),
+        "pulls": pages(f"repos/{repo}/pulls?state=all&per_page=100"),
         "environment": environment,
         "agent": os.environ.get("COVEN_AGENT_ID") or default_agent(runner),
         "remote_branches": [],
         "claims": [],
     }
     remote = runner(["git", "ls-remote", "--heads", "origin"])
-    if remote.returncode == 0:
-        state["remote_branches"] = [{"sha": sha, "ref": ref} for sha, ref in
-                                    (line.split("\t", 1) for line in remote.stdout.splitlines() if "\t" in line)]
+    if remote.returncode or not remote.stdout.strip():
+        raise RuntimeError("cannot read origin heads")
+    for line in remote.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if not FULL_SHA.fullmatch(sha) or not ref.startswith("refs/heads/"):
+            raise RuntimeError("malformed origin head")
+        state["remote_branches"].append({"sha": sha, "ref": ref})
     claims = runner(["coven", "claim", "status"])
-    if claims.returncode == 0:
-        for line in claims.stdout.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) >= 3:
-                state["claims"].append({"branch": parts[0], "agent": parts[1], "state": parts[2]})
+    lines = claims.stdout.splitlines()
+    if claims.returncode or not lines or lines[0].split() != ["branch", "agent", "state", "expires"]:
+        raise RuntimeError("cannot read claim registry")
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) != 4 or parts[2] not in ("active", "expired"):
+            raise RuntimeError("malformed claim registry")
+        state["claims"].append({"branch": parts[0], "agent": parts[1], "state": parts[2]})
     return state
 
 
@@ -280,9 +329,12 @@ def main(argv: Iterable[str] | None = None) -> int:
     check = sub.add_parser("validate", help="validate the one checkpoint block in a comment body")
     check.add_argument("path", help="markdown file, or - for stdin")
     check.add_argument("--head", help="live branch head; a different FULL_SHA is reported stale (exit 3)")
+    check.add_argument("--tree", help="require TREE and compare with the verified commit tree")
+    check.add_argument("--issue", type=int, help="require this primary issue number")
+    check.add_argument("--branch", help="require this exact task branch")
     make = sub.add_parser("render", help="print a checkpoint block (validated) from FIELD=value pairs")
     make.add_argument("fields", nargs="+", metavar="FIELD=value")
-    make.add_argument("--from-git", action="store_true", help="fill BRANCH and FULL_SHA from HEAD")
+    make.add_argument("--from-git", action="store_true", help="fill BRANCH, FULL_SHA and TREE from HEAD")
     legacy = sub.add_parser("audit", help="report which fields a free-form checkpoint names")
     legacy.add_argument("path")
     conflicts = sub.add_parser("conflicts", help="pre-edit conflict findings (exit 4 if blocking)")
@@ -290,6 +342,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     conflicts.add_argument("--repo", default="OpenCoven/coven")
     conflicts.add_argument("--issue", type=int)
     conflicts.add_argument("--environment", default="")
+    conflicts.add_argument("--owner", help="intended GitHub login to compare against the issue assignees")
     conflicts.add_argument("--fresh-hours", type=float, default=2.0)
     collect = sub.add_parser("gather", help="print read-only conflict state as JSON")
     collect.add_argument("--repo", default="OpenCoven/coven")
@@ -298,7 +351,9 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "validate":
-        checkpoint, errors, stale = validate(read(args.path), args.head)
+        checkpoint, errors, stale = validate(read(args.path), args.head, tree=args.tree, issue=args.issue)
+        if checkpoint and args.branch is not None and args.branch != checkpoint.get("BRANCH"):
+            errors.append("BRANCH does not match the requested task branch")
         for line in errors + stale:
             print(line)
         if errors:
@@ -314,6 +369,7 @@ def main(argv: Iterable[str] | None = None) -> int:
             fields[key] = value
         if args.from_git:
             fields["FULL_SHA"] = run(["git", "rev-parse", "HEAD"]).stdout.strip()
+            fields["TREE"] = run(["git", "rev-parse", fields["FULL_SHA"] + "^{tree}"]).stdout.strip()
             branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"])
             fields["BRANCH"] = branch.stdout.strip() if branch.returncode == 0 else DETACHED
         text = render(fields)
@@ -327,16 +383,24 @@ def main(argv: Iterable[str] | None = None) -> int:
     if args.command == "audit":
         print(json.dumps(audit(read(args.path)), indent=2))
         return 0
-    if args.command == "gather":
-        print(json.dumps(gather(args.repo, args.issue, args.environment), indent=2))
-        return 0
-    if args.state:
-        state = json.loads(read(args.state))
-    elif args.issue is not None:
-        state = gather(args.repo, args.issue, args.environment)
-    else:
-        parser.error("conflicts needs --state or --issue")
-    findings = decide(state, fresh_hours=args.fresh_hours)
+    try:
+        if args.command == "gather":
+            print(json.dumps(gather(args.repo, args.issue, args.environment), indent=2))
+            return 0
+        if args.state:
+            state = json.loads(read(args.state))
+        elif args.issue is not None:
+            state = gather(args.repo, args.issue, args.environment)
+        else:
+            parser.error("conflicts needs --state or --issue")
+        if args.owner:
+            state["owner"] = args.owner
+        if args.issue is not None and state["issue"]["number"] != args.issue:
+            raise ValueError
+        findings = decide(state, fresh_hours=args.fresh_hours)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        print("BLOCK incomplete ownership evidence. Check REST, origin and local claim access.", file=sys.stderr)
+        return 4
     for finding in findings:
         print(f"{'BLOCK' if finding['blocking'] else 'INFO '} {finding['kind']}: {finding['detail']}")
     return 4 if any(finding["blocking"] for finding in findings) else 0
