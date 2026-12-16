@@ -31,7 +31,7 @@ CREATE TRIGGER IF NOT EXISTS immutable_protected_decisions_v2 BEFORE UPDATE ON a
 CREATE TRIGGER IF NOT EXISTS retain_protected_decisions_v2 BEFORE DELETE ON automation_psyche_protected_decisions_v2 BEGIN SELECT RAISE(ABORT,'retained protected decision'); END;
 CREATE TRIGGER IF NOT EXISTS immutable_protected_receipts_v2 BEFORE UPDATE ON automation_psyche_protected_receipts_v2 BEGIN SELECT RAISE(ABORT,'immutable protected receipt'); END;
 CREATE TRIGGER IF NOT EXISTS retain_protected_receipts_v2 BEFORE DELETE ON automation_psyche_protected_receipts_v2 BEGIN SELECT RAISE(ABORT,'retained protected receipt'); END;";
-fn ambiguous() -> anyhow::Error {
+pub(super) fn ambiguous() -> anyhow::Error {
     refused(
         ErrorCode::AmbiguousRetryForbidden,
         "Protected decision continuity is unavailable.",

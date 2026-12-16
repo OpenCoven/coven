@@ -372,6 +372,62 @@ fn lost_acknowledgement_and_missing_host_result_never_authorize_second_entry() {
     assert_eq!(required_packet(&reopened, key).unwrap(), original);
 }
 
+#[cfg(unix)]
+#[test]
+fn protected_consent_contention_preserves_uncertainty() {
+    let home = Home::new();
+    let conn = &home.conn;
+    authority_keys::ensure_role_keys(conn, home.path(), UtcTime::now()).unwrap();
+    conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let blocker = Connection::open(crate::api::store_path(home.path())).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let before = conn.total_changes();
+    let cause = authority_keys::ensure_role_keys(conn, home.path(), UtcTime::now()).unwrap_err();
+    assert_eq!(
+        cause
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    let decision = |action: &str| {
+        json!({
+            "action":format!("coven.automations.psyche.protected.{action}.v1"),
+            "profile":RECOVERABLE_PROFILE, "adoptionKey":"draft:propose:1",
+            "approvalRef":"approval", "scopeDigest":"scope", "attemptId":"attempt"
+        })
+    };
+    for action in ["withdraw", "approve", "expire"] {
+        let payload = decision(action);
+        assert_eq!(
+            execute(&payload, conn, CommandAuthority::Unauthenticated)
+                .unwrap_err()
+                .code(),
+            ErrorCode::AuthorityRequired
+        );
+        let refusal = execute(&payload, conn, CommandAuthority::OwnerLocal).unwrap_err();
+        assert_eq!(refusal.code(), ErrorCode::AmbiguousRetryForbidden);
+        assert_eq!(refusal.http_status(), 422);
+        assert!(!refusal.retryable);
+    }
+    let lookup = json!({"action":"coven.automations.psyche.protected.lookup.v1",
+        "profile":RECOVERABLE_PROFILE, "adoptionKey":"draft:propose:1"});
+    assert_eq!(
+        execute(&lookup, conn, CommandAuthority::OwnerLocal)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Internal
+    );
+    assert_eq!(conn.total_changes(), before);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    conn.execute_batch("PRAGMA query_only = ON").unwrap();
+    assert_eq!(
+        execute(&decision("withdraw"), conn, CommandAuthority::OwnerLocal)
+            .unwrap_err()
+            .code(),
+        ErrorCode::Internal
+    );
+}
+
 #[test]
 fn unauthenticated_and_unnegotiated_commands_never_create_a_signing_key() {
     let home = Home::new();
