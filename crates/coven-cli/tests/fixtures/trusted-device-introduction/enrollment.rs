@@ -85,7 +85,7 @@ impl Fixture {
             revision: 1,
             previous_digest: None,
             policy: policy(),
-            nonce: [4; 32],
+            nonce: rand::random(),
             issued_at: now,
             expires_at: now + jiff::SignedDuration::from_secs(60),
         };
