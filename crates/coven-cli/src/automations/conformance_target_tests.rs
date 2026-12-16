@@ -973,6 +973,7 @@ fn automation_action_time_override_is_persisted_by_the_native_api_route() {
         None,
         Some(&body),
         changed_at,
+        &mut |_| {},
     )
     .unwrap();
 
