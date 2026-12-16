@@ -9,6 +9,14 @@ unchanged against Coven CLI. Coven additionally emits the `output` event
 type (below) for harnesses without a native stream-json protocol; consumers
 should ignore event types they don't recognize.
 
+## Reply retention
+
+For a single native stream query, pass `--retain-final-reply` alongside `--stream-json` only with the user's consent for that chat. Each invocation defaults to off, including resumes. Detached launches and streamed input cannot request retention. This option leaves stdout and existing terminal records unchanged.
+
+After a successful run with a matching success result, Coven can record one `output` event containing only a reconstructed assistant text frame. The candidate must contain one text block of at most 64 KiB and meet the same bound after privacy redaction. Missing or ambiguous results, mixed content, tool output, reasoning, earlier drafts and failed runs produce no retained reply. The output follows the session's existing event retention rules. Turning off future collection does not delete previous events or backfill old replies.
+
+A redaction can make the stored text differ from the displayed text. Clients must leave that quotation unverified. Retention grants no additional access, continuation eligibility or evidence of tool execution.
+
 ## Event types
 
 ### `system` - emitted once at startup

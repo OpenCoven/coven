@@ -4128,6 +4128,7 @@ impl NativeStreamExit {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_harness_with_chat_policy<W: Write>(
     command: &HarnessCommand,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
@@ -4136,6 +4137,7 @@ pub(crate) fn stream_harness_with_chat_policy<W: Write>(
     ledger_session_id: &str,
     privacy: &crate::privacy::PrivacyConfig,
     out: &mut W,
+    final_reply: Option<&mut crate::final_reply::FinalReply>,
 ) -> Result<NativeStreamExit> {
     stream_harness_with_program_and_env_and_privacy(
         &command.program,
@@ -4148,6 +4150,7 @@ pub(crate) fn stream_harness_with_chat_policy<W: Write>(
         privacy,
         out,
         policy,
+        final_reply,
     )
 }
 
@@ -4419,6 +4422,7 @@ fn normalize_native_stream_line<W: Write>(
     privacy: &crate::privacy::PrivacyConfig,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
     workspace_admitted: &mut bool,
+    final_reply: Option<&mut crate::final_reply::FinalReply>,
 ) -> Result<bool> {
     if line.trim().is_empty() {
         return Ok(false);
@@ -4478,6 +4482,9 @@ fn normalize_native_stream_line<W: Write>(
         "session_id".to_string(),
         serde_json::Value::String(ledger_session_id.to_string()),
     );
+    if let Some(capture) = final_reply {
+        capture.observe(&frame, privacy);
+    }
     serde_json::to_writer(&mut *out, &frame)
         .with_context(|| format!("forwarding {harness_id} stdout"))?;
     writeln!(out).with_context(|| format!("forwarding {harness_id} stdout"))?;
@@ -4532,6 +4539,7 @@ fn stream_harness_with_program_and_env<W: Write>(
         &crate::privacy::PrivacyConfig::default(),
         out,
         None,
+        None,
     )
 }
 
@@ -4547,6 +4555,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     privacy: &crate::privacy::PrivacyConfig,
     out: &mut W,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
+    mut final_reply: Option<&mut crate::final_reply::FinalReply>,
 ) -> Result<NativeStreamExit> {
     let mut command = std::process::Command::new(program);
     command
@@ -4765,6 +4774,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
                             privacy,
                             policy,
                             &mut workspace_admitted,
+                            final_reply.as_deref_mut(),
                         )? {
                             completed_budget_queries += 1;
                         }

@@ -4167,3 +4167,53 @@ fn unix_http_request_with_read_timeout(
         .unwrap_or_default();
     Ok((status, body))
 }
+#[test]
+fn reply_attribution_conformance_native_retention_requires_per_run_opt_in() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, "unused")?;
+    fs::write(
+        root.join("bin/claude"),
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fixture 1.0.0'; exit 0; fi
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"draft-only"}]}}'
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}],"metadata":"private-only"}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"final answer"}'
+"#,
+    )?;
+    let coven = coven_bin();
+    for retain in [false, true, false] {
+        let mut args = vec!["run", "claude", "--stream-json", "--familiar", "nova"];
+        if retain {
+            args.push("--retain-final-reply");
+        }
+        args.extend(["--", "request-only"]);
+        let output = run_coven_in(&coven, &home, &path, &root.join("project"), &[], &args)?;
+        assert_success("stream", &output);
+        assert_stdout_contains("stream", &output, "draft-only");
+        let init: Value = serde_json::from_str(
+            std::str::from_utf8(&output.stdout)?
+                .lines()
+                .next()
+                .context("init")?,
+        )?;
+        let id = init["session_id"].as_str().context("session id")?;
+        let list = run_coven(&coven, &home, &path, &["sessions", "events", id, "--json"])?;
+        assert_success("events", &list);
+        let result = parse_stdout_json("events", &list)?;
+        let rows = result["events"].as_array().context("events")?;
+        assert_eq!(rows.len(), if retain { 2 } else { 1 });
+        assert_eq!(rows.last().unwrap()["kind"], "exit");
+        if retain {
+            assert_eq!(rows[0]["kind"], "output");
+            let payload: Value =
+                serde_json::from_str(rows[0]["payload_json"].as_str().context("payload")?)?;
+            let frame: Value = serde_json::from_str(payload["data"].as_str().context("frame")?)?;
+            assert_eq!(
+                frame,
+                json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"final answer"}]}})
+            );
+        }
+    }
+    Ok(())
+}

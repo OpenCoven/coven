@@ -33,6 +33,7 @@ coven run <harness> <prompt> [flags]
 | `--archive` | Archive the session after the run completes. |
 | `--familiar <id>` | Inject familiar identity context. |
 | `--stream-json` | Emit Coven JSONL events on stdout. Every top-level `session_id` identifies the current Coven ledger row, including native harness frames during continuation; native conversation identity is retained separately as `harness_session_id` when supplied. Malformed native JSONL fails the run. Codex runs as `codex exec --json` over ordinary pipes and is normalized into `assistant` / `result` events; on Windows its npm `.cmd` shim receives the prompt on stdin rather than through ConPTY. Other external non-stream adapters have raw PTY output wrapped in `output` events. See `docs/STREAM-JSON.md`. |
+| `--retain-final-reply` | Opt this one native `--stream-json` run into recording a redacted final text reply for attribution. Incompatible with detached runs and streamed input. See [reply retention](../STREAM-JSON.md#reply-retention). |
 | `--stream-json-input` | With `--stream-json`, read JSONL user messages from stdin for Claude stream mode. |
 
 Examples:
