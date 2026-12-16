@@ -30,6 +30,8 @@ uses the native installer to validate Debian/Ubuntu sources. System package
 installation requires root or non-interactive sudo. Readiness never installs
 system packages. Missing prerequisites fail explicitly.
 
+Both commands need writable `/tmp` for a short, private runtime home that is removed on exit. A `runtime_home` failure means the environment owner should check temporary storage. The persistent tool cache and its setup staging directory report failures under `cache`. Changing the cache path alone cannot repair a read-only `/tmp`. Bootstrap reserves `platform` for the operating system and architecture check.
+
 The installer bounds the package download (#1578). Each attempt gets 15 seconds
 plus the time the listed archives need at 1 MiB/s. A slower transfer is
 stopped and retried, up to three attempts, with the next entry of a
