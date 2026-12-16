@@ -67,6 +67,18 @@ THREADS_FEATURE_COMMAND = (
 
 
 class CheckCiWorkflowTests(unittest.TestCase):
+    def test_dependency_audit_verifies_native_binary_before_running_all_checks(self) -> None:
+        job = ci_job_block("cargo-deny")
+        self.assertNotIn("cargo-deny-action", job)
+        self.assertIn("set -euo pipefail", job)
+        self.assertRegex(job, r'(?m)^ +digest=[a-f0-9]{64}$')
+        verify = job.index("sha256sum -c")
+        extract = job.index("tar -xzf")
+        audit = job.index("--all-features check advisories licenses bans sources")
+        self.assertLess(verify, extract)
+        self.assertLess(extract, audit)
+        self.assertIn("- cargo-deny", ci_job_block("pr-gate"))
+
     def test_crate_release_uses_only_the_pushed_tag(self) -> None:
         workflow = workflow_code(RELEASE_CRATES_WORKFLOW.read_text(encoding='utf-8'))
         triggers = workflow.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
