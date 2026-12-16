@@ -1,11 +1,17 @@
 //! Native pages live inside the existing chat event loop. Only explicit
-//! generation can use a local model. The sample, reader and session projections
-//! never enter a prompt, and document text is never interpreted as a command.
+//! generation can use a local model. The only repository input is an explicitly
+//! reviewed excerpt. Document text is never interpreted as a command.
+mod github;
+mod library;
 mod render;
 mod sample;
+mod selection;
 use coven_workspace::{
     page::{Kind, Page, Row},
-    reader::Reader,
+    reader::{
+        github::{Explorer, Project},
+        Reader,
+    },
 };
 use crossterm::event::{Event, KeyCode as K, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::layout::Rect;
@@ -15,6 +21,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum Tab {
     #[default]
+    GitHub,
     Release,
     Compare,
     Tasks,
@@ -24,7 +31,8 @@ enum Tab {
     Sessions,
     Help,
 }
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
+    (Tab::GitHub, "GitHub"),
     (Tab::Release, "Release"),
     (Tab::Compare, "Compare"),
     (Tab::Tasks, "Checklist"),
@@ -54,12 +62,14 @@ struct Document {
     page: Page,
     checked: Vec<bool>,
     imported: bool,
+    source: Option<selection::Source>,
 }
 impl Document {
     fn new(page: Page) -> Self {
         Self {
             checked: vec![false; page.rows.len()],
             imported: false,
+            source: None,
             page,
         }
     }
@@ -87,6 +97,10 @@ impl Default for State {
 enum Mode {
     Ask,
     Address,
+    Project,
+    Branch,
+    Filter,
+    Line,
     Find,
     Generate,
     Edit,
@@ -96,6 +110,10 @@ impl Mode {
         match self {
             Self::Ask => "Filter",
             Self::Address => "Open",
+            Self::Project => "GitHub",
+            Self::Branch => "Branch",
+            Self::Filter => "Files",
+            Self::Line => "Line",
             Self::Find => "Find",
             Self::Generate => "Local AI",
             Self::Edit => "Edit · local AI",
@@ -106,6 +124,8 @@ impl Mode {
 enum Hit {
     Key(K),
     Row(usize),
+    Entry(usize),
+    Saved(usize),
 }
 type Reply = Result<Page, &'static str>;
 #[derive(Default)]
@@ -122,8 +142,14 @@ pub(super) struct Browser {
     input: String,
     notice: String,
     reader: Reader,
+    github: Explorer,
+    project_view: github::View,
+    suggestion: usize,
     sessions: Vec<Row>,
     job: Option<Receiver<Reply>>,
+    anchor: Option<usize>,
+    review: Option<selection::Source>,
+    pending_source: Option<selection::Source>,
     hits: Vec<(Rect, Hit)>,
     scroll: u16,
     doc_top: usize,
@@ -180,8 +206,13 @@ impl Browser {
     fn go(&mut self, tab: Tab) {
         let mut pos = self.state.pos;
         if tab != pos.tab
-            && (matches!(tab, Tab::Page | Tab::Sessions | Tab::Docs | Tab::Help)
-                || matches!(pos.tab, Tab::Page | Tab::Sessions | Tab::Docs | Tab::Help))
+            && (matches!(
+                tab,
+                Tab::Page | Tab::Sessions | Tab::Docs | Tab::GitHub | Tab::Help
+            ) || matches!(
+                pos.tab,
+                Tab::Page | Tab::Sessions | Tab::Docs | Tab::GitHub | Tab::Help
+            ))
         {
             pos.index = 0;
         }
@@ -215,6 +246,10 @@ impl Browser {
         }
     }
     fn step(&mut self, d: isize) {
+        if self.tab() == Tab::GitHub {
+            self.project_step(d);
+            return;
+        }
         if self.tab() == Tab::Docs {
             self.reader.step(d);
             return;
@@ -274,9 +309,13 @@ impl Browser {
         }
     }
     pub(super) fn busy(&self) -> bool {
-        self.reader.busy() || self.job.is_some()
+        self.github.reader().busy() || self.reader.busy() || self.job.is_some()
     }
     pub(super) fn poll(&mut self) -> bool {
+        if let Some(result) = self.github.poll() {
+            self.arrived(result);
+            return true;
+        }
         if let Some(result) = self.reader.poll() {
             self.doc_top = 0;
             self.notice = result.err().unwrap_or_default().into();
@@ -289,10 +328,14 @@ impl Browser {
             Ok(v) => v,
         };
         self.job = None;
+        let source = self.pending_source.take();
         match answer {
             Ok(page) => {
                 self.checkpoint();
-                self.state.generated = Some(Document::new(page));
+                self.state.generated = Some(Document {
+                    source,
+                    ..Document::new(page)
+                });
                 self.go(Tab::Page);
                 self.state.pos.index = 0;
                 self.notice = "Generated locally · E revise · U undo".into();
@@ -302,8 +345,16 @@ impl Browser {
         true
     }
     pub(super) fn cancel(&mut self) -> bool {
-        if self.mode.take().is_some() || self.reader.cancel() || self.job.take().is_some() {
+        if self.review.take().is_some()
+            || self.mode.take().is_some()
+            || self.github.cancel()
+            || self.reader.cancel()
+            || self.job.take().is_some()
+        {
             self.input.clear();
+            self.pending_source = None;
+            self.project_view.restore = None;
+            self.scroll = 0;
             self.notice = "Cancelled".into();
             true
         } else {
@@ -321,13 +372,41 @@ impl Browser {
             Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
             Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
             Mode::Edit => "Local model · revise the current generated page",
-            Mode::Address => "coven://release or approved HTTPS docs",
+            Mode::Address => "Organization/Repo, coven://release or approved HTTPS docs",
+            Mode::Project => "Organization/Repo or public GitHub URL · Enter opens",
+            Mode::Branch => "Enter a branch name · blank returns to the default branch",
+            Mode::Filter => "Filter filenames · Enter keeps matches · Esc cancels",
+            Mode::Line => "Go to source line",
             Mode::Find => "Search the current document",
         }
         .into()
     }
     fn submit(&mut self, mode: Mode, line: &str) {
         match mode {
+            Mode::Project => self.project_input(line),
+            Mode::Filter => self.filter_files(line),
+            Mode::Line => {
+                self.notice = self
+                    .github
+                    .go_line(line.parse().unwrap_or(0))
+                    .err()
+                    .unwrap_or("Line selected")
+                    .into()
+            }
+            Mode::Branch => {
+                self.record_position();
+                let result = if line.is_empty() {
+                    self.github
+                        .root()
+                        .ok_or("Open a project first")
+                        .and_then(str::parse)
+                        .and_then(|p| self.github.open(p))
+                } else {
+                    self.github.switch_branch(line)
+                };
+                self.notice = result.err().unwrap_or_default().into();
+            }
+            Mode::Address if line.parse::<Project>().is_ok() => self.project_input(line),
             Mode::Address => {
                 if let Some(tab) = TABS
                     .iter()
@@ -337,6 +416,9 @@ impl Browser {
                 } else {
                     self.open_url(line)
                 }
+            }
+            Mode::Find if self.tab() == Tab::GitHub => {
+                self.notice = self.github.find(line).err().unwrap_or("Match").into()
             }
             Mode::Find => self.notice = self.reader.find(line).err().unwrap_or("Match").into(),
             Mode::Ask => self.command(line),
@@ -349,7 +431,12 @@ impl Browser {
                         None
                     };
                     match coven_workspace::page::generate(line, previous) {
-                        Ok(rx) => self.job = Some(rx),
+                        Ok(rx) => {
+                            if mode == Mode::Edit {
+                                self.pending_source = self.source().cloned();
+                            }
+                            self.job = Some(rx);
+                        }
                         Err(e) => self.notice = e.into(),
                     }
                 }
@@ -428,6 +515,10 @@ impl Browser {
     }
     fn activate(&mut self) {
         let i = self.state.pos.index;
+        if self.tab() == Tab::GitHub {
+            self.project_activate();
+            return;
+        }
         if self.tab() == Tab::Docs {
             if self.reader.items().is_empty() {
                 self.open_url("https://ratatui.rs/")
@@ -502,10 +593,30 @@ impl Browser {
                     };
                     match *key {
                         Hit::Key(k) => k,
+                        Hit::Entry(i) => {
+                            if !self.busy() {
+                                self.open_entry(i);
+                            }
+                            return;
+                        }
+                        Hit::Saved(i) => {
+                            if !self.busy() {
+                                self.open_saved(i);
+                            }
+                            return;
+                        }
                         Hit::Row(i) => {
                             if !self.busy() {
                                 self.scroll = 0;
-                                if self.tab() == Tab::Docs {
+                                if self.tab() == Tab::GitHub {
+                                    if self.github.current().is_none() {
+                                        self.suggestion = i;
+                                        self.activate();
+                                    } else {
+                                        self.project_view.tree = None;
+                                        self.github.select(i);
+                                    }
+                                } else if self.tab() == Tab::Docs {
                                     let here = self.reader.index();
                                     if i == here
                                         && self
@@ -546,6 +657,10 @@ impl Browser {
         if self.busy() {
             return;
         }
+        if self.review.is_some() {
+            self.review_key(key);
+            return;
+        }
         if let Some(mode) = self.mode {
             match key {
                 K::Char(c) => self.edit_input(&c.to_string()),
@@ -556,7 +671,7 @@ impl Browser {
                     self.mode = None;
                     self.notice.clear();
                     let line = std::mem::take(&mut self.input);
-                    if !line.trim().is_empty() {
+                    if !line.trim().is_empty() || matches!(mode, Mode::Branch | Mode::Filter) {
                         self.submit(mode, line.trim())
                     }
                 }
@@ -564,7 +679,26 @@ impl Browser {
             }
             return;
         }
+        if self.tab() == Tab::Page && self.source().is_some() {
+            match key {
+                K::Char('s') => {
+                    self.return_to_source();
+                    return;
+                }
+                K::Char('x') => {
+                    self.review = self.source().cloned();
+                    self.scroll = 0;
+                    self.notice.clear();
+                    return;
+                }
+                _ => {}
+            }
+        }
         self.notice.clear();
+        if self.tab() == Tab::GitHub && self.project_view.library_index.is_some() {
+            self.library_key(key);
+            return;
+        }
         if key == K::Char('>') {
             self.scroll = self.scroll.saturating_add(2);
             return;
@@ -574,9 +708,15 @@ impl Browser {
             return;
         }
         self.scroll = 0;
+        if self.tab() == Tab::GitHub && self.project_key(key) {
+            return;
+        }
         match key {
-            K::Esc | K::F(2) | K::Char('q') => self.open = false,
-            K::Char(c @ '1'..='8') => self.go(TABS[c as usize - '1' as usize].0),
+            K::Esc | K::F(2) | K::Char('q') => {
+                self.save_positions();
+                self.open = false;
+            }
+            K::Char(c @ '0'..='8') => self.go(TABS[c as usize - '0' as usize].0),
             K::Char('?') => self.go(Tab::Help),
             K::Tab => self.go(TABS[(self.tab().index() + 1) % TABS.len()].0),
             K::BackTab => self.go(TABS[(self.tab().index() + TABS.len() - 1) % TABS.len()].0),

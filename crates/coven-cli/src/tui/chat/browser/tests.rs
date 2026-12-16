@@ -15,6 +15,7 @@ fn draw(b: &mut Browser, w: u16, h: u16) -> String {
 #[test]
 fn sample_history_filters_and_undo_keep_evidence_separate() {
     let mut b = Browser::default();
+    b.key(K::Char('1'));
     b.key(K::Char('/'));
     b.event(Event::Paste("Show Linux blockers".into()));
     b.key(K::Enter);
@@ -101,7 +102,7 @@ fn sessions_and_reader_fail_closed() {
     let mut b = Browser::default();
     b.submit(Mode::Address, "http://127.0.0.1/");
     assert!(!b.busy());
-    assert_eq!(b.tab(), Tab::Release);
+    assert_eq!(b.tab(), Tab::GitHub);
     b.go(Tab::Sessions);
     b.load_sessions(None);
     assert!(b.sessions.is_empty());
@@ -161,4 +162,105 @@ fn browser_paints_the_canvas_and_chrome_using_theme_tokens() {
     assert!(buffer[(11, 0)]
         .modifier
         .contains(ratatui::style::Modifier::UNDERLINED));
+}
+
+#[test]
+fn github_picker_is_idle_until_explicit_open() {
+    let mut b = Browser::default();
+    assert_eq!(b.tab(), Tab::GitHub);
+    assert!(draw(&mut b, 80, 24).contains("Organization/Repo"));
+    b.key(K::Down);
+    assert_eq!(b.project_url(), "https://github.com/zed-industries/gpui");
+    b.key(K::End);
+    b.key(K::Home);
+    assert_eq!(b.project_url(), "https://github.com/OpenCoven/coven");
+    b.key(K::Char('O'));
+    b.event(Event::Paste("a/b/../../".into()));
+    b.key(K::Enter);
+    assert!(b.notice.contains("Organization/Repo"));
+    assert!(!b.busy());
+    b.key(K::Char('6'));
+    assert_eq!(b.tab(), Tab::Docs);
+    b.key(K::Char('0'));
+    assert_eq!(b.tab(), Tab::GitHub);
+    assert!(!b.busy());
+}
+
+#[test]
+fn library_and_picker_survive_narrow_terminals_without_io() {
+    let mut b = Browser::default();
+    for (w, h) in [(32, 12), (80, 24), (110, 29), (228, 70)] {
+        b.key(K::Char('b'));
+        assert!(draw(&mut b, w, h).contains("GitHub library"));
+        b.key(K::Enter);
+        assert!(!b.busy());
+        b.key(K::Esc);
+        assert!(draw(&mut b, w, h).contains("GitHub projects"));
+    }
+    b.key(K::Char('x'));
+    assert!(b.review.is_none());
+    assert!(!b.busy());
+}
+
+#[test]
+#[ignore = "reads a public GitHub file over HTTPS and measures local rendering"]
+fn live_github_navigation_and_review() {
+    use std::time::{Duration, Instant};
+    let mut b = Browser::default();
+    b.project_input("https://github.com/OpenCoven/coven/blob/main/crates/coven-cli/Cargo.toml#L2");
+    let started = Instant::now();
+    while b.busy() && started.elapsed() < Duration::from_secs(40) {
+        if !b.poll() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(b.github.numbered(), "{}", b.notice);
+    assert_eq!(b.github.reader().index(), 1);
+    assert!(b.project_url().ends_with("Cargo.toml#L2"));
+    b.key(K::Char('a'));
+    b.key(K::Down);
+    b.key(K::Char('x'));
+    assert_eq!(b.review.as_ref().unwrap().excerpt.label, "Lines 2–3");
+    b.key(K::Char('2'));
+    b.key(K::Enter);
+    assert!(b.job.is_none());
+    for (w, h) in [(32, 12), (54, 18), (80, 24), (140, 40), (228, 70)] {
+        assert!(draw(&mut b, w, h).contains("Y Send to local model"));
+    }
+    let reviewed = b.review.clone();
+    b.key(K::Esc);
+    assert!(b.review.is_none() && !b.busy());
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| b.render(f, false)).unwrap();
+    let start = Instant::now();
+    for i in 0..200 {
+        b.key(if i % 80 < 40 { K::Down } else { K::Up });
+        term.draw(|f| b.render(f, false)).unwrap();
+    }
+    println!(
+        "200 local key events + 140x40 frames in {:?}",
+        start.elapsed()
+    );
+    assert!(!b.busy());
+
+    // Simulate a successful reply without submitting anything to a model.
+    b.pending_source = reviewed;
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.job = Some(rx);
+    tx.send(coven_workspace::page::from_reply("- one\n- two"))
+        .unwrap();
+    assert!(b.poll());
+    assert!(b.source().is_some());
+    b.key(K::Char('o'));
+    for ch in "example/sources".chars() {
+        b.key(K::Char(ch));
+    }
+    assert_eq!(b.input, "example/sources");
+    assert!(b.review.is_none() && !b.busy());
+    b.key(K::Esc);
+    b.key(K::Char('x'));
+    assert!(b.review.is_some());
+    b.key(K::Char('s'));
+    assert!(b.poll());
+    assert!(b.project_url().ends_with("Cargo.toml#L2"));
 }
