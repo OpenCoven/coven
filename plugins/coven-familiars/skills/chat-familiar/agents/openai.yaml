@@ -1,0 +1,11 @@
+interface:
+  display_name: "Chat with a familiar"
+  short_description: "Talk to your existing Coven familiars"
+  brand_color: "#8E3DFF"
+  default_prompt: "Use $chat-familiar to help me talk to one of my existing Coven familiars."
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "coven-familiars"
+      description: "The local Coven MCP server bundled with this plugin"

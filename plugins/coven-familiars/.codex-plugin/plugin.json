@@ -1,0 +1,11 @@
+{
+  "name": "coven-familiars",
+  "version": "0.1.0",
+  "mcpServers": {
+    "coven-familiars": {
+      "command": "coven",
+      "args": ["mcp"],
+      "env_vars": ["COVEN_HOME"]
+    }
+  }
+}
