@@ -27,7 +27,14 @@ fn strong() -> Style {
     ink(ACCENT).add_modifier(Modifier::BOLD)
 }
 fn line(f: &mut Frame, rect: Rect, text: impl Into<String>, style: Style) {
-    f.render_widget(Paragraph::new(text.into()).style(style), rect);
+    let text = text.into();
+    if rect.height == 1 && !text.contains('\n') {
+        f.buffer_mut().set_style(rect, style);
+        f.buffer_mut()
+            .set_stringn(rect.x, rect.y, text, rect.width as usize, style);
+    } else {
+        f.render_widget(Paragraph::new(text).style(style), rect);
+    }
 }
 fn row(area: Rect, offset: u16) -> Rect {
     Rect::new(
@@ -230,7 +237,7 @@ impl Browser {
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\n. or click coven to open the command palette\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nF draft to original chat · S source · A activity\nT follow-up checklist · I import reviewed reply · S return to review\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · C offline plan · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nL pages · P save · M rename · Z forget · [ ] switch pages\nI import the latest chat list or versioned layout\nG generate a page · E revise · unchanged items keep checks\nO open coven://overview or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nP saves a page including its source snapshot. Z then type forget to remove it.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\n. or click coven to open the command palette\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nEnter inspect · C command event · A result event or bound receipt\nS local source · F draft for selected line in the original chat\nT checklist · A locate task evidence · S return to review\nI import reviewed reply\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · C offline plan · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nL pages · P save · M rename · Z forget · [ ] switch pages\nI import the latest chat list or versioned layout\nG generate a page · E revise · unchanged items keep checks\nO open coven://overview or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nP saves a page including its source snapshot. Z then type forget to remove it.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
@@ -241,11 +248,23 @@ impl Browser {
                 ('p', "P Prev"),
                 ('[', "[ Hunk"),
                 (']', "] Hunk"),
-                ('a', "A Event"),
+                if self.write_receipt().is_some() {
+                    ('a', "A Receipt")
+                } else {
+                    ('a', "A Event")
+                },
                 ('f', "F Draft"),
                 ('d', "D Decision"),
                 ('r', "R Refresh"),
                 ('7', "7 Sessions"),
+            ],
+            _ if self.current_run().is_some() => &[
+                ('a', "A Result"),
+                ('c', "C Command"),
+                ('s', "S Source"),
+                ('f', "F Draft"),
+                ('t', "T Checklist"),
+                ('r', "R Refresh"),
             ],
             _ if self.live_tab() => &[
                 ('1', "1 Overview"),
@@ -318,6 +337,20 @@ impl Browser {
                 ('i', "I Reply"),
                 ('?', "? Help"),
             ],
+            Tab::Page
+                if self
+                    .state
+                    .generated
+                    .as_ref()
+                    .is_some_and(|d| d.checklist.is_some()) =>
+            {
+                &[
+                    ('a', "A Evidence"),
+                    ('s', "S Review"),
+                    ('p', "P Save"),
+                    ('l', "L Pages"),
+                ]
+            }
             Tab::Page
                 if self
                     .state
@@ -456,6 +489,10 @@ impl Browser {
                     prompt,
                     if tab == Tab::Sessions {
                         " Enter Inspect   ·   F3 Current   ·   Esc Chat"
+                    } else if self.write_receipt().is_some() {
+                        " S Source · [ ] Hunks · A Receipt · F Draft · N/P Files"
+                    } else if self.current_run().is_some() {
+                        " A Event · C Command · S Source · F Draft · T Checklist"
                     } else if tab == Tab::Changes {
                         " S Source · [ ] Hunks · A Event · F Draft · N/P Files · ? Help"
                     } else {

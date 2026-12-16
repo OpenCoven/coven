@@ -36,6 +36,8 @@ pub(super) struct Review {
     pub summary: String,
     pub session: SessionRecord,
     pub edits: Vec<edits::Edit>,
+    pub runs: Vec<runs::Run>,
+    pub links: std::collections::HashMap<String, String>,
     pub pages: [Vec<Row>; 4],
     pub target: Option<Target>,
     pub completed: Option<String>,
@@ -69,6 +71,9 @@ pub(super) struct Live {
 #[derive(Default)]
 pub(super) struct Panel {
     pub home: Option<PathBuf>,
+    pub(super) jump: Option<checklist::Jump>,
+    pub(super) binding: Option<checklist::Binding>,
+    pub(super) grant: Option<SessionRecord>,
     pub root: Option<PathBuf>,
     pub selection: Option<Selection>,
     pub data: Option<Review>,
@@ -130,6 +135,9 @@ fn tool_name(data: &str) -> Option<String> {
 struct Events {
     timeline: Timeline,
     rows: VecDeque<Row>,
+    pinned: Vec<Row>,
+    requested: Option<Target>,
+    input: Option<String>,
     request: Option<String>,
     tools: Vec<String>,
     count: usize,
@@ -152,6 +160,7 @@ impl Events {
             self.terminal = Some((e.seq, e.kind.clone(), e.id.clone()));
         }
         if e.kind == "input" && !data.trim().is_empty() {
+            self.input = Some(e.id.clone());
             self.request = Some(text(data, 1600));
         }
         let label = if e.kind == "output" {
@@ -174,7 +183,27 @@ impl Events {
             String::new()
         };
         if self.rows.len() == 128 {
-            self.rows.pop_front();
+            let old = self.rows.pop_front().unwrap();
+            // Keep a bounded excerpt for referenced events even when they
+            // leave the activity window. Release superseded references.
+            let retained = |row: &Row| {
+                self.input.as_ref() == Some(&row.id)
+                    || self.terminal.as_ref().is_some_and(|t| t.2 == row.id)
+                    || self.timeline.selected().is_some_and(|t| t.event == row.id)
+                    || self.requested.as_ref().is_some_and(|t| {
+                        t.event == row.id
+                            || self.timeline.reply(t).and_then(|s| s.receipt.as_ref())
+                                == Some(&row.id)
+                    })
+                    || self.reports.files.iter().any(|f| f.event == row.id)
+                    || self.reports.commands.entries.iter().any(|r| {
+                        r.start.event == row.id || r.end.as_ref().is_some_and(|a| a.event == row.id)
+                    })
+            };
+            if retained(&old) {
+                self.pinned.retain(retained);
+                self.pinned.push(old);
+            }
         }
         self.rows.push_back(item(
             &e.id,
@@ -226,7 +255,10 @@ fn load(
         }
         Some(_) => return Err(CHANGED),
         None => {
-            let mut events = Events::default();
+            let mut events = Events {
+                requested: selected.reply.clone(),
+                ..Default::default()
+            };
             events.timeline.bind(scope);
             (events, true)
         }
@@ -325,6 +357,10 @@ fn assemble(
             ),
         ),
     ];
+    let mut links = std::collections::HashMap::new();
+    if let Some(event) = &events.input {
+        links.insert("request".into(), event.clone());
+    }
     let mut changes = vec![];
     let mut evidence = vec![];
     let mut files = vec![];
@@ -337,6 +373,10 @@ fn assemble(
                 && matches!(session.status.as_str(), "completed" | "idle")
             {
                 completed = Some(snap.reply.text.clone());
+            }
+            links.insert("reply".into(), snap.target.event.clone());
+            if let Some(id) = &snap.target.receipt {
+                links.insert("execution".into(), id.clone());
             }
             target = Some(snap.target.clone());
             overview.push(item(
@@ -366,6 +406,9 @@ fn assemble(
                 if r.key == "execution" {
                     overview.push(row.clone());
                 }
+                if r.key.starts_with("ward/") {
+                    overview.push(row.clone());
+                }
                 if r.section == Section::Change {
                     changes.push(row)
                 } else {
@@ -385,6 +428,7 @@ fn assemble(
         unresolved.push(reason.to_owned());
     }
     if let Some((seq, kind, id)) = &events.terminal {
+        links.insert("terminal".into(), id.clone());
         let code = session
             .exit_code
             .map_or_else(|| "unavailable".to_owned(), |c| c.to_string());
@@ -393,7 +437,10 @@ fn assemble(
         } else {
             format!("Daemon · exit {code}")
         };
-        let receipt=item("terminal",Kind::Event,&label,&format!("Session {} · {}\nEvent #{seq} · {id}\n{kind} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.",session.id,session.status));
+        let receipt = item(
+            "terminal", Kind::Event, &label,
+            &format!("Session {} · {}\nEvent #{seq} · {id}\n{kind} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.",session.id, session.status),
+        );
         evidence.insert(0, receipt.clone());
         overview.push(receipt);
     }
@@ -404,13 +451,16 @@ fn assemble(
             reports.files.len()
         );
         unresolved.push(summary.clone());
-        evidence.insert(0,item("reports",Kind::Card,&summary,"The harness reported these edits. Select a file under Changes and press S to compare this checkout. Matching bytes do not identify the writer. Only AgentFS can supply a bound write receipt."));
+        evidence.insert(0, item(
+            "reports", Kind::Card, &summary,
+            "The harness reported these edits. Select a file under Changes and press S to compare this checkout. Matching bytes do not identify the writer. Only AgentFS can supply a bound write receipt."));
         let mut reported = Vec::new();
         for edit in &reports.files {
             let path = format!("/{}", edit.path);
             if !files.contains(&path) {
                 files.push(path);
             }
+            links.insert(edit.key(), edit.event.clone());
             reported.push(edit.row());
         }
         reported.append(&mut changes);
@@ -418,7 +468,9 @@ fn assemble(
     }
     if reports.partial {
         unresolved.push("Partial edit reports".into());
-        changes.push(item("partial-edits",Kind::Card,"Partial edit reports","Some reports were incomplete, oversized or unsupported. Inspect Activity for the recorded output."));
+        changes.push(item(
+            "partial-edits", Kind::Card, "Partial edit reports",
+            "Some reports were incomplete, oversized or unsupported. Inspect Activity for the recorded output."));
     }
     overview.push(item(
         "changes",
@@ -430,6 +482,49 @@ fn assemble(
             files.join("\n")
         },
     ));
+    let journal = &reports.commands;
+    let runs: Vec<_> = journal.entries.iter().rev().cloned().collect();
+    if !runs.is_empty() {
+        let attention = runs.iter().filter(|r| r.needs_attention()).count();
+        let title = format!("Commands · {} · {} to review", runs.len(), attention);
+        let mut rows = Vec::new();
+        for run in &runs {
+            let row = run.row();
+            let event = run.end.as_ref().unwrap_or(&run.start);
+            links.insert(row.id.clone(), event.event.clone());
+            if run.needs_attention() {
+                unresolved.push(row.label.clone());
+            }
+            rows.push(row);
+        }
+        let first = runs.iter().position(|r| r.needs_attention()).unwrap_or(0);
+        let mut action = rows[first].clone();
+        action.detail = format!("{}\n\n{}", title, action.detail);
+        overview.insert(0, action);
+        overview.push(item(
+            "commands",
+            Kind::Event,
+            &title,
+            &rows
+                .iter()
+                .map(|r| r.label.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ));
+        rows.append(&mut evidence);
+        evidence = rows;
+    }
+    if journal.partial {
+        let partial = item(
+            "partial-runs",
+            Kind::Card,
+            "Partial command history",
+            "Some command reports were oversized, ambiguous or outside the last 24. Review Activity.",
+        );
+        overview.push(partial.clone());
+        evidence.push(partial);
+        unresolved.push("Partial command history".into());
+    }
     let tools = if events.tools.is_empty() {
         "No recognized tool reports".to_string()
     } else {
@@ -448,12 +543,13 @@ fn assemble(
         &unresolved.join("\n"),
     ));
     let mut activity: Vec<_> = events.rows.iter().rev().cloned().collect();
+    activity.extend(events.pinned.iter().rev().cloned());
     if events.partial || events.count > 128 {
         activity.push(item(
             "window",
             Kind::Card,
             "Partial event history",
-            "Showing 128 recent entries. Output excerpts are limited to 1,024 characters.",
+            "Showing up to 128 recent entries and retained references. Output excerpts are limited to 1,024 characters.",
         ));
     }
     if activity.is_empty() {
@@ -467,6 +563,8 @@ fn assemble(
     Review {
         session: session.clone(),
         edits: reports.files.clone(),
+        runs,
+        links,
         title,
         summary,
         pages: [overview, changes, activity, evidence],
@@ -506,11 +604,14 @@ impl Panel {
             return false;
         }
         self.pending = None;
+        self.jump = None;
         true
     }
     fn stop(&mut self) {
+        self.jump = None;
         self.pending = None;
         self.live = Live::default();
+        self.binding = None;
     }
 
     fn request(&mut self, select: Option<Selection>, background: bool) -> Result<()> {
@@ -544,7 +645,9 @@ impl Panel {
 impl Browser {
     pub(in crate::tui::chat) fn reset_review(&mut self) {
         self.checkout = Default::default();
+        self.component_layout.clear();
         self.panel.stop();
+        self.panel.grant = None;
         self.panel.selection = None;
         self.panel.data = None;
         self.panel.error = None;
@@ -669,11 +772,23 @@ impl Browser {
             self.panel.newer = false;
             return was_retrying;
         };
+        if self
+            .panel
+            .binding
+            .as_ref()
+            .is_some_and(|binding| *binding != checklist::Binding::new(&review.session))
+        {
+            self.panel.stop();
+            self.panel.data = None;
+            self.panel.error = Some(CHANGED);
+            self.notice = CHANGED.into();
+            return true;
+        }
         // Follow the newest activity while parked at the top. Keep an older
         // event, hunk or expanded detail under the reader's cursor.
         let live = self.live_tab();
         let index = self.state.pos.index;
-        let anchor = self
+        let mut anchor = self
             .session_rows()
             .get(index)
             .filter(|row| {
@@ -681,12 +796,44 @@ impl Browser {
                     return true;
                 }
                 match self.tab() {
-                    Tab::Activity => index != 0,
+                    Tab::Activity | Tab::Overview => index != 0,
                     Tab::Changes => row.kind == Kind::Diff || index != 0,
                     _ => true,
                 }
             })
             .map(|row| row.id.clone());
+        let mut review = review;
+        if self
+            .panel
+            .grant
+            .iter()
+            .any(|s| same_session(s, &review.session))
+        {
+            let approval = item(
+                "work-grant",
+                Kind::Card,
+                "Approved here · one work turn",
+                &format!("Local confirmation · Codex workspace-write\nSession {}\n{}\n{}\n\nThis terminal accepted one turn. The daemon session identifies the launch. The local decision is not an execution receipt and expires with this client.",review.session.id, review.session.project_root, review.session.created_at),
+            );
+            review.pages[0].push(approval.clone());
+            review.pages[3].push(approval);
+        }
+        if !self
+            .panel
+            .live
+            .feed
+            .as_ref()
+            .is_some_and(|feed| feed.events.partial)
+        {
+            if let Some(jump) = self.panel.jump.take() {
+                if let Some(position) = review.locate(jump) {
+                    anchor = None;
+                    self.state.pos = position;
+                } else {
+                    self.notice = "Evidence changed or unavailable · review current records".into();
+                }
+            }
+        }
         self.panel.data = Some(review);
         self.panel.newer = false;
         if live {
@@ -786,13 +933,108 @@ impl Browser {
         }
     }
 
+    pub(in crate::tui::chat) fn approved_work(&mut self, launch: SessionRecord) {
+        self.panel.grant = Some(launch);
+    }
+    pub(super) fn current_run(&self) -> Option<&runs::Run> {
+        if !matches!(self.tab(), Tab::Overview | Tab::Evidence) {
+            return None;
+        }
+        let row = self.session_rows().get(self.state.pos.index)?;
+        self.panel
+            .data
+            .as_ref()?
+            .runs
+            .iter()
+            .find(|r| r.id() == row.id)
+    }
+    pub(super) fn write_receipt(&self) -> Option<usize> {
+        if self.tab() != Tab::Changes {
+            return None;
+        }
+        let rows = self.session_rows();
+        let (delta, _) = rows.get(self.state.pos.index)?.id.split_once("/diff/")?;
+        if !delta.starts_with("afs/") {
+            return None;
+        }
+        let id = format!("{delta}/receipt");
+        rows.iter().position(|row| row.id == id)
+    }
+
+    fn jump_event(&mut self, command: bool) {
+        if let Some(index) = self.write_receipt() {
+            self.visit(Location {
+                tab: Tab::Changes,
+                index,
+                ..Location::default()
+            });
+            return;
+        }
+        let event = if command {
+            self.current_run().map(|r| &r.start.event)
+        } else {
+            self.session_rows()
+                .get(self.state.pos.index)
+                .and_then(|row| self.panel.data.as_ref()?.links.get(&row.id))
+        };
+        let index = event.and_then(|event| {
+            self.panel.data.as_ref()?.pages[2]
+                .iter()
+                .position(|r| &r.id == event)
+        });
+        if let Some(index) = index {
+            self.visit(Location {
+                tab: Tab::Activity,
+                index,
+                ..Default::default()
+            });
+        } else {
+            self.notice = "No matching event in this review".into();
+        }
+    }
+
     pub(super) fn open_record(&mut self) {
         let Some(row) = self.session_rows().get(self.state.pos.index) else {
             return;
         };
         let mut index = 0;
         let tab = match (self.tab(), row.id.as_str()) {
-            (Tab::Overview, "changes") => Tab::Changes,
+            (Tab::Overview, key) if key.starts_with("ward/") => {
+                let Some(at) = self
+                    .panel
+                    .data
+                    .as_ref()
+                    .and_then(|r| r.pages[1].iter().position(|x| x.id == key))
+                else {
+                    return;
+                };
+                index = at;
+                Tab::Changes
+            }
+            (Tab::Overview, key) if self.current_run().is_some() || key == "work-grant" => {
+                let Some(at) = self
+                    .panel
+                    .data
+                    .as_ref()
+                    .and_then(|r| r.pages[3].iter().position(|x| x.id == key))
+                else {
+                    return;
+                };
+                index = at;
+                Tab::Evidence
+            }
+            (Tab::Overview, "changes" | "reports") | (Tab::Evidence, "reports") => Tab::Changes,
+            (Tab::Overview, "commands") => Tab::Evidence,
+            (Tab::Overview, "request")
+                if self
+                    .panel
+                    .data
+                    .as_ref()
+                    .is_some_and(|r| r.links.contains_key("request")) =>
+            {
+                self.jump_event(false);
+                return;
+            }
             (Tab::Overview, "activity") => Tab::Activity,
             (Tab::Overview, key @ ("execution" | "terminal")) => {
                 index = self
@@ -864,10 +1106,11 @@ impl Browser {
             self.notice = "R refresh before creating a page".into();
             return;
         };
-        let Some(origin) = data.target.clone() else {
+        let origin = data.target.clone();
+        if origin.is_none() && (import || data.runs.is_empty()) {
             self.notice = "No verified reply to reference".into();
             return;
-        };
+        }
         let page = if import {
             let Some(text) = data.completed.as_deref() else {
                 self.notice = "No completed reply · wait for exit or refresh".into();
@@ -881,26 +1124,14 @@ impl Browser {
                 }
             }
         } else {
-            let mut rows = vec![];
-            for (n, file) in data.pages[1]
-                .iter()
-                .filter(|r| r.kind == Kind::Diff)
-                .take(48)
-                .enumerate()
-            {
-                let path = file.id.split_once("/diff/").map_or("file", |(_, p)| p);
-                rows.push(Row {
-                    id: format!("file-{n}"),
-                    kind: Kind::Task,
-                    label: format!("Review {path}").chars().take(78).collect(),
-                    detail: format!("S returns to the session. Press 2 to review {path}."),
-                });
-            }
-            for (id,label,detail) in [
+            let mut rows = data.checklist();
+            for (id, label, detail) in [
                 ("checks","Check the results","Review Activity and Evidence. Confirm which checks ran and which still need attention."),
                 ("scope","Verify the write scope","Look for a bound write receipt in Changes. A session exit alone cannot establish a file write."),
                 ("next","Plan the next turn","Return to chat to resolve remaining questions. Checking this item does not start work.")
-            ]{rows.push(item(id,Kind::Task,label,detail));}
+            ] {
+                rows.push(item(id, Kind::Task, label, detail));
+            }
             Page {
                 title: format!("Review · {}", data.title)
                     .chars()
@@ -911,7 +1142,8 @@ impl Browser {
         };
         self.accept(
             Document {
-                origin: Some(origin),
+                origin,
+                checklist: (!import).then(|| checklist::Binding::new(&data.session)),
                 imported: true,
                 ..Document::new(page)
             },
@@ -919,49 +1151,64 @@ impl Browser {
             "Local checklist · S review · P save",
         );
     }
+    fn draft_subject(&self) -> String {
+        let line = self.checkout.source.as_ref().map(|s| s.cursor + 1);
+        if let Some(run) = self.current_run() {
+            return run.subject(line);
+        }
+        if let Some(row) = self
+            .session_rows()
+            .get(self.state.pos.index)
+            .filter(|r| r.kind == Kind::Diff)
+        {
+            if let Some((_, file)) = row.id.split_once("/diff/") {
+                let path = file.strip_prefix('/').unwrap_or(file);
+                if edits::relative(path) && runs::plain_path(path) {
+                    let at = line.or_else(|| {
+                        self.hunk
+                            .checked_sub(1)
+                            .and_then(|i| row.detail.lines().filter_map(edits::hunk_line).nth(i))
+                    });
+                    return at.map_or_else(|| path.to_owned(), |n| format!("{path} near line {n}"));
+                }
+            }
+        }
+        if let Some(row) = self.session_rows().get(self.state.pos.index) {
+            if self.tab() == Tab::Activity {
+                if let Some(n) = row
+                    .label
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    return format!("event #{n} from our previous turn");
+                }
+            }
+            if row.id == "work-grant" {
+                return "the one-turn approval and what ran under it".into();
+            }
+            if row.id == "terminal" {
+                return "the daemon process outcome for our last turn".into();
+            }
+        }
+        "the changes from our previous turn".into()
+    }
     pub(super) fn live_key(&mut self, key: K) -> bool {
         match key {
             K::Char('f') => {
                 if let Some(data) = self.panel.data.as_ref().filter(|_| !self.panel.newer) {
-                    let subject =
-                        self.current_edit()
-                            .filter(|e| {
-                                e.path
-                                    .chars()
-                                    .all(|c| c.is_alphanumeric() || "._-/".contains(c))
-                            })
-                            .map(|e| {
-                                let line = self.hunk.checked_sub(1).and_then(|i| {
-                                    e.patch.lines().filter_map(edits::hunk_line).nth(i)
-                                });
-                                line.map_or_else(
-                                    || e.path.clone(),
-                                    |n| format!("{} near line {}", e.path, n),
-                                )
-                            })
-                            .unwrap_or_else(|| "the changes from our previous turn".into());
+                    let subject = self.draft_subject();
+                    self.checkout.source = None;
                     self.draft = Some((data.session.clone(), subject));
                 } else {
                     self.notice = "Refresh the session first".into();
                 }
             }
-            K::Char('s') if self.tab() == Tab::Changes => self.open_checkout(),
-            K::Char('a') if self.tab() == Tab::Changes => {
-                let pos = self.current_edit().and_then(|edit| {
-                    self.panel.data.as_ref()?.pages[2]
-                        .iter()
-                        .position(|row| row.id == edit.event)
-                });
-                if let Some(index) = pos {
-                    self.visit(Location {
-                        tab: Tab::Activity,
-                        index,
-                        ..Location::default()
-                    });
-                } else {
-                    self.notice = "No matching report in recent activity".into();
-                }
+            K::Char('s') if self.tab() == Tab::Changes || self.current_run().is_some() => {
+                self.open_checkout()
             }
+            K::Char('a') if self.tab() != Tab::Activity => self.jump_event(false),
+            K::Char('c') if self.current_run().is_some() => self.jump_event(true),
             K::Char('i' | 't') => self.follow_up(key == K::Char('i')),
             K::Char('r') => self.reload_session(),
             K::Char('d') if self.panel.selection.is_some() => self.start(Mode::Decision),
@@ -1114,5 +1361,192 @@ mod tests {
         b.reset_review();
         assert!(b.panel.selection.is_none());
         assert_eq!(b.tab(), Tab::GitHub);
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+    use crate::tui::chat::app::tests::{output_event, test_session};
+
+    fn trial(harness: &str, lines: &[&str]) -> Browser {
+        let mut events = Events::default();
+        let mut session = test_session("s", harness, "Live review", "completed");
+        session.project_root = "/work".into();
+        session.exit_code = Some(0);
+        for (n, line) in lines.iter().enumerate() {
+            events.observe(&output_event(n as i64 + 1, "s", line), harness, "/work");
+        }
+        let mut end = output_event(lines.len() as i64 + 1, "s", "");
+        end.kind = "exit".into();
+        events.observe(&end, harness, "/work");
+        let mut b = Browser::default();
+        b.panel.data = Some(assemble(&session, &events, None));
+        b.go(Tab::Overview);
+        b
+    }
+
+    #[test]
+    fn command_failure_and_exit_are_independent_and_link_to_distinct_events() {
+        let mut b = trial("codex", &[
+            "exec\n/bin/zsh -lc 'python3 -m unittest' in /work\n",
+            " exited 1 in 125ms:\n  File \"/work/test_sum.py\", line 5, in test_sum\nAssertionError: wrong\nRan 1 test in 0.01s\nFAILED (failures=1)\n",
+            "codex\nAll fine\n"]);
+        let rows = b.session_rows();
+        assert!(rows.iter().any(|r| r.label.contains("Daemon · exit 0")));
+        b.state.pos.index = rows
+            .iter()
+            .position(|r| r.label.contains("Tests failed"))
+            .unwrap();
+        b.key(K::Enter);
+        assert_eq!(b.tab(), Tab::Evidence);
+        let detail = &b.session_rows()[b.state.pos.index].detail;
+        assert!(
+            detail.contains("unverified")
+                && detail.contains("test_sum.py:5")
+                && detail.contains("AssertionError")
+        );
+        b.key(K::Char('a'));
+        assert_eq!(b.tab(), Tab::Activity);
+        assert_eq!(
+            b.session_rows()[b.state.pos.index].id,
+            output_event(2, "s", "").id
+        );
+    }
+
+    #[test]
+    fn plain_replies_and_a_command_without_a_result_cannot_pass_a_check() {
+        let b = trial("codex", &["codex\nexec\ncargo test in /work\n succeeded in 2ms:\ntest result: ok. 1 passed; 0 failed;\n","exec\ncargo test in /work\n"]);
+        assert!(!b
+            .session_rows()
+            .iter()
+            .any(|r| r.label.contains("Tests passed")));
+        assert!(b
+            .session_rows()
+            .iter()
+            .any(|r| r.label.contains("No result")));
+    }
+
+    #[test]
+    fn referenced_output_survives_the_activity_window_and_never_crosses_turns() {
+        let mut events = Events::default();
+        let mut session = test_session("s", "codex", "Task", "completed");
+        session.project_root = "/repo".into();
+        for n in 1..=260 {
+            let data = match n {
+                1 => "exec\ncargo test in /repo\n",
+                2 => " exited 101 in 2s:\ntest result: FAILED. 2 passed; 1 failed;",
+                _ => "unrelated\n",
+            };
+            events.observe(&output_event(n, "s", data), "codex", "/repo");
+        }
+        let data = assemble(&session, &events, None);
+        assert!(data.pages[2].iter().any(|r| r.id == "event-1"));
+        assert!(data.pages[2].iter().any(|r| r.id == "event-2"));
+        for n in 261..=410 {
+            events.observe(
+                &output_event(n, "s", "exec\nls in /repo\n succeeded in 2ms:\n"),
+                "codex",
+                "/repo",
+            );
+        }
+        let data = assemble(&session, &events, None);
+        assert_eq!(data.runs.len(), 24);
+        assert!(data.pages[0].iter().any(|r| r.id == "partial-runs"));
+        assert!(events.pinned.len() <= 2);
+        assert!(!data.pages[0]
+            .iter()
+            .any(|r| r.label.contains("Tests failed")));
+    }
+
+    #[test]
+    fn local_confirmation_is_bound_to_the_original_launch_and_reset() {
+        let mut b = trial("codex", &["codex\nApproved here · one work turn\n"]);
+        let session = b.panel.data.as_ref().unwrap().session.clone();
+        let install = |b: &mut Browser| {
+            let review = assemble(&session, &Events::default(), None);
+            b.install_update(Update {
+                review: Some(review),
+                feed: None,
+            });
+        };
+        let granted = |b: &Browser| b.session_rows().iter().any(|r| r.id == "work-grant");
+        assert!(!granted(&b));
+        let mut foreign = session.clone();
+        foreign.created_at.push('x');
+        b.approved_work(foreign);
+        install(&mut b);
+        assert!(!granted(&b));
+        b.approved_work(session.clone());
+        install(&mut b);
+        assert!(granted(&b));
+        b.reset_review();
+        b.go(Tab::Overview);
+        install(&mut b);
+        assert!(!granted(&b));
+    }
+
+    #[test]
+    fn changed_records_and_session_identity_invalidate_saved_tasks() {
+        let mut b = trial(
+            "codex",
+            &["exec\ncargo test in /work\n exited 1 in 3ms:\nfail\n"],
+        );
+        let review = b.panel.data.as_mut().unwrap();
+        let task = review.checklist()[0].clone();
+        let binding = checklist::Binding::new(&review.session);
+        let jump = || checklist::Jump {
+            binding: binding.clone(),
+            row: task.clone(),
+        };
+        let at = review.locate(jump()).unwrap();
+        assert_eq!((at.tab, at.index), (Tab::Evidence, 0));
+        review.session.project_root = "/different".into();
+        assert!(review.locate(jump()).is_none());
+        review.session.project_root = "/work".into();
+        review.pages[3][0].detail.push_str("changed output");
+        assert!(review.locate(jump()).is_none());
+    }
+
+    #[test]
+    fn bound_diffs_link_only_to_their_own_write_receipt() {
+        let mut b = trial("codex", &[]);
+        b.panel.data.as_mut().unwrap().pages[1] = vec![
+            item("afs/afs-1/diff//a.rs", Kind::Diff, "a.rs", "@@ -1 +9 @@"),
+            item(
+                "afs/afs-2/receipt",
+                Kind::Card,
+                "Write receipt",
+                "unrelated",
+            ),
+            item("afs/afs-1/receipt", Kind::Card, "Write receipt", "commit"),
+        ];
+        b.go(Tab::Changes);
+        b.key(K::Char(']'));
+        assert_eq!(b.draft_subject(), "a.rs near line 9");
+        b.key(K::Char('a'));
+        assert_eq!(b.state.pos.index, 2);
+        assert_eq!(b.tab(), Tab::Changes);
+    }
+
+    #[test]
+    fn local_tasks_have_no_commands_and_cannot_redirect_the_follow_up() {
+        let mut b = trial(
+            "codex",
+            &["exec\ncargo test in /work\n exited 1 in 3ms:\nprivate diagnostic\n"],
+        );
+        b.key(K::Char('t'));
+        assert_eq!(b.tab(), Tab::Page);
+        let doc = b.state.generated.as_ref().unwrap();
+        assert!(doc.origin.is_none());
+        let encoded = serde_json::to_string(doc).unwrap();
+        assert!(!encoded.contains("cargo test") && !encoded.contains("private diagnostic"));
+        let mut copy = doc.clone();
+        copy.checklist = None;
+        b.state.generated = Some(copy);
+        b.key(K::Char('a'));
+        b.key(K::Char('f'));
+        assert_eq!(b.tab(), Tab::Page);
+        assert!(b.panel.pending.is_none() && b.draft.is_none());
     }
 }

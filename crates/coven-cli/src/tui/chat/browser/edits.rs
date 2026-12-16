@@ -51,6 +51,7 @@ pub(super) fn hunk_line(line: &str) -> Option<usize> {
 #[derive(Default)]
 pub(super) struct Reports {
     pub files: Vec<Edit>,
+    pub commands: super::runs::Journal,
     pub partial: bool,
     awaiting_patch: bool,
     pending: String,
@@ -76,6 +77,7 @@ pub(super) fn relative(s: &str) -> bool {
 impl Reports {
     pub fn observe(&mut self, harness: &str, root: &str, e: &EventRecord, data: &str) {
         if e.kind != "output" {
+            self.commands.reset();
             self.calls.clear();
             self.skip_line = false;
             self.awaiting_patch = false;
@@ -88,11 +90,15 @@ impl Reports {
             self.claude(root, e, data);
             return;
         }
+        if harness == "copilot" {
+            self.commands.copilot(root, e, data);
+        }
         if harness != "codex" {
             return;
         }
         // Only accept a harness-shaped block starting on an event boundary.
         // Never scrape a diff quoted inside an assistant message or a prompt.
+        self.commands.codex(root, e, data);
         let marker = "apply patch\n";
         let expected = std::mem::take(&mut self.awaiting_patch);
         if data == marker {
@@ -288,6 +294,7 @@ impl Reports {
             if self.pending.len() + piece.len() > MAX_FRAME {
                 self.partial = true;
                 self.skip_line = true;
+                self.commands.reset();
                 self.pending.clear();
             }
             if self.skip_line {
@@ -303,6 +310,7 @@ impl Reports {
             let Ok(v) = value else {
                 continue;
             };
+            self.commands.claude(root, e, &v);
             if v["type"] == "result" {
                 self.calls.clear();
                 continue;

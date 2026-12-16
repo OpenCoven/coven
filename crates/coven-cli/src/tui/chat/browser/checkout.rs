@@ -178,14 +178,26 @@ impl Browser {
         let Some(data) = &self.panel.data else {
             return;
         };
-        let Some(row) = data.pages[1].get(self.state.pos.index) else {
-            return;
+        let (path, patch, line) = if let Some(run) = self.current_run() {
+            let Some((path, n)) = run.location.clone() else {
+                self.notice = "No supported source location in this report".into();
+                return;
+            };
+            (path, String::new(), Some(n))
+        } else {
+            let Some(row) = data.pages[1].get(self.state.pos.index) else {
+                return;
+            };
+            let Some((_, path)) = row.id.split_once("/diff/") else {
+                self.notice = "Select a file to compare".into();
+                return;
+            };
+            (
+                path.strip_prefix('/').unwrap_or(path).to_string(),
+                row.detail.clone(),
+                None,
+            )
         };
-        let Some((_, path)) = row.id.split_once("/diff/") else {
-            self.notice = "Select a file to compare".into();
-            return;
-        };
-        let path = path.strip_prefix('/').unwrap_or(path).to_string();
         let (Some(home), Some(root)) = (self.panel.home.clone(), self.panel.root.clone()) else {
             return;
         };
@@ -202,7 +214,6 @@ impl Browser {
         };
         let session = data.session.clone();
         let edit = self.current_edit().cloned();
-        let patch = row.detail.clone();
         let hunk = self.hunk;
         let (tx, rx) = std::sync::mpsc::channel();
         self.checkout.pending = Some(rx);
@@ -215,7 +226,15 @@ impl Browser {
                     return Err(READ_ERROR);
                 }
                 let text = read(&root, &path).ok_or(READ_ERROR)?;
-                Ok(Source::from_text(path, &patch, edit.as_ref(), text, hunk))
+                let mut view = Source::from_text(path, &patch, edit.as_ref(), text, hunk);
+                if let Some(n) = line {
+                    if n > view.lines.len() {
+                        return Err("Reported line no longer exists in this checkout");
+                    }
+                    view.cursor = n - 1;
+                    view.comparison = "Local snapshot · reported location";
+                }
+                Ok(view)
             };
             let result = request();
             drop(slot);
