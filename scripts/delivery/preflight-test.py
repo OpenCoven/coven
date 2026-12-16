@@ -220,6 +220,15 @@ class SafetyTests(unittest.TestCase):
                 self.assertIn("task-worktree.py publish --issue", text)
                 self.assertIn("--expected-head", text)
 
+    def test_default_branch_and_detached_recovery_do_not_duplicate_an_existing_pr(self):
+        for branch in ("main", ""):
+            row = {"number": 97, "state": "open", "title": "Fix #1452", "head": {"ref": "other"}}
+            overrides = {"git branch --show-current": [0, branch, ""],
+                         "gh api repos/OpenCoven/coven/pulls?state=open&per_page=100": [0, json.dumps([row]), ""]}
+            _, report, _ = execute({"override": overrides})
+            self.assertIn("overlap", {s["state"] for s in report["states"]})
+            self.assertNotIn("task-worktree.py create", "\n".join(report["next"]))
+
     def test_identity_and_environment_are_private_by_default(self):
         private = "private-identifier"
         _, report, _ = execute({"env": {"USER": private, "COVEN_AGENT_ID": private,
@@ -289,9 +298,7 @@ class RealGitTests(unittest.TestCase):
     def runner(self, argv):
         if argv[0] == "gh":
             return subprocess.CompletedProcess(argv, 127, "", "gh: command not found")
-        if argv[0] == "git":
-            argv = ["git", "-C", str(self.root), *argv[1:]]
-        return subprocess.run(argv, capture_output=True, text=True, check=False)
+        return subprocess.run(argv, cwd=self.root, capture_output=True, text=True, check=False)
 
     def status(self):
         return self.git("status", "--porcelain", "--ignored"), self.git("for-each-ref"), self.git("config", "--list", "--local")
@@ -381,11 +388,16 @@ class RealGitTests(unittest.TestCase):
         self.git("checkout", "-q", "--detach")
         report = preflight.Preflight("OpenCoven/coven", "main", self.runner, issue="#1452").probe([])
         self.assertIn("detached-head", {s["state"] for s in report["states"]})
+        # Even the allocator subprocess must inspect the fixture, independent
+        # of other sessions filling or freeing slots in the parent checkout.
+        self.assertEqual(report["facts"]["allocation"]["counts"],
+                         {"task worktrees": 0, "local branches": 1, "origin branches": 0, "stray remote refs": 0})
         # The way back to a branch is the guarded allocator, never a raw
         # branch that bypasses its budget and lock (#1452).
         commands = "\n".join(report["next"])
-        self.assertIn("python3 scripts/task-worktree.py create --issue 1452 --branch fix/1452-recovery", commands)
-        self.assertIn(f"merge --ff-only {self.head}", commands)
+        # Without a remote or gh there is no proof that a PR is absent.
+        self.assertNotIn("task-worktree.py create", commands)
+        self.assertIn("Restore gh", commands)
         self.assertNotIn("git switch", commands)
 
 

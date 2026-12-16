@@ -278,8 +278,18 @@ class GatherTests(unittest.TestCase):
             "gh api repos/OpenCoven/coven/pulls?state=all&per_page=100": (0, "[]", ""),
             "git rev-parse --show-toplevel": (0, "/tmp/coven-311-output-polish\n", ""),
             "git ls-remote --heads origin": (0, f"{SHA}\trefs/heads/fix/311-x\n", ""),
-            "coven claim status": (0, "branch agent state expires\nissue-311 buns@coven-a active 2026-10-24T08:00:00Z\n", ""),
+            "coven claim status --json": (0, json.dumps({"claims": [
+                {"branch": "issue-311", "agent_id": "buns@coven-a", "state": "active"}]}), ""),
         }
+
+    def test_fresh_checkout_and_slug_match_the_coven_cli(self):
+        responses = self.responses()
+        responses["coven claim status --json"] = (0, '{"claims":[]}', "")
+        responses["git rev-parse --show-toplevel"] = (0, "/work/-Coven Test-\n", "")
+        with patch.dict("os.environ", {"COVEN_AGENT_ID": "", "USER": "fixture"}):
+            result = checkpoint.gather("OpenCoven/coven", 311, "local", runner=Fake(responses))
+        self.assertEqual(result["claims"], [])
+        self.assertEqual(result["agent"], "fixture@Coven-Test")
 
     def test_later_pages_reveal_a_live_claim_and_open_pr(self):
         responses = self.responses()
@@ -300,7 +310,7 @@ class GatherTests(unittest.TestCase):
             checkpoint.gather("OpenCoven/coven", 311, "local", runner=Fake(responses))
 
     def test_failed_or_malformed_ownership_reads_cannot_clear_work(self):
-        for command in ("git ls-remote --heads origin", "coven claim status"):
+        for command in ("git ls-remote --heads origin", "coven claim status --json"):
             for result in [(127, "", "private error"), (0, "unexpected", "")]:
                 with self.subTest(command=command, result=result):
                     responses = self.responses()

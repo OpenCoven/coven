@@ -266,7 +266,9 @@ def default_agent(runner: Runner) -> str:
     slug = os.path.basename(top.stdout.strip()) if top.returncode == 0 else ""
     if not slug:
         raise RuntimeError("cannot determine claim identity")
-    return f"{os.environ.get('USER', '')}@{slug}"
+    slug = re.sub(r"[^a-zA-Z0-9._-]", "-", slug).strip("-") or "worktree"
+    user = os.environ.get("USER", "")
+    return f"{user if user.strip() else 'unknown-agent'}@{slug}"
 
 
 def gather(repo: str, issue: int, environment: str, runner: Runner = run) -> dict:
@@ -289,13 +291,14 @@ def gather(repo: str, issue: int, environment: str, runner: Runner = run) -> dic
             page += 1
 
     data = api(f"repos/{repo}/issues/{issue}")
+    explicit_agent = os.environ.get("COVEN_AGENT_ID", "")
     state = {
         "issue": {"number": issue, "state": data.get("state"),
                   "assignees": [user["login"] for user in data.get("assignees", [])]},
         "comments": pages(f"repos/{repo}/issues/{issue}/comments?per_page=100"),
         "pulls": pages(f"repos/{repo}/pulls?state=all&per_page=100"),
         "environment": environment,
-        "agent": os.environ.get("COVEN_AGENT_ID") or default_agent(runner),
+        "agent": explicit_agent if explicit_agent.strip() else default_agent(runner),
         "remote_branches": [],
         "claims": [],
     }
@@ -307,15 +310,20 @@ def gather(repo: str, issue: int, environment: str, runner: Runner = run) -> dic
         if not FULL_SHA.fullmatch(sha) or not ref.startswith("refs/heads/"):
             raise RuntimeError("malformed origin head")
         state["remote_branches"].append({"sha": sha, "ref": ref})
-    claims = runner(["coven", "claim", "status"])
-    lines = claims.stdout.splitlines()
-    if claims.returncode or not lines or lines[0].split() != ["branch", "agent", "state", "expires"]:
+    claims = runner(["coven", "claim", "status", "--json"])
+    if claims.returncode:
         raise RuntimeError("cannot read claim registry")
-    for line in lines[1:]:
-        parts = line.split()
-        if len(parts) != 4 or parts[2] not in ("active", "expired"):
-            raise RuntimeError("malformed claim registry")
-        state["claims"].append({"branch": parts[0], "agent": parts[1], "state": parts[2]})
+    try:
+        entries = json.loads(claims.stdout)["claims"]
+        if not isinstance(entries, list):
+            raise ValueError
+        for entry in entries:
+            if (not all(isinstance(entry[key], str) and entry[key] for key in ("branch", "agent_id"))
+                    or entry["state"] not in ("active", "expired")):
+                raise ValueError
+            state["claims"].append({"branch": entry["branch"], "agent": entry["agent_id"], "state": entry["state"]})
+    except (ValueError, TypeError, KeyError):
+        raise RuntimeError("malformed claim registry") from None
     return state
 
 

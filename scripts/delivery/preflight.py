@@ -258,12 +258,12 @@ class Preflight:
             check.get("context") for rule in json.loads(rules) if rule.get("type") == "required_status_checks"
             for check in rule.get("parameters", {}).get("required_status_checks", []))
         branch = facts.get("branch")
-        if branch and branch != self.base:
+        if self.number:
             self.open_pulls(branch)
         graphql = [] if any(s["state"] == "graphql-rate-limit" for s in self.states) else ["gh-graphql"]
         facts["paths"] = pushable + ["gh-rest"] + graphql + (["integration"] if self.integration else [])
 
-    def open_pulls(self, branch: str) -> None:
+    def open_pulls(self, branch: str | None) -> None:
         checkpoint = load_checkpoint()
         page, matches = 1, []
         while True:
@@ -273,7 +273,7 @@ class Preflight:
                 raise ValueError
             for pull in rows:
                 ref = pull["head"]["ref"]
-                if ref != branch:
+                if ref != branch or branch == self.base:
                     if self.number and any(checkpoint.mentions(value, int(self.number)) for value in
                                            (ref, pull.get("title"), pull.get("body"))):
                         self.state("overlap", f"inspect potential overlap with #{pull['number']} before proceeding")
@@ -319,7 +319,10 @@ def next_commands(facts: dict, states: list[dict], repo: str, base: str, issue: 
         commands.append("# identify the open issue and rerun preflight with --issue NUMBER")
     if "allocation-capacity" in names or "allocation-unavailable" in names:
         commands.append("python3 scripts/task-worktree.py inventory   # see docs/development/worktree-lifecycle.md")
-    elif valid_issue and ("detached-head" in names or "on-default-branch" in names):
+    elif "overlap" in names or "ambiguous-pr" in names:
+        commands.append("# Inspect the matching PR and coordinate with its owner before continuing")
+    elif (valid_issue and "pulls" in facts and not facts["pulls"] and "incomplete-rest" not in names
+          and ("detached-head" in names or "on-default-branch" in names)):
         path = f".worktrees/issue-{number}-recovery"
         commands.extend(["# Reconcile the issue, open PRs and claims before allocating. Preserve pending edits first.",
                          f"git fetch origin main && python3 scripts/task-worktree.py create --issue {number} "
@@ -330,7 +333,7 @@ def next_commands(facts: dict, states: list[dict], repo: str, base: str, issue: 
     if "missing-auth" in names or "missing-push-permission" in names:
         commands.append("gh auth login   # a maintainer with push access; never inject a broad token")
     if "missing-workflow-scope" in names:
-        commands.append("gh auth refresh -h github.com -s workflow   # or push this branch over SSH")
+        commands.append("gh auth refresh -h github.com -s workflow   # only with approval, then rerun preflight")
     if "missing-tool" in names:
         commands.append("# Restore gh or use a maintainer checkout. Recheck ownership and run preflight there.")
     if "rest-rate-limit" in names:
@@ -339,7 +342,8 @@ def next_commands(facts: dict, states: list[dict], repo: str, base: str, issue: 
         reset = facts.get("rate", {}).get("graphql_reset")
         commands.append(f"# GraphQL unavailable. Wait for reset epoch {reset} before requesting queue operations")
     if "non-fast-forward" in names:
-        commands.append(f"git fetch origin {branch} && git log --oneline HEAD..origin/{branch}   # reconcile, never force over it")
+        if facts.get("branch") and branch != base:
+            commands.append(f"git fetch origin refs/heads/{branch} && git log --oneline HEAD..FETCH_HEAD")
     if "network" in names:
         commands.append("# network: retry once the host resolves; publication is unchanged")
     if "unknown-failure" in names:
