@@ -561,6 +561,7 @@ fn fixture_connect_cancellable(
     address: SocketAddr,
     cancellation: &Cancellation,
 ) -> Result<WebSocketRecords> {
+    ensure!(address.ip().is_loopback(), "fixture requires loopback");
     let attempt = cancellation.begin()?;
     super::diagnostics::initialize()?;
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
@@ -575,7 +576,13 @@ fn fixture_connect_cancellable(
     .map_err(|_| anyhow::anyhow!("fixture upgrade failed"))?;
     Ok(WebSocketRecords {
         socket,
-        deadline: client_deadline,
+        deadline: |stream, deadline| {
+            let MaybeTlsStream::Plain(stream) = stream else {
+                bail!("unexpected fixture stream")
+            };
+            stream.deadline = deadline;
+            Ok(())
+        },
         attempt,
         keepalive: Keepalive::default(),
     })
