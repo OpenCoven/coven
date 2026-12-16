@@ -284,7 +284,7 @@ impl Manager {
                         .iter()
                         .find(|record| record.device.id == id)
                         .is_some_and(|record| {
-                            authority::check_record(record, &worker.pairing, false, Utc::now())
+                            authority::check_record(record, &worker.pairing, false, UtcTime::now())
                                 .is_ok()
                         })
                 });
@@ -314,7 +314,7 @@ impl Manager {
                 .iter()
                 .find(|record| record.device.id == *id)
                 .is_some_and(|record| {
-                    authority::check_record(record, &worker.pairing, false, Utc::now()).is_ok()
+                    authority::check_record(record, &worker.pairing, false, UtcTime::now()).is_ok()
                 });
             if !valid
                 || self

@@ -106,7 +106,7 @@ fn thirty_two_idle_v2_pairings_do_not_read_or_lock_unchanged_authority() {
                 display_name: "Synthetic counter peer".into(),
                 public_key_x963: URL_SAFE_NO_PAD
                     .encode(key.verifying_key().to_sec1_point(false).as_bytes()),
-                paired_at: Utc::now(),
+                paired_at: UtcTime::now(),
                 revoked_at: None,
                 suspended_at: None,
                 scopes: vec![DeviceScope::MemoryRead],
@@ -166,7 +166,7 @@ fn cancelled_authenticated_counter_keeps_retry_history_through_policy_repair_and
     );
     DeviceRegistry::load(&state.coven_home)
         .unwrap()
-        .suspend(key.id, Utc::now())
+        .suspend(key.id, UtcTime::now())
         .unwrap();
     manager.tick(&state, &host, &Stop::default(), now);
     assert!(manager.counters.workers[&key].worker.control.cancelled());
@@ -304,20 +304,20 @@ fn unchanged_counter_snapshot_still_enforces_grant_time_windows() {
         manager.tick(&state, &host, &Stop::default(), now);
         let record = &mut manager.registry.value.as_mut().unwrap()[0];
         if not_yet_active {
-            record.grant.issued_at = Utc::now();
-            record.grant.not_before = Utc::now() + chrono::Duration::hours(1);
+            record.grant.issued_at = UtcTime::now();
+            record.grant.not_before = UtcTime::now() + jiff::SignedDuration::from_hours(1);
             record.grant.expires_at = None;
         } else {
-            record.grant.issued_at = Utc::now() - chrono::Duration::hours(1);
+            record.grant.issued_at = UtcTime::now() - jiff::SignedDuration::from_hours(1);
             record.grant.not_before = record.grant.issued_at;
-            record.grant.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+            record.grant.expires_at = Some(UtcTime::now() - jiff::SignedDuration::from_secs(1));
         }
         assert_eq!(
             authority::check_record(
                 record,
                 &manager.counters.workers[&key].worker.pairing,
                 false,
-                Utc::now()
+                UtcTime::now()
             )
             .unwrap_err()
             .to_string(),

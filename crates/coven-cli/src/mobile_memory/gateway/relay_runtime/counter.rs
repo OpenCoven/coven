@@ -158,8 +158,13 @@ impl Workers {
                     .iter()
                     .find(|record| record.device.id == key.id)
                     .is_some_and(|record| {
-                        authority::check_record(record, &entry.worker.pairing, false, Utc::now())
-                            .is_ok()
+                        authority::check_record(
+                            record,
+                            &entry.worker.pairing,
+                            false,
+                            UtcTime::now(),
+                        )
+                        .is_ok()
                     });
             drop(entry);
             Retry::failed(&mut self.retries, key, recovered, now);
@@ -243,7 +248,7 @@ impl Workers {
                                 record,
                                 &snapshot.material.pairing,
                                 false,
-                                Utc::now(),
+                                UtcTime::now(),
                             )
                             .is_ok()
                         })

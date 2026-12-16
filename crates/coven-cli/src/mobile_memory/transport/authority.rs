@@ -31,7 +31,7 @@ pub(in crate::mobile_memory) fn check_record(
     current: &DeviceAuthorizationRecord,
     pairing: &Pairing,
     direct: bool,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<()> {
     ensure!(current.device.id == pairing.device_id, "device changed");
     ensure!(

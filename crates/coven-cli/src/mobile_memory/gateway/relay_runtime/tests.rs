@@ -92,7 +92,7 @@ fn thirty_two_idle_workers_share_one_change_aware_snapshot_and_refresh_on_events
                 display_name: "Synthetic peer".into(),
                 public_key_x963: URL_SAFE_NO_PAD
                     .encode(key.verifying_key().to_sec1_point(false).as_bytes()),
-                paired_at: Utc::now(),
+                paired_at: UtcTime::now(),
                 revoked_at: None,
                 suspended_at: None,
                 scopes: vec![DeviceScope::MemoryRead],
@@ -117,8 +117,13 @@ fn thirty_two_idle_workers_share_one_change_aware_snapshot_and_refresh_on_events
     load_existing_host_identity(&home).unwrap();
     fixture.state.registry.reload().unwrap();
     for worker in manager.workers.values() {
-        authority::check_current(&fixture.state.registry, &worker.pairing, false, Utc::now())
-            .unwrap();
+        authority::check_current(
+            &fixture.state.registry,
+            &worker.pairing,
+            false,
+            UtcTime::now(),
+        )
+        .unwrap();
     }
     assert_eq!(
         measurement.count(&paths[2]),
@@ -177,7 +182,7 @@ fn cancelled_authenticated_worker_keeps_backoff_across_policy_and_configuration_
     // A separate registry instance represents a CLI/process changing authority.
     DeviceRegistry::load(&state.coven_home)
         .unwrap()
-        .suspend(id, Utc::now())
+        .suspend(id, UtcTime::now())
         .unwrap();
     manager.tick(&state, &signer, &Stop::default(), now);
     assert!(manager.workers[&id].control.cancelled());
@@ -217,7 +222,7 @@ fn failed_material_and_policy_get_bounded_retries_instead_of_poll_reloads() {
     atomic_replace_private(&path, &original).unwrap();
     DeviceRegistry::load(&state.coven_home)
         .unwrap()
-        .revoke(id, Utc::now())
+        .revoke(id, UtcTime::now())
         .unwrap();
     for count in 2..10 {
         manager.retries.get_mut(&id).unwrap().after = now;
@@ -247,11 +252,11 @@ fn unchanged_snapshot_still_enforces_expiry_and_current_admission_reloads() {
     let state = Arc::new(fixture.state);
     manager.tick(&state, &signer, &Stop::default(), now);
     let mut record = manager.registry.value.as_ref().unwrap()[0].clone();
-    record.grant.issued_at = Utc::now() - chrono::Duration::hours(1);
+    record.grant.issued_at = UtcTime::now() - jiff::SignedDuration::from_hours(1);
     record.grant.not_before = record.grant.issued_at;
-    record.grant.expires_at = Some(Utc::now() - chrono::Duration::seconds(1));
+    record.grant.expires_at = Some(UtcTime::now() - jiff::SignedDuration::from_secs(1));
     assert_eq!(
-        authority::check_record(&record, &fixture.pairing, false, Utc::now())
+        authority::check_record(&record, &fixture.pairing, false, UtcTime::now())
             .unwrap_err()
             .to_string(),
         "grant inactive"
@@ -259,7 +264,7 @@ fn unchanged_snapshot_still_enforces_expiry_and_current_admission_reloads() {
     let mut direct_only = manager.registry.value.as_ref().unwrap()[0].clone();
     direct_only.grant.restrictions.transport = GrantTransportConstraint::DirectOnly;
     assert_eq!(
-        authority::check_record(&direct_only, &fixture.pairing, false, Utc::now())
+        authority::check_record(&direct_only, &fixture.pairing, false, UtcTime::now())
             .unwrap_err()
             .to_string(),
         "grant requires direct transport"
@@ -271,10 +276,10 @@ fn unchanged_snapshot_still_enforces_expiry_and_current_admission_reloads() {
     assert!(manager.workers[&id].control.cancelled());
     DeviceRegistry::load(&state.coven_home)
         .unwrap()
-        .revoke(id, Utc::now())
+        .revoke(id, UtcTime::now())
         .unwrap();
     assert!(
-        authority::check_current(&state.registry, &fixture.pairing, false, Utc::now()).is_err()
+        authority::check_current(&state.registry, &fixture.pairing, false, UtcTime::now()).is_err()
     );
     drop(held);
 }
@@ -433,7 +438,7 @@ fn saturated_listener_budget_does_not_reload_waiting_legacy_material() {
             display_name: "Synthetic waiting peer".into(),
             public_key_x963: URL_SAFE_NO_PAD
                 .encode(key.verifying_key().to_sec1_point(false).as_bytes()),
-            paired_at: Utc::now(),
+            paired_at: UtcTime::now(),
             revoked_at: None,
             suspended_at: None,
             scopes: vec![DeviceScope::MemoryRead],
