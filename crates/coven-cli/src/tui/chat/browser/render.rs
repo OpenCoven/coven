@@ -2,6 +2,7 @@ mod components;
 mod document;
 mod project;
 mod review;
+mod shelf;
 mod source;
 use super::*;
 use crate::theme::{
@@ -168,33 +169,50 @@ impl Browser {
             _ if self.live_tab() && self.panel.newer => "NEW ACTIVITY · R REFRESH",
             _ if self.live_tab() => "DAEMON · SNAPSHOT",
             Tab::Overview | Tab::Changes | Tab::Evidence | Tab::Activity => "SAMPLE · run #482",
+            Tab::Page if self.shelf.cursor.is_some() => "PROJECT LIBRARY",
+            Tab::Page if self.state.generated.is_none() => "LOCAL",
             Tab::Page if self.state.generated.as_ref().is_some_and(|d| d.imported) => {
                 "CHAT · unverified"
             }
-            Tab::Page => "LOCAL · generated draft",
+            Tab::Page if self.source().is_some_and(|s| s.offline) => "OFFLINE · unverified",
+            Tab::Page => "LOCAL · unverified",
             Tab::Docs => "READ ONLY",
             Tab::Sessions => "DAEMON · snapshot",
             Tab::Help => "CONTROLS",
+        };
+        let saved = if tab == Tab::Page
+            && self.shelf.cursor.is_none()
+            && self
+                .state
+                .generated
+                .as_ref()
+                .is_some_and(|d| self.shelf.saved(d.id))
+        {
+            " · SAVED SNAPSHOT"
+        } else {
+            ""
         };
         let path = format!("coven://{}", tab.name().to_ascii_lowercase());
         line(
             f,
             address,
-            format!(" {path}  ·  {provenance}"),
+            format!(" {path}  ·  {provenance}{saved}"),
             ink(DIM).bg(color(SURFACE)),
         );
         let body = body.inner(Margin::new(
             if wide { 3 } else { 1 },
             u16::from(area.height >= 29),
         ));
-        if self.live_tab() {
+        if let Some(i) = self.shelf.cursor {
+            self.library_pages(f, body, i);
+        } else if self.live_tab() {
             self.session_content(f, body);
         } else if tab == Tab::GitHub {
             self.project(f, body);
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Terminal browser\n\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nI turn the latest chat list into a page · no model call\nG generate a page · E revise the local page (replaces checks)\nO open coven://release or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nGitHub saves local bookmarks and history. Other pages last until exit.\nGenerated text is unverified. Checking a box runs nothing.");
+            self.text(f,body,"Terminal browser\n\nF3 current review · 7 sessions · Enter inspect · R refresh\n1 overview · 2 changes · 3 activity · 4 evidence\nN / P next / previous file · [ ] hunks · D Ward proposal ID\nTab / Shift+Tab   cycle pages · 0–8 open a tab · 9 sample\nGitHub · O Organization/Repo or GitHub tree/blob URL · V branch · T reload\n/ filter files · R README · F find · : line · ← files · → content\nA mark range start · move · X review · C offline plan · Y send to local model · S return from page\nBackspace parent · [ ] history · W web · P bookmark · B library\n↑ ↓ select · Enter open / toggle · ← → history\n< > scroll details · PgUp / PgDn move faster\nP bookmark view · B cycle saved views · U undo\n/ filter sample: show blockers, show Linux, show passed\nF blockers · A all · C compare · H chart · T checklist\nL pages · P save · M rename · Z forget · [ ] switch pages\nI import the latest chat list or versioned layout\nG generate a page · E revise · unchanged items keep checks\nO open coven://overview or an approved HTTPS address\nDocs: D Coven docs · L next link · N next section · Enter follow · [ ] history · F find · P pin · B pins\nR refresh daemon sessions · no data sent to AI\nF2 / Esc chat · Ctrl+C stop · Ctrl+D exit\n\nG generates · E revises · GitHub X reviews a selection · Y sends it locally.\nP saves a page including its source snapshot. Z then type forget to remove it.\nGenerated text is unverified. Checking a box runs nothing.");
         } else {
             self.content(f, body)
         }
@@ -269,7 +287,15 @@ impl Browser {
                 ('[', "[ Back"),
                 (']', "] Next"),
             ],
+            Tab::Page if self.shelf.cursor.is_some() => &[
+                ('l', "L Close"),
+                ('g', "G New"),
+                ('i', "I Reply"),
+                ('?', "? Help"),
+            ],
             Tab::Page if self.source().is_some() => &[
+                ('p', "P Save"),
+                ('l', "L Pages"),
                 ('s', "S Source"),
                 ('x', "X Excerpt"),
                 ('e', "E Revise"),
@@ -277,7 +303,9 @@ impl Browser {
                 ('g', "G New"),
             ],
             Tab::Page => &[
-                ('i', "I Chat list"),
+                ('l', "L Pages"),
+                ('p', "P Save"),
+                ('i', "I Reply"),
                 ('g', "G Generate"),
                 ('e', "E Revise"),
                 ('u', "U Undo"),
@@ -358,6 +386,29 @@ impl Browser {
                         |url| format!(" ↗ {url}"),
                     );
                 line(f, prompt, text, ink(ACCENT).bg(color(SURFACE)));
+            } else if tip.is_empty() && tab == Tab::Page {
+                if self.shelf.cursor.is_some() || self.state.generated.is_none() {
+                    line(
+                        f,
+                        prompt,
+                        " Enter Open   ·   ↑↓ Select   ·   ? Help",
+                        ink(ACCENT),
+                    );
+                } else {
+                    self.buttons(
+                        f,
+                        prompt,
+                        &[
+                            ('m', "M Rename"),
+                            ('z', "Z Forget"),
+                            ('[', "[ Prev"),
+                            (']', "] Next"),
+                            ('u', "U Undo"),
+                            ('?', "? Help"),
+                        ],
+                        None,
+                    );
+                }
             } else if tip.is_empty() && (self.live_tab() || tab == Tab::Sessions) {
                 line(
                     f,
@@ -391,7 +442,7 @@ impl Browser {
         } else if tab == Tab::GitHub && self.anchor.is_some() {
             " Range active · X review selection · A clear"
         } else if active {
-            " Session active · Ctrl+C Stop · F2 chat"
+            " Active chat · Ctrl+C stops chat · F2 return"
         } else if tab == Tab::GitHub {
             if w < 64 {
                 " ↑↓ Move  ⌫ Up  ? Help  Esc Chat"
@@ -602,7 +653,7 @@ impl Browser {
         let rest = Rect::new(body.x, body.y + offset, body.width, body.height - offset);
         if ids.is_empty() {
             let info = match tab {
-                Tab::Page => "Press I to import a Markdown list from chat, or G to generate locally.\n\nTry: Build a packing checklist for a weekend in Kyoto.\n\nThe optional local model can combine notes, checkboxes and percentage bars. E revises the result.",
+                Tab::Page => "L opens project pages. I imports a completed reply. G generates locally.\n\nTry: Build a packing checklist for a weekend in Kyoto.\n\nThe optional local model can combine notes, checkboxes and percentage bars. E revises the result.",
                 Tab::Sessions => "No session records. R refreshes the snapshot.\nEsc returns to chat.",
                 Tab::Docs => "D opens https://docs.opencoven.ai/docs\nEnter opens https://ratatui.rs/\nO opens an approved public document, e.g. https://docs.rs/ratatui/\n\nText and links only. Documents stay out of prompts.",
                 _ => "No matching checks. Press A to show all."

@@ -488,7 +488,10 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
-            browser: super::browser::Browser::for_home(coven_home.as_deref()),
+            browser: super::browser::Browser::for_home(
+                coven_home.as_deref(),
+                project_root.as_deref(),
+            ),
             workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
@@ -865,7 +868,10 @@ impl App {
         self.last_bottom = 0;
         self.workspace = Default::default();
         self.browser.save_positions();
-        self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -890,7 +896,10 @@ impl App {
     pub(super) fn start_new_conversation(&mut self) {
         self.workspace = Default::default();
         self.browser.save_positions();
-        self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -1419,7 +1428,10 @@ impl App {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.workspace = Default::default();
                     self.browser.save_positions();
-                    self.browser = super::browser::Browser::for_home(self.coven_home.as_deref());
+                    self.browser = super::browser::Browser::for_home(
+                        self.coven_home.as_deref(),
+                        self.project_root.as_deref(),
+                    );
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }

@@ -3,6 +3,7 @@
 //! reviewed excerpt. Document text is never interpreted as a command.
 mod github;
 mod library;
+mod pages;
 mod render;
 mod sample;
 mod selection;
@@ -53,14 +54,19 @@ impl Tab {
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Location {
+    page: Option<uuid::Uuid>,
     sample: bool,
     tab: Tab,
     index: usize,
     filter: Option<bool>,
     os: Option<&'static str>,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Document {
+    id: uuid::Uuid,
+    index: usize,
+    scroll: u16,
     page: Page,
     checked: Vec<bool>,
     imported: bool,
@@ -69,6 +75,9 @@ struct Document {
 impl Document {
     fn new(page: Page) -> Self {
         Self {
+            id: uuid::Uuid::new_v4(),
+            index: 0,
+            scroll: 0,
             checked: vec![false; page.rows.len()],
             imported: false,
             source: None,
@@ -97,6 +106,8 @@ impl Default for State {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    Rename,
+    Forget,
     Decision,
     Ask,
     Address,
@@ -111,6 +122,8 @@ enum Mode {
 impl Mode {
     fn label(self) -> &'static str {
         match self {
+            Self::Rename => "New title",
+            Self::Forget => "Type forget",
             Self::Decision => "Proposal ID",
             Self::Ask => "Filter",
             Self::Address => "Open",
@@ -129,6 +142,7 @@ enum Hit {
     Key(K),
     Row(usize),
     Entry(usize),
+    Page(usize),
     Saved(usize),
 }
 type Reply = Result<Page, &'static str>;
@@ -140,6 +154,8 @@ pub(super) struct Browser {
     state: State,
     back: Vec<Location>,
     forward: Vec<Location>,
+    shelf: pages::Shelf,
+    editing: bool,
     undo: Vec<State>,
     marks: Vec<Location>,
     mode: Option<Mode>,
@@ -205,6 +221,10 @@ impl Browser {
         }
     }
     fn visit(&mut self, pos: Location) {
+        self.shelf.cursor = None;
+        if self.state.pos.tab == Tab::Page && pos.tab != Tab::Page {
+            self.flush_pages();
+        }
         self.focus_detail = false;
         self.hunk = 0;
         self.scroll = 0;
@@ -239,9 +259,24 @@ impl Browser {
             pos.index = 0;
         }
         pos.tab = tab;
-        self.visit(pos)
+        pos.page = None;
+        if tab == Tab::Page {
+            if let Some(doc) = &self.state.generated {
+                pos.page = Some(doc.id);
+                pos.index = doc.index;
+                let scroll = doc.scroll;
+                self.visit(pos);
+                self.scroll = scroll;
+                return;
+            }
+        }
+        self.visit(pos);
+        if tab == Tab::Page && !self.shelf.docs.is_empty() {
+            self.shelf.cursor = Some(0);
+        }
     }
     fn history(&mut self, forward: bool) {
+        self.stash();
         let (from, to) = if forward {
             (&mut self.forward, &mut self.back)
         } else {
@@ -249,6 +284,15 @@ impl Browser {
         };
         if let Some(next) = from.pop() {
             remember(to, self.state.pos);
+            self.focus_detail = false;
+            self.hunk = 0;
+            self.scroll = 0;
+            if let Some(id) = next.page {
+                self.state.generated = self.shelf.docs.iter().find(|d| d.id == id).cloned();
+                if let Some(d) = &self.state.generated {
+                    self.scroll = d.scroll;
+                }
+            }
             self.state.pos = next;
             self.clamp();
             self.refresh = self.tab() == Tab::Sessions;
@@ -259,7 +303,11 @@ impl Browser {
     }
     fn undo(&mut self) {
         if let Some(old) = self.undo.pop() {
+            self.stash();
             self.state = old;
+            self.scroll = self.state.generated.as_ref().map_or(0, |d| d.scroll);
+            self.focus_detail = false;
+            self.hunk = 0;
             self.clamp();
             self.refresh = self.tab() == Tab::Sessions;
             self.notice = "Undone".into();
@@ -325,13 +373,9 @@ impl Browser {
         };
         match coven_workspace::page::from_reply(reply) {
             Ok(page) => {
-                self.checkpoint();
                 let mut doc = Document::new(page);
                 doc.imported = true;
-                self.state.generated = Some(doc);
-                self.go(Tab::Page);
-                self.state.pos.index = 0;
-                self.notice = "Unverified chat list · local checkboxes only".into();
+                self.accept(doc, false, "Chat snapshot · unverified · P save");
             }
             Err(e) => self.notice = e.into(),
         }
@@ -360,16 +404,17 @@ impl Browser {
         };
         self.job = None;
         let source = self.pending_source.take();
+        let edit = std::mem::take(&mut self.editing);
         match answer {
             Ok(page) => {
-                self.checkpoint();
-                self.state.generated = Some(Document {
-                    source,
-                    ..Document::new(page)
-                });
-                self.go(Tab::Page);
-                self.state.pos.index = 0;
-                self.notice = "Generated locally · E revise · U undo".into();
+                self.accept(
+                    Document {
+                        source,
+                        ..Document::new(page)
+                    },
+                    edit,
+                    "Generated locally · E revise · U undo",
+                );
             }
             Err(e) => self.notice = e.into(),
         }
@@ -384,6 +429,7 @@ impl Browser {
             || self.job.take().is_some()
         {
             self.input.clear();
+            self.editing = false;
             self.pending_source = None;
             self.project_view.restore = None;
             self.scroll = 0;
@@ -401,6 +447,8 @@ impl Browser {
         self.mode = Some(mode);
         self.input.clear();
         self.notice = match mode {
+            Mode::Rename => "Enter a title · 72 characters max",
+            Mode::Forget => "Remove this page and saved copy · type forget · Esc cancel",
             Mode::Decision => "Read an independent Ward proposal for this familiar",
             Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
             Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
@@ -416,6 +464,8 @@ impl Browser {
     }
     fn submit(&mut self, mode: Mode, line: &str) {
         match mode {
+            Mode::Rename => self.rename_page(line),
+            Mode::Forget => self.forget_page(line),
             Mode::Project => self.project_input(line),
             Mode::Filter => self.filter_files(line),
             Mode::Line => {
@@ -466,9 +516,7 @@ impl Browser {
                     };
                     match coven_workspace::page::generate(line, previous) {
                         Ok(rx) => {
-                            if mode == Mode::Edit {
-                                self.pending_source = self.source().cloned();
-                            }
+                            self.editing = mode == Mode::Edit;
                             self.job = Some(rx);
                         }
                         Err(e) => self.notice = e.into(),
@@ -542,6 +590,7 @@ impl Browser {
             self.visit(Location {
                 tab,
                 sample: true,
+                page: None,
                 filter,
                 os,
                 index: 0,
@@ -635,6 +684,7 @@ impl Browser {
         );
     }
     pub(super) fn event(&mut self, event: Event) {
+        self.capture_cursor();
         let key = match event {
             Event::Key(k) if k.kind == KeyEventKind::Press => k.code,
             Event::Paste(text) if self.mode.is_some() => {
@@ -658,6 +708,10 @@ impl Browser {
                             if !self.busy() {
                                 self.open_entry(i);
                             }
+                            return;
+                        }
+                        Hit::Page(i) => {
+                            self.open_index(i);
                             return;
                         }
                         Hit::Saved(i) => {
@@ -741,6 +795,9 @@ impl Browser {
             }
             return;
         }
+        if self.page_key(key) {
+            return;
+        }
         if self.tab() == Tab::Page && self.source().is_some() {
             match key {
                 K::Char('s') => {
@@ -785,8 +842,10 @@ impl Browser {
             self.scroll = self.scroll.saturating_sub(2);
             return;
         }
-        self.scroll = 0;
-        self.hunk = 0;
+        if !matches!(key, K::Char('e' | 'g' | 'i' | '+' | 'q') | K::Esc | K::F(2)) {
+            self.scroll = 0;
+            self.hunk = 0;
+        }
         if self.live_tab() && self.live_key(key) {
             return;
         }

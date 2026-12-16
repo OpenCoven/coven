@@ -48,7 +48,7 @@ impl Browser {
             line(
                 f,
                 choices,
-                format!("  {} · local model input", purpose.label()),
+                format!("  {} · captured snapshot", purpose.label()),
                 ink(ACCENT),
             );
         } else {
@@ -77,7 +77,14 @@ impl Browser {
         if read_only {
             self.buttons(f, prompt, &[('s', "S Return to source")], Some('s'));
         } else {
-            self.buttons(f, prompt, &[('y', "Y Send to local model")], Some('y'));
+            let buttons: &[(char, &str)] = if !cfg!(feature = "local-layout") {
+                &[('c', "C Offline plan")]
+            } else if pane.width < 43 {
+                &[('c', "C Plan"), ('y', "Y Send locally")]
+            } else {
+                &[('c', "C Offline plan"), ('y', "Y Send to local model")]
+            };
+            self.buttons(f, prompt, buttons, Some('c'));
         }
         let hint = if self.notice.is_empty() {
             " ↑↓ Read · Esc Back"

@@ -14,8 +14,12 @@ pub(super) struct View {
 }
 
 impl Browser {
-    pub(in crate::tui::chat) fn for_home(home: Option<&std::path::Path>) -> Self {
+    pub(in crate::tui::chat) fn for_home(
+        home: Option<&std::path::Path>,
+        root: Option<&std::path::Path>,
+    ) -> Self {
         Self {
+            shelf: pages::Shelf::load(home, root),
             panel: session::Panel {
                 home: home.map(std::path::Path::to_owned),
                 ..Default::default()
@@ -39,6 +43,8 @@ impl Browser {
         }
     }
     pub(in crate::tui::chat) fn save_positions(&mut self) {
+        self.capture_cursor();
+        self.flush_pages();
         self.record_position();
         if self.project_view.library.flush().is_err() {
             self.notice = "Could not save local reading history".into();

@@ -1,11 +1,13 @@
 use super::*;
 use coven_workspace::page::{Excerpt, Purpose};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Source {
-    pub excerpt: Arc<Excerpt>,
+    pub excerpt: Excerpt,
     pub purpose: Purpose,
+    pub offline: bool,
 }
 
 impl Browser {
@@ -21,7 +23,8 @@ impl Browser {
         match Excerpt::capture(&self.github, self.anchor) {
             Ok(excerpt) => {
                 self.review = Some(Source {
-                    excerpt: Arc::new(excerpt),
+                    excerpt,
+                    offline: false,
                     purpose: if self.github.directory() {
                         Purpose::Overview
                     } else {
@@ -55,6 +58,21 @@ impl Browser {
             K::Char('1') => review.purpose = Purpose::Overview,
             K::Char('2') => review.purpose = Purpose::Checklist,
             K::Char('3') => review.purpose = Purpose::Explain,
+            K::Char('c') => {
+                let mut source = self.review.take().unwrap();
+                source.offline = true;
+                source.purpose = Purpose::Checklist;
+                let page = source.excerpt.reading_plan();
+                self.anchor = None;
+                self.accept(
+                    Document {
+                        source: Some(source),
+                        ..Document::new(page)
+                    },
+                    false,
+                    "Local reading plan · no model · P save",
+                );
+            }
             K::Char('y') => {
                 #[cfg(feature = "local-layout")]
                 match coven_workspace::page::generate_from(&review.excerpt, review.purpose) {
