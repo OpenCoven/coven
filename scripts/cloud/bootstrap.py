@@ -1,5 +1,6 @@
 """Provision repository-pinned contributor tools, then prove local capabilities."""
 import argparse
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -10,7 +11,7 @@ import tempfile
 from config import PreflightError, preflight
 from provision import ProvisionError, check_checksum, extract_node
 from readiness import verify as verify_readiness
-from runtime import execution_environment, run_command
+from runtime import RUNTIME_HOME_DIAGNOSTIC, execution_environment, run_command
 
 
 class StageFailure(Exception):
@@ -51,9 +52,11 @@ def prepare(repo, cache, *, run=run_command, verify=verify_readiness):
         if platform.system() != "Linux" or platform.machine() not in architectures:
             raise ProvisionError("managed bootstrap requires Linux x86_64 or aarch64")
         rust_arch, node_arch = architectures[platform.machine()]
-        with tempfile.TemporaryDirectory(prefix="cv-", dir="/tmp") as home, \
-                tempfile.TemporaryDirectory(prefix="setup-", dir=cache) as staging:
-            staging = Path(staging)
+        with ExitStack() as storage:
+            stage = "runtime_home"
+            home = storage.enter_context(tempfile.TemporaryDirectory(prefix="cv-", dir="/tmp"))
+            stage = "cache"
+            staging = Path(storage.enter_context(tempfile.TemporaryDirectory(prefix="setup-", dir=cache)))
             node_bin = cache / "node" / pins["node"] / "bin"
             env = execution_environment(cache, Path(home), node_bin=node_bin)
 
@@ -144,6 +147,8 @@ def prepare(repo, cache, *, run=run_command, verify=verify_readiness):
     except (StageFailure, OSError, ProvisionError, PreflightError) as error:
         diagnostic = str(error) if isinstance(error, (ProvisionError, PreflightError)) else (
             "required setup command failed or storage is unavailable; inspect the stage and exit code")
+        if stage == "runtime_home":
+            diagnostic = RUNTIME_HOME_DIAGNOSTIC
         report.update(development_ready=False, operational_ready=False, blocked_stage=stage, diagnostic=diagnostic)
     finally:
         if lock is not None:
