@@ -119,7 +119,7 @@ impl InheritedDescriptorSweep {
         }
         #[cfg(target_os = "macos")]
         {
-            unsafe { self.mark_listed() }
+            unsafe { self.visit_listed(3, |sweep, fd| sweep.mark(fd)) }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -127,10 +127,19 @@ impl InheritedDescriptorSweep {
         }
     }
 
-    /// Loads the descriptors from `proc_pidinfo`, failing when the listing
-    /// failed or may have been truncated.
+    /// Visit actual inherited descriptors, including those above the current
+    /// soft limit. A partial listing or failed operation aborts the sweep.
+    ///
+    /// # Safety
+    /// Run only in the single-threaded child after fork. Prepare the buffer
+    /// before forking. The visitor must be async-signal-safe and must not
+    /// open descriptors or disturb any other entry in the listing.
     #[cfg(target_os = "macos")]
-    unsafe fn load_listed(&mut self) -> io::Result<usize> {
+    pub(crate) unsafe fn visit_listed(
+        &mut self,
+        first: libc::c_int,
+        mut visit: impl FnMut(&Self, libc::c_int) -> io::Result<()>,
+    ) -> io::Result<()> {
         let entry = std::mem::size_of::<libc::proc_fdinfo>();
         let capacity = (self.listed.capacity() * entry).min(libc::c_int::MAX as usize);
         let written = unsafe {
@@ -151,36 +160,11 @@ impl InheritedDescriptorSweep {
         if !(written as usize).is_multiple_of(entry) {
             return Err(io::Error::from_raw_os_error(libc::EIO));
         }
-        Ok(written as usize / entry)
-    }
-
-    /// The guardian never execs, so marking descriptors close-on-exec does
-    /// not suffice. List after remapping, in the single-threaded child. A
-    /// partial listing or failed close must abort before containment is acked.
-    ///
-    /// # Safety
-    /// Only call after fork in the guardian, with its protocol descriptors
-    /// already remapped below `first`. The buffer must be prepared before fork.
-    #[cfg(target_os = "macos")]
-    pub(crate) unsafe fn close_from(&mut self, first: libc::c_int) -> io::Result<()> {
-        let count = unsafe { self.load_listed() }?;
-        for index in 0..count {
-            // SAFETY: load_listed verified complete entries within capacity.
+        for index in 0..written as usize / entry {
+            // SAFETY: the kernel returned complete entries within capacity.
             let fd = unsafe { (*self.listed.as_ptr().add(index)).proc_fd };
-            if fd >= first && unsafe { libc::close(fd) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    unsafe fn mark_listed(&mut self) -> io::Result<()> {
-        let count = unsafe { self.load_listed() }?;
-        for index in 0..count {
-            let fd = unsafe { (*self.listed.as_ptr().add(index)).proc_fd };
-            if fd >= 3 {
-                unsafe { self.mark(fd) }?;
+            if fd >= first {
+                visit(self, fd)?;
             }
         }
         Ok(())

@@ -2431,7 +2431,16 @@ unsafe fn guardian_remap_and_close_unrelated_fds(
     }
     #[cfg(target_os = "macos")]
     unsafe {
-        inherited.close_from(first_unrelated_fd).ok()?;
+        // The guardian never execs. Close each handle after remapping
+        // the protocol channels and abort on any incomplete sweep.
+        inherited
+            .visit_listed(first_unrelated_fd, |_, fd| {
+                if libc::close(fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .ok()?;
     }
     #[cfg(not(any(
         target_os = "macos",
