@@ -63,6 +63,11 @@ const COLUMNS: &str = "id, caller_familiar_id, callee_familiar_id, request, stat
 /// Records imported in one transaction: at most about 2 MB of results.
 const IMPORT_BATCH: usize = 100;
 
+// A writer that cannot finish importing the older file must still commit.
+// Keep its row after all import batches, even across a restart. Sequence
+// numbers are private to this table. Call IDs and artifacts never change.
+const DEFERRED: i64 = 1 << 62;
+
 /// How a call ended. Applies only to a call that is still `running`.
 pub(super) struct Closing<'a> {
     pub status: CovenCallStatus,
@@ -85,15 +90,32 @@ pub(super) fn record(coven_home: &Path, conn: &Connection, call: &CovenCallRecor
     // Records someone else left in the file are older than this one and keep
     // their place before it. A file that cannot be taken in does not stop the
     // call from being recorded.
+    let mut defer = false;
     let taken_in = written_by_someone_else(coven_home, conn).and_then(|foreign| {
         if foreign {
-            let _writing = lock_ledger(coven_home)?;
-            import(coven_home, conn)?;
+            let _writing = lock_ledger(coven_home).inspect_err(|_| defer = true)?;
+            import(coven_home, conn, &mut defer)?;
         }
         Ok(())
     });
     let transaction = begin(conn)?;
-    insert(&transaction, call)?;
+    if defer {
+        let last: i64 = transaction.query_row(
+            "SELECT coalesce(max(seq), ?1) FROM coven_calls WHERE seq >= ?1",
+            [DEFERRED],
+            |row| row.get(0),
+        )?;
+        insert_at(
+            &transaction,
+            call,
+            Some(
+                last.checked_add(1)
+                    .context("Coven Calls sequence exhausted")?,
+            ),
+        )?;
+    } else {
+        insert_at(&transaction, call, None)?;
+    }
     bump_revision(&transaction)?;
     transaction
         .commit()
@@ -181,6 +203,7 @@ pub(super) fn read(
     conn: Option<&Connection>,
     filter: CallFilter<'_>,
 ) -> Result<Vec<CovenCallRecord>> {
+    let mut deferred = 0;
     let mut calls = match conn {
         Some(conn) if table_exists(conn)? => {
             // One snapshot, so the rows and what the copy is said to hold
@@ -189,10 +212,17 @@ pub(super) fn read(
             if !written_by_someone_else(coven_home, &snapshot)? {
                 return select(&snapshot, filter);
             }
+            deferred = snapshot.query_row(
+                "SELECT count(*) FROM coven_calls WHERE seq >= ?1",
+                [DEFERRED],
+                |row| row.get::<_, i64>(0),
+            )?;
             select(&snapshot, CallFilter::default())?
         }
         _ => Vec::new(),
     };
+    let deferred = usize::try_from(deferred)?;
+    let first_deferred = calls.len() - deferred;
     let mut places: HashMap<String, usize> = calls
         .iter()
         .enumerate()
@@ -214,6 +244,8 @@ pub(super) fn read(
             Some(_) => {}
         }
     }
+    // Newly discovered file rows precede the calls recorded while it was locked.
+    calls[first_deferred..].rotate_left(deferred);
     calls.retain(|call| filter.matches(call));
     Ok(calls)
 }
@@ -288,7 +320,7 @@ pub(super) fn refresh_copy(coven_home: &Path, conn: &Connection) -> Result<()> {
         // Another writer may have copied this change along with its own. And
         // one that gave up waiting for the lock relies on this one to look
         // again after writing.
-        if is_current(&path, &import(coven_home, conn)?)? {
+        if is_current(&path, &import(coven_home, conn, &mut false)?)? {
             return Ok(());
         }
         let snapshot = conn.unchecked_transaction()?;
@@ -296,11 +328,15 @@ pub(super) fn refresh_copy(coven_home: &Path, conn: &Connection) -> Result<()> {
         let calls = select(&snapshot, CallFilter::default())?;
         drop(snapshot);
         save_file(&path, &CovenCallsFile { version: 1, calls })?;
-        conn.execute(
-            "UPDATE coven_calls_copy SET copied_revision = ?1, copied_file = ?2",
-            params![revision, file_identity(&path)?],
-        )
-        .context("failed to note which Coven Calls were copied")?;
+        let transaction = begin(conn)?;
+        finish_deferred(&transaction)?;
+        transaction
+            .execute(
+                "UPDATE coven_calls_copy SET copied_revision = ?1, copied_file = ?2",
+                params![revision, file_identity(&path)?],
+            )
+            .context("failed to note which Coven Calls were copied")?;
+        transaction.commit()?;
     }
 }
 
@@ -333,7 +369,7 @@ fn warn_stale_copy(result: Result<()>) {
 /// everyone else from writing to the store. The file counts as taken in only
 /// with the last batch. Until then reads still add its records themselves,
 /// and an import that was cut short starts over without repeating a call.
-fn import(coven_home: &Path, conn: &Connection) -> Result<CopyState> {
+fn import(coven_home: &Path, conn: &Connection, incomplete: &mut bool) -> Result<CopyState> {
     let path = calls_path(coven_home);
     // Looked at before the file is read. A writer that does not take the lock
     // can replace it in between, and the next look then differs from this one.
@@ -343,6 +379,9 @@ fn import(coven_home: &Path, conn: &Connection) -> Result<CopyState> {
         return Ok(before);
     }
     let file = load_file(&path)?;
+    // Only a valid history reserves its place. A damaged file repaired
+    // later is a new input and follows calls already stored.
+    *incomplete = true;
     // Whether the file already says exactly what the table says.
     let mut same = true;
     for batch in file.calls.chunks(IMPORT_BATCH) {
@@ -355,6 +394,7 @@ fn import(coven_home: &Path, conn: &Connection) -> Result<CopyState> {
             .context("failed to commit imported Coven Calls")?;
     }
     let transaction = begin(conn)?;
+    finish_deferred(&transaction)?;
     let stored: i64 = transaction
         .query_row("SELECT count(*) FROM coven_calls", [], |row| row.get(0))
         .context("failed to count Coven Calls")?;
@@ -374,6 +414,7 @@ fn import(coven_home: &Path, conn: &Connection) -> Result<CopyState> {
     transaction
         .commit()
         .context("failed to note the imported Coven Calls file")?;
+    *incomplete = false;
     Ok(state)
 }
 
@@ -474,10 +515,31 @@ fn bump_revision(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn last_imported(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT coalesce(max(seq), 0) FROM coven_calls WHERE seq < ?1")?
+        .query_row([DEFERRED], |row| row.get(0))?)
+}
+
+// Under the write transaction, move the deferred suffix behind the final
+// imported row before marking the copy current. A rollback keeps the suffix.
+fn finish_deferred(conn: &Connection) -> Result<()> {
+    let last = last_imported(conn)?;
+    conn.execute(
+        "UPDATE coven_calls SET seq = (seq - ?1) + ?2 WHERE seq >= ?1",
+        params![DEFERRED, last],
+    )?;
+    Ok(())
+}
+
 fn insert(conn: &Connection, call: &CovenCallRecord) -> Result<()> {
+    insert_at(conn, call, Some(last_imported(conn)? + 1))
+}
+
+fn insert_at(conn: &Connection, call: &CovenCallRecord, seq: Option<i64>) -> Result<()> {
     conn.prepare_cached(&format!(
-        "INSERT INTO coven_calls ({COLUMNS})
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        "INSERT INTO coven_calls ({COLUMNS}, seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
     ))?
     .execute(params![
         call.id,
@@ -491,6 +553,7 @@ fn insert(conn: &Connection, call: &CovenCallRecord) -> Result<()> {
         call.parent_session_id,
         call.artifact,
         call.artifact_truncated,
+        seq,
     ])
     .context("failed to store a Coven Call")?;
     Ok(())

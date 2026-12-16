@@ -415,3 +415,30 @@ fn an_unrelated_exit_is_one_indexed_lookup_and_never_opens_the_file() {
         "{plan}"
     );
 }
+
+#[test]
+fn a_record_made_during_an_interrupted_import_follows_the_entire_history() {
+    let home = home();
+    let mut expected: Vec<_> = (0..=IMPORT_BATCH)
+        .map(|n| call(&format!("old-{n}"), "completed", None))
+        .collect();
+    older_coven_writes(home.path(), |calls| calls.clone_from(&expected));
+    let conn = store(home.path());
+    // Force the same fallback as a copy lock timeout, without sleeping.
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER stop_import BEFORE INSERT ON coven_calls WHEN NEW.id = 'old-{IMPORT_BATCH}'
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;"
+    ))
+    .unwrap();
+    for id in ["new-a", "new-b"] {
+        let new = call(id, "completed", None);
+        record(home.path(), &conn, &new).unwrap();
+        expected.push(new);
+    }
+    assert_eq!(ids(&load_calls(home.path()).unwrap()), ids(&expected));
+    conn.execute_batch("DROP TRIGGER stop_import").unwrap();
+    drop(conn);
+    start(home.path());
+    assert_eq!(ids(&rows(home.path())), ids(&expected));
+    assert_eq!(copy(home.path()), expected);
+}
