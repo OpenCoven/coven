@@ -803,3 +803,5 @@ mod connection_probe_tests {
         assert!(relay_connection_for_doctor(missing.path()).is_none());
     }
 }
+#[cfg(test)]
+mod test_io;

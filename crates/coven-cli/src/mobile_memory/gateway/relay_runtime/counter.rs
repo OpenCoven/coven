@@ -82,6 +82,8 @@ struct CounterWorker {
 pub(super) struct Workers {
     workers: BTreeMap<Key, CounterWorker>,
     retries: BTreeMap<Key, Retry>,
+    snapshots: BTreeMap<Uuid, Cache<Option<v2::Snapshot>>>,
+    load_retries: BTreeMap<Uuid, Retry>,
 }
 pub(super) struct Tick<'a> {
     pub state: &'a Arc<MobileGatewayState>,
@@ -89,8 +91,10 @@ pub(super) struct Tick<'a> {
     pub endpoints: &'a [Arc<websocket::RelayEndpoint>],
     pub budget: &'a Arc<budget::ListenerBudget>,
     pub ids: &'a [Uuid],
+    pub records: &'a [super::super::super::registry::DeviceAuthorizationRecord],
     pub legacy: &'a BTreeMap<Uuid, Worker>,
     pub stop: &'a Stop,
+    pub now: Instant,
 }
 impl Workers {
     pub(super) fn pairing_count(&self) -> usize {
@@ -108,7 +112,21 @@ impl Workers {
             entry.worker.control.cancel();
         }
     }
-    pub(super) fn reap(&mut self) {
+    pub(super) fn has_finished(&self) -> bool {
+        self.workers.values().any(|entry| {
+            entry
+                .worker
+                .thread
+                .as_ref()
+                .is_none_or(|thread| thread.is_finished())
+        })
+    }
+
+    pub(super) fn reap(
+        &mut self,
+        now: Instant,
+        records: &[super::super::super::registry::DeviceAuthorizationRecord],
+    ) {
         let finished: Vec<_> = self
             .workers
             .iter()
@@ -124,23 +142,40 @@ impl Workers {
         for key in finished {
             let entry = self.workers.remove(&key).expect("worker exists");
             let authenticated = entry.worker.authenticated.load(Ordering::Acquire);
+            let recovered = authenticated
+                && !entry.worker.control.cancelled()
+                && self
+                    .snapshots
+                    .get(&key.id)
+                    .and_then(|cache| cache.value.as_ref())
+                    .and_then(Option::as_ref)
+                    .is_some_and(|snapshot| {
+                        snapshot.generation == key.generation
+                            && snapshot.material.pairing.noise_key == entry.worker.pairing.noise_key
+                            && snapshot.material.pairing.host_key == entry.worker.pairing.host_key
+                    })
+                && records
+                    .iter()
+                    .find(|record| record.device.id == key.id)
+                    .is_some_and(|record| {
+                        authority::check_record(
+                            record,
+                            &entry.worker.pairing,
+                            false,
+                            UtcTime::now(),
+                        )
+                        .is_ok()
+                    });
             drop(entry);
-            let retry = self.retries.entry(key).or_insert(Retry {
-                count: 0,
-                after: Instant::now(),
-            });
-            retry.count = if authenticated {
-                0
-            } else {
-                retry.count.saturating_add(1)
-            };
-            let backoff =
-                Duration::from_secs((1_u64 << retry.count.min(5)).min(30)) + retry_jitter();
-            retry.after = Instant::now() + backoff;
+            Retry::failed(&mut self.retries, key, recovered, now);
+            if recovered && self.load_retries.contains_key(&key.id) {
+                Retry::failed(&mut self.load_retries, key.id, true, now);
+            }
             trace!(
                 key.counter,
-                "reaped authenticated={authenticated} retry={} backoff={backoff:?}",
-                retry.count
+                "reaped authenticated={authenticated} recovered={recovered} retry={} backoff={:?}",
+                self.retries[&key].count,
+                self.retries[&key].after.saturating_duration_since(now)
             );
         }
     }
@@ -151,10 +186,26 @@ impl Workers {
             endpoints,
             budget,
             ids,
+            records,
             legacy,
             stop,
+            now,
         } = tick;
-        self.reap();
+        let finished_ids: std::collections::BTreeSet<_> = self
+            .workers
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .worker
+                    .thread
+                    .as_ref()
+                    .is_none_or(|thread| thread.is_finished())
+            })
+            .map(|(key, _)| key.id)
+            .collect();
+        self.snapshots
+            .retain(|id, _| ids.contains(id) && !legacy.contains_key(id));
+        self.load_retries.retain(|id, _| ids.contains(id));
         let mut snapshots = BTreeMap::new();
         for id in ids {
             if legacy.contains_key(id) {
@@ -168,16 +219,53 @@ impl Workers {
             {
                 continue;
             }
-            if let Ok(Some(snapshot)) = v2::load(
+            let cached = self.snapshots.entry(*id).or_default();
+            cached.refresh(
                 &state.coven_home,
-                &state.registry,
-                signer.verifying_key(),
-                *id,
-                Transport::Relay,
-            ) {
-                snapshots.insert(*id, snapshot);
+                &cache::channel_files(*id),
+                finished_ids.contains(id),
+                now,
+                || {
+                    v2::load(
+                        &state.coven_home,
+                        &state.registry,
+                        signer.verifying_key(),
+                        *id,
+                        Transport::Relay,
+                    )
+                },
+            );
+            let current = cached
+                .value
+                .as_ref()
+                .and_then(Option::as_ref)
+                .filter(|snapshot| {
+                    records
+                        .iter()
+                        .find(|record| record.device.id == *id)
+                        .is_some_and(|record| {
+                            authority::check_record(
+                                record,
+                                &snapshot.material.pairing,
+                                false,
+                                UtcTime::now(),
+                            )
+                            .is_ok()
+                        })
+                });
+            if let Some(snapshot) = current {
+                snapshots.insert(*id, snapshot.clone());
+            } else if self
+                .load_retries
+                .get(id)
+                .is_none_or(|retry| retry.after <= now)
+            {
+                Retry::failed(&mut self.load_retries, *id, false, now);
             }
         }
+        // Recovery is assessed after fresh scheduling observations, never from
+        // an earlier authentication alone or before observing a policy change.
+        self.reap(now, records);
         // Stale generations and policy changes close both pending and live peers.
         for (key, entry) in &self.workers {
             if snapshots
@@ -188,15 +276,16 @@ impl Workers {
             }
         }
         self.retries.retain(|key, _| {
-            snapshots.get(&key.id).is_some_and(|snapshot| {
-                let floor = snapshot.state(Transport::Relay).floor;
-                key.generation == snapshot.generation
-                    && key.counter >= floor
-                    && floor
-                        .checked_add(routing::WINDOW)
-                        .is_some_and(|end| key.counter < end)
-                    && key.endpoint < endpoints.len()
-            })
+            ids.contains(&key.id)
+                && snapshots.get(&key.id).is_none_or(|snapshot| {
+                    let floor = snapshot.state(Transport::Relay).floor;
+                    key.generation == snapshot.generation
+                        && key.counter >= floor
+                        && floor
+                            .checked_add(routing::WINDOW)
+                            .is_some_and(|end| key.counter < end)
+                        && key.endpoint < endpoints.len()
+                })
         });
         for (id, snapshot) in snapshots {
             let floor = snapshot.state(Transport::Relay).floor;
@@ -249,6 +338,13 @@ impl Workers {
             }) {
                 continue;
             }
+            if self
+                .load_retries
+                .get(&id)
+                .is_some_and(|retry| retry.after > now)
+            {
+                continue;
+            }
             for (endpoint, target) in endpoints.iter().enumerate() {
                 for counter in floor..end {
                     if stop.requested.load(Ordering::Acquire) {
@@ -264,7 +360,7 @@ impl Workers {
                         || self
                             .retries
                             .get(&key)
-                            .is_some_and(|retry| retry.after > Instant::now())
+                            .is_some_and(|retry| retry.after > now)
                     {
                         continue;
                     }
@@ -328,15 +424,7 @@ impl Workers {
                                 },
                             );
                         }
-                        Err(_) => {
-                            self.retries.insert(
-                                key,
-                                Retry {
-                                    count: 1,
-                                    after: Instant::now() + Duration::from_secs(30),
-                                },
-                            );
-                        }
+                        Err(_) => Retry::failed(&mut self.retries, key, false, now),
                     }
                 }
             }
@@ -503,6 +591,8 @@ mod tests {
             endpoints: &endpoints,
             budget: &budget,
             ids: &[id],
+            records: &state.registry.authorization_snapshot().unwrap(),
+            now: Instant::now(),
             legacy: &legacy,
             stop: &stop,
         });
@@ -531,6 +621,8 @@ mod tests {
             endpoints: &endpoints,
             budget: &budget,
             ids: &[id],
+            records: &state.registry.authorization_snapshot().unwrap(),
+            now: Instant::now(),
             legacy: &legacy,
             stop: &stop,
         });
@@ -567,6 +659,8 @@ mod tests {
             endpoints: &endpoints,
             budget: &budget,
             ids: &[id],
+            records: &state.registry.authorization_snapshot().unwrap(),
+            now: Instant::now(),
             legacy: &legacy,
             stop: &stop,
         });
@@ -599,6 +693,8 @@ mod tests {
             endpoints: &endpoints,
             budget: &budget,
             ids: &[id],
+            records: &state.registry.authorization_snapshot().unwrap(),
+            now: Instant::now(),
             legacy: &legacy,
             stop: &stop,
         });
@@ -656,6 +752,8 @@ mod tests {
                 endpoints: &self.endpoints,
                 budget: &self.budget,
                 ids: &[self.id],
+                records: &self.state.registry.authorization_snapshot().unwrap(),
+                now: Instant::now(),
                 legacy: &legacy,
                 stop: &stop,
             });
@@ -771,3 +869,6 @@ mod tests {
         assert_eq!(consumption.load(Ordering::Acquire), CLOSED);
     }
 }
+
+#[cfg(test)]
+mod cache_tests;
