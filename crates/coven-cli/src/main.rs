@@ -59,6 +59,7 @@ mod executor_node;
 mod familiar_cli;
 mod familiar_create;
 mod familiar_identity;
+mod familiar_mcp;
 mod familiar_orders;
 mod reply_attribution_routes;
 mod request_adoption;
@@ -431,6 +432,10 @@ struct RunFamiliars {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand, Debug)]
 enum Command {
+    #[command(
+        about = "Expose existing familiar chat through a bounded owner-local stdio MCP server"
+    )]
+    Mcp,
     #[command(about = "Open the interactive Coven UI (requires coven-code)")]
     Chat,
     #[command(about = "Open the interactive Coven UI")]
@@ -2366,6 +2371,10 @@ fn main() -> Result<()> {
     }
 
     let cli = Cli::parse().validate().unwrap_or_else(|error| error.exit());
+    // Offline handshake and discovery must never initialize the state lock.
+    if matches!(&cli.command, Some(Command::Mcp)) {
+        return familiar_mcp::run();
+    }
     if matches!(
         &cli.command,
         Some(Command::Doctor {
@@ -2552,6 +2561,7 @@ fn run_cli(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
+        Some(Command::Mcp) => familiar_mcp::run(),
         None | Some(Command::Chat) => run_shared_interactive_shell(false, None),
         Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),

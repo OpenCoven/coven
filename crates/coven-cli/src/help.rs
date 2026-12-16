@@ -103,6 +103,7 @@ const HELP_GROUPS: &[HelpGroupSpec] = &[
             HelpCommandSpec::new("auth", "/cli/engine-auth"),
             HelpCommandSpec::new("models", "/cli/engine-auth"),
             HelpCommandSpec::new("acp", "/cli/engine-auth"),
+            HelpCommandSpec::new("mcp", "/cli"),
             HelpCommandSpec::new("code", "/cli/engine-auth"),
         ],
     },

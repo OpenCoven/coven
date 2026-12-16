@@ -29,6 +29,7 @@ const PUBLIC_COMMANDS: &[&str] = &[
     "auth",
     "models",
     "acp",
+    "mcp",
     "code",
     "summon",
     "archive",
