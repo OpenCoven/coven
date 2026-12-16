@@ -269,15 +269,14 @@ fn one_device_on_two_covens_is_unlinkable_at_the_relay() {
         assert_bytes_exclude(&observed.raw, &markers);
     }
 
-    let lengths = first_frame_lengths(&all);
-    for (role, lengths) in &lengths {
-        assert_eq!(
-            lengths.len(),
-            1,
-            "the first {} frame has a pairing-dependent length: {lengths:?}",
-            String::from_utf8_lossy(role)
-        );
-    }
+    assert_eq!(
+        lengths,
+        BTreeMap::from([
+            (b"client".to_vec(), BTreeSet::from([48])),
+            (b"host".to_vec(), BTreeSet::from([48])),
+        ]),
+        "the first binary frame shape changed: {lengths:?}"
+    );
     let labels: BTreeSet<&str> = all
         .iter()
         .flat_map(|(_, observed)| &observed.connections)
