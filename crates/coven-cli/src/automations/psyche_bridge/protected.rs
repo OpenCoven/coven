@@ -705,12 +705,37 @@ pub(super) fn execute(raw: &Value, conn: &Connection) -> Result<Value> {
             "Invalid protected step command.",
         )
     })?;
+    let recoverable = raw["profile"] == RECOVERABLE_PROFILE;
+    let decision = recoverable
+        && matches!(
+            cmd,
+            Request::Approve { .. } | Request::Withdraw { .. } | Request::Expire { .. }
+        );
+    execute_request(cmd, conn, recoverable).map_err(|error| {
+        // A competing writer may already be committing the opposite decision.
+        // Never infer a winner or invite a second consent attempt.
+        if decision
+            && matches!(
+                error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            )
+        {
+            closure::ambiguous()
+        } else {
+            error
+        }
+    })
+}
+
+fn execute_request(cmd: Request, conn: &Connection, recoverable: bool) -> Result<Value> {
     let home = authority_keys::store_home(conn).ok_or_else(denied)?;
     authority_keys::ensure_role_keys(conn, &home, UtcTime::now())?;
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     ensure_schema(&tx)?;
     tx.execute_batch(DDL)?;
-    if raw["profile"] == RECOVERABLE_PROFILE {
+    if recoverable {
         tx.execute_batch(closure::DDL)?;
     }
     ensure!(
