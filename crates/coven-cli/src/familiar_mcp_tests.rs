@@ -219,6 +219,7 @@ impl Peer for FakePeer {
                 events: self.events_available,
                 event_cursor: Some("sequence".to_owned()),
                 structured_errors: true,
+                ..HealthCapabilities::default()
             },
         })
     }
