@@ -954,7 +954,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
 
         # The independent native audit owns its own native link prerequisites.
         # The pull-request and queue onboarding jobs each install their own.
-        expected_invocations = 10 + 3 + 1
+        expected_invocations = 10 + 3 + 2  # Unix stress and native launch qualification
         actual_invocations = (
             CI_TEXT.count("bash scripts/install-native-link-dependencies.sh")
             + RELEASE_TEXT.count("bash scripts/install-native-link-dependencies.sh")
@@ -1066,8 +1066,14 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertEqual(stress_text.count("timeout-minutes: 42"), 2)
         self.assertIn("--suite unix --iterations 10 --command-timeout-ms 180000", stress_text)
         self.assertIn("--suite windows --iterations 10 --command-timeout-ms 180000", stress_text)
-        self.assertEqual(stress_text.count("if: ${{ always() }}"), 2)
-        self.assertEqual(stress_text.count("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"), 2)
+        self.assertEqual(stress_text.count("if: ${{ always() }}"), 3)
+        self.assertEqual(stress_text.count("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"), 3)
+        lifecycle = stress_text.split("\n  launch-lifecycle:\n", 1)[1]
+        self.assertIn("os: [ubuntu-latest, macos-26, windows-latest]", lifecycle)
+        self.assertIn("set -euo pipefail", lifecycle)
+        self.assertIn("python3 -u scripts/qualify-launches.py | tee launch-lifecycle.log", lifecycle)
+        self.assertIn("if-no-files-found: error", lifecycle)
+        self.assertNotIn("continue-on-error:", lifecycle)
 
     def test_release_governance_check_runs_read_only_with_the_dedicated_credential(self) -> None:
         text = (CI_WORKFLOW.parent / 'release-governance.yml').read_text(encoding='utf-8')
