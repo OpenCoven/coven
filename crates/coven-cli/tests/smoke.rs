@@ -699,7 +699,20 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
     assert_eq!(reference["author"]["familiarId"], "nova");
     assert_eq!(reference["author"]["harness"], "claude");
 
-    // The daemon restarts. Nothing a client holds survives but the reference.
+    assert_eq!(
+        reference["author"]["bindingDigest"].as_str().map(str::len),
+        Some(64)
+    );
+    assert_eq!(minted["reply"]["eventId"], reply);
+    assert_eq!(reference["request"], minted["request"]);
+    let resolve = json!({ "reference": reference });
+    let before = {
+        let mut reader = DaemonClient::new(DaemonEndpoint::discover(&home)?);
+        reader.resolve_reply_attribution(&resolve)?
+    };
+    assert!(before.verified && before.can_continue, "{before:?}");
+
+    // Recreate the reader from the citation alone after the restart.
     assert_success(
         "attribution daemon restart",
         &run_coven(&coven, &home, &path, &["daemon", "restart"])?,
@@ -716,6 +729,7 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
         .iter()
         .any(|contract| contract == REPLY_ATTRIBUTION_CONTRACT));
     let shown = second_client.resolve_reply_attribution(&json!({ "reference": reference }))?;
+    assert_eq!(shown, before);
     assert!(shown.verified, "{shown:?}");
     assert_eq!(shown.label, PresentationLabel::DirectQuotation);
     assert_eq!(shown.speaker.as_deref(), Some("nova"));
@@ -806,6 +820,56 @@ fn reply_attribution_conformance_two_clients_across_a_real_daemon_restart() -> a
             .is_some_and(|text| text.contains("the tide turns at nine")),
         "{original}"
     );
+
+    assert_eq!(original["reply"], minted["reply"]);
+    for field in ["request", "author", "conversationId", "sessionId"] {
+        assert_eq!(original[field], reference[field], "{field}");
+    }
+
+    // Race two distinct turns against the live, streaming fixture. Both
+    // must reach this session once, regardless of lock acquisition order.
+    let barrier = std::sync::Barrier::new(2);
+    let prompts = ["first concurrent turn", "second concurrent turn"];
+    let send = |prompt: &str| {
+        barrier.wait();
+        json_request(
+            &home,
+            "POST",
+            "/api/v1/attribution/continue",
+            Some(&json!({"reference": reference, "prompt": prompt})),
+        )
+    };
+    let responses = std::thread::scope(|scope| {
+        let other = scope.spawn(|| send(prompts[1]));
+        [send(prompts[0]), other.join().expect("continuation worker")]
+    });
+    for response in responses {
+        let (status, turn) = response?;
+        assert_eq!(status, 202, "{turn}");
+        assert_eq!(turn["session"]["id"], second_session);
+        assert_eq!(turn["conversationId"], NATIVE);
+        assert_eq!(turn["author"], reference["author"]);
+    }
+    let (status, events) = json_request(
+        &home,
+        "GET",
+        &format!("/api/v1/events?sessionId={second_session}"),
+        None,
+    )?;
+    assert_eq!(status, 200);
+    let rows = events
+        .get("events")
+        .unwrap_or(&events)
+        .as_array()
+        .context("event list")?;
+    let mut inputs = Vec::new();
+    for row in rows.iter().filter(|row| row["kind"] == "input") {
+        let payload: Value =
+            serde_json::from_str(row["payload_json"].as_str().context("input payload")?)?;
+        inputs.push(payload["data"].as_str().context("input data")?.to_owned());
+    }
+    inputs.sort();
+    assert_eq!(inputs, prompts);
 
     assert_success(
         "attribution daemon stop",
