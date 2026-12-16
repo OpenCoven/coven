@@ -26,7 +26,67 @@ class GitFixture(unittest.TestCase):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True).strip()
 
     def run_tool(self, *args, env=None):
+        env = dict(os.environ if env is None else env, HOME=str(self.root))
         return subprocess.run(['python3', str(SCRIPT), *args], cwd=self.repo, capture_output=True, text=True, env=env)
+
+
+class EvidenceTests(GitFixture):
+    def setUp(self):
+        super().setUp()
+        self.store = self.root / '.local/share/opencoven/evidence/coven'
+
+    def test_private_location_and_symlink_refusal(self):
+        self.assertNotEqual(self.run_tool('evidence-path', '--issue', '0').returncode, 0)
+        path = self.store / '42'
+        for _ in range(2):
+            result = self.run_tool('evidence-path', '--issue', '42')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), str(path))
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        (self.store / '43').symlink_to(path)
+        self.assertNotEqual(self.run_tool('evidence-path', '--issue', '43').returncode, 0)
+
+    def test_soft_limits_and_legacy_paths(self):
+        (self.root / 'coven-44-evidence').mkdir()
+        path = self.store / '42'
+        path.mkdir(parents=True)
+        with (path / 'log').open('wb') as log:
+            log.truncate(501 * 1024**2)
+        (path / 'loop').symlink_to(path)
+        data = json.loads(self.run_tool('inventory').stdout)['evidence']
+        self.assertEqual(data['legacy_siblings'], ['coven-44-evidence'])
+        self.assertEqual(data['bytes'], 501 * 1024**2)
+        self.assertTrue(data['over_budget'])
+        self.assertTrue(data['entries']['42']['over_budget'])
+        self.assertEqual(self.run_tool('check').returncode, 0)
+
+    def test_review_requires_completed_issue_and_never_deletes(self):
+        for number in range(1, 6):
+            path = self.store / str(number)
+            path.mkdir(parents=True)
+            (path / 'first.log').write_text('keep')
+        (self.store / '5' / 'link').symlink_to(self.root)
+        gh = self.root / 'gh'
+        gh.write_text("""#!/usr/bin/env python3
+import json, sys
+from datetime import datetime, timezone
+n = int(sys.argv[-1].split('/')[-1])
+if n == 4:
+    sys.exit(1)
+print(json.dumps({'number': n, 'state': 'open' if n == 2 else 'closed',
+                  'state_reason': 'completed',
+                  'closed_at': datetime.now(timezone.utc).isoformat() if n == 3 else '2020-01-01T00:00:00Z'}))
+""")
+        gh.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'])
+        self.assertNotEqual(self.run_tool('evidence-prune', env=env).returncode, 0)
+        result = self.run_tool('evidence-prune', '--dry-run', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)['entries']
+        self.assertEqual(data['1']['disposition'], 'review')
+        for number in ['2', '3', '4', '5']:
+            self.assertTrue(data[number]['disposition'].startswith('hold'))
+        self.assertEqual(len(list(self.store.glob('*/first.log'))), 5)
 
 
 class AllocationTests(GitFixture):
