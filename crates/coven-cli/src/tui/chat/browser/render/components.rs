@@ -3,6 +3,15 @@
 use super::*;
 use crate::tui::chat::highlight::{highlight_line, tokenizer_for, Lang, TokenizerState};
 
+pub(in crate::tui::chat::browser) struct ComponentLayout {
+    row: Row,
+    width: u16,
+    expanded: bool,
+    hunk: usize,
+    lines: usize,
+    paragraph: Paragraph<'static>,
+}
+
 fn table(text: &str, width: usize) -> Vec<Line<'static>> {
     let rows: Vec<Vec<_>> = text
         .lines()
@@ -13,8 +22,9 @@ fn table(text: &str, width: usize) -> Vec<Line<'static>> {
     };
     let column = width / head.len();
     let mut lines = vec![];
+    let stacked = column < 12 || rows.iter().flatten().any(|c| c.width() + 2 > column);
     for (n, cells) in rows.iter().enumerate() {
-        if column < 12 {
+        if stacked {
             if n == 0 {
                 continue;
             }
@@ -259,13 +269,35 @@ impl Browser {
             pane.width,
             pane.height.saturating_sub(1),
         );
-        let lines = body_lines(selected_row, flag(i), body.width as usize, self.hunk);
-        let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let max = p
-            .line_count(body.width)
-            .saturating_sub(body.height as usize) as u16;
+        self.detail_area = Some(body);
+        let expanded = flag(i);
+        // The cache holds only one selection. Compare actual bytes too, so a
+        // refresh or a revision reusing an ID cannot display earlier evidence.
+        if self.component_layout.as_ref().is_none_or(|c| {
+            c.width != body.width
+                || c.hunk != self.hunk
+                || c.expanded != expanded
+                || c.row != *selected_row
+        }) {
+            let lines = body_lines(selected_row, expanded, body.width as usize, self.hunk);
+            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+            self.component_layout = Some(ComponentLayout {
+                row: selected_row.clone(),
+                width: body.width,
+                hunk: self.hunk,
+                expanded,
+                lines: paragraph.line_count(body.width),
+                paragraph,
+            });
+        }
+        let cache = self.component_layout.as_ref().unwrap();
+        let max = cache.lines.saturating_sub(body.height as usize) as u16;
         self.scroll = self.scroll.min(max);
-        f.render_widget(p.scroll((self.scroll, 0)), body);
+        if self.scroll == 0 {
+            f.render_widget(&cache.paragraph, body);
+        } else {
+            f.render_widget(cache.paragraph.clone().scroll((self.scroll, 0)), body);
+        }
         if max > 0 {
             line(
                 f,

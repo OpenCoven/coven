@@ -227,7 +227,11 @@ fn live_github_navigation_and_review() {
     b.key(K::Enter);
     assert!(b.job.is_none());
     for (w, h) in [(32, 12), (54, 18), (80, 24), (140, 40), (228, 70)] {
-        assert!(draw(&mut b, w, h).contains("Y Send to local model"));
+        let screen = draw(&mut b, w, h);
+        assert!(screen.contains("C Plan") || screen.contains("C Offline plan"));
+        if cfg!(feature = "local-layout") {
+            assert!(screen.contains("Y Send"));
+        }
     }
     let reviewed = b.review.clone();
     b.key(K::Esc);
@@ -314,6 +318,7 @@ fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
             vec![],
         ],
         target: None,
+        completed: None,
     });
     b.go(Tab::Overview);
     b.key(K::Enter);
@@ -336,4 +341,70 @@ fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
     b.key(K::Char('t'));
     assert_eq!(b.tab(), Tab::Overview);
     assert!(b.job.is_none() && b.mode.is_none());
+}
+
+#[test]
+fn menu_routes_and_snapshot_caches_are_scoped_to_visible_content() {
+    let mut b = Browser::default();
+    b.key(K::Char('.'));
+    for (w, h) in [(32, 12), (80, 20), (150, 44)] {
+        assert!(draw(&mut b, w, h).contains("Go to"));
+    }
+    b.key(K::Down);
+    b.key(K::Enter);
+    assert_eq!(b.tab(), Tab::Overview);
+    assert!(!b.busy());
+    b.import_reply(Some("- Entry: Original"));
+    assert!(draw(&mut b, 96, 24).contains("Original"));
+    b.state.generated.as_mut().unwrap().page.rows[0].detail = "Updated".into();
+    let changed = draw(&mut b, 96, 24);
+    assert!(changed.contains("Updated") && !changed.contains("Original"));
+    b.key(K::Char('.'));
+    b.key(K::Char('l'));
+    assert!(draw(&mut b, 60, 18).contains("Draft"));
+    b.key(K::Esc);
+    assert!(draw(&mut b, 96, 24).contains("Updated"));
+}
+
+#[test]
+#[ignore = "manual component latency measurement"]
+fn measure_review_paint() {
+    use std::time::Instant;
+    let mut b = Browser::default();
+    let page = Page {
+        title: "Timing".into(),
+        rows: (0..8)
+            .map(|i| Row {
+                id: i.to_string(),
+                kind: Kind::Diff,
+                label: format!("src/part-{i}.rs"),
+                detail: (0..16)
+                    .map(|j| format!("@@ -{j},1 +{j},1 @@\n-old {i}\n+new {i}\n"))
+                    .collect(),
+            })
+            .collect(),
+    };
+    b.accept(Document::new(page), false, "");
+    for (width, height) in [(40, 14), (80, 24), (140, 40), (228, 70)] {
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| b.render(f, false)).unwrap();
+        let mut timings = vec![];
+        for i in 0..200 {
+            let start = Instant::now();
+            b.key(match i % 16 {
+                0..7 => K::Down,
+                7 => K::Char(']'),
+                8..15 => K::Up,
+                _ => K::Char(']'),
+            });
+            term.draw(|f| b.render(f, false)).unwrap();
+            timings.push(start.elapsed());
+        }
+        timings.sort();
+        println!(
+            "{width}x{height} 200 navigation + draw p50 {:?} p95 {:?} max {:?}",
+            timings[99], timings[189], timings[199]
+        );
+        assert!(!b.busy());
+    }
 }

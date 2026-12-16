@@ -70,6 +70,8 @@ struct Document {
     page: Page,
     checked: Vec<bool>,
     imported: bool,
+    #[serde(default)]
+    origin: Option<coven_workspace::Target>,
     source: Option<selection::Source>,
 }
 impl Document {
@@ -80,6 +82,7 @@ impl Document {
             scroll: 0,
             checked: vec![false; page.rows.len()],
             imported: false,
+            origin: None,
             source: None,
             page,
         }
@@ -173,6 +176,9 @@ pub(super) struct Browser {
     pending_source: Option<selection::Source>,
     hits: Vec<(Rect, Hit)>,
     scroll: u16,
+    palette: Option<usize>,
+    detail_area: Option<Rect>,
+    component_layout: Option<render::ComponentLayout>,
     focus_detail: bool,
     hunk: usize,
     doc_top: usize,
@@ -421,7 +427,8 @@ impl Browser {
         true
     }
     pub(super) fn cancel(&mut self) -> bool {
-        if self.review.take().is_some()
+        if self.palette.take().is_some()
+            || self.review.take().is_some()
             || self.mode.take().is_some()
             || self.panel.cancel()
             || self.github.cancel()
@@ -452,8 +459,8 @@ impl Browser {
             Mode::Decision => "Read an independent Ward proposal for this familiar",
             Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
             Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
-            Mode::Edit => "Local model · revise the current generated page",
-            Mode::Address => "Organization/Repo, coven://release or approved HTTPS docs",
+            Mode::Edit => "Enter sends this page and your instruction to the local model",
+            Mode::Address => "Organization/Repo, coven://overview or approved HTTPS docs",
             Mode::Project => "Organization/Repo or public GitHub URL · Enter opens",
             Mode::Branch => "Enter a branch name · blank returns to the default branch",
             Mode::Filter => "Filter filenames · Enter keeps matches · Esc cancels",
@@ -692,6 +699,17 @@ impl Browser {
                 return;
             }
             Event::Mouse(mouse) if self.mode.is_none() => match mouse.kind {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if self
+                        .detail_area
+                        .is_some_and(|area| area.contains((mouse.column, mouse.row).into())) =>
+                {
+                    K::Char(if mouse.kind == MouseEventKind::ScrollUp {
+                        '<'
+                    } else {
+                        '>'
+                    })
+                }
                 MouseEventKind::ScrollUp => K::Up,
                 MouseEventKind::ScrollDown => K::Down,
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -795,8 +813,24 @@ impl Browser {
             }
             return;
         }
+        if self.palette.is_some() {
+            self.palette_key(key);
+            return;
+        }
+        if key == K::Char('.') {
+            self.shelf.cursor = None;
+            self.project_view.library_index = None;
+            self.palette = Some(0);
+            return;
+        }
         if self.page_key(key) {
             return;
+        }
+        if self.tab() == Tab::Page && key == K::Char('s') {
+            if let Some(target) = self.state.generated.as_ref().and_then(|d| d.origin.clone()) {
+                self.open_session(None, Some(target));
+                return;
+            }
         }
         if self.tab() == Tab::Page && self.source().is_some() {
             match key {
@@ -821,6 +855,22 @@ impl Browser {
         if self.focus_detail && matches!(key, K::Esc | K::Backspace) {
             self.focus_detail = false;
             self.scroll = 0;
+            return;
+        }
+        if self.focus_detail
+            && matches!(
+                key,
+                K::Up | K::Down | K::PageUp | K::PageDown | K::Home | K::End
+            )
+        {
+            self.scroll = match key {
+                K::Up => self.scroll.saturating_sub(1),
+                K::Down => self.scroll.saturating_add(1),
+                K::PageUp => self.scroll.saturating_sub(6),
+                K::PageDown => self.scroll.saturating_add(6),
+                K::End => u16::MAX,
+                _ => 0,
+            };
             return;
         }
         if self.hunk_key(key) {

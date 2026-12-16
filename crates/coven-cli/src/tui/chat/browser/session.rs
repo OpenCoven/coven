@@ -35,6 +35,7 @@ pub(super) struct Review {
     pub summary: String,
     pub pages: [Vec<Row>; 4],
     pub target: Option<Target>,
+    pub completed: Option<String>,
 }
 
 pub(super) enum Answer {
@@ -253,8 +254,14 @@ fn assemble(
     let mut files = vec![];
     let mut unresolved = vec![];
     let mut target = None;
+    let mut completed = None;
     let missing = match snapshot {
         Some(Ok(snap)) => {
+            if snap.target.receipt.is_some()
+                && matches!(session.status.as_str(), "completed" | "idle")
+            {
+                completed = Some(snap.reply.text.clone());
+            }
             target = Some(snap.target.clone());
             overview.push(item(
                 "reply",
@@ -344,6 +351,7 @@ fn assemble(
         title,
         summary,
         pages: [overview, changes, activity, evidence],
+        completed,
         target,
     }
 }
@@ -431,6 +439,7 @@ impl Browser {
         } else {
             Tab::Overview
         };
+        self.palette = None;
         self.open = true;
         let Some(id) = session
             .map(str::to_owned)
@@ -603,8 +612,69 @@ impl Browser {
         self.scroll = 0;
         true
     }
+    fn follow_up(&mut self, import: bool) {
+        let Some(data) = self.panel.data.as_ref().filter(|_| !self.panel.newer) else {
+            self.notice = "R refresh before creating a page".into();
+            return;
+        };
+        let Some(origin) = data.target.clone() else {
+            self.notice = "No verified reply to reference".into();
+            return;
+        };
+        let page = if import {
+            let Some(text) = data.completed.as_deref() else {
+                self.notice = "No completed reply · wait for exit or refresh".into();
+                return;
+            };
+            match coven_workspace::page::from_reply(text) {
+                Ok(page) => page,
+                Err(e) => {
+                    self.notice = e.into();
+                    return;
+                }
+            }
+        } else {
+            let mut rows = vec![];
+            for (n, file) in data.pages[1]
+                .iter()
+                .filter(|r| r.kind == Kind::Diff)
+                .take(48)
+                .enumerate()
+            {
+                let path = file.id.split_once("/diff/").map_or("file", |(_, p)| p);
+                rows.push(Row {
+                    id: format!("file-{n}"),
+                    kind: Kind::Task,
+                    label: format!("Review {path}").chars().take(78).collect(),
+                    detail: format!("S returns to the session. Press 2 to review {path}."),
+                });
+            }
+            for (id,label,detail) in [
+                ("checks","Check the results","Review Activity and Evidence. Confirm which checks ran and which still need attention."),
+                ("scope","Verify the write scope","Look for a bound write receipt in Changes. A session exit alone cannot establish a file write."),
+                ("next","Plan the next turn","Return to chat to resolve remaining questions. Checking this item does not start work.")
+            ]{rows.push(item(id,Kind::Task,label,detail));}
+            Page {
+                title: format!("Review · {}", data.title)
+                    .chars()
+                    .take(72)
+                    .collect(),
+                rows,
+            }
+        };
+        self.accept(
+            Document {
+                origin: Some(origin),
+                imported: true,
+                ..Document::new(page)
+            },
+            false,
+            "Local checklist · S review · P save",
+        );
+    }
     pub(super) fn live_key(&mut self, key: K) -> bool {
         match key {
+            K::Char('i' | 't') => self.follow_up(key == K::Char('i')),
             K::Char('r') => self.reload_session(),
             K::Char('d') if self.panel.selection.is_some() => self.start(Mode::Decision),
             K::Char('7') => self.go(Tab::Sessions),
@@ -626,7 +696,7 @@ impl Browser {
             }
             K::Home => self.state.pos.index = 0,
             K::End => self.state.pos.index = self.session_rows().len().saturating_sub(1),
-            K::Char('f' | 'a' | 'c' | 't' | 'h' | '/') => {
+            K::Char('f' | 'a' | 'c' | 'h' | '/') => {
                 self.notice = "R refresh · 7 sessions · 9 sample".into()
             }
             _ => return false,

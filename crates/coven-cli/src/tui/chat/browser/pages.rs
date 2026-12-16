@@ -50,6 +50,22 @@ impl Document {
                 .zip(&self.checked)
                 .all(|(r, c)| !*c || matches!(r.kind, Kind::Group | Kind::Task))
             && (!self.imported || self.source.is_none())
+            && self.origin.as_ref().is_none_or(|t| {
+                let segment = |id: &str| {
+                    !id.is_empty()
+                        && id.len() <= 128
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                };
+                self.imported
+                    && segment(&t.scope.session)
+                    && segment(&t.event)
+                    && t.seq > 0
+                    && segment(&t.scope.harness)
+                    && t.receipt.as_deref().is_none_or(segment)
+                    && t.scope.conversation.as_deref().is_none_or(segment)
+            })
             && self.source.as_ref().is_none_or(|s| s.excerpt.valid())
     }
 

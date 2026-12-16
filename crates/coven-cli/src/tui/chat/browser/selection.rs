@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub(super) struct Source {
     pub excerpt: Excerpt,
     pub purpose: Purpose,
+    #[serde(default)]
     pub offline: bool,
 }
 
