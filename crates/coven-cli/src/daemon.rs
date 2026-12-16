@@ -6480,6 +6480,26 @@ fn close_startup_store(
     Ok(())
 }
 
+/// Wake on a queued connection without losing the bounded termination check
+/// when a signal reaches another thread. Keep accept nonblocking because
+/// readiness can go stale. A polling failure falls back to the old backoff.
+#[cfg(unix)]
+fn wait_for_api_connection(listener: &impl std::os::fd::AsFd) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+    let timeout = Timespec::try_from(INTERVAL).expect("25 ms fits in a timespec");
+    let mut fds = [PollFd::new(listener, PollFlags::IN)];
+    match poll(&mut fds, Some(&timeout)) {
+        Ok(0) | Err(rustix::io::Errno::INTR) => false,
+        Ok(_) if fds[0].revents().contains(PollFlags::IN) => true,
+        _ => {
+            std::thread::sleep(INTERVAL);
+            false
+        }
+    }
+}
+
 #[cfg(unix)]
 pub fn serve_forever(
     coven_home: &Path,
@@ -6640,7 +6660,7 @@ pub fn serve_forever(
                         let stream = match tcp_listener.accept() {
                             Ok((stream, _)) => stream,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                wait_for_api_connection(&tcp_listener);
                                 continue;
                             }
                             Err(error) => {
@@ -6747,7 +6767,7 @@ pub fn serve_forever(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                wait_for_api_connection(&unix_listener);
                 continue;
             }
             Err(error) => {
@@ -9185,6 +9205,28 @@ mod tests {
         assert_eq!(status["hubId"], hub_id);
         assert_eq!(status["nodesTotal"], 0);
         assert_eq!(status["nodesAvailable"], 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn api_listener_wait_observes_pending_connections_without_consuming_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wait.sock");
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        assert!(!wait_for_api_connection(&listener));
+        let _client = UnixStream::connect(&path)?;
+        assert!(wait_for_api_connection(&listener));
+        listener.accept()?;
+        assert!(!wait_for_api_connection(&listener));
+
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+        tcp.set_nonblocking(true)?;
+        let _peer = std::net::TcpStream::connect(tcp.local_addr()?)?;
+        assert!(wait_for_api_connection(&tcp));
+        tcp.accept()?;
+        assert!(!wait_for_api_connection(&tcp));
         Ok(())
     }
 
