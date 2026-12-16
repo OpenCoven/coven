@@ -53,6 +53,7 @@ name = "threads_terminal_recovery"
 required-features = ["threads-test-clock"]
 
 [dependencies]
+coven-mobile-transport = { path = "../coven-mobile-transport" }
 coven-workspace = { path = "../coven-workspace", version = "0.1.0" }
 # Rust Castle reconciliation and the independently runnable authenticated peer.
 coven-host = { git = "https://github.com/OpenCoven/coven-host", rev = "ce25a672f825099050985a05f815333c55c93cdf", version = "0.1.0" }
@@ -137,10 +138,6 @@ tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 # Encode fixed-array deterministic CBOR proofs locally; never decode peer-supplied CBOR graphs.
 ciborium = "0.2.2"
 log = "0.4"
-# Reuse the locked portable poller for cancellable TCP establishment without
-# shortening the network deadline or adding platform-specific unsafe code.
-mio = { version = "1.2", features = ["net", "os-poll"] }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["event", "fs"] }
@@ -157,6 +154,7 @@ widestring = "1"
 windows-sys = { version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_IO", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_System_Performance", "Win32_System_JobObjects", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+coven-mobile-transport = { path = "../coven-mobile-transport", features = ["test-fixtures"] }
 # Exercise the production relay router behind verified local TLS. These reuse
 # the workspace's existing server/TLS dependencies and do not enter CLI builds.
 coven-relay = { version = "0.1.0", path = "../coven-relay" }

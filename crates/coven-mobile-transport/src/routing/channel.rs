@@ -31,16 +31,16 @@ pub struct VerifiedDeviceProof {
     deadline: std::time::Instant,
 }
 impl VerifiedDeviceProof {
-    pub(crate) fn transport(&self) -> Transport {
+    pub fn transport(&self) -> Transport {
         self.transport
     }
-    pub(crate) fn pairing(&self) -> &Pairing {
+    pub fn pairing(&self) -> &Pairing {
         &self.pairing
     }
-    pub(crate) fn route(&self) -> HostProof {
+    pub fn route(&self) -> HostProof {
         self.proof
     }
-    pub(crate) fn deadline(&self) -> std::time::Instant {
+    pub fn deadline(&self) -> std::time::Instant {
         self.deadline
     }
 }

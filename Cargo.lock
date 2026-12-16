@@ -843,6 +843,7 @@ dependencies = [
  "clap_complete",
  "coven-afs",
  "coven-host",
+ "coven-mobile-transport",
  "coven-relay",
  "coven-runtime-spec",
  "coven-threads-core",
@@ -861,7 +862,6 @@ dependencies = [
  "jsonschema",
  "libc",
  "log",
- "mio",
  "opencoven-coven-client",
  "p256",
  "portable-pty",
@@ -967,6 +967,29 @@ dependencies = [
  "serde_json",
  "unicode-normalization",
  "uuid",
+]
+
+[[package]]
+name = "coven-mobile-transport"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "ciborium",
+ "libc",
+ "log",
+ "mio",
+ "p256",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "snow",
+ "tungstenite 0.30.0",
+ "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
