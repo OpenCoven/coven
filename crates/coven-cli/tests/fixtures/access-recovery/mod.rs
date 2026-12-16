@@ -4,6 +4,7 @@ use crate::mobile_memory::assurance::RequestedAssurance;
 use crate::mobile_memory::introduction::IntroductionPolicy;
 use crate::mobile_memory::owner_policy::{PolicyApproval, PolicyProposal};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use rand::RngCore;
 
 const AUDIENCE: [u8; 32] = [7; 32];
 
@@ -42,11 +43,13 @@ impl Fixture {
         let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let root = SigningKey::from_slice(&[11; 32]).unwrap();
         let store = OwnerPolicyStore::open(home.path(), AUDIENCE).unwrap();
+        let mut nonce = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
         let proposal = PolicyProposal {
             revision: 1,
             previous_digest: None,
             policy: policy(),
-            nonce: [4; 32],
+            nonce,
             issued_at: now,
             expires_at: now + jiff::SignedDuration::from_secs(60),
         };
