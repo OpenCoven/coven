@@ -3398,6 +3398,7 @@ fn run_shared_interactive_shell(
                 false,
                 stdin_is_terminal,
                 stdout_is_terminal,
+                io::stderr().is_terminal(),
                 auto_install_opted_out(),
             );
             if offer {
@@ -3418,9 +3419,10 @@ fn should_offer_auto_install(
     engine_present: bool,
     stdin_tty: bool,
     stdout_tty: bool,
+    stderr_tty: bool,
     opt_out: bool,
 ) -> bool {
-    !engine_present && stdin_tty && stdout_tty && !opt_out
+    !engine_present && stdin_tty && stdout_tty && stderr_tty && !opt_out
 }
 
 /// `COVEN_NO_AUTO_INSTALL=1` (or `=true`) disables the first-run install prompt
@@ -3432,17 +3434,29 @@ fn auto_install_opted_out() -> bool {
     )
 }
 
+fn confirm_engine_install(mut input: impl BufRead, mut prompt: impl Write) -> io::Result<bool> {
+    writeln!(
+        prompt,
+        "The Coven engine is required for the interactive UI and isn't installed yet."
+    )?;
+    write!(prompt, "Download and install it now (~40 MB)? [Y/n] ")?;
+    prompt.flush()?;
+    let mut answer = String::new();
+    input.read_line(&mut answer)?;
+    // EOF can return zero bytes or an unterminated partial answer. Only
+    // pressing Enter submits a choice, including the advertised default.
+    let Some(line) = answer.strip_suffix('\n') else {
+        return Ok(false);
+    };
+    let choice = line.trim();
+    Ok(choice.is_empty() || choice.eq_ignore_ascii_case("y") || choice.eq_ignore_ascii_case("yes"))
+}
+
 /// Ask the user (on a known-TTY) whether to install the engine now. Returns
 /// the installed binary path on yes, `None` if the user declined. Propagates
 /// install errors.
 fn prompt_and_install_engine() -> Result<Option<PathBuf>> {
-    eprintln!("The Coven engine is required for the interactive UI and isn't installed yet.");
-    eprint!("Download and install it now (~40 MB)? [Y/n] ");
-    io::stderr().flush().ok();
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    let answer = answer.trim();
-    if answer.is_empty() || answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes") {
+    if confirm_engine_install(io::stdin().lock(), io::stderr().lock())? {
         let (os, arch) = engine_install::current_platform()?;
         let artifact = engine_install::artifact_name(os, arch);
         let version = engine::pinned_version();
@@ -10762,12 +10776,36 @@ mod tests {
     }
 
     #[test]
+    fn engine_offer_requires_a_complete_answer() -> io::Result<()> {
+        for answer in ["", " ", "y", "yes", "n\n", "no\r\n", "maybe\n"] {
+            assert!(
+                !confirm_engine_install(answer.as_bytes(), io::sink())?,
+                "{answer:?}"
+            );
+        }
+        for answer in ["\n", "\r\n", "Y\n", "yes\r\n"] {
+            assert!(
+                confirm_engine_install(answer.as_bytes(), io::sink())?,
+                "{answer:?}"
+            );
+        }
+        let invalid: &[u8] = &[0xff, b'\n'];
+        assert!(confirm_engine_install(invalid, io::sink()).is_err());
+        let mut input = &b"yes\n"[..];
+        let broken = &mut [0_u8; 0][..];
+        assert!(confirm_engine_install(&mut input, broken).is_err());
+        assert_eq!(input, b"yes\n");
+        Ok(())
+    }
+
+    #[test]
     fn auto_install_only_offered_interactively() {
-        assert!(should_offer_auto_install(false, true, true, false));
-        assert!(!should_offer_auto_install(false, false, true, false)); // piped stdin
-        assert!(!should_offer_auto_install(false, true, false, false)); // piped stdout
-        assert!(!should_offer_auto_install(true, true, true, false)); // already installed
-        assert!(!should_offer_auto_install(false, true, true, true)); // opt-out
+        assert!(should_offer_auto_install(false, true, true, true, false));
+        assert!(!should_offer_auto_install(false, false, true, true, false)); // piped stdin
+        assert!(!should_offer_auto_install(false, true, false, true, false)); // piped stdout
+        assert!(!should_offer_auto_install(false, true, true, false, false)); // hidden prompt
+        assert!(!should_offer_auto_install(true, true, true, true, false)); // already installed
+        assert!(!should_offer_auto_install(false, true, true, true, true)); // opt-out
     }
 
     #[test]
