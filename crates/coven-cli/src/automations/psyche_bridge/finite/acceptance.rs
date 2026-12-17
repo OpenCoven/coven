@@ -435,7 +435,7 @@ pub(in crate::automations::psyche_bridge) fn execute(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(in crate::automations::psyche_bridge) fn exercise(
     conn: &Connection,
     home: &Path,
