@@ -18,7 +18,16 @@ const rows = [
 }));
 
 test('accepts split output and ignores PTY input echo', () => {
-  verifyExchange(id, rows, 2);
+  verifyExchange(id, rows, 2, 'linux');
+});
+
+test('ConPTY turns preserve the exact Enter key in durable input', () => {
+  const conpty = rows.map(event => event.kind === 'input'
+    ? { ...event, payload_json: JSON.stringify({ data: JSON.parse(event.payload_json).data.replace('\n', '\r') }) }
+    : event);
+  verifyExchange(id, conpty, 2, 'win32');
+  assert.throws(() => verifyExchange(id, rows, 2, 'win32'));
+  assert.throws(() => verifyExchange(id, conpty, 2, 'linux'));
 });
 
 test('rejects loss, duplication, reordering, foreign events and premature exit', () => {
@@ -38,5 +47,5 @@ test('rejects loss, duplication, reordering, foreign events and premature exit',
     payload(6, 'missing status'),
     payload(7, 'missing status'),
     [...rows.slice(0, 5), { ...rows[7], seq: 5 }, { ...rows[5], seq: 6 }]
-  ]) assert.throws(() => verifyExchange(id, bad, 2));
+  ]) assert.throws(() => verifyExchange(id, bad, 2, 'linux'));
 });

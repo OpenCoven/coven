@@ -223,6 +223,28 @@ test('createFakeCodexFixture writes Windows cmd shims without requiring a releas
     assert.equal(readFileSync(fixture.engineCommand, 'utf8'), 'fixture');
   }));
 
+test('Windows interactive Codex starts the fixture through the npm entry', () =>
+  withScratch('fixture-win-live', (scratch) => {
+    const bin = path.join(scratch, 'fixture bin');
+    const fixtureExe = path.join(scratch, 'fixture.exe');
+    writeFileSync(fixtureExe, 'fixture');
+    const fixture = createFakeCodexFixture(bin, {
+      platform: 'win32',
+      ...(process.platform === 'win32' ? {} : { windowsNativeFixture: fixtureExe })
+    });
+    const node = process.execPath.replaceAll('%', '%%');
+    assert.equal(readFileSync(fixture.codexCommand, 'utf8'),
+      `@"${node}" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`);
+    if (process.platform === 'win32') {
+      const result = createCommandRunner().runCapture(fixture.codexCommand, ['--', 'interactive'], {
+        cwd: scratch,
+        env: { ...process.env, COVEN_FAKE_LIVE: '1', COVEN_FAKE_FIXTURE_LOG: path.join(scratch, 'fixture.log') },
+        spawnOptions: { input: 'turn 1\r\nturn 2\r\n' }
+      });
+      assert.deepEqual(result.stdout.trim().split(/\r?\n/), ['fixture ready', 'reply 1 done', 'reply 2 done']);
+    }
+  }));
+
 test('createNodeShim escapes percent characters in Windows batch files', () =>
   withScratch('node-shim-win', (scratch) => {
     const shim = createNodeShim(scratch, {

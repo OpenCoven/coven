@@ -366,7 +366,18 @@ export function createFakeCodexFixture(
       });
       handleSpawnResult(printable, compile, {}, { capture: false });
     }
-    writeFileSync(path.join(packageBin, 'codex.js'), '// validated fixture entry\n');
+    // Non-interactive Codex resolves the native package directly. Interactive
+    // launches retain the npm shim, so its entry must drive the same fixture.
+    const relativeExe = path.relative(packageBin, nativeCodex);
+    writeFileSync(path.join(packageBin, 'codex.js'), [
+      "const { spawnSync } = require('node:child_process');",
+      "const { resolve } = require('node:path');",
+      `const exe = resolve(__dirname, ${JSON.stringify(relativeExe)});`,
+      "const child = spawnSync(exe, process.argv.slice(2), { stdio: 'inherit' });",
+      'if (child.error) throw child.error;',
+      'process.exitCode = child.status ?? 1;',
+      ''
+    ].join('\n'));
     writeFileSync(
       path.join(packageRoot, 'package.json'),
       `${JSON.stringify({
@@ -387,7 +398,7 @@ export function createFakeCodexFixture(
     const engineCommand = path.join(binDir, 'coven-code.exe');
     writeFileSync(
       codexCommand,
-      '@"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n'
+      `@"${nodePath.replaceAll('%', '%%')}" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`
     );
     copyFileSync(nativeCodex, engineCommand);
     return {
