@@ -3189,20 +3189,25 @@ pub(crate) fn launch_session_with_executor(
             .downcast_ref::<crate::daemon::RuntimeOwnershipRetainedError>()
             .is_some();
         if !ownership_retained {
-            // Reopen only on the uncommon failure path. A fresh connection
-            // also avoids queueing cleanup behind unrelated launches.
-            let conn = match dedicated {
-                Some(conn) => conn,
-                None => store::open_store(&path)?,
+            // Launch may have exhausted the process descriptor limit. Reuse
+            // the admission connection instead of requiring a fresh open.
+            let fail = |conn: &rusqlite::Connection| {
+                store::update_session_status_if_current(
+                    conn,
+                    &record.id,
+                    "running",
+                    "failed",
+                    None,
+                    &current_timestamp(),
+                )
             };
-            let _ = store::update_session_status_if_current(
-                &conn,
-                &record.id,
-                "running",
-                "failed",
-                None,
-                &current_timestamp(),
-            )?;
+            if let Some(conn) = dedicated {
+                fail(&conn)?;
+            } else {
+                shared
+                    .context("missing launch writer")?
+                    .with_connection(&path, fail)?;
+            }
         }
         return api_error(
             500,
@@ -26592,7 +26597,10 @@ pub(crate) mod tests {
         seed_familiars_toml(temp_dir.path())?;
         let project_root = temp_dir.path().join("repo");
         std::fs::create_dir_all(&project_root)?;
-        let runtime = RecordingRuntime::default();
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
         let body = json!({
             "projectRoot": project_root,
             "harness": "codex",
@@ -26602,7 +26610,13 @@ pub(crate) mod tests {
         })
         .to_string();
 
-        let response = post_adopted_bound_body(temp_dir.path(), &body, &runtime)?;
+        // Bound admission must work even while the independent writer is busy.
+        let response = runtime
+            .registration_writer()
+            .unwrap()
+            .with_connection(&store_path(temp_dir.path()), |_| {
+                post_adopted_bound_body(temp_dir.path(), &body, &runtime)
+            })?;
 
         assert_eq!(response.status, 201, "{}", response.body);
         let response: Value = serde_json::from_str(&response.body)?;
@@ -26731,7 +26745,10 @@ pub(crate) mod tests {
             .expect("fixture root binding should parse");
         insert_bound_session(temp_dir.path(), "parent-1", "cody", Some(parent_binding))?;
 
-        let runtime = RecordingRuntime::default();
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
         let binding = child_binding("sage", "parent-1", "graph-1", "node-1", "attempt-1");
         let body = json!({
             "projectRoot": project_root,
@@ -26743,7 +26760,13 @@ pub(crate) mod tests {
         })
         .to_string();
 
-        let response = post_adopted_bound_body(temp_dir.path(), &body, &runtime)?;
+        // Bound admission must work even while the independent writer is busy.
+        let response = runtime
+            .registration_writer()
+            .unwrap()
+            .with_connection(&store_path(temp_dir.path()), |_| {
+                post_adopted_bound_body(temp_dir.path(), &body, &runtime)
+            })?;
 
         assert_eq!(response.status, 201, "{}", response.body);
         let response: Value = serde_json::from_str(&response.body)?;
@@ -27884,7 +27907,10 @@ pub(crate) mod tests {
             .expect("fixture root binding should parse");
         insert_bound_session(temp_dir.path(), "parent-1", "cody", Some(parent_binding))?;
 
-        let runtime = RecordingRuntime::default();
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
         let binding = child_binding("sage", "parent-1", "graph-1", "node-1", "attempt-1");
         let body = json!({
             "projectRoot": project_root,
@@ -27906,7 +27932,13 @@ pub(crate) mod tests {
                 .expect("concurrent parent delete");
         });
 
-        let response = post_adopted_bound_body(temp_dir.path(), &body, &runtime)?;
+        // Bound admission must work even while the independent writer is busy.
+        let response = runtime
+            .registration_writer()
+            .unwrap()
+            .with_connection(&store_path(temp_dir.path()), |_| {
+                post_adopted_bound_body(temp_dir.path(), &body, &runtime)
+            })?;
 
         // Caught by the in-transaction revalidation, which reports the
         // parent exactly like a launch against an always-missing parent
@@ -28285,6 +28317,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn delegation_settles_a_call_while_the_independent_writer_is_busy() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        seed_familiars_toml(home.path())?;
+        let root = home.path().join("repo");
+        std::fs::create_dir(&root)?;
+        let body = json!({"projectRoot":root,"harness":"codex","prompt":"hello",
+            "callerFamiliarId":"cody","familiarId":"sage"})
+        .to_string();
+        let writer = store::registration::RegistrationWriter::default();
+        let response = writer.with_connection(&store_path(home.path()), |conn| {
+            launch_session_with_executor(
+                home.path(),
+                Some(&body),
+                RequestAuthority::OwnerLocalIpc,
+                Some(&writer),
+                &mut |launch, _| {
+                    store::update_session_status(
+                        conn,
+                        &launch.id,
+                        "completed",
+                        Some(0),
+                        &current_timestamp(),
+                    )?;
+                    Ok(())
+                },
+            )
+        })?;
+        assert_eq!(response.status, 201, "{}", response.body);
+        let row: store::SessionRecord = serde_json::from_str(&response.body)?;
+        let calls = crate::coven_calls::load_calls(home.path())?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].session_id.as_deref(), Some(row.id.as_str()));
+        assert_eq!(calls[0].status, "completed");
+        Ok(())
+    }
+
+    #[test]
     fn independent_launch_commits_and_returns_the_writer_before_execution() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let path = store_path(home.path());
@@ -28310,6 +28379,12 @@ pub(crate) mod tests {
                         "running"
                     );
                     writer.with_connection(&path, |conn| {
+                        // A TEMP trigger only observes updates on this connection.
+                        conn.execute_batch(
+                            "CREATE TEMP TABLE IF NOT EXISTS cleanup(id TEXT);
+                            CREATE TEMP TRIGGER IF NOT EXISTS see_cleanup AFTER UPDATE ON sessions
+                            BEGIN INSERT INTO cleanup VALUES (NEW.id); END;",
+                        )?;
                         if cancel {
                             store::update_session_status_if_current(
                                 conn,
@@ -28328,6 +28403,15 @@ pub(crate) mod tests {
             )?;
             assert_eq!(response.status, 500);
             assert!(response.body.contains("launch_failed"));
+            writer.with_connection(&path, |conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cleanup WHERE id=?1",
+                    [observed.as_ref().unwrap()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 1);
+                Ok(())
+            })?;
             let conn = store::open_store(&path)?;
             let row =
                 store::get_session(&conn, &observed.context("runtime did not run")?)?.unwrap();
@@ -28900,6 +28984,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct RecordingRuntime {
+        registration: Option<store::registration::RegistrationWriter>,
         launches: std::cell::RefCell<Vec<SessionLaunch>>,
         inputs: std::cell::RefCell<Vec<String>>,
         // Retains the exact `send_input` payload (issue #728 Task 4) so
@@ -29320,6 +29405,10 @@ pub(crate) mod tests {
     }
 
     impl SessionRuntime for RecordingRuntime {
+        fn registration_writer(&self) -> Option<&store::registration::RegistrationWriter> {
+            self.registration.as_ref()
+        }
+
         fn launch_session(&self, launch: &SessionLaunch) -> Result<()> {
             self.launches.borrow_mut().push(launch.clone());
             Ok(())

@@ -2477,13 +2477,22 @@ fn guardian_closes_handles_above_the_soft_limit_and_keeps_protocol_channels() {
         assert!(pid >= 0);
         if pid == 0 {
             unsafe {
-                let high = libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 256);
                 let mut limit = libc::rlimit {
                     rlim_cur: 0,
                     rlim_max: 0,
                 };
-                if high < 256 || libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
                     libc::_exit(1);
+                }
+                if limit.rlim_cur <= 256 {
+                    limit.rlim_cur = 257;
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                        libc::_exit(6);
+                    }
+                }
+                let high = libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 256);
+                if high < 256 {
+                    libc::_exit(7);
                 }
                 limit.rlim_cur = 192;
                 if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {

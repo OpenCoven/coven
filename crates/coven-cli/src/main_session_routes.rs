@@ -525,6 +525,19 @@ fn turn_inner(
     };
     // The scope gate spans both attempts, but no database transaction spans a launch.
     drop(conn);
+    let unwind_first_turn = |expected: &main_session::MainSessionRecord| -> Result<()> {
+        if created {
+            // A concurrent writer may have replaced the pointer. Compare and
+            // delete in the same transaction, only for this first turn.
+            let mut conn = store::open_store(&store_path(coven_home))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if main_session::get_main_session(&tx, &scope)?.as_ref() == Some(expected) {
+                main_session::delete_main_session(&tx, &scope)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
+    };
     loop {
         let mut launch = json!({
             "projectRoot": project_root,
@@ -543,7 +556,7 @@ fn turn_inner(
         }
         let mut startup = None;
         let mut retained_session = None;
-        let response = crate::api::launch_session_with_executor(
+        let response = match crate::api::launch_session_with_executor(
             coven_home,
             Some(&launch.to_string()),
             authority,
@@ -563,7 +576,19 @@ fn turn_inner(
                 }
                 Ok(())
             },
-        )?;
+        ) {
+            Ok(response) => response,
+            Err(error) => {
+                if startup.is_none() && retained_session.is_none() {
+                    if let Err(cleanup) = unwind_first_turn(&record) {
+                        return Err(
+                            error.context(format!("first turn cleanup failed: {cleanup:#}"))
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
         if response.status != 201 {
             if let Some(session_id) = retained_session {
                 let mut conn = store::open_store(&store_path(coven_home))?;
@@ -581,16 +606,7 @@ fn turn_inner(
                 }
                 return Ok(response);
             }
-            if created {
-                // The pointer was born for this launch and the launch was
-                // refused (unknown familiar, maintenance lock, missing harness
-                // binary, ...). Unwind it so the next turn starts from nothing
-                // instead of tripping over settings that never ran.
-                let conn = store::open_store(&store_path(coven_home))?;
-                if main_session::get_main_session(&conn, &scope)?.as_ref() == Some(&record) {
-                    main_session::delete_main_session(&conn, &scope)?;
-                }
-            }
+            unwind_first_turn(&record)?;
             return Ok(response);
         }
         let session: store::SessionRecord = serde_json::from_str(&response.body)
@@ -1181,6 +1197,31 @@ description = "Builds and debugs."
         assert_eq!(status, 400);
         let (status, _) = call(&h, "GET", "/api/v1/main-session", None);
         assert_eq!(status, 404, "a rejected turn must not create the pointer");
+    }
+
+    #[test]
+    fn first_turn_admission_error_unwinds_new_pointer_before_retry() -> Result<()> {
+        let h = home();
+        let conn = store::open_store(&store_path(&h.home))?;
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_admission BEFORE INSERT ON sessions
+            BEGIN SELECT RAISE(ABORT, 'admission failed'); END;",
+        )?;
+        let body = json!({"prompt":"hello","projectRoot":h.root}).to_string();
+        let result = handle_request_with_runtime(
+            "POST",
+            "/api/v1/main-session/turn",
+            &h.home,
+            None,
+            Some(&body),
+            &h.runtime,
+        );
+        assert!(result.is_err());
+        assert!(h.runtime.launches.borrow().is_empty());
+        assert!(main_session::get_main_session(&conn, INSTANCE_MAIN_SCOPE_KEY)?.is_none());
+        conn.execute_batch("DROP TRIGGER refuse_admission")?;
+        assert_eq!(first_turn(&h)["conversation"], "init");
+        Ok(())
     }
 
     #[test]
