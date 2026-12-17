@@ -138,7 +138,8 @@ fn expected_assignment(packet: &Value, request: &Request<'_>) -> Result<String> 
 /// owner stop or a withdrawn grant is ordered before or after this decision, never across it.
 fn authorize(conn: &Connection, home: &Path, packet: &Value) -> Result<()> {
     stop::check(conn, packet)?;
-    super::placement::current(home, &packet["invocation"])?;
+    super::placement::current(home, &packet["invocation"])
+        .map_err(|_| super::placement_refused())?;
     authorize_host_entry(conn, packet)?;
     let until = packet["executionBinding"]["authorization"]["validUntil"]
         .as_str()

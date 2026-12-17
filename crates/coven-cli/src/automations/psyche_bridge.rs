@@ -243,7 +243,14 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
-/// The digest profile and the four separately enrolled pair profiles.
+/// Do not disclose private role details or report a policy denial as a server failure.
+pub(super) fn placement_refused() -> anyhow::Error {
+    refused(
+        ErrorCode::AuthorityRequired,
+        "Current familiar placement authorization required.",
+    )
+}
+/// The digest profile and the separately enrolled pair profiles.
 fn bridge_profile(profile: &str) -> bool {
     profile == PROFILE || pair_profile(profile)
 }
@@ -828,7 +835,7 @@ fn host_admission(tx: &Connection, home: &Path, packet: &Value, nonce: &str) -> 
         "unreserved invocation"
     );
     stop::check(tx, packet)?;
-    placement::current(home, inv)?;
+    placement::current(home, inv).map_err(|_| placement_refused())?;
     authorize_host_entry(tx, packet)?;
     let now = UtcTime::now();
     let binding = &packet["executionBinding"];
