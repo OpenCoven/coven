@@ -656,14 +656,14 @@ mod tests {
                     session_id: session_id.to_owned(),
                 })
                 .is_err(),
-                "unsafe session id was accepted: {session_id:?}"
+                "unsafe session id was accepted"
             );
             assert!(
                 write_path(WriteEndpoint::SessionKill {
                     session_id: session_id.to_owned(),
                 })
                 .is_err(),
-                "unsafe session id was accepted: {session_id:?}"
+                "unsafe session id was accepted"
             );
         }
 
