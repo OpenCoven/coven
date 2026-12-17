@@ -84,7 +84,7 @@
                 "absent": ["git switch", "gh pr merge"]}},
     {"name": "on-default-branch-at-allocation-capacity",
      "override": {"git branch --show-current": [0, "main\n", ""],
-                  "python3 scripts/task-worktree.py inventory": [0, "{\"counts\": {\"task worktrees\": 16, \"local branches\": 5, \"origin branches\": 2, \"stray remote refs\": 0}}", ""]},
+                  "python3 scripts/task-worktree.py inventory": [0, "{\"counts\": {\"task worktrees\": 24, \"local branches\": 5, \"origin branches\": 2, \"stray remote refs\": 0}}", ""]},
      "expect": {"delivery": "handoff", "states": {"on-default-branch": "block", "allocation-capacity": "block"},
                 "commands": ["python3 scripts/task-worktree.py inventory", "docs/development/worktree-lifecycle.md"],
                 "absent": ["task-worktree.py create", "git switch", "gh pr merge"]}},
