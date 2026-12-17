@@ -889,7 +889,7 @@ fn policy_replacement_keeps_a_factor_but_reinstallation_retires_it() {
         revision: head.revision + 1,
         previous_digest: Some(head.digest),
         policy: tightened,
-        nonce: [93; 32],
+        nonce: rand::random::<[u8; 32]>(),
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
