@@ -14,6 +14,28 @@ spec.loader.exec_module(fixtures)
 
 
 class ReadinessTests(fixtures.ConfigTests):
+    def test_read_only_home_reports_storage_before_any_command(self):
+        import errno
+
+        failure = OSError(errno.EROFS, "private filesystem detail")
+        with patch("readiness.tempfile.TemporaryDirectory", side_effect=failure) as create:
+            report = readiness.verify(self.root, Path(self.temp.name) / "cache", run=self.runner())
+        create.assert_called_once_with(prefix="cv-", dir="/tmp")
+        self.assertEqual(report["blocked_stage"], "runtime_home")
+        self.assertIn("/tmp", report["diagnostic"])
+        self.assertNotIn("private filesystem detail", json.dumps(report))
+        self.assertFalse(report["development_ready"] or report["operational_ready"])
+        self.assertEqual(self.commands, [])
+
+    def test_runtime_home_cleanup_failure_revokes_readiness(self):
+        with patch("readiness.tempfile.TemporaryDirectory") as create:
+            create.return_value.__enter__.return_value = str(Path(self.temp.name) / "home")
+            create.return_value.__exit__.side_effect = OSError("private cleanup error")
+            report = readiness.verify(self.root, Path(self.temp.name) / "cache", run=self.runner())
+        self.assertFalse(report["development_ready"] or report["operational_ready"])
+        self.assertEqual(report["blocked_stage"], "runtime_home")
+        self.assertNotIn("private cleanup error", json.dumps(report))
+
     def runner(self, failing=None, mutate=False):
         self.commands = []
         def run(argv, **kwargs):

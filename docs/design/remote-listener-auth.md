@@ -16,8 +16,8 @@ OpenCoven/coven-pocket (tracked there as coven-pocket#6). Tracking: #463.
 Today the daemon's only trust boundary is same-user filesystem access to the
 Unix socket; the optional TCP listener is loopback-only and unauthenticated,
 and remote reachability is delegated to SSH or Tailscale
-([Remote access](/daemon/remote-access)). That is the deliberate MVP posture —
-[AUTH.md](/AUTH) explicitly forbids tunneling the raw socket into a
+([Remote access](../daemon/remote-access.md)). That is the deliberate MVP posture —
+[AUTH.md](../AUTH.md) explicitly forbids tunneling the raw socket into a
 network service and calling it authenticated.
 
 This design adds the "separate auth design" AUTH.md calls for: an **opt-in
@@ -65,7 +65,7 @@ What already exists — the remote listener composes with all of it:
   returns `apiVersion: "coven.daemon.v1"`, the coven version, a capabilities
   block, `DaemonStatus` (including **pid** and socket path), and a hub
   summary. `X-Coven-Api-Version` negotiation and structured error envelopes
-  already exist ([API contract](/reference/api-contract)).
+  already exist ([API contract](../reference/api-contract.md)).
 - **Pocket MVP** (coven-pocket#6): the phone reaches a loopback daemon over
   Tailscale or `ssh -L`, probing `/health`. It authenticates at the network
   layer only.
@@ -206,8 +206,8 @@ phone plus revoke covers rotation).
 
 - `crates/coven-cli/src/daemon.rs` — TCP transport, loopback guard,
   Host/Origin guard, timeouts, body caps, fail-closed uid checks.
-- [`docs/AUTH.md`](/AUTH) — current same-user posture and the explicit
+- [`docs/AUTH.md`](../AUTH.md) — current same-user posture and the explicit
   requirement that remote surfaces get a separate auth + pairing design.
-- [Remote access](/daemon/remote-access) — the tunnel patterns this design
+- [Remote access](../daemon/remote-access.md) — the tunnel patterns this design
   complements (and does not replace).
 - OpenCoven/coven-pocket#6 — the companion-mode MVP this unblocks.

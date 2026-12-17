@@ -1,0 +1,37 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "coven-familiars",
+  "version": "0.1.0",
+  "description": "Chat with your existing OpenCoven familiars through your local Coven daemon.",
+  "author": {
+    "name": "OpenCoven",
+    "url": "https://opencoven.ai"
+  },
+  "homepage": "https://opencoven.ai",
+  "repository": "https://github.com/OpenCoven/coven",
+  "license": "MIT",
+  "keywords": ["opencoven", "familiars", "chat", "codex"],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "Coven Familiars",
+        "shortDescription": "Chat with your familiars",
+        "longDescription": "Choose an existing familiar, send a message through Coven, and read its session output in Codex. Uses your local daemon and the selected Codex or Claude runtime, with their existing permissions.",
+        "developerName": "OpenCoven",
+        "category": "Communication",
+        "capabilities": ["Read", "Write"],
+        "brandColor": "#8E3DFF",
+        "composerIcon": "./assets/opencoven.svg",
+        "logo": "./assets/opencoven.svg",
+        "websiteURL": "https://opencoven.ai",
+        "supportURL": "https://github.com/OpenCoven/coven/issues",
+        "defaultPrompt": [
+          "Show my familiars.",
+          "Help me chat with one of my familiars.",
+          "Continue my familiar's conversation."
+        ]
+      }
+    }
+  }
+}

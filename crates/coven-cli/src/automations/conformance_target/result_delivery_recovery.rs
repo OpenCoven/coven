@@ -1,9 +1,9 @@
 //! Actual result-delivery deferral, rollback and failure isolation through the
 //! production discharge path. No runtime launch, inbox turn or release claim.
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use rusqlite::{ffi::SQLITE_CONSTRAINT_TRIGGER, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -160,11 +160,11 @@ pub(super) fn evaluate(vector: &Value) -> Result<(bool, Vec<Value>), &'static st
     Ok((passed, observations))
 }
 
-pub(super) fn at(base: DateTime<Utc>, seconds: i64) -> DateTime<Utc> {
-    base + chrono::Duration::seconds(seconds)
+pub(super) fn at(base: UtcTime, seconds: i64) -> UtcTime {
+    base + jiff::SignedDuration::from_secs(seconds)
 }
 
-pub(super) fn iso(instant: DateTime<Utc>) -> String {
+pub(super) fn iso(instant: UtcTime) -> String {
     instant.millis_z()
 }
 
@@ -172,7 +172,7 @@ pub(super) fn iso(instant: DateTime<Utc>) -> String {
 /// its `pending` delivery obligation in the same guarded update.
 pub(super) fn settle_run(
     conn: &Connection,
-    base: DateTime<Utc>,
+    base: UtcTime,
     automation_id: &str,
     run_id: &str,
     started: i64,
@@ -213,7 +213,7 @@ pub(super) fn settle_run(
 /// result fails.
 fn settle_unreadable_run(
     conn: &Connection,
-    base: DateTime<Utc>,
+    base: UtcTime,
     definition: &RoutineDefinition,
 ) -> Result<String, &'static str> {
     let outcome = crate::automations::runner::run_routine_now(
@@ -341,9 +341,7 @@ fn settled_record_refuses_change(
 }
 
 fn case_matches(case: &Case) -> Result<(bool, Value), &'static str> {
-    let base = DateTime::parse_from_rfc3339(BASE)
-        .map_err(|_| FAILED)?
-        .with_timezone(&Utc);
+    let base = crate::timestamp::parse_rfc3339(BASE).map_err(|_| FAILED)?;
     let home = scheduler_conformance_tempdir()?;
     crate::daemon::ensure_private_coven_home(home.path()).map_err(|_| FAILED)?;
     let path = crate::api::store_path(home.path());

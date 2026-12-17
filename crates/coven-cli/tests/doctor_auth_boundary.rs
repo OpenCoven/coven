@@ -72,6 +72,13 @@ impl ProbeFixture {
     fn run_command(&self, label: &str, mode: &str, args: &[&str]) -> Result<ProbeRun> {
         let home = self.root.join(format!("home-{label}"));
         let config = self.root.join(format!("config-{label}"));
+        // A busy macOS host can block creation of the first invocation log
+        // longer than the whole engine budget (#2027). Bind before timing.
+        #[cfg(unix)]
+        let recorder = ProbeRecorder::new()?;
+        #[cfg(unix)]
+        let log = recorder.path();
+        #[cfg(not(unix))]
         let log = self.root.join(format!("invocations-{label}.log"));
         let descendant_pid_file = self.root.join(format!("descendant-{label}.pid"));
         fs::create_dir_all(&home)?;
@@ -97,12 +104,25 @@ impl ProbeFixture {
         let started = Instant::now();
         let output = command
             .output()
-            .context("run coven doctor with auth probe")?;
+            .with_context(|| format!("{label} could not run CLI after {:?}", started.elapsed()))?;
         let elapsed = started.elapsed();
-        let invocations = read_invocations(&log)?;
+        let status = output.status;
+        anyhow::ensure!(status.success(), "{label} CLI {status} after {elapsed:?}");
+        #[cfg(unix)]
+        let records = recorder.read();
+        #[cfg(not(unix))]
+        let records = read_invocations(&log);
+        let invocations = records.with_context(|| {
+            format!("{label} CLI {status} after {elapsed:?}, invalid probe evidence")
+        })?;
         let descendant_pid = fs::read_to_string(&descendant_pid_file)
             .ok()
             .and_then(|value| value.trim().parse().ok());
+        eprintln!(
+            "probe summary {label} CLI {status} after {elapsed:?}, invocations={}, descendant={}",
+            invocations.len(),
+            descendant_pid.is_some()
+        );
         Ok(ProbeRun {
             output,
             elapsed,
@@ -124,7 +144,6 @@ fn doctor_auth_boundary_is_offline_hermetic_and_failure_bounded() -> Result<()> 
     let fixture = ProbeFixture::new()?;
 
     let configured = fixture.run("configured", "configured", true)?;
-    assert_success("configured auth", &configured.output);
     let configured_json = parse_json("configured auth", &configured.output)?;
     assert_eq!(credential_status(&configured_json, "engine"), "warn");
     assert_eq!(
@@ -150,24 +169,22 @@ fn doctor_auth_boundary_is_offline_hermetic_and_failure_bounded() -> Result<()> 
     assert_only_local_engine_probes(&configured.invocations);
 
     let unconfigured = fixture.run("unconfigured", "unconfigured", false)?;
-    assert_success("unconfigured auth", &unconfigured.output);
     let prose = String::from_utf8_lossy(&unconfigured.output.stdout);
     assert!(
         prose.contains("[--] Coven Code (engine) — authentication not configured"),
-        "unconfigured engine auth must be advisory:\n{prose}"
+        "unconfigured engine auth must be advisory"
     );
     assert!(
         !prose.contains("[!!] Coven Code (engine)"),
-        "unconfigured engine auth must not look blocking:\n{prose}"
+        "unconfigured engine auth must not look blocking"
     );
     assert!(
         prose.contains("verify provider access with an explicitly authorized test turn"),
-        "setup commands must not be presented as provider verification:\n{prose}"
+        "setup commands must not be presented as provider verification"
     );
     assert_only_local_engine_probes(&unconfigured.invocations);
 
     let exit_two = fixture.run("exit-two", "exit2", true)?;
-    assert_success("non-contract auth exit", &exit_two.output);
     let exit_two_json = parse_json("non-contract auth exit", &exit_two.output)?;
     assert_eq!(credential_status(&exit_two_json, "engine"), "warn");
     assert_eq!(
@@ -177,7 +194,6 @@ fn doctor_auth_boundary_is_offline_hermetic_and_failure_bounded() -> Result<()> 
     assert_only_local_engine_probes(&exit_two.invocations);
 
     let timed_out = fixture.run("timeout", "timeout", true)?;
-    assert_success("timed-out auth probe", &timed_out.output);
     anyhow::ensure!(
         timed_out.elapsed < Duration::from_secs(12),
         "Doctor did not enforce its shared engine-probe deadline: {:?}",
@@ -200,7 +216,6 @@ fn doctor_auth_boundary_is_offline_hermetic_and_failure_bounded() -> Result<()> 
 
     let assert_descendant = |label: &str| -> Result<()> {
         let descendant = fixture.run(label, "descendant", true)?;
-        assert_success("stdout-holding descendant", &descendant.output);
         anyhow::ensure!(
             descendant.elapsed < Duration::from_secs(12),
             "a descendant-held stdout pipe escaped Doctor's bound: {:?}",
@@ -271,7 +286,6 @@ fn assert_probe_cleanup(run: &ProbeRun) {
 fn doctor_version_probe_is_bounded_and_cleans_up() -> Result<()> {
     let fixture = ProbeFixture::new()?;
     let run = fixture.run("version-timeout", "version-timeout", true)?;
-    assert_success("version timeout", &run.output);
     assert_probe_cleanup(&run);
     assert_doctor_deadline(&run);
     let document = parse_json("version timeout", &run.output)?;
@@ -289,13 +303,12 @@ fn doctor_version_probe_is_bounded_and_cleans_up() -> Result<()> {
 fn cli_version_remains_available_when_the_engine_probe_hangs() -> Result<()> {
     let fixture = ProbeFixture::new()?;
     let run = fixture.run_command("cli-version", "version-timeout", &["--version"])?;
-    assert_success("CLI version with hung engine", &run.output);
     assert_probe_cleanup(&run);
     assert_doctor_deadline(&run);
     let version = String::from_utf8_lossy(&run.output.stdout);
     assert!(version.starts_with("coven "));
-    assert!(version.contains("engine coven-code unknown"), "{version}");
-    assert!(!version.contains("engine not installed"), "{version}");
+    assert!(version.contains("engine coven-code unknown"));
+    assert!(!version.contains("engine not installed"));
     assert_eq!(run.invocations.len(), 1);
     assert_eq!(run.invocations[0].args, ["--version"]);
     Ok(())
@@ -305,7 +318,6 @@ fn cli_version_remains_available_when_the_engine_probe_hangs() -> Result<()> {
 fn doctor_version_descendants_do_not_hold_output_open() -> Result<()> {
     let fixture = ProbeFixture::new()?;
     let run = fixture.run("version-descendant", "version-descendant", true)?;
-    assert_success("version stdout holder", &run.output);
     assert!(
         run.descendant_pid.is_some(),
         "fixture must spawn a descendant"
@@ -322,7 +334,6 @@ fn doctor_version_descendants_do_not_hold_output_open() -> Result<()> {
 fn doctor_combined_engine_faults_share_one_deadline() -> Result<()> {
     let fixture = ProbeFixture::new()?;
     let run = fixture.run("combined-timeout", "combined-timeout", true)?;
-    assert_success("combined slow engine probes", &run.output);
     assert_probe_cleanup(&run);
     assert_doctor_deadline(&run);
     let document = parse_json("combined slow engine probes", &run.output)?;
@@ -354,7 +365,6 @@ fn doctor_version_failures_remain_private_and_unavailable() -> Result<()> {
     let fixture = ProbeFixture::new()?;
     for mode in ["version-flood", "version-malformed", "version-nonzero"] {
         let run = fixture.run(mode, mode, true)?;
-        assert_success(mode, &run.output);
         assert_probe_cleanup(&run);
         let document = parse_json(mode, &run.output)?;
         let engine = check(&document, "engine");
@@ -387,32 +397,86 @@ fn path_containing_only(bin_dir: &Path) -> Result<OsString> {
     std::env::join_paths([bin_dir]).context("construct isolated probe PATH")
 }
 
+// Each datagram holds one complete invocation. No network interface, helper
+// thread or inherited descriptor is needed. The CLI has exited before we drain.
+#[cfg(unix)]
+struct ProbeRecorder {
+    socket: std::os::unix::net::UnixDatagram,
+    directory: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl ProbeRecorder {
+    fn new() -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        // The host's TMPDIR plus a test name can exceed sockaddr_un.sun_path.
+        let directory = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let socket = std::os::unix::net::UnixDatagram::bind(directory.path().join("events"))?;
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket, directory })
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.path().join("events")
+    }
+
+    fn read(&self) -> Result<Vec<Invocation>> {
+        let mut text = String::new();
+        let mut bytes = [0; 512];
+        loop {
+            match self.socket.recv(&mut bytes) {
+                Ok(n) => {
+                    anyhow::ensure!(n < bytes.len(), "oversized probe receipt");
+                    let line = std::str::from_utf8(&bytes[..n])?;
+                    anyhow::ensure!(
+                        line.ends_with('\n') && line.lines().count() == 1,
+                        "incomplete probe receipt"
+                    );
+                    text.push_str(line);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        parse_invocations(&text)
+    }
+}
+
 fn read_invocations(path: &Path) -> Result<Vec<Invocation>> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("read invocation log {}", path.display()))?;
-    text.lines()
-        .map(|line| {
-            let mut fields = line.splitn(3, '\t');
-            let executable = fields.next().unwrap_or_default().to_string();
-            let pid = fields
-                .next()
-                .context("invocation log missing pid")?
-                .parse::<u32>()
-                .context("invocation log pid is not numeric")?;
-            let args = fields
-                .next()
-                .unwrap_or_default()
-                .split('\u{1f}')
-                .filter(|arg| !arg.is_empty())
-                .map(str::to_string)
-                .collect();
-            Ok(Invocation {
-                executable,
-                pid,
-                args,
-            })
-        })
-        .collect()
+    parse_invocations(&fs::read_to_string(path).context("read invocation log")?)
+}
+
+fn parse_invocations(text: &str) -> Result<Vec<Invocation>> {
+    anyhow::ensure!(!text.is_empty(), "no probe invocation recorded");
+    anyhow::ensure!(text.ends_with('\n'), "truncated probe receipt");
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let executable = fields.next().context("missing probe executable")?;
+        anyhow::ensure!(executable == "coven-code", "unexpected probe executable");
+        let pid = fields.next().context("missing probe pid")?.parse::<u32>()?;
+        anyhow::ensure!(pid != 0, "invalid probe pid");
+        let args = fields.next().context("missing probe arguments")?;
+        let expected = match records.len() {
+            0 => "--version",
+            1 => "auth\u{1f}status\u{1f}--json",
+            _ => anyhow::bail!("unexpected additional probe"),
+        };
+        anyhow::ensure!(
+            args == expected,
+            "missing or unexpected probe at position {}",
+            records.len() + 1
+        );
+        records.push(Invocation {
+            executable: executable.to_owned(),
+            pid,
+            args: args.split('\u{1f}').map(str::to_owned).collect(),
+        });
+    }
+    Ok(records)
 }
 
 fn assert_only_local_engine_probes(invocations: &[Invocation]) {
@@ -442,13 +506,8 @@ fn assert_only_local_engine_probes(invocations: &[Invocation]) {
 }
 
 fn parse_json(label: &str, output: &Output) -> Result<Value> {
-    serde_json::from_slice(&output.stdout).with_context(|| {
-        format!(
-            "{label} did not emit one JSON document\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-    })
+    serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("{label} did not emit one JSON document"))
 }
 
 fn check<'a>(document: &'a Value, id: &str) -> &'a Value {
@@ -457,7 +516,7 @@ fn check<'a>(document: &'a Value, id: &str) -> &'a Value {
         .expect("Doctor checks array")
         .iter()
         .find(|check| check["id"] == id)
-        .unwrap_or_else(|| panic!("missing Doctor check {id}: {document}"))
+        .unwrap_or_else(|| panic!("missing Doctor check {id}"))
 }
 
 fn harness_status<'a>(document: &'a Value, harness: &str) -> &'a str {
@@ -484,16 +543,6 @@ fn credential_hint<'a>(document: &'a Value, harness: &str) -> &'a str {
         .expect("credential hint string")
 }
 
-fn assert_success(label: &str, output: &Output) {
-    assert!(
-        output.status.success(),
-        "{label} failed\nstatus: {}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
 fn process_is_running(pid: u32) -> bool {
     let pid = Pid::from_u32(pid);
     let mut system = System::new().expect("initialize process inspection");
@@ -510,4 +559,64 @@ fn assert_process_stopped(pid: u32, label: &str) {
         !process_is_running(pid),
         "Doctor returned without stopping {label} pid {pid}"
     );
+}
+
+#[test]
+fn probe_log_rejects_missing_empty_truncated_and_lost_first_invocations() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let log = root.path().join("probe.log");
+    assert!(read_invocations(&log).is_err(), "missing log");
+    let version = "coven-code\t23\t--version\n";
+    let auth = "coven-code\t29\tauth\u{1f}status\u{1f}--json\n";
+    for invalid in [
+        "",
+        "coven-code\t",
+        "coven-code\t23\t--version",
+        "coven-code\t0\t--version\n",
+        "coven-code\t23\t--vers\n",
+        "coven-code\t23\t--version\u{1f}\n",
+        "codex\t23\t--version\n",
+        auth,
+    ] {
+        fs::write(&log, invalid)?;
+        assert!(read_invocations(&log).is_err(), "invalid probe evidence");
+    }
+    fs::write(&log, format!("{version}coven-code\t29\tauth"))?;
+    assert!(read_invocations(&log).is_err(), "truncated second probe");
+    fs::write(&log, format!("{version}{auth}"))?;
+    assert_only_local_engine_probes(&read_invocations(&log)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recorder_requires_one_complete_invocation_per_datagram() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixDatagram;
+
+    let recorder = ProbeRecorder::new()?;
+    assert_eq!(
+        fs::metadata(recorder.directory.path())?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(recorder.read().is_err(), "no engine started");
+    let sender = UnixDatagram::unbound()?;
+    for invalid in [
+        b"coven-code\t23\t--version".as_slice(),
+        b"coven-code\t23\t--version\ncoven-code\t29\tauth\x1fstatus\x1f--json\n",
+        &[b'x'; 513],
+    ] {
+        sender.send_to(invalid, recorder.path())?;
+        assert!(recorder.read().is_err(), "invalid datagram");
+    }
+    sender.send_to(b"coven-code\t23\t--version\n", recorder.path())?;
+    sender.send_to(
+        b"coven-code\t29\tauth\x1fstatus\x1f--json\n",
+        recorder.path(),
+    )?;
+    assert_only_local_engine_probes(&recorder.read()?);
+    Ok(())
 }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 
 struct Fixture {
     home: tempfile::TempDir,
-    now: DateTime<Utc>,
+    now: UtcTime,
     policy: IntroductionPolicy,
     source: SigningKey,
     step_up: SigningKey,
@@ -30,7 +30,7 @@ fn sign(key: &SigningKey, bytes: &[u8]) -> String {
 impl Fixture {
     fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
-        let now = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let source = SigningKey::from_slice(&[1; 32]).unwrap();
         let step_up = SigningKey::from_slice(&[2; 32]).unwrap();
         let destination = SigningKey::from_slice(&[3; 32]).unwrap();
@@ -47,7 +47,7 @@ impl Fixture {
         };
         let mut grant =
             DeviceGrant::for_device(source_id, &public(&source), scopes.clone(), now).unwrap();
-        grant.expires_at = Some(now + chrono::Duration::days(2));
+        grant.expires_at = Some(now + jiff::SignedDuration::from_hours(2 * 24));
         DeviceRegistry::load(home.path())
             .unwrap()
             .register_with_grant_and_authorization(
@@ -77,7 +77,7 @@ impl Fixture {
             now,
         )
         .unwrap();
-        destination_grant.expires_at = Some(now + chrono::Duration::hours(1));
+        destination_grant.expires_at = Some(now + jiff::SignedDuration::from_hours(1));
         let request = IntroductionRequest {
             version: 1,
             audience: [7; 32],
@@ -92,7 +92,7 @@ impl Fixture {
             grant: destination_grant,
             nonce: [9; 32],
             issued_at: now,
-            expires_at: now + chrono::Duration::seconds(60),
+            expires_at: now + jiff::SignedDuration::from_secs(60),
         };
         Self {
             home,
@@ -250,18 +250,18 @@ fn trusted_device_introduction_binds_every_material_field() {
                 r.issued_at,
             )
             .unwrap();
-            r.grant.expires_at = Some(r.issued_at + chrono::Duration::hours(1));
+            r.grant.expires_at = Some(r.issued_at + jiff::SignedDuration::from_hours(1));
         },
         |r| r.grant.scopes.push(DeviceScope::DeviceAdmin),
         |r| r.device_name.push_str(" changed"),
         |r| r.device_context.push_str(" changed"),
         |r| r.nonce = [10; 32],
-        |r| r.expires_at += chrono::Duration::seconds(1),
-        |r| r.grant.expires_at = Some(r.issued_at + chrono::Duration::hours(2)),
+        |r| r.expires_at += jiff::SignedDuration::from_secs(1),
+        |r| r.grant.expires_at = Some(r.issued_at + jiff::SignedDuration::from_hours(2)),
         |r| r.grant.id = Uuid::from_u128(90),
         |r| r.introducer_grant_id = Uuid::from_u128(91),
         |r| r.introducer_revocation_epoch = 1,
-        |r| r.issued_at -= chrono::Duration::seconds(1),
+        |r| r.issued_at -= jiff::SignedDuration::from_secs(1),
     ];
     for (index, mutate) in mutations.into_iter().enumerate() {
         let mut request = f.request.clone();
@@ -361,7 +361,7 @@ fn trusted_device_introduction_reloads_revocation_suspension_grants_and_keys() {
                         current.restrictions.clone(),
                         current.minimum_assurance,
                         f.now,
-                        f.now + chrono::Duration::hours(1),
+                        f.now + jiff::SignedDuration::from_hours(1),
                     )
                     .unwrap();
                 registry
@@ -386,8 +386,8 @@ fn trusted_device_introduction_refuses_time_boundaries_and_wrong_instances() {
     let authority = f.authority();
     let approval = f.approval(&authority);
     for now in [
-        f.now - chrono::Duration::milliseconds(1),
-        f.now + chrono::Duration::seconds(31),
+        f.now - jiff::SignedDuration::from_millis(1),
+        f.now + jiff::SignedDuration::from_secs(31),
         f.request.expires_at,
     ] {
         assert!(authority
@@ -405,7 +405,7 @@ fn trusted_device_introduction_refuses_time_boundaries_and_wrong_instances() {
             &f.request,
             &f.destination_signature(),
             &approval,
-            f.now + chrono::Duration::seconds(30),
+            f.now + jiff::SignedDuration::from_secs(30),
         )
         .unwrap();
 }
@@ -545,7 +545,7 @@ fn trusted_device_introduction_expired_source_and_missing_admin_fail_closed() {
                 current.restrictions.clone(),
                 current.minimum_assurance,
                 f.now,
-                f.now + chrono::Duration::seconds(2),
+                f.now + jiff::SignedDuration::from_secs(2),
             )
             .unwrap();
         f.request.introducer_grant_id = grant.id;
@@ -564,7 +564,7 @@ fn trusted_device_introduction_expired_source_and_missing_admin_fail_closed() {
                     &f.request,
                     &f.destination_signature(),
                     &approval,
-                    f.now + chrono::Duration::seconds(2)
+                    f.now + jiff::SignedDuration::from_secs(2)
                 )
                 .is_err());
         }
@@ -582,7 +582,7 @@ fn trusted_device_introduction_policy_and_delegation_constraints_are_enforced_be
             2 => f.policy.maximum_grant_lifetime_seconds = 10,
             3 => f.request.grant.expires_at = None,
             4 => f.request.grant.scopes = vec![DeviceScope::IdentityAdmin],
-            5 => f.request.grant.not_before = f.now + chrono::Duration::seconds(1),
+            5 => f.request.grant.not_before = f.now + jiff::SignedDuration::from_secs(1),
             6 => {
                 let registry = DeviceRegistry::load(f.home.path()).unwrap();
                 let current = registry
@@ -599,7 +599,7 @@ fn trusted_device_introduction_policy_and_delegation_constraints_are_enforced_be
                         restrictions,
                         current.minimum_assurance,
                         f.now,
-                        f.now + chrono::Duration::days(1),
+                        f.now + jiff::SignedDuration::from_hours(24),
                     )
                     .unwrap();
                 f.request.introducer_grant_id = grant.id;
@@ -761,7 +761,7 @@ fn trusted_device_introduction_does_not_assert_transport_evidence() {
             restrictions,
             current.minimum_assurance,
             f.now,
-            f.now + chrono::Duration::days(1),
+            f.now + jiff::SignedDuration::from_hours(24),
         )
         .unwrap();
     f.request.introducer_grant_id = grant.id;

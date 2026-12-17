@@ -14,12 +14,12 @@
 //! no longer verifies or was never consumed by this dispatch refuses the
 //! launch before the harness starts.
 
+use crate::timestamp::UtcTime;
 use std::fmt;
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Context;
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
@@ -156,7 +156,7 @@ pub(crate) struct Authorized {
 pub(crate) fn launch_scopes(
     conn: &Connection,
     launch: &ScopedLaunch<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Authorized, LaunchRefusal> {
     let unavailable = |error: anyhow::Error| LaunchRefusal::Unavailable(format!("{error:#}"));
     let projection = launch.projection;
@@ -274,7 +274,7 @@ pub(crate) fn launch_scopes(
 pub(crate) fn prepare(
     conn: &Connection,
     launch: &ScopedLaunch<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Prepared, LaunchRefusal> {
     prepare_gated(conn, launch, now, |authorized| {
         let service = authorized
@@ -296,7 +296,7 @@ pub(crate) fn prepare(
 pub(crate) fn prepare_with_gate(
     conn: &Connection,
     launch: &ScopedLaunch<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
     gate: impl FnOnce(&Authorized) -> anyhow::Result<Box<dyn Gate>>,
 ) -> Result<Prepared, LaunchRefusal> {
     prepare_gated(conn, launch, now, gate)
@@ -305,7 +305,7 @@ pub(crate) fn prepare_with_gate(
 fn prepare_gated(
     conn: &Connection,
     launch: &ScopedLaunch<'_>,
-    now: DateTime<Utc>,
+    now: UtcTime,
     gate: impl FnOnce(&Authorized) -> anyhow::Result<Box<dyn Gate>>,
 ) -> Result<Prepared, LaunchRefusal> {
     let authorized = launch_scopes(conn, launch, now)?;
@@ -334,13 +334,13 @@ pub(crate) mod test_support {
     //! note and a sibling the grant does not name.
 
     use crate::timestamp::Rfc3339;
+    use crate::timestamp::UtcTime;
     use std::fs;
     use std::io::Cursor;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use chrono::{DurationRound, TimeDelta, Utc};
     use serde_json::{json, Value};
 
     use crate::api::{NoopSessionRuntime, SessionLaunch, SessionRuntime};
@@ -448,13 +448,11 @@ pub(crate) mod test_support {
         /// daemon, as the scheduler does: a real `scheduled` occurrence.
         pub(crate) fn schedule(&self, id: &str) -> String {
             let conn = &self.home.conn;
-            let now = Utc::now()
-                .duration_trunc(TimeDelta::milliseconds(1))
-                .unwrap();
+            let now = crate::timestamp::truncate_millis(UtcTime::now()).unwrap();
             // The routine was created a moment ago, so no slot of its daily
             // schedule is due yet: date its revision two days back, as if it
             // had been active since, so the latest slot is.
-            let since = (now - TimeDelta::days(2)).millis_z();
+            let since = (now - jiff::SignedDuration::from_hours(2 * 24)).millis_z();
             conn.execute(
                 "UPDATE automation_definitions SET created_at = ?2, updated_at = ?2 WHERE id = ?1",
                 rusqlite::params![id, since],
@@ -475,7 +473,7 @@ pub(crate) mod test_support {
                 crate::automations::occurrences::plan_latest_due_occurrence(
                     conn,
                     &definition,
-                    now - TimeDelta::days(2),
+                    now - jiff::SignedDuration::from_hours(2 * 24),
                     now,
                 )
                 .unwrap(),
@@ -517,9 +515,7 @@ pub(crate) mod test_support {
             &self,
             runtime: R,
         ) -> (crate::automations::runner::DispatchReport, R) {
-            let now = Utc::now()
-                .duration_trunc(TimeDelta::milliseconds(1))
-                .unwrap();
+            let now = crate::timestamp::truncate_millis(UtcTime::now()).unwrap();
             let report = crate::automations::runner::dispatch_claimed_occurrences_with_clock(
                 &self.home.conn,
                 &runtime,
@@ -623,7 +619,7 @@ pub(crate) mod test_support {
             anyhow::ensure!(harness == envelope.harness, "another harness");
             crate::automations::scoped_read::admission::preflight(coven_home, envelope, program)
                 .map(|_| ())
-                .map_err(|error| anyhow::anyhow!("{error}"))
+                .map_err(anyhow::Error::new)
         }
 
         fn launch_authorized_contained_adopted_session(
@@ -719,7 +715,6 @@ mod tests {
 
     use crate::timestamp::Rfc3339;
 
-    use chrono::Utc;
     use serde_json::{json, Value};
 
     use super::test_support::{r0, read, read_through, scope, Fixture, GRANTED};
@@ -743,8 +738,12 @@ mod tests {
         let fixture = Fixture::new();
         fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
         let (_run, launched) = fixture.dispatch("notes");
-        let prepared = prepare(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-            .expect("the granted launch is admitted");
+        let prepared = prepare(
+            &fixture.home.conn,
+            &fixture.launch(&launched),
+            UtcTime::now(),
+        )
+        .expect("the granted launch is admitted");
         assert_eq!(
             &prepared.args[..CLAUDE_R0_SCOPED_READ.args.len()],
             CLAUDE_R0_SCOPED_READ.args
@@ -790,8 +789,12 @@ mod tests {
             "ACTIVE",
         );
         let (_run, launched) = fixture.dispatch("notes");
-        let prepared = prepare(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-            .expect("the launch is admitted");
+        let prepared = prepare(
+            &fixture.home.conn,
+            &fixture.launch(&launched),
+            UtcTime::now(),
+        )
+        .expect("the launch is admitted");
         let outside = fixture.outside.join("secret.md");
         let results = read_through(
             prepared,
@@ -846,7 +849,7 @@ mod tests {
             [definition.to_string()],
         )
         .unwrap();
-        let prepared = prepare(conn, &fixture.launch(&launched), Utc::now())
+        let prepared = prepare(conn, &fixture.launch(&launched), UtcTime::now())
             .expect("the launch is admitted under the signed scopes");
         let results = read_through(prepared, &[read("notes/today.md"), read("note.txt")]);
         assert_eq!(content(&results[0]), GRANTED);
@@ -862,7 +865,7 @@ mod tests {
             .unwrap()
             .to_owned();
         assert!(matches!(
-            prepare(conn, &fixture.launch(&moved), Utc::now()),
+            prepare(conn, &fixture.launch(&moved), UtcTime::now()),
             Err(LaunchRefusal::ProjectMismatch)
         ));
 
@@ -880,14 +883,14 @@ mod tests {
             projection["runtime"]["descriptorVersion"] = json!("r0-read.1");
         });
         assert!(matches!(
-            prepare(conn, &fixture.launch(&unscoped), Utc::now()),
+            prepare(conn, &fixture.launch(&unscoped), UtcTime::now()),
             Err(LaunchRefusal::NotScoped)
         ));
         let other = repinned(|projection| {
             projection["bindingDigest"]["value"] = json!("0".repeat(64));
         });
         assert!(matches!(
-            prepare(conn, &fixture.launch(&other), Utc::now()),
+            prepare(conn, &fixture.launch(&other), UtcTime::now()),
             Err(LaunchRefusal::BindingMismatch(_))
         ));
 
@@ -910,7 +913,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            prepare(conn, &fixture.launch(&launched), Utc::now()),
+            prepare(conn, &fixture.launch(&launched), UtcTime::now()),
             Err(LaunchRefusal::DecisionUntrusted(_))
         ));
     }
@@ -920,15 +923,19 @@ mod tests {
         let fixture = Fixture::new();
         fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
         let (_run, launched) = fixture.dispatch("notes");
-        let authorized = launch_scopes(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-            .expect("the signed scopes");
+        let authorized = launch_scopes(
+            &fixture.home.conn,
+            &fixture.launch(&launched),
+            UtcTime::now(),
+        )
+        .expect("the signed scopes");
         assert_eq!(authorized.envelope, &CLAUDE_R0_SCOPED_READ);
         assert_eq!(authorized.scopes, [scope("notes/today.md", false)]);
         // COVEN_HOME is not the project the attempt was authorized for.
         let mut inside = launched.clone();
         inside.cwd = fixture.home.path().to_str().unwrap().to_owned();
         assert!(matches!(
-            prepare(&fixture.home.conn, &fixture.launch(&inside), Utc::now()),
+            prepare(&fixture.home.conn, &fixture.launch(&inside), UtcTime::now()),
             Err(LaunchRefusal::ProjectMismatch)
         ));
     }
@@ -946,7 +953,11 @@ mod tests {
         fixture: &Fixture,
         launched: &super::test_support::Launched,
     ) -> AuthorityProfileErrorCode {
-        match prepare(&fixture.home.conn, &fixture.launch(launched), Utc::now()) {
+        match prepare(
+            &fixture.home.conn,
+            &fixture.launch(launched),
+            UtcTime::now(),
+        ) {
             Err(LaunchRefusal::Withdrawn(code, _)) => code,
             Err(other) => panic!("refused for another reason: {other}"),
             Ok(_) => panic!("a withdrawn attempt was admitted"),
@@ -974,7 +985,7 @@ mod tests {
             &session,
             "completed",
             Some(0),
-            &Utc::now().millis_z(),
+            &UtcTime::now().millis_z(),
         )
         .unwrap());
         assert_eq!(
@@ -994,7 +1005,7 @@ mod tests {
             "timeout",
             None,
             None,
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap();
         assert_eq!(
@@ -1010,7 +1021,7 @@ mod tests {
             let session = session_of(&fixture, &run);
             let conn = &fixture.home.conn;
             crate::automations::cancellation::ensure_cancellation_schema(conn).unwrap();
-            let now = Utc::now().millis_z();
+            let now = UtcTime::now().millis_z();
             conn.execute(
                 "INSERT INTO automation_cancellations
                     (adoption_key, request_digest, automation_id, run_id, attempt_id, session_id,

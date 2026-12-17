@@ -445,9 +445,10 @@ impl<S: Read + Write> WebSocketRecords<S> {
     }
 
     /// Fixture barrier only: a pong proves the real router has registered this
-    /// role. It is not endpoint authentication or proof of opposite-peer presence.
+    /// role and finished earlier writes on this connection. It is not endpoint
+    /// authentication or proof of opposite-peer presence.
     #[cfg(test)]
-    pub(super) fn fixture_registration_barrier(&mut self) -> Result<()> {
+    pub(crate) fn fixture_registration_barrier(&mut self) -> Result<()> {
         self.set_deadline(Instant::now() + std::time::Duration::from_secs(30))?;
         self.socket
             .send(Message::Ping(b"registration-fixture".to_vec().into()))?;

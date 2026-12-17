@@ -108,6 +108,12 @@ function fakeClient(overrides: Partial<CovenClient> = {}): CovenClient {
     killSession: vi.fn(async () => undefined),
     sendBoundInput: vi.fn(async () => undefined),
     killBoundSession: vi.fn(async () => undefined),
+    negotiateAdoptionResolution: vi.fn(),
+    launchResolvedSession: vi.fn(),
+    sendResolvedInput: vi.fn(),
+    lookupAdoption: vi.fn(),
+    returnOrFence: vi.fn(),
+    queryAdoptions: vi.fn(),
     launchAdoptedSession: vi.fn(async () => session()),
     sendAdoptedInput: vi.fn(async () => ({
       adopted: true as const,

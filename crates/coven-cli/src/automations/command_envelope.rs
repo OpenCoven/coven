@@ -16,6 +16,7 @@
 //! producer cannot honour is refused with `CAPABILITY_UNSUPPORTED` rather than
 //! dropped.
 
+use crate::timestamp::UtcTime;
 use serde_json::{json, Map, Value};
 
 use super::command_matrix::{refusal_message, refused_command};
@@ -91,7 +92,7 @@ pub(crate) fn route(
     if let Some(expected) = object.get("expectedPrincipalId") {
         if !matches!(
             command,
-            CommandName::MissionSubmit | CommandName::MissionCancel
+            CommandName::MissionSubmit | CommandName::MissionCancel | CommandName::MissionRecover
         ) {
             return refuse(
                 ErrorCode::ValidationFailed,
@@ -116,6 +117,7 @@ pub(crate) fn route(
             | CommandName::RunCancel
             | CommandName::MissionSubmit
             | CommandName::MissionCancel
+            | CommandName::MissionRecover
     ) {
         return stable_run_control(conn, runtime, envelope, command, &command_name, authority);
     }
@@ -235,7 +237,7 @@ fn stable_run_control(
     // The strict flat request structs deliberately do not accept those fields.
     let (execution, event_kind) = match command {
         CommandName::OccurrenceRunNow => (
-            super::run_now::execute_run_now_envelope(conn, runtime, body, chrono::Utc::now()).map(
+            super::run_now::execute_run_now_envelope(conn, runtime, body, UtcTime::now()).map(
                 |answer| match answer {
                     super::run_now::RunNowExecution::Success { payload, replayed } => {
                         Ok((payload, replayed, None))
@@ -246,18 +248,18 @@ fn stable_run_control(
             "automations.occurrence.runNow",
         ),
         CommandName::AttemptRetry => (
-            super::attempt_retry::execute_attempt_retry(conn, body, chrono::Utc::now()).map(
-                |answer| match answer {
+            super::attempt_retry::execute_attempt_retry(conn, body, UtcTime::now()).map(|answer| {
+                match answer {
                     super::attempt_retry::RetryExecution::Success { payload, replayed } => {
                         Ok((payload, replayed, None))
                     }
                     super::attempt_retry::RetryExecution::Rejected(error) => Err(error),
-                },
-            ),
+                }
+            }),
             "automations.attempt.retry",
         ),
         CommandName::OccurrenceRecover => (
-            super::recovery::execute_occurrence_recovery(conn, body, chrono::Utc::now()).map(
+            super::recovery::execute_occurrence_recovery(conn, body, UtcTime::now()).map(
                 |answer| match answer {
                     super::recovery::RecoveryExecution::Success { payload, replayed } => {
                         Ok((payload, replayed, None))
@@ -274,7 +276,7 @@ fn stable_run_control(
                         conn,
                         runtime,
                         body,
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                     ),
                     "automations.occurrence.cancellation",
                 )
@@ -284,7 +286,7 @@ fn stable_run_control(
                         conn,
                         runtime,
                         body,
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                     ),
                     "automations.run.cancellation",
                 )
@@ -294,7 +296,7 @@ fn stable_run_control(
                         conn,
                         runtime,
                         body,
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                         authority,
                     ),
                     "automations.attempt.cancellation",
@@ -311,35 +313,34 @@ fn stable_run_control(
             )
         }
         CommandName::MissionSubmit => (
-            super::missions::execute_mission_submit(
-                conn,
-                runtime,
-                authority,
-                body,
-                chrono::Utc::now(),
-            )
-            .map(|answer| match answer {
-                super::missions::MissionExecution::Success { payload, replayed } => {
-                    Ok((payload, replayed, None))
-                }
-                super::missions::MissionExecution::Rejected(error) => Err(error),
-            }),
+            super::missions::execute_mission_submit(conn, runtime, authority, body, UtcTime::now())
+                .map(|answer| match answer {
+                    super::missions::MissionExecution::Success { payload, replayed } => {
+                        Ok((payload, replayed, None))
+                    }
+                    super::missions::MissionExecution::Rejected(error) => Err(error),
+                }),
             "automations.mission.submit",
         ),
-        CommandName::MissionCancel => (
-            super::missions::execute_mission_cancel(
-                conn,
-                runtime,
-                authority,
-                body,
-                chrono::Utc::now(),
-            )
-            .map(|answer| match answer {
-                super::missions::MissionExecution::Success { payload, replayed } => {
-                    Ok((payload, replayed, None))
+        CommandName::MissionRecover => (
+            super::missions::fence::recover(conn, authority, body, UtcTime::now()).map(|answer| {
+                match answer {
+                    super::missions::MissionExecution::Success { payload, replayed } => {
+                        Ok((payload, replayed, None))
+                    }
+                    super::missions::MissionExecution::Rejected(error) => Err(error),
                 }
-                super::missions::MissionExecution::Rejected(error) => Err(error),
             }),
+            "automations.mission.recover",
+        ),
+        CommandName::MissionCancel => (
+            super::missions::execute_mission_cancel(conn, runtime, authority, body, UtcTime::now())
+                .map(|answer| match answer {
+                    super::missions::MissionExecution::Success { payload, replayed } => {
+                        Ok((payload, replayed, None))
+                    }
+                    super::missions::MissionExecution::Rejected(error) => Err(error),
+                }),
             "automations.mission.cancel",
         ),
         _ => unreachable!("only stable-result run controls use this adapter"),
@@ -389,7 +390,7 @@ fn stable_run_control(
         let first_committed_at = match first_committed_at {
             Ok(at)
                 if super::contract::types::Timestamp::new(at.clone()).is_ok()
-                    && chrono::DateTime::parse_from_rfc3339(&at).is_ok() =>
+                    && crate::timestamp::parse_rfc3339(&at).is_ok() =>
             {
                 at
             }
@@ -442,7 +443,7 @@ fn validate_cancellation_adoption(
         )
         .map_err(|error| format!("missing terminal cancellation adoption: {error}"))?;
     if super::contract::types::Timestamp::new(at.clone()).is_err()
-        || chrono::DateTime::parse_from_rfc3339(&at).is_err()
+        || crate::timestamp::parse_rfc3339(&at).is_err()
     {
         return Err("terminal cancellation adoption has an invalid timestamp".to_owned());
     }

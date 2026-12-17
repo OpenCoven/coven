@@ -7,7 +7,8 @@
 //! Nothing is stored. The host permit's durable issuance already leaves entry uncertain
 //! until the host is observed, and a refused lane does not narrow that.
 use super::*;
-use std::cell::Cell;
+use crate::timestamp::UtcTime;
+use std::cell::{Cell, RefCell};
 
 /// The two lanes in dependency order, under the two-lane names. A role catalog's first
 /// role runs in the digest lane and its second in the verifier lane.
@@ -141,37 +142,87 @@ fn authorize(conn: &Connection, home: &Path, packet: &Value) -> Result<()> {
     let until = packet["executionBinding"]["authorization"]["validUntil"]
         .as_str()
         .context("missing authority deadline")?
-        .parse::<chrono::DateTime<Utc>>()?;
-    ensure!(Utc::now() < until, "authorization window closed");
+        .parse::<UtcTime>()?;
+    ensure!(UtcTime::now() < until, "authorization window closed");
     recovery::require_original_signer(conn, home, packet)
+}
+
+/// The one worker this process admitted and has not seen leave: the lane whose permit
+/// crossed the pipe, until the host's next frame arrives. Only this lane can be stopped,
+/// and only by the nonce of its own admission challenge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Running {
+    pub(super) role: String,
+    pub(super) execution: String,
+    pub(super) assignment: String,
+    nonce: String,
+}
+
+impl Running {
+    /// The exact report a host gives after terminating this worker on its verified stop.
+    pub(super) fn terminated(&self) -> Value {
+        json!({"status":"worker_terminated","executionId":self.execution,"role":self.role,"assignmentDigest":self.assignment})
+    }
+}
+
+/// The worker stop this process wrote, at most one per dispatch.
+#[derive(Clone, Debug)]
+pub(super) struct Stopped {
+    pub(super) lane: Running,
+    /// Digest of the signed stop as it crossed the pipe.
+    pub(super) permit: String,
 }
 
 /// The lanes this dispatching process may still decide. Each lane is decided once, in
 /// order, and a refused or failed lane ends the sequence. A process that did not negotiate
 /// worker admission for the packet it just created, a restarted one included, has none.
 #[derive(Default)]
-pub(super) struct Sequence(Cell<Option<Role>>);
+pub(super) struct Sequence {
+    next: Cell<Option<Role>>,
+    running: RefCell<Option<Running>>,
+    stopped: RefCell<Option<Stopped>>,
+}
 
 impl Sequence {
     pub(super) fn negotiated() -> Self {
-        Self(Cell::new(Some(Role::Digest)))
+        Self::starting(Role::Digest)
+    }
+
+    fn starting(role: Role) -> Self {
+        Self {
+            next: Cell::new(Some(role)),
+            ..Self::default()
+        }
     }
 
     /// A sequence already at `role`, to probe one decision in isolation.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn at(role: Role) -> Self {
-        Self(Cell::new(Some(role)))
+        Self::starting(role)
     }
 
     /// Takes the one decision for the next lane, so no outcome of it can be asked for again.
+    /// The host asks only after the previous worker left, so no lane is running any more.
     fn take(&self) -> Result<Role> {
-        self.0.replace(None).context("no worker lane to decide")
+        self.running.replace(None);
+        self.next.replace(None).context("no worker lane to decide")
     }
 
-    fn admitted(&self, role: Role) {
+    fn admitted(&self, role: Role, running: Running) {
         if role == Role::Digest {
-            self.0.set(Some(Role::Verifier));
+            self.next.set(Some(Role::Verifier));
         }
+        self.running.replace(Some(running));
+    }
+
+    /// Whether a stop could still be written now: a worker runs and none was stopped.
+    pub(super) fn stoppable(&self) -> bool {
+        self.running.borrow().is_some() && self.stopped.borrow().is_none()
+    }
+
+    /// The stop this process wrote, if any.
+    pub(super) fn stopped(&self) -> Option<Stopped> {
+        self.stopped.borrow().clone()
     }
 }
 
@@ -205,7 +256,7 @@ pub(super) fn admit(
         "worker assignment differs from the signed enrollment"
     );
     authorize(&gate, home, packet)?;
-    let permit = TrustedAuthority::new(&gate, home, Utc::now()).psyche_worker_admission(
+    let permit = TrustedAuthority::new(&gate, home, UtcTime::now()).psyche_worker_admission(
         &packet["invocation"],
         request.nonce,
         request.execution,
@@ -215,6 +266,82 @@ pub(super) fn admit(
     )?;
     deliver(&permit)?;
     gate.commit()?;
-    lanes.admitted(request.role);
+    lanes.admitted(
+        request.role,
+        Running {
+            role: request.role.key(profile).to_owned(),
+            execution: request.execution.to_owned(),
+            assignment: request.assignment.to_owned(),
+            nonce: request.nonce.to_owned(),
+        },
+    );
     Ok(())
+}
+
+/// Writes the signed stop of the running worker once the owner stop for this exact
+/// attempt has durably committed. The decision and the pipe write happen under the
+/// writer gate, and a dispatch writes at most one stop. Returns whether one was written.
+///
+/// A stop needs no live grant: it narrows the authority already admitted, never widens it.
+///
+/// A stop that cannot be prepared (the cheap check, the writer gate, the recheck, the
+/// original signer or signing) writes nothing and is not an error: the worker keeps
+/// running, the stop stays pending, and a later quiet interval may try again. Only a
+/// failure at or after the write is returned, because delivery is then unknown.
+pub(super) fn stop_running(
+    conn: &Connection,
+    home: &Path,
+    packet: &Value,
+    lanes: &Sequence,
+    deliver: impl FnOnce(&Value) -> Result<()>,
+) -> Result<bool> {
+    let Ok(Some((gate, lane, permit))) = prepare_stop(conn, home, packet, lanes) else {
+        return Ok(false);
+    };
+    // Spent before the write: a stop that may have crossed the pipe is never written again.
+    lanes.stopped.replace(Some(Stopped {
+        lane,
+        permit: digest(&permit)?,
+    }));
+    deliver(&permit)?;
+    gate.commit()?;
+    Ok(true)
+}
+
+/// Everything before the write, under the writer gate it returns still open. `None` means
+/// no stop is due now.
+fn prepare_stop<'c>(
+    conn: &'c Connection,
+    home: &Path,
+    packet: &Value,
+    lanes: &Sequence,
+) -> Result<Option<(Transaction<'c>, Running, Value)>> {
+    // Cheap reads first, outside the writer lock: nothing runs, or no stop is recorded.
+    if !lanes.stoppable() || !stop::committed(conn, packet)? {
+        return Ok(None);
+    }
+    let gate = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let Some(lane) = lanes.running.borrow().clone() else {
+        return Ok(None);
+    };
+    if lanes.stopped.borrow().is_some() || !stop::committed(&gate, packet)? {
+        return Ok(None);
+    }
+    ensure!(
+        required_packet(&gate, key(packet)?)? == *packet,
+        "unreserved invocation"
+    );
+    ensure!(
+        recovery::is_issued(&gate, packet)?,
+        "worker stop needs the issued host permit"
+    );
+    recovery::require_original_signer(&gate, home, packet)?;
+    let permit = TrustedAuthority::new(&gate, home, UtcTime::now()).psyche_worker_stop(
+        &packet["invocation"],
+        &lane.nonce,
+        &lane.execution,
+        &lane.role,
+        &lane.assignment,
+    )?;
+    Ok(Some((gate, lane, permit)))
 }

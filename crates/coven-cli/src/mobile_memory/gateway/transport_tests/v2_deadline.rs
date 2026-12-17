@@ -9,11 +9,10 @@
 //!
 //! What the test can see from outside the daemon:
 //!
-//! - **When a room's challenge started.** The relay fixture records every byte
-//!   it reads after TLS, including each `room=…&role=host` upgrade. A watcher
-//!   polls that record. A hosting's `after` is the start of the last poll that
-//!   did not contain the upgrade, so the daemon began its 30-second budget
-//!   strictly later than `after`.
+//! - **When a room's challenge started.** The relay fixture timestamps each
+//!   parsed host request and its successful upgrade response before returning
+//!   that response to the daemon. The daemon begins its challenge budget only
+//!   after the upgrade, so neither timestamp can be late.
 //! - **When the daemon left a room.** The relay closes the opposite peer as
 //!   soon as the host's socket is gone, so the adversary's connection observes
 //!   the departure, never earlier than it happened.
@@ -83,7 +82,7 @@ fn daemon_child_entry() {
         return;
     }
     let home = crate::coven_home_dir().unwrap();
-    crate::daemon::serve_forever(&home, Utc::now().rfc3339_offset(), None, &[]).unwrap();
+    crate::daemon::serve_forever(&home, UtcTime::now().rfc3339_offset(), None, &[]).unwrap();
 }
 
 /// One line per observation on the real stderr, so hosted logs show what each
@@ -106,70 +105,84 @@ impl Drop for OwnedDaemon {
 /// One appearance of the daemon as host in a counter room.
 #[derive(Clone, Copy, Debug)]
 struct Hosting {
-    /// The daemon's upgrade reached the relay strictly after this instant.
+    /// The relay received the parsed request.
     after: Instant,
-    /// The watcher had seen the upgrade by this instant.
+    /// The relay accepted the upgrade, before sending the response.
     by: Instant,
 }
 
 struct Watch {
     hostings: Arc<Mutex<Vec<Vec<Hosting>>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
 }
+
 impl Watch {
-    fn start(relay: Arc<Relay>, rooms: Vec<[u8; 32]>) -> Self {
-        let needles: Vec<Vec<u8>> = rooms
+    fn start(rooms: Vec<[u8; 32]>) -> (Self, Relay) {
+        use axum::{extract::Request, http::StatusCode, middleware};
+
+        // A single byte stream mixes reads from different TLS connections
+        // and arbitrary forwarded records. Only count parsed host upgrades.
+        let queries: Vec<_> = rooms
             .iter()
-            .map(|room| format!("room={}&role=host", URL_SAFE_NO_PAD.encode(room)).into_bytes())
+            .map(|room| format!("v=1&room={}&role=host", URL_SAFE_NO_PAD.encode(room)))
             .collect();
-        let hostings = Arc::new(Mutex::new(vec![Vec::new(); needles.len()]));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (observed, stopping) = (Arc::clone(&hostings), Arc::clone(&stop));
-        let thread = std::thread::spawn(move || {
-            let mut absent = Instant::now();
-            while !stopping.load(Ordering::Acquire) {
-                let started = Instant::now();
-                let captured = relay.captured();
-                let by = Instant::now();
-                for (room, needle) in needles.iter().enumerate() {
-                    let count = captured
-                        .windows(needle.len())
-                        .filter(|part| part == needle)
-                        .count();
-                    let mut observed = observed.lock().unwrap();
-                    while observed[room].len() < count {
-                        observed[room].push(Hosting { after: absent, by });
+        let hostings = Arc::new(Mutex::new(vec![Vec::new(); queries.len()]));
+        let observed = Arc::clone(&hostings);
+        let router = coven_relay::router().layer(middleware::from_fn(
+            move |request: Request, next: middleware::Next| {
+                let after = Instant::now();
+                let room = queries
+                    .iter()
+                    .position(|q| request.uri().query() == Some(q.as_str()));
+                let observed = Arc::clone(&observed);
+                async move {
+                    let response = next.run(request).await;
+                    if let Some(room) =
+                        room.filter(|_| response.status() == StatusCode::SWITCHING_PROTOCOLS)
+                    {
+                        observed.lock().unwrap()[room].push(Hosting {
+                            after,
+                            by: Instant::now(),
+                        });
                     }
+                    response
                 }
-                absent = started;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        Self {
-            hostings,
-            stop,
-            thread: Some(thread),
-        }
+            },
+        ));
+        (Self { hostings }, Relay::start_with_router(router))
     }
 }
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+
+#[test]
+fn only_host_upgrades_count_even_when_a_record_contains_a_room_marker() {
+    let room = [7; 32];
+    let sibling = [9; 32];
+    let (watch, relay) = Watch::start(vec![room, sibling]);
+    let mut host = relay.join(websocket::Role::Host, &room);
+    let mut device = relay.join(websocket::Role::Client, &room);
+    let marker = format!("room={}&role=host", URL_SAFE_NO_PAD.encode(sibling));
+    let deadline = Instant::now() + HANDSHAKE_BUDGET;
+    device.send(marker.as_bytes(), deadline).unwrap();
+    assert_eq!(host.receive(deadline).unwrap(), marker.as_bytes());
+    // Receiving can precede the relay recording its write; the pong follows it.
+    host.fixture_registration_barrier().unwrap();
+    // The unmasked forwarded frame really is in the raw capture.
+    assert!(relay
+        .captured()
+        .windows(marker.len())
+        .any(|w| w == marker.as_bytes()));
+    let _sibling_host = relay.join(websocket::Role::Host, &sibling);
+    let observed = watch.hostings.lock().unwrap();
+    assert_eq!(observed[0].len(), 1);
+    assert_eq!(observed[1].len(), 1);
 }
 
 struct Journey {
     case: &'static str,
     started: Instant,
-    // Field order is drop order: stop observing and the daemon before the
-    // relay and the homes they use go away.
+    // Drop the daemon before the relay and the homes they use.
     watch: Watch,
     daemon: Mutex<Option<OwnedDaemon>>,
-    relay: Arc<Relay>,
+    relay: Relay,
     pairing: Pairing,
     host: SigningKey,
     device_home: tempfile::TempDir,
@@ -187,15 +200,6 @@ impl Journey {
                 .unwrap(),
         );
         let home = fixture.state.coven_home.clone();
-        let relay = Arc::new(Relay::start());
-        storage::RelayConfig {
-            listener_limit: usize::try_from(routing::WINDOW).unwrap(),
-            version: 1,
-            enabled: true,
-            endpoints: vec![relay.configuration()],
-        }
-        .save(&home)
-        .unwrap();
         let identity = super::super::super::identity::load_existing_host_identity(&home).unwrap();
         let host = SigningKey::from_pkcs8_der(&identity.private_key_der).unwrap();
         let id = fixture.pairing.device_id;
@@ -223,7 +227,15 @@ impl Journey {
         let rooms = (0..WATCHED_ROOMS)
             .map(|counter| snapshot.rendezvous(Transport::Relay, counter).unwrap().0)
             .collect();
-        let watch = Watch::start(Arc::clone(&relay), rooms);
+        let (watch, relay) = Watch::start(rooms);
+        storage::RelayConfig {
+            listener_limit: usize::try_from(routing::WINDOW).unwrap(),
+            version: 1,
+            enabled: true,
+            endpoints: vec![relay.configuration()],
+        }
+        .save(&home)
+        .unwrap();
 
         let user = home.join("isolated-user");
         std::fs::create_dir(&user).unwrap();

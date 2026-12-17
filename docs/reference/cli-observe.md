@@ -26,6 +26,7 @@ table.
 | `coven memory` | Memory file table | `GET /api/v1/memory` |
 | `coven research` | Research loop log | `GET /api/v1/research` |
 | `coven calls [<id>]` | Delegation ledger (list or detail) | `GET /api/v1/coven-calls[/:id]` |
+| `coven calls --session <id>` / `--familiar <id>` | The call of one callee session, or the calls a familiar made or received | `GET /api/v1/coven-calls?sessionId=…&familiarId=…` |
 | `coven hub status` | Hub role, nodes, queue depth (requires a running daemon) | `GET /api/v1/hub/status` |
 | `coven hub nodes` | Executor node table | `GET /api/v1/hub/nodes` |
 | `coven hub jobs [--state <s>]` | Job table | `GET /api/v1/hub/jobs[?state=s]` |
@@ -48,6 +49,7 @@ coven automations occurrence <occurrence-id> --json
 coven automations run <run-id> --json
 coven automations attempts <run-id> --json
 coven automations explain <automation-id> --json
+coven automations reconcile <run-id> --dry-run --json
 ```
 
 They issue existing read control actions through the identity-bound Rust daemon
@@ -123,6 +125,40 @@ pass, are in the [API contract](../API-CONTRACT.md#automations-explanation).
 Principal-scoped reads and the remaining operator surface are still tracked by
 #858.
 
+`reconcile <run-id> --dry-run` previews what `coven.automations.occurrence.recover.v1` would decide for one run held for recovery, and why it is held. `--dry-run` is required: without it the command is refused before any request, because no mutating form exists. Recovery itself stays the owner's determination. The `reconcile` field reports the run's status, its occurrence's state, the latest attempt and its session status, and `held`. It also lists `findings`, enumerated codes read from stored rows, such as `attempt_ambiguous`, `stop_fence_live`, `restart_reconciliation_pending`, `deadline_passed` or, for a Runtime Authority run, settlement's verdict on its evidence (`terminal_evidence_missing`, `scoped_read_withheld`, …). For `failed_deterministic` and `retry_with_new_attempt`, it says whether recovery would accept the determination now and the state it would leave, or the code it would refuse with. A held run's `externalEffect` is always `undetermined`: the store never proves what ambiguous work did outside it, and the preview never suggests a retry. An unknown run, a non-owner caller and a daemon that predates the preview each exit with a fixed message. The full contract is in the [API contract](../API-CONTRACT.md#automations-reconcile-preview).
+
+### Event history
+
+`coven automations events` pages through the events the daemon has committed, oldest first. It requires a running daemon over owner-local IPC.
+
+```sh
+coven automations events --json
+coven automations events --after 41 --limit 50 --json
+coven automations events --stream run --id <run-id> --from 2026-09-01T09:00:00Z
+```
+
+Without `--stream` it reads the feed, which contains every stream's events in the order the daemon committed them. `--stream automation`, `occurrence` or `run` reads one stream and needs `--id`. The feed takes no `--id`. `--after <cursor>` returns the events after that cursor. `--from <time>` starts at the first event recorded at or after an RFC 3339 time. The two cannot be combined. `--limit` is 1 to 1000 and defaults to 100.
+
+With `--json` the command prints one document with `schemaVersion: "coven.automations.events.v1"`.
+
+| Field | Meaning |
+| --- | --- |
+| `stream` | the `kind` and `id` that were read |
+| `after` | the cursor the page starts after; `null` at the start of the stream |
+| `events` | for each event: `eventId`, its own `stream`, `sequence`, `recordedAt`, `kind`, and whichever of `automationId`, `occurrenceId`, `runId` and `attemptId` it names |
+| `nextAfter` | the cursor to pass as `--after` for the next page; `null` while the stream holds no events |
+| `pageFull` | the page holds `--limit` events, so more may follow |
+
+Without `--json` the same page prints as one line per event (sequence, recorded time, stream, event kind) and ends with the next cursor.
+
+Take the cursor from `nextAfter`. An event's `sequence` is its position in its own stream, and on the feed the cursor counts feed positions instead, so the two differ there.
+
+An event's payload, summary, producer and causation are not shown, so adoption keys and failure text stay in the daemon. The command checks each page against the request before printing it, and refuses a page for another stream or one whose cursor does not follow its events.
+
+An unknown stream fails with a fixed message and a nonzero exit. A known stream with no matching events returns an empty page. For a cursor older than the retained events, start again with `--from` or omit `--after`.
+
+A successful read records a resume checkpoint valid for 24 hours. It can also prune up to 100 checkpoints that expired more than seven days ago. All other tables stay unchanged.
+
 ### Schedule preview
 
 ```sh
@@ -150,9 +186,39 @@ decided when each slot arrives. If the daemon does not advertise the action,
 the command says so and sends nothing. The full rules are in the
 [API contract](../API-CONTRACT.md#automations-schedule-preview).
 
-`coven automations retry` is the one write command under `coven automations`.
-It retries a run held after a failure, before its deadline; see
-[`cli-automations-retry.md`](cli-automations-retry.md).
+#### Timezone corrections when upgrading from 2025b rules
+
+The scheduler and preview now use the same bundled 2026f timezone rules on macOS, Linux and Windows. Your saved timezone name stays the same. Check the next few slots with `coven automations schedule --dry-run` before upgrading a time-sensitive routine. A missing local hour is skipped. When an hour repeats, only its first occurrence runs.
+
+| Routine timezone | Change to the UTC schedule |
+| --- | --- |
+| `America/Vancouver`, `Canada/Pacific` | From November 1, 2026, the former winter shift disappears. A 09:00 routine that day runs at 16:00 UTC instead of 17:00 UTC. |
+| `America/Edmonton`, `America/Inuvik`, `America/Yellowknife`, `Canada/Mountain`, `America/Winnipeg`, `America/Rainy_River`, `Canada/Central` | From November 1, 2026, affected winter slots also move one hour earlier. |
+| `America/Havana`, `Cuba` | The November 2026 clock change is removed. Affected slots move one hour earlier until the rules converge in March 2027. |
+| `Africa/Casablanca`, `Africa/El_Aaiun` | From September 20, 2026, affected slots move one hour later as the offset changes to UTC. |
+| `Europe/Chisinau`, `Europe/Tiraspol` | The transition hour changes. For example, 02:00 on March 31, 2024 now maps to 00:00 UTC and 03:00 is skipped. |
+
+Existing occurrence IDs and recorded UTC times are kept. If a routine has already run under the earlier rules, check its history and preview together before resuming it around a changed slot.
+
+### Retry or cancel a run
+
+These two commands change state through a running owner-local daemon. [`coven automations retry`](cli-automations-retry.md) opens a new attempt for a run held after failure, before its deadline.
+
+```sh
+coven automations cancel <run-id> --expected-state running [--reason <text>] [--json]
+```
+
+To cancel, confirm `running` explicitly. The optional reason can contain up to 500 Unicode scalar values. The CLI reads the run first and directs mission runs to `coven missions cancel`. It never starts the daemon. The daemon checks for an identical request before deciding whether a new cancellation can proceed. A fresh request for a settled run is refused, even if settlement happened after the read.
+
+If you lose the answer, check `coven automations run <run-id>` before repeating the command. Use the same reason, including whether you supplied one. Repeating the request uses the same key for that run and expected state. It can replay a completed cancellation after the run settles. Changing the reason under that key is refused.
+
+Only a confirmed cancellation exits zero. With `--json`, the output contains `schemaVersion` (`coven.automations.cancel.v1`), `runId` and `status`. Pending and recovery results include a `nextStep` command and exit nonzero. A refusal or unknown outcome exits nonzero with a fixed diagnostic on stderr.
+
+| Status | What to do |
+| --- | --- |
+| `cancelled` | The daemon confirmed cancellation. |
+| `pending` | The stop is pending. Check `coven automations run <run-id>`. |
+| `recovery_required` | The stop needs recovery. Inspect `coven automations reconcile <run-id> --dry-run`. |
 
 ## Color
 

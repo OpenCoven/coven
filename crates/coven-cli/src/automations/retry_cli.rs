@@ -251,7 +251,7 @@ fn project(
         || retried.prior_disposition != prior_disposition.as_str()
         || retried.status != "planned"
         || retried.retried_at.len() > 64
-        || chrono::DateTime::parse_from_rfc3339(&retried.retried_at).is_err()
+        || crate::timestamp::parse_rfc3339(&retried.retried_at).is_err()
     {
         return Err(invalid());
     }

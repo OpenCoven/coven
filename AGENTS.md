@@ -4,9 +4,11 @@ Guidance for **AI agents** (Codex, Claude Code, Hermes, and any Coven familiar)
 opening pull requests against this repo. Humans: your canonical guide is
 [`CONTRIBUTING.md`](CONTRIBUTING.md) — this is the agent-specific layer on top.
 
-> **Read first:** [`README.md`](README.md) for what this repo is, and
+> **Read first:** [`README.md`](README.md) for what this repo is,
 > [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contribution bar (including
-> the "Contributor First 10 Minutes" checkout path).
+> the "Contributor First 10 Minutes" checkout path), and
+> [`docs/index.md`](docs/index.md) for the four-bucket map of live contracts,
+> specs, active plans, and archived records.
 
 ---
 
@@ -60,6 +62,8 @@ Without an explicit `COVEN_AGENT_ID`, Coven identifies the owner as
 must share one worktree.
 
 Task allocation must use `scripts/task-worktree.py create`; do not bypass its shared allocation lock or budget refusal with raw `git worktree add`. It caps task worktrees at 16, local task branches at 36 and origin task branches at 48, excluding `main` and origin's symbolic `HEAD`. It also counts stray remote refs, meaning remote-tracking refs outside `origin` and every configured remote, with a limit of 0: `check` and `create` refuse while any exist. Existing work may continue above the cap, but new allocation stops until safe cleanup brings the counts within budget. Follow [the pruning procedure](docs/development/worktree-lifecycle.md); never delete uncertain work to make room. A budget change requires an issue-backed reviewed policy change, not an ad hoc command-line override.
+
+Keep local issue evidence under `~/.local/share/opencoven/evidence/coven/<N>/` only. Use `python3 scripts/task-worktree.py evidence-path --issue <N>` for the private directory. Never create sibling `coven-<N>-evidence` directories. Use temporary storage for builds and scratch clones. Run `inventory` at start and after delivery and `evidence-prune --dry-run` after merge. Follow the [evidence retention procedure](docs/development/worktree-lifecycle.md#local-issue-evidence) before retiring artifacts.
 
 Keep PR-head evidence ephemeral: use `git ls-remote origin refs/pull/<n>/head` for the SHA or `git fetch origin refs/pull/<n>/head`, which stores it only in `FETCH_HEAD`. Never fetch a wildcard refspec into `refs/remotes/`.
 

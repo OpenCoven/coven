@@ -59,7 +59,7 @@ fn public(key: &SigningKey) -> String {
 }
 fn pair(f: &Fixture, id: Uuid) {
     let key = public(&device_key(id));
-    let now = Utc::now();
+    let now = UtcTime::now();
     let record = DeviceRecord {
         id,
         display_name: format!("Synthetic mixed restore phone {}", id.as_u128()),
@@ -87,7 +87,7 @@ fn commit(f: &Fixture, id: Uuid, handover: &Handover) {
 }
 fn regrant(f: &Fixture, id: Uuid) {
     let record = f.registry.authorization_record(id).unwrap().unwrap();
-    let now = Utc::now();
+    let now = UtcTime::now();
     let replacement = record
         .grant
         .reissue(
@@ -96,7 +96,7 @@ fn regrant(f: &Fixture, id: Uuid) {
             record.grant.restrictions.clone(),
             record.grant.minimum_assurance,
             now,
-            now + chrono::Duration::hours(6),
+            now + jiff::SignedDuration::from_hours(6),
         )
         .unwrap();
     f.registry.replace_grant(id, replacement).unwrap();
@@ -217,7 +217,7 @@ impl Lineage {
             NewAuthorizationKey {
                 public_key_x963: public(&SigningKey::from_slice(&[16; 32]).unwrap()),
                 assurance_class: AssuranceClass::BiometricOnly,
-                enrolled_at: Utc::now(),
+                enrolled_at: UtcTime::now(),
             },
         )
         .unwrap();
@@ -233,8 +233,8 @@ impl Lineage {
         regrant(&f, FIRST);
         let pending = offer(&f, FIRST);
         assert_eq!((pending.generation, pending.revocation_epoch), (2, 1));
-        keys.revoke(SECOND, Utc::now()).unwrap();
-        f.registry.revoke(SECOND, Utc::now()).unwrap();
+        keys.revoke(SECOND, UtcTime::now()).unwrap();
+        f.registry.revoke(SECOND, UtcTime::now()).unwrap();
         export::tests::install_policy(&f);
         lineage.capture(POINTS[TIGHTENED], &f);
 

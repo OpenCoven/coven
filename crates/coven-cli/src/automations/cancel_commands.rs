@@ -20,7 +20,7 @@
 //! instead. Anything already settled refuses.
 
 use crate::timestamp::Rfc3339;
-use chrono::{DateTime, Utc};
+use crate::timestamp::UtcTime;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -162,7 +162,7 @@ pub fn execute_occurrence_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancelExecution::Rejected(error));
@@ -176,7 +176,7 @@ pub(crate) fn execute_mission_occurrence_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     execute(conn, runtime, Target::Occurrence, body, now, None)
 }
@@ -188,8 +188,8 @@ pub(crate) fn execute_occurrence_cancel_at_stop_fence(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: DateTime<Utc>,
+    now: UtcTime,
+    stop_fence_at: UtcTime,
 ) -> Result<CancelExecution, String> {
     execute(
         conn,
@@ -206,7 +206,7 @@ pub fn execute_attempt_cancel(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancelExecution::Rejected(error));
@@ -219,7 +219,7 @@ pub(crate) fn execute_attempt_cancel_with_authority(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
     authority: super::owner_grants::CommandAuthority,
 ) -> Result<CancelExecution, String> {
     let Some(attempt) = body["attemptId"].as_str() else {
@@ -285,8 +285,8 @@ pub(crate) fn execute_attempt_cancel_at_stop_fence(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: DateTime<Utc>,
+    now: UtcTime,
+    stop_fence_at: UtcTime,
 ) -> Result<CancelExecution, String> {
     execute(
         conn,
@@ -304,7 +304,7 @@ pub fn execute_run_cancel_envelope(
     conn: &Connection,
     runtime: &dyn SessionRuntime,
     body: Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<CancelExecution, String> {
     if let Some(error) = super::command_adoption::reserved_request_adoption_key_error(&body) {
         return Ok(CancelExecution::Rejected(error));
@@ -317,8 +317,8 @@ fn execute(
     runtime: &dyn SessionRuntime,
     target: Target,
     body: Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
 ) -> Result<CancelExecution, String> {
     let canonical = canonicalize(&body)
         .map_err(|error| format!("failed to canonicalize cancel request: {error:#}"))?;
@@ -445,8 +445,8 @@ fn delegate(
     target: Target,
     body: &Value,
     run_cancel: &Value,
-    now: DateTime<Utc>,
-    stop_fence_at: Option<DateTime<Utc>>,
+    now: UtcTime,
+    stop_fence_at: Option<UtcTime>,
     replayed: bool,
 ) -> Result<CancelExecution, String> {
     // The run owns its intended session ID before the runtime publishes the
@@ -686,7 +686,7 @@ fn plan_in(
     conn: &Connection,
     target: Target,
     request: &CancelRequest,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Result<Plan, ErrorEnvelope>, String> {
     let refuse = |code, message: String| Ok(Err(typed_error(code, message)));
     // The occurrence, its running run, and that run's latest attempt.
@@ -837,7 +837,7 @@ fn plan_in(
                     )
                     .map_err(|error| format!("failed to read cancellation deadline: {error}"))?;
                 let expired = timeout_at
-                    .map(|value| DateTime::parse_from_rfc3339(&value))
+                    .map(|value| crate::timestamp::parse_rfc3339(&value))
                     .transpose()
                     .map_err(|error| format!("invalid cancellation deadline: {error}"))?
                     .is_some_and(|deadline| deadline <= now);
@@ -925,7 +925,7 @@ fn plan_in(
                 )
                 .map_err(|error| format!("failed to read held cancellation deadline: {error}"))?;
             let deadline_open = timeout_at
-                .map(|value| DateTime::parse_from_rfc3339(&value))
+                .map(|value| crate::timestamp::parse_rfc3339(&value))
                 .transpose()
                 .map_err(|error| format!("invalid held cancellation deadline: {error}"))?
                 .is_some_and(|deadline| deadline > now);
@@ -1003,7 +1003,7 @@ fn typed_error(code: ErrorCode, message: impl Into<String>) -> ErrorEnvelope {
         .expect("cancel command error messages satisfy protocol bounds")
 }
 
-fn iso(now: DateTime<Utc>) -> String {
+fn iso(now: UtcTime) -> String {
     now.millis_z()
 }
 
@@ -1040,8 +1040,8 @@ mod tests {
     }
 
     /// Run cancellation fences stops on the real clock, so these tests do too.
-    fn now() -> DateTime<Utc> {
-        Utc::now()
+    fn now() -> UtcTime {
+        UtcTime::now()
     }
 
     fn store() -> (tempfile::TempDir, Connection) {
@@ -1697,7 +1697,7 @@ mod tests {
                 session_id: None,
                 familiar_id: None,
                 runtime: "coven-code",
-                timeout_at: start + chrono::Duration::minutes(30),
+                timeout_at: start + jiff::SignedDuration::from_mins(30),
             },
             start,
         )
@@ -1906,13 +1906,12 @@ mod tests {
             )
             .unwrap();
             let waiting = format!("attempt-{run_id}-2");
-            let deadline = DateTime::parse_from_rfc3339(&state(
+            let deadline = crate::timestamp::parse_rfc3339(&state(
                 &conn,
                 "SELECT timeout_at FROM automation_runs WHERE id = ?1",
                 run_id,
             ))
-            .unwrap()
-            .with_timezone(&Utc);
+            .unwrap();
             let body = match target {
                 Target::Run => run_cancel("adopt:cancel:deadline", run_id),
                 Target::Occurrence => occurrence_cancel("adopt:cancel:deadline", "occ.notes-1"),

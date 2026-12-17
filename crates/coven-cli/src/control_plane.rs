@@ -1,5 +1,6 @@
 use crate::automations::owner_grants::CommandAuthority;
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -162,6 +163,7 @@ pub fn capabilities() -> CapabilityCatalog {
                     crate::automations::missions::OWNER_ACTION,
                     crate::automations::missions::REPORT_ACTION,
                     "coven.automations.mission.cancel.v1",
+                    crate::automations::missions::RECOVER_ACTION,
                     "coven.automations.occurrence.cancel.v1",
                     "coven.automations.attempt.cancel.v1",
                     "coven.automations.attempt.retry.v1",
@@ -179,6 +181,7 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.doctor.v1",
                     crate::automations::explain::ACTION,
                     crate::automations::schedule_preview::ACTION,
+                    crate::automations::reconcile_preview::ACTION,
                     "coven.automations.scheduler.status.v1",
                     "coven.automations.occurrence.list.v1",
                     crate::automations::leases::ACTION,
@@ -273,6 +276,9 @@ pub(crate) fn automation_transport_rejection(
         crate::automations::schedule_preview::ACTION => {
             "Automation schedule previews require owner-local IPC."
         }
+        crate::automations::reconcile_preview::ACTION => {
+            "Automation reconcile previews require owner-local IPC."
+        }
         _ if OWNER_AUTOMATION_READS.contains(&action) => {
             "Automation reads that return prompts or run logs require owner-local IPC."
         }
@@ -292,7 +298,7 @@ pub(crate) fn automation_transport_rejection(
 pub(crate) fn doctor_existing_store(path: &std::path::Path) -> (u16, ControlActionResponse) {
     doctor_response(crate::automations::doctor::inspect_owner_store_path(
         path,
-        chrono::Utc::now(),
+        UtcTime::now(),
     ))
 }
 
@@ -742,7 +748,7 @@ pub(crate) fn route_action_at(
                 conn,
                 runtime,
                 payload.clone(),
-                chrono::Utc::now(),
+                UtcTime::now(),
             ) {
                 Ok(crate::automations::cancellation::CancellationExecution::Success(success)) => {
                     let event = ControlEvent {
@@ -785,7 +791,7 @@ pub(crate) fn route_action_at(
                 conn,
                 runtime,
                 payload.clone(),
-                chrono::Utc::now(),
+                UtcTime::now(),
             ) {
                 Ok(crate::automations::cancel_commands::CancelExecution::Success {
                     payload: result,
@@ -828,7 +834,7 @@ pub(crate) fn route_action_at(
                 conn,
                 runtime,
                 payload.clone(),
-                chrono::Utc::now(),
+                UtcTime::now(),
                 authority,
             ) {
                 Ok(crate::automations::cancel_commands::CancelExecution::Success {
@@ -871,7 +877,7 @@ pub(crate) fn route_action_at(
             match crate::automations::attempt_retry::execute_attempt_retry(
                 conn,
                 payload.clone(),
-                chrono::Utc::now(),
+                UtcTime::now(),
             ) {
                 Ok(crate::automations::attempt_retry::RetryExecution::Success {
                     payload: result,
@@ -930,7 +936,7 @@ pub(crate) fn route_action_at(
                 conn,
                 runtime,
                 payload.clone(),
-                chrono::Utc::now(),
+                UtcTime::now(),
             ) {
                 Ok(crate::automations::run_now::RunNowExecution::Success {
                     payload: result,
@@ -970,6 +976,7 @@ pub(crate) fn route_action_at(
         | crate::automations::missions::OWNER_ACTION
         | crate::automations::missions::REPORT_ACTION
         | crate::automations::missions::GET_ACTION
+        | crate::automations::missions::RECOVER_ACTION
         | crate::automations::missions::CANCEL_ACTION => {
             let (executed, event_kind) = match action {
                 crate::automations::missions::SUBMIT_ACTION => (
@@ -978,9 +985,18 @@ pub(crate) fn route_action_at(
                         runtime,
                         authority,
                         payload.clone(),
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                     ),
                     Some("automations.mission.submit"),
+                ),
+                crate::automations::missions::RECOVER_ACTION => (
+                    crate::automations::missions::fence::recover(
+                        conn,
+                        authority,
+                        payload.clone(),
+                        UtcTime::now(),
+                    ),
+                    Some("automations.mission.recover"),
                 ),
                 crate::automations::missions::CANCEL_ACTION => (
                     crate::automations::missions::execute_mission_cancel(
@@ -988,7 +1004,7 @@ pub(crate) fn route_action_at(
                         runtime,
                         authority,
                         payload.clone(),
-                        chrono::Utc::now(),
+                        UtcTime::now(),
                     ),
                     Some("automations.mission.cancel"),
                 ),
@@ -1044,7 +1060,7 @@ pub(crate) fn route_action_at(
             match crate::automations::recovery::execute_occurrence_recovery(
                 conn,
                 payload.clone(),
-                chrono::Utc::now(),
+                UtcTime::now(),
             ) {
                 Ok(crate::automations::recovery::RecoveryExecution::Success {
                     payload: result,
@@ -1091,7 +1107,7 @@ pub(crate) fn route_action_at(
                     action,
                     origin,
                     intent_id,
-                    crate::automations::contract::events::read_events(
+                    crate::automations::contract::events::read_existing_events(
                         conn,
                         &kind,
                         &id,
@@ -1151,7 +1167,7 @@ pub(crate) fn route_action_at(
             }
         }
         "coven.automations.tick" => {
-            let now = chrono::Utc::now();
+            let now = UtcTime::now();
             automation_result(
                 action,
                 origin,
@@ -1178,7 +1194,7 @@ pub(crate) fn route_action_at(
         "coven.automations.receipt.get.v1" => automation_receipt_result(conn, action, &payload),
         "coven.automations.health" => {
             let id = required_id_field(&payload, action);
-            let now = chrono::Utc::now();
+            let now = UtcTime::now();
             match id {
                 Ok(id) => automation_result(
                     action,
@@ -1200,14 +1216,22 @@ pub(crate) fn route_action_at(
         crate::automations::schedule_preview::ACTION => {
             automation_schedule_preview_result(conn, action, origin, intent_id, &payload)
         }
+        crate::automations::reconcile_preview::ACTION => {
+            match crate::automations::reconcile_preview::run_id_field(&payload) {
+                Ok(run_id) => {
+                    automation_reconcile_preview_result(conn, action, origin, intent_id, &run_id)
+                }
+                Err(error) => validation_rejection(action, error),
+            }
+        }
         "coven.automations.doctor.v1" => doctor_response(
-            crate::automations::doctor::inspect_owner_store(conn, chrono::Utc::now()),
+            crate::automations::doctor::inspect_owner_store(conn, UtcTime::now()),
         ),
         "coven.automations.scheduler.status.v1" => automation_result(
             action,
             origin,
             intent_id,
-            automation_scheduler_status_payload(conn, chrono::Utc::now()),
+            automation_scheduler_status_payload(conn, UtcTime::now()),
         ),
         crate::automations::leases::ACTION => {
             use crate::automations::contract::error::ErrorCode;
@@ -1309,7 +1333,7 @@ pub(crate) fn route_action_at(
         }
         "coven.automations.unquarantine" => {
             let id = required_id_field(&payload, action);
-            let now = chrono::Utc::now();
+            let now = UtcTime::now();
             match id {
                 Ok(id) => automation_result(
                     action,
@@ -1325,7 +1349,7 @@ pub(crate) fn route_action_at(
         }
         "coven.automations.run" => {
             let id = required_id_field(&payload, action);
-            let now = chrono::Utc::now();
+            let now = UtcTime::now();
             match id {
                 Ok(id) => automation_result(
                     action,
@@ -1660,7 +1684,7 @@ fn automation_event_store_result(
             let code = match error.code() {
                 "CURSOR_EXPIRED" => ErrorCode::CursorExpired,
                 "STREAM_OUT_OF_ORDER" => ErrorCode::StreamOutOfOrder,
-                "CHECKPOINT_NOT_FOUND" => ErrorCode::NotFound,
+                "CHECKPOINT_NOT_FOUND" | "STREAM_NOT_FOUND" => ErrorCode::NotFound,
                 "VALIDATION_FAILED" => ErrorCode::ValidationFailed,
                 "DUPLICATE_EVENT_ID" | "INTERNAL" => ErrorCode::Internal,
                 _ => ErrorCode::Internal,
@@ -1827,7 +1851,7 @@ fn optional_event_from(payload: &Value, action: &str) -> Result<Option<String>, 
             serde_json::from_value::<crate::automations::contract::types::Timestamp>(value.clone())
                 .map_err(|error| format!("{action} has invalid `from` timestamp: {error}"))
                 .and_then(|timestamp| {
-                    chrono::DateTime::parse_from_rfc3339(timestamp.as_str())
+                    crate::timestamp::parse_rfc3339(timestamp.as_str())
                         .map(|_| Some(timestamp.as_str().to_owned()))
                         .map_err(|error| format!("{action} has invalid `from` timestamp: {error}"))
                 })
@@ -1996,13 +2020,10 @@ fn command_request_fields(payload: &Value, fields: &[&str]) -> Value {
 }
 
 fn now_iso() -> String {
-    chrono::Utc::now().millis_z()
+    UtcTime::now().millis_z()
 }
 
-fn automation_tick_payload(
-    conn: &rusqlite::Connection,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Value, String> {
+fn automation_tick_payload(conn: &rusqlite::Connection, now: UtcTime) -> Result<Value, String> {
     match crate::automations::occurrences::tick_planning(conn, now) {
         Ok(report) => Ok(json!({
             "planned": report.planned,
@@ -2019,7 +2040,7 @@ fn automation_tick_payload(
 fn automation_health_payload(
     conn: &rusqlite::Connection,
     id: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: UtcTime,
 ) -> Result<Value, String> {
     match crate::automations::health::routine_health(conn, id, now) {
         Ok(health) => Ok(json!({
@@ -2068,7 +2089,7 @@ fn automation_definition_health_result(
                 format!("routine `{id}` is tombstoned"),
             ),
         ),
-        Ok(Some(_)) => match automation_health_payload(conn, id, chrono::Utc::now()) {
+        Ok(Some(_)) => match automation_health_payload(conn, id, UtcTime::now()) {
             Ok(payload) => (200, automation_event(action, origin, intent_id, payload)),
             Err(error) => typed_rejection(action, automation_error(ErrorCode::Internal, error)),
         },
@@ -2088,7 +2109,7 @@ fn automation_explain_result(
 ) -> (u16, ControlActionResponse) {
     use crate::automations::contract::error::ErrorCode;
     use crate::automations::explain::{explain, Lookup};
-    match explain(conn, id, chrono::Utc::now()) {
+    match explain(conn, id, UtcTime::now()) {
         Ok(Lookup::Found(explanation)) => (
             200,
             automation_event(
@@ -2126,7 +2147,7 @@ fn automation_schedule_preview_result(
 ) -> (u16, ControlActionResponse) {
     use crate::automations::contract::error::ErrorCode;
     use crate::automations::schedule_preview::{parse_request, preview, Lookup};
-    let now = chrono::Utc::now();
+    let now = UtcTime::now();
     let request = match parse_request(payload, now) {
         Ok(request) => request,
         Err(reason) => return validation_rejection(action, reason),
@@ -2153,9 +2174,35 @@ fn automation_schedule_preview_result(
     }
 }
 
+fn automation_reconcile_preview_result(
+    conn: &rusqlite::Connection,
+    action: &str,
+    origin: Option<String>,
+    intent_id: Option<String>,
+    run_id: &str,
+) -> (u16, ControlActionResponse) {
+    use crate::automations::contract::error::ErrorCode;
+    use crate::automations::reconcile_preview::{preview, Lookup};
+    match preview(conn, run_id, UtcTime::now()) {
+        Ok(Lookup::Found(reconcile)) => (
+            200,
+            automation_event(action, origin, intent_id, json!({ "reconcile": reconcile })),
+        ),
+        Ok(Lookup::NotFound) => typed_rejection(
+            action,
+            automation_error(ErrorCode::NotFound, format!("no run `{run_id}`")),
+        ),
+        // Store errors can name paths; the preview carries none.
+        Err(_) => typed_rejection(
+            action,
+            automation_error(ErrorCode::Internal, "the run could not be previewed"),
+        ),
+    }
+}
+
 fn automation_scheduler_status_payload(
     conn: &rusqlite::Connection,
-    now: chrono::DateTime<chrono::Utc>,
+    now: UtcTime,
 ) -> Result<Value, String> {
     crate::automations::diagnostics::scheduler_status(conn, now)
         .map(|status| {
@@ -2210,7 +2257,7 @@ fn automation_occurrence_list_payload(
     crate::automations::inspection::list_occurrences(
         conn,
         view,
-        chrono::Utc::now(),
+        UtcTime::now(),
         limit,
         automation_id,
     )
@@ -2372,7 +2419,7 @@ fn automation_occurrence_value(record: crate::automations::inspection::Occurrenc
 fn automation_unquarantine_payload(
     conn: &rusqlite::Connection,
     id: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: UtcTime,
 ) -> Result<Value, String> {
     if crate::automations::store::get_definition(conn, id)
         .map_err(|error| format!("{error:#}"))?
@@ -2400,7 +2447,7 @@ fn automation_run_payload(
     conn: &rusqlite::Connection,
     runtime: &dyn crate::api::SessionRuntime,
     id: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: UtcTime,
 ) -> Result<Value, String> {
     match crate::automations::runner::load_definition_for_run(conn, id) {
         Ok(Some(definition)) => {
@@ -2722,7 +2769,6 @@ pub fn rejected_action(
 mod tests {
     use super::*;
     use crate::api::{SessionLaunch, SessionRuntime};
-    use chrono::{TimeZone, Timelike};
 
     struct OwnershipThenErrorRuntime;
     struct RejectedRuntime;
@@ -2791,13 +2837,13 @@ mod tests {
         let path = temp.path().join("store.sqlite");
         crate::store::initialize_store(&path).unwrap();
         let conn = crate::store::open_store(&path).unwrap();
-        let now = chrono::Utc::now();
+        let now = UtcTime::now();
         let definition = crate::automations::RoutineDefinition::from_json(&json!({
             "schemaVersion": 1,
             "id": "tick-authority",
             "name": "Tick authority",
             "status": "ACTIVE",
-            "rrule": format!("FREQ=DAILY;BYHOUR={}", now.hour()),
+            "rrule": format!("FREQ=DAILY;BYHOUR={}", now.utc_hour()),
             "timezone": "utc",
             "misfire": "latest",
             "overlap": "forbid",
@@ -2812,7 +2858,10 @@ mod tests {
             "UPDATE automation_definitions
              SET created_at = ?1, updated_at = ?1
              WHERE id = ?2",
-            rusqlite::params![(now - chrono::Duration::days(1)).millis_z(), definition.id],
+            rusqlite::params![
+                (now - jiff::SignedDuration::from_hours(24)).millis_z(),
+                definition.id
+            ],
         )
         .unwrap();
 
@@ -3648,9 +3697,9 @@ mod tests {
         for id in ["lease-target", "lease-other"] {
             filter_fixture_definition(&conn, id);
         }
-        let now = chrono::Utc.with_ymd_and_hms(2026, 9, 1, 9, 0, 0).unwrap();
+        let now = UtcTime::from_ymd_hms(2026, 9, 1, 9, 0, 0).unwrap();
         for index in 0..112 {
-            let scheduled = now + chrono::Duration::seconds(index);
+            let scheduled = now + jiff::SignedDuration::from_secs(index);
             for (prefix, automation, offset, leased) in [
                 ("lease", "lease-target", 0, true),
                 ("000-unleased", "lease-target", -86400, false),
@@ -3661,7 +3710,7 @@ mod tests {
                     &conn,
                     &id,
                     automation,
-                    &(scheduled + chrono::Duration::seconds(offset)).millis_z(),
+                    &(scheduled + jiff::SignedDuration::from_secs(offset)).millis_z(),
                     if index % 2 == 0 { "claimed" } else { "running" },
                 );
                 if leased {
@@ -4271,7 +4320,7 @@ mod tests {
 
         let payload = automation_scheduler_status_payload(
             &conn,
-            chrono::Utc.with_ymd_and_hms(2026, 9, 1, 10, 0, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 9, 1, 10, 0, 0).unwrap(),
         )
         .unwrap();
 
@@ -4342,7 +4391,7 @@ mod tests {
 
         let payload = automation_scheduler_status_payload(
             &conn,
-            chrono::Utc::now() + chrono::Duration::minutes(1),
+            UtcTime::now() + jiff::SignedDuration::from_mins(1),
         )
         .unwrap();
 
@@ -4395,7 +4444,7 @@ mod tests {
 
         let payload = automation_scheduler_status_payload(
             &conn,
-            chrono::Utc.with_ymd_and_hms(2026, 9, 1, 10, 0, 0).unwrap(),
+            UtcTime::from_ymd_hms(2026, 9, 1, 10, 0, 0).unwrap(),
         )
         .unwrap();
 
@@ -4687,7 +4736,7 @@ mod tests {
             &definition.id,
             "manual",
             60,
-            chrono::Utc::now(),
+            UtcTime::now(),
         )
         .unwrap());
 

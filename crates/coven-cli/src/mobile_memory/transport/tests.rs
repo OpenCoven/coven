@@ -290,14 +290,14 @@ fn reconnect_admission_reads_durable_revocation_and_transport_policy() {
         grant::{DeviceGrant, DeviceScope, GrantTransportConstraint},
         registry::{DeviceRecord, DeviceRegistry},
     };
+    use crate::timestamp::UtcTime;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use chrono::Utc;
     let home = tempfile::tempdir().unwrap();
     let registry = DeviceRegistry::load(home.path()).unwrap();
     let external_admin = DeviceRegistry::load(home.path()).unwrap();
     let (_, public) = generate_noise_key().unwrap();
     let mut trusted = pairing(public);
-    let now = Utc::now();
+    let now = UtcTime::now();
     let key = URL_SAFE_NO_PAD.encode(trusted.device_key.to_sec1_point(false).as_bytes());
     let device = DeviceRecord {
         id: trusted.device_id,
@@ -310,16 +310,19 @@ fn reconnect_admission_reads_durable_revocation_and_transport_policy() {
     };
     let mut grant = DeviceGrant::for_device(device.id, &key, device.scopes.clone(), now).unwrap();
     grant.restrictions.transport = GrantTransportConstraint::DirectOnly;
-    grant.expires_at = Some(now + chrono::Duration::hours(1));
+    grant.expires_at = Some(now + jiff::SignedDuration::from_hours(1));
     trusted.grant_id = grant.id;
     trusted.revocation_epoch = grant.revocation_epoch;
     registry.register_with_grant(device, grant).unwrap();
     assert!(authority::check_current(&registry, &trusted, true, now).is_ok());
     assert!(authority::check_current(&registry, &trusted, false, now).is_err());
-    assert!(
-        authority::check_current(&registry, &trusted, true, now + chrono::Duration::hours(1))
-            .is_err()
-    );
+    assert!(authority::check_current(
+        &registry,
+        &trusted,
+        true,
+        now + jiff::SignedDuration::from_hours(1)
+    )
+    .is_err());
     external_admin.suspend(trusted.device_id, now).unwrap();
     assert!(authority::check_current(&registry, &trusted, true, now).is_err());
     external_admin.resume(trusted.device_id).unwrap();
@@ -674,14 +677,14 @@ fn transport_provisioning_survives_restart_and_rotates_opaque_routing() {
         grant::{DeviceGrant, DeviceScope},
         registry::{DeviceRecord, DeviceRegistry},
     };
+    use crate::timestamp::UtcTime;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use chrono::Utc;
     let home = tempfile::tempdir().unwrap();
     let registry = DeviceRegistry::load(home.path()).unwrap();
     let host = identity(1);
     let device = identity(2);
     let id = Uuid::from_u128(5);
-    let now = Utc::now();
+    let now = UtcTime::now();
     let public_key = URL_SAFE_NO_PAD.encode(device.verifying_key().to_sec1_point(false).as_bytes());
     let record = DeviceRecord {
         id,

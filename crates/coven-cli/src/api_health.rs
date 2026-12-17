@@ -69,6 +69,9 @@ pub struct HealthCapabilities {
     /// Separate, owner-local Claude scoped-write v1 contract.
     #[serde(default)]
     pub session_claude_write_scope: bool,
+    /// Whether `POST /dispatched-sessions` is accepted: owner-local IPC only.
+    #[serde(default)]
+    pub session_dispatch: bool,
     /// Whether the `afs.*` route family is served at all.
     pub afs: bool,
     /// Mount backend, or `false` when none is available. A client must branch
@@ -95,6 +98,12 @@ pub struct HealthCapabilities {
     /// empty rather than failing deserialization.
     #[serde(default)]
     pub request_adoption_contracts: Vec<String>,
+    #[serde(default)]
+    pub adoption_resolution_contracts: Vec<String>,
+    #[serde(default)]
+    pub adoption_resolution_authority_id: Option<String>,
+    #[serde(default)]
+    pub adoption_resolution_retention: Option<String>,
     /// Refusal-only admission contracts, advertised only over owner-local IPC.
     #[serde(default)]
     pub session_policy_contracts: Vec<String>,
@@ -193,6 +202,7 @@ pub(crate) fn health_response_for_authority(
             session_handoff: true,
             session_launch_policy: authority.allows_session_launch_policy(),
             session_claude_write_scope: authority.allows_session_launch_policy(),
+            session_dispatch: authority.allows_session_launch_policy(),
             afs: true,
             afs_mount: MountCapability::detect(),
             afs_commit: true,
@@ -200,6 +210,9 @@ pub(crate) fn health_response_for_authority(
             afs_commit_receipt: authority == RequestAuthority::OwnerLocalIpc,
             execution_binding_contracts: vec![crate::execution_binding::CONTRACT.to_string()],
             request_adoption_contracts: vec![crate::request_adoption::CONTRACT.to_string()],
+            adoption_resolution_contracts: Vec::new(),
+            adoption_resolution_authority_id: None,
+            adoption_resolution_retention: None,
             session_policy_contracts: if authority.allows_session_launch_policy() {
                 vec![crate::session_policy::CONTRACT.to_string()]
             } else {
@@ -322,6 +335,8 @@ mod tests {
             json!(true)
         );
         assert_eq!(tcp["capabilities"]["sessionClaudeWriteScope"], json!(false));
+        assert_eq!(owner["capabilities"]["sessionDispatch"], json!(true));
+        assert_eq!(tcp["capabilities"]["sessionDispatch"], json!(false));
         assert_eq!(owner["capabilities"]["hostSync"], json!(true));
         assert_eq!(tcp["capabilities"]["hostSync"], json!(false));
         assert_eq!(owner["capabilities"]["afsCommitReceipt"], json!(true));
@@ -329,6 +344,7 @@ mod tests {
         tcp["capabilities"]["afsCommitReceipt"] = json!(true);
         tcp["capabilities"]["hostSync"] = json!(true);
         tcp["capabilities"]["sessionClaudeWriteScope"] = json!(true);
+        tcp["capabilities"]["sessionDispatch"] = json!(true);
         tcp["capabilities"]["sessionLaunchPolicy"] = json!(true);
         tcp["capabilities"]["sessionPolicyContracts"] =
             owner["capabilities"]["sessionPolicyContracts"].clone();
@@ -347,6 +363,7 @@ mod tests {
         expected_tcp.capabilities.afs_commit_receipt = false;
         expected_tcp.capabilities.session_launch_policy = false;
         expected_tcp.capabilities.session_claude_write_scope = false;
+        expected_tcp.capabilities.session_dispatch = false;
         expected_tcp.capabilities.session_policy_contracts.clear();
         expected_tcp
             .capabilities

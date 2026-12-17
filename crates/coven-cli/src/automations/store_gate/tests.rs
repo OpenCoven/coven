@@ -2,11 +2,11 @@
 //! attempt (proposal §4, tests 1 to 6).
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::{TimeDelta, Utc};
 use serde_json::json;
 
 use super::*;
@@ -31,9 +31,13 @@ impl Dispatched {
         let fixture = Fixture::new();
         fixture.create("notes", r0(vec![scope("notes/today.md", false)]), "ACTIVE");
         let (run, launched) = fixture.dispatch("notes");
-        let held = launch_scopes(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-            .expect("the dispatched attempt is authorized")
-            .held;
+        let held = launch_scopes(
+            &fixture.home.conn,
+            &fixture.launch(&launched),
+            UtcTime::now(),
+        )
+        .expect("the dispatched attempt is authorized")
+        .held;
         Self {
             fixture,
             run,
@@ -110,7 +114,7 @@ fn withdrawals() -> Vec<Withdraw> {
             dispatched.fixture.home.path(),
             key,
             "test",
-            Utc::now(),
+            UtcTime::now(),
         )
         .unwrap());
     }
@@ -155,12 +159,12 @@ fn withdrawals() -> Vec<Withdraw> {
                 "timeout",
                 None,
                 None,
-                Utc::now(),
+                UtcTime::now(),
             )
             .unwrap();
         }),
         ("run timed out", |d| {
-            let past = (Utc::now() - TimeDelta::seconds(1)).millis_z();
+            let past = (UtcTime::now() - jiff::SignedDuration::from_secs(1)).millis_z();
             d.conn()
                 .execute(
                     "UPDATE automation_runs SET timeout_at = ?2 WHERE id = ?1",
@@ -332,7 +336,7 @@ fn paused_reads(dispatched: &Dispatched) -> Paused {
     let prepared = prepare_with_gate(
         dispatched.conn(),
         &dispatched.fixture.launch(&dispatched.launched),
-        Utc::now(),
+        UtcTime::now(),
         move |authorized| {
             Ok(Box::new(Pausing {
                 inner: StoreGate::open(
@@ -424,8 +428,12 @@ fn commitments_hold_no_content_path_pattern_or_name() {
     .unwrap();
     fixture.create("notes", r0(vec![scope("notes/deep", true)]), "ACTIVE");
     let (_run, launched) = fixture.dispatch("notes");
-    let prepared = prepare(&fixture.home.conn, &fixture.launch(&launched), Utc::now())
-        .expect("the launch is admitted");
+    let prepared = prepare(
+        &fixture.home.conn,
+        &fixture.launch(&launched),
+        UtcTime::now(),
+    )
+    .expect("the launch is admitted");
     let results = read_through(
         prepared,
         &[
@@ -505,7 +513,7 @@ fn a_crash_after_commit_keeps_the_row_and_restart_sweeps_the_channel() {
     let prepared = prepare_with_gate(
         dispatched.conn(),
         &dispatched.fixture.launch(&dispatched.launched),
-        Utc::now(),
+        UtcTime::now(),
         move |authorized| {
             Ok(Box::new(Crashing {
                 inner: StoreGate::open(
@@ -534,7 +542,7 @@ fn a_crash_after_commit_keeps_the_row_and_restart_sweeps_the_channel() {
     assert_eq!(channels(), 1);
 
     // The next daemon starts.
-    let restarted = Utc::now().millis_z();
+    let restarted = UtcTime::now().millis_z();
     crate::daemon::recover_orphaned_sessions(&home, &restarted).unwrap();
     crate::daemon::recover_stale_scoped_read_channels(&home);
     assert_eq!(channels(), 0, "the stale channel is swept");
@@ -573,7 +581,8 @@ fn a_crash_after_commit_keeps_the_row_and_restart_sweeps_the_channel() {
         Err(crate::automations::scoped_read_settlement::Discrepancy::NotClosed)
     );
     let report =
-        crate::automations::runner::settle_finished_runs(dispatched.conn(), Utc::now()).unwrap();
+        crate::automations::runner::settle_finished_runs(dispatched.conn(), UtcTime::now())
+            .unwrap();
     assert_eq!(report.succeeded, 0, "{report:?}");
     let (status, receipt): (String, Option<String>) = dispatched
         .conn()
@@ -591,18 +600,18 @@ fn a_crash_after_commit_keeps_the_row_and_restart_sweeps_the_channel() {
 /// evaluated against, and a trace of what happened in which order.
 #[derive(Clone)]
 struct Timeline {
-    now: Arc<Mutex<DateTime<Utc>>>,
+    now: Arc<Mutex<UtcTime>>,
     trace: Arc<Mutex<Vec<String>>>,
 }
 
 impl Timeline {
     /// A timeline whose run, `dispatched`'s, ends at a fixed `timeout_at` an
     /// hour away, and whose clock reads a millisecond before it.
-    fn new(dispatched: &Dispatched) -> (Self, DateTime<Utc>) {
-        let timeout_at =
-            DateTime::parse_from_rfc3339(&(Utc::now() + TimeDelta::hours(1)).millis_z())
-                .unwrap()
-                .with_timezone(&Utc);
+    fn new(dispatched: &Dispatched) -> (Self, UtcTime) {
+        let timeout_at = crate::timestamp::parse_rfc3339(
+            &(UtcTime::now() + jiff::SignedDuration::from_hours(1)).millis_z(),
+        )
+        .unwrap();
         dispatched
             .conn()
             .execute(
@@ -611,13 +620,15 @@ impl Timeline {
             )
             .unwrap();
         let timeline = Self {
-            now: Arc::new(Mutex::new(timeout_at - TimeDelta::milliseconds(1))),
+            now: Arc::new(Mutex::new(
+                timeout_at - jiff::SignedDuration::from_millis(1),
+            )),
             trace: Arc::default(),
         };
         (timeline, timeout_at)
     }
 
-    fn set(&self, now: DateTime<Utc>) {
+    fn set(&self, now: UtcTime) {
         *self.now.lock().unwrap() = now;
     }
 
@@ -738,7 +749,7 @@ fn over_the_channel_a_deadline_that_passes_during_the_wait_writes_no_byte() {
     let prepared = prepare_with_gate(
         dispatched.conn(),
         &dispatched.fixture.launch(&dispatched.launched),
-        Utc::now(),
+        UtcTime::now(),
         move |authorized| {
             let gate = StoreGate::open(
                 &home,
@@ -792,7 +803,7 @@ fn a_commitment_before_the_deadline_stands_and_one_at_it_is_withheld() {
     assert_eq!(
         committed_at(&dispatched),
         [
-            (timeout_at - TimeDelta::milliseconds(1)).millis_z(),
+            (timeout_at - jiff::SignedDuration::from_millis(1)).millis_z(),
             timeout_at.millis_z(),
         ]
     );

@@ -57,8 +57,7 @@ The existing secret scanner inspects tracked working contents and committed
 history; it does not independently scan index contents or untracked files.
 Stage new files and commit the intended changes, then verify the exact committed
 checkout before publication. Working-file privacy coverage does not substitute
-for this secret-scan boundary. CI's cargo-deny action defaults to `--all-features`;
-the local audit passes that flag explicitly.
+for this secret-scan boundary. CI and the local audit both pass `--all-features` explicitly. The Linux job verifies the pinned cargo-deny release archive against its SHA-256 before extracting the executable.
 
 ## Prerequisites and effects
 
@@ -122,9 +121,8 @@ suites require maintained Python 3.11+ as documented by the Cloud setup scripts.
 The following are explicitly reported as CI-only; local tier success does not
 prove their results:
 
-- Other OS runners: Linux workspace and Threads jobs, macOS feature jobs, the
-  Windows workspace, relay and Threads jobs, and the post-merge macOS workspace
-  job. Full runs only its host suites.
+- The full tier covers only its host. CI also runs Linux workspace and Threads jobs, macOS feature jobs, Windows workspace, relay and Threads jobs, and the post-merge macOS suites.
+- On Rust pushes to main, the two macOS workspace shards exclude `coven-relay`. The Threads job runs the full relay package once without the Threads clock feature, even if a Threads step fails. The gate requires both workspace shards and the combined Threads and relay job to succeed.
 - The Windows Rust jobs do not run on a pull request. They first run when the
   merge queue builds the entry, so a green pull request does not prove Windows.
   A Windows failure removes the entry from the queue; fix it and requeue.
@@ -153,7 +151,7 @@ local run instead of skipping:
 | Host condition | Local symptom | CI equivalent |
 | --- | --- | --- |
 | `python3` resolves to Python older than 3.11 (for example Xcode's 3.9) | `scripts/cloud/*-test.py` fail with `No module named 'tomllib'` or the tarfile security-filter `ProvisionError` | `actions/setup-python` provides current 3.x |
-| `cargo-deny` not installed | `dependency-audit` fails: `no such command: deny` | `cargo-deny-action` provisions it |
+| `cargo-deny` not installed | `dependency-audit` fails: `no such command: deny` | CI verifies and runs the pinned Linux release |
 | pnpm differs from the `packageManager` pin | `pnpm-pin` fails; OpenClaw install/build/test and browser readiness `SKIP` on that prerequisite | the OpenClaw job installs the pinned pnpm |
 | Heavily loaded shared host | daemon smoke tests can exceed the per-request `lifecycle-health` budget | dedicated runners; never widen the budget to compensate |
 
@@ -190,3 +188,34 @@ disposable-repository tests cover orchestration, failure propagation, argument
 handling, routing, range validation, and inventory drift. They do not substitute
 for real tier runs. Preserve canonical standalone commands and CI jobs rather
 than replacing CI with this wrapper.
+
+## Qualifying an installed Claude Code version on macOS
+
+Run this opt-in check for each Claude Code version proposed for [scoped writes](../API-CONTRACT.md#claude-scoped-writes-v1). Use a clean macOS checkout outside the per-user temporary directory, with the native sandbox available and Claude Code 2.1.318 or later on PATH. Use the repository Rust toolchain. No provider account, relay binary or API key is needed.
+
+```bash
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf "$scratch"' EXIT
+  export COVEN_HOME="$scratch"
+  unset COVEN_HARNESS_ADAPTER_MANIFEST COVEN_HARNESS_ADAPTER_DIRS COVEN_CLAUDE_BYPASS_PERMISSIONS
+  cargo test --locked -p coven-cli --bin coven installed_claude_scoped_write -- --ignored --nocapture
+)
+```
+
+Record the commit, printed Claude version and one passing test. Zero tests, including on other platforms, means no qualification. The test gives Claude a disposable home, a dummy key and a scripted model on loopback. It checks the tool results returned to the model and the files left on disk. Both the primary root and writable child must accept writes. In the separate read-only leaf and the read-only parent, Read must succeed, Write and Edit must report permission refusals, and Bash redirection must fail without creating a file.
+
+A missing executable, unsupported version, unavailable sandbox, timeout, missing tool result or incomplete stream is a failed qualification. Check the installed binary, native sandbox and loopback availability before retrying. If a file changes unexpectedly, preserve the failure and withhold qualification. Keep the launch policy intact. This check covers the installed CLI with a synthetic model. Packaged desktop qualification remains separate.
+
+## Measuring session lists and the dashboard overview
+
+Build both revisions with the pinned toolchain using `cargo build --release --locked -p coven-cli --bin coven`. Keep each binary separately and use the same benchmark script for both. On macOS or Linux, run the following from the checkout containing the script, substituting the path to each binary.
+
+```bash
+node scripts/benchmark-cli.mjs --binary /path/to/coven --iterations 30 --session-counts 1000,10000 --event-counts none --output /tmp/coven-session-trial.json
+```
+
+Choose a fresh output path for each run. Alternate revisions in both orders on the same host. The `sessions_N` scenario reads a bounded first page. The `overview_N` scenario uses the same N open sessions and checks the count after each timed response. Both exclude seeding. Report registration errors separately and retain failed runs. Check the raw samples for outliers before comparing median and p95.
+
+For a memory check, sample the fixture daemon’s resident size after seeding and during repeated overview requests. With no familiar IDs, the overview should retain no collection proportional to the session count. Investigate a sustained rise across repeated reads or a repeatable p95 regression. Compare like datasets and report the OS, load and sampling interval. Resident memory includes allocator and SQLite caches, so a single high sample cannot establish a leak.

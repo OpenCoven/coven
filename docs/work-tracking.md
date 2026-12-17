@@ -16,6 +16,8 @@ creating work. Enter an isolated task worktree and acquire the shared
 `coven claim acquire issue-<N>` token before editing; the claim coordinates
 repository writes and does not replace durable issue ownership.
 
+For interrupted work, record the exact branch, commit, tree, PR, checks, outcomes and next action using the [maintainer checkpoint](../skills/coven-cloud-maintainer/SKILL.md). Reconcile current assignees and all open PRs before resuming. An unpublished commit needs a verified recovery bundle or an explicit owner handoff.
+
 Use native GitHub blocker/sub-issue relationships and explicit issue links.
 Close an outcome only after its acceptance evidence is recorded, or with an
 explicit superseded/cancelled disposition. Passing CI or an expired claim is

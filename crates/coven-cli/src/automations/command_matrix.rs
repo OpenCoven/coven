@@ -58,6 +58,7 @@ pub const COMMAND_MATRIX: &[CommandEntry] = &[
     entry("mission.submit.v1", Implemented),
     entry("mission.get.v1", Implemented),
     entry("mission.cancel.v1", Implemented),
+    entry("mission.recover.v1", Implemented),
 ];
 
 /// Versioned read actions this producer adds outside the command enum. They
@@ -70,6 +71,7 @@ pub const PRODUCER_READ_EXTENSIONS: &[&str] = &[
     "coven.automations.doctor.v1",
     "coven.automations.explain.v1",
     "coven.automations.schedule.preview.v1",
+    "coven.automations.run.reconcile.preview.v1",
     "coven.automations.receipt.get.v1",
     "coven.automations.scheduler.status.v1",
     "coven.automations.occurrence.list.v1",

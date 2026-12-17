@@ -132,6 +132,7 @@ HEALTH_CAPABILITY_FIELDS = (
     "sessionHandoff",
     "sessionLaunchPolicy",
     "sessionClaudeWriteScope",
+    "sessionDispatch",
     "afs",
     "afsMount",
     "afsCommit",
@@ -139,10 +140,13 @@ HEALTH_CAPABILITY_FIELDS = (
     "afsCommitReceipt",
     "executionBindingContracts",
     "requestAdoptionContracts",
+    "adoptionResolutionContracts",
+    "adoptionResolutionAuthorityId",
+    "adoptionResolutionRetention",
     "sessionPolicyContracts",
     "replyAttributionContracts",
 )
-WINDOWS_LIFECYCLE_CAPABILITY_NOTE = 'Windows adds the optional 22nd capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 21 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.'
+WINDOWS_LIFECYCLE_CAPABILITY_NOTE = 'Windows adds the optional 26th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 25 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.'
 WINDOWS_LIFECYCLE_IDENTITY_CLAIM = 'The Windows stop client retains the authenticated daemon process HANDLE and opens a new owner-validated pipe bound to the same PID and process creation time. It sends `POST /api/v1/internal/lifecycle/shutdown` with `apiVersion: "coven.daemon.v1"` and the exact `daemon` object obtained from authenticated health. The daemon validates the serving identity before accepting shutdown; this internal owner-local route grants no TCP or mobile authority.'
 WINDOWS_LIFECYCLE_STOP_CLAIM = 'When health advertises `lifecycleShutdown: "observed-workers-v1"`, the client requires HTTP `202` with `ok: true`, the exact named `apiVersion`, `capabilities.structuredErrors: true`, the exact lifecycle contract, and the same `daemon` object. This acknowledgement accepts shutdown; it is not a stopped receipt. The client retains the pipe and process HANDLE and waits for daemon exit within its original two-second lifecycle deadline. The daemon observes owned mobile-worker exit and joins cleanup before releasing ownership. A timeout, malformed response, identity change, or required-contract refusal never permits root-termination fallback or status clearing. Legacy root termination is allowed only when the capability is absent and the authenticated same-instance pipe explicitly returns `404` or `405`; an absent capability alone is insufficient.'
 WINDOWS_LIFECYCLE_TABLE_DESCRIPTION = 'Windows only. Currently `"observed-workers-v1"`. Omitted on other platforms and older daemons; see [Windows lifecycle shutdown](#windows-lifecycle-shutdown).'
@@ -176,6 +180,7 @@ HEALTH_CAPABILITY_LIST_DOCS = (
     "docs/daemon/socket-api.md",
 )
 HEALTH_CAPABILITY_COUNT_DOCS = (
+    "docs/API-CONTRACT.md",
     "docs/reference/api.md",
     "docs/reference/api-contract.md",
     "docs/daemon/socket-api.md",
@@ -277,6 +282,7 @@ EXPECTED_HEALTH_CAPABILITIES = {
     "sessionHandoff": True,
     "sessionLaunchPolicy": True,
     "sessionClaudeWriteScope": True,
+    "sessionDispatch": True,
     "afs": True,
     "afsMount": False,
     "afsCommit": True,
@@ -284,6 +290,9 @@ EXPECTED_HEALTH_CAPABILITIES = {
     "afsCommitReceipt": True,
     "executionBindingContracts": [EXECUTION_BINDING_CONTRACT],
     "requestAdoptionContracts": [REQUEST_ADOPTION_CONTRACT],
+    "adoptionResolutionContracts": [],
+    "adoptionResolutionAuthorityId": None,
+    "adoptionResolutionRetention": None,
     "sessionPolicyContracts": ["coven.session-policy.v1"],
     "replyAttributionContracts": ["coven.reply_attribution.v1"],
 }
@@ -2003,8 +2012,12 @@ def validate_session_launch_policy_docs(documents: dict[str, str]) -> list[str]:
 
     expected_count = len(HEALTH_CAPABILITY_FIELDS)
     for path in HEALTH_CAPABILITY_COUNT_DOCS:
-        heading, marker = HEALTH_CAPABILITY_LISTS[path]
-        section = markdown_section(documents[path], heading)
+        if path == "docs/API-CONTRACT.md":
+            section = markdown_section(documents[path], "Capability fields", level=3)
+            marker = "The health example contains"
+        else:
+            heading, marker = HEALTH_CAPABILITY_LISTS[path]
+            section = markdown_section(documents[path], heading)
         claims = markdown_paragraphs(section or "", marker)
         if len(claims) != 1 or not re.search(
             rf"\ball {expected_count}\b[^.]*\bfields\b", re.sub(r"\s+", " ", claims[0])
@@ -2635,6 +2648,180 @@ def validate_o3_document_structures(documents: dict[str, str]) -> list[str]:
     return errors
 
 
+def validate_o4_contract(document: str) -> list[str]:
+    """Guard O4 inside its own section. Examples elsewhere cannot satisfy it."""
+    title = "Psyche adoption resolution contract (`v1`)"
+    section = markdown_section(document, title)
+    label = "docs/API-CONTRACT.md: adoption resolution"
+    if not section:
+        return [f"{label} section is missing"]
+    errors: list[str] = []
+    routes = re.findall(r"^\| `POST /api/v1/adoption-resolution/([^`]+)` \|", section, re.M)
+    if sorted(routes) != sorted([
+        "lookup", "return-or-fence", "query", "adopted-sessions",
+        "sessions/:id/adopted-input",
+    ]):
+        errors.append(f"{label} must name exactly the five dedicated POST routes")
+
+    source = ROOT / "crates/coven-cli/src/adoption_resolution.rs"
+    wire = source.read_text(encoding="utf-8")
+    contract = "psyche.adoption_resolution.v1"
+    if f'pub const CONTRACT: &str = "{contract}";' not in wire:
+        errors.append(f"{label} contract differs from Rust")
+    denials = re.findall(
+        r"^\| (\d+) \| `([a-z_]+)` \| ([^|]+) \|", section, re.M
+    )
+    expected = {
+        "adoption_resolution_invalid": "400",
+        "adoption_resolution_unsupported": "400",
+        "forbidden": "403",
+        "execution_binding_mismatch": "409",
+        "adoption_resolution_conflict": "409",
+        "request_adoption_fenced": "409",
+        "adoption_resolution_unknown": "409",
+        "adoption_resolution_authority_lost": "409",
+        "adoption_resolution_busy": "503",
+        "adoption_resolution_store_error": "500",
+    }
+    if len(denials) != len(expected) or {c: s for s, c, _ in denials} != expected:
+        errors.append(f"{label} denial codes or statuses are incorrect")
+    def variants(method: str) -> dict[str, str]:
+        arms = wire.split(f"pub fn {method}(self)", 1)[-1].split("pub fn ", 1)[0]
+        return dict(re.findall(r'Self::(\w+)(?:\(_\))? => "([^"]+)"', arms))
+
+    messages = variants("message")
+    by_code = {code: messages.get(name) for name, code in variants("code").items()}
+    for _, code, message in denials:
+        if by_code.get(code) != message:
+            errors.append(f"{label} denial {code} differs from Rust")
+
+    def example(name: str) -> dict:
+        raw = json_example_after_marker(section, f"#### {name}")
+        try:
+            value = strict_json_loads(raw or "")
+        except json.JSONDecodeError:
+            value = None
+        if not isinstance(value, dict):
+            errors.append(f"{label} missing or invalid {name}")
+            return {}
+        return value
+
+    def exact(value: object, keys: str, name: str) -> bool:
+        if isinstance(value, dict) and set(value) == set(keys.split()):
+            return True
+        errors.append(f"{label} incorrect fields for {name}")
+        return False
+
+    health = example("Ready negotiation")
+    caps = health.get("capabilities")
+    if not isinstance(caps, dict):
+        caps = {}
+    authority = caps.get("adoptionResolutionAuthorityId")
+    if not isinstance(authority, str) or not strict_json_equal(health, {
+        "apiVersion": "coven.daemon.v1", "ok": True,
+        "capabilities": {
+            "executionBindingContracts": [EXECUTION_BINDING_CONTRACT],
+            "requestAdoptionContracts": [REQUEST_ADOPTION_CONTRACT],
+            "adoptionResolutionContracts": [contract],
+            "adoptionResolutionAuthorityId": authority,
+            "adoptionResolutionRetention": "indefinite",
+        },
+    }):
+        errors.append(f"{label} invalid negotiation tuple")
+    launch = example("Pinned launch request")
+    sent = example("Pinned input request")
+    session = example("Pinned launch response")
+    proof = "expectedAuthorityId executionBinding requestAdoption"
+    exact(launch, f"projectRoot harness familiarId prompt {proof}", "pinned launch")
+    exact(sent, f"data {proof}", "pinned input")
+    exact(session, "id project_root harness title status exit_code archived_at created_at "
+          "updated_at conversation_id familiar_id execution_binding labels visibility external "
+          "transcript_path", "pinned launch response")
+    if not strict_json_equal(example("Pinned input response"), {
+        "adopted": True, "replayed": False, "delivery": "not_asserted"
+    }):
+        errors.append(f"{label} incorrect first adoption response")
+    binding = launch.get("executionBinding")
+    if exact(binding, "contract principalRef familiarId familiarSnapshotDigest projectDigest "
+             "graphId nodeId attemptId requestDigest policyRevision expiresAt parent "
+             "delegationDigest", "execution binding"):
+        if (binding["contract"] != EXECUTION_BINDING_CONTRACT
+                or binding["familiarId"] != launch.get("familiarId")
+                or not strict_json_equal(binding, session.get("execution_binding"))):
+            errors.append(f"{label} inconsistent pinned launch binding")
+    for operation, body in (("launch", launch), ("input", sent)):
+        adoption = body.get("requestAdoption")
+        if (body.get("expectedAuthorityId") != authority
+                or not strict_json_equal(body.get("executionBinding"), binding)):
+            errors.append(f"{label} incorrect {operation} pin or binding")
+        if exact(adoption, " ".join(EXPECTED_REQUEST_ADOPTION_KEYS), operation):
+            if (adoption["contract"] != REQUEST_ADOPTION_CONTRACT
+                    or not isinstance(adoption["key"], str)
+                    or not REQUEST_ADOPTION_KEY.fullmatch(adoption["key"])
+                    or not isinstance(adoption["requestDigest"], str)
+                    or not REQUEST_ADOPTION_DIGEST.fullmatch(adoption["requestDigest"])
+                    or (operation == "launch" and isinstance(binding, dict)
+                        and binding.get("requestDigest") != adoption["requestDigest"])):
+                errors.append(f"{label} invalid {operation} adoption")
+    for name, keys in (
+        ("Exact request", "operation sessionId executionBinding requestAdoption"),
+        ("Discovery request", "selector limit cursor"),
+    ):
+        request = example(name)
+        exact(request, f"contract expectedAuthorityId {keys}", name)
+        if request.get("contract") != contract or request.get("expectedAuthorityId") != authority:
+            errors.append(f"{label} incorrect pin in {name}")
+        if name == "Discovery request":
+            exact(request.get("selector"), "principalRef projectDigest graphId parentSessionId", "selector")
+        elif (request.get("operation") != "launch" or request.get("sessionId") is not None
+              or not strict_json_equal(request.get("executionBinding"), binding)
+              or not strict_json_equal(request.get("requestAdoption"), launch.get("requestAdoption"))):
+            errors.append(f"{label} exact request differs from launch")
+    for name, disposition in (
+        ("Unknown", "unknown"), ("Adopted", "adopted"),
+        ("Excluded", "proven-not-adopted"), ("Discovery", None),
+    ):
+        response = example(f"{name} response")
+        exact(response, "ok data", name)
+        data = response.get("data")
+        if not isinstance(data, dict) or response.get("ok") is not True:
+            errors.append(f"{label} invalid {name} envelope")
+            continue
+        if data.get("contract") != contract or data.get("authorityId") != authority:
+            errors.append(f"{label} incorrect authority in {name}")
+        if disposition is None:
+            exact(data, "contract authorityId items nextCursor", name)
+            items = data.get("items")
+            if not isinstance(items, list) or len(items) != 1:
+                errors.append(f"{label} missing historical reservation")
+            elif exact(items[0], "executionBinding requestAdoption disposition adoption fence", "item"):
+                if not strict_json_equal(items[0]["executionBinding"], binding):
+                    errors.append(f"{label} incorrect discovery binding")
+                if items[0]["disposition"] != "unknown" or any(
+                    items[0][k] is not None for k in ("requestAdoption", "adoption", "fence")
+                ):
+                    errors.append(f"{label} historical reservations must remain unknown")
+            continue
+        exact(data, "contract authorityId disposition adoption fence", name)
+        if data.get("disposition") != disposition:
+            errors.append(f"{label} incorrect disposition in {name}")
+        if name == "Adopted":
+            if exact(data.get("adoption"), "operation sessionId adoptedAt sessionStatus delivery", name):
+                adoption = data["adoption"]
+                if (adoption["delivery"] != "not_asserted" or adoption["operation"] != "launch"
+                        or adoption["sessionId"] != session.get("id")):
+                    errors.append(f"{label} incorrect launch evidence")
+        elif data.get("adoption") is not None:
+            errors.append(f"{label} unexpected adoption in {name}")
+        if name == "Excluded":
+            if exact(data.get("fence"), "id committedAt scope", name):
+                if data["fence"]["scope"] != "request-and-attempt":
+                    errors.append(f"{label} incorrect launch fence scope")
+        elif data.get("fence") is not None:
+            errors.append(f"{label} unexpected fence in {name}")
+    return errors
+
+
 def main() -> int:
     paths = tuple(
         dict.fromkeys(
@@ -2657,6 +2844,7 @@ def main() -> int:
             )
             return 1
     errors = validate_documents(documents)
+    errors.extend(validate_o4_contract(documents["docs/API-CONTRACT.md"]))
     errors.extend(validate_session_launch_policy_docs(documents))
     errors.extend(validate_o3_document_structures(documents))
 

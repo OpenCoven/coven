@@ -1,9 +1,9 @@
 //! Minimized persisted observations. Missing evidence is never a healthy result.
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Result};
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -731,7 +731,7 @@ impl Report {
             self.schema_version == SCHEMA && self.observed_at.len() <= 64,
             "invalid doctor report"
         );
-        DateTime::parse_from_rfc3339(&self.observed_at)?;
+        crate::timestamp::parse_rfc3339(&self.observed_at)?;
         ensure!(
             self.observations.len() == CATEGORIES.len(),
             "invalid doctor categories"
@@ -1390,9 +1390,11 @@ impl Report {
     }
 }
 
-fn bounded_timestamp(value: &[u8]) -> Result<DateTime<Utc>> {
+fn bounded_timestamp(value: &[u8]) -> Result<UtcTime> {
     ensure!(value.len() <= 64, "invalid doctor timestamp");
-    Ok(DateTime::parse_from_rfc3339(std::str::from_utf8(value)?)?.with_timezone(&Utc))
+    Ok(crate::timestamp::parse_rfc3339(std::str::from_utf8(
+        value,
+    )?)?)
 }
 
 // Presence-only contract for explicit objects created by the Automations
@@ -1679,7 +1681,7 @@ fn checkpoint_retention_counts(conn: &Connection, retention_available: bool) -> 
 
 // Expiry observations do not read checkpoint tokens, stream IDs or event payloads.
 // They do not invoke event paging/resume, which creates and prunes checkpoints.
-fn checkpoint_expiry_counts(conn: &Connection, now: DateTime<Utc>) -> Result<[u64; 3]> {
+fn checkpoint_expiry_counts(conn: &Connection, now: UtcTime) -> Result<[u64; 3]> {
     let mut statement = conn.prepare(
         "SELECT CASE WHEN typeof(expires_at)='text' THEN substr(CAST(expires_at AS BLOB),1,65) END
          FROM main.automation_event_checkpoints",
@@ -1828,19 +1830,16 @@ fn database_geometry(pages: u64, page_size: u64, freelist: u64) -> Result<(u64, 
 /// A bounded-output read transaction. These aggregates describe persisted rows,
 /// not complete operational health; the explicit gaps remain acceptance work.
 /// No initialization, migration, integrity scan, event paging or repair is invoked.
-pub fn inspect_owner_store(conn: &Connection, now: DateTime<Utc>) -> Result<Report> {
+pub fn inspect_owner_store(conn: &Connection, now: UtcTime) -> Result<Report> {
     read::inspect(conn, now)
 }
 
 /// Observe an existing store without invoking writable initialization helpers.
-pub(crate) fn inspect_owner_store_path(
-    path: &std::path::Path,
-    now: DateTime<Utc>,
-) -> Result<Report> {
+pub(crate) fn inspect_owner_store_path(path: &std::path::Path, now: UtcTime) -> Result<Report> {
     read::inspect_path(path, now)
 }
 
-pub(super) fn inspect(conn: &Connection, now: DateTime<Utc>) -> Result<Report> {
+pub(super) fn inspect(conn: &Connection, now: UtcTime) -> Result<Report> {
     let transaction = conn.unchecked_transaction()?;
     let count = |sql: &str| -> Result<u64> {
         let value: i64 = transaction.query_row(sql, [], |row| row.get(0))?;
@@ -1936,8 +1935,7 @@ pub(super) fn inspect(conn: &Connection, now: DateTime<Utc>) -> Result<Report> {
                     .ok_or_else(|| anyhow::anyhow!("invalid scheduler timestamp type"))?,
             )?;
             ensure!(started >= scheduled, "invalid scheduler clock order");
-            let millis =
-                u64::try_from(started.signed_duration_since(scheduled).num_milliseconds())?;
+            let millis = u64::try_from(started.signed_duration_since(scheduled).as_millis())?;
             ensure!(millis <= MAX_SAFE, "scheduler lag exceeds supported range");
             Ok(millis)
         })

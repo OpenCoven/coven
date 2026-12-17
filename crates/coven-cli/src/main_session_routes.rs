@@ -1033,6 +1033,30 @@ description = "Builds and debugs."
     }
 
     #[test]
+    fn a_turn_into_a_root_a_dispatch_holds_is_refused_and_leaves_no_main_session() {
+        let h = home();
+        let holder =
+            crate::dispatch::hold_for_tests(&h.home, Path::new(&h.root), "req-1", "nova", "cody")
+                .unwrap();
+        let turn = json!({ "prompt": "hello", "projectRoot": h.root });
+
+        let (status, body) = call(&h, "POST", "/api/v1/main-session/turn", Some(turn));
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"]["code"], "project_root_reserved");
+        assert_eq!(body["error"]["details"]["sessionId"], holder);
+        assert_eq!(body["error"]["details"]["requestId"], "req-1");
+        assert!(h.runtime.launches.borrow().is_empty());
+        // The pointer born for the refused launch is unwound, as for any
+        // other refused first turn.
+        let (status, _) = call(&h, "GET", "/api/v1/main-session", None);
+        assert_eq!(status, 404);
+
+        // Once the dispatch ends, the same turn starts normally.
+        set_status(&h, &holder, "completed");
+        first_turn(&h);
+    }
+
+    #[test]
     fn get_before_any_turn_is_not_found_and_bad_scope_is_rejected() {
         let h = home();
         let (status, body) = call(&h, "GET", "/api/v1/main-session", None);

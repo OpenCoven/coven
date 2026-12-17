@@ -77,44 +77,28 @@ name with `/` replaced by `-` (so `feat/foo` → `feat-foo`).
 
 ## Daily usage from an OpenClaw familiar
 
-### Starting work on a branch
+### Working in OpenCoven/coven
+
+Follow AGENTS.md and the [cloud maintainer protocol](../coven-cloud-maintainer/SKILL.md). Check GitHub ownership, all open PRs and `coven claim status` first. With the issue number, branch and new worktree path set, use the shared allocator.
 
 ```bash
-# Spawn or enter the worktree for your branch
-cv-wt --cd feat/my-thing
-
-# Claim the branch for your familiar (TTL 1h by default)
-cv-claim acquire feat/my-thing
-cv-claim canary  feat/my-thing      # snapshots HEAD for the canary check
+git fetch origin main &&
+python3 scripts/task-worktree.py create --issue "$number" --branch "$branch" --path "$worktree" &&
+cd "$worktree" &&
+coven claim acquire "issue-$number"
 ```
 
-Set `COVEN_AGENT_ID` per familiar (e.g. `nova`, `cody`, `kitty`,
-`charm`, `astra`, `echo`). For OpenClaw familiars, this should be in
-your familiar's config or shell rc when multiple familiars share one
-worktree. If unset, identity falls back to `$USER@<worktree-slug>`, so enter
-the worktree before acquiring and run heartbeat/release commands there.
-
-### During long sessions
-
-Refresh the claim periodically so it doesn't expire:
+Run `coven claim heartbeat "issue-$number"` periodically. After committing, confirm the branch and clean checkout, record the full SHA, and check publication preflight.
 
 ```bash
-cv-claim heartbeat feat/my-thing 3600
+sha=$(git rev-parse HEAD) &&
+python3 scripts/delivery/preflight.py --issue "$number" &&
+git fetch origin main &&
+bash scripts/dev-verify.sh --pr &&
+python3 scripts/task-worktree.py publish --issue "$number" --expected-head "$sha" --expected-branch "$branch"
 ```
 
-### Finishing work
-
-```bash
-git push -u origin feat/my-thing
-gh pr create ...
-cv-claim release feat/my-thing
-```
-
-When the branch is merged, sweep:
-
-```bash
-cv-wt --prune-merged
-```
+Follow preflight guidance and reuse the existing PR if present. Release the claim from this worktree on merge or handoff. Follow the [worktree lifecycle](../../docs/development/worktree-lifecycle.md) for verified cleanup.
 
 ## Hook behavior (summary)
 

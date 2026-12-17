@@ -1,5 +1,7 @@
 # Coven — The Unified CLI
 
+**Status: Historical release notes (`@opencoven/cli` v0.1.1)** — _preserved for historical context. For current releases and status, see [ROADMAP.md](ROADMAP.md) and [docs/index.md](index.md)._
+
 > 🎉 **Now available.** The unified `coven` CLI is live on npm — one install, one command, end to end.
 >
 > ```bash

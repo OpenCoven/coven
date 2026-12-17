@@ -1,8 +1,9 @@
 //! Chat application state, behavior, and helpers. Owns `App` and all of its
 //! methods; provides `discover_agents` and the spinner-frame data.
 
+mod turns;
 use super::workspace::ChatWorkspace;
-use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -230,6 +231,7 @@ pub(super) struct App {
     /// time; `None` whenever we are not responding.
     pub(super) responding_since: Option<Instant>,
     pub(super) last_tick: Instant,
+    pub(super) browser: super::browser::Browser,
     pub(super) workspace: super::workspace::Workspace,
     pub(super) active_session_id: Option<String>,
     pub(super) last_event_seq: Option<i64>,
@@ -244,6 +246,10 @@ pub(super) struct App {
     pub(super) input_history: Vec<String>,
     pub(super) history_index: Option<usize>,
     pending_cast_confirmation: Option<CastPlan>,
+    work: Option<turns::Work>,
+    follow_up: Option<store::SessionRecord>,
+    origins: Vec<persistence::Origin>,
+    pub(super) show_diagnostics: bool,
     streaming_mode: StreamingMode,
     pending_agent_buffer: Option<(String, String)>,
     agent_output_mode: AgentOutputMode,
@@ -270,6 +276,8 @@ pub(super) struct App {
     /// Harness id of `active_session_id`. Used to decide whether output from
     /// the active session is worth scanning for a codex session-id banner.
     active_session_harness: Option<String>,
+    /// Only the opening lines of an owned first turn may establish a thread.
+    codex_header_open: bool,
     /// Most recent user prompt the chat sent through `run_harness_prompt`,
     /// stashed so stale-id recovery can auto-resend it with no hint instead
     /// of asking the user to retype.
@@ -317,9 +325,6 @@ pub(super) struct App {
     /// delegation events are emitted to `cave-coven-calls.json` whenever
     /// this chat dispatches a harness task to another familiar.
     familiar_id: Option<String>,
-    /// Coven call id of the currently-running delegation, if one was emitted.
-    /// Cleared when the associated session reaches a terminal event.
-    active_call_id: Option<String>,
 }
 
 /// Outcome of a Ctrl+C press routed through [`App::handle_interrupt`].
@@ -352,6 +357,18 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "/help",
         summary: "Toggle the command palette",
+    },
+    SlashCommand {
+        name: "/work",
+        summary: "Review access for one Codex workspace-write turn",
+    },
+    SlashCommand {
+        name: "/browser",
+        summary: "Browse pages in this terminal (F2)",
+    },
+    SlashCommand {
+        name: "/diagnostics",
+        summary: "Toggle full Codex startup warnings",
     },
     SlashCommand {
         name: "/clear",
@@ -456,10 +473,11 @@ impl App {
                 .unwrap_or_else(|error| ChatDaemonStatus::Unavailable {
                     message: error.to_string(),
                 });
-        let harness_conversation_ids = match (coven_home.as_deref(), project_root.as_deref()) {
-            (Some(home), Some(root)) => persistence::load_for_project(home, root),
-            _ => HashMap::new(),
+        let stored = match (coven_home.as_deref(), project_root.as_deref()) {
+            (Some(home), Some(root)) => persistence::load_state(home, root),
+            _ => Default::default(),
         };
+        let harness_conversation_ids = stored.conversations;
         let mut app = App {
             messages: Vec::new(),
             input: String::new(),
@@ -477,6 +495,10 @@ impl App {
             is_responding: false,
             last_tick: Instant::now(),
             responding_since: None,
+            browser: super::browser::Browser::for_home(
+                coven_home.as_deref(),
+                project_root.as_deref(),
+            ),
             workspace: Default::default(),
             active_session_id: None,
             last_event_seq: None,
@@ -491,6 +513,10 @@ impl App {
             input_history: Vec::new(),
             history_index: None,
             pending_cast_confirmation: None,
+            work: None,
+            follow_up: None,
+            origins: stored.origins,
+            show_diagnostics: false,
             streaming_mode,
             pending_agent_buffer: None,
             agent_output_mode: AgentOutputMode::Unknown,
@@ -502,6 +528,7 @@ impl App {
             project_root,
             chat_owns_active_session: false,
             active_session_harness: None,
+            codex_header_open: false,
             last_chat_prompt: None,
             auto_retry_consumed: false,
             suppressed_session_ids: HashSet::new(),
@@ -510,7 +537,6 @@ impl App {
             stream_tool_names: HashMap::new(),
             pty_line_buffers: HashMap::new(),
             familiar_id: None,
-            active_call_id: None,
             client,
         };
 
@@ -763,6 +789,17 @@ impl App {
         self.event_poll_paused_for_api_mismatch = false;
         // Each user message gets a fresh auto-retry budget.
         self.auto_retry_consumed = false;
+        if self.work_pending() {
+            self.resolve_work(&raw);
+            return Some(SlashCommandResult::Handled);
+        }
+        if let Some(origin) = self.follow_up.take() {
+            if matches!(raw.as_str(), "/clear" | "/cls" | "/new") {
+                return Some(self.handle_slash_command(&raw));
+            }
+            self.send_follow_up(&origin, &raw);
+            return Some(SlashCommandResult::Handled);
+        }
 
         if self.pending_cast_confirmation.is_some() {
             // A pending confirmation normally routes every keystroke through
@@ -851,6 +888,15 @@ impl App {
         self.scroll_offset = 0;
         self.last_bottom = 0;
         self.workspace = Default::default();
+        self.browser.save_positions();
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
+        self.codex_header_open = false;
+        self.origins.clear();
+        self.work = None;
+        self.follow_up = None;
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         // Held PTY line fragments belong to the transcript the user just
@@ -874,6 +920,15 @@ impl App {
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
         self.workspace = Default::default();
+        self.browser.save_positions();
+        self.browser = super::browser::Browser::for_home(
+            self.coven_home.as_deref(),
+            self.project_root.as_deref(),
+        );
+        self.codex_header_open = false;
+        self.origins.clear();
+        self.work = None;
+        self.follow_up = None;
         self.harness_conversation_ids.clear();
         self.kill_all_stream_sessions();
         self.clear_persisted_conversations();
@@ -889,6 +944,7 @@ impl App {
     /// call multiple times — `kill_all_stream_sessions` is idempotent on
     /// an empty map.
     pub(super) fn shutdown(&mut self) {
+        self.browser.save_positions();
         self.kill_all_stream_sessions();
     }
 
@@ -941,6 +997,30 @@ impl App {
         let arg = parts.get(1).map(|s| s.trim()).unwrap_or("");
 
         match cmd.as_str() {
+            "/work" => {
+                self.request_work(arg);
+                SlashCommandResult::Handled
+            }
+            "/browser" => {
+                self.browser.open = true;
+                if arg == "review" {
+                    self.review_session();
+                } else if arg == "reply" {
+                    self.import_page();
+                } else if !arg.is_empty() {
+                    self.browser.project_input(arg);
+                }
+                SlashCommandResult::Handled
+            }
+            "/diagnostics" => {
+                self.show_diagnostics = !self.show_diagnostics;
+                self.push_system_message(if self.show_diagnostics {
+                    "Showing full Codex startup warnings."
+                } else {
+                    "Showing compact Codex startup warnings."
+                });
+                SlashCommandResult::Handled
+            }
             "/help" | "/h" => {
                 self.toggle_help();
                 SlashCommandResult::Handled
@@ -1104,22 +1184,9 @@ impl App {
                         ));
                     }
                     // Emit a delegation event when this chat is running as a familiar.
-                    if let (Some(home), Some(caller_id)) =
-                        (self.coven_home.as_deref(), self.familiar_id.as_deref())
-                    {
+                    if let Some(caller_id) = self.familiar_id.as_deref() {
                         let callee_id = explicit_callee_id.as_deref().unwrap_or("unknown");
-                        match crate::coven_calls::emit_running(
-                            home,
-                            caller_id,
-                            callee_id,
-                            prompt,
-                            Some(&session.id),
-                        ) {
-                            Ok(call_id) => self.active_call_id = Some(call_id),
-                            Err(_err) => {
-                                // Non-fatal: delegation event failures must never block the chat.
-                            }
-                        }
+                        self.record_delegation(caller_id, callee_id, prompt, &session.id);
                     }
                 }
             }
@@ -1269,6 +1336,7 @@ impl App {
 
         // Draft first: clearing it protects live work and does not arm exit.
         if !self.input.is_empty() {
+            self.follow_up = None;
             self.input.clear();
             self.cursor_pos = 0;
             self.slash_suggestion_index = 0;
@@ -1339,6 +1407,12 @@ impl App {
     }
 
     pub(super) fn cancel_pending_cast_confirmation(&mut self) -> bool {
+        if self.work.take().is_some() || self.follow_up.take().is_some() {
+            self.input.clear();
+            self.cursor_pos = 0;
+            self.push_system_message("Cancelled. Nothing sent.");
+            return true;
+        }
         if self.pending_cast_confirmation.take().is_some() {
             self.push_system_message("Cancelled Cast confirmation.");
             true
@@ -1365,6 +1439,14 @@ impl App {
     }
 
     fn run_harness_prompt(&mut self, harness: &str, prompt: &str) -> Option<store::SessionRecord> {
+        self.run_turn(harness, prompt, None)
+    }
+    fn run_turn(
+        &mut self,
+        harness: &str,
+        prompt: &str,
+        work_root: Option<&std::path::Path>,
+    ) -> Option<store::SessionRecord> {
         self.is_responding = true;
         self.responding_since = Some(Instant::now());
         self.agent_output_mode = AgentOutputMode::Unknown;
@@ -1380,6 +1462,11 @@ impl App {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.workspace = Default::default();
+                    self.browser.save_positions();
+                    self.browser = super::browser::Browser::for_home(
+                        self.coven_home.as_deref(),
+                        self.project_root.as_deref(),
+                    );
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }
@@ -1409,6 +1496,7 @@ impl App {
         };
         let result = LaunchRequest::for_current_dir(harness, prompt).map(|mut request| {
             request.launch_mode = launch_mode;
+            request.work_root = work_root.map(ToOwned::to_owned);
             let request = match hint {
                 Some(hint) => request.with_conversation(hint),
                 None => request,
@@ -1421,7 +1509,12 @@ impl App {
         let result = result.and_then(|request| self.client.launch_session(request));
         match result {
             Ok(session) => {
+                self.browser.reset_review();
                 self.workspace.bind(&session);
+                self.codex_header_open =
+                    harness == "codex" && !self.harness_conversation_ids.contains_key("codex");
+                self.remember_origin(harness, &session.id);
+                self.persist_conversations();
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = true;
@@ -1488,7 +1581,7 @@ impl App {
             return;
         };
         if let Err(error) =
-            persistence::save_for_project(home, root, &self.harness_conversation_ids)
+            persistence::save_state(home, root, &self.harness_conversation_ids, &self.origins)
         {
             self.push_system_message(&format!(
                 "Could not persist chat conversation ids: {error}. Resume across restarts may not work."
@@ -1616,6 +1709,7 @@ impl App {
     pub(super) fn attach_session(&mut self, session_id: &str) {
         match self.resolve_session_reference(session_id) {
             Ok(session) => {
+                self.browser.reset_review();
                 self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
@@ -1649,6 +1743,7 @@ impl App {
     fn archive_session(&mut self, session_id: &str) {
         match self.client.archive_session(session_id) {
             Ok(()) => {
+                self.browser.reset_review();
                 self.remove_session_from_list(session_id);
                 self.push_system_message(&format!("Archived session {session_id}."));
             }
@@ -1660,6 +1755,7 @@ impl App {
         match self.client.summon_session(session_id) {
             Ok(session) => {
                 self.push_system_message(&format!("Summoned session {session_id}."));
+                self.browser.reset_review();
                 self.workspace.bind(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
@@ -1686,6 +1782,7 @@ impl App {
     fn sacrifice_session(&mut self, session_id: &str) {
         match self.client.sacrifice_session(session_id) {
             Ok(()) => {
+                self.browser.reset_review();
                 self.remove_session_from_list(session_id);
                 if self.active_session_id.as_deref() == Some(session_id) {
                     self.active_session_id = None;
@@ -1711,6 +1808,60 @@ impl App {
     fn remove_session_from_list(&mut self, session_id: &str) {
         self.sessions.retain(|session| session.id != session_id);
         self.rebuild_session_overlay_entries();
+    }
+
+    fn import_page(&mut self) {
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, MessageRole::User | MessageRole::Agent));
+        let reply = last
+            .filter(|m| !self.is_responding && matches!(m.role, MessageRole::Agent))
+            .map(|m| {
+                if m.sender.eq_ignore_ascii_case("codex") {
+                    super::render::compact_codex_startup(&m.content)
+                } else {
+                    std::borrow::Cow::Borrowed(m.content.as_str())
+                }
+            });
+        self.browser.import_reply(reply.as_deref());
+    }
+
+    pub(super) fn review_session(&mut self) {
+        let timeline = &self.workspace.timeline;
+        let id = self
+            .active_session_id
+            .as_deref()
+            .or_else(|| timeline.session());
+        let target = timeline
+            .selected()
+            .filter(|_| self.workspace.open)
+            .filter(|t| Some(t.scope.session.as_str()) == id)
+            .cloned();
+        self.browser.open_session(id, target);
+    }
+
+    pub(super) fn browse(&mut self, event: crossterm::event::Event) {
+        if matches!(event,crossterm::event::Event::Key(k) if k.code==crossterm::event::KeyCode::F(3) && k.kind==crossterm::event::KeyEventKind::Press)
+        {
+            self.review_session();
+            return;
+        }
+
+        self.browser.event(event);
+        if let Some((session, subject)) = self.browser.draft.take() {
+            self.stage_follow_up(session, subject);
+            return;
+        }
+        if self.browser.import {
+            self.import_page();
+        }
+        if self.browser.refresh {
+            self.browser.refresh_sessions();
+        } else if self.browser.needs_session() {
+            self.review_session();
+        }
     }
 
     pub(super) fn refresh_sessions(&mut self) {
@@ -1914,23 +2065,20 @@ impl App {
         !repeated_error
     }
 
-    /// Codex auto-assigns a session id on its first turn and prints it in
-    /// the run header (`session id: <uuid>`). When this chat owns a running
-    /// codex session and we haven't captured its id yet, scan the chunk for
-    /// the banner so the *next* turn can `codex exec resume <id> <prompt>`.
-    fn maybe_capture_codex_session_id(&mut self, data: &str) {
-        if !self.chat_owns_active_session {
+    /// Feed complete PTY lines only. Startup warnings and the banner can share
+    /// a read, and a single UUID can span several reads.
+    fn maybe_capture_codex_session_id(&mut self, session_id: &str, lines: &str) {
+        if !self.codex_header_open
+            || !self.chat_owns_active_session
+            || self.active_session_id.as_deref() != Some(session_id)
+            || self.active_session_harness.as_deref() != Some("codex")
+        {
             return;
         }
-        if self.active_session_harness.as_deref() != Some("codex") {
-            return;
-        }
-        if self.harness_conversation_ids.contains_key("codex") {
-            return;
-        }
-        if let Some(id) = extract_codex_session_id(data) {
+        if let Some(id) = extract_codex_session_id(lines, &mut self.codex_header_open) {
             self.harness_conversation_ids
                 .insert("codex".to_string(), id);
+            self.remember_origin("codex", session_id);
             self.persist_conversations();
         }
     }
@@ -1955,6 +2103,7 @@ impl App {
             return;
         }
         self.harness_conversation_ids.remove(&harness);
+        self.origins.retain(|o| o.harness != harness);
         // The dying stream session (if any) can't be reused: claude rejected
         // its --resume id and is about to exit. Drop it (and its JSON
         // line buffer) so the auto-retry cold-starts a fresh stream
@@ -2331,6 +2480,7 @@ impl App {
             match rest.find('\n') {
                 Some(idx) => {
                     state.tail.push_str(&rest[..=idx]);
+                    self.maybe_capture_codex_session_id(session_id, &state.tail);
                     let new_cleaned = clean_terminal_output_text(&state.tail);
                     force_emit_visible |= self.reconcile_pre_emitted_pty_line(
                         &mut state,
@@ -2363,6 +2513,7 @@ impl App {
         };
         let complete = std::mem::replace(&mut state.tail, fragment);
         if !complete.is_empty() {
+            self.maybe_capture_codex_session_id(session_id, &complete);
             let classified = human_facing_pty_output(
                 &complete,
                 &mut self.agent_output_mode,
@@ -2414,6 +2565,7 @@ impl App {
         let mut visible = String::new();
 
         if !state.tail.is_empty() && state.emitted_len == 0 {
+            self.maybe_capture_codex_session_id(session_id, &state.tail);
             if let Some(text) = human_facing_pty_output(
                 &state.tail,
                 &mut self.agent_output_mode,
@@ -2439,6 +2591,30 @@ impl App {
         }
     }
 
+    fn record_delegation(&self, caller: &str, callee: &str, prompt: &str, session_id: &str) {
+        let Some(home) = self.coven_home.as_deref() else {
+            return;
+        };
+        if crate::coven_calls::emit_running(home, caller, callee, prompt, Some(session_id)).is_ok()
+        {
+            // The session may have ended before its call was recorded.
+            self.settle_delegation_session(session_id);
+        }
+    }
+
+    fn settle_delegation_session(&self, session_id: &str) {
+        let Some(home) = self.coven_home.as_deref() else {
+            return;
+        };
+        let store_path = home.join(crate::STORE_FILE_NAME);
+        if !store_path.exists() {
+            return;
+        }
+        if let Ok(conn) = store::open_store(&store_path) {
+            crate::coven_calls::settle_session_or_warn(home, &conn, session_id, None);
+        }
+    }
+
     fn push_event_message(&mut self, event: &store::EventRecord) {
         // Drop events from sessions we've decided to hide (today: failed
         // sessions whose stale-id we already auto-recovered from). Clear
@@ -2457,6 +2633,7 @@ impl App {
         let data = (event.kind == "output")
             .then(|| event_payload_text(event, "data"))
             .flatten();
+        self.browser.observe_session(&event.session_id, &event.kind);
         self.workspace.timeline.observe(
             &event.session_id,
             &event.id,
@@ -2467,7 +2644,6 @@ impl App {
         match event.kind.as_str() {
             "output" => {
                 if let Some(data) = data {
-                    self.maybe_capture_codex_session_id(&data);
                     // Stale-id detection is scoped per-mode to avoid
                     // false-positive auto-retries on assistant text
                     // that happens to quote the error phrase. Stream
@@ -2510,31 +2686,7 @@ impl App {
                     event_payload_text(event, "status").unwrap_or_else(|| "exited".to_string());
                 self.is_responding = false;
                 self.responding_since = None;
-                // Resolve the delegation call status from the session exit status.
-                if let (Some(call_id), Some(home)) =
-                    (self.active_call_id.take(), self.coven_home.as_deref())
-                {
-                    // The daemon's exit event writes `status` as
-                    // `"completed"` / `"failed"` (pty_runner wait results via
-                    // `record_exit_event`), so match that vocabulary exactly
-                    // (#467). Anything other than a clean completion counts
-                    // as failed.
-                    let call_status = if status == "completed" {
-                        crate::coven_calls::CovenCallStatus::Completed
-                    } else {
-                        crate::coven_calls::CovenCallStatus::Failed
-                    };
-                    let ended_at = chrono::Utc::now().millis_z();
-                    if let Err(_err) = crate::coven_calls::emit_terminal(
-                        home,
-                        &call_id,
-                        call_status,
-                        &ended_at,
-                        None,
-                    ) {
-                        // Non-fatal.
-                    }
-                }
+                self.settle_delegation_session(&event.session_id);
                 if self.active_session_id.as_deref() == Some(event.session_id.as_str()) {
                     self.active_session_id = None;
                     self.active_session_harness = None;
@@ -2556,21 +2708,7 @@ impl App {
                 // and must fail open instead of disappearing.
                 self.flush_pty_candidate_on_kill(&event.session_id);
                 self.flush_pending_agent_buffer();
-                // Delegation call was cancelled by a kill event.
-                if let (Some(call_id), Some(home)) =
-                    (self.active_call_id.take(), self.coven_home.as_deref())
-                {
-                    let ended_at = chrono::Utc::now().millis_z();
-                    if let Err(_err) = crate::coven_calls::emit_terminal(
-                        home,
-                        &call_id,
-                        crate::coven_calls::CovenCallStatus::Cancelled,
-                        &ended_at,
-                        None,
-                    ) {
-                        // Non-fatal.
-                    }
-                }
+                self.settle_delegation_session(&event.session_id);
                 if self.active_session_id.as_deref() == Some(event.session_id.as_str()) {
                     self.active_session_id = None;
                     self.active_session_harness = None;
@@ -2655,7 +2793,10 @@ impl App {
             return;
         }
 
-        let filename = format!("chat-{}.md", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let filename = format!(
+            "chat-{}.md",
+            jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S")
+        );
         let path = export_dir.join(&filename);
 
         let mut content = String::from("# Coven Chat Export\n\n");
@@ -2684,7 +2825,11 @@ impl App {
     }
 
     pub(super) fn tick_timeout(&self) -> Option<Duration> {
-        if self.is_responding || self.workspace.open {
+        if self.is_responding
+            || self.workspace.open
+            || self.browser.busy()
+            || self.browser.following()
+        {
             return Some(CHAT_TICK_INTERVAL.saturating_sub(self.last_tick.elapsed()));
         }
 
@@ -2714,7 +2859,11 @@ impl App {
             self.spinner_frame = (self.spinner_frame + 1) % SPINNER_FRAMES.len();
         }
         let session_changed = self.poll_session_events();
-        self.workspace.poll(self.coven_home.as_deref()) || spinner_changed || session_changed
+        let page_changed = self.browser.poll();
+        self.workspace.poll(self.coven_home.as_deref())
+            || page_changed
+            || spinner_changed
+            || session_changed
     }
 
     pub(super) fn insert_char(&mut self, c: char) {
@@ -2963,7 +3112,7 @@ fn doctor_harness_inventory(
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 fn timestamp_now() -> String {
-    chrono::Local::now().format("%H:%M").to_string()
+    crate::timestamp::local_clock(UtcTime::now(), "%H:%M")
 }
 
 fn current_project_label() -> String {
@@ -3002,6 +3151,9 @@ fn is_chat_local_slash(input: &str) -> bool {
     matches!(
         command.as_str(),
         "/help"
+            | "/work"
+            | "/browser"
+            | "/diagnostics"
             | "/workspace"
             | "/h"
             | "/commands"
@@ -3068,23 +3220,36 @@ fn detect_stale_session(harness: &str, data: &str) -> bool {
     }
 }
 
-/// Scan `data` (a chunk of cleaned-but-not-line-filtered harness output) for a
-/// codex session-id banner line and return the uuid if present. Codex prints
-/// `session id: <uuid>` in the header of every `codex exec` run; we capture
-/// it so the next chat turn can `codex exec resume <id> <prompt>`.
-fn extract_codex_session_id(data: &str) -> Option<String> {
-    const PREFIX: &str = "session id:";
-    for line in data.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(PREFIX) else {
+/// Stop permanently at the first non-header line, even if a later output
+/// event starts with an apparent banner quoted by a user, tool or assistant.
+fn extract_codex_session_id(data: &str, header_open: &mut bool) -> Option<String> {
+    for line in data.lines().map(str::trim) {
+        if line.is_empty() {
             continue;
-        };
-        let id = rest.trim();
-        if !id.is_empty() {
+        }
+        if let Some(rest) = line.strip_prefix("session id:") {
+            *header_open = false;
+            let id = rest.trim();
+            Uuid::parse_str(id).ok()?;
             return Some(id.to_string());
+        }
+        if !is_codex_metadata_line(line) && !is_codex_startup_diagnostic(line) {
+            *header_open = false;
+            break;
         }
     }
     None
+}
+
+fn is_codex_startup_diagnostic(line: &str) -> bool {
+    let mut fields = line.split_ascii_whitespace();
+    let Some(timestamp) = fields.next() else {
+        return false;
+    };
+    matches!(
+        fields.next(),
+        Some("ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE")
+    ) && crate::timestamp::parse_rfc3339(timestamp).is_ok()
 }
 
 fn format_cast_plan_for_chat(plan: &CastPlan) -> String {
@@ -3526,7 +3691,8 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    include!("app/review_tests.rs");
     use super::*;
     use crate::store::{EventRecord, SessionRecord};
     use crate::tui::chat::client::{
@@ -3558,11 +3724,11 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct RecordingChatClient {
-        calls: Rc<RefCell<Vec<String>>>,
+    pub(in crate::tui::chat) struct RecordingChatClient {
+        pub(in crate::tui::chat) calls: Rc<RefCell<Vec<String>>>,
         launched: Rc<RefCell<Vec<LaunchRequest>>>,
-        sessions: Rc<RefCell<Vec<SessionRecord>>>,
-        events: Rc<RefCell<Vec<EventRecord>>>,
+        pub(in crate::tui::chat) sessions: Rc<RefCell<Vec<SessionRecord>>>,
+        pub(in crate::tui::chat) events: Rc<RefCell<Vec<EventRecord>>>,
         event_limits: Rc<RefCell<Vec<Option<i64>>>>,
         daemon_status: Rc<RefCell<ChatDaemonStatus>>,
         event_error: Rc<RefCell<Option<String>>>,
@@ -3571,7 +3737,7 @@ mod tests {
     }
 
     impl RecordingChatClient {
-        fn with_session(session: SessionRecord) -> Self {
+        pub(in crate::tui::chat) fn with_session(session: SessionRecord) -> Self {
             let client = Self::default();
             client.sessions.borrow_mut().push(session);
             client
@@ -3729,7 +3895,12 @@ mod tests {
         (app, mirror)
     }
 
-    fn test_session(id: &str, harness: &str, title: &str, status: &str) -> SessionRecord {
+    pub(in crate::tui::chat) fn test_session(
+        id: &str,
+        harness: &str,
+        title: &str,
+        status: &str,
+    ) -> SessionRecord {
         SessionRecord {
             id: id.to_string(),
             project_root: "/tmp/project".to_string(),
@@ -3750,7 +3921,11 @@ mod tests {
         }
     }
 
-    fn output_event(seq: i64, session_id: &str, data: &str) -> EventRecord {
+    pub(in crate::tui::chat) fn output_event(
+        seq: i64,
+        session_id: &str,
+        data: &str,
+    ) -> EventRecord {
         EventRecord {
             seq,
             id: format!("event-{seq}"),
@@ -3993,6 +4168,16 @@ mod tests {
             !transcript.contains("Run `coven daemon status`"),
             "daemon status should render inline, not hand the user back to the shell:\n{transcript}"
         );
+    }
+
+    #[test]
+    fn browser_is_local_and_idle_without_io() {
+        let (mut app, _) = app_with_client(RecordingChatClient::default());
+        app.insert_str("/browser");
+        app.handle_input();
+        assert!(app.browser.open);
+        assert!(app.active_session_id.is_none());
+        assert!(app.tick_timeout().is_none());
     }
 
     #[test]
@@ -5253,97 +5438,117 @@ mod tests {
         );
     }
 
-    /// Regression for #467: the daemon's exit event writes `status` as
-    /// `"completed"` / `"failed"` (see `record_exit_event` in daemon.rs), so
-    /// the delegation-call resolution must key off that vocabulary. It used
-    /// to compare against `"0"` / `"success"`, which never match — every
-    /// cleanly-completed delegated call was recorded as failed.
     #[test]
-    fn completed_exit_resolves_delegation_call_as_completed() {
-        let coven_home = tempfile::tempdir().unwrap();
-        let call_id = crate::coven_calls::emit_running(
-            coven_home.path(),
-            "caller-familiar",
-            "callee-familiar",
-            "do the task",
-            None,
-        )
-        .expect("seed running call");
-
-        let client = RecordingChatClient::default();
-        let agents = vec![agent("codex", true), agent("claude", true)];
-        let mut app = App::new_with_state(
-            agents,
-            Some(0),
-            Box::new(client),
-            Some(coven_home.path().to_path_buf()),
-        );
-        app.active_call_id = Some(call_id.clone());
-
-        app.push_event_message(&EventRecord {
-            seq: 1,
-            id: "event-exit".to_string(),
-            session_id: "session-1".to_string(),
-            kind: "exit".to_string(),
-            payload_json: serde_json::json!({ "status": "completed" }).to_string(),
-            created_at: "2026-05-19T00:00:00Z".to_string(),
-        });
-
-        let calls = crate::coven_calls::load_calls(coven_home.path()).expect("load calls");
-        let record = calls
-            .iter()
-            .find(|call| call.id == call_id)
-            .expect("call record survives");
-        assert_eq!(
-            record.status, "completed",
-            "a status:\"completed\" exit event must resolve the delegation call as completed"
-        );
-        assert!(
-            record.ended_at.is_some(),
-            "terminal resolution must stamp ended_at"
-        );
+    fn delegation_terminal_events_settle_only_their_session_with_stored_result() {
+        for (kind, status, expected) in [
+            ("exit", "completed", "completed"),
+            ("exit", "failed", "failed"),
+            ("kill", "killed", "cancelled"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+            let session = test_session("session-1", "claude", "callee", status);
+            store::insert_session(&conn, &session).unwrap();
+            store::insert_session(
+                &conn,
+                &test_session("session-2", "claude", "other", "completed"),
+            )
+            .unwrap();
+            let output = serde_json::json!({
+                "type": "result", "subtype": "success", "result": "The answer."
+            })
+            .to_string()
+                + "\n";
+            store::insert_event_with_privacy(
+                &conn,
+                home.path(),
+                &output_event(1, "session-1", &output),
+            )
+            .unwrap();
+            for id in ["session-1", "session-2"] {
+                crate::coven_calls::emit_running(home.path(), "a", "b", "task", Some(id)).unwrap();
+            }
+            let mut app = App::new_with_state(
+                vec![agent("claude", true)],
+                Some(0),
+                Box::new(RecordingChatClient::default()),
+                Some(home.path().to_path_buf()),
+            );
+            app.push_event_message(&terminal_event(2, "session-1", kind));
+            let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+            assert_eq!(calls[0].status, expected, "{kind} / {status}");
+            assert_eq!(
+                calls[0].ended_at.as_deref(),
+                Some(session.updated_at.as_str())
+            );
+            assert_eq!(calls[0].artifact.as_deref(), Some("The answer."));
+            assert_eq!(calls[1].status, "running");
+        }
     }
 
     #[test]
-    fn failed_exit_resolves_delegation_call_as_failed() {
-        let coven_home = tempfile::tempdir().unwrap();
-        let call_id = crate::coven_calls::emit_running(
-            coven_home.path(),
-            "caller-familiar",
-            "callee-familiar",
-            "do the task",
-            None,
+    fn delegation_kill_event_does_not_close_a_live_session_call() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+        store::insert_session(
+            &conn,
+            &test_session("session-1", "claude", "callee", "running"),
         )
-        .expect("seed running call");
-
-        let client = RecordingChatClient::default();
-        let agents = vec![agent("codex", true), agent("claude", true)];
+        .unwrap();
+        crate::coven_calls::emit_running(home.path(), "a", "b", "task", Some("session-1")).unwrap();
         let mut app = App::new_with_state(
-            agents,
+            vec![agent("claude", true)],
             Some(0),
-            Box::new(client),
-            Some(coven_home.path().to_path_buf()),
+            Box::new(RecordingChatClient::default()),
+            Some(home.path().to_path_buf()),
         );
-        app.active_call_id = Some(call_id.clone());
-
-        app.push_event_message(&EventRecord {
-            seq: 1,
-            id: "event-exit".to_string(),
-            session_id: "session-1".to_string(),
-            kind: "exit".to_string(),
-            payload_json: serde_json::json!({ "status": "failed" }).to_string(),
-            created_at: "2026-05-19T00:00:00Z".to_string(),
-        });
-
-        let calls = crate::coven_calls::load_calls(coven_home.path()).expect("load calls");
-        let record = calls
-            .iter()
-            .find(|call| call.id == call_id)
-            .expect("call record survives");
+        app.push_event_message(&terminal_event(1, "session-1", "kill"));
         assert_eq!(
-            record.status, "failed",
-            "a status:\"failed\" exit event must resolve the delegation call as failed"
+            crate::coven_calls::load_calls(home.path()).unwrap()[0].status,
+            "running"
         );
+
+        store::update_session_status(&conn, "session-1", "killed", None, "2026-05-20T00:00:00Z")
+            .unwrap();
+        app.push_event_message(&terminal_event(2, "session-1", "exit"));
+        let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+        assert_eq!(calls[0].status, "cancelled");
+        assert_eq!(calls[0].ended_at.as_deref(), Some("2026-05-20T00:00:00Z"));
+    }
+
+    #[test]
+    fn delegation_recorded_after_session_exit_settles_immediately() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME)).unwrap();
+        let session = test_session("session-1", "claude", "callee", "completed");
+        store::insert_session(&conn, &session).unwrap();
+        let output = serde_json::json!({
+            "type": "result", "subtype": "success", "result": "Already finished."
+        })
+        .to_string()
+            + "\n";
+        store::insert_event_with_privacy(
+            &conn,
+            home.path(),
+            &output_event(1, "session-1", &output),
+        )
+        .unwrap();
+        let app = App::new_with_state(
+            vec![agent("claude", true)],
+            Some(0),
+            Box::new(RecordingChatClient::default()),
+            Some(home.path().to_path_buf()),
+        );
+
+        app.record_delegation("a", "b", "task", "session-1");
+
+        let calls = crate::coven_calls::load_calls(home.path()).unwrap();
+        assert_eq!(calls[0].status, "completed");
+        assert_eq!(
+            calls[0].ended_at.as_deref(),
+            Some(session.updated_at.as_str())
+        );
+        assert_eq!(calls[0].artifact.as_deref(), Some("Already finished."));
     }
 
     #[test]
@@ -6942,16 +7147,27 @@ mod tests {
 
     #[test]
     fn extract_codex_session_id_parses_banner_lines_only() {
+        let extract = |data: &str| {
+            let mut open = true;
+            extract_codex_session_id(data, &mut open)
+        };
+        for data in [
+            "codex\nsession id: quoted",
+            "exec\nsession id: tool",
+            "OpenAI Codex v1\nuser\nsession id: quoted",
+        ] {
+            assert_eq!(extract(data), None);
+        }
         assert_eq!(
-            extract_codex_session_id("session id: 019e5998-7130-7872-8d96-a6b67c5b6406"),
+            extract("session id: 019e5998-7130-7872-8d96-a6b67c5b6406"),
             Some("019e5998-7130-7872-8d96-a6b67c5b6406".to_string())
         );
         assert_eq!(
-            extract_codex_session_id("workdir: /tmp\n--------\nsession id: abc-123\n"),
-            Some("abc-123".to_string())
+            extract("workdir: /tmp\n--------\nsession id: abc-123\n"),
+            None
         );
-        assert_eq!(extract_codex_session_id("session id:\n"), None);
-        assert_eq!(extract_codex_session_id("hello world"), None);
+        assert_eq!(extract("session id:\n"), None);
+        assert_eq!(extract("hello world"), None);
     }
 
     #[test]
@@ -7603,18 +7819,7 @@ mod tests {
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
         let session = test_session("session-1", "codex", "Existing", "completed");
-        store::insert_session(&conn, &session)?;
-        conn.execute(
-            "INSERT INTO request_adoptions (
-                id, adoption_key, contract, operation, request_digest, session_id,
-                execution_binding_json, adopted_at
-             ) VALUES (
-                'retained-input', 'input-key', 'psyche.request_adoption.v1', 'input',
-                'sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
-                'session-1', '{}', '2026-05-19T00:00:00Z'
-             )",
-            [],
-        )?;
+        let session = crate::tui::chat::client::insert_retained_input(&conn, session)?;
         drop(conn);
 
         let mut app = App::new_with_state(

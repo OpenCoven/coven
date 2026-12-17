@@ -28,11 +28,11 @@
 //! decision at most once.
 
 use crate::timestamp::Rfc3339;
+use crate::timestamp::UtcTime;
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
-use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use coven_threads_core::automation_authority::{
     canonical_digest, evaluate_authorization, sign_artifact, verify_decision_bundle,
     ArtifactSigner, AuthorityError, Domain, ErrorCode, Keyring, SignatureVerifier,
@@ -46,6 +46,7 @@ use super::contract::authority::{
     AuthorityCapabilities, AuthorityOutcome, AuthorityThreadsBinding, RiskClass,
 };
 use super::owner_grants;
+pub(crate) mod artifact;
 pub(crate) mod protected;
 
 pub(crate) const AUTOMATION_THREADS_DECISIONS_SCHEMA_SQL: &str = "
@@ -100,7 +101,7 @@ pub(crate) struct ThreadsDecision {
     /// `sha256:`-prefixed, under the profile's decision domain.
     pub decision_digest: String,
     pub outcome: String,
-    pub decided_at: DateTime<Utc>,
+    pub decided_at: UtcTime,
 }
 
 /// Why no decision was made, or a recorded one is not trusted.
@@ -198,7 +199,7 @@ pub(crate) fn decide(
     coven_home: &Path,
     draft: &Value,
     policy: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
     ensure_threads_decisions_schema(conn)?;
     // The key store opens its own transactions, so the keys come first.
@@ -228,11 +229,10 @@ pub(crate) fn decide_in(
     coven_home: &Path,
     draft: &Value,
     policy: &Value,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
-    let now = now
-        .duration_trunc(TimeDelta::milliseconds(1))
-        .context("decision time cannot be represented")?;
+    let now =
+        crate::timestamp::truncate_millis(now).context("decision time cannot be represented")?;
     let at = timestamp(now);
     anyhow::ensure!(
         draft.get("integrity").is_none(),
@@ -331,7 +331,7 @@ pub(crate) fn consumption_snapshot_in(
     conn: &Connection,
     coven_home: &Path,
     decided: &ThreadsDecision,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<Value> {
     let decision_id = decided.decision["decision_id"]
         .as_str()
@@ -397,7 +397,7 @@ pub(crate) fn consumption_snapshot_in(
 pub(crate) fn consume_in(
     conn: &Connection,
     decided: &ThreadsDecision,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<i64, DecisionRefusal>> {
     let decision_id = decided.decision["decision_id"]
         .as_str()
@@ -493,14 +493,14 @@ pub(crate) fn recorded(
 pub(crate) fn valid_at(
     conn: &Connection,
     decision_id: &str,
-    now: DateTime<Utc>,
+    now: UtcTime,
 ) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
     let decided = match recorded(conn, decision_id)? {
         Ok(decided) => decided,
         refused => return Ok(refused),
     };
     let validity = &decided.decision["validity"];
-    let bound = |name: &str| -> Result<DateTime<Utc>> {
+    let bound = |name: &str| -> Result<UtcTime> {
         validity[name]
             .as_str()
             .and_then(profile_instant)
@@ -527,7 +527,7 @@ pub(crate) fn valid_at(
 /// `threads_authority` keys, and the `owner-principal` keys become `principal`
 /// keys bound to the owner. A key is included only inside its validity window,
 /// and never once revoked. No other role's key is included.
-pub(crate) fn keyring_at(conn: &Connection, owner: &str, at: DateTime<Utc>) -> Result<Keyring> {
+pub(crate) fn keyring_at(conn: &Connection, owner: &str, at: UtcTime) -> Result<Keyring> {
     let mut records = Vec::new();
     for record in authority_keys::key_records(conn)? {
         let mut entry = match record.role {
@@ -631,17 +631,17 @@ fn digest_value(prefixed: &str) -> Result<Value> {
 
 /// A profile timestamp as the profile reads it: RFC 3339 UTC, truncated to
 /// whole milliseconds as `Date.parse` keeps only three fraction digits.
-fn profile_instant(text: &str) -> Option<DateTime<Utc>> {
-    let parsed = DateTime::parse_from_rfc3339(text).ok()?;
-    Some(whole_millis(parsed.with_timezone(&Utc)))
+fn profile_instant(text: &str) -> Option<UtcTime> {
+    let parsed = crate::timestamp::parse_rfc3339(text).ok()?;
+    Some(whole_millis(parsed))
 }
 
 /// `value` truncated toward the past to a whole millisecond.
-fn whole_millis(value: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp_millis(value.timestamp_millis()).unwrap_or(value)
+fn whole_millis(value: UtcTime) -> UtcTime {
+    UtcTime::from_timestamp_millis(value.timestamp_millis()).unwrap_or(value)
 }
 
-fn timestamp(value: DateTime<Utc>) -> String {
+fn timestamp(value: UtcTime) -> String {
     value.millis_z()
 }
 
@@ -650,7 +650,6 @@ mod tests {
     use super::*;
     use crate::automations::authority_keys::{self, AuthorityKeyRole};
     use crate::automations::owner_grants;
-    use chrono::TimeZone;
     use coven_threads_core::automation_authority::{sign_artifact, verify_decision_bundle, Domain};
     use serde_json::json;
 
@@ -660,8 +659,8 @@ mod tests {
         (temp, conn)
     }
 
-    fn at(hour: u32, minute: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 10, 4, hour, minute, 0).unwrap()
+    fn at(hour: u32, minute: u32) -> UtcTime {
+        UtcTime::from_ymd_hms(2026, 10, 4, hour, minute, 0).unwrap()
     }
 
     fn digest(seed: char) -> String {
@@ -1220,10 +1219,8 @@ mod tests {
         .unwrap();
     }
 
-    fn instant(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn instant(text: &str) -> UtcTime {
+        crate::timestamp::parse_rfc3339(text).unwrap()
     }
 
     #[test]

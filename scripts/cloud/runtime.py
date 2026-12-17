@@ -8,6 +8,12 @@ import subprocess
 import tempfile
 
 
+RUNTIME_HOME_DIAGNOSTIC = (
+    "cannot create or remove a private runtime home in /tmp. "
+    "Ask the environment owner for writable temporary storage"
+)
+
+
 def execution_environment(cache, home, *, node_bin=None):
     cache, home = Path(cache), Path(home)
     environment = {

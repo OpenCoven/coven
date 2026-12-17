@@ -1,0 +1,62 @@
+{
+  "inspectionRequest": {
+    "action": "coven.automations.mission.get.v1",
+    "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expectedPrincipalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "inspection": true
+  },
+  "unavailable": {
+    "inspectionVersion": 1,
+    "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "principalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "occurrenceId": "occ-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "cause": "key_missing",
+    "action": "configure_provider"
+  },
+  "blocked": {
+    "inspectionVersion": 1,
+    "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "principalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "occurrenceId": "occ-mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "capacity": "held",
+    "action": "review_evidence",
+    "blocker": "termination_unverified"
+  },
+  "recover": {
+    "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expectedPrincipalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "attemptId": "attempt-run-probe-1",
+    "evidenceDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "disposition": "fence_stopped_attempt"
+  },
+  "refuse": [
+    {
+      "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expectedPrincipalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attemptId": "attempt-run-probe-1",
+      "evidenceDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "disposition": "retry_with_new_attempt"
+    },
+    {
+      "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expectedPrincipalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attemptId": "attempt-run-probe-1",
+      "evidenceDigest": "invalid",
+      "disposition": "fence_stopped_attempt"
+    },
+    {
+      "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expectedPrincipalId": "principal:coven-local-owner:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "attemptId": "attempt-run-probe-1",
+      "evidenceDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "disposition": "fence_stopped_attempt",
+      "force": true
+    },
+    {
+      "missionId": "mission-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "attemptId": "attempt-run-probe-1",
+      "evidenceDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "disposition": "fence_stopped_attempt"
+    }
+  ]
+}

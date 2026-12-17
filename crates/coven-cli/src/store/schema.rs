@@ -43,7 +43,10 @@ fn execute_guarded_ward_audit_batch(conn: &Connection, sql: &str, operation: &st
 ///
 /// Only the tables that declare a reference to `ward_audit` are checked, so
 /// the cost does not grow with the rest of the store.
-fn ensure_no_dangling_ward_audit_references(conn: &Connection, when: &str) -> Result<()> {
+pub(super) fn ensure_no_dangling_ward_audit_references(
+    conn: &Connection,
+    when: &str,
+) -> Result<()> {
     let referencing_tables = {
         let mut statement = conn
             .prepare(
@@ -260,6 +263,7 @@ pub(super) fn initialize_store_connection(
             return Err(error);
         }
     }
+    crate::adoption_resolution::store::initialize(&conn)?;
     Ok(conn)
 }
 
@@ -689,8 +693,12 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
     ensure_session_external_columns(conn)?;
     conn.execute_batch(crate::reply_attribution::EVENT_ATTRIBUTIONS_SCHEMA_SQL)
         .context("failed to initialize event_attributions schema")?;
+    conn.execute_batch(crate::coven_calls::COVEN_CALLS_SCHEMA_SQL)
+        .context("failed to initialize coven_calls schema")?;
     conn.execute_batch(crate::main_session::MAIN_SESSIONS_SCHEMA_SQL)
         .context("failed to initialize main_sessions schema")?;
+    conn.execute_batch(crate::dispatch::DISPATCH_RESERVATIONS_SCHEMA_SQL)
+        .context("failed to initialize dispatch_reservations schema")?;
     crate::main_session::ensure_main_session_columns(conn)?;
     conn.execute_batch(crate::main_session_notices::SESSION_NOTICES_SCHEMA_SQL)
         .context("failed to initialize session_notices schema")?;
@@ -747,6 +755,7 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn configure_initializing_connection(conn: &Connection) -> Result<()> {
+    crate::adoption_resolution::store::register_writer(conn)?;
     // WAL mode allows concurrent readers alongside a single writer and avoids
     // "database is locked" errors under typical daemon + API concurrency.
     // busy_timeout gives writers up to 5 s to retry before returning SQLITE_BUSY.
@@ -814,6 +823,7 @@ fn enable_wal_with_retry(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn configure_runtime_writable_connection(conn: &Connection) -> Result<()> {
+    crate::adoption_resolution::store::register_writer(conn)?;
     // See `configure_initializing_connection` for why recursive_triggers must
     // be ON: it closes the hidden-rowid REPLACE bypass around the
     // `request_adoptions_no_delete` / `request_adoptions_no_replace` guards.

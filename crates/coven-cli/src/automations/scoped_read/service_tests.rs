@@ -484,6 +484,9 @@ impl Gate for Scripted {
 
 #[cfg(unix)]
 mod over_the_channel {
+    #[cfg(target_os = "macos")]
+    mod scoped_write;
+
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;

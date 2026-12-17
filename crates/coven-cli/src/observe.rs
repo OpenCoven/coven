@@ -921,7 +921,12 @@ fn render_ward_audit(body: &Value) -> String {
 
 // ── coven calls ──────────────────────────────────────────────────────────────
 
-pub(crate) fn run_calls(id: Option<&str>, json: bool) -> Result<()> {
+pub(crate) fn run_calls(
+    id: Option<&str>,
+    session: Option<&str>,
+    familiar: Option<&str>,
+    json: bool,
+) -> Result<()> {
     let coven_home = coven_home_dir()?;
     match id {
         Some(id) => {
@@ -932,13 +937,33 @@ pub(crate) fn run_calls(id: Option<&str>, json: bool) -> Result<()> {
             print!("{}", render_call_detail(theme::palette(), &body));
         }
         None => {
+            let body = api_get(&coven_home, &calls_list_path(session, familiar))?;
             if json {
-                return print_json(&api_get(&coven_home, "/api/v1/coven-calls")?);
+                return print_json(&body);
             }
-            print!("{}", view_text_styled(&coven_home, ObserveView::Calls)?);
+            let render = if session.is_some() || familiar.is_some() {
+                render_filtered_calls
+            } else {
+                render_calls
+            };
+            print!("{}", render(theme::palette(), &body));
         }
     }
     Ok(())
+}
+
+/// The list route, narrowed by the filters that were given.
+fn calls_list_path(session: Option<&str>, familiar: Option<&str>) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in [("sessionId", session), ("familiarId", familiar)] {
+        if let Some(value) = value {
+            query.append_pair(key, value);
+        }
+    }
+    match query.finish() {
+        query if query.is_empty() => "/api/v1/coven-calls".to_string(),
+        query => format!("/api/v1/coven-calls?{query}"),
+    }
 }
 
 /// Column index of the delegation ledger's STATUS cell.
@@ -984,6 +1009,19 @@ fn render_calls(p: theme::Palette, body: &Value) -> String {
     out
 }
 
+/// [`render_calls`] for a narrowed list, where an empty result says nothing
+/// about whether any call was ever recorded.
+fn render_filtered_calls(p: theme::Palette, body: &Value) -> String {
+    let none = body
+        .get("calls")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if none {
+        return "No delegation calls match.\n".to_string();
+    }
+    render_calls(p, body)
+}
+
 fn render_call_detail(p: theme::Palette, body: &Value) -> String {
     let call = body.get("call").cloned().unwrap_or(Value::Null);
     let mut out = String::new();
@@ -1007,6 +1045,13 @@ fn render_call_detail(p: theme::Palette, body: &Value) -> String {
         field(p, "status"),
         status_value(p, &str_cell(&call, "status"))
     ));
+    if call.get("statusSource").and_then(Value::as_str) == Some("session") {
+        // The API derived this status from the callee session on this read.
+        out.push_str(&format!(
+            "{}       from the callee session; the ledger still says running\n",
+            field(p, "note")
+        ));
+    }
     out.push_str(&format!(
         "{}    {}\n",
         field(p, "created"),
@@ -1031,7 +1076,15 @@ fn render_call_detail(p: theme::Palette, body: &Value) -> String {
         str_cell(&call, "request")
     ));
     if let Some(artifact) = call.get("artifact").and_then(Value::as_str) {
-        out.push_str(&format!("\n{}\n    {artifact}\n", field(p, "artifact")));
+        let cut = if call.get("artifactTruncated").and_then(Value::as_bool) == Some(true) {
+            " (cut at 16 KiB)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n{}{cut}\n    {artifact}\n",
+            field(p, "artifact")
+        ));
     }
     out
 }
@@ -2425,7 +2478,12 @@ mod tests {
         let list = get_body(temp.path(), "/api/v1/coven-calls")?;
         let out = render_calls(plain(), &list);
         assert!(out.contains("nova → sage"), "caller/callee lost: {out}");
-        assert!(out.contains("running"), "status lost: {out}");
+        // No session `sess-9` exists, so nothing can say the call is running.
+        assert!(out.contains("unknown"), "status lost: {out}");
+        assert!(
+            !out.contains("running"),
+            "a missing session is not running: {out}"
+        );
 
         let detail = get_body(temp.path(), &format!("/api/v1/coven-calls/{call_id}"))?;
         let out = render_call_detail(plain(), &detail);
@@ -2435,6 +2493,78 @@ mod tests {
             "session link lost: {out}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn calls_list_path_carries_the_filters_url_encoded() {
+        assert_eq!(calls_list_path(None, None), "/api/v1/coven-calls");
+        assert_eq!(
+            calls_list_path(Some("s 1&x"), None),
+            "/api/v1/coven-calls?sessionId=s+1%26x"
+        );
+        assert_eq!(
+            calls_list_path(None, Some("sage")),
+            "/api/v1/coven-calls?familiarId=sage"
+        );
+        assert_eq!(
+            calls_list_path(Some("s-1"), Some("sage")),
+            "/api/v1/coven-calls?sessionId=s-1&familiarId=sage"
+        );
+    }
+
+    #[test]
+    fn a_filtered_calls_list_holds_only_the_matching_calls() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path();
+        crate::coven_calls::emit_running(home, "nova", "sage", "first task", Some("s 1"))?;
+        crate::coven_calls::emit_running(home, "cody", "kitty", "second task", Some("s-2"))?;
+
+        let by_session = render_calls(
+            plain(),
+            &get_body(home, &calls_list_path(Some("s 1"), None))?,
+        );
+        let by_familiar = render_calls(
+            plain(),
+            &get_body(home, &calls_list_path(None, Some("kitty")))?,
+        );
+        let none = get_body(home, &calls_list_path(Some("nope"), None))?;
+        let none = render_filtered_calls(plain(), &none);
+
+        assert!(by_session.contains("first task") && !by_session.contains("second task"));
+        assert!(by_familiar.contains("second task") && !by_familiar.contains("first task"));
+        assert_eq!(none, "No delegation calls match.\n");
+        Ok(())
+    }
+
+    #[test]
+    fn call_detail_says_when_the_status_comes_from_the_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let call_id =
+            crate::coven_calls::emit_running(temp.path(), "nova", "sage", "task", Some("gone"))?;
+        let detail = get_body(temp.path(), &format!("/api/v1/coven-calls/{call_id}"))?;
+
+        let out = render_call_detail(plain(), &detail);
+
+        assert!(out.contains("status     unknown"), "{out}");
+        assert!(
+            out.contains("the ledger still says running"),
+            "a derived status must say so: {out}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn call_detail_says_when_the_result_was_cut() {
+        let body = json!({ "call": {
+            "id": "call-1", "callerFamiliarId": "nova", "calleeFamiliarId": "sage",
+            "status": "completed", "createdAt": "2026-01-01T00:00:00Z", "request": "task",
+            "artifact": "the first part", "artifactTruncated": true,
+        }});
+
+        let out = render_call_detail(plain(), &body);
+
+        assert!(out.contains("the first part"), "{out}");
+        assert!(out.contains("cut at 16 KiB"), "{out}");
     }
 
     #[test]

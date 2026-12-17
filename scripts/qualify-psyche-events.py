@@ -5,8 +5,11 @@ import json
 from pathlib import Path
 import runpy
 import sqlite3
+import subprocess
 import tempfile
 from contextlib import closing
+
+HISTORICAL_SCHEMA_REFUSAL = "unsupported ward_audit schema fingerprint"
 
 
 def checkpoint(db_path, key):
@@ -17,12 +20,42 @@ def checkpoint(db_path, key):
         ).fetchone()
 
 
+def historical_issuer_refusal(home, previous_coven):
+    """Prove that the former issuer refuses a store initialized by the current issuer."""
+    refused = subprocess.run([previous_coven, "daemon", "serve"], env=home.env, cwd=home.root,
+                             capture_output=True, timeout=15, check=False)
+    expected = f"Error: {HISTORICAL_SCHEMA_REFUSAL}\n".encode()
+    if refused.returncode != 1 or refused.stdout or refused.stderr != expected:
+        raise AssertionError(f"unexpected historical issuer response (exit {refused.returncode})")
+    return HISTORICAL_SCHEMA_REFUSAL
+
+
+def qualify_predecessors(home, previous_coven, previous_psyche, coven, profile, query, dispatch, result):
+    refusal = None
+    if previous_coven:
+        refusal = historical_issuer_refusal(home, previous_coven.resolve(strict=True))
+    legacy_host = bool(previous_psyche)
+    if previous_psyche:
+        # The current issuer owns this current-generation store. Only the earlier
+        # Psyche host is substituted to prove that event pages are negotiated.
+        assert home.coven == coven
+        legacy = previous_psyche.resolve(strict=True)
+        profile["write_private"](home.bridge / "integration.json", json.dumps(
+            {"executable": str(legacy), "executableSha256": profile["digest"](legacy)}))
+        with home.running():
+            assert home.action(query, 422) == "CAPABILITY_UNSUPPORTED"
+            assert home.action(dispatch)["result"] == result and home.count() == 1
+    return refusal, legacy_host
+
+
 def main():
+    if not __debug__:
+        raise RuntimeError("event qualification requires Python assertions")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path, required=True, help="Psyche's qualify_installed.py")
     parser.add_argument("--coven", type=Path, required=True)
     parser.add_argument("--psyche", type=Path, required=True)
-    parser.add_argument("--previous-coven", type=Path, help="Earlier digest bridge to verify rollback reads")
+    parser.add_argument("--previous-coven", type=Path, help="Earlier issuer that must refuse the current store")
     parser.add_argument("--previous-psyche", type=Path, help="Earlier digest-only binary to verify negotiation")
     args = parser.parse_args()
     profile = runpy.run_path(str(args.profile.resolve(strict=True)))
@@ -84,25 +117,16 @@ def main():
         assert verified["status"] == "verified"
         assert verified["receiptId"] == initial_verification["receiptId"] == receipt["baseReceipt"]["receiptId"]
         assert verified["result"] == receipt["result"]
-        if args.previous_coven:
-            home.coven = args.previous_coven.resolve(strict=True)
-            with home.running():
-                assert home.action(home.lookup)["receipt"] == receipt
-                assert home.count() == 1
-        if args.previous_psyche:
-            home.coven = coven
-            legacy = args.previous_psyche.resolve(strict=True)
-            profile["write_private"](home.bridge / "integration.json", json.dumps(
-                {"executable": str(legacy), "executableSha256": profile["digest"](legacy)}))
-            with home.running():
-                assert home.action(query, 422) == "CAPABILITY_UNSUPPORTED"
-                assert home.action(home.dispatch)["result"] == result and home.count() == 1
+        previous_refusal, legacy_host = qualify_predecessors(
+            home, args.previous_coven, args.previous_psyche, coven, profile, query, home.dispatch, result)
+        assert checkpoint(db_path, key) == committed
+        assert home.operator("verify", "--receipt", str(receipt_file)) == verified
         report = dict(execution=execution, stream=third["checkpoint"]["streamId"],
                       sequences=[page["checkpoint"]["sequence"] for page in (first, second, third)],
                       receipt=verified["receiptId"], hostCounts=counts,
                       offlineVerified=True, refusedCheckpointPreserved=True,
                       expired="CURSOR_EXPIRED", foreign="ADOPTION_REPLAY_MISMATCH",
-                      reset="same_prefix", previousReader=bool(args.previous_coven), legacyHost=bool(args.previous_psyche),
+                      reset="same_prefix", previousIssuerRefusal=previous_refusal, legacyHost=legacy_host,
                       covenSha256=profile["digest"](coven), psycheSha256=profile["digest"](psyche))
         print(json.dumps(report, sort_keys=True))
 

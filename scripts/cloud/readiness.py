@@ -7,7 +7,7 @@ import platform
 import tempfile
 
 from config import PreflightError, preflight
-from runtime import classify_doctor, execution_environment, run_command
+from runtime import RUNTIME_HOME_DIAGNOSTIC, classify_doctor, execution_environment, run_command
 
 
 class StageFailure(Exception):
@@ -82,11 +82,14 @@ def verify(repo, cache, *, run=run_command):
                 raise StageFailure
             command("cli_smoke", [*cargo, "test", "-p", "coven-cli", "--test", "smoke",
                                   "--locked", "--", "--nocapture"], timeout=900)
-            report["development_ready"] = True
+            current_stage = "runtime_home"
+        report["development_ready"] = True
     except (StageFailure, OSError):
+        report["development_ready"] = False
         report["operational_ready"] = False
         report["blocked_stage"] = current_stage
-        report["diagnostic"] = "required command failed, timed out, or did not match repository pins"
+        report["diagnostic"] = (RUNTIME_HOME_DIAGNOSTIC if current_stage == "runtime_home" else
+                                "required command failed, timed out, or did not match repository pins")
     finally:
         try:
             after = preflight(repo, cache)
