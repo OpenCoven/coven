@@ -5,12 +5,10 @@ use std::{
 
 use serde::Deserialize;
 
-#[cfg(target_os = "linux")]
-use crate::transport::unix_process_identity;
 use crate::{
     transport::{
         request_retaining_connection, request_with_timeout, request_with_timeout_bound,
-        AuthenticatedUnixResponse, PeerIdentity,
+        unix_process_identity, AuthenticatedUnixResponse, PeerIdentity,
     },
     ClientError, DaemonEndpoint, HealthCapabilities, LifecycleDaemonStatus, UnixDaemonShutdown,
     PROTOCOL_VERSION,
@@ -157,11 +155,19 @@ pub fn shutdown_unix_daemon(
     if acknowledgement.daemon != canonical_expected {
         return Ok(UnixDaemonShutdown::IdentityMismatch);
     }
-    if pending.wait_for_close()? {
-        Ok(UnixDaemonShutdown::Exited)
-    } else {
-        Ok(UnixDaemonShutdown::TimedOut)
+    let peer = pending.peer_identity().clone();
+    if !pending.wait_for_close()? {
+        return Ok(UnixDaemonShutdown::TimedOut);
     }
+    // EOF can precede the final SQLite close. Wait only for the process
+    // authenticated before sending the request, within the original deadline.
+    // An embedded server shares our process and can only close the stream.
+    if peer.peer_pid != std::process::id()
+        && (!wait_for_peer_exit(&peer, deadline)? || Instant::now() >= deadline)
+    {
+        return Ok(UnixDaemonShutdown::TimedOut);
+    }
+    Ok(UnixDaemonShutdown::Exited)
 }
 
 fn shutdown_base_unix_daemon(
@@ -225,7 +231,7 @@ fn finish_legacy_shutdown(
         LegacySignal::IdentityMismatch => Ok(UnixDaemonShutdown::IdentityMismatch),
         LegacySignal::TimedOut => Ok(UnixDaemonShutdown::TimedOut),
         LegacySignal::Signaled => {
-            if wait_for_legacy_peer_exit(peer, deadline)? {
+            if wait_for_peer_exit(peer, deadline)? {
                 Ok(UnixDaemonShutdown::Exited)
             } else {
                 Ok(UnixDaemonShutdown::TimedOut)
@@ -333,11 +339,10 @@ fn legacy_shutdown_upgrade_required(platform: &'static str) -> ClientError {
     ClientError::LegacyShutdownUpgradeRequired { platform }
 }
 
-#[cfg(target_os = "linux")]
-fn wait_for_legacy_peer_exit(peer: &PeerIdentity, deadline: Instant) -> Result<bool, ClientError> {
+fn wait_for_peer_exit(peer: &PeerIdentity, deadline: Instant) -> Result<bool, ClientError> {
     let Some(expected_identity) = peer.process_identity else {
         return Err(ClientError::Discovery(
-            "authenticated BASE Coven daemon process identity was not retained".to_owned(),
+            "authenticated Coven daemon process identity was not retained".to_owned(),
         ));
     };
     loop {
