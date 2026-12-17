@@ -345,7 +345,12 @@ def keep_files(root, names, destination):
             shutil.copyfileobj(source, copy)
             copy.flush()
             os.fsync(copy.fileno())
-        with (root / name).open('rb') as source, target.open('rb') as copy:
+    verify_kept_files(root, names, destination)
+
+
+def verify_kept_files(root, names, destination):
+    for name in names:
+        with (root / name).open('rb') as source, (destination / name).open('rb') as copy:
             if digest(source) != digest(copy):
                 raise Held(f'copy of {name} does not match')
 
@@ -472,6 +477,9 @@ def close_one(record, args, evidence):
             if (again['foreign'], again['binaries']) != (found['foreign'], found['binaries']):
                 raise Held('contents changed during removal')
             require_idle(path, aside)
+            # A writer may have changed a log and closed it since the copy.
+            if args.keep:
+                verify_kept_files(aside, args.keep, destination)
         except BaseException:
             # Nothing is deleted yet, so put it back unless the path is taken.
             if not os.path.lexists(path):

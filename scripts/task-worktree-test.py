@@ -183,8 +183,8 @@ class BuildTests(GitFixture):
         finally:
             os.chdir(previous)
 
-    def close_in_process(self, module):
-        args = argparse.Namespace(issue=42, session='one', path=None, keep=[], discard_binaries=False, delete=True)
+    def close_in_process(self, module, *keep):
+        args = argparse.Namespace(issue=42, session='one', path=None, keep=list(keep), discard_binaries=False, delete=True)
         return module.close(args, lambda issue: self.root / 'evidence')
 
     def test_dry_run_is_the_default_and_delete_clears_only_the_build_folder(self):
@@ -287,6 +287,26 @@ class BuildTests(GitFixture):
         self.cargo_output()
         self.register()  # Registering again must not adopt the replacement.
         self.assert_refused('replaced after it was registered')
+
+    def test_same_size_rewrite_after_copy_blocks_removal(self):
+        self.register()
+        self.cargo_output()
+        log = self.target / 'gate.log'
+        log.write_bytes(b'old')
+        module = self.module()
+        copy = module.keep_files
+
+        def rewrite(root, names, destination):
+            copy(root, names, destination)
+            log.write_bytes(b'new')
+
+        with self.inside_task() as output, mock.patch.object(module, 'keep_files', rewrite):
+            self.assertEqual(self.close_in_process(module, 'gate.log'), 1)
+        self.assertIn('copy of gate.log does not match', output.getvalue())
+        self.assertEqual(log.read_bytes(), b'new')
+        self.assertEqual(next((self.root / 'evidence').rglob('gate.log')).read_bytes(), b'old')
+        self.assertEqual(list(self.task.glob('.target*')), [])
+        self.assertEqual(len(self.listed()['active']), 1)
 
     def test_kept_files_are_copied_out_before_removal(self):
         self.register()
