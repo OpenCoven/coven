@@ -1,4 +1,67 @@
 #[test]
+fn agy_chat_requires_opt_in_and_never_falls_back_to_the_default() {
+    let (mut app, client) = app_with_client(RecordingChatClient::default());
+    app.insert_str("/run agy hello");
+    app.handle_input();
+    assert!(client.launched.borrow().is_empty());
+    app.agents.push(agent("agy",true));
+    app.prefer_live_chat();
+    assert_eq!(app.active_agent_harness(),"claude");
+    app.insert_str("/agent agy");
+    app.handle_input();
+    assert_eq!(app.active_agent_harness(),"agy");
+    app.insert_str("publish the package");
+    app.handle_input();
+    assert!(app.has_pending_cast_confirmation());
+    assert!(client.launched.borrow().is_empty());
+    assert!(app.cancel_pending_cast_confirmation());
+    app.insert_str("hello");
+    app.handle_input();
+    let session=app.active_session_id().unwrap().to_owned();
+    let request=client.launched.borrow()[0].clone();
+    assert_eq!(request.harness,"agy");
+    assert_eq!(request.launch_mode,crate::harness::HarnessLaunchMode::Stream);
+    assert!(request.conversation.is_none() && request.conversation_id.is_none() && request.work_root.is_none());
+    app.push_event_message(&output_event(1,&session,"{\"type\":\"text_delta\",\"text\":\"Hi\"}\n"));
+    assert_eq!(app.partial_reply,"Hi");
+    app.push_event_message(&output_event(2,&session,"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Hi!\"}]}}\n{\"type\":\"result\",\"is_error\":false,\"permission_denials\":[{\"tool_name\":\"command\"}]}\n"));
+    assert!(app.partial_reply.is_empty());
+    assert_eq!(agent_text(&app).matches("Hi!").count(),1);
+    assert!(app.messages.iter().any(|m|m.content.contains("denied action")));
+    app.insert_str("again");
+    app.handle_input();
+    assert_eq!(client.launched.borrow().len(),1);
+    assert!(client.calls.borrow().contains(&format!("input:{session}:again")));
+    app.push_event_message(&terminal_event(3,&session,"exit"));
+    app.insert_str("/agy fresh");
+    app.handle_input();
+    assert_eq!(client.launched.borrow().len(),2);
+    assert!(client.launched.borrow()[1].conversation.is_none());
+}
+
+#[test]
+fn agy_review_draft_cannot_revive_an_ended_or_external_stream() {
+    let (mut app, client) = app_with_client(RecordingChatClient::default());
+    app.agents.push(agent("agy",true));
+    let mut original=app.run_harness_prompt("agy","hello").unwrap();
+    original.project_root=std::env::current_dir().unwrap().display().to_string();
+    original.exit_code=None;
+    client.sessions.borrow_mut()[0]=original.clone();
+    app.push_event_message(&output_event(1,&original.id,"{\"type\":\"result\",\"is_error\":false}\n"));
+    assert!(app.current_origin(&original));
+    let mut external=original.clone();
+    external.external=true;
+    assert!(!app.current_origin(&external));
+    app.stage_follow_up(original.clone(),"this reply".into());
+    assert!(app.drafting_follow_up());
+    app.push_event_message(&terminal_event(2,&original.id,"exit"));
+    app.handle_input();
+    assert!(!app.input.is_empty());
+    assert_eq!(client.launched.borrow().len(),1);
+    assert!(!client.calls.borrow().iter().any(|c|c.starts_with("input:")));
+}
+
+#[test]
 fn idle_stream_keeps_work_explicit_and_separate() {
     let (mut app, client) = app_with_client(RecordingChatClient::default());
     let chat = app.run_harness_prompt("claude","first").unwrap();

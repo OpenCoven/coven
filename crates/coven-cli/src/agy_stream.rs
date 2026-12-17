@@ -46,6 +46,9 @@ const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// Per-process translation state for `agy` stdout.
 #[derive(Debug, Default)]
 pub(crate) struct OutputTranslator {
+    // Only native chat opts in. CLI JSON consumers still get one completed
+    // assistant message per step and no provisional content.
+    stream_text: bool,
     conversation_id: Option<String>,
     /// Response text accumulated per step until the step reports `DONE`.
     pending_text: BTreeMap<u64, String>,
@@ -155,6 +158,9 @@ impl OutputTranslator {
     fn agent_response(&mut self, index: u64, done: bool, step: &Map<String, Value>) -> Vec<Value> {
         if let Some(delta) = step.get("text_delta").and_then(Value::as_str) {
             self.pending_text.entry(index).or_default().push_str(delta);
+            if self.stream_text && !done && !delta.is_empty() {
+                return vec![self.tagged(json!({"type":"text_delta","text":delta}))];
+            }
         }
         if !done {
             return Vec::new();
@@ -446,6 +452,30 @@ fn subagent_summary(info: &Map<String, Value>) -> Value {
     json!({ "subagents": subagents })
 }
 
+/// A restriction can be reported solely on a failed tool step even when
+/// the turn ends successfully. This is a display hint, never a policy decision.
+pub(crate) fn denial_notice(frame: &Value) -> Option<&'static str> {
+    if frame["type"] == "result"
+        && frame["permission_denials"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty())
+    {
+        return Some("Antigravity reported a denied action");
+    }
+    if frame["type"] != "tool_result" || frame["is_error"] != true {
+        return None;
+    }
+    let text = frame["content"][0]["text"].as_str()?;
+    let reason = text.strip_prefix("TOOL_ERROR: permission check failed for ")?;
+    Some(if reason.starts_with("write_file ") {
+        "Antigravity blocked a file write"
+    } else if reason.starts_with("command ") {
+        "Antigravity blocked a shell command"
+    } else {
+        "Antigravity reported a denied action"
+    })
+}
+
 /// One `agy` stdin line carrying a user turn, newline included.
 pub(crate) fn user_message_line(text: &str) -> String {
     let mut line = json!({"event": "user", "message": {"content": text}}).to_string();
@@ -489,6 +519,16 @@ pub(crate) struct StdoutChunkTranslator {
 }
 
 impl StdoutChunkTranslator {
+    pub(crate) fn new(stream_text: bool) -> Self {
+        Self {
+            translator: OutputTranslator {
+                stream_text,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     /// Feed one stdout chunk; returns the translated bytes for every line the
     /// chunk completed, each newline-terminated. Empty when no line ended or
     /// the completed lines carried nothing to show.
@@ -656,6 +696,32 @@ mod tests {
         let frames = translate(&mut translator, done);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["message"]["content"][0]["text"], "apple\n");
+    }
+
+    #[test]
+    fn agy_chat_deltas_are_opt_in_and_complete_once() {
+        let mut normal = StdoutChunkTranslator::default();
+        let mut chat = StdoutChunkTranslator::new(true);
+        let mut step = json!({"event":"step_update","step_update":{"step_type":"agent_response","step_index":1,"state":"ACTIVE","text_delta":"Hi ☀"}});
+        let line = format!("{step}\n");
+        assert!(normal.push(line.as_bytes()).is_empty());
+        for byte in line.as_bytes().split_last().unwrap().1 {
+            assert!(chat.push(&[*byte]).is_empty());
+        }
+        let delta = chat.push(b"\n");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&delta).unwrap(),
+            json!({"type":"text_delta","text":"Hi ☀"})
+        );
+        step["step_update"]["state"] = json!("DONE");
+        step["step_update"]["text_delta"] = json!("!");
+        let line = format!("{step}\n");
+        let full = chat.push(line.as_bytes());
+        assert_eq!(full, normal.push(line.as_bytes()));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&full).unwrap()["message"]["content"][0]["text"],
+            "Hi ☀!"
+        );
     }
 
     #[test]

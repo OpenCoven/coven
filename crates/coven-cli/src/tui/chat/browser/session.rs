@@ -176,7 +176,7 @@ impl Events {
                 .is_some_and(|(id, _)| id == &e.id)
             {
                 "Reported reply".into()
-            } else if harness == "claude" && frame["type"] == "text_delta" {
+            } else if matches!(harness, "claude" | "agy") && frame["type"] == "text_delta" {
                 "Streaming text".into()
             } else if self.timeline.selected().is_some_and(|t| t.event == e.id) {
                 "Reply".into()
@@ -200,6 +200,11 @@ impl Events {
                     || self
                         .reports
                         .reported_reply
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &row.id)
+                    || self
+                        .reports
+                        .last_denial
                         .as_ref()
                         .is_some_and(|(id, _)| id == &row.id)
                     || self.terminal.as_ref().is_some_and(|t| t.2 == row.id)
@@ -427,6 +432,15 @@ fn assemble(
         Some(Err(problem)) => Some(problem.description()),
         None => Some("No verifiable marked reply in this window. Reply attribution unavailable."),
     };
+    if let Some((id, notice)) = &events.reports.last_denial {
+        links.insert("reported-denial".into(), id.clone());
+        overview.push(item(
+            "reported-denial",
+            Kind::Card,
+            "Blocked action · reported",
+            notice,
+        ));
+    }
     if let Some(reason) = missing {
         if let Some((id, reply)) = &events.reports.reported_reply {
             links.insert("reported-reply".into(), id.clone());
@@ -1053,7 +1067,7 @@ impl Browser {
             }
             (Tab::Overview, "changes" | "reports") | (Tab::Evidence, "reports") => Tab::Changes,
             (Tab::Overview, "commands") => Tab::Evidence,
-            (Tab::Overview, "reported-reply") => {
+            (Tab::Overview, "reported-reply" | "reported-denial") => {
                 self.jump_event(false);
                 return;
             }
@@ -1416,6 +1430,28 @@ mod activity_tests {
         b.panel.data = Some(assemble(&session, &events, None));
         b.go(Tab::Overview);
         b
+    }
+
+    #[test]
+    fn agy_denial_survives_success_and_links_to_the_failed_step() {
+        let mut b = trial("agy",&[
+            "{\"type\":\"tool_result\",\"is_error\":true,\"content\":[{\"text\":\"TOOL_ERROR: permission check failed for write_file path\"}]}\n",
+            "{\"type\":\"result\",\"is_error\":false,\"subtype\":\"success\",\"result\":\"Done\"}\n"]);
+        let review = b.panel.data.as_ref().unwrap();
+        assert!(review.target.is_none() && review.completed.is_none());
+        assert!(review.edits.is_empty() && review.runs.is_empty());
+        assert!(b.session_rows().iter().any(|r| r.id == "reported-reply"));
+        b.state.pos.index = b
+            .session_rows()
+            .iter()
+            .position(|r| r.detail == "Antigravity blocked a file write")
+            .unwrap();
+        b.key(K::Enter);
+        assert_eq!(b.tab(), Tab::Activity);
+        assert_eq!(
+            b.session_rows()[b.state.pos.index].id,
+            output_event(1, "s", "").id
+        );
     }
 
     #[test]

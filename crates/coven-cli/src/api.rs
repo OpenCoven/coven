@@ -615,7 +615,7 @@ pub struct SessionPageResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLaunch {
-    /// Request incremental assistant text in addition to complete Claude messages.
+    /// Request incremental assistant text in addition to complete stream messages.
     pub stream_text: bool,
     pub id: String,
     pub project_root: String,
@@ -4681,8 +4681,16 @@ fn session_launch_from_payload(payload: &Value) -> Result<SessionLaunch> {
         None | Some(Value::Bool(false)) => false,
         Some(Value::Bool(true)) => {
             anyhow::ensure!(
-                harness == "claude" && launch_mode == HarnessLaunchMode::Stream,
-                "streamText requires a Claude stream session"
+                launch_mode == HarnessLaunchMode::Stream
+                    && (harness == "claude"
+                        || (harness == "agy"
+                            && matches!(
+                                launch_policy,
+                                Some(LaunchPolicy::EnforcedPermission(
+                                    crate::harness::Permission::ReadOnly
+                                ))
+                            ))),
+                "streamText requires a Claude or read-only Antigravity stream"
             );
             true
         }
@@ -4723,6 +4731,18 @@ fn launch_policy_from_payload(
     let Some(value) = payload.get("launchPolicy") else {
         return Ok(None);
     };
+    // Older daemons reject this policy rather than silently launching agy
+    // with its broader defaults. Only local owner IPC accepts launchPolicy.
+    if harness == "agy" {
+        anyhow::ensure!(
+            launch_mode == HarnessLaunchMode::Stream
+                && value == &json!({"sandbox":"read-only","approval":"never"}),
+            "Antigravity chat requires the exact read-only stream policy"
+        );
+        return Ok(Some(LaunchPolicy::EnforcedPermission(
+            crate::harness::Permission::ReadOnly,
+        )));
+    }
     let requested: LaunchPolicyPayload = serde_json::from_value(value.clone()).context(
         "launchPolicy must be an object with approval, sandbox, and optional addDirs fields",
     )?;
@@ -16994,6 +17014,33 @@ fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn agy_chat_policy_is_exact_and_stream_only() {
+        use crate::harness::{HarnessLaunchMode as Mode, LaunchPolicy, Permission};
+        let request = json!({"launchPolicy":{"approval":"never","sandbox":"read-only"}});
+        assert_eq!(
+            launch_policy_from_payload(&request, "agy", Mode::Stream).unwrap(),
+            Some(LaunchPolicy::EnforcedPermission(Permission::ReadOnly))
+        );
+        for (agent, mode) in [
+            ("agy", Mode::NonInteractive),
+            ("agy", Mode::Interactive),
+            ("codex", Mode::Stream),
+            ("claude", Mode::Stream),
+        ] {
+            assert!(launch_policy_from_payload(&request, agent, mode).is_err());
+        }
+        for (field, value) in [
+            ("approval", json!("auto")),
+            ("sandbox", json!("workspace-write")),
+            ("addDirs", json!(["/outside"])),
+        ] {
+            let mut invalid = request.clone();
+            invalid["launchPolicy"][field] = value;
+            assert!(launch_policy_from_payload(&invalid, "agy", Mode::Stream).is_err());
+        }
+    }
+
     #[test]
     fn chat_stream_text_requires_an_explicit_claude_stream() {
         let project = tempfile::tempdir().unwrap();

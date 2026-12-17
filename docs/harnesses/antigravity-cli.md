@@ -76,6 +76,12 @@ an API key or an enterprise plan as Google's FAQ describes.
 check that you are signed in. A headless run without a sign-in waits 60 seconds
 for authentication, prints a login URL on stderr, and exits with status 1.
 
+## Native chat
+
+With the experimental recipe installed, start `coven tui --native` in your project. Press Tab and select Antigravity or enter `/agent agy`. A message starts a live session and subsequent messages use the same process. F3 opens session review. An editable follow-up from review requires the same active conversation. After stopping the process or exiting chat, start a new conversation.
+
+Native chat requests `launchPolicy` with `approval` set to `never` and `sandbox` set to `read-only` over local owner IPC. This applies the file-write and shell-command deny rules described below. A daemon that cannot apply this policy must reject the launch. Chat also disables slash-command expansion in `agy`. These choices apply to native chat only.
+
 ## Adapter contract
 
 | Coven behavior | Antigravity CLI argv |
@@ -123,10 +129,7 @@ in its stream. It reports a thinking-token count, which Coven carries as
 `usage.thinking_tokens` on `assistant` and `result` frames. No flag makes
 `agy` print the reasoning itself.
 
-Response text arrives per finished step, not as it is typed. Steps Coven does
-not recognize are dropped, not guessed at. `coven run agy --stream-json-input`
-is refused: Coven does not forward stdin turns to `agy` from the command line
-yet.
+Native chat opts in to incremental text with `streamText`. A partial response is provisional until the completed assistant frame replaces it. Other stream consumers receive text per finished step. Coven drops unrecognized steps. The `coven run agy --stream-json-input` command still refuses stdin turns.
 
 The translation follows Google's
 [headless documentation](https://antigravity.google/docs/cli/headless) and is

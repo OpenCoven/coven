@@ -161,19 +161,36 @@ impl App {
                 .harness_stream_session_ids
                 .get(&s.harness)
                 .is_none_or(|id| id == &s.id)
-            && self.origins.iter().any(|o| {
-                Uuid::parse_str(&o.thread).is_ok()
-                    && o.session == s.id
-                    && o.harness == s.harness
-                    && self.harness_conversation_ids.get(&s.harness) == Some(&o.thread)
-                    && s.conversation_id
-                        .as_ref()
-                        .is_none_or(|thread| thread == &o.thread)
-            })
-            && self
-                .agents
-                .iter()
-                .any(|a| a.harness == s.harness && a.supports_chat_resume && a.available)
+            && self.can_continue_conversation(s)
+    }
+
+    fn can_continue_conversation(&self, s: &store::SessionRecord) -> bool {
+        // The adapter cannot resume a saved thread. Only the exact live
+        // process started here can accept a review follow-up.
+        if s.harness == "agy" {
+            return self.chat_owns_active_session
+                && self.active_session_id.as_ref() == Some(&s.id)
+                && self.active_session_harness.as_deref() == Some("agy")
+                && self.harness_stream_session_ids.get("agy") == Some(&s.id)
+                && matches!(s.status.as_str(), "running" | "idle")
+                && s.exit_code.is_none()
+                && self
+                    .agents
+                    .iter()
+                    .any(|a| a.available && a.harness == "agy");
+        }
+        self.origins.iter().any(|o| {
+            Uuid::parse_str(&o.thread).is_ok()
+                && o.session == s.id
+                && o.harness == s.harness
+                && self.harness_conversation_ids.get(&s.harness) == Some(&o.thread)
+                && s.conversation_id
+                    .as_ref()
+                    .is_none_or(|thread| thread == &o.thread)
+        }) && self
+            .agents
+            .iter()
+            .any(|a| a.harness == s.harness && a.supports_chat_resume && a.available)
     }
 
     pub(super) fn stage_follow_up(&mut self, session: store::SessionRecord, subject: String) {
@@ -211,7 +228,7 @@ impl App {
             self.follow_up = Some(original.clone());
             return;
         }
-        let Some(harness) = CastHarness::from_token(&original.harness) else {
+        let Some(harness) = CastHarness::from_chat_token(&original.harness) else {
             self.push_system_message(
                 "This harness does not support review follow-ups. Nothing sent.",
             );

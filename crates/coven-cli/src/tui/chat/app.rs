@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::{
     harness, project, store,
     tui::cast::{
-        self, build_plan, parse_spell,
+        self, build_plan,
+        intent::parse_chat_spell,
         plan::{CastHarnessSource, CastPlan},
         safety::{CastRisk, SafetyDecision},
         CastHarness, CastIntent, SACRIFICE_CONFIRM_WORD,
@@ -780,12 +781,14 @@ impl App {
     pub(super) fn prefer_live_chat(&mut self) {
         let previous = self.active_agent_harness().to_owned();
         // Keep a single-turn fallback only on machines with no chat harness.
+        let conversational =
+            |agent: &AgentInfo| agent.supports_chat_resume || agent.harness == "agy";
         let chat_available = self
             .agents
             .iter()
-            .any(|agent| agent.available && agent.supports_chat_resume);
+            .any(|agent| agent.available && conversational(agent));
         self.agents
-            .retain(|agent| agent.available && (!chat_available || agent.supports_chat_resume));
+            .retain(|agent| agent.available && (!chat_available || conversational(agent)));
         self.active_agent = self
             .agents
             .iter()
@@ -838,7 +841,7 @@ impl App {
             "Connected"
         } else if self.harness_conversation_ids.contains_key(agent) {
             "Resume"
-        } else if agent == "claude" {
+        } else if matches!(agent, "claude" | "agy") {
             "Live chat"
         } else {
             "Ready"
@@ -1203,7 +1206,7 @@ impl App {
     }
 
     fn launch_chat_session(&mut self, prompt: &str) -> SlashCommandResult {
-        let plan = match parse_spell(prompt)
+        let plan = match parse_chat_spell(prompt)
             .and_then(|intent| build_plan(intent, || self.default_cast_harness()))
             .map(|plan| plan.with_raw_spell(prompt))
         {
@@ -1511,7 +1514,7 @@ impl App {
         self.active_agent
             .and_then(|idx| self.agents.get(idx))
             .filter(|agent| agent.available)
-            .and_then(|agent| CastHarness::from_token(&agent.harness))
+            .and_then(|agent| CastHarness::from_chat_token(&agent.harness))
             .or_else(cast::default_harness)
     }
 
@@ -1544,6 +1547,18 @@ impl App {
         prompt: &str,
         work_root: Option<&std::path::Path>,
     ) -> Option<store::SessionRecord> {
+        if harness == "agy"
+            && !self
+                .agents
+                .iter()
+                .any(|a| a.harness == "agy" && a.available)
+        {
+            self.push_system_message("Antigravity unavailable. Install the agy adapter and run coven adapter doctor agy.");
+            return None;
+        }
+        // An agy chat is always a stream. If the adapter disappears between
+        // discovery and launch, the daemon must reject it, never run a one-shot.
+        let stream = harness == "agy" || harness::harness_supports_stream_mode(harness);
         self.partial_reply.clear();
         self.is_responding = true;
         self.responding_since = Some(Instant::now());
@@ -1556,7 +1571,7 @@ impl App {
         // already have a long-lived stream session for this harness, send
         // the next user message into it instead of cold-starting a new
         // daemon session.
-        if harness::harness_supports_stream_mode(harness) {
+        if stream {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.last_event_seq = self.stream_cursors.get(&stream_id).copied();
@@ -1589,7 +1604,7 @@ impl App {
         // from output), so it lands as an ungrouped row — see
         // `docs/chat-persistence.md`.
         let conversation_id = self.harness_conversation_ids.get(harness).cloned();
-        let launch_mode = if harness::harness_supports_stream_mode(harness) {
+        let launch_mode = if stream {
             crate::harness::HarnessLaunchMode::Stream
         } else {
             crate::harness::HarnessLaunchMode::NonInteractive
@@ -2311,6 +2326,11 @@ impl App {
             let Some(kind) = value.get("type").and_then(serde_json::Value::as_str) else {
                 continue;
             };
+            let denial = if self.active_session_harness.as_deref() == Some("agy") {
+                crate::agy_stream::denial_notice(&value)
+            } else {
+                None
+            };
             match kind {
                 "text_delta" => {
                     let Some(text) = value["text"].as_str() else {
@@ -2319,7 +2339,10 @@ impl App {
                     if self.is_responding
                         && self.streaming_mode.is_live()
                         && self.active_session_id.as_deref() == Some(session_id)
-                        && self.active_session_harness.as_deref() == Some("claude")
+                        && matches!(
+                            self.active_session_harness.as_deref(),
+                            Some("claude" | "agy")
+                        )
                         && self.partial_reply.len().saturating_add(text.len()) <= 64 * 1024
                     {
                         self.partial_reply
@@ -2426,6 +2449,10 @@ impl App {
                         });
                     self.flush_pending_agent_buffer();
                     let label = name.as_deref().unwrap_or("tool");
+                    if let Some(denial) = denial {
+                        self.push_tool_message(&format!("{denial} · F3 Review"));
+                        continue;
+                    }
                     let notice = match detail {
                         Some(detail) => format!("\u{26A0} {label} failed: {detail}"),
                         None => format!("\u{26A0} {label} failed."),
@@ -2437,6 +2464,9 @@ impl App {
                     self.flush_pending_agent_buffer();
                     self.is_responding = false;
                     self.responding_since = None;
+                    if let Some(denial) = denial {
+                        self.push_tool_message(&format!("{denial} · F3 Review"));
+                    }
                     // A turn can die (rate limit, auth expiry, max-turns
                     // abort) — surface why instead of letting the spinner
                     // vanish silently (#468). Clean the harness-supplied
@@ -2866,6 +2896,15 @@ impl App {
 
     pub(super) fn switch_agent_by_name(&mut self, name: &str) {
         let name_lower = name.to_lowercase();
+        if name_lower == "agy"
+            && !self
+                .agents
+                .iter()
+                .any(|a| a.harness == "agy" && a.available)
+        {
+            self.push_system_message("Antigravity unavailable. Run coven adapter install agy and coven adapter doctor agy, then reopen chat.");
+            return;
+        }
         if let Some(idx) = self
             .agents
             .iter()

@@ -125,7 +125,11 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
 }
 
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let agent = app.active_agent_label();
+    let agent = if app.active_agent_harness() == "agy" {
+        "Antigravity · read only"
+    } else {
+        app.active_agent_label()
+    };
     let status = app.chat_status();
     let icon = if app.is_responding {
         SPINNER_FRAMES[app.spinner_frame]
@@ -404,6 +408,9 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
             _ if app.agents.is_empty() => "Run coven doctor to check setup.",
             "Offline" => "Run coven daemon start in a terminal.",
             "Resume" => "Send a follow-up or type /new to start fresh.",
+            _ if app.active_agent_harness() == "agy" => {
+                "Live until you exit. Writes and commands are denied."
+            }
             _ if app.active_agent_harness() == "claude" => {
                 "Replies stream here. Keep typing to follow up."
             }
@@ -1408,6 +1415,8 @@ fn render_agent_select(f: &mut Frame, app: &mut App, area: Rect) {
         let selected = idx == app.agent_select_index;
         let mode = if !agent.available {
             "unavailable"
+        } else if agent.harness == "agy" {
+            "live · read only"
         } else if agent.harness == "claude" {
             "live session"
         } else if agent.supports_chat_resume {
@@ -1424,7 +1433,21 @@ fn render_agent_select(f: &mut Frame, app: &mut App, area: Rect) {
         };
         let mark = if selected { "›" } else { " " };
         f.render_widget(
-            Line::styled(format!(" {mark} {}  ·  {mode}", agent.label), style),
+            Line::styled(
+                format!(
+                    " {mark} {}  ·  {mode}",
+                    if agent.harness == "agy" {
+                        if r.width < 38 {
+                            "agy"
+                        } else {
+                            "Antigravity"
+                        }
+                    } else {
+                        &agent.label
+                    }
+                ),
+                style,
+            ),
             r,
         );
         if agent.available {

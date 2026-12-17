@@ -1877,7 +1877,9 @@ impl LiveSessionRuntime {
                     observer,
                     status_observer,
                     stream_protocol,
-                    launch.stream_text && launch.harness == "claude" && !strict_containment,
+                    launch.stream_text
+                        && matches!(launch.harness.as_str(), "claude" | "agy")
+                        && !strict_containment,
                 )?;
                 let killer: Box<dyn RuntimeKiller> = Box::new(piped.cancellation_handle());
                 publish(killer)?;

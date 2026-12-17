@@ -5491,8 +5491,13 @@ fn spawn_piped_with_protocol(
     let containment_receipt_path = command.containment_receipt_path();
     let mut std_command = StdCommand::new(&command.program);
     std_command.args(&command.args);
+    let agy = protocol == crate::harness::StreamProtocol::AgyStreamJson;
     if stream_text {
-        std_command.arg("--include-partial-messages");
+        std_command.arg(if agy {
+            "--disable-slash-commands"
+        } else {
+            "--include-partial-messages"
+        });
     }
     std_command.current_dir(&command.cwd);
     std_command.stdin(Stdio::piped());
@@ -5695,8 +5700,8 @@ fn spawn_piped_with_protocol(
         let mut reader = stdout;
         // Translate before either observer runs: turn tracking and the event
         // log must agree on what the harness said.
-        let mut translator = (protocol == crate::harness::StreamProtocol::AgyStreamJson)
-            .then(crate::agy_stream::StdoutChunkTranslator::default);
+        let mut translator =
+            agy.then(|| crate::agy_stream::StdoutChunkTranslator::new(stream_text));
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
             let chunk = match translator.as_mut() {
                 Some(translator) => {
@@ -5717,7 +5722,7 @@ fn spawn_piped_with_protocol(
                 cb(chunk);
             }
         });
-        if stream_text {
+        if stream_text && !agy {
             drain_chat_text(&mut reader, &mut bridge);
         } else {
             drain_detached_output(&mut reader, Some(&mut bridge));
