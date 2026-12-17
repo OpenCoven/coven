@@ -16,7 +16,7 @@ bash scripts/dev-verify.sh --pr --plan
 ```
 
 Select exactly one tier. `--plan` prints command arguments, working directories,
-prerequisite names, and skips; it does not execute checks or report a pass.
+prerequisite names, time limits, and skips; it does not execute checks or report a pass.
 The default committed range is `origin/main...HEAD`. Fetch the appropriate base
 yourself before running; this tool never fetches or rewrites the checkout.
 Both range endpoints are resolved to commit SHAs at startup and printed. The
@@ -97,6 +97,20 @@ A real run returns its first failing child status; child signals use `128 +
 signal`. Usage, invalid inventory, and pin validation errors return 2; a missing
 executable returns 127 and another execution error returns 126. Interruption
 returns 130. The summary explicitly retains unverified CI-only checks.
+
+Every check has a time limit: 4 hours for `cargo test` checks and 1 hour for
+the rest. These are hang guards, not performance budgets. A check still running
+at its limit prints `TIMEOUT`, has its process tree killed, and ends as
+`FAIL <name> (exit 124)`; independent checks then continue.
+
+On macOS and Linux each check runs in its own session, without a controlling
+terminal. The kill covers the check's process group and every descendant still
+linked to it by parentage, including one that started its own session. A
+process that had already detached from its parent in a separate session cannot
+be attributed to the check and is not killed. Interrupting the runner, or
+sending it SIGTERM or SIGHUP, kills the running check the same way and returns
+130 or `128 + signal`. A signal the caller already ignores stays ignored, so a
+run under `nohup` survives its terminal.
 
 Missing applicable tools never become not-applicable. Non-selected packages,
 out-of-tier checks, and unsupported host feature suites have explicit skip

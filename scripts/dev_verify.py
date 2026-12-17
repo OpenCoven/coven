@@ -1,24 +1,83 @@
 #!/usr/bin/env python3
 """Transparent local verification primitives; CI remains merge authority."""
+import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 
+# Hang guards, not performance budgets. On a loaded 18-core Mac one workspace
+# test binary has legitimately taken 100 minutes, so keep these far above that.
+CHECK_LIMIT = 60 * 60
+TEST_LIMIT = 4 * 60 * 60
+TIMED_OUT = 124
 
-def execute(commands: list[tuple[str, list[str]]], root: Path) -> int:
+
+def kill_check(process):
+    """Kill a check's process group, and any descendant that left that group.
+
+    Coven puts each supervised harness in its own session, so the group alone
+    would miss the harness of a hung test. Ancestry is read before anything is
+    killed, because orphans are reparented and can no longer be attributed.
+    """
+    if os.name != 'posix':
+        process.kill()
+        process.wait()
+        return
+    parents, groups = {}, {}
+    try:
+        listing = subprocess.check_output(['ps', '-axo', 'pid=,ppid=,pgid='], text=True, timeout=30)
+        for line in listing.splitlines():
+            pid, parent, group = map(int, line.split())
+            parents.setdefault(parent, []).append(pid)
+            groups[pid] = group
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f'cannot list descendants, killing the process group only: {error}', flush=True)
+    family, pending = {process.pid}, [process.pid]
+    while pending:
+        children = [pid for pid in parents.get(pending.pop(), []) if pid not in family]
+        family.update(children)
+        pending.extend(children)
+    # Signal a whole group only when its leader is ours; never a caller's group.
+    for group in {process.pid} | {groups[pid] for pid in family if groups.get(pid) in family}:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # Gone already; macOS reports EPERM for a group of zombies.
+    process.wait()
+
+
+def run_limited(argv, root, limit):
+    """Run one check in its own group. Returns its status, or None on expiry."""
+    process = subprocess.Popen(argv, cwd=root, start_new_session=True)
+    try:
+        return process.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        kill_check(process)
+        return None
+    except BaseException:
+        # The check no longer shares our group, so an interrupt must be relayed.
+        kill_check(process)
+        raise
+
+
+def execute(commands: list[tuple[str, list[str]]], root: Path, limit: float = CHECK_LIMIT) -> int:
     """Stream each check and retain the first failure while running later checks.
 
     Commands must be independent: a caller must not enqueue a consumer of an
     artifact whose producer might fail. Arguments are passed literally, never
     evaluated by a shell. This function does not provision tools or privileges.
+    A check still running after `limit` seconds is killed and reported as failed.
     """
     first_failure = 0
     for name, argv in commands:
         print(f"RUN {name}: {shlex.join(argv)}", flush=True)
         try:
-            result = subprocess.run(argv, cwd=root, check=False)
-            status = result.returncode
-            if status < 0:
+            status = run_limited(argv, root, limit)
+            if status is None:
+                print(f'TIMEOUT {name}: still running after {limit:g}s; killed its process tree', flush=True)
+                status = TIMED_OUT
+            elif status < 0:
                 status = 128 - status
         except FileNotFoundError:
             print(f"missing executable: {argv[0]}", flush=True)
@@ -46,7 +105,8 @@ def run_checks(checks, root):
             results[check['name']] = 1
             first_failure = first_failure or 1
             continue
-        status = execute([(check['name'], check['argv'])], root / check['cwd'])
+        status = execute([(check['name'], check['argv'])], root / check['cwd'],
+                         check.get('limit', CHECK_LIMIT))
         results[check['name']] = status
         first_failure = first_failure or status
     return first_failure
@@ -93,7 +153,8 @@ def plan(tier, revision_range, changed, root, system):
     skips = []
 
     def add(name, argv, cwd='.', needs=()):
-        checks.append(dict(name=name, argv=argv, cwd=cwd, needs=list(needs)))
+        limit = TEST_LIMIT if argv[:2] == ['cargo', 'test'] else CHECK_LIMIT
+        checks.append(dict(name=name, argv=argv, cwd=cwd, needs=list(needs), limit=limit))
 
     internal = ['python3', 'scripts/dev_verify.py', '--internal']
     add('rust-pins', internal + ['rust-pins'])
@@ -256,10 +317,27 @@ def internal_check(name, root):
     raise ValueError(f'unknown internal check: {name}')
 
 
+def interrupt(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
+def relay_signals():
+    """Unwind through run_limited() when terminated, so the check dies too.
+
+    Checks run in their own groups and no longer receive a signal sent to ours.
+    A signal the caller already ignores stays ignored, as under nohup.
+    """
+    for name in ('SIGTERM', 'SIGHUP'):
+        number = getattr(signal, name, None)
+        if number is not None and signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, interrupt)
+
+
 def main():
     import argparse
     import platform
     import sys
+    relay_signals()
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description='Transparent local verification; CI remains final merge authority.')
     tiers = parser.add_mutually_exclusive_group(required=True)
@@ -282,7 +360,7 @@ def main():
             print(f'SKIP {reason}', flush=True)
         if args.plan:
             for check in checks:
-                print(f"PLAN {check['name']} (cwd={check['cwd']}; needs={','.join(check['needs']) or 'none'}): {shlex.join(check['argv'])}")
+                print(f"PLAN {check['name']} (cwd={check['cwd']}; needs={','.join(check['needs']) or 'none'}; limit={check['limit']}s): {shlex.join(check['argv'])}")
             return 0
         result = run_checks(checks, root)
         print(f'Local {args.tier} result: {result}; CI-only and out-of-tier checks above remain unverified.', flush=True)
