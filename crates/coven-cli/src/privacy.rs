@@ -1,8 +1,11 @@
-use std::path::Path;
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -30,7 +33,7 @@ impl Default for PrivacyConfig {
 /// Snapshot of the privacy-related process env vars. Production takes the
 /// snapshot once per load via [`PrivacyEnv::from_process`]; tests construct
 /// values directly so they never mutate process env.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct PrivacyEnv {
     persist_raw_artifacts: Option<String>,
     raw_artifact_retention_days: Option<String>,
@@ -71,6 +74,177 @@ fn apply_env_overrides(config: &mut PrivacyConfig, privacy_env: &PrivacyEnv) {
 
 pub fn load_config(coven_home: &Path) -> Result<PrivacyConfig> {
     load_config_with_env(coven_home, &PrivacyEnv::from_process())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrivacyFileStamp {
+    Missing,
+    Present {
+        len: u64,
+        modified: Option<SystemTime>,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+    },
+}
+
+fn privacy_file_stamp(path: &Path) -> Result<PrivacyFileStamp> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            Ok(PrivacyFileStamp::Present {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(PrivacyFileStamp::Missing),
+        Err(error) => Err(error).with_context(|| format!("failed to stat {}", path.display())),
+    }
+}
+
+/// Precompiled privacy configuration with fast `RegexSet` pre-checks for both
+/// built-in and configured `extra_patterns`.
+pub(crate) struct CompiledPrivacyConfig {
+    pub(crate) config: PrivacyConfig,
+    extra_set: Option<RegexSet>,
+    extra_regexes: Vec<Regex>,
+}
+
+impl CompiledPrivacyConfig {
+    pub(crate) fn from_config(config: PrivacyConfig) -> Self {
+        let mut valid_sources = Vec::new();
+        let mut extra_regexes = Vec::new();
+        for pattern in &config.extra_patterns {
+            if let Ok(regex) = Regex::new(pattern) {
+                valid_sources.push(pattern.as_str());
+                extra_regexes.push(regex);
+            }
+        }
+        let extra_set = (!valid_sources.is_empty())
+            .then(|| RegexSet::new(&valid_sources).ok())
+            .flatten();
+        Self {
+            config,
+            extra_set,
+            extra_regexes,
+        }
+    }
+
+    pub(crate) fn default_shared() -> Arc<Self> {
+        static DEFAULT: OnceLock<Arc<CompiledPrivacyConfig>> = OnceLock::new();
+        Arc::clone(DEFAULT.get_or_init(|| Arc::new(Self::from_config(PrivacyConfig::default()))))
+    }
+
+    pub(crate) fn redact_text_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let matches_built_in = built_in_pattern_set().is_match(text);
+        let matches_extra = self
+            .extra_set
+            .as_ref()
+            .is_some_and(|set| set.is_match(text));
+        if !matches_built_in && !matches_extra {
+            return Cow::Borrowed(text);
+        }
+
+        let mut out = Cow::Borrowed(text);
+        if matches_built_in {
+            for regex in built_in_patterns() {
+                if let Cow::Owned(replaced) = regex.replace_all(out.as_ref(), REDACTED) {
+                    out = Cow::Owned(replaced);
+                }
+            }
+        }
+        if matches_extra {
+            for regex in &self.extra_regexes {
+                if let Cow::Owned(replaced) = regex.replace_all(out.as_ref(), REDACTED) {
+                    out = Cow::Owned(replaced);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn redact_payload_json_cow<'a>(
+        &self,
+        payload_json: &'a str,
+    ) -> (Cow<'a, str>, bool) {
+        match serde_json::from_str::<Value>(payload_json) {
+            Ok(mut value) => {
+                if redact_value_in_place(&mut value, self) {
+                    (Cow::Owned(value.to_string()), true)
+                } else {
+                    (Cow::Borrowed(payload_json), false)
+                }
+            }
+            Err(_) => match self.redact_text_cow(payload_json) {
+                Cow::Borrowed(_) => (Cow::Borrowed(payload_json), false),
+                Cow::Owned(redacted) => {
+                    let changed = redacted != payload_json;
+                    (Cow::Owned(redacted), changed)
+                }
+            },
+        }
+    }
+}
+
+struct CachedCompiledPrivacy {
+    stamp: PrivacyFileStamp,
+    env: PrivacyEnv,
+    compiled: Arc<CompiledPrivacyConfig>,
+}
+
+const MAX_PRIVACY_CACHE_ENTRIES: usize = 64;
+
+fn privacy_config_cache() -> &'static RwLock<HashMap<PathBuf, CachedCompiledPrivacy>> {
+    static CACHE: OnceLock<RwLock<HashMap<PathBuf, CachedCompiledPrivacy>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Load a compiled privacy config for `coven_home`, reusing a cached copy when
+/// `privacy.toml`'s file stamp and privacy env vars are unchanged.
+pub(crate) fn load_compiled_config(coven_home: &Path) -> Result<Arc<CompiledPrivacyConfig>> {
+    let path = coven_home.join("privacy.toml");
+    let stamp = privacy_file_stamp(&path)?;
+    let env = PrivacyEnv::from_process();
+
+    if let Ok(cache) = privacy_config_cache().read() {
+        if let Some(entry) = cache.get(coven_home) {
+            if entry.stamp == stamp && entry.env == env {
+                return Ok(Arc::clone(&entry.compiled));
+            }
+        }
+    }
+
+    let config = load_config_with_env(coven_home, &env)?;
+    let compiled = if config == PrivacyConfig::default() {
+        CompiledPrivacyConfig::default_shared()
+    } else {
+        Arc::new(CompiledPrivacyConfig::from_config(config))
+    };
+
+    if let Ok(mut cache) = privacy_config_cache().write() {
+        if cache.len() >= MAX_PRIVACY_CACHE_ENTRIES && !cache.contains_key(coven_home) {
+            cache.clear();
+        }
+        cache.insert(
+            coven_home.to_path_buf(),
+            CachedCompiledPrivacy {
+                stamp,
+                env,
+                compiled: Arc::clone(&compiled),
+            },
+        );
+    }
+
+    Ok(compiled)
 }
 
 fn load_config_with_env(coven_home: &Path, privacy_env: &PrivacyEnv) -> Result<PrivacyConfig> {
@@ -144,16 +318,26 @@ pub fn redact_text(text: &str) -> String {
 }
 
 pub fn redact_text_with_config(text: &str, config: &PrivacyConfig) -> String {
-    let mut out = text.to_string();
-    for regex in built_in_patterns() {
-        out = regex.replace_all(&out, REDACTED).into_owned();
+    let matches_built_in = built_in_pattern_set().is_match(text);
+    if !matches_built_in && config.extra_patterns.is_empty() {
+        return text.to_string();
+    }
+    let mut out = Cow::Borrowed(text);
+    if matches_built_in {
+        for regex in built_in_patterns() {
+            if let Cow::Owned(replaced) = regex.replace_all(out.as_ref(), REDACTED) {
+                out = Cow::Owned(replaced);
+            }
+        }
     }
     for pattern in &config.extra_patterns {
         if let Ok(regex) = Regex::new(pattern) {
-            out = regex.replace_all(&out, REDACTED).into_owned();
+            if let Cow::Owned(replaced) = regex.replace_all(out.as_ref(), REDACTED) {
+                out = Cow::Owned(replaced);
+            }
         }
     }
-    out
+    out.into_owned()
 }
 
 #[cfg(test)]
@@ -200,6 +384,45 @@ fn env_truthy(value: &str) -> bool {
 
 fn parse_positive_u64(value: &str) -> Option<u64> {
     value.trim().parse::<u64>().ok().filter(|value| *value > 0)
+}
+
+fn redact_value_in_place(value: &mut Value, compiled: &CompiledPrivacyConfig) -> bool {
+    match value {
+        Value::String(text) => match compiled.redact_text_cow(text) {
+            Cow::Borrowed(_) => false,
+            Cow::Owned(redacted) => {
+                let changed = redacted != *text;
+                *text = redacted;
+                changed
+            }
+        },
+        Value::Array(values) => {
+            let mut changed = false;
+            for item in values {
+                if redact_value_in_place(item, compiled) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for (key, item) in map.iter_mut() {
+                if secretish_name(key) {
+                    let already_redacted =
+                        matches!(item, Value::String(existing) if existing == REDACTED);
+                    if !already_redacted {
+                        *item = Value::String(REDACTED.to_string());
+                        changed = true;
+                    }
+                } else if redact_value_in_place(item, compiled) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
 }
 
 fn redact_value_with_config(value: &Value, config: &PrivacyConfig) -> Value {
@@ -256,26 +479,35 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+const BUILT_IN_PATTERN_SOURCES: &[&str] = &[
+    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    r"(?im)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+",
+    r"(?im)\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]+",
+    r#"(?i)\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)\s*=\s*["']?[^"'\s]+"#,
+    r#"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|private[_-]?key)\s*[:=]\s*["']?[^"',\s}]+"#,
+    r"\bsk-ant-[A-Za-z0-9_-]{20,}\b",
+    r"\bsk-[A-Za-z0-9]{20,}\b",
+    r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
+    r#"(?i)(?:https?://)[^\s"']*(?:gateway|private|internal)[^\s"']*"#,
+    r#"(?i)([?&](?:token|key|secret|api_key|access_token)=)[^&\s"']+"#,
+];
+
+fn built_in_pattern_set() -> &'static RegexSet {
+    static PATTERN_SET: OnceLock<RegexSet> = OnceLock::new();
+    PATTERN_SET.get_or_init(|| {
+        RegexSet::new(BUILT_IN_PATTERN_SOURCES).expect("valid privacy redaction regex set")
+    })
+}
+
 fn built_in_patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS
         .get_or_init(|| {
-            [
-                r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                r"(?im)\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+",
-                r"(?im)\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]+",
-                r#"(?i)\b(?:OPENAI_API_KEY|ANTHROPIC_API_KEY|GITHUB_TOKEN|GH_TOKEN|API[_-]?KEY|ACCESS[_-]?TOKEN|REFRESH[_-]?TOKEN|AUTH[_-]?TOKEN|SECRET|PASSWORD|PRIVATE[_-]?KEY)\s*=\s*["']?[^"'\s]+"#,
-                r#"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|private[_-]?key)\s*[:=]\s*["']?[^"',\s}]+"#,
-                r"\bsk-ant-[A-Za-z0-9_-]{20,}\b",
-                r"\bsk-[A-Za-z0-9]{20,}\b",
-                r"\bgh[pousr]_[A-Za-z0-9_]{20,}\b",
-                r"\bgithub_pat_[A-Za-z0-9_]{20,}\b",
-                r#"(?i)(?:https?://)[^\s"']*(?:gateway|private|internal)[^\s"']*"#,
-                r#"(?i)([?&](?:token|key|secret|api_key|access_token)=)[^&\s"']+"#,
-            ]
-            .into_iter()
-            .map(|pattern| Regex::new(pattern).expect("valid privacy redaction regex"))
-            .collect()
+            BUILT_IN_PATTERN_SOURCES
+                .iter()
+                .map(|pattern| Regex::new(pattern).expect("valid privacy redaction regex"))
+                .collect()
         })
         .as_slice()
 }
@@ -483,5 +715,70 @@ extra_patterns = ["toml-secret"]
 
     fn private_key_marker(boundary: &str) -> String {
         format!("-----{boundary} {}-----", "PRIVATE KEY")
+    }
+
+    #[test]
+    fn compiled_privacy_clean_text_is_zero_allocation_borrowed_and_matches_legacy() {
+        let compiled = CompiledPrivacyConfig::from_config(PrivacyConfig {
+            extra_patterns: vec!["CUSTOM_TOKEN_[0-9]+".to_string()],
+            ..Default::default()
+        });
+        let clean = "normal compiler output line 42: all tests passed";
+        assert!(matches!(compiled.redact_text_cow(clean), Cow::Borrowed(_)));
+
+        let dirty = format!(
+            "Authorization: Bearer {} and CUSTOM_TOKEN_9876",
+            fake_openai_key()
+        );
+        let expected = redact_text_with_config(&dirty, &compiled.config);
+        let actual = compiled.redact_text_cow(&dirty);
+        assert!(matches!(actual, Cow::Owned(_)));
+        assert_eq!(actual.as_ref(), expected);
+
+        let clean_json = r#"{"data":"plain output"}"#;
+        let (out_clean, sensitive_clean) = compiled.redact_payload_json_cow(clean_json);
+        assert!(!sensitive_clean);
+        assert!(matches!(out_clean, Cow::Borrowed(_)));
+
+        let dirty_json = serde_json::json!({"data": dirty, "apiKey": "top-secret"}).to_string();
+        let (out_dirty, sensitive_dirty) = compiled.redact_payload_json_cow(&dirty_json);
+        assert!(sensitive_dirty);
+        assert_eq!(
+            out_dirty.as_ref(),
+            redact_payload_json_with_config(&dirty_json, &compiled.config)
+        );
+    }
+
+    #[test]
+    fn compiled_privacy_cache_reloads_when_privacy_toml_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let initial = load_compiled_config(temp.path())?;
+        assert!(!initial.config.persist_raw_artifacts);
+        assert_eq!(
+            initial.redact_text_cow("SENTINEL_1234").as_ref(),
+            "SENTINEL_1234"
+        );
+
+        std::fs::write(
+            temp.path().join("privacy.toml"),
+            "persist_raw_artifacts = true\nextra_patterns = [\"SENTINEL_[0-9]+\"]\n",
+        )?;
+        let updated = load_compiled_config(temp.path())?;
+        assert!(updated.config.persist_raw_artifacts);
+        assert_eq!(updated.redact_text_cow("SENTINEL_1234").as_ref(), REDACTED);
+
+        // Second load with unchanged file returns the cached Arc.
+        let cached = load_compiled_config(temp.path())?;
+        assert!(Arc::ptr_eq(&updated, &cached));
+
+        // Removing privacy.toml invalidates the cache immediately.
+        std::fs::remove_file(temp.path().join("privacy.toml"))?;
+        let removed = load_compiled_config(temp.path())?;
+        assert!(!removed.config.persist_raw_artifacts);
+        assert_eq!(
+            removed.redact_text_cow("SENTINEL_1234").as_ref(),
+            "SENTINEL_1234"
+        );
+        Ok(())
     }
 }

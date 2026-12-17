@@ -3920,14 +3920,13 @@ fn pragma_integrity_check(conn: &Connection) -> Result<Vec<String>> {
 }
 
 pub fn insert_event(conn: &Connection, record: &EventRecord) -> Result<()> {
-    let config = PrivacyConfig::default();
-    let redacted_payload = privacy::redact_payload_json_with_config(&record.payload_json, &config);
-    let sensitive = redacted_payload != record.payload_json;
+    let compiled = privacy::CompiledPrivacyConfig::default_shared();
+    let (redacted_payload, sensitive) = compiled.redact_payload_json_cow(&record.payload_json);
     let redaction_status = if sensitive { "redacted" } else { "clean" };
     insert_event_raw(
         conn,
         record,
-        &redacted_payload,
+        redacted_payload.as_ref(),
         redaction_status,
         sensitive,
         None,
@@ -3948,59 +3947,136 @@ pub fn insert_event_with_privacy_and_adoption(
     record: &EventRecord,
     request_adoption_id: Option<&str>,
 ) -> Result<()> {
-    let config = privacy::load_config(coven_home).unwrap_or_default();
-    let redacted_payload = privacy::redact_payload_json_with_config(&record.payload_json, &config);
-    let sensitive = redacted_payload != record.payload_json;
-    let mut redaction_status = if sensitive { "redacted" } else { "clean" };
+    let compiled = privacy::load_compiled_config(coven_home)
+        .unwrap_or_else(|_| privacy::CompiledPrivacyConfig::default_shared());
+    insert_event_with_compiled_privacy(conn, coven_home, record, &compiled, request_adoption_id)
+}
+
+pub(crate) fn insert_event_with_compiled_privacy(
+    conn: &Connection,
+    coven_home: &Path,
+    record: &EventRecord,
+    compiled: &privacy::CompiledPrivacyConfig,
+    request_adoption_id: Option<&str>,
+) -> Result<()> {
+    let (redacted_payload, sensitive) = compiled.redact_payload_json_cow(&record.payload_json);
+    let redaction_status = if sensitive { "redacted" } else { "clean" };
     insert_event_raw(
         conn,
         record,
-        &redacted_payload,
+        redacted_payload.as_ref(),
         redaction_status,
         sensitive,
         request_adoption_id,
     )?;
 
-    if config.persist_raw_artifacts && sensitive {
-        let artifact_result = retention_expires_at(
+    if compiled.config.persist_raw_artifacts && sensitive {
+        persist_sensitive_artifact_for_event(
+            conn,
+            coven_home,
+            &record.id,
+            &record.session_id,
+            &record.kind,
             &record.created_at,
-            config.raw_artifact_retention_days.max(1),
-        )
-        .and_then(|expires_at| {
-            SensitiveArtifactStore::load(coven_home)
-                .and_then(|store| {
-                    store.encrypt(
-                        &record.session_id,
-                        &record.id,
-                        &record.kind,
-                        record.payload_json.as_bytes(),
-                    )
-                })
-                .and_then(|encrypted| {
-                    insert_sensitive_artifact(
-                        conn,
-                        &SensitiveArtifactRecord {
-                            id: record.id.clone(),
-                            session_id: record.session_id.clone(),
-                            event_id: record.id.clone(),
-                            kind: record.kind.clone(),
-                            nonce: encrypted.nonce,
-                            ciphertext: encrypted.ciphertext,
-                            created_at: record.created_at.clone(),
-                            expires_at,
-                        },
-                    )
-                })
-        });
-        redaction_status = if artifact_result.is_ok() {
-            "redacted_raw_encrypted"
-        } else {
-            "redacted_raw_unavailable"
-        };
-        set_event_redaction_status(conn, &record.id, redaction_status)?;
+            record.payload_json.as_bytes(),
+            &compiled.config,
+        )?;
     }
 
     Ok(())
+}
+
+/// Persist a coalesced `output` event (`{"data": ...}`) without round-tripping
+/// the JSON envelope through `serde_json::Value` for privacy redaction.
+pub(crate) fn insert_output_event_with_compiled_privacy(
+    conn: &Connection,
+    coven_home: &Path,
+    id: &str,
+    session_id: &str,
+    data: &str,
+    created_at: &str,
+    compiled: &privacy::CompiledPrivacyConfig,
+) -> Result<()> {
+    let redacted_data = compiled.redact_text_cow(data);
+    let sensitive = matches!(redacted_data, std::borrow::Cow::Owned(_));
+    let payload_json =
+        serde_json::to_string(&serde_json::json!({ "data": redacted_data.as_ref() }))
+            .context("failed to serialize raw output")?;
+    let redaction_status = if sensitive { "redacted" } else { "clean" };
+    let record = EventRecord {
+        seq: 0,
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        kind: "output".to_string(),
+        payload_json,
+        created_at: created_at.to_string(),
+    };
+    insert_event_raw(
+        conn,
+        &record,
+        &record.payload_json,
+        redaction_status,
+        sensitive,
+        None,
+    )?;
+
+    if compiled.config.persist_raw_artifacts && sensitive {
+        let raw_payload_json = serde_json::to_string(&serde_json::json!({ "data": data }))
+            .context("failed to serialize unredacted raw output")?;
+        persist_sensitive_artifact_for_event(
+            conn,
+            coven_home,
+            &record.id,
+            &record.session_id,
+            &record.kind,
+            &record.created_at,
+            raw_payload_json.as_bytes(),
+            &compiled.config,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_sensitive_artifact_for_event(
+    conn: &Connection,
+    coven_home: &Path,
+    event_id: &str,
+    session_id: &str,
+    kind: &str,
+    created_at: &str,
+    raw_payload_bytes: &[u8],
+    config: &PrivacyConfig,
+) -> Result<()> {
+    let artifact_result =
+        retention_expires_at(created_at, config.raw_artifact_retention_days.max(1)).and_then(
+            |expires_at| {
+                SensitiveArtifactStore::load(coven_home)
+                    .and_then(|store| store.encrypt(session_id, event_id, kind, raw_payload_bytes))
+                    .and_then(|encrypted| {
+                        insert_sensitive_artifact(
+                            conn,
+                            &SensitiveArtifactRecord {
+                                id: event_id.to_string(),
+                                session_id: session_id.to_string(),
+                                event_id: event_id.to_string(),
+                                kind: kind.to_string(),
+                                nonce: encrypted.nonce,
+                                ciphertext: encrypted.ciphertext,
+                                created_at: created_at.to_string(),
+                                expires_at,
+                            },
+                        )
+                    })
+            },
+        );
+    let redaction_status = if artifact_result.is_ok() {
+        "redacted_raw_encrypted"
+    } else {
+        "redacted_raw_unavailable"
+    };
+    set_event_redaction_status(conn, event_id, redaction_status)
 }
 
 fn insert_event_raw(

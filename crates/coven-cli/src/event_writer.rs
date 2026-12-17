@@ -938,14 +938,22 @@ fn take_batch(shared: &Arc<Shared>) -> Option<Vec<QueuedEvent>> {
     Some(batch)
 }
 
+struct CoalescedOutput<'a> {
+    session_id: &'a str,
+    data: String,
+    created_at: &'a str,
+}
+
 fn commit_batch(
     conn: &mut Connection,
     coven_home: &std::path::Path,
     batch: &[QueuedEvent],
 ) -> Result<usize> {
+    let privacy = crate::privacy::load_compiled_config(coven_home)
+        .unwrap_or_else(|_| crate::privacy::CompiledPrivacyConfig::default_shared());
     let transaction = begin_event_writer_transaction(conn)?;
     let mut committed = 0;
-    let mut output: Option<store::EventRecord> = None;
+    let mut output: Option<CoalescedOutput<'_>> = None;
     for item in batch {
         match &item.event {
             PendingEvent::Output {
@@ -955,33 +963,40 @@ fn commit_batch(
             } => {
                 if let Some(pending) = output
                     .as_mut()
-                    .filter(|pending| pending.session_id == *session_id)
+                    .filter(|pending| pending.session_id == session_id.as_str())
                 {
-                    let mut payload: serde_json::Value =
-                        serde_json::from_str(&pending.payload_json)
-                            .context("event writer output payload was not JSON")?;
-                    let existing = payload
-                        .get_mut("data")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    payload["data"] = serde_json::Value::String(format!("{existing}{data}"));
-                    pending.payload_json =
-                        serde_json::to_string(&payload).context("failed to coalesce raw output")?;
+                    pending.data.push_str(data);
                 } else {
-                    flush_output(&transaction, coven_home, &mut output, &mut committed)?;
-                    output = Some(output_record(session_id, data, created_at)?);
+                    flush_output(
+                        &transaction,
+                        coven_home,
+                        &privacy,
+                        &mut output,
+                        &mut committed,
+                    )?;
+                    output = Some(CoalescedOutput {
+                        session_id: session_id.as_str(),
+                        data: data.clone(),
+                        created_at: created_at.as_str(),
+                    });
                 }
             }
             PendingEvent::Record {
                 record,
                 request_adoption_id,
             } => {
-                flush_output(&transaction, coven_home, &mut output, &mut committed)?;
-                store::insert_event_with_privacy_and_adoption(
+                flush_output(
+                    &transaction,
+                    coven_home,
+                    &privacy,
+                    &mut output,
+                    &mut committed,
+                )?;
+                store::insert_event_with_compiled_privacy(
                     &transaction,
                     coven_home,
                     record,
+                    &privacy,
                     request_adoption_id.as_deref(),
                 )?;
                 committed += 1;
@@ -993,10 +1008,17 @@ fn commit_batch(
                 created_at,
                 ..
             } => {
-                flush_output(&transaction, coven_home, &mut output, &mut committed)?;
-                record_exit(
+                flush_output(
                     &transaction,
                     coven_home,
+                    &privacy,
+                    &mut output,
+                    &mut committed,
+                )?;
+                record_exit_with_privacy(
+                    &transaction,
+                    coven_home,
+                    &privacy,
                     session_id,
                     result,
                     error.as_deref(),
@@ -1006,7 +1028,13 @@ fn commit_batch(
             }
         }
     }
-    flush_output(&transaction, coven_home, &mut output, &mut committed)?;
+    flush_output(
+        &transaction,
+        coven_home,
+        &privacy,
+        &mut output,
+        &mut committed,
+    )?;
     transaction
         .commit()
         .context("failed to commit event writer transaction")?;
@@ -1016,18 +1044,6 @@ fn commit_batch(
 fn begin_event_writer_transaction(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to begin event writer transaction")
-}
-
-fn output_record(session_id: &str, data: &str, created_at: &str) -> Result<store::EventRecord> {
-    Ok(store::EventRecord {
-        seq: 0,
-        id: Uuid::new_v4().to_string(),
-        session_id: session_id.to_string(),
-        kind: "output".to_string(),
-        payload_json: serde_json::to_string(&json!({ "data": data }))
-            .context("failed to serialize raw output")?,
-        created_at: created_at.to_string(),
-    })
 }
 
 fn record_output_drop(queue: &mut Queue, session_id: &str, dropped_bytes: usize, created_at: &str) {
@@ -1110,19 +1126,46 @@ fn restore_truncation(queue: &mut Queue, session_id: &str, detached: OutputTrunc
 fn flush_output(
     conn: &Connection,
     coven_home: &std::path::Path,
-    output: &mut Option<store::EventRecord>,
+    privacy: &crate::privacy::CompiledPrivacyConfig,
+    output: &mut Option<CoalescedOutput<'_>>,
     committed: &mut usize,
 ) -> Result<()> {
-    if let Some(record) = output.take() {
-        store::insert_event_with_privacy(conn, coven_home, &record)?;
+    if let Some(pending) = output.take() {
+        let id = Uuid::new_v4().to_string();
+        store::insert_output_event_with_compiled_privacy(
+            conn,
+            coven_home,
+            &id,
+            pending.session_id,
+            &pending.data,
+            pending.created_at,
+            privacy,
+        )?;
         *committed += 1;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn record_exit(
     conn: &Connection,
     coven_home: &std::path::Path,
+    session_id: &str,
+    result: &PtyRunResult,
+    error: Option<&str>,
+    created_at: &str,
+) -> Result<()> {
+    let privacy = crate::privacy::load_compiled_config(coven_home)
+        .unwrap_or_else(|_| crate::privacy::CompiledPrivacyConfig::default_shared());
+    record_exit_with_privacy(
+        conn, coven_home, &privacy, session_id, result, error, created_at,
+    )
+}
+
+fn record_exit_with_privacy(
+    conn: &Connection,
+    coven_home: &std::path::Path,
+    privacy: &crate::privacy::CompiledPrivacyConfig,
     session_id: &str,
     result: &PtyRunResult,
     error: Option<&str>,
@@ -1159,7 +1202,7 @@ fn record_exit(
             );
         }
     }
-    store::insert_event_with_privacy(
+    store::insert_event_with_compiled_privacy(
         conn,
         coven_home,
         &store::EventRecord {
@@ -1171,6 +1214,8 @@ fn record_exit(
                 .context("failed to serialize exit event payload")?,
             created_at: created_at.to_string(),
         },
+        privacy,
+        None,
     )
 }
 
