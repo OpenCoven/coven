@@ -263,14 +263,14 @@ step(`install wrapper + native package in a temp project (${targetName})`, async
     }
   }
 
-  const journey = flag('--with-recovery')
-    ? (await import('./packaged-recovery.mjs')).runPackagedRecovery
-    : runPackagedUserJourney;
-  const result = await journey({
+  const options = {
     dashboardExpected: Boolean(dashboardTarball),
     keepScratchDir: keepTempdir,
     wrapperBin
-  });
+  };
+  const result = flag('--with-recovery')
+    ? await (await import('./packaged-recovery.mjs')).runPackagedRecovery(options)
+    : runPackagedUserJourney(options);
   console.log(`packaged user journey ok (session ${result.sessionId})`);
   if (keepTempdir) {
     console.log(`packaged user journey scratch preserved at ${result.scratchRoot}`);
