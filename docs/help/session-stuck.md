@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Tracks the local daemon and session recovery steps in the troubleshooting suite in scripts/onboarding-docs-test.mjs."
 summary: "Recovering live sessions that no longer respond."
 read_when:
   - A session stopped responding

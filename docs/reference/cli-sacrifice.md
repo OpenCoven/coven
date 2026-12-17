@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Documents the deletion eligibility rules and explicit confirmation flag checked by scripts/onboarding-docs-test.mjs."
 summary: "Permanently delete an eligible non-running session without adoption evidence."
 read_when:
   - Looking up sacrifice

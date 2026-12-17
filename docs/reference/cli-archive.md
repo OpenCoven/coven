@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Documents the archive precondition and retained session behavior checked by scripts/onboarding-docs-test.mjs."
 summary: "Archive a non-running session."
 read_when:
   - Looking up archive

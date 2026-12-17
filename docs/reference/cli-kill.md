@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Mirrors post_session_kill in main.rs and the process and history guarantees exercised in windows_daemon_lifecycle.rs."
 summary: "Kill a running session's process."
 read_when:
   - Looking up kill

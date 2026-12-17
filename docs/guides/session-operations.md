@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Tracks the session listing and lifecycle command examples checked by scripts/cli-docs-test.mjs."
 title: "Operate Coven sessions"
 summary: "List, inspect, replay, archive, restore, and deliberately delete project-scoped Coven sessions."
 read_when:
