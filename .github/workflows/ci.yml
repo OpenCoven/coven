@@ -349,18 +349,22 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.job-timeout }}
     # The native v2 storage matrices grew beyond one job's cold-cache budget
     # (#1763). One name predicate and its exact complement retain every default
     # test, including new tests, without serializing the matrices with the rest.
+    # The rest shard hit 20 minutes during the real 120-second relay idle test
+    # (run 49578781601), before the passkey journey could run.
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: storage
             test-args: 'mobile_memory::transport::storage::v2'
+            job-timeout: 20
           - shard: rest
             test-args: '--skip mobile_memory::transport::storage::v2'
+            job-timeout: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Keep build outputs outside the audited source

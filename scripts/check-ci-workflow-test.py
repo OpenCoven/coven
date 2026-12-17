@@ -365,7 +365,12 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn(f"uses: actions/cache/restore@{CACHE_SHA}", linux)
         self.assertNotIn("uses: actions/cache@", linux)
         self.assertNotIn("uses: actions/cache/save@", linux)
-        self.assertIn("\n    timeout-minutes: 20\n", linux)
+        self.assertIn("\n    timeout-minutes: ${{ matrix.job-timeout }}\n", linux)
+        budgets = dict(re.findall(
+            r"- shard: (\S+)\n\s+test-args: '[^'\n]+'\n\s+job-timeout: (\d+)\n",
+            linux,
+        ))
+        self.assertEqual(budgets, {'storage': '20', 'rest': '30'})
         for command in (
             "cargo test --workspace --locked",
             "node crates/coven-cli/tests/fixtures/passkey-recovery/daemon-e2e.mjs",
@@ -720,7 +725,8 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn('name: Upload passkey recovery receipt', workspace)
         for name, job in [('native-audit-linux', audit), ('rust-test-linux', workspace)]:
             with self.subTest(job=name):
-                self.assertIn('\n    timeout-minutes: 20\n', job)
+                timeout = '${{ matrix.job-timeout }}' if name == 'rust-test-linux' else '20'
+                self.assertIn(f'\n    timeout-minutes: {timeout}\n', job)
                 self.assertIn('needs: changes', job)
                 self.assertIn("if: ${{ needs.changes.outputs.rust == 'true' }}", job)
                 self.assertIn('runs-on: ubuntu-latest', job)
@@ -922,7 +928,8 @@ class CheckCiWorkflowTests(unittest.TestCase):
                           ("threads-test-linux", threads)):
             with self.subTest(job=name):
                 self.assertIn("runs-on: ubuntu-latest", job)
-                self.assertIn("\n    timeout-minutes: 20\n", job)
+                timeout = "${{ matrix.job-timeout }}" if name == "rust-test-linux" else "20"
+                self.assertIn(f"\n    timeout-minutes: {timeout}\n", job)
                 self.assertIn("needs: changes", job)
                 self.assertIn("if: ${{ needs.changes.outputs.rust == 'true' }}", job)
                 # check-action-pins.mjs governs the action SHA and toolchain version.
