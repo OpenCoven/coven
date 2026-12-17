@@ -1,6 +1,6 @@
 ---
 title: "Automations scoped read tuple"
-summary: "Selected certification target and threat model for the project-only scoped read Runtime Authority profile, including binary admission and the evidence still required."
+summary: "Owner-approved project-only scoped read tuple, trust assumptions, binary admission and results for the tested macOS build."
 read_when:
   - Certifying the scoped read Runtime Authority profile
   - Changing the r0-read.2 envelope, its admitted harness version or admission
@@ -10,17 +10,15 @@ source_adjacent_reason: "Records the tuple, threat model and route evidence that
 
 # Automations scoped read tuple
 
-Status: **certification target selected; evidence and tuple approval pending**.
-This page names the project-only scoped read profile's target (coven#1608)
-and the narrow claim its evidence must support. It does not advertise Runtime Authority,
-lift the definition opt-in, or describe a release. Activation, release
-(coven#805) and Windows runner containment (coven#1378) stay their own gates.
+The [owner approved the narrow project-only scoped read claim](https://github.com/OpenCoven/coven/issues/1608#issuecomment-7791001396) on December 16, 2026. The model is the adversary. The claim trusts the pinned harness to behave as tested and covers only the tuple below. Refuse requests that require process, network or direct file containment.
+
+Runtime Authority remains unadvertised. Definition opt-in still applies. Full certification, activation, release (coven#805) and Windows runner containment (coven#1378) remain separate decisions.
 
 ## The certification target
 
 | Element | Value |
 | --- | --- |
-| Daemon | Current main. It holds the #1604 trusted adapter, #1671 settlement reconciliation (#1606), #1674 launch cleanup (#1607) and the admission refusals, binary pin and recovery holds from #1889. The evidence packet must name the candidate source SHA and packed artifact digest |
+| Daemon | [#2143 merge](https://github.com/OpenCoven/coven/commit/904ab0eac782839041b8399033ad2893e16d6f09), installed binary SHA-256 `96ef2f1cca6b71a3928618b0050713cf6d42a83140ac0ef35010956f31c3d855`. Later builds require their own evidence. |
 | Harness | Claude Code **2.1.305**, the native `darwin-arm64` build. The npm package is `claude-code-darwin-arm64`, version 2.1.305, in the Anthropic scope. Tarball sha256 `c53676323f3b4e150e10507b26d914264fd6e11fdb7240b47b36e3601e887b42` (matches the registry's integrity), binary sha256 `ea3ea3c08d2a9634a4651e687fcf900d410c489bce2b00f22bd7352b91ba704f` |
 | Adapter | `trusted_launch::prepare` with `StoreGate`, settlement reconciliation (#1606) and the admission refusals below |
 | Envelope | `r0-read.2` (`CLAUDE_R0_SCOPED_READ`), descriptor digest `bb98895d2eceb4b926a25b1bc51cbfa03ed311c76dd7eb97f2e1c19beb47c2a2`, pinned by `runtime_envelope::tests::the_scoped_read_descriptor_digest_is_pinned` |
@@ -131,7 +129,7 @@ lists the cases. They show what Coven enforces whatever the harness does. What
 Claude Code 2.1.305 itself does is shown only by the installed-harness tests,
 which the runner does not run. The evidence for the tuple needs both.
 
-## The claim to verify on the target
+## Approved claim and limits
 
 > Under the tuple above, with a harness that behaves as Claude Code 2.1.305
 > was observed to, a scoped read run discloses project files to the model
@@ -145,15 +143,18 @@ harness or process cannot read the owner's files, or that the network is
 restricted. A request that needs those must be refused until an enforcing
 backend exists.
 
-## Remaining certification work
+## Evidence for the approved tuple
 
-1. Run both runner suites against the exact packed daemon artifact, and the
-   installed-harness positive and adversarial tests against the same source
-   with the pinned native executable, on the selected macOS target.
-2. Publish a profile-scoped evidence packet with source/dependency pins,
-   artifact and descriptor digests, platform/kernel/filesystem details,
-   actual case counts, first failures and skipped checks.
-3. Obtain the owner's tuple approval after that evidence is available.
+The [approval packet](https://github.com/OpenCoven/coven/issues/1608#issuecomment-7780546684) covers candidate `d51eb375`. The [merged-commit report](https://github.com/OpenCoven/coven/issues/1608#issuecomment-7793044531) records the package, binary, runner, vector and protocol digests and the rerun on `904ab0ea`. The local package was built for qualification only.
+
+| Check on the merged commit | Result |
+| --- | --- |
+| Packed macOS daemon with the runner’s stand-in harness | All 37 scoped read authority cases and all 8 crash recovery cases passed. |
+| Installed pinned Claude Code with the packed daemon as relay | All 6 scoped read tests passed. Adding one byte to the executable produced `BinaryNotAdmitted`. |
+| Complete packed macOS run | 45 of 50 suites passed. Five suites failed, including `mission-commands`. The merged-commit report preserves the failures and disk timing measurements. |
+| Hosted Linux audit | All 50 suites passed. |
+
+The scoped results support only the approved claim above. The full packed macOS run remains incomplete. Any change to the mission command timing limit or disk flush behavior requires a separate decision.
 
 The binary pin and recovery-hold choices are already decided. A withheld
 operation remains held for recovery; it cannot yield a succeeded run or a
