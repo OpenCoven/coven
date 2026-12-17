@@ -7686,9 +7686,31 @@ fn post_session_kill(coven_home: &Path, session_id: &str) -> Result<()> {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn post_session_kill(coven_home: &Path, session_id: &str) -> Result<()> {
+    use coven_client::{ClientError, DaemonClient, DaemonEndpoint, WriteEndpoint};
+
+    let endpoint = DaemonEndpoint::discover(coven_home)
+        .context("cannot find the local Coven daemon. Check `coven daemon status`")?;
+    // The typed client binds the write to the peer that answered health.
+    // Never replay a kill when the reply is missing.
+    let action = WriteEndpoint::SessionKill {
+        session_id: session_id.to_owned(),
+    };
+    match DaemonClient::new(endpoint).post_empty(action, &serde_json::json!({})) {
+        Ok(()) => Ok(()),
+        Err(ClientError::Daemon { status: 409, error }) if error.code == "session_not_live" => {
+            anyhow::bail!("the daemon has no live process for session `{session_id}`; {STALE_RUNNING_HINT}")
+        }
+        Err(error) => Err(error).context(
+            "could not confirm the kill. Check `coven daemon status` and `coven sessions` before retrying",
+        ),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn post_session_kill(_coven_home: &Path, _session_id: &str) -> Result<()> {
-    anyhow::bail!("`coven kill` is only implemented on Unix-like systems for now")
+    anyhow::bail!("`coven kill` requires Unix or Windows")
 }
 
 fn attach_session(session_id: &str) -> Result<()> {

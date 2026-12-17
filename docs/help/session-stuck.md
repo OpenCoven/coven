@@ -49,15 +49,13 @@ coven sessions --plain --all
 
 ## Safe cleanup choices
 
-On Unix-like hosts, kill stops a running session's harness process while
-keeping its event log:
+Stop a running session while keeping its event log.
 
 ```sh
 coven kill <session-id>
 ```
 
-On Windows, use a named-pipe-capable local integration to request
-`POST /api/v1/sessions/:id/kill` from the daemon that owns the session.
+See [platform support](../reference/cli-kill.md#platform-support) for the Windows command and the alternative for v0.5.3.
 
 If kill reports the session is not live even though `coven sessions` says
 `running`, the process died externally; `coven daemon restart` marks it
