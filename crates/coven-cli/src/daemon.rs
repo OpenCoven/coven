@@ -1877,6 +1877,7 @@ impl LiveSessionRuntime {
                     observer,
                     status_observer,
                     stream_protocol,
+                    launch.stream_text && launch.harness == "claude" && !strict_containment,
                 )?;
                 let killer: Box<dyn RuntimeKiller> = Box::new(piped.cancellation_handle());
                 publish(killer)?;
@@ -10045,6 +10046,7 @@ mod tests {
     fn live_runtime_rejects_stream_launch_for_non_stream_capable_harness() {
         let runtime = LiveSessionRuntime::default();
         let launch = crate::api::SessionLaunch {
+            stream_text: false,
             id: "session-x".to_string(),
             project_root: "/tmp/x".to_string(),
             cwd: "/tmp/x".to_string(),
@@ -10711,6 +10713,7 @@ mod tests {
             )?
         };
         let launch = crate::api::SessionLaunch {
+            stream_text: false,
             id: session_id.to_string(),
             project_root: temp_dir.path().to_string_lossy().into_owned(),
             cwd: temp_dir.path().to_string_lossy().into_owned(),
@@ -11419,6 +11422,7 @@ mod tests {
 
     fn stream_launch_fixture(id: &str, prompt: &str) -> crate::api::SessionLaunch {
         crate::api::SessionLaunch {
+            stream_text: false,
             id: id.to_string(),
             project_root: "/private-project-fixture".to_string(),
             cwd: "/private-project-fixture".to_string(),
@@ -18498,6 +18502,7 @@ mod tests {
                 &extension,
             );
         let launch = SessionLaunch {
+            stream_text: false,
             id: "session-envelope-refusal".to_string(),
             project_root: temp_dir.path().display().to_string(),
             cwd: temp_dir.path().display().to_string(),

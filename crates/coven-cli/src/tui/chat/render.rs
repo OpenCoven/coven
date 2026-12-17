@@ -16,14 +16,24 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{
-    self, Status, AGENT_LABEL, BACKDROP, BORDER_DIM, DIM, HINT_KEY, HINT_LABEL, PRIMARY,
-    PRIMARY_STRONG, SCROLL_TRACK, SURFACE, SURFACE_STRONG, TEXT, TEXT_DIM, USER_LABEL,
+    self, Status, AGENT_LABEL, BACKDROP, DIM, HINT_KEY, HINT_LABEL, PRIMARY, PRIMARY_STRONG,
+    SCROLL_TRACK, SURFACE, SURFACE_STRONG, TEXT, TEXT_DIM, USER_LABEL,
 };
 
 use super::app::{App, InputMode, MessageRole, SPINNER_FRAMES};
 use super::highlight;
 
+#[derive(Clone, Copy)]
+pub(super) enum ChatAction {
+    Agents,
+    Choose(usize),
+    Browse,
+    Review,
+    Stop,
+}
+
 pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
+    app.chat_hits.clear();
     let area = f.area();
 
     // Guard against impossibly small terminals
@@ -34,7 +44,12 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     }
 
     if app.browser.open {
-        app.browser.render(f, app.active_session_id.is_some());
+        let can_ask = app.input.is_empty()
+            && app
+                .browser
+                .reviewed_session()
+                .is_some_and(|s| app.current_origin(s));
+        app.browser.render(f, app.is_responding, can_ask);
         return;
     }
 
@@ -48,7 +63,13 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         app.workspace.render(f, app.active_session_id.is_some());
         return;
     }
-    let input_height = input_height(app);
+    let area = area.inner(Margin::new(area.width.saturating_sub(110) / 2, 0));
+    let input = Composer::new(
+        &app.input,
+        app.cursor_pos,
+        area.width.saturating_sub(6) as usize,
+    );
+    let input_height = (input.rows.len().min(6) as u16 + 2).min(area.height.saturating_sub(2));
     // The activity rail only exists while a response is in flight, and only
     // where there is height to spare. A zero-length constraint renders
     // nothing, so an idle frame is laid out exactly as it was before.
@@ -59,7 +80,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     ));
     let chunks = Layout::vertical([
         Constraint::Length(1), // top status bar
-        Constraint::Min(6),    // chat messages
+        Constraint::Min(0),    // chat messages
         Constraint::Length(rail_height),
         Constraint::Length(input_height),
         Constraint::Length(1), // bottom hint bar
@@ -67,11 +88,20 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     .split(area);
 
     render_status_bar(f, app, chunks[0]);
+    render_input(f, app, chunks[3], input);
     render_messages(f, app, chunks[1]);
     if rail_height > 0 {
-        render_activity_rail(f, app, chunks[2], theme::mode());
+        render_activity_rail(
+            f,
+            app,
+            Rect {
+                width: chunks[2].width.min(36),
+                ..chunks[2]
+            },
+            theme::mode(),
+        );
     }
-    render_input(f, app, chunks[3]);
+
     render_hint_bar(f, app, chunks[4]);
 
     // Slash popup floats just above the input box so it never overlaps the
@@ -82,7 +112,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     }
 
     if app.show_help {
-        render_help_overlay(f, app, area);
+        render_help_overlay(f, app, f.area());
     }
 
     if app.input_mode == InputMode::AgentSelect {
@@ -90,83 +120,63 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     }
 
     if app.show_session_overlay {
-        render_session_overlay(f, app, area);
+        render_session_overlay(f, app, f.area());
     }
 }
 
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let harness = app.active_agent_harness();
-    let project = app.project_label();
-    let stream_label = app.streaming_mode().status_label();
-    let head_text = format!(" coven {harness} ");
-    let separator = "\u{00b7} ";
-    let separator_padded = " \u{00b7} ";
-    let daemon_text = format!("daemon: {}", app.daemon_status_label());
-    let mut session_text = format!("session: {}", app.active_session_label());
-    let stream_text = format!("stream: {stream_label}");
-    let state_text = if app.is_responding {
-        if app.has_pending_batched_output() {
-            format!("{} (composing)", SPINNER_FRAMES[app.spinner_frame])
-        } else {
-            format!("{} responding", SPINNER_FRAMES[app.spinner_frame])
-        }
+    let agent = app.active_agent_label();
+    let status = app.chat_status();
+    let icon = if app.is_responding {
+        SPINNER_FRAMES[app.spinner_frame]
     } else {
-        "\u{2713} ready".to_string()
+        "·"
     };
-
-    // Compute the project-label budget from what the rest of the row actually
-    // needs, so the rightmost segment never clips when daemon: running and the
-    // batched "(composing)" suffix push the tail wider than usual.
-    let mut fixed_width = UnicodeWidthStr::width(head_text.as_str())
-        + UnicodeWidthStr::width(separator)
-        + UnicodeWidthStr::width(separator_padded) * 4
-        + UnicodeWidthStr::width(daemon_text.as_str())
-        + UnicodeWidthStr::width(session_text.as_str())
-        + UnicodeWidthStr::width(stream_text.as_str())
-        + UnicodeWidthStr::width(state_text.as_str());
-    if fixed_width > area.width as usize && app.active_session_id().is_some() {
-        session_text = format!(
-            "session: {}",
-            app.active_session_label()
-                .chars()
-                .take(4)
-                .collect::<String>()
-        );
-        fixed_width = UnicodeWidthStr::width(head_text.as_str())
-            + UnicodeWidthStr::width(separator)
-            + UnicodeWidthStr::width(separator_padded) * 4
-            + UnicodeWidthStr::width(daemon_text.as_str())
-            + UnicodeWidthStr::width(session_text.as_str())
-            + UnicodeWidthStr::width(stream_text.as_str())
-            + UnicodeWidthStr::width(state_text.as_str());
-    }
-    let project_budget = (area.width as usize).saturating_sub(fixed_width);
-    let project_text = truncate_for_width(project, project_budget);
-
-    let state_style = if app.is_responding {
-        theme::ratatui_style(DIM)
-    } else {
-        theme::status_style(Status::Ready)
-    };
-
-    let status_spans = vec![
-        Span::styled(head_text, theme::ratatui_style(PRIMARY).bold()),
-        Span::styled(separator, theme::ratatui_style(DIM)),
-        Span::styled(project_text, theme::ratatui_style(DIM)),
-        Span::styled(separator_padded, theme::ratatui_style(DIM)),
-        Span::styled(daemon_text, theme::ratatui_style(DIM)),
-        Span::styled(separator_padded, theme::ratatui_style(DIM)),
-        Span::styled(session_text, theme::ratatui_style(DIM)),
-        Span::styled(separator_padded, theme::ratatui_style(DIM)),
-        Span::styled(stream_text, theme::ratatui_style(DIM)),
-        Span::styled(separator_padded, theme::ratatui_style(DIM)),
-        Span::styled(state_text, state_style),
+    let right = format!(" {icon} {status} ");
+    let name = truncate_for_width(
+        agent,
+        (area.width as usize).saturating_sub(right.width() + 3),
+    );
+    let diagnostics = app.show_diagnostics.then(|| {
+        format!(
+            "daemon: {} · session: {} · stream: {}",
+            app.daemon_status_label(),
+            session_id_prefix(app.active_session_id().unwrap_or("none"), 8),
+            app.streaming_mode().status_label()
+        )
+    });
+    let project = std::path::Path::new(app.project_label())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(app.project_label());
+    let mut spans = vec![
+        Span::styled(
+            format!("  {name}"),
+            theme::ratatui_style(PRIMARY_STRONG).bold(),
+        ),
+        Span::styled(
+            right,
+            if status == "Connected" {
+                theme::status_style(Status::Ready)
+            } else {
+                theme::ratatui_style(TEXT_DIM)
+            },
+        ),
     ];
-
-    let status_line = Line::from(status_spans);
-    let status =
-        Paragraph::new(status_line).style(Style::default().bg(theme::ratatui_color(SURFACE)));
-    f.render_widget(status, area);
+    let room =
+        (area.width as usize).saturating_sub(spans.iter().map(Span::width).sum::<usize>() + 2);
+    if room >= 16 {
+        let project = truncate_for_width(diagnostics.as_deref().unwrap_or(project), room - 8);
+        let pad = room.saturating_sub(project.width() + 6);
+        spans.push(Span::styled(
+            format!("{}Coven  {project}", " ".repeat(pad)),
+            theme::ratatui_style(TEXT_DIM),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::ratatui_color(SURFACE))),
+        area,
+    );
 }
 
 /// Rows below which the activity rail is not worth its line.
@@ -257,7 +267,7 @@ fn render_activity_rail(f: &mut Frame, app: &App, area: Rect, mode: theme::Termi
                 None => tint(theme::BORDER_SUBTLE),
             };
             spans.push(Span::styled(
-                "\u{2588}",
+                "─",
                 Style::default().fg(color).bg(tint(BACKDROP)),
             ));
         }
@@ -289,6 +299,21 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line<'_>> = Vec::new();
 
     for msg in &app.messages {
+        if msg.startup_notice {
+            continue;
+        }
+        // Routine transport messages stay in diagnostics and exports. Never
+        // suppress errors, confirmation prompts or assistant text.
+        if !app.show_diagnostics
+            && matches!(msg.role, MessageRole::System)
+            && (matches!(
+                msg.content.as_str(),
+                "Connected. Waiting for the reply." | "Session completed."
+            ) || msg.content.starts_with("Cast outcome\n  launched  ")
+                || (msg.content.starts_with("Starting ") && msg.content.ends_with("...")))
+        {
+            continue;
+        }
         // Blank line between messages (except first)
         if !lines.is_empty() {
             lines.push(Line::from(""));
@@ -355,6 +380,47 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
+    if app.is_responding && !app.partial_reply.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            format!("✶ {}", app.active_agent_label()),
+            theme::ratatui_style(AGENT_LABEL).bold(),
+        ));
+        append_agent_content_lines(
+            &mut lines,
+            &app.partial_reply,
+            width.saturating_sub(2).max(1),
+        );
+    }
+    if lines.is_empty() && inner.height >= 4 && app.input_mode == InputMode::Normal {
+        let center = inner.y + inner.height / 2 - 1;
+        let heading = match app.chat_status() {
+            _ if app.agents.is_empty() => "No agent available",
+            "Resume" => "Continue your conversation",
+            "Offline" => "Connect to start chatting",
+            _ => "What are we working on?",
+        };
+        let detail = match app.chat_status() {
+            _ if app.agents.is_empty() => "Run coven doctor to check setup.",
+            "Offline" => "Run coven daemon start in a terminal.",
+            "Resume" => "Send a follow-up or type /new to start fresh.",
+            _ if app.active_agent_harness() == "claude" => {
+                "Replies stream here. Keep typing to follow up."
+            }
+            _ => "Ask about this project or describe a task.",
+        };
+        for (y, label, style) in [
+            (center, heading, theme::ratatui_style(TEXT).bold()),
+            (center + 1, detail, theme::ratatui_style(TEXT_DIM)),
+        ] {
+            if label.width() <= width {
+                f.render_widget(
+                    Line::styled(label, style).centered(),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
+            }
+        }
+    }
     let total_lines = lines.len();
     let visible_height = inner.height as usize;
 
@@ -391,7 +457,7 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
                 .begin_symbol(None)
                 .end_symbol(None)
                 .track_symbol(Some("\u{2502}"))
-                .thumb_symbol("\u{2588}")
+                .thumb_symbol("─")
                 .track_style(theme::ratatui_style(SCROLL_TRACK))
                 .thumb_style(theme::ratatui_style(PRIMARY)),
             area,
@@ -942,47 +1008,145 @@ fn flush_inline_buf<'a>(spans: &mut Vec<Span<'a>>, buf: &mut String, style: Styl
     }
 }
 
-fn render_input(f: &mut Frame, app: &App, area: Rect) {
-    let prompt_label = if app.input.starts_with('/') {
-        "\u{2731} cmd"
-    } else {
-        "\u{25B6} chat"
-    };
-
-    let input_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(if app.input.starts_with('/') {
-            theme::ratatui_color(PRIMARY)
-        } else {
-            theme::ratatui_color(BORDER_DIM)
-        }))
-        .title(Span::styled(
-            format!(" {prompt_label} "),
-            theme::ratatui_style(PRIMARY).bold(),
-        ))
-        .style(Style::default().bg(theme::ratatui_color(SURFACE)));
-
-    let input_widget = Paragraph::new(app.input.as_str())
-        .block(input_block)
-        .style(theme::ratatui_style(TEXT))
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(input_widget, area);
-
-    // Position cursor
-    if area.width > 2 && area.height > 1 {
-        let (cursor_line, cursor_col) = cursor_line_col(&app.input, app.cursor_pos);
-        let cursor_x = area.x + 1 + cursor_col.min(area.width.saturating_sub(2) as usize) as u16;
-        let cursor_y = area.y + 1 + cursor_line.min(area.height.saturating_sub(2) as usize) as u16;
-        if cursor_x < area.x + area.width.saturating_sub(1)
-            && cursor_y < area.y + area.height.saturating_sub(1)
-        {
-            f.set_cursor_position((cursor_x, cursor_y));
+// Use the same cell breaks for drawing and moving the caret. The
+// viewport follows the caret even when a long prompt wraps after resize.
+struct Composer<'a> {
+    rows: Vec<&'a str>,
+    caret: (usize, usize),
+}
+impl<'a> Composer<'a> {
+    fn new(input: &'a str, cursor: usize, width: usize) -> Self {
+        let (mut start, mut col) = (0, 0);
+        let mut rows = Vec::new();
+        let mut caret = (0, 0);
+        for (i, ch) in input.char_indices() {
+            let w = ch.width().unwrap_or(0);
+            if col + w > width && w > 0 {
+                rows.push(&input[start..i]);
+                start = i;
+                col = 0;
+            }
+            if i == cursor {
+                caret = (rows.len(), col);
+            }
+            if ch == '\n' {
+                rows.push(&input[start..i]);
+                start = i + 1;
+                col = 0;
+            } else {
+                col += w;
+            }
         }
+        if cursor == input.len() {
+            caret = (rows.len(), col);
+        }
+        rows.push(&input[start..]);
+        Self { rows, caret }
     }
 }
 
-fn render_hint_bar(f: &mut Frame, app: &App, area: Rect) {
+fn render_input(f: &mut Frame, app: &App, area: Rect, input: Composer<'_>) {
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::ratatui_color(SURFACE))),
+        area,
+    );
+    let top = area.y + u16::from(area.height >= 3);
+    let n = area.height.saturating_sub(2).max(1) as usize;
+    let first = (input.caret.0 + 1).saturating_sub(n);
+    f.render_widget(
+        Line::styled("  ›", theme::ratatui_style(PRIMARY).bold()),
+        Rect::new(area.x, top, 3, 1),
+    );
+    if app.input.is_empty() {
+        let hint = if app.work_pending() || app.has_pending_cast_confirmation() {
+            "Type your decision"
+        } else if app.is_responding {
+            "Draft your next message"
+        } else if app
+            .messages
+            .iter()
+            .any(|m| matches!(m.role, MessageRole::User))
+        {
+            "Ask a follow-up"
+        } else {
+            "Type a message"
+        };
+        f.render_widget(
+            Line::styled(hint, theme::ratatui_style(DIM)),
+            Rect::new(area.x + 4, top, area.width - 5, 1),
+        );
+    } else {
+        for (i, row) in input.rows.iter().skip(first).take(n).enumerate() {
+            f.render_widget(
+                Line::styled(*row, theme::ratatui_style(TEXT)),
+                Rect::new(area.x + 4, top + i as u16, area.width - 5, 1),
+            );
+        }
+    }
+    if !app.show_help && !app.show_session_overlay && app.input_mode == InputMode::Normal {
+        f.set_cursor_position((
+            area.x + 4 + input.caret.1 as u16,
+            top + (input.caret.0 - first) as u16,
+        ));
+    }
+}
+
+fn render_hint_bar(f: &mut Frame, app: &mut App, area: Rect) {
+    if !app.show_help
+        && !app.show_session_overlay
+        && !app.slash_popup_is_open()
+        && app.input_mode == InputMode::Normal
+    {
+        let idle = app.can_pick_agent();
+        let compact = area.width < 39;
+        let mut x = area.x + if compact { 1 } else { 2 };
+        let mut button = |text: &str, action: Option<ChatAction>| {
+            let width = text.width() as u16;
+            if x + width > area.right() {
+                return;
+            }
+            let r = Rect::new(x, area.y, width, 1);
+            if let Some(action) = action {
+                app.chat_hits.push((r, action));
+            }
+            let (key, label) = text.split_once(' ').unwrap();
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled(key, theme::ratatui_style(HINT_KEY).bold()),
+                    Span::styled(format!(" {label}"), theme::ratatui_style(HINT_LABEL)),
+                ]),
+                r,
+            );
+            x += width + if compact { 1 } else { 3 };
+        };
+        if app.is_responding && app.input.is_empty() {
+            button("Esc Stop", Some(ChatAction::Stop));
+            button("F3 Review", Some(ChatAction::Review));
+            return;
+        }
+        if idle {
+            if app.input.is_empty() {
+                if app.agents.len() > 1 {
+                    button("Tab Agent", Some(ChatAction::Agents));
+                }
+            } else {
+                button("Enter Send", None);
+            }
+            button(
+                if compact { "F2 Repo" } else { "F2 GitHub" },
+                Some(ChatAction::Browse),
+            );
+            button(
+                if app.workspace.timeline.session().is_some() {
+                    "F3 Review"
+                } else {
+                    "F3 Sessions"
+                },
+                Some(ChatAction::Review),
+            );
+            return;
+        }
+    }
     let hints = hint_bar_spans(app);
     let hint_line = Paragraph::new(Line::from(hints)).style(
         Style::default()
@@ -1009,17 +1173,7 @@ fn hint_bar_spans<'a>(app: &App) -> Vec<Span<'a>> {
     }
 
     if app.input_mode == InputMode::AgentSelect {
-        return vec![
-            label(" "),
-            key("\u{2191}\u{2193}"),
-            label(" navigate"),
-            separator(),
-            key("Enter"),
-            label(" select"),
-            separator(),
-            key("Esc"),
-            label(" cancel"),
-        ];
+        return Vec::new();
     }
 
     if app.show_session_overlay {
@@ -1087,32 +1241,16 @@ fn hint_bar_spans<'a>(app: &App) -> Vec<Span<'a>> {
         ];
     }
 
-    if app.active_session_id().is_some() {
-        return vec![
-            label(" "),
-            key("Esc"),
-            label(" interrupt"),
-            separator(),
-            key("Ctrl+C"),
-            label(" cancel · twice to exit"),
-        ];
+    if app.is_responding {
+        return vec![label("  Draft held · Send after reply")];
     }
-
-    // Default: advertise the keys that unlock the rest of the surface
-    // (slash menu, history, help).
     vec![
-        label(" "),
-        key("/"),
-        label(" commands"),
+        label("  "),
+        key("Enter"),
+        label(" Send input"),
         separator(),
-        key("\u{2191}\u{2193}"),
-        label(" history"),
-        separator(),
-        key("Ctrl+K"),
-        label(" help"),
-        separator(),
-        key("Ctrl+G"),
-        label(" workspace"),
+        key("Esc"),
+        label(" Stop"),
     ]
 }
 
@@ -1237,63 +1375,69 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(help_widget, popup_area);
 }
 
-fn render_agent_select(f: &mut Frame, app: &App, area: Rect) {
-    let popup_width = 44u16.min(area.width.saturating_sub(4));
-    let popup_height = (app.agents.len() as u16 + 4).min(area.height.saturating_sub(4));
-    let x = (area.width.saturating_sub(popup_width)) / 2;
-    let y = (area.height.saturating_sub(popup_height)) / 2;
-    let popup_area = Rect::new(x, y, popup_width, popup_height);
-
-    f.render_widget(Clear, popup_area);
-
-    let items: Vec<ListItem> = app
+fn render_agent_select(f: &mut Frame, app: &mut App, area: Rect) {
+    let popup = area.inner(Margin::new(
+        area.width.saturating_sub(44) / 2,
+        area.height.saturating_sub(app.agents.len() as u16 + 4) / 2,
+    ));
+    f.render_widget(Clear, popup);
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme::ratatui_color(SURFACE))),
+        popup,
+    );
+    app.chat_hits.clear();
+    let room = popup.height.saturating_sub(3) as usize;
+    let start = (app.agent_select_index + 1).saturating_sub(room);
+    let row = |i| Rect::new(popup.x, popup.y + i, popup.width, 1);
+    f.render_widget(
+        Line::styled(
+            "  Choose an agent",
+            theme::ratatui_style(PRIMARY_STRONG).bold(),
+        ),
+        row(0),
+    );
+    for (n, (idx, agent)) in app
         .agents
         .iter()
         .enumerate()
-        .map(|(i, agent)| {
-            let is_active = app.active_agent == Some(i);
-            let is_selected = app.agent_select_index == i;
-
-            let indicator = if is_active { "\u{25C9}" } else { "\u{25CB}" };
-            let availability = if agent.available {
-                ""
-            } else {
-                " [unavailable]"
-            };
-
-            let style = if is_selected {
-                theme::ratatui_style(PRIMARY_STRONG)
-                    .bold()
-                    .bg(theme::ratatui_color(SURFACE_STRONG))
-            } else if !agent.available {
-                theme::ratatui_style(DIM)
-            } else {
-                theme::ratatui_style(TEXT)
-            };
-
-            ListItem::new(Line::from(vec![
-                Span::styled(format!(" {indicator} "), style),
-                Span::styled(&agent.label, style),
-                Span::styled(
-                    format!(" ({}){availability}", agent.harness),
-                    theme::ratatui_style(DIM),
-                ),
-            ]))
-        })
-        .collect();
-
-    let agent_block = Block::default()
-        .title(Span::styled(
-            " \u{2736} Select Agent ",
-            theme::ratatui_style(PRIMARY_STRONG).bold(),
-        ))
-        .title_alignment(Alignment::Center)
-        .borders(Borders::ALL)
-        .border_style(theme::ratatui_style(PRIMARY_STRONG))
-        .style(Style::default().bg(theme::ratatui_color(SURFACE)));
-
-    let list = List::new(items).block(agent_block);
-    f.render_widget(list, popup_area);
+        .skip(start)
+        .take(room)
+        .enumerate()
+    {
+        let r = row(2 + n as u16);
+        let selected = idx == app.agent_select_index;
+        let mode = if !agent.available {
+            "unavailable"
+        } else if agent.harness == "claude" {
+            "live session"
+        } else if agent.supports_chat_resume {
+            "resumes each turn"
+        } else {
+            "single turn"
+        };
+        let style = if selected {
+            theme::ratatui_style(TEXT)
+                .bold()
+                .bg(theme::ratatui_color(SURFACE_STRONG))
+        } else {
+            theme::ratatui_style(TEXT_DIM)
+        };
+        let mark = if selected { "›" } else { " " };
+        f.render_widget(
+            Line::styled(format!(" {mark} {}  ·  {mode}", agent.label), style),
+            r,
+        );
+        if agent.available {
+            app.chat_hits.push((r, ChatAction::Choose(idx)));
+        }
+    }
+    f.render_widget(
+        Line::styled(
+            "  ↑↓ Move   Enter Select   Esc Back",
+            theme::ratatui_style(DIM),
+        ),
+        row(popup.height - 1),
+    );
 }
 
 fn render_session_overlay(f: &mut Frame, app: &App, area: Rect) {
@@ -1514,7 +1658,7 @@ fn render_slash_popup(f: &mut Frame, app: &App, input_area: Rect) {
 
     // Show up to 8 rows; chrome adds the border (2) so the visible row count
     // is the popup height minus 2.
-    let visible_rows = suggestions.len().min(8) as u16;
+    let visible_rows = suggestions.len().min(5) as u16;
     let popup_height = visible_rows.saturating_add(2);
     // Width the popup to the longest name + summary combo, clamped to the
     // input width so it never juts past the composer.
@@ -1523,10 +1667,7 @@ fn render_slash_popup(f: &mut Frame, app: &App, input_area: Rect) {
         .map(|cmd| cmd.name.len() + cmd.summary.len() + 6)
         .max()
         .unwrap_or(30) as u16;
-    let popup_width = preferred_width
-        .max(28)
-        .min(input_area.width.max(28))
-        .min(60);
+    let popup_width = preferred_width.max(28).min(input_area.width).min(60);
 
     // Anchor under the top of the input box, growing upward.
     let popup_x = input_area.x;
@@ -1580,26 +1721,6 @@ fn render_slash_popup(f: &mut Frame, app: &App, input_area: Rect) {
 
     let list = List::new(items).block(block);
     f.render_widget(list, popup_area);
-}
-
-fn input_height(app: &App) -> u16 {
-    let line_count = input_line_count(&app.input) as u16;
-    (line_count + 2).clamp(3, 8)
-}
-
-fn cursor_line_col(input: &str, cursor_pos: usize) -> (usize, usize) {
-    let cursor_pos = cursor_pos.min(input.len());
-    let before = &input[..cursor_pos];
-    let line = before.bytes().filter(|byte| *byte == b'\n').count();
-    let col = before
-        .rsplit_once('\n')
-        .map(|(_, tail)| UnicodeWidthStr::width(tail))
-        .unwrap_or_else(|| UnicodeWidthStr::width(before));
-    (line, col)
-}
-
-fn input_line_count(input: &str) -> usize {
-    input.bytes().filter(|byte| *byte == b'\n').count() + 1
 }
 
 /// Render a session id as a short but still-attachable prefix. Unlike
@@ -1766,22 +1887,17 @@ mod tests {
     fn chat_first_frame_opens_on_transcript_composer_and_status() {
         let frame = render_chat_frame_plain_for_test(80, 20);
 
-        assert!(frame.contains("coven codex"));
-        assert!(frame.contains("Ready. Type a task or /help."));
-        // Default hint advertises slash menu + history + help keys so a
-        // first-time user can discover the surface without typing /help.
-        assert!(frame.contains("commands"));
-        assert!(frame.contains("history"));
-        assert!(frame.contains("Ctrl+K"));
-        assert!(!frame.contains("Commands"));
-        assert!(!frame.contains("/start"));
-        assert!(!frame.contains("Session browser"));
-    }
-
-    #[test]
-    fn status_bar_advertises_current_streaming_mode() {
-        let frame = render_chat_frame_plain_for_test(80, 20);
-        assert!(frame.contains("stream: live"));
+        assert!(frame.contains("codex"));
+        assert!(frame.contains("Type a message"));
+        assert!(
+            !frame.contains("Tab Agent"),
+            "a single agent needs no picker"
+        );
+        assert!(frame.contains("F2 GitHub"));
+        assert!(frame.contains("F3 Sessions"));
+        assert!(!frame.contains("session:"));
+        assert!(!frame.contains("Ctrl+K"));
+        assert!(!frame.contains("stream:"));
     }
 
     fn responding_app(elapsed_ms: u64) -> App {
@@ -1829,7 +1945,7 @@ mod tests {
         let track =
             theme::ratatui_color_with_mode(theme::BORDER_SUBTLE, theme::TerminalMode::TrueColor);
         let band: Vec<_> = (0..64u16)
-            .filter(|x| buf[(*x, 0)].symbol() == "\u{2588}" && buf[(*x, 0)].fg != track)
+            .filter(|x| buf[(*x, 0)].symbol() == "─" && buf[(*x, 0)].fg != track)
             .collect();
         assert!(!band.is_empty(), "a lit band is painted");
         assert!(
@@ -2894,17 +3010,15 @@ mod tests {
     }
 
     #[test]
-    fn cursor_position_counts_trailing_newline_as_next_line() {
-        assert_eq!(cursor_line_col("first\n", "first\n".len()), (1, 0));
+    fn composer_tracks_long_lines_newlines_and_wide_characters() {
+        let input = "abc雨d\nx\n";
+        let view = Composer::new(input, input.len(), 4);
+        assert_eq!(view.rows, ["abc", "雨d", "x", ""]);
+        assert_eq!(view.caret, (3, 0));
+        assert_eq!(Composer::new(input, 3, 4).caret, (1, 0));
+        assert_eq!(Composer::new("雨d", 3, 4).caret, (0, 2));
     }
 
-    #[test]
-    fn input_line_count_includes_trailing_empty_line() {
-        assert_eq!(input_line_count("first\nsecond\n"), 3);
-        assert_eq!(input_line_count(""), 1);
-    }
-
-    /// Flatten rendered lines to plain strings for content assertions.
     fn flatten_lines(lines: &[Line<'_>]) -> Vec<String> {
         lines
             .iter()

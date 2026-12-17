@@ -156,7 +156,7 @@ pub(super) fn run_event_loop(
                     }
 
                     match key.code {
-                        KeyCode::F(2) => app.browser.open = true,
+                        KeyCode::F(2) => app.browser.browse_projects(),
                         KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             app.workspace.toggle()
@@ -170,6 +170,8 @@ pub(super) fn run_event_loop(
                         KeyCode::Tab => {
                             if app.slash_popup_is_open() {
                                 app.apply_slash_suggestion();
+                            } else if app.input.is_empty() {
+                                app.pick_agent();
                             } else {
                                 app.insert_char('\t');
                             }
@@ -276,7 +278,7 @@ pub(super) fn run_event_loop(
                         // With nothing left to cancel locally, Esc interrupts
                         // the running daemon session — same effect as `/kill`
                         // with the active session id.
-                        KeyCode::Esc => {
+                        KeyCode::Esc if app.is_responding || !app.can_pick_agent() => {
                             app.interrupt_active_session();
                         }
                         _ => {}
@@ -295,8 +297,27 @@ pub(super) fn run_event_loop(
                     }
                 }
                 Event::Mouse(mouse) => {
-                    use crossterm::event::MouseEventKind;
+                    use super::render::ChatAction;
+                    use crossterm::event::{MouseButton, MouseEventKind};
                     match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            let Some(&(_, action)) = app
+                                .chat_hits
+                                .iter()
+                                .find(|(r, _)| r.contains((mouse.column, mouse.row).into()))
+                            else {
+                                continue;
+                            };
+                            match action {
+                                ChatAction::Agents => app.pick_agent(),
+                                ChatAction::Choose(i) => app.switch_agent_by_index(i),
+                                ChatAction::Browse => app.browser.browse_projects(),
+                                ChatAction::Review => app.review_session(),
+                                ChatAction::Stop => {
+                                    app.interrupt_active_session();
+                                }
+                            }
+                        }
                         MouseEventKind::ScrollUp => {
                             app.scroll_offset = app.scroll_offset.saturating_sub(3);
                         }

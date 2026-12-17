@@ -2366,6 +2366,7 @@ pub fn build_session_launch(
     cwd: &str,
 ) -> Result<SessionLaunch, String> {
     Ok(SessionLaunch {
+        stream_text: false,
         id: fresh_id("session"),
         project_root: cwd.to_string(),
         cwd: cwd.to_string(),

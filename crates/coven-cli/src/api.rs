@@ -615,6 +615,8 @@ pub struct SessionPageResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLaunch {
+    /// Request incremental assistant text in addition to complete Claude messages.
+    pub stream_text: bool,
     pub id: String,
     pub project_root: String,
     pub cwd: String,
@@ -4675,7 +4677,19 @@ fn session_launch_from_payload(payload: &Value) -> Result<SessionLaunch> {
         .filter(|id| !id.is_empty())
         .map(ToOwned::to_owned);
 
+    let stream_text = match payload.get("streamText") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => {
+            anyhow::ensure!(
+                harness == "claude" && launch_mode == HarnessLaunchMode::Stream,
+                "streamText requires a Claude stream session"
+            );
+            true
+        }
+        _ => anyhow::bail!("streamText must be a boolean"),
+    };
     Ok(SessionLaunch {
+        stream_text,
         id: Uuid::new_v4().to_string(),
         project_root: paths.project_root.to_string_lossy().into_owned(),
         cwd: paths.cwd.to_string_lossy().into_owned(),
@@ -16980,6 +16994,23 @@ fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn chat_stream_text_requires_an_explicit_claude_stream() {
+        let project = tempfile::tempdir().unwrap();
+        let mut body = json!({"projectRoot":project.path(),"harness":"claude","prompt":"hello","launchMode":"stream"});
+        assert!(!session_launch_from_payload(&body).unwrap().stream_text);
+        body["streamText"] = json!(true);
+        assert!(session_launch_from_payload(&body).unwrap().stream_text);
+        body["launchMode"] = json!("nonInteractive");
+        assert!(session_launch_from_payload(&body).is_err());
+        body["launchMode"] = json!("stream");
+        body["harness"] = json!("codex");
+        assert!(session_launch_from_payload(&body).is_err());
+        body["harness"] = json!("claude");
+        body["streamText"] = json!("yes");
+        assert!(session_launch_from_payload(&body).is_err());
+    }
+
     mod power_loss_cases {
         use super::*;
         include!("api_power_loss_tests.rs");
@@ -17151,6 +17182,7 @@ pub(crate) mod tests {
                 &extension,
             );
         let launch = SessionLaunch {
+            stream_text: false,
             id: "session-authority-refusal".to_string(),
             project_root: "/work/project".to_string(),
             cwd: "/work/project".to_string(),

@@ -291,7 +291,7 @@ impl Browser {
             line(
                 f,
                 row(pane, pane.height - 2),
-                "  Enter to explore here   ·   W for the full GitHub page",
+                "  ↑↓ Choose a project   Enter Open",
                 ink(DIM),
             );
         }

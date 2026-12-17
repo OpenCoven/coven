@@ -1,4 +1,24 @@
 #[test]
+fn idle_stream_keeps_work_explicit_and_separate() {
+    let (mut app, client) = app_with_client(RecordingChatClient::default());
+    let chat = app.run_harness_prompt("claude","first").unwrap();
+    app.push_event_message(&output_event(1,&chat.id,"{\"type\":\"result\",\"subtype\":\"success\"}\n"));
+    app.insert_str("/work review the folder");
+    app.handle_input();
+    assert!(app.work_pending());
+    assert_eq!(client.launched.borrow().len(),1);
+    app.insert_str("work");
+    app.handle_input();
+    assert!(!app.work_pending());
+    assert!(!app.browser.open);
+    let launches=client.launched.borrow();
+    assert_eq!(launches.len(),2);
+    assert_eq!(launches[1].harness,"codex");
+    assert_eq!(launches[1].work_root,std::env::current_dir().ok());
+    assert_eq!(app.harness_stream_session_ids.get("claude"),Some(&chat.id));
+}
+
+#[test]
 fn work_requires_a_separate_exact_grant_and_never_changes_ordinary_launches() {
     let (mut app, client) = app_with_client(RecordingChatClient::default());
     app.insert_str("/work review the folder");

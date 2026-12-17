@@ -713,6 +713,7 @@ pub(crate) fn launch(
     }
 
     let launch = SessionLaunch {
+        stream_text: false,
         id: uuid::Uuid::new_v4().to_string(),
         project_root: project_root.clone(),
         cwd: paths.cwd.to_string_lossy().into_owned(),

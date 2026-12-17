@@ -505,6 +505,10 @@ impl ChatClient for DaemonChatClient {
             "prompt": request.prompt,
             "title": request.title,
         });
+        if request.harness == "claude" && request.launch_mode == harness::HarnessLaunchMode::Stream
+        {
+            body["streamText"] = json!(true);
+        }
         if let Some(hint) = request.conversation.as_ref() {
             let (mode, id) = match hint {
                 harness::ConversationHint::Init { id } => ("init", id),

@@ -3,18 +3,13 @@
 use super::*;
 
 const ROUTES: &[(char, &str)] = &[
-    ('7', "Browse sessions"),
-    ('1', "Session overview"),
-    ('2', "Review changes"),
-    ('3', "Session activity"),
-    ('4', "Evidence"),
-    ('l', "Project pages"),
-    ('0', "GitHub projects"),
-    ('5', "Current page"),
-    ('g', "Compose a local page"),
+    ('7', "Sessions"),
+    ('1', "Session review"),
+    ('0', "GitHub"),
+    ('l', "Saved pages"),
+    ('g', "Generate a page"),
     ('6', "Documentation"),
-    ('9', "Toggle sample"),
-    ('8', "Keyboard shortcuts"),
+    ('8', "Quick guide"),
 ];
 
 impl Browser {
@@ -52,7 +47,7 @@ impl Browser {
     pub(super) fn palette_view(&mut self, f: &mut Frame, area: Rect, i: usize) {
         let pane = area.inner(Margin::new(
             area.width.saturating_sub(58) / 2,
-            area.height.saturating_sub(19) / 2,
+            area.height.saturating_sub(13) / 2,
         ));
         fill(f, pane, SURFACE_STRONG);
         let block = Block::bordered().border_style(ink(BORDER_DIM));

@@ -255,7 +255,11 @@ impl Browser {
                 } else {
                     prefix(item.kind, flag(index))
                 };
-                let label = format!("{mark} {icon}  {}", item.label);
+                let label = if self.live_tab() && !alert && !report {
+                    format!("{mark}  {}", item.label)
+                } else {
+                    format!("{mark} {icon}  {}", item.label)
+                };
                 line(
                     f,
                     r,

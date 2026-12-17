@@ -52,6 +52,8 @@ pub(super) fn hunk_line(line: &str) -> Option<usize> {
 pub(super) struct Reports {
     pub files: Vec<Edit>,
     pub commands: super::runs::Journal,
+    // A display excerpt and the event completing it, never a verified target.
+    pub reported_reply: Option<(String, String)>,
     pub partial: bool,
     awaiting_patch: bool,
     pending: String,
@@ -76,6 +78,9 @@ pub(super) fn relative(s: &str) -> bool {
 
 impl Reports {
     pub fn observe(&mut self, harness: &str, root: &str, e: &EventRecord, data: &str) {
+        if e.kind == "input" {
+            self.reported_reply = None;
+        }
         if e.kind != "output" {
             self.commands.reset();
             self.calls.clear();
@@ -312,6 +317,16 @@ impl Reports {
             };
             self.commands.claude(root, e, &v);
             if v["type"] == "result" {
+                if v["parent_tool_use_id"].is_null() {
+                    self.reported_reply = v["result"]
+                        .as_str()
+                        .filter(|t| {
+                            !t.trim().is_empty()
+                                && v["subtype"] == "success"
+                                && v["is_error"] == false
+                        })
+                        .map(|t| (e.id.clone(), super::session::text(t, 4000)));
+                }
                 self.calls.clear();
                 continue;
             }

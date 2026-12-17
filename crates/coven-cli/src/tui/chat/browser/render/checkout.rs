@@ -2,7 +2,7 @@ use super::*;
 use crate::tui::chat::highlight::{highlight_line, tokenizer_for, TokenizerState};
 
 impl Browser {
-    pub(super) fn local_source(&mut self, f: &mut Frame, area: Rect) {
+    pub(super) fn local_source(&mut self, f: &mut Frame, area: Rect, can_ask: bool) {
         let Some(source) = self.checkout.source.as_ref() else {
             return;
         };
@@ -75,22 +75,10 @@ impl Browser {
         self.buttons(
             f,
             actions,
-            if source.targets.is_empty() {
-                &[
-                    ('s', "S Back"),
-                    ('f', "F Draft"),
-                    ('k', "K Up"),
-                    ('j', "J Down"),
-                ]
+            if can_ask {
+                &[('s', "S Back"), ('f', "F Ask about this line")]
             } else {
-                &[
-                    ('s', "S Diff"),
-                    ('f', "F Draft"),
-                    ('[', "[ Prev"),
-                    (']', "] Next"),
-                    ('k', "K Up"),
-                    ('j', "J Down"),
-                ]
+                &[('s', "S Back")]
             },
             None,
         );

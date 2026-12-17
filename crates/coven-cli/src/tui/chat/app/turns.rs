@@ -23,10 +23,7 @@ impl App {
             );
             return;
         }
-        if self.is_responding
-            || self.active_session_id.is_some()
-            || self.has_pending_cast_confirmation()
-        {
+        if !self.can_pick_agent() {
             self.push_system_message(
                 "Finish the current turn or confirmation before starting work.",
             );
@@ -106,9 +103,7 @@ impl App {
             self.work_notice();
             return;
         }
-        if self.is_responding
-            || self.active_session_id.is_some()
-            || self.pending_cast_confirmation.is_some()
+        if !self.can_pick_agent()
             || self.harness_conversation_ids.get("codex") != work.conversation.as_ref()
             || std::env::current_dir().ok().as_ref() != Some(&work.root)
         {
@@ -123,7 +118,6 @@ impl App {
         {
             if let Some(launch) = self.run_turn("codex", &prompt, Some(&work.root)) {
                 self.browser.approved_work(launch);
-                self.review_session();
             }
         }
     }
@@ -147,7 +141,7 @@ impl App {
         });
     }
 
-    fn current_origin(&self, s: &store::SessionRecord) -> bool {
+    pub(in crate::tui::chat) fn current_origin(&self, s: &store::SessionRecord) -> bool {
         !self.is_responding
             && self.follow_up.is_none()
             && !self.has_pending_cast_confirmation()
