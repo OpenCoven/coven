@@ -209,6 +209,45 @@ fn doctor_json_is_stable_redacted_and_stdout_pure() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_counts_command_and_directory_symlinks_once() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let home = root.join("coven-home");
+    let bin = root.join("bin");
+    let linked = root.join("linked");
+    let shim = root.join("shim");
+    fs::create_dir(root.join("user-home"))?;
+    fs::create_dir(&bin)?;
+    fs::create_dir(&shim)?;
+    symlink(coven_bin(), bin.join("coven"))?;
+    symlink(&bin, &linked)?;
+    symlink(bin.join("coven"), shim.join("coven"))?;
+    let path = std::env::join_paths([&linked, &shim, &bin])?;
+
+    let prose = isolated_doctor_command(root, root, &home, &["doctor"])
+        .env("PATH", &path)
+        .output()?;
+    let text = std::str::from_utf8(&prose.stdout)?;
+    assert!(
+        text.contains(&format!("Install: {}", linked.join("coven").display())),
+        "{text}"
+    );
+    assert!(!text.contains("remove:"), "{text}");
+
+    let json = isolated_doctor_command(root, root, &home, &["doctor", "--json"])
+        .env("PATH", &path)
+        .output()?;
+    let report = assert_single_json_document(&json)?;
+    let check = &report["checks"][0];
+    assert_eq!(check["id"], "install:conflicts");
+    assert_eq!(check["status"], "pass");
+    Ok(())
+}
+
 #[test]
 fn doctor_json_rejects_trailing_arguments_without_stdout() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
