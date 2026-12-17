@@ -2022,6 +2022,35 @@ fn pc_top_and_disk_emit_machine_readable_json() -> anyhow::Result<()> {
 }
 
 #[test]
+fn unusable_coven_home_explains_recovery_without_switching_profiles() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("profile");
+    fs::write(&file, "keep me")?;
+    for args in [
+        &["doctor"][..],
+        &["doctor", "--json"],
+        &["sessions", "--json"],
+    ] {
+        let output = Command::new(coven_bin())
+            .args(args)
+            .env("COVEN_HOME", &file)
+            .env("HOME", root.path())
+            .env("USERPROFILE", root.path())
+            .output_serialized()?;
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("failed to create Coven home"), "{error}");
+        assert!(error.contains("COVEN_HOME"), "{error}");
+        assert!(error.contains("separate profile"), "{error}");
+        assert!(error.contains("coven doctor"), "{error}");
+        assert_eq!(fs::read_to_string(&file)?, "keep me");
+        assert!(!root.path().join(".coven").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn doctor_json_reports_blocking_failure_when_no_harness_is_available() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");
