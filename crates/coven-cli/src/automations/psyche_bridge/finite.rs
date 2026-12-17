@@ -4,8 +4,10 @@
 use super::*;
 use schema::Adjunct;
 
+mod registration;
 #[cfg(test)]
 mod tests;
+pub(crate) use registration::Registration;
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS automation_psyche_finite_v1 (
@@ -25,6 +27,8 @@ CREATE TRIGGER immutable_finite BEFORE UPDATE ON automation_psyche_finite_v1
 #[derive(serde::Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Terms {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<Registration>,
     pub root: String,
     pub revision: i64,
     pub previous: Option<String>,
@@ -42,6 +46,14 @@ pub(crate) struct Terms {
     pub expiry_ms: i64,
     pub checks: u32,
     pub repairs: u32,
+}
+
+impl Terms {
+    fn reference(&self) -> &str {
+        self.registration
+            .as_ref()
+            .map_or(&self.pin, |r| &r.reference)
+    }
 }
 
 fn valid(s: &str) -> bool {
@@ -72,6 +84,9 @@ pub(crate) fn install(tx: &Transaction<'_>, t: &Terms) -> Result<()> {
             && t.revision > 0,
         "invalid terms"
     );
+    if let Some(registration) = &t.registration {
+        registration.verify(tx, t, None)?;
+    }
     schema::ensure_adjunct(tx, Adjunct::Finite)?;
     let prior = prior(tx, &t.root)?;
     ensure!(
@@ -83,8 +98,14 @@ pub(crate) fn install(tx: &Transaction<'_>, t: &Terms) -> Result<()> {
         "agreement predecessor differs"
     );
     tx.execute(
-        "INSERT INTO automation_psyche_finite_v1 VALUES(?1,?2,?3,'terms',?3,?4)",
-        params![t.root, t.revision, t.pin, serde_json::to_string(t)?],
+        "INSERT INTO automation_psyche_finite_v1 VALUES(?1,?2,?3,'terms',?4,?5)",
+        params![
+            t.root,
+            t.revision,
+            t.pin,
+            t.reference(),
+            serde_json::to_string(t)?
+        ],
     )?;
     Ok(())
 }
@@ -94,9 +115,9 @@ fn current(conn: &Connection, pin: &str) -> Result<Terms> {
         !conn.is_autocommit() && schema::has(conn, Adjunct::Finite)?,
         "missing agreement"
     );
-    let (root,revision,body,revoked):(String,i64,String,bool)=conn.query_row(
-        "SELECT root,revision,body,EXISTS(SELECT 1 FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='revoked')
-         FROM automation_psyche_finite_v1 WHERE pin=?1 AND operation=?1 AND kind='terms'",[pin],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (root,revision,body,operation,revoked):(String,i64,String,String,bool)=conn.query_row(
+        "SELECT root,revision,body,operation,EXISTS(SELECT 1 FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='revoked')
+         FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='terms'",[pin],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let terms: Terms = serde_json::from_str(&body)?;
     let now = UtcTime::now().timestamp_millis();
     ensure!(
@@ -104,6 +125,7 @@ fn current(conn: &Connection, pin: &str) -> Result<Terms> {
             && terms.root == root
             && terms.revision == revision
             && terms.pin == pin
+            && terms.reference() == operation
             && prior(conn, &root)? == Some((revision, pin.to_owned()))
             && (terms.start_ms..terms.expiry_ms).contains(&now),
         "inactive agreement"
@@ -156,9 +178,8 @@ fn check(t: &Terms, packet: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn reserve_check(conn: &Connection, pin: &str, packet: &Value) -> Result<()> {
-    let t = current(conn, pin)?;
-    check(&t, packet)?;
+pub(super) fn reserve_check(conn: &Connection, reference: &str, packet: &Value) -> Result<()> {
+    let t = registration::resolve(conn, reference, packet)?;
     charge(
         conn,
         &t,
@@ -187,9 +208,9 @@ pub(super) fn entry(conn: &Connection, packet: &Value) -> Result<()> {
         "changed checker definition"
     );
     let def: RoutineDefinition = serde_json::from_str(&raw)?;
-    if let Some(pin) = def.authority.and_then(|a| a.psyche_finite_outcome) {
-        let t = current(conn, &pin)?;
-        check(&t, packet)?;
+    if let Some(reference) = def.authority.and_then(|a| a.psyche_finite_outcome) {
+        let t = registration::resolve(conn, &reference, packet)?;
+        let pin = &t.pin;
         let found:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='check' AND operation=?2 AND body=?3)",
             params![pin,packet["invocation"]["invocationKey"].as_str(),digest(packet)?],|r|r.get(0))?;
         ensure!(found, "missing check reservation");
@@ -222,7 +243,7 @@ pub(crate) fn reserve_repair(
     let (def, hash) = definition_at_revision(tx, &t.automation, revision)?;
     let auth = def.authority.as_ref().context("missing authority")?;
     ensure!(
-        hash == t.definition && auth.psyche_finite_outcome.as_deref() == Some(pin),
+        hash == t.definition && auth.psyche_finite_outcome.as_deref() == Some(t.reference()),
         "changed agreement"
     );
     let live = crate::familiar_ledger::live_head(
