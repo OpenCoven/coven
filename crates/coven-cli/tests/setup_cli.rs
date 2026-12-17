@@ -270,6 +270,35 @@ fn setup_cli_refuses_non_tty_without_waiting_or_launching() -> Result<()> {
 }
 
 #[test]
+fn redirected_setup_preserves_status_and_explains_how_to_resume() -> Result<()> {
+    let temp = test_tempdir()?;
+    for selector in ["codex", "claude", "copilot", "all"] {
+        for mode in [None, Some("--verify"), Some("--verify-only")] {
+            let output = Command::new(coven_bin())
+                .args(["setup", selector])
+                .args(mode)
+                .env("COVEN_HOME", temp.path().join("home"))
+                .output_serialized()?;
+            assert_eq!(output.status.code(), Some(1));
+            let stdout = String::from_utf8(output.stdout)?;
+            let expected = match selector {
+                "codex" => "Codex: non_tty",
+                "claude" => "Claude Code: non_tty",
+                "copilot" => "GitHub Copilot CLI: non_tty",
+                _ => "Codex: non_tty\nClaude Code: non_tty\nGitHub Copilot CLI: non_tty",
+            };
+            assert_eq!(stdout.trim(), expected);
+            let hint = String::from_utf8(output.stderr)?;
+            assert_eq!(hint.matches("interactive terminal").count(), 1, "{hint}");
+            assert!(hint.contains("No provider ran"), "{hint}");
+            assert!(hint.contains("coven doctor"), "{hint}");
+            assert!(!hint.contains("--verify"), "{hint}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unregistered_provider_is_rejected_before_runtime_actions() -> Result<()> {
     let providers = [codex::descriptor()];
     let discovery = FakeDiscovery::all_present(&providers, "1.2.3");
@@ -2319,6 +2348,13 @@ fn human_summary_never_echoes_paths_launch_errors_or_terminal_bytes() -> Result<
     render_human(&summary, &mut rendered)?;
     let rendered = String::from_utf8(rendered)?;
     assert_eq!(rendered, "Codex: provider_failed\n");
+    let mut guidance = Vec::new();
+    setup::render_recovery(&summary, &mut guidance)?;
+    let guidance = String::from_utf8(guidance)?;
+    assert!(guidance.contains("coven doctor"));
+    assert!(!guidance.contains("token"));
+    assert!(!guidance.contains('\x1b'));
+    assert!(!guidance.contains(&private_path.to_string_lossy().into_owned()));
     let debug = format!("{summary:?}");
     assert!(!debug.contains("oauth-token"), "{debug}");
     assert!(
@@ -2367,6 +2403,21 @@ fn run_provider_matrix_case(
     };
 
     let summary = run_setup(&setup_options, &providers, &mut runtime)?;
+
+    let mut guidance = Vec::new();
+    setup::render_recovery(&summary, &mut guidance)?;
+    let hint = String::from_utf8(guidance)?;
+    match summary.results[0].outcome {
+        Outcome::Completed | Outcome::NotInstalled => assert!(hint.is_empty()),
+        Outcome::NonTty => assert!(hint.contains("interactive terminal")),
+        Outcome::TimedOut => assert!(hint.contains("timed out")),
+        Outcome::VerificationFailed => assert!(hint.contains("may incur charges")),
+        Outcome::Cancelled | Outcome::Declined | Outcome::ProviderFailed => {
+            assert!(hint.contains(&format!("coven setup {}", provider.as_str())));
+        }
+    }
+    assert!(!hint.contains("--verify"));
+    assert!(!hint.contains("fake-"));
 
     Ok((summary.results[0].outcome, launcher.launches.len()))
 }

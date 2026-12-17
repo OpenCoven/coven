@@ -419,6 +419,46 @@ pub fn render_human(summary: &SetupSummary, output: &mut dyn Write) -> io::Resul
     Ok(())
 }
 
+/// Explain incomplete setup on stderr without changing stdout or the report.
+/// Do not replay a provider command or infer whether login already succeeded.
+pub fn render_recovery(summary: &SetupSummary, output: &mut dyn Write) -> io::Result<()> {
+    for result in &summary.results {
+        let name = result.provider.label();
+        let selector = result.provider.as_str();
+        match result.outcome {
+            Outcome::Completed | Outcome::NotInstalled => continue,
+            Outcome::NonTty => {
+                // Terminal admission precedes all provider discovery.
+                writeln!(
+                    output,
+                    "Setup needs an interactive terminal. No provider ran."
+                )?;
+                writeln!(
+                    output,
+                    "Retry the same command without redirecting stdin, stdout or stderr."
+                )?;
+                return writeln!(
+                    output,
+                    "To check local readiness without signing in, run `coven doctor`."
+                );
+            }
+            Outcome::Declined | Outcome::Cancelled => {
+                writeln!(output, "{name}: Run `coven doctor` to check readiness. If you need to sign in, run `coven setup {selector}` when ready.")?;
+            }
+            Outcome::ProviderFailed => {
+                writeln!(output, "{name}: Run `coven doctor` to check the installation. Check sign-in with the provider before retrying `coven setup {selector}`.")?;
+            }
+            Outcome::TimedOut => {
+                writeln!(output, "{name}: Setup timed out. Run `coven doctor` and check sign-in with the provider before retrying.")?;
+            }
+            Outcome::VerificationFailed => {
+                writeln!(output, "{name}: Check `coven doctor` and the provider's network availability. Verification is optional and may incur charges.")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_provider(
     options: &SetupOptions,
     provider: &ProviderDescriptor,
