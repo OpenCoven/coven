@@ -3017,9 +3017,10 @@ mod tests {
         let _gateway = start_mobile_gateway_with_config(temp.path(), &config).unwrap();
         let state = active_gateway().unwrap();
         let now = UtcTime::now();
+        let pairing_nonce_seed: [u8; 32] = rand::random();
         let invitation = state
             .pairing
-            .begin_pairing([11; 32], now + PAIRING_LIFETIME)
+            .begin_pairing(pairing_nonce_seed, now + PAIRING_LIFETIME)
             .unwrap();
         let enrolled = state
             .pairing
