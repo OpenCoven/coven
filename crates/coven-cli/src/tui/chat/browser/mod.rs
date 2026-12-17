@@ -201,6 +201,14 @@ fn remember<T>(stack: &mut Vec<T>, entry: T) {
     stack.push(entry)
 }
 impl Browser {
+    pub(super) fn browse_projects(&mut self) {
+        self.open = true;
+        self.notice.clear();
+        if self.tab() != Tab::GitHub {
+            self.go(Tab::GitHub);
+        }
+    }
+
     pub(super) fn message(&mut self, s: &str) {
         self.notice = s.into();
     }

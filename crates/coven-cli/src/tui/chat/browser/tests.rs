@@ -3,7 +3,7 @@ use ratatui::{backend::TestBackend, Terminal};
 
 fn draw(b: &mut Browser, w: u16, h: u16) -> String {
     let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-    t.draw(|f| b.render(f, false)).unwrap();
+    t.draw(|f| b.render(f, false, false)).unwrap();
     t.backend()
         .buffer()
         .content
@@ -87,7 +87,10 @@ fn all_pages_survive_resize_and_empty_lists() {
         ] {
             let text = draw(&mut b, w, h);
             if w >= 32 {
-                assert!(text.contains("coven://"))
+                assert!(
+                    text.contains("F2 Chat") && text.contains(". Menu"),
+                    "{text}"
+                )
             }
             if tab == Tab::Overview && w >= 80 {
                 assert!(text.contains("SAMPLE"));
@@ -138,7 +141,7 @@ fn mouse_tab_and_keyboard_selection_agree() {
     let (rect, _) = b
         .hits
         .iter()
-        .find(|(_, hit)| matches!(hit, Hit::Key(K::Char('2'))))
+        .find(|(_, hit)| matches!(hit, Hit::Key(K::Char('.'))))
         .unwrap();
     b.event(Event::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
@@ -146,6 +149,11 @@ fn mouse_tab_and_keyboard_selection_agree() {
         row: rect.y,
         modifiers: crossterm::event::KeyModifiers::NONE,
     }));
+    assert_eq!(b.palette, Some(0));
+    b.key(K::Down);
+    b.key(K::Enter);
+    assert_eq!(b.tab(), Tab::Overview);
+    b.key(K::Tab);
     assert_eq!(b.tab(), Tab::Changes);
     b.key(K::BackTab);
     assert_eq!(b.tab(), Tab::Overview);
@@ -156,14 +164,19 @@ fn browser_paints_the_canvas_and_chrome_using_theme_tokens() {
     use crate::theme::{ratatui_color, PRIMARY, SURFACE, SURFACE_STRONG};
     let mut b = Browser::default();
     let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
-    terminal.draw(|frame| b.render(frame, false)).unwrap();
+    terminal
+        .draw(|frame| b.render(frame, false, false))
+        .unwrap();
     let buffer = terminal.backend().buffer();
     assert_eq!(buffer[(119, 12)].bg, ratatui_color(SURFACE));
     assert_eq!(buffer[(119, 0)].bg, ratatui_color(SURFACE_STRONG));
-    assert_eq!(buffer[(11, 0)].bg, ratatui_color(PRIMARY));
-    assert!(buffer[(11, 0)]
+    assert_eq!(buffer[(1, 0)].fg, ratatui_color(PRIMARY));
+    assert!(buffer[(59, 0)]
         .modifier
-        .contains(ratatui::style::Modifier::UNDERLINED));
+        .contains(ratatui::style::Modifier::BOLD));
+    let frame = draw(&mut b, 120, 35);
+    assert!(!frame.contains("1 Overview") && !frame.contains("7 Sessions"));
+    assert!(frame.contains("O Open repo") && frame.contains("F2 Chat"));
 }
 
 #[test]
@@ -237,11 +250,11 @@ fn live_github_navigation_and_review() {
     b.key(K::Esc);
     assert!(b.review.is_none() && !b.busy());
     let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
-    term.draw(|f| b.render(f, false)).unwrap();
+    term.draw(|f| b.render(f, false, false)).unwrap();
     let start = Instant::now();
     for i in 0..200 {
         b.key(if i % 80 < 40 { K::Down } else { K::Up });
-        term.draw(|f| b.render(f, false)).unwrap();
+        term.draw(|f| b.render(f, false, false)).unwrap();
     }
     println!(
         "200 local key events + 140x40 frames in {:?}",
@@ -431,7 +444,7 @@ fn measure_review_paint() {
     b.accept(Document::new(page), false, "");
     for (width, height) in [(40, 14), (80, 24), (140, 40), (228, 70)] {
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
-        term.draw(|f| b.render(f, false)).unwrap();
+        term.draw(|f| b.render(f, false, false)).unwrap();
         let mut timings = vec![];
         // Split the slowest frame into dispatch, drawing and backend work.
         // These wall times include scheduling delays. Do not gate CI on them.
@@ -448,7 +461,7 @@ fn measure_review_paint() {
             let dispatch = start.elapsed();
             let mut painted = dispatch;
             term.draw(|f| {
-                b.render(f, false);
+                b.render(f, false, false);
                 painted = start.elapsed();
             })
             .unwrap();

@@ -33,13 +33,23 @@ use app::App;
 use events::run_event_loop;
 
 pub fn run_chat() -> Result<()> {
-    start(None)
+    start_chat(None, false)
 }
 
 pub fn start(browser: Option<Option<coven_workspace::reader::github::Project>>) -> Result<()> {
+    start_chat(browser, true)
+}
+
+fn start_chat(
+    browser: Option<Option<coven_workspace::reader::github::Project>>,
+    native: bool,
+) -> Result<()> {
     let mut terminal = TerminalSession::enter()?;
     let mut app = App::new()?;
     app.browser.open = browser.is_some();
+    if native {
+        app.prefer_live_chat();
+    }
     if let Some(Some(project)) = browser {
         app.browser.open_project(project);
     }

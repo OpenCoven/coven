@@ -505,6 +505,30 @@ impl ChatClient for DaemonChatClient {
             "prompt": request.prompt,
             "title": request.title,
         });
+        if request.harness == "agy" {
+            anyhow::ensure!(
+                request.launch_mode == harness::HarnessLaunchMode::Stream
+                    && request.work_root.is_none()
+                    && request.conversation.is_none()
+                    && request.conversation_id.is_none(),
+                "Antigravity requires a live session without a saved conversation or write grant"
+            );
+            self.ensure_api_contract()?;
+            let client = self.daemon_client()?;
+            anyhow::ensure!(
+                client.health()?.capabilities.session_launch_policy,
+                "Update the daemon to enforce Antigravity chat restrictions."
+            );
+            body["launchPolicy"] = json!({"sandbox":"read-only","approval":"never"});
+            body["streamText"] = json!(true);
+            return client
+                .post_json(WriteEndpoint::Sessions, &body)
+                .map_err(|e| self.mutation_error(e));
+        }
+        if request.harness == "claude" && request.launch_mode == harness::HarnessLaunchMode::Stream
+        {
+            body["streamText"] = json!(true);
+        }
         if let Some(hint) = request.conversation.as_ref() {
             let (mode, id) = match hint {
                 harness::ConversationHint::Init { id } => ("init", id),

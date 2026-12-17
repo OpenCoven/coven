@@ -3953,6 +3953,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn agy_chat_applies_the_enforced_read_only_recipe_to_streams() -> anyhow::Result<()> {
+        let (_temp_dir, specs) = installed_agy_specs()?;
+        let policy = LaunchPolicy::EnforcedPermission(Permission::ReadOnly);
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "agy",
+            "never an argv",
+            HarnessLaunchMode::Stream,
+            None,
+            None,
+            HarnessLaunchOptions {
+                launch_policy: Some(&policy),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            args,
+            [
+                AGY_READ_ONLY_SETTINGS_ARG,
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json"
+            ]
+        );
+        Ok(())
+    }
+
     /// A stream session takes its prompts on stdin, so the launch carries no
     /// prompt argument: `agy` drops a `--print` prompt in that mode.
     #[test]

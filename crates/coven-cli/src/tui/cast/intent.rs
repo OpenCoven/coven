@@ -9,12 +9,13 @@ use anyhow::{anyhow, Result};
 
 pub(crate) use crate::observe::ObserveView;
 
-/// A first-party Coven harness Cast knows how to route to without asking.
+/// A typed Cast destination. Experimental routes must be explicitly enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CastHarness {
     Codex,
     Claude,
     Copilot,
+    Antigravity,
 }
 
 impl CastHarness {
@@ -23,6 +24,7 @@ impl CastHarness {
             CastHarness::Codex => "codex",
             CastHarness::Claude => "claude",
             CastHarness::Copilot => "copilot",
+            CastHarness::Antigravity => "agy",
         }
     }
 
@@ -31,6 +33,16 @@ impl CastHarness {
             CastHarness::Codex => "Codex",
             CastHarness::Claude => "Claude Code",
             CastHarness::Copilot => "GitHub Copilot CLI",
+            CastHarness::Antigravity => "Antigravity",
+        }
+    }
+
+    // Only the chat transport requests the restricted Antigravity policy.
+    pub(crate) fn from_chat_token(token: &str) -> Option<Self> {
+        if token.eq_ignore_ascii_case("agy") {
+            Some(Self::Antigravity)
+        } else {
+            Self::from_token(token)
         }
     }
 
@@ -101,6 +113,21 @@ pub(crate) enum CastIntent {
         view: ObserveView,
     },
     Quit,
+}
+
+/// Native chat can request the experimental adapter with a restricted policy.
+pub(crate) fn parse_chat_spell(raw: &str) -> Result<CastIntent> {
+    let (command, rest) = split_first_token(raw.trim());
+    if command == "/run" {
+        let (agent, task) = split_first_token(rest.trim());
+        if agent.eq_ignore_ascii_case("agy") {
+            return parse_harness_slash(CastHarness::Antigravity, task);
+        }
+    }
+    if command == "/agy" {
+        return parse_harness_slash(CastHarness::Antigravity, rest);
+    }
+    parse_spell(raw)
 }
 
 /// Parse a raw user spell into a typed `CastIntent`. Empty input is treated

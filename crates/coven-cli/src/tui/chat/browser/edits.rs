@@ -52,6 +52,9 @@ pub(super) fn hunk_line(line: &str) -> Option<usize> {
 pub(super) struct Reports {
     pub files: Vec<Edit>,
     pub commands: super::runs::Journal,
+    // A display excerpt and the event completing it, never a verified target.
+    pub reported_reply: Option<(String, String)>,
+    pub last_denial: Option<(String, &'static str)>,
     pub partial: bool,
     awaiting_patch: bool,
     pending: String,
@@ -76,6 +79,10 @@ pub(super) fn relative(s: &str) -> bool {
 
 impl Reports {
     pub fn observe(&mut self, harness: &str, root: &str, e: &EventRecord, data: &str) {
+        if e.kind == "input" {
+            self.reported_reply = None;
+            self.last_denial = None;
+        }
         if e.kind != "output" {
             self.commands.reset();
             self.calls.clear();
@@ -86,8 +93,8 @@ impl Reports {
             }
             return;
         }
-        if harness == "claude" {
-            self.claude(root, e, data);
+        if matches!(harness, "claude" | "agy") {
+            self.stream_frames(root, e, data, harness == "claude");
             return;
         }
         if harness == "copilot" {
@@ -288,7 +295,7 @@ struct Call {
 }
 
 impl Reports {
-    fn claude(&mut self, root: &str, e: &EventRecord, data: &str) {
+    fn stream_frames(&mut self, root: &str, e: &EventRecord, data: &str, claude_tools: bool) {
         // Stream JSON is newline delimited, independent of daemon chunks.
         for piece in data.split_inclusive('\n') {
             if self.pending.len() + piece.len() > MAX_FRAME {
@@ -310,9 +317,28 @@ impl Reports {
             let Ok(v) = value else {
                 continue;
             };
-            self.commands.claude(root, e, &v);
+            if claude_tools {
+                self.commands.claude(root, e, &v);
+            } else if let Some(notice) = crate::agy_stream::denial_notice(&v) {
+                self.last_denial = Some((e.id.clone(), notice));
+            }
             if v["type"] == "result" {
+                if v["parent_tool_use_id"].is_null() {
+                    self.reported_reply = v["result"]
+                        .as_str()
+                        .filter(|t| {
+                            !t.trim().is_empty()
+                                && v["subtype"] == "success"
+                                && v["is_error"] == false
+                        })
+                        .map(|t| (e.id.clone(), super::session::text(t, 4000)));
+                }
                 self.calls.clear();
+                continue;
+            }
+            // Translated agy results carry text, but its tool reports are
+            // not Claude edit or command receipts.
+            if !claude_tools {
                 continue;
             }
             let Some(parts) = v["message"]["content"].as_array() else {

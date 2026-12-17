@@ -13,7 +13,8 @@ use uuid::Uuid;
 use crate::{
     harness, project, store,
     tui::cast::{
-        self, build_plan, parse_spell,
+        self, build_plan,
+        intent::parse_chat_spell,
         plan::{CastHarnessSource, CastPlan},
         safety::{CastRisk, SafetyDecision},
         CastHarness, CastIntent, SACRIFICE_CONFIRM_WORD,
@@ -211,6 +212,7 @@ pub(super) enum SlashCommandResult {
 pub(super) struct App {
     pub(super) messages: Vec<ChatMessage>,
     pub(super) input: String,
+    pub(super) chat_hits: Vec<(ratatui::layout::Rect, super::render::ChatAction)>,
     pub(super) cursor_pos: usize,
     pub(super) scroll_offset: usize,
     pub(super) last_bottom: usize,
@@ -307,6 +309,10 @@ pub(super) struct App {
     /// `dispatch_stream_json_output` only ever tries to parse complete
     /// newline-terminated lines.
     stream_json_buffers: HashMap<String, String>,
+    // Display only. Never export, attribute, or import a provisional fragment.
+    pub(super) partial_reply: String,
+    // A warm process keeps its own cursor across switches to other agents.
+    stream_cursors: HashMap<String, i64>,
     /// Tool names keyed by `tool_use` block id, so a later `tool_result`
     /// frame can name the tool that failed. Entries are consumed by the
     /// matching result and cleared wholesale on session teardown (#472).
@@ -481,6 +487,7 @@ impl App {
         let mut app = App {
             messages: Vec::new(),
             input: String::new(),
+            chat_hits: Vec::new(),
             cursor_pos: 0,
             scroll_offset: 0,
             last_bottom: 0,
@@ -534,6 +541,8 @@ impl App {
             suppressed_session_ids: HashSet::new(),
             harness_stream_session_ids: HashMap::new(),
             stream_json_buffers: HashMap::new(),
+            partial_reply: String::new(),
+            stream_cursors: HashMap::new(),
             stream_tool_names: HashMap::new(),
             pty_line_buffers: HashMap::new(),
             familiar_id: None,
@@ -706,6 +715,7 @@ impl App {
             self.push_system_message(already);
             return;
         }
+        self.partial_reply.clear();
         self.streaming_mode = mode;
         // Flipping back to live should not strand any held-back output.
         if mode.is_live() {
@@ -760,11 +770,82 @@ impl App {
         }
     }
 
-    pub(super) fn active_session_label(&self) -> String {
-        self.active_session_id
-            .as_deref()
-            .map(short_session_id)
-            .unwrap_or_else(|| "none".to_string())
+    pub(super) fn can_pick_agent(&self) -> bool {
+        !self.is_responding
+            && !self.work_pending()
+            && !self.drafting_follow_up()
+            && !self.has_pending_cast_confirmation()
+            && (self.active_session_id.is_none() || self.chat_owns_active_session)
+    }
+
+    pub(super) fn prefer_live_chat(&mut self) {
+        let previous = self.active_agent_harness().to_owned();
+        // Keep a single-turn fallback only on machines with no chat harness.
+        let conversational =
+            |agent: &AgentInfo| agent.supports_chat_resume || agent.harness == "agy";
+        let chat_available = self
+            .agents
+            .iter()
+            .any(|agent| agent.available && conversational(agent));
+        self.agents
+            .retain(|agent| agent.available && (!chat_available || conversational(agent)));
+        self.active_agent = self
+            .agents
+            .iter()
+            .position(|a| a.harness == previous)
+            .or_else(|| (!self.agents.is_empty()).then_some(0));
+        if let Some(i) = self
+            .agents
+            .iter()
+            .position(|a| a.available && a.harness == "claude")
+        {
+            self.active_agent = Some(i);
+        }
+    }
+
+    pub(super) fn pick_agent(&mut self) {
+        if self.can_pick_agent() && !self.agents.is_empty() {
+            self.input_mode = InputMode::AgentSelect;
+            self.agent_select_index = self.active_agent.unwrap_or(0);
+        }
+    }
+
+    pub(super) fn chat_status(&self) -> &'static str {
+        if self.active_session_id.is_some() && !self.chat_owns_active_session {
+            return "Attached";
+        }
+        if self.work_pending() || self.has_pending_cast_confirmation() {
+            return "Confirm";
+        }
+        if self.drafting_follow_up() {
+            return "Draft";
+        }
+        if self.event_poll_failure_streak > 0 {
+            return "Reconnecting";
+        }
+        if self.is_responding {
+            return if self.has_pending_batched_output() {
+                "Composing"
+            } else {
+                "Replying"
+            };
+        }
+        if self.daemon_status_label() != "running" && self.active_session_id.is_none() {
+            return "Offline";
+        }
+        if !self.streaming_mode().is_live() {
+            return "Batched";
+        }
+        let agent = self.active_agent_harness();
+        if self.harness_stream_session_ids.contains_key(agent) {
+            "Connected"
+        } else if self.harness_conversation_ids.contains_key(agent) {
+            "Resume"
+        } else if matches!(agent, "claude" | "agy") {
+            "Live chat"
+        } else {
+            "Ready"
+        }
     }
 
     fn refresh_daemon_status(&mut self) -> ChatDaemonStatus {
@@ -778,6 +859,15 @@ impl App {
     }
 
     pub(super) fn handle_input(&mut self) -> Option<SlashCommandResult> {
+        // Do not echo an unsent message or lose the next draft. An attached
+        // terminal still accepts input while the external process is running.
+        if self.is_responding
+            && self.chat_owns_active_session
+            && !is_chat_local_slash(self.input.trim())
+            && !matches!(self.input.split_whitespace().next(), Some("/kill"))
+        {
+            return Some(SlashCommandResult::Handled);
+        }
         let raw = self.input.trim().to_string();
         self.input.clear();
         self.cursor_pos = 0;
@@ -853,10 +943,6 @@ impl App {
             .filter(|_| !self.chat_owns_active_session)
         {
             self.forward_input_to_session(&session_id, &raw);
-        } else if self.is_responding {
-            self.push_system_message(
-                "Previous reply is still streaming. Wait for it to finish or press Ctrl+C to interrupt.",
-            );
         } else {
             // Route into the chat-launch path. Non-stream harnesses (codex
             // today) cold-start a fresh daemon session per turn, carrying
@@ -986,6 +1072,8 @@ impl App {
             }
         }
         self.harness_stream_session_ids.clear();
+        self.partial_reply.clear();
+        self.stream_cursors.clear();
         // Any tool_use ids from the torn-down sessions will never see a
         // tool_result — drop them so the map can't grow unbounded.
         self.stream_tool_names.clear();
@@ -1034,9 +1122,10 @@ impl App {
                 SlashCommandResult::Handled
             }
             "/agent" | "/a" => {
-                if arg.is_empty() {
-                    self.input_mode = InputMode::AgentSelect;
-                    self.agent_select_index = self.active_agent.unwrap_or(0);
+                if !self.can_pick_agent() {
+                    self.push_system_message("Finish the current turn before switching agents.");
+                } else if arg.is_empty() {
+                    self.pick_agent();
                 } else {
                     self.switch_agent_by_name(arg);
                 }
@@ -1117,7 +1206,7 @@ impl App {
     }
 
     fn launch_chat_session(&mut self, prompt: &str) -> SlashCommandResult {
-        let plan = match parse_spell(prompt)
+        let plan = match parse_chat_spell(prompt)
             .and_then(|intent| build_plan(intent, || self.default_cast_harness()))
             .map(|plan| plan.with_raw_spell(prompt))
         {
@@ -1425,7 +1514,7 @@ impl App {
         self.active_agent
             .and_then(|idx| self.agents.get(idx))
             .filter(|agent| agent.available)
-            .and_then(|agent| CastHarness::from_token(&agent.harness))
+            .and_then(|agent| CastHarness::from_chat_token(&agent.harness))
             .or_else(cast::default_harness)
     }
 
@@ -1438,6 +1527,17 @@ impl App {
         raw.to_string()
     }
 
+    // The next plain message belongs to the agent that actually answered.
+    fn select_chat_agent(&mut self, harness: &str) {
+        if let Some(i) = self
+            .agents
+            .iter()
+            .position(|a| a.available && a.harness == harness)
+        {
+            self.active_agent = Some(i);
+        }
+    }
+
     fn run_harness_prompt(&mut self, harness: &str, prompt: &str) -> Option<store::SessionRecord> {
         self.run_turn(harness, prompt, None)
     }
@@ -1447,6 +1547,19 @@ impl App {
         prompt: &str,
         work_root: Option<&std::path::Path>,
     ) -> Option<store::SessionRecord> {
+        if harness == "agy"
+            && !self
+                .agents
+                .iter()
+                .any(|a| a.harness == "agy" && a.available)
+        {
+            self.push_system_message("Antigravity unavailable. Install the agy adapter and run coven adapter doctor agy.");
+            return None;
+        }
+        // An agy chat is always a stream. If the adapter disappears between
+        // discovery and launch, the daemon must reject it, never run a one-shot.
+        let stream = harness == "agy" || harness::harness_supports_stream_mode(harness);
+        self.partial_reply.clear();
         self.is_responding = true;
         self.responding_since = Some(Instant::now());
         self.agent_output_mode = AgentOutputMode::Unknown;
@@ -1458,19 +1571,17 @@ impl App {
         // already have a long-lived stream session for this harness, send
         // the next user message into it instead of cold-starting a new
         // daemon session.
-        if harness::harness_supports_stream_mode(harness) {
+        if stream {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
+                    self.last_event_seq = self.stream_cursors.get(&stream_id).copied();
                     self.workspace = Default::default();
-                    self.browser.save_positions();
-                    self.browser = super::browser::Browser::for_home(
-                        self.coven_home.as_deref(),
-                        self.project_root.as_deref(),
-                    );
+                    self.browser.reset_review();
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }
                 }
+                self.select_chat_agent(harness);
                 self.active_session_id = Some(stream_id.clone());
                 self.active_session_harness = Some(harness.to_string());
                 self.chat_owns_active_session = true;
@@ -1489,7 +1600,7 @@ impl App {
         // from output), so it lands as an ungrouped row — see
         // `docs/chat-persistence.md`.
         let conversation_id = self.harness_conversation_ids.get(harness).cloned();
-        let launch_mode = if harness::harness_supports_stream_mode(harness) {
+        let launch_mode = if stream {
             crate::harness::HarnessLaunchMode::Stream
         } else {
             crate::harness::HarnessLaunchMode::NonInteractive
@@ -1509,6 +1620,7 @@ impl App {
         let result = result.and_then(|request| self.client.launch_session(request));
         match result {
             Ok(session) => {
+                self.select_chat_agent(harness);
                 self.browser.reset_review();
                 self.workspace.bind(&session);
                 self.codex_header =
@@ -1656,6 +1768,7 @@ impl App {
                 if is_stream {
                     self.harness_stream_session_ids
                         .retain(|_, id| id != session_id);
+                    self.stream_cursors.remove(session_id);
                     self.stream_json_buffers.remove(session_id);
                     if self.active_session_id.as_deref() == Some(session_id) {
                         self.active_session_id = None;
@@ -2028,6 +2141,17 @@ impl App {
                         .record_event_poll_failure(anyhow::anyhow!("Session scope changed"));
                 }
                 self.last_event_seq = Some(event.seq);
+                if self
+                    .harness_stream_session_ids
+                    .values()
+                    .any(|id| id == &session_id)
+                {
+                    if let Some(cursor) = self.stream_cursors.get_mut(&session_id) {
+                        *cursor = event.seq;
+                    } else {
+                        self.stream_cursors.insert(session_id.clone(), event.seq);
+                    }
+                }
                 self.push_event_message(&event);
                 changed = true;
             }
@@ -2115,6 +2239,7 @@ impl App {
         // eventual exit event will be ignored thanks to the suppression
         // entry below.
         if let Some(stale_stream_id) = self.harness_stream_session_ids.remove(&harness) {
+            self.stream_cursors.remove(&stale_stream_id);
             self.stream_json_buffers.remove(&stale_stream_id);
         }
         self.persist_conversations();
@@ -2197,8 +2322,31 @@ impl App {
             let Some(kind) = value.get("type").and_then(serde_json::Value::as_str) else {
                 continue;
             };
+            let denial = if self.active_session_harness.as_deref() == Some("agy") {
+                crate::agy_stream::denial_notice(&value)
+            } else {
+                None
+            };
             match kind {
+                "text_delta" => {
+                    let Some(text) = value["text"].as_str() else {
+                        continue;
+                    };
+                    if self.is_responding
+                        && self.streaming_mode.is_live()
+                        && self.active_session_id.as_deref() == Some(session_id)
+                        && matches!(
+                            self.active_session_harness.as_deref(),
+                            Some("claude" | "agy")
+                        )
+                        && self.partial_reply.len().saturating_add(text.len()) <= 64 * 1024
+                    {
+                        self.partial_reply
+                            .push_str(&clean_terminal_output_text(text));
+                    }
+                }
                 "assistant" => {
+                    self.partial_reply.clear();
                     let Some(content) = value
                         .get("message")
                         .and_then(|m| m.get("content"))
@@ -2297,6 +2445,10 @@ impl App {
                         });
                     self.flush_pending_agent_buffer();
                     let label = name.as_deref().unwrap_or("tool");
+                    if let Some(denial) = denial {
+                        self.push_tool_message(&format!("{denial} · F3 Review"));
+                        continue;
+                    }
                     let notice = match detail {
                         Some(detail) => format!("\u{26A0} {label} failed: {detail}"),
                         None => format!("\u{26A0} {label} failed."),
@@ -2304,9 +2456,13 @@ impl App {
                     self.push_tool_message(&notice);
                 }
                 "result" => {
+                    self.partial_reply.clear();
                     self.flush_pending_agent_buffer();
                     self.is_responding = false;
                     self.responding_since = None;
+                    if let Some(denial) = denial {
+                        self.push_tool_message(&format!("{denial} · F3 Review"));
+                    }
                     // A turn can die (rate limit, auth expiry, max-turns
                     // abort) — surface why instead of letting the spinner
                     // vanish silently (#468). Clean the harness-supplied
@@ -2702,6 +2858,8 @@ impl App {
                 // (partial lines from before the exit are stale now).
                 self.harness_stream_session_ids
                     .retain(|_, id| id != &event.session_id);
+                self.partial_reply.clear();
+                self.stream_cursors.remove(&event.session_id);
                 self.stream_json_buffers.remove(&event.session_id);
                 self.agent_output_mode = AgentOutputMode::Unknown;
                 self.push_system_message(&format!("Session {status}."));
@@ -2722,6 +2880,8 @@ impl App {
                 }
                 self.harness_stream_session_ids
                     .retain(|_, id| id != &event.session_id);
+                self.partial_reply.clear();
+                self.stream_cursors.remove(&event.session_id);
                 self.stream_json_buffers.remove(&event.session_id);
                 self.agent_output_mode = AgentOutputMode::Unknown;
                 self.push_system_message("Session kill recorded.");
@@ -2732,6 +2892,15 @@ impl App {
 
     pub(super) fn switch_agent_by_name(&mut self, name: &str) {
         let name_lower = name.to_lowercase();
+        if name_lower == "agy"
+            && !self
+                .agents
+                .iter()
+                .any(|a| a.harness == "agy" && a.available)
+        {
+            self.push_system_message("Antigravity unavailable. Run coven adapter install agy and coven adapter doctor agy, then reopen chat.");
+            return;
+        }
         if let Some(idx) = self
             .agents
             .iter()
@@ -2970,7 +3139,13 @@ impl App {
         let prefix = raw.to_ascii_lowercase();
         SLASH_COMMANDS
             .iter()
-            .filter(|cmd| cmd.name.starts_with(prefix.as_str()))
+            .filter(|cmd| {
+                if prefix == "/" {
+                    matches!(cmd.name, "/agent" | "/new" | "/work" | "/help")
+                } else {
+                    cmd.name.starts_with(prefix.as_str())
+                }
+            })
             .collect()
     }
 
@@ -3174,11 +3349,6 @@ fn is_chat_local_slash(input: &str) -> bool {
             | "/stream"
             | "/streaming"
     )
-}
-
-fn short_session_id(session_id: &str) -> String {
-    const SHORT_ID_LEN: usize = 8;
-    session_id.chars().take(SHORT_ID_LEN).collect()
 }
 
 fn should_keep_launch_inline(plan: &CastPlan) -> bool {
@@ -4025,6 +4195,10 @@ pub(super) mod tests {
         *client.daemon_status.borrow_mut() = ChatDaemonStatus::Running { pid: 4242 };
         let (mut app, _) = app_with_client(client);
         app.active_session_id = Some("1234567890abcdef".to_string());
+        let minimal = render_app_plain(&mut app, 100, 10);
+        assert!(minimal.contains("Attached"));
+        assert!(!minimal.contains("daemon:"));
+        app.show_diagnostics = true;
 
         let frame = render_app_plain(&mut app, 100, 10);
 
@@ -4691,6 +4865,71 @@ pub(super) mod tests {
             launches_before_retype + 1,
             "after the dead-stream cleanup, next message must cold-start a fresh launch"
         );
+    }
+
+    #[test]
+    fn live_delta_is_temporary_and_a_draft_waits_for_an_explicit_send() {
+        let (mut app, mirror) = app_with_client(RecordingChatClient::default());
+        app.agents.push(agent("missing", false));
+        app.prefer_live_chat();
+        assert_eq!(app.agents.len(), 2);
+        app.insert_str("first");
+        app.handle_input();
+        let id = app.active_session_id().unwrap().to_owned();
+        app.push_event_message(&output_event(
+            1,
+            &id,
+            "{\"type\":\"text_delta\",\"text\":\"Live",
+        ));
+        assert!(app.partial_reply.is_empty());
+        app.push_event_message(&output_event(2, &id, " 雨\"}\n"));
+        assert!(render_app_plain(&mut app, 80, 18).contains("Live 雨"));
+        assert!(!agent_text(&app).contains("Live"));
+        app.insert_str("second");
+        app.handle_input();
+        assert_eq!(app.input, "second");
+        app.push_event_message(&output_event(3,&id,"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Live 雨!\"}]}}\n{\"type\":\"result\",\"subtype\":\"success\"}\n"));
+        assert!(app.partial_reply.is_empty());
+        assert_eq!(
+            render_app_plain(&mut app, 80, 18)
+                .matches("Live 雨")
+                .count(),
+            1
+        );
+        assert!(!app.is_responding);
+        assert_eq!(app.input, "second");
+        assert!(!mirror
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("input:")));
+        app.handle_input();
+        assert!(mirror
+            .calls
+            .borrow()
+            .contains(&format!("input:{id}:second")));
+    }
+
+    #[test]
+    fn switching_back_to_live_chat_preserves_its_event_cursor() {
+        let (mut app, mirror) = app_with_client(RecordingChatClient::default());
+        let session = app.run_harness_prompt("claude", "first").unwrap();
+        mirror.events.borrow_mut().push(output_event(
+            1,
+            &session.id,
+            "{\"type\":\"result\",\"subtype\":\"success\"}\n",
+        ));
+        app.poll_session_events();
+        assert_eq!(app.last_event_seq, Some(1));
+        assert!(!app.is_responding);
+        let other = app.run_harness_prompt("codex", "other").unwrap();
+        assert_eq!(app.active_agent_harness(), "codex");
+        app.push_event_message(&terminal_event(7, &other.id, "exit"));
+        app.run_harness_prompt("claude", "again");
+        assert_eq!(app.last_event_seq, Some(1));
+        assert_eq!(app.active_agent_harness(), "claude");
+        assert_eq!(app.active_session_id(), Some(session.id.as_str()));
+        assert_eq!(mirror.launched.borrow().len(), 2);
     }
 
     #[test]
@@ -7225,10 +7464,9 @@ pub(super) mod tests {
             1,
             "second send while is_responding must not launch a fresh session"
         );
-        assert!(app
-            .messages
-            .iter()
-            .any(|message| message.content.contains("still streaming")));
+        assert_eq!(app.input, "too soon");
+        assert_eq!(app.cursor_pos, app.input.len());
+        assert!(!app.messages.iter().any(|m| m.content == "too soon"));
     }
 
     #[test]
@@ -8514,6 +8752,7 @@ pub(super) mod tests {
         // (composing) tail always survives.
         app.project_label = "/workspace/opencoven/coven".to_string();
         app.active_session_id = Some("demo-session".to_string());
+        app.chat_owns_active_session = true;
         app.is_responding = true;
         app.push_event_message(&output_event(1, "demo-session", "partial reply"));
         assert!(app.has_pending_batched_output());
@@ -8525,11 +8764,11 @@ pub(super) mod tests {
         let frame = crate::tui::chat::render::buffer_to_plain_text(terminal.backend().buffer());
 
         assert!(
-            frame.contains("stream: off"),
-            "stream chip missing at 80 cols:\n{frame}"
+            !frame.contains("partial reply"),
+            "batched content leaked at 80 cols:\n{frame}"
         );
         assert!(
-            frame.contains("(composing)"),
+            frame.contains("Composing"),
             "composing suffix clipped at 80 cols:\n{frame}"
         );
     }
@@ -8751,7 +8990,7 @@ pub(super) mod tests {
         let client = RecordingChatClient::default();
         let (mut app, _) = app_with_client(client);
 
-        // Typing just `/` should surface every command.
+        // Typing just `/` shows the short menu.
         app.input = "/".to_string();
         app.cursor_pos = app.input.len();
         let total = app.slash_suggestions().len();

@@ -181,6 +181,7 @@ fn the_args_only_path_refuses_a_scoped_envelope() {
     // envelope were wrongly accepted.
     let cwd = temp.path().join("missing").display().to_string();
     let launch = SessionLaunch {
+        stream_text: false,
         id: "session-args-only".to_string(),
         project_root: cwd.clone(),
         cwd,

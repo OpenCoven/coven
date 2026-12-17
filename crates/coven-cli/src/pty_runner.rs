@@ -5452,6 +5452,7 @@ pub(crate) fn spawn_piped_with_status_observer(
         wrap_stderr_as_stream_json,
         status_observer,
         crate::harness::StreamProtocol::ClaudeStreamJson,
+        false,
     )
 }
 
@@ -5464,8 +5465,16 @@ pub(crate) fn spawn_piped_stream_session(
     observer: Option<DetachedPtyObserver>,
     status_observer: Option<PipedStatusObserver>,
     protocol: crate::harness::StreamProtocol,
+    stream_text: bool,
 ) -> Result<PipedSession> {
-    spawn_piped_with_protocol(command, observer, true, status_observer, protocol)
+    spawn_piped_with_protocol(
+        command,
+        observer,
+        true,
+        status_observer,
+        protocol,
+        stream_text,
+    )
 }
 
 fn spawn_piped_with_protocol(
@@ -5474,6 +5483,7 @@ fn spawn_piped_with_protocol(
     wrap_stderr_as_stream_json: bool,
     status_observer: Option<PipedStatusObserver>,
     protocol: crate::harness::StreamProtocol,
+    stream_text: bool,
 ) -> Result<PipedSession> {
     use std::process::Command as StdCommand;
     use std::sync::{Arc, Mutex as StdMutex};
@@ -5481,6 +5491,14 @@ fn spawn_piped_with_protocol(
     let containment_receipt_path = command.containment_receipt_path();
     let mut std_command = StdCommand::new(&command.program);
     std_command.args(&command.args);
+    let agy = protocol == crate::harness::StreamProtocol::AgyStreamJson;
+    if stream_text {
+        std_command.arg(if agy {
+            "--disable-slash-commands"
+        } else {
+            "--include-partial-messages"
+        });
+    }
     std_command.current_dir(&command.cwd);
     std_command.stdin(Stdio::piped());
     std_command.stdout(Stdio::piped());
@@ -5682,8 +5700,8 @@ fn spawn_piped_with_protocol(
         let mut reader = stdout;
         // Translate before either observer runs: turn tracking and the event
         // log must agree on what the harness said.
-        let mut translator = (protocol == crate::harness::StreamProtocol::AgyStreamJson)
-            .then(crate::agy_stream::StdoutChunkTranslator::default);
+        let mut translator =
+            agy.then(|| crate::agy_stream::StdoutChunkTranslator::new(stream_text));
         let mut bridge: Box<dyn FnMut(Vec<u8>) + Send + 'static> = Box::new(move |chunk| {
             let chunk = match translator.as_mut() {
                 Some(translator) => {
@@ -5704,7 +5722,11 @@ fn spawn_piped_with_protocol(
                 cb(chunk);
             }
         });
-        drain_detached_output(&mut reader, Some(&mut bridge));
+        if stream_text && !agy {
+            drain_chat_text(&mut reader, &mut bridge);
+        } else {
+            drain_detached_output(&mut reader, Some(&mut bridge));
+        }
     });
     thread::spawn(move || {
         // Observe root exit concurrently with both pipe drains, without
@@ -6166,6 +6188,62 @@ fn drain_detached_output(
     on_output: Option<&mut Box<dyn FnMut(Vec<u8>) + Send + 'static>>,
 ) {
     drain_detached_output_inner(reader, on_output, None);
+}
+
+/// Claude also streams metadata and partial tool arguments. Only visible
+/// top-level assistant text is useful for preview. Keep completion envelopes
+/// intact for attribution and never interpret a delta as a final reply.
+fn drain_chat_text(reader: &mut dyn Read, output: &mut Box<dyn FnMut(Vec<u8>) + Send + 'static>) {
+    use std::io::{BufRead, BufReader};
+    const MAX_LINE: u64 = 1024 * 1024;
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        line.clear();
+        match reader.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            _ => {}
+        }
+        if !line.ends_with(b"\n") {
+            if line.len() as u64 == MAX_LINE {
+                oversized = true;
+                continue;
+            }
+            // A short read without a delimiter reached EOF. Preserve a final
+            // complete envelope even if the process omitted its newline.
+            line.push(b'\n');
+        }
+        if std::mem::take(&mut oversized) {
+            output(b"{\"type\":\"system\",\"subtype\":\"stderr\",\"text\":\"Oversized stream record omitted.\"}\n".to_vec());
+            continue;
+        }
+        if let Ok(frame) = serde_json::from_slice::<serde_json::Value>(&line) {
+            if frame["type"] == "stream_event" {
+                let event = &frame["event"];
+                if frame["parent_tool_use_id"].is_null()
+                    && event["type"] == "content_block_delta"
+                    && event["delta"]["type"] == "text_delta"
+                {
+                    if let Some(text) = event["delta"]["text"].as_str() {
+                        let mut delta = serde_json::json!({"type":"text_delta","text":text})
+                            .to_string()
+                            .into_bytes();
+                        delta.push(b'\n');
+                        output(delta);
+                    }
+                }
+                continue;
+            }
+            // Parsed JSON is UTF-8. Forward small envelopes directly without
+            // allocating a new reassembly buffer for each line.
+            if line.len() <= 8192 {
+                output(line.clone());
+                continue;
+            }
+        }
+        drain_detached_output(&mut line.as_slice(), Some(output));
+    }
 }
 
 type VtDrain<'a> = (&'a mut VtQueryFilter, &'a mut dyn FnMut(&'static [u8]));
@@ -11411,6 +11489,7 @@ exit 0
                 }
             })),
             crate::harness::StreamProtocol::AgyStreamJson,
+            false,
         )?;
         let process = session.activate(|mut input, process| {
             input.write_all(
@@ -11660,6 +11739,37 @@ exit 0
                 None => Ok(0),
             }
         }
+    }
+
+    #[test]
+    fn drain_chat_text_forwards_top_level_text_and_preserves_complete_messages() {
+        let mut frames = String::from(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"tool"}}}
+{"type":"stream_event","parent_tool_use_id":"child","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"child"}}}
+{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"🌧\nhi"}}}
+"#,
+        );
+        frames.push_str(&"a".repeat(1024 * 1024));
+        frames.push_str("tail\n{\"type\":\"result\"}");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let mut callback: Box<dyn FnMut(Vec<u8>) + Send> =
+            Box::new(move |chunk| sink.lock().unwrap().extend(chunk));
+        drain_chat_text(&mut frames.as_bytes(), &mut callback);
+        let bytes = captured.lock().unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        let lines = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(lines[0]).unwrap(),
+            serde_json::json!({"type":"text_delta","text":"🌧\nhi"})
+        );
+        assert!(lines[1].contains("Oversized"));
+        assert_eq!(lines[2], r#"{"type":"result"}"#);
     }
 
     #[test]

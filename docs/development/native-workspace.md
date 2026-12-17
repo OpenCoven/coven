@@ -6,7 +6,17 @@ source_adjacent_reason: "Describes the in-tree interaction model, its opt-in bui
 
 # Native reply inspection
 
-Use `coven tui --native` with a running local daemon. In chat, use `/sessions` and `/attach <id>` to reopen a conversation. Press Ctrl+G to inspect the latest marked assistant output while keeping the current draft. The empty composer also accepts `/workspace`. Left and right move between replies, R refreshes, Ctrl+C stops the active turn, Esc backs out and Ctrl+G returns directly to chat. No command in the inspector accepts a handoff or writes a file.
+Use `coven tui --native` with a running local daemon. The header shows the agent, connection or reply state, and project. Type a message and press Enter. With an empty composer, Tab opens the agent picker when multiple agents are available. F2 opens GitHub and F3 opens the current session or the session list. You can also click these actions. The picker prioritizes agents that support conversational follow-ups.
+
+Native chat selects Claude Code when available. Its process stays connected between turns until you close the chat or end the session. The client requests `streamText` on Claude and Antigravity stream launches. Compatible daemons record incremental text alongside ordinary output. The composer shows up to 64 KiB of provisional text and replaces it with the completed message. Older daemons may deliver whole text blocks. Codex and Copilot CLI launch another process to resume each thread. Check the selected agent before sending.
+
+To use [Google Antigravity](../harnesses/antigravity-cli.md), sign in through the official `agy` CLI and run `coven adapter install agy` in the same Coven profile as the daemon. Open chat, press Tab and select Antigravity, or type `/agent agy`. Messages use one live process until you stop it, start a new chat or quit. F3 can draft a follow-up only while that exact process is still connected here. After exit, you can review the record and begin a fresh conversation.
+
+Antigravity remains experimental. Chat requires a compatible local daemon and the adapter’s session-only rules denying file writes and shell commands. The restriction does not establish isolation for browser, MCP or other tools. Chat shows tool failures independently of the final answer. The default behavior of `coven run agy` is broader.
+
+You can type while a reply arrives. Enter during generation leaves the draft in place. Press Enter after the reply finishes to send it. Esc clears a draft first, then stops an active reply. Ctrl+D exits chat. Use `/help` for additional commands.
+
+In chat, use `/sessions` and `/attach <id>` to reopen a conversation. Press Ctrl+G to inspect the latest marked assistant output while keeping the current draft. The empty composer also accepts `/workspace`. Left and right move between replies, R refreshes, Ctrl+C stops the active turn, Esc backs out and Ctrl+G returns directly to chat. No command in the inspector accepts a handoff or writes a file.
 
 The daemon must advertise `coven.reply_attribution.v1`. An older daemon leaves the transcript available without verified attribution. The workspace verifies the selected event against the session, conversation and harness. It quotes only a self-contained Codex assistant segment or Claude assistant text envelope. A launch binding cannot establish sign-in. A completed session only proves its own observed exit. No action claim, a missing receipt and an unsuccessful execution have distinct meanings.
 
@@ -26,11 +36,11 @@ External content is untrusted. The reader uses query-free HTTPS on docs.rs, gpui
 
 ## Terminal browser
 
-Run `coven tui --browser` or press F2 in native chat. Esc returns to the previous view and preserves the draft. Use Tab or the numbers to switch tabs. Press the period key or click Coven for a command menu. Press ? for help. At 32 × 12 and above, narrow windows stack the list and detail. Enter expands a detail, arrows or the wheel scroll it, and Esc collapses it. The release sample is available separately on 9.
+Run `coven tui --browser` or press F2 in native chat. Esc returns to the previous view and preserves the draft. Use Tab or the numbers to switch tabs. Press the period key or click Menu to choose another page. Press ? for help. At 32 × 12 and above, narrow windows stack the list and detail. Enter expands a detail, arrows or the wheel scroll it, and Esc collapses it. The release sample is available separately on 9.
 
 ### Inspect a session
 
-From chat or the Ctrl+G inspector, F3 opens the current session or the selected reply. Chat also accepts `/browser review`. Use 7 and Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.
+From chat or the Ctrl+G inspector, F3 opens the current session or the selected reply. The overview focuses on your request, reply and any reported issues. Select Evidence for process receipts and session identifiers. A Claude or Antigravity result marked unverified links to its recorded output and cannot serve as an attributed reply. Chat also accepts `/browser review`. Use 7 and Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.
 
 The selected review follows new daemon events while its tab is visible. The reader checks running sessions about every 600 ms and idle streams every two seconds. It loads up to 2,048 events per request cycle, then continues from the cursor. A quiet cycle reuses the rendered review. Exit and kill records stop live polling. R reloads from the beginning through the normal local daemon client. After a connection failure the reader retries up to three times. A changed identity or archive invalidates the review.
 
@@ -61,7 +71,7 @@ AgentFS retains the inspector’s session binding checks and limits of two delta
 
 ### Start work and follow up
 
-For a live trial, open native chat in a disposable Git project with Codex available. Enter `/work use apply_patch to add a short README.md`. Review the project and requested access. If Cast asks for confirmation, accepting takes you to a separate access prompt. Type `work` to authorize one Codex workspace-write turn, or press Esc to cancel. This policy permits commands and edits without individual prompts. Temporary directories and network access may be available. The request adds no extra directories and permits no escalation. An incompatible daemon cannot launch that turn. Ordinary chat keeps its existing launch policy.
+For a live trial, open native chat in a disposable Git project with Codex available. Enter `/work use apply_patch to add a short README.md`. Review the project and requested access. If Cast asks for confirmation, accepting takes you to a separate access prompt. Type `work` to authorize one Codex workspace-write turn, or press Esc to cancel. This policy permits commands and edits without individual prompts. Temporary directories and network access may be available. The request adds no extra directories and permits no escalation. An incompatible daemon cannot launch that turn. The reply appears in chat. Press F3 to inspect the run. Ordinary chat keeps its existing launch policy.
 
 Press F on a review after the reply settles to draft a question in its original chat. Changes can include the selected filename and hunk line in the draft. Ctrl+U clears the suggested wording, Esc discards the draft, and Enter sends it after rechecking the session and conversation. Follow-ups never carry a one-turn write grant. The project’s conversation file retains up to 32 session-to-thread bindings created by native chat. Attached sessions, a different project, a changed thread and an existing draft prevent redirection. Use `/clear` or `/new` to forget those bindings.
 

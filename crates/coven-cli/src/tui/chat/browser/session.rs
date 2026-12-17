@@ -106,14 +106,13 @@ fn item(id: &str, kind: Kind, label: &str, detail: &str) -> Row {
 
 // Reported tool events are display hints. They do not establish a write or
 // a successful action. Never inspect a command by executing it.
-fn tool_name(data: &str) -> Option<String> {
+fn tool_name(data: &str, obj: &Value) -> Option<String> {
     if data.starts_with("patch: completed\n") || data.starts_with("apply patch\n") {
         return Some("apply patch".into());
     }
     if data.starts_with("exec\n") || data.starts_with("shell\n") {
         return Some("shell".into());
     }
-    let obj: Value = serde_json::from_str(data).ok()?;
     let name = match obj["type"].as_str()? {
         "assistant" => obj["message"]["content"]
             .as_array()?
@@ -164,11 +163,21 @@ impl Events {
             self.request = Some(text(data, 1600));
         }
         let label = if e.kind == "output" {
-            if let Some(name) = tool_name(data) {
+            let frame: Value = serde_json::from_str(data).unwrap_or_default();
+            if let Some(name) = tool_name(data, &frame) {
                 if self.tools.len() < 16 && !self.tools.contains(&name) {
                     self.tools.push(name.clone());
                 }
                 format!("Reported tool · {name}")
+            } else if self
+                .reports
+                .reported_reply
+                .as_ref()
+                .is_some_and(|(id, _)| id == &e.id)
+            {
+                "Reported reply".into()
+            } else if matches!(harness, "claude" | "agy") && frame["type"] == "text_delta" {
+                "Streaming text".into()
             } else if self.timeline.selected().is_some_and(|t| t.event == e.id) {
                 "Reply".into()
             } else {
@@ -188,6 +197,16 @@ impl Events {
             // leave the activity window. Release superseded references.
             let retained = |row: &Row| {
                 self.input.as_ref() == Some(&row.id)
+                    || self
+                        .reports
+                        .reported_reply
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &row.id)
+                    || self
+                        .reports
+                        .last_denial
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &row.id)
                     || self.terminal.as_ref().is_some_and(|t| t.2 == row.id)
                     || self.timeline.selected().is_some_and(|t| t.event == row.id)
                     || self.requested.as_ref().is_some_and(|t| {
@@ -324,39 +343,38 @@ fn assemble(
     events: &Events,
     snapshot: Option<std::result::Result<Snapshot, coven_workspace::Problem>>,
 ) -> Review {
-    let name = session.familiar_id.as_deref().unwrap_or("Unbound");
-    let summary = format!(
-        "{}  ·  {}  ·  {}",
-        single(name),
+    let mut summary = format!(
+        "{}  ·  {}",
         single(&session.harness),
         single(&session.status)
     );
+    if let Some(name) = session.familiar_id.as_deref() {
+        summary = format!("{}  ·  {summary}", single(name));
+    }
     let title = single(&session.title);
     let request_label = if events.request.is_some() {
         "Latest input"
     } else {
-        "Request · session title"
+        "Original request · title"
     };
-    let mut overview = vec![
-        item(
-            "request",
-            Kind::Card,
-            request_label,
-            events.request.as_deref().unwrap_or(&title),
+    let mut overview = vec![item(
+        "request",
+        Kind::Card,
+        request_label,
+        events.request.as_deref().unwrap_or(&title),
+    )];
+    let context = item(
+        "context",
+        Kind::Source,
+        "Session details",
+        &format!(
+            "{summary}\n{}\nSession {}\nConversation {}\nCaptured from daemon · {}",
+            session.project_root,
+            session.id,
+            session.conversation_id.as_deref().unwrap_or("None"),
+            session.updated_at
         ),
-        item(
-            "context",
-            Kind::Source,
-            "Session context",
-            &format!(
-                "{summary}\n{}\nSession {}\nConversation {}\nCaptured from daemon · {}",
-                session.project_root,
-                session.id,
-                session.conversation_id.as_deref().unwrap_or("None"),
-                session.updated_at
-            ),
-        ),
-    ];
+    );
     let mut links = std::collections::HashMap::new();
     if let Some(event) = &events.input {
         links.insert("request".into(), event.clone());
@@ -383,10 +401,7 @@ fn assemble(
                 "reply",
                 Kind::Source,
                 &format!("Reply · {}", snap.reply.speaker),
-                &format!(
-                    "{}\n{}\n\n{}",
-                    snap.reply.at, snap.target.event, snap.reply.text
-                ),
+                &snap.reply.text,
             ));
             for r in snap.records {
                 let path = r.key.split_once("/diff/").map(|(_, p)| p);
@@ -403,9 +418,6 @@ fn assemble(
                     Kind::Card
                 };
                 let row = item(&r.key, kind, &label, &r.detail);
-                if r.key == "execution" {
-                    overview.push(row.clone());
-                }
                 if r.key.starts_with("ward/") {
                     overview.push(row.clone());
                 }
@@ -420,9 +432,26 @@ fn assemble(
         Some(Err(problem)) => Some(problem.description()),
         None => Some("No verifiable marked reply in this window. Reply attribution unavailable."),
     };
+    if let Some((id, notice)) = &events.reports.last_denial {
+        links.insert("reported-denial".into(), id.clone());
+        overview.push(item(
+            "reported-denial",
+            Kind::Card,
+            "Blocked action · reported",
+            notice,
+        ));
+    }
     if let Some(reason) = missing {
+        if let Some((id, reply)) = &events.reports.reported_reply {
+            links.insert("reported-reply".into(), id.clone());
+            overview.push(item(
+                "reported-reply",
+                Kind::Source,
+                "Reply · unverified",
+                reply,
+            ));
+        }
         let row = item("missing", Kind::Card, "Evidence unavailable", reason);
-        overview.push(row.clone());
         changes.push(row.clone());
         evidence.push(row);
         unresolved.push(reason.to_owned());
@@ -441,8 +470,10 @@ fn assemble(
             "terminal", Kind::Event, &label,
             &format!("Session {} · {}\nEvent #{seq} · {id}\n{kind} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.",session.id, session.status),
         );
-        evidence.insert(0, receipt.clone());
-        overview.push(receipt);
+        if kind == "kill" || session.exit_code != Some(0) {
+            overview.push(receipt.clone());
+        }
+        evidence.insert(0, receipt);
     }
     let reports = &events.reports;
     if !reports.files.is_empty() {
@@ -472,16 +503,14 @@ fn assemble(
             "partial-edits", Kind::Card, "Partial edit reports",
             "Some reports were incomplete, oversized or unsupported. Inspect Activity for the recorded output."));
     }
-    overview.push(item(
-        "changes",
-        Kind::Tree,
-        &format!("Changes · {} files", files.len()),
-        &if files.is_empty() {
-            "No reported or bound files in this review".into()
-        } else {
-            files.join("\n")
-        },
-    ));
+    if !files.is_empty() || reports.partial || changes.iter().any(|row| row.id != "missing") {
+        overview.push(item(
+            "changes",
+            Kind::Tree,
+            &format!("Changes · {} files", files.len()),
+            &files.join("\n"),
+        ));
+    }
     let journal = &reports.commands;
     let runs: Vec<_> = journal.entries.iter().rev().cloned().collect();
     if !runs.is_empty() {
@@ -536,11 +565,16 @@ fn assemble(
         &format!("Activity · {} events", events.count),
         &format!("Harness reports · unverified\n{tools}"),
     ));
+    evidence.push(context);
     overview.push(item(
         "evidence",
         Kind::Card,
-        &format!("Needs review · {}", unresolved.len()),
-        &unresolved.join("\n"),
+        "Evidence",
+        &if unresolved.is_empty() {
+            "Inspect session records".into()
+        } else {
+            format!("Unverified or missing records\n{}", unresolved.join("\n"))
+        },
     ));
     let mut activity: Vec<_> = events.rows.iter().rev().cloned().collect();
     activity.extend(events.pinned.iter().rev().cloned());
@@ -661,6 +695,14 @@ impl Browser {
     pub(in crate::tui::chat) fn needs_session(&self) -> bool {
         self.open && self.live_tab() && self.panel.selection.is_none() && !self.busy()
     }
+    pub(in crate::tui::chat) fn reviewed_session(&self) -> Option<&SessionRecord> {
+        self.panel
+            .data
+            .as_ref()
+            .filter(|_| self.live_tab() && !self.panel.newer)
+            .map(|r| &r.session)
+    }
+
     pub(super) fn live_tab(&self) -> bool {
         !self.state.pos.sample
             && matches!(
@@ -1025,6 +1067,10 @@ impl Browser {
             }
             (Tab::Overview, "changes" | "reports") | (Tab::Evidence, "reports") => Tab::Changes,
             (Tab::Overview, "commands") => Tab::Evidence,
+            (Tab::Overview, "reported-reply" | "reported-denial") => {
+                self.jump_event(false);
+                return;
+            }
             (Tab::Overview, "request")
                 if self
                     .panel
@@ -1387,13 +1433,80 @@ mod activity_tests {
     }
 
     #[test]
+    fn agy_denial_survives_success_and_links_to_the_failed_step() {
+        let mut b = trial("agy",&[
+            "{\"type\":\"tool_result\",\"is_error\":true,\"content\":[{\"text\":\"TOOL_ERROR: permission check failed for write_file path\"}]}\n",
+            "{\"type\":\"result\",\"is_error\":false,\"subtype\":\"success\",\"result\":\"Done\"}\n"]);
+        let review = b.panel.data.as_ref().unwrap();
+        assert!(review.target.is_none() && review.completed.is_none());
+        assert!(review.edits.is_empty() && review.runs.is_empty());
+        assert!(b.session_rows().iter().any(|r| r.id == "reported-reply"));
+        b.state.pos.index = b
+            .session_rows()
+            .iter()
+            .position(|r| r.detail == "Antigravity blocked a file write")
+            .unwrap();
+        b.key(K::Enter);
+        assert_eq!(b.tab(), Tab::Activity);
+        assert_eq!(
+            b.session_rows()[b.state.pos.index].id,
+            output_event(1, "s", "").id
+        );
+    }
+
+    #[test]
+    fn stream_review_links_only_complete_reported_replies_to_their_event() {
+        let delta = r#"{"type":"text_delta","text":"partial"}"#;
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"Ready"}"#;
+        let combined = format!("{delta}\n{result}\n");
+        let mut b = trial(
+            "claude",
+            &[
+                &combined[..combined.len() - 4],
+                &combined[combined.len() - 4..],
+            ],
+        );
+        let review = b.panel.data.as_ref().unwrap();
+        assert!(review.target.is_none() && review.completed.is_none());
+        let index = b
+            .session_rows()
+            .iter()
+            .position(|r| r.label == "Reply · unverified")
+            .unwrap();
+        assert_eq!(b.session_rows()[index].detail, "Ready");
+        b.state.pos.index = index;
+        b.key(K::Enter);
+        assert_eq!(b.tab(), Tab::Activity);
+        assert_eq!(
+            b.session_rows()[b.state.pos.index].id,
+            output_event(2, "s", "").id
+        );
+        for other in [trial("claude", &[delta]), trial("codex", &[result])] {
+            assert!(!other
+                .session_rows()
+                .iter()
+                .any(|row| row.id == "reported-reply"));
+        }
+        let mut events = Events::default();
+        events.observe(&output_event(1, "s", &combined), "claude", "/work");
+        assert!(events.reports.reported_reply.is_some());
+        let mut follow = output_event(2, "s", "next");
+        follow.kind = "input".into();
+        events.observe(&follow, "claude", "/work");
+        assert!(events.reports.reported_reply.is_none());
+    }
+
+    #[test]
     fn command_failure_and_exit_are_independent_and_link_to_distinct_events() {
         let mut b = trial("codex", &[
             "exec\n/bin/zsh -lc 'python3 -m unittest' in /work\n",
             " exited 1 in 125ms:\n  File \"/work/test_sum.py\", line 5, in test_sum\nAssertionError: wrong\nRan 1 test in 0.01s\nFAILED (failures=1)\n",
             "codex\nAll fine\n"]);
         let rows = b.session_rows();
-        assert!(rows.iter().any(|r| r.label.contains("Daemon · exit 0")));
+        assert!(!rows.iter().any(|r| r.label.contains("Daemon · exit 0")));
+        assert!(b.panel.data.as_ref().unwrap().pages[3]
+            .iter()
+            .any(|r| r.label.contains("Daemon · exit 0")));
         b.state.pos.index = rows
             .iter()
             .position(|r| r.label.contains("Tests failed"))
