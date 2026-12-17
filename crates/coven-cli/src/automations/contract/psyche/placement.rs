@@ -123,6 +123,40 @@ fn selection(inv: &Value, index: usize, c: &Choice, s: &Snapshot) -> Result<Valu
 }
 
 impl Policy {
+    // A legacy two-lane enrollment is an object keyed by lane. A catalog
+    // uses a worker array. Check both even when the definition ID differs.
+    fn check_generic(&self, enrollment: &Value) -> Result<()> {
+        if enrollment.is_null() {
+            return Ok(());
+        }
+        let reserved = self.enrollment["workers"]
+            .as_array()
+            .context("no owner roster")?;
+        ensure!(reserved.len() == 2, "invalid reserved enrollment");
+        let check = |w: &Value| -> Result<()> {
+            ensure!(
+                w["id"].is_string() && w["executableDigest"].is_string(),
+                "unclassified worker"
+            );
+            ensure!(
+                !reserved
+                    .iter()
+                    .any(|r| w["id"] == r["id"] || w["executableDigest"] == r["executableDigest"]),
+                "reserved worker"
+            );
+            Ok(())
+        };
+        if let Some(entries) = enrollment["workers"].as_array() {
+            for entry in entries {
+                check(entry)?;
+            }
+        } else {
+            check(&enrollment["digest"])?;
+            check(&enrollment["verifier"])?;
+        }
+        Ok(())
+    }
+
     fn resolve(&self, inv: &Value) -> Result<Value> {
         ensure!(
             self.enabled
@@ -187,16 +221,7 @@ pub(crate) fn resolve(home: &Path, inv: &Value) -> Result<Option<Value>> {
         // Keep the disabled policy through rollback. Both definition and
         // enrollment are authoritative, even if the caller omits placement.
         ensure!(inv["automationId"] != p.automation_id, "placement required");
-        for worker in inv["workerEnrollment"]["workers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            ensure!(
-                !p.choices.iter().any(|c| worker["id"] == c.enrollment),
-                "reserved worker"
-            );
-        }
+        p.check_generic(&inv["workerEnrollment"])?;
     }
     Ok(None)
 }
@@ -283,6 +308,17 @@ mod tests {
         let mut invocation = json!({"profile":PLACEMENT,"producerInstance":"local-authority","automationId":"pair",
             "automationRevision":1,"requestDigest":policy.request_digest,"workerEnrollment":enrollment});
         policy.enrollment = enrollment.clone();
+        assert!(policy.check_generic(&enrollment).is_err());
+        let mut old =
+            json!({"digest":enrollment["workers"][0],"verifier":enrollment["workers"][1]});
+        assert!(policy.check_generic(&old).is_err());
+        for name in ["digest", "verifier"] {
+            old[name]["id"] = json!(name);
+            old[name]["executableDigest"] = json!(digest(&json!(name)).unwrap());
+        }
+        assert!(policy.check_generic(&old).is_ok());
+        old["digest"]["id"] = json!("worker-implementer");
+        assert!(policy.check_generic(&old).is_err());
         let a = policy.resolve(&invocation).unwrap();
         invocation["familiarSelections"] = a.clone();
         let granted = &["analysis.read"];
