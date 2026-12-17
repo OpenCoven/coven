@@ -6206,8 +6206,13 @@ fn drain_chat_text(reader: &mut dyn Read, output: &mut Box<dyn FnMut(Vec<u8>) + 
             _ => {}
         }
         if !line.ends_with(b"\n") {
-            oversized = true;
-            continue;
+            if line.len() as u64 == MAX_LINE {
+                oversized = true;
+                continue;
+            }
+            // A short read without a delimiter reached EOF. Preserve a final
+            // complete envelope even if the process omitted its newline.
+            line.push(b'\n');
         }
         if std::mem::take(&mut oversized) {
             output(b"{\"type\":\"system\",\"subtype\":\"stderr\",\"text\":\"Oversized stream record omitted.\"}\n".to_vec());
@@ -6228,6 +6233,12 @@ fn drain_chat_text(reader: &mut dyn Read, output: &mut Box<dyn FnMut(Vec<u8>) + 
                         output(delta);
                     }
                 }
+                continue;
+            }
+            // Parsed JSON is UTF-8. Forward small envelopes directly without
+            // allocating a new reassembly buffer for each line.
+            if line.len() <= 8192 {
+                output(line.clone());
                 continue;
             }
         }
@@ -11740,13 +11751,14 @@ exit 0
 "#,
         );
         frames.push_str(&"a".repeat(1024 * 1024));
-        frames.push_str("tail\n{\"type\":\"result\"}\n");
+        frames.push_str("tail\n{\"type\":\"result\"}");
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = captured.clone();
         let mut callback: Box<dyn FnMut(Vec<u8>) + Send> =
             Box::new(move |chunk| sink.lock().unwrap().extend(chunk));
         drain_chat_text(&mut frames.as_bytes(), &mut callback);
         let bytes = captured.lock().unwrap();
+        assert!(bytes.ends_with(b"\n"));
         let lines = std::str::from_utf8(&bytes)
             .unwrap()
             .lines()

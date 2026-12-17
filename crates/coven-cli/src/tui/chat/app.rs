@@ -1576,11 +1576,7 @@ impl App {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.last_event_seq = self.stream_cursors.get(&stream_id).copied();
                     self.workspace = Default::default();
-                    self.browser.save_positions();
-                    self.browser = super::browser::Browser::for_home(
-                        self.coven_home.as_deref(),
-                        self.project_root.as_deref(),
-                    );
+                    self.browser.reset_review();
                     if let Ok(session) = self.client.get_session(&stream_id) {
                         self.workspace.bind(&session);
                     }

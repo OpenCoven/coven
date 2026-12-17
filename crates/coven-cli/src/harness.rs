@@ -3953,8 +3953,6 @@ mod tests {
         Ok(())
     }
 
-    /// A stream session takes its prompts on stdin, so the launch carries no
-    /// prompt argument: `agy` drops a `--print` prompt in that mode.
     #[test]
     fn agy_chat_applies_the_enforced_read_only_recipe_to_streams() -> anyhow::Result<()> {
         let (_temp_dir, specs) = installed_agy_specs()?;
@@ -3984,6 +3982,8 @@ mod tests {
         Ok(())
     }
 
+    /// A stream session takes its prompts on stdin, so the launch carries no
+    /// prompt argument: `agy` drops a `--print` prompt in that mode.
     #[test]
     fn installed_agy_recipe_launches_a_stream_session_without_a_prompt_argument(
     ) -> anyhow::Result<()> {
