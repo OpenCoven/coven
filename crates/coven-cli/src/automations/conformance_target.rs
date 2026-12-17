@@ -56,6 +56,12 @@ mod run_now_envelope_process_crash;
 mod run_now_process_crash;
 mod run_settlement_process_crash;
 mod runtime_authority_terminal_recovery;
+#[cfg(unix)]
+mod scoped_read_authority;
+#[cfg(unix)]
+mod scoped_read_fixture;
+#[cfg(unix)]
+mod scoped_read_process_crash;
 mod startup_wake_trace;
 mod tick_process_crash;
 mod timeout_enforcement_process_crash;
@@ -157,6 +163,18 @@ pub fn event_feed_crash_worker(request: &Value) -> Result<(), &'static str> {
 /// worker.
 pub fn cancellation_timeout_crash_worker(request: &Value) -> Result<(), &'static str> {
     cancellation_timeout_process_crash::worker(request)
+}
+
+/// Runs the isolated child side of the scoped read crash fixture. Scoped
+/// reads run only on Unix.
+pub fn scoped_read_crash_worker(request: &Value) -> Result<(), &'static str> {
+    #[cfg(unix)]
+    return scoped_read_process_crash::worker(request);
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        Err("conformance suite is unsupported")
+    }
 }
 
 const TARGET_CAPABILITY_SCHEMA_VERSION: &str = "coven.automations.conformance-target-capability.v1";
@@ -274,6 +292,11 @@ pub const RECEIPT_INTEGRITY_VALIDATION_SUITE: &str = "receipt-integrity-validati
 pub const RRULE_VOCABULARY_SUITE: &str = "rrule-vocabulary";
 pub const RUN_TERMINAL_MONOTONICITY_SUITE: &str = "run-terminal-monotonicity";
 pub const RUNTIME_AUTHORITY_TERMINAL_RECOVERY_SUITE: &str = "runtime-authority-terminal-recovery";
+/// Scoped reads run only on Unix, so only a Unix target offers their suites.
+#[cfg(unix)]
+pub const SCOPED_READ_AUTHORITY_SUITE: &str = "scoped-read-authority";
+#[cfg(unix)]
+pub const SCOPED_READ_PROCESS_CRASH_RECOVERY_SUITE: &str = "scoped-read-process-crash-recovery";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1694,6 +1717,15 @@ struct ExpectedRunTerminal {
     final_status: TerminalRunStatus,
 }
 
+#[cfg(unix)]
+const RUNTIME_AUTHORITY_SUITES: &[&str] = &[
+    RUNTIME_AUTHORITY_TERMINAL_RECOVERY_SUITE,
+    SCOPED_READ_AUTHORITY_SUITE,
+    SCOPED_READ_PROCESS_CRASH_RECOVERY_SUITE,
+];
+#[cfg(not(unix))]
+const RUNTIME_AUTHORITY_SUITES: &[&str] = &[RUNTIME_AUTHORITY_TERMINAL_RECOVERY_SUITE];
+
 #[must_use]
 pub fn capability() -> TargetCapability {
     TargetCapability {
@@ -1758,7 +1790,7 @@ pub fn capability() -> TargetCapability {
             },
             TargetProfileCapability {
                 profile: RUNTIME_AUTHORITY_PROFILE,
-                suites: vec![RUNTIME_AUTHORITY_TERMINAL_RECOVERY_SUITE],
+                suites: RUNTIME_AUTHORITY_SUITES.to_vec(),
             },
         ],
     }
@@ -2047,6 +2079,24 @@ pub fn evaluate(request: &Value) -> Result<TargetSuiteResult, &'static str> {
         }
         (RUNTIME_AUTHORITY_PROFILE, RUNTIME_AUTHORITY_TERMINAL_RECOVERY_SUITE) => {
             runtime_authority_terminal_recovery::evaluate(&request.vector)?
+        }
+        #[cfg(unix)]
+        (RUNTIME_AUTHORITY_PROFILE, SCOPED_READ_AUTHORITY_SUITE) => {
+            let (passed, observations) = scoped_read_authority::evaluate(&request.vector)?;
+            let mut result = result_for(&request.suite_id, &request.vector, passed)?;
+            if let Some(evidence) = result.evidence.as_mut() {
+                evidence["observations"] = json!(observations);
+            }
+            return Ok(result);
+        }
+        #[cfg(unix)]
+        (RUNTIME_AUTHORITY_PROFILE, SCOPED_READ_PROCESS_CRASH_RECOVERY_SUITE) => {
+            let (passed, observations) = scoped_read_process_crash::evaluate(&request.vector)?;
+            let mut result = result_for(&request.suite_id, &request.vector, passed)?;
+            if let Some(evidence) = result.evidence.as_mut() {
+                evidence["observations"] = json!(observations);
+            }
+            return Ok(result);
         }
         _ => return Err("conformance suite is unsupported"),
     };
@@ -4404,6 +4454,22 @@ fn scheduler_conformance_tempdir() -> Result<tempfile::TempDir, &'static str> {
             .tempdir_in(scratch)
             .map_err(|_| "conformance suite execution failed")
     }
+}
+
+/// A scratch folder for one scoped read case. Its name is short because a
+/// channel's socket path, beneath it, has to fit in about 100 bytes.
+#[cfg(unix)]
+fn scoped_read_tempdir() -> Result<tempfile::TempDir, &'static str> {
+    #[cfg(test)]
+    let scratch = std::path::PathBuf::from("/tmp");
+    #[cfg(not(test))]
+    let scratch =
+        std::env::var_os(CONFORMANCE_SCRATCH_ENV).ok_or("conformance suite execution failed")?;
+    tempfile::Builder::new()
+        .prefix("s")
+        .rand_bytes(3)
+        .tempdir_in(scratch)
+        .map_err(|_| "conformance suite execution failed")
 }
 
 #[cfg(not(test))]

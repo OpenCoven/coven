@@ -84,6 +84,17 @@ const FLAT_CANCELLATION_PROCESS_CRASH_TARGET_TIMEOUT_MS = 360_000;
 // hosts. Fixture hang guard only: this is not a recovery SLO or a production
 // deadline.
 const TIMEOUT_ENFORCEMENT_PROCESS_CRASH_TARGET_TIMEOUT_MS = 300_000;
+// Thirty-seven scoped read cases each build a private store and run one
+// attempt through it, and one case can need ten tries on a loaded host.
+// Fixture hang guard only: this is not a read or settlement SLO, or a
+// production deadline.
+const SCOPED_READ_AUTHORITY_TARGET_TIMEOUT_MS = 300_000;
+// Each of eight scoped read crash workers has a 30-second handshake guard, the
+// control also a 10-second exit guard, and each parent restart a 10-second
+// leadership wait; the store's busy waits and cleanup need room on loaded
+// hosts. Fixture hang guard only: this is not a recovery SLO or a production
+// deadline.
+const SCOPED_READ_PROCESS_CRASH_TARGET_TIMEOUT_MS = 420_000;
 // Each of seven held-settlement workers has a 10-second handshake guard, the
 // control also a 10-second exit guard, and each parent restart a 10-second
 // leadership wait; the store's busy waits and cleanup need room on loaded
@@ -818,6 +829,11 @@ async function invokeTarget(subject, operation, input) {
           : operation === "evaluate" &&
               input?.suiteId === "cancellation-timeout-process-crash-recovery"
             ? CANCELLATION_TIMEOUT_PROCESS_CRASH_TARGET_TIMEOUT_MS
+          : operation === "evaluate" && input?.suiteId === "scoped-read-authority"
+            ? SCOPED_READ_AUTHORITY_TARGET_TIMEOUT_MS
+          : operation === "evaluate" &&
+              input?.suiteId === "scoped-read-process-crash-recovery"
+            ? SCOPED_READ_PROCESS_CRASH_TARGET_TIMEOUT_MS
         : operation === "evaluate" &&
       input?.suiteId === "startup-reconciliation-wake"
         ? STARTUP_WAKE_TARGET_TIMEOUT_MS

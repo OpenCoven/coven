@@ -68,6 +68,16 @@ fn coven_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_coven"))
 }
 
+/// Scoped reads run only on Unix, so only a Unix target offers their suites.
+#[cfg(unix)]
+const RUNTIME_AUTHORITY_SUITES: &[&str] = &[
+    "runtime-authority-terminal-recovery",
+    "scoped-read-authority",
+    "scoped-read-process-crash-recovery",
+];
+#[cfg(not(unix))]
+const RUNTIME_AUTHORITY_SUITES: &[&str] = &["runtime-authority-terminal-recovery"];
+
 fn run_target(coven_home: &Path, operation: &str, input: Option<&Value>) -> anyhow::Result<Output> {
     let mut command = Command::new(coven_bin());
     command
@@ -193,7 +203,7 @@ fn native_target_capability_is_stateless_and_machine_readable() -> anyhow::Resul
                 },
                 {
                     "profile": "runtime_authority",
-                    "suites": ["runtime-authority-terminal-recovery"]
+                    "suites": RUNTIME_AUTHORITY_SUITES
                 }
             ]
         })
@@ -246,6 +256,101 @@ fn native_target_evaluates_runtime_authority_terminal_recovery_vectors() -> anyh
         "Error: conformance vector is invalid\n"
     );
     assert_eq!(std::fs::read_dir(temp_dir.path())?.count(), 0);
+    Ok(())
+}
+
+/// A scratch folder a channel's socket path fits beneath, as the runner's does.
+#[cfg(unix)]
+fn scoped_read_scratch() -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix("csr").tempdir_in("/tmp")
+}
+
+#[cfg(unix)]
+fn scoped_read_request(suite: &str, vectors: &str) -> anyhow::Result<Value> {
+    Ok(json!({
+        "schemaVersion": "coven.automations.conformance-suite-request.v1",
+        "profile": "runtime_authority",
+        "suiteId": suite,
+        "protocolArtifact": {},
+        "subjectArtifact": {},
+        "vector": serde_json::from_str::<Value>(vectors)?
+    }))
+}
+
+/// The suite passes as checked in, names every case, and leaves nothing
+/// behind. A changed expectation fails it without evidence, and a missing
+/// case or an unknown field is refused.
+#[cfg(unix)]
+fn assert_scoped_read_suite(suite: &str, vectors: &str, cases: usize) -> anyhow::Result<()> {
+    let scratch = scoped_read_scratch()?;
+    let coven_home = scratch.path().join("must-not-be-created");
+    let request = scoped_read_request(suite, vectors)?;
+    let output = run_target(&coven_home, "evaluate", Some(&request))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(response["suiteId"], suite);
+    assert_eq!(response["status"], "passed", "{response}");
+    assert_eq!(response["evidence"]["executedCases"], cases);
+    assert_eq!(response["evidence"]["passedCases"], cases);
+    let observations = response["evidence"]["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), cases);
+    let text = String::from_utf8(output.stdout)?;
+    assert!(!text.contains(scratch.path().to_str().unwrap()));
+    assert!(!coven_home.exists());
+    assert_eq!(std::fs::read_dir(scratch.path())?.count(), 0);
+
+    let invalid: [fn(&mut Value); 3] = [
+        |vector| {
+            vector["cases"].as_array_mut().unwrap().pop();
+        },
+        |vector| vector["cases"][1] = vector["cases"][0].clone(),
+        |vector| vector["cases"][0]["unexpected"] = json!("must-not-appear-in-errors"),
+    ];
+    for change in invalid {
+        let mut request = request.clone();
+        change(&mut request["vector"]);
+        let output = run_target(&coven_home, "evaluate", Some(&request))?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr)?,
+            "Error: conformance vector is invalid\n"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn native_target_evaluates_scoped_read_authority_vectors() -> anyhow::Result<()> {
+    assert_scoped_read_suite(
+        "scoped-read-authority",
+        include_str!("../../../conformance/automations/runner/scoped-read-authority.vectors.json"),
+        37,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn native_target_evaluates_scoped_read_process_crash_vectors() -> anyhow::Result<()> {
+    const SUITE: &str = "scoped-read-process-crash-recovery";
+    const VECTORS: &str = include_str!(
+        "../../../conformance/automations/runner/scoped-read-process-crash-recovery.vectors.json"
+    );
+    assert_scoped_read_suite(SUITE, VECTORS, 8)?;
+
+    // Expectations are compared: one changed outcome fails the suite.
+    let scratch = scoped_read_scratch()?;
+    let mut request = scoped_read_request(SUITE, VECTORS)?;
+    request["vector"]["cases"][0]["expected"]["closes"] = json!(1);
+    let output = run_target(&scratch.path().join("none"), "evaluate", Some(&request))?;
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(response["status"], "failed");
+    assert!(response.get("evidence").is_none());
     Ok(())
 }
 

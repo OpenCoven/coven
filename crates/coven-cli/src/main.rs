@@ -1902,6 +1902,8 @@ enum AutomationsConformanceCommand {
     EventFeedCrashWorker,
     #[command(hide = true, name = "cancellation-timeout-crash-worker")]
     CancellationTimeoutCrashWorker,
+    #[command(hide = true, name = "scoped-read-crash-worker")]
+    ScopedReadCrashWorker,
     #[command(about = "Print the native conformance suites supported by this binary")]
     Capability,
     #[command(about = "Evaluate one conformance suite request from standard input")]
@@ -5524,6 +5526,13 @@ fn run_automations_command(command: AutomationsCommand) -> Result<()> {
                 let request = serde_json::from_str(&payload)
                     .map_err(|_| anyhow!("conformance request is invalid"))?;
                 automations::conformance_target::cancellation_timeout_crash_worker(&request)
+                    .map_err(|message| anyhow!(message))
+            }
+            AutomationsConformanceCommand::ScopedReadCrashWorker => {
+                let payload = read_conformance_request(io::stdin().lock())?;
+                let request = serde_json::from_str(&payload)
+                    .map_err(|_| anyhow!("conformance request is invalid"))?;
+                automations::conformance_target::scoped_read_crash_worker(&request)
                     .map_err(|message| anyhow!(message))
             }
             AutomationsConformanceCommand::Capability => {

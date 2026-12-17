@@ -1,0 +1,308 @@
+{
+  "schemaVersion": "coven.automations.scoped-read-process-crash-recovery-vectors.v1",
+  "cases": [
+    {
+      "caseId": "read-in-flight",
+      "boundary": "read_in_flight",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served"
+        ],
+        "closes": 0,
+        "channelFolders": 1,
+        "afterExit": {
+          "occurrence": "running",
+          "reason": null,
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterRestart": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterDeadline": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "after-reads",
+      "boundary": "after_reads",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 0,
+        "channelFolders": 1,
+        "afterExit": {
+          "occurrence": "running",
+          "reason": null,
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterRestart": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterDeadline": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "after-close",
+      "boundary": "after_close",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 1,
+        "channelFolders": 0,
+        "afterExit": {
+          "occurrence": "running",
+          "reason": null,
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterRestart": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterDeadline": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence reports unknown observations; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "inside-session-end",
+      "boundary": "inside_session_end",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 1,
+        "channelFolders": 0,
+        "afterExit": {
+          "occurrence": "running",
+          "reason": null,
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterRestart": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence is partial or ambiguous; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterDeadline": {
+          "occurrence": "recovery_required",
+          "reason": "authenticated runtime terminal evidence is partial or ambiguous; recovery required",
+          "receipt": "none",
+          "run": "running"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "after-session-end",
+      "boundary": "after_session_end",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 1,
+        "channelFolders": 0,
+        "afterExit": {
+          "occurrence": "running",
+          "reason": null,
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterRestart": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "afterDeadline": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "inside-settlement",
+      "boundary": "inside_settlement",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 1,
+        "channelFolders": 0,
+        "afterExit": {
+          "occurrence": "running",
+          "reason": null,
+          "receipt": "none",
+          "run": "running"
+        },
+        "afterRestart": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "afterDeadline": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "after-settlement",
+      "boundary": "after_settlement",
+      "expected": {
+        "terminated": true,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 1,
+        "channelFolders": 0,
+        "afterExit": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "afterRestart": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "afterDeadline": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    },
+    {
+      "caseId": "uninterrupted-control",
+      "boundary": "none",
+      "expected": {
+        "terminated": false,
+        "commitments": [
+          "read_file:served",
+          "read_file:served"
+        ],
+        "closes": 1,
+        "channelFolders": 0,
+        "afterExit": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "afterRestart": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "afterDeadline": {
+          "occurrence": "succeeded",
+          "reason": null,
+          "receipt": "verified:succeeded",
+          "run": "succeeded"
+        },
+        "channelFoldersAfterRestart": 0,
+        "readsReplayed": false,
+        "decisions": 1,
+        "stops": 0,
+        "launches": 0,
+        "integrityOk": true,
+        "replayIsNoop": true
+      }
+    }
+  ]
+}

@@ -310,25 +310,7 @@ pub(in crate::automations) fn prepare(
     }
     let key = credential::load(request.coven_home)?.ok_or(AdmissionError::KeyMissing)?;
     let environment = environment(service, &program, &launch.home(), &key)?;
-    let protected = protected_paths(request.coven_home, request.owner_home, launch.root());
-    let protected: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
-    let reader = ScopedReader::new(
-        request.scopes,
-        &[(RootKind::Project, request.project)],
-        &protected,
-        service.policy,
-    )
-    .map_err(AdmissionError::Grant)?;
-    let limits = Limits {
-        operation: service.operation_time,
-        deadline: request.deadline,
-    };
-    let channel = Channel::open(
-        &super::channel::runtime_dir(request.coven_home),
-        request.relay,
-        |gate| Service::new(reader, gate, limits),
-        gate,
-    )?;
+    let channel = open_channel(&request, service, launch.root(), gate)?;
     let mut args: Vec<String> = envelope.args.iter().map(|arg| (*arg).to_owned()).collect();
     args.push("--mcp-config".to_owned());
     args.push(text(channel.config_path())?);
@@ -341,6 +323,40 @@ pub(in crate::automations) fn prepare(
         channel: Some(channel),
         launch,
     })
+}
+
+/// Builds the reader over the request's grant, with `COVEN_HOME`, the launch
+/// folder and the owner's harness folders protected, and opens the attempt's
+/// channel under `gate`.
+///
+/// It checks nothing about the harness and starts none. [`prepare`] calls it
+/// only once the harness is admitted. Its one other caller,
+/// `trusted_launch::open_channel_without_harness`, has no harness to admit.
+pub(in crate::automations) fn open_channel(
+    request: &Request<'_>,
+    service: &ServiceBinding,
+    launch_root: &Path,
+    gate: Box<dyn Gate>,
+) -> Result<Channel, AdmissionError> {
+    let protected = protected_paths(request.coven_home, request.owner_home, launch_root);
+    let protected: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
+    let reader = ScopedReader::new(
+        request.scopes,
+        &[(RootKind::Project, request.project)],
+        &protected,
+        service.policy,
+    )
+    .map_err(AdmissionError::Grant)?;
+    let limits = Limits {
+        operation: service.operation_time,
+        deadline: request.deadline,
+    };
+    Ok(Channel::open(
+        &super::channel::runtime_dir(request.coven_home),
+        request.relay,
+        |gate| Service::new(reader, gate, limits),
+        gate,
+    )?)
 }
 
 /// What admission checks that needs no grant: the envelope runs the scoped
