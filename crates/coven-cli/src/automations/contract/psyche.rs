@@ -309,6 +309,8 @@ pub(crate) fn descriptor_digest() -> String {
 pub(crate) fn digest(value: &Value) -> Result<String> {
     Ok(format!("sha256:{}", sha256_hex(&canonicalize(value)?)))
 }
+pub(crate) const FINITE_REFERENCE: &str = "registration:v1:";
+
 pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String> {
     let action = def
         .authority
@@ -320,13 +322,16 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
         .and_then(|a| a.psyche_finite_outcome.as_ref())
     {
         if action.and_then(PsycheRequest::dispatch_profile) != Some(OUTCOME_PAIR_PROFILE)
-            || !pin.strip_prefix("sha256:").is_some_and(|v| {
-                v.len() == 64
-                    && v.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
+            || !pin
+                .strip_prefix("sha256:")
+                .or_else(|| pin.strip_prefix(FINITE_REFERENCE))
+                .is_some_and(|v| {
+                    v.len() == 64
+                        && v.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
         {
-            return Err("finite outcome requires an exact v2 checker and agreement digest".into());
+            return Err("finite outcome requires a v2 checker and exact agreement digest or registration reference".into());
         }
     }
     let restrictions = def

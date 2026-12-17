@@ -2957,6 +2957,13 @@ mod pair_outcomes {
     }
 
     fn finite_setup(expected: &str) -> (Home, tempfile::TempDir, finite::Terms) {
+        finite_definition(expected, None)
+    }
+
+    fn finite_definition(
+        expected: &str,
+        reference: Option<&str>,
+    ) -> (Home, tempfile::TempDir, finite::Terms) {
         let home = Home::new();
         home.register("register:pair:1");
         let project = tempfile::tempdir().unwrap();
@@ -2964,11 +2971,12 @@ mod pair_outcomes {
         let mut def = digest_definition(project.path(), "ACTIVE");
         let pin = sha("accepted agreement");
         def["authority"]["psycheRequest"] = pair_request(OUTCOME, Some(&sha(expected)));
-        def["authority"]["psycheFiniteOutcome"] = json!(pin);
+        def["authority"]["psycheFiniteOutcome"] = json!(reference.unwrap_or(&pin));
         submit_definition(&home, def);
         let now = UtcTime::now().timestamp_millis();
         let familiar = home.head().head;
         let t = finite::Terms {
+            registration: None,
             root: "first-run".into(),
             revision: 1,
             previous: None,
@@ -2988,6 +2996,127 @@ mod pair_outcomes {
             repairs: 1,
         };
         (home, project, t)
+    }
+
+    #[test]
+    fn finite_registration_rejects_malformed_references_and_other_profiles() {
+        let project = tempfile::tempdir().unwrap();
+        let mut def = digest_definition(project.path(), "ACTIVE");
+        let reference = format!("registration:v1:{}", "a".repeat(64));
+        let valid = |d: &Value| {
+            let typed: RoutineDefinition = serde_json::from_value(d.clone()).unwrap();
+            validate_definition(&typed).is_ok()
+        };
+        def["authority"]["psycheFiniteOutcome"] = json!(reference);
+        assert!(!valid(&def));
+        def["authority"]["psycheRequest"] = pair_request(OUTCOME, Some(&sha("expected")));
+        assert!(valid(&def));
+        for changed in [
+            reference.to_uppercase(),
+            reference.replace("v1", "v2"),
+            reference[..reference.len() - 1].to_owned(),
+            format!("{reference}0"),
+            "registration:v1:".into(),
+        ] {
+            def["authority"]["psycheFiniteOutcome"] = json!(changed);
+            assert!(!valid(&def));
+        }
+    }
+
+    #[test]
+    fn finite_registration_binds_the_owner_once_and_charges_only_the_accepted_pin() {
+        let reference = format!("registration:v1:{}", "b".repeat(64));
+        let (mut home, _project, mut t) = finite_definition("corrected", Some(&reference));
+        assert!(run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).is_err());
+        assert!(packet(&home.conn, KEY).unwrap().is_none());
+
+        let grant = crate::automations::owner_grants::activation_grant(&home.conn, "digest", 1)
+            .unwrap()
+            .unwrap();
+        let ledger = home.head();
+        let raw: String = home
+            .conn
+            .query_row(
+                "SELECT definition_json FROM automation_definitions WHERE id='digest'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let definition: Value = serde_json::from_str(&raw).unwrap();
+        let subject = digest(&json!(["psyche.finite-subject.v1",{
+            "dispatch":{
+                "principal":grant.principal_id, "proof":format!("owner-grant:{}",grant.request_digest),
+                "audience":"psyche.automation.v1", "automation":"digest","revision":1,
+                "definition":digest(&definition).unwrap(), "root":ledger.root.root_id,
+                "identity":ledger.head.revision_id, "declaration":format!("sha256:{}",ledger.head.declaration_digest),
+                "policy":"familiar-freshness:v1","ceiling":300
+            },
+            "generation":ledger.root.generation,"bundle":format!("sha256:{}",ledger.head.bundle_digest),
+            "restrictions":digest(&definition["authority"]).unwrap()
+        }])).unwrap();
+        // Synthetic owner acceptance happens after the definition has its final bytes.
+        t.pin = digest(&json!(["accepted", subject, t.checker])).unwrap();
+        t.registration = Some(finite::Registration {
+            reference: reference.clone(),
+            automation_revision: 1,
+            subject: sha("substitute"),
+        });
+        let tx = home.conn.unchecked_transaction().unwrap();
+        assert!(finite::install(&tx, &t).is_err());
+        t.registration.as_mut().unwrap().subject = subject;
+        finite::install(&tx, &t).unwrap();
+        tx.rollback().unwrap();
+        assert!(run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).is_err());
+        assert!(packet(&home.conn, KEY).unwrap().is_none());
+
+        let tx = home.conn.unchecked_transaction().unwrap();
+        finite::install(&tx, &t).unwrap();
+        let mut other: finite::Terms = serde_json::from_value(json!(t)).unwrap();
+        other.pin = sha("other agreement");
+        other.root = "other-root".into();
+        assert!(finite::install(&tx, &other).is_err());
+        tx.commit().unwrap();
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        home.conn = crate::store::open_store(&crate::api::store_path(home.path())).unwrap();
+        let replay = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        assert_eq!(accepted["packet"], replay["packet"]);
+        run(
+            settle(OUTCOME, &accepted["result"]),
+            &home.conn,
+            home.path(),
+            pair_host,
+        )
+        .unwrap();
+        let tx = home.conn.unchecked_transaction().unwrap();
+        let count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='check'",
+                [&t.pin],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(finite::reserve_repair(&tx, home.path(), &reference, KEY).is_err());
+        assert!(finite::reserve_repair(&tx, home.path(), &t.pin, KEY).unwrap());
+        assert!(!finite::reserve_repair(&tx, home.path(), &t.pin, KEY).unwrap());
+        finite::entry(&tx, &accepted["packet"]).unwrap();
+        let mut changed = accepted["packet"].clone();
+        changed["executionBinding"]["principal"]["authorizationProofRef"] = json!("other");
+        assert!(finite::entry(&tx, &changed).is_err());
+        finite::revoke(&tx, &t.pin).unwrap();
+        assert!(finite::entry(&tx, &accepted["packet"]).is_err());
+        tx.rollback().unwrap();
+        let (_, paused) = route_action_with_authority(
+            json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:registered"}),
+            &home.conn,
+            &NoopSessionRuntime,
+            CommandAuthority::OwnerLocal,
+        );
+        assert!(paused.accepted);
+        let tx = home.conn.unchecked_transaction().unwrap();
+        assert!(finite::entry(&tx, &accepted["packet"]).is_err());
+        assert!(finite::reserve_repair(&tx, home.path(), &t.pin, KEY).is_err());
+        tx.rollback().unwrap();
     }
 
     #[test]

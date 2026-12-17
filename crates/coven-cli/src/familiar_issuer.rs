@@ -32,8 +32,8 @@ use crate::familiar_ledger::{self, LedgerHead, RevisionRecord};
 
 /// The verifier's fixed v1 ceiling, which the binding also states as its own
 /// freshness bound. Coven's projection carries it as `freshnessBoundSeconds`.
-const FRESHNESS_BOUND_SECONDS: u16 = 300;
-const FRESHNESS_POLICY_VERSION: &str = "familiar-freshness:v1";
+pub(crate) const FRESHNESS_BOUND_SECONDS: u16 = 300;
+pub(crate) const FRESHNESS_POLICY_VERSION: &str = "familiar-freshness:v1";
 const POLICY_VERSION: &str = "coven-familiar-binding-policy:v1";
 
 pub(crate) const FAMILIAR_BINDINGS_SCHEMA_SQL: &str = "

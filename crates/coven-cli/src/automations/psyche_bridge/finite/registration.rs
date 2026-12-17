@@ -1,0 +1,124 @@
+//! The definition refers to a unique owner registration, never its own digest.
+//! Only an independently accepted projection supplies the final fingerprint.
+use super::*;
+use crate::automations::owner_grants;
+
+#[derive(serde::Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Registration {
+    pub reference: String,
+    pub automation_revision: u64,
+    /// Accepted psyche.finite-subject.v1 pin from the agreement.
+    pub subject: String,
+}
+
+pub(super) fn resolve(conn: &Connection, reference: &str, packet: &Value) -> Result<Terms> {
+    ensure!(
+        !conn.is_autocommit() && schema::has(conn, Adjunct::Finite)?,
+        "missing agreement"
+    );
+    let pin: String = conn.query_row(
+        "SELECT pin FROM automation_psyche_finite_v1 WHERE kind='terms' AND operation=?1",
+        [reference],
+        |r| r.get(0),
+    )?;
+    let t = current(conn, &pin)?;
+    ensure!(t.reference() == reference, "changed agreement reference");
+    check(&t, packet)?;
+    if let Some(link) = &t.registration {
+        link.verify(conn, &t, Some(packet))?;
+    }
+    Ok(t)
+}
+
+impl Registration {
+    pub(super) fn verify(
+        &self,
+        conn: &Connection,
+        t: &Terms,
+        packet: Option<&Value>,
+    ) -> Result<()> {
+        let resolved = self.owner_subject(conn, t, packet)?;
+        ensure!(
+            digest(&json!(["psyche.finite-subject.v1", resolved]))? == self.subject,
+            "accepted owner subject differs"
+        );
+        Ok(())
+    }
+
+    fn owner_subject(&self, conn: &Connection, t: &Terms, packet: Option<&Value>) -> Result<Value> {
+        let revision = self.automation_revision;
+        let stored_revision = i64::try_from(revision)?;
+        ensure!(
+            self.reference
+                .strip_prefix(FINITE_REFERENCE)
+                .is_some_and(valid)
+                && revision > 0
+                && owner_grants::current_and_active(conn, &t.automation, revision)?.is_ok(),
+            "invalid or inactive finite registration"
+        );
+        let (def, hash) = definition_at_revision(conn, &t.automation, revision)?;
+        let raw: String = conn.query_row(
+            "SELECT definition_json FROM automation_definitions WHERE id=?1 AND revision=?2",
+            params![t.automation, stored_revision],
+            |r| r.get(0),
+        )?;
+        let stored: Value = serde_json::from_str(&raw)?;
+        profile_request(&def, OUTCOME_PAIR_PROFILE)?;
+        ensure!(
+            hash == t.definition
+                && digest(&stored)? == format!("sha256:{hash}")
+                && stored["authority"]["psycheFiniteOutcome"] == self.reference,
+            "changed registered definition"
+        );
+        let grant: String = conn.query_row(
+            "SELECT g.request_digest FROM automation_owner_grants g
+             JOIN automation_owner_principal p ON p.singleton=1 AND p.principal_id=g.principal_id
+             JOIN automation_command_adoptions c ON c.adoption_key=g.adoption_key
+             AND c.command=g.command AND c.outcome='committed' AND c.revision=g.revision
+             AND c.automation_id=g.automation_id AND c.request_digest=g.request_digest
+             WHERE g.authority='owner_local' AND g.automation_id=?1 AND g.revision=?2 AND g.principal_id=?3",
+             params![t.automation,stored_revision,t.principal], |r| r.get(0))?;
+        let live = crate::familiar_ledger::live_head(
+            conn,
+            def.familiar_id.as_deref().context("missing familiar")?,
+        )?
+        .context("missing active familiar")?;
+        ensure!(
+            live.root.retired_at.is_none()
+                && live.head.revoked_at.is_none()
+                && live.head.status == "active"
+                && live.head.revision_id == t.familiar_revision
+                && live.head.declaration_digest == t.declaration
+                && valid(&grant),
+            "changed registered subject"
+        );
+        let proof = format!("owner-grant:{grant}");
+        let policy = crate::familiar_issuer::FRESHNESS_POLICY_VERSION;
+        let ceiling = crate::familiar_issuer::FRESHNESS_BOUND_SECONDS;
+        if let Some(p) = packet {
+            let b = &p["executionBinding"];
+            let f = &b["familiar"];
+            ensure!(
+                b["base"]["automationRevision"] == revision
+                    && b["principal"]["authorizationProofRef"] == proof
+                    && f["familiarRootId"] == live.root.root_id
+                    && f["freshnessPolicyVersion"] == policy
+                    && f["freshnessBoundSeconds"] == ceiling
+                    && p["invocation"]["audience"] == "psyche.automation.v1",
+                "registered packet differs"
+            );
+        }
+        Ok(json!({
+            "dispatch": {
+                "principal": t.principal, "proof": proof, "audience":"psyche.automation.v1",
+                "automation":t.automation, "revision":revision, "definition":format!("sha256:{hash}"),
+                "root":live.root.root_id, "identity":live.head.revision_id,
+                "declaration":format!("sha256:{}",live.head.declaration_digest),
+                "policy":policy,"ceiling":ceiling
+            },
+            "generation": live.root.generation, "bundle":format!("sha256:{}",live.head.bundle_digest),
+            "restrictions":digest(&stored["authority"])?
+        }))
+    }
+}

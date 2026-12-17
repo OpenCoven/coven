@@ -3,6 +3,7 @@ use super::*;
 fn terms(n: u8) -> Terms {
     let now = UtcTime::now().timestamp_millis();
     Terms {
+        registration: None,
         root: format!("root-{n}"),
         revision: 1,
         previous: None,
