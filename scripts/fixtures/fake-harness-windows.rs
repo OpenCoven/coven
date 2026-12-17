@@ -1,6 +1,6 @@
 use std::env;
 use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
@@ -29,6 +29,14 @@ fn main() {
         println!("codex 0.0.0-fake");
     } else if args.first().is_some_and(|argument| argument == "login") {
         println!("fake codex login ok");
+    } else if env::var("COVEN_FAKE_LIVE").as_deref() == Ok("1") {
+        println!("fixture ready");
+        for line in io::stdin().lock().lines() {
+            let line = line.expect("failed reading fixture turn");
+            if let Some(turn) = line.strip_prefix("turn ") {
+                println!("reply {turn} done");
+            }
+        }
     } else {
         println!("fake codex harness=codex");
         println!("fake codex complete: {prompt}");
