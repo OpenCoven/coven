@@ -2,7 +2,7 @@
   "schema": "coven.psyche-qualification.v1",
   "psyche": {
     "repository": "https://github.com/OpenCoven/psyche",
-    "revision": "59ed3b7628dcff456f57bc6b76f724ce8e0a3db7"
+    "revision": "a8806a6f04f81c8c87b5fa6ecf913f581abeaf94"
   },
   "predecessors": {
     "digest": {
