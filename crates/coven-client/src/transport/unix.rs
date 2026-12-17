@@ -17,6 +17,17 @@ use crate::{
 const MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MIN_READ_TIMEOUT: Duration = Duration::from_millis(1);
+/// Shorter than the daemon's 5 s keep-alive idle timeout so the client drops
+/// aging idle sockets locally instead of racing server-side idle closure.
+const KEEP_ALIVE_CLIENT_IDLE_LIMIT: Duration = Duration::from_secs(3);
+
+/// An authenticated owner-local Unix socket retained for HTTP/1.1 keep-alive
+/// reuse across sequential `DaemonClient` calls to the same daemon instance.
+pub(crate) struct KeepAliveStream {
+    stream: UnixStream,
+    peer_identity: PeerIdentity,
+    last_used: Instant,
+}
 
 struct RetainedRequestOptions {
     timeout: Duration,
@@ -28,6 +39,15 @@ struct RetainedRequestOptions {
 struct FramedResponse {
     response: HttpResponse,
     buffered_remainder: Vec<u8>,
+    server_keep_alive: bool,
+    advertises_keep_alive: bool,
+}
+
+struct ParsedResponseHeaders {
+    status: u16,
+    content_length: usize,
+    server_keep_alive: bool,
+    advertises_keep_alive: bool,
 }
 
 pub(crate) fn request(
@@ -86,10 +106,12 @@ fn request_bound(
             bind_process_identity: false,
         },
     )?;
+    let advertises_keep_alive = pending.advertises_keep_alive;
     let (response, peer_identity) = pending.into_response_and_peer()?;
     Ok(TransportResponse {
         response,
         peer_identity,
+        advertises_keep_alive,
     })
 }
 
@@ -116,11 +138,132 @@ pub(super) fn request_until(
             bind_process_identity: false,
         },
     )?;
+    let advertises_keep_alive = pending.advertises_keep_alive;
     let (response, peer_identity) = pending.into_response_and_peer()?;
     Ok(TransportResponse {
         response,
         peer_identity,
+        advertises_keep_alive,
     })
+}
+
+/// Send one bound HTTP/1.1 keep-alive request, reusing `cached` when the
+/// socket path still resolves to the exact bound daemon inode and the idle
+/// socket shows neither EOF nor stray bytes. Never automatically replays a
+/// request once bytes have been written.
+pub(super) fn request_keep_alive(
+    endpoint: &DaemonEndpoint,
+    cached: &mut Option<KeepAliveStream>,
+    method: &'static str,
+    path: &str,
+    body: Option<&[u8]>,
+    expected_peer: &PeerIdentity,
+    caller_deadline: Option<Instant>,
+) -> Result<TransportResponse, ClientError> {
+    let started = Instant::now();
+    let deadline = started.checked_add(RESPONSE_TIMEOUT).ok_or_else(|| {
+        ClientError::InvalidHttpResponse("request deadline overflowed".to_owned())
+    })?;
+    let deadline = caller_deadline.map_or(deadline, |caller| deadline.min(caller));
+
+    let reusable = match cached.take() {
+        Some(conn)
+            if conn.peer_identity == *expected_peer
+                && conn.last_used.elapsed() < KEEP_ALIVE_CLIENT_IDLE_LIMIT =>
+        {
+            match validated_socket_identity(endpoint) {
+                Ok(identity)
+                    if identity.device != expected_peer.socket_device
+                        || identity.inode != expected_peer.socket_inode =>
+                {
+                    return Err(ClientError::DaemonInstanceChanged);
+                }
+                Ok(_) if stream_is_reusable_idle(&conn.stream) => {
+                    Some((conn.stream, conn.peer_identity))
+                }
+                Ok(_) | Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+
+    let (mut stream, peer_identity) = match reusable {
+        Some(pair) => pair,
+        None => {
+            let (stream, peer_identity) = connect_with_deadline(endpoint, deadline, false)?;
+            if &peer_identity != expected_peer {
+                return Err(ClientError::DaemonInstanceChanged);
+            }
+            stream
+                .set_nonblocking(true)
+                .map_err(|source| ClientError::Io {
+                    operation: UNIX_CONFIGURE_WRITES_OPERATION,
+                    source,
+                })?;
+            (stream, peer_identity)
+        }
+    };
+
+    let body = body.unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    const WRITE_OPERATION: &str = "failed to write Coven daemon request";
+    write_with_deadline(&mut stream, request.as_bytes(), deadline, WRITE_OPERATION)?;
+    write_with_deadline(&mut stream, body, deadline, WRITE_OPERATION)?;
+
+    let framed = read_framed_response(
+        &mut stream,
+        started,
+        deadline,
+        response_request_kind(method, path),
+        MAX_RESPONSE_BODY_BYTES,
+    )?;
+    if !framed.buffered_remainder.is_empty() {
+        return Err(ClientError::InvalidHttpResponse(
+            "daemon sent bytes after its response completed".to_owned(),
+        ));
+    }
+    if framed.server_keep_alive {
+        *cached = Some(KeepAliveStream {
+            stream,
+            peer_identity: peer_identity.clone(),
+            last_used: Instant::now(),
+        });
+    }
+    Ok(TransportResponse {
+        response: framed.response,
+        peer_identity,
+        advertises_keep_alive: framed.advertises_keep_alive,
+    })
+}
+
+fn stream_is_reusable_idle(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let mut byte = [0_u8; 1];
+    // SAFETY: `byte` is a valid 1-byte buffer and `stream` owns a live socket
+    // descriptor. `MSG_PEEK | MSG_DONTWAIT` inspects peer EOF or unread bytes
+    // without blocking or consuming buffered data.
+    let result = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if result >= 0 {
+        // 0 means the peer already closed the idle socket; >0 means unexpected
+        // unsolicited bytes arrived on an idle connection.
+        return false;
+    }
+    let error = std::io::Error::last_os_error();
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
 }
 
 pub(crate) fn request_with_timeout(
@@ -178,6 +321,7 @@ pub(crate) struct AuthenticatedUnixResponse {
     stream: UnixStream,
     deadline: Instant,
     buffered_remainder: Vec<u8>,
+    advertises_keep_alive: bool,
 }
 
 impl AuthenticatedUnixResponse {
@@ -325,6 +469,7 @@ fn request_retaining_connection_bound(
         stream,
         deadline,
         buffered_remainder: framed.buffered_remainder,
+        advertises_keep_alive: framed.advertises_keep_alive,
     })
 }
 
@@ -906,20 +1051,20 @@ fn read_framed_response_with_clock<R: Read>(
     };
     let mut received = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 4096];
-    let (status, body_start, content_length) = loop {
+    let (parsed, body_start) = loop {
         if let Some((header_end, body_start)) = find_header_end(&received) {
             if header_end > MAX_RESPONSE_HEADERS_BYTES {
                 return Err(ClientError::InvalidHttpResponse(format!(
                     "response headers exceeded {MAX_RESPONSE_HEADERS_BYTES} bytes"
                 )));
             }
-            let (status, content_length) = parse_headers(&received[..header_end])?;
-            if content_length > max_response_body_bytes {
+            let parsed = parse_headers(&received[..header_end])?;
+            if parsed.content_length > max_response_body_bytes {
                 return Err(ClientError::ResponseTooLarge {
                     max_bytes: max_response_body_bytes,
                 });
             }
-            break (status, body_start, content_length);
+            break (parsed, body_start);
         }
         if received.len() > MAX_RESPONSE_HEADERS_BYTES {
             return Err(ClientError::InvalidHttpResponse(format!(
@@ -940,6 +1085,7 @@ fn read_framed_response_with_clock<R: Read>(
             &mut now,
         )?;
     };
+    let content_length = parsed.content_length;
 
     while received.len().saturating_sub(body_start) < content_length {
         let remaining = content_length - (received.len() - body_start);
@@ -973,10 +1119,12 @@ fn read_framed_response_with_clock<R: Read>(
     }
     Ok(FramedResponse {
         response: HttpResponse {
-            status,
+            status: parsed.status,
             body: body_and_remainder,
         },
         buffered_remainder,
+        server_keep_alive: parsed.server_keep_alive,
+        advertises_keep_alive: parsed.advertises_keep_alive,
     })
 }
 
@@ -1063,7 +1211,7 @@ fn read_timeout_until(deadline: Instant, now: Instant) -> Result<Duration, Clien
     )
 }
 
-fn parse_headers(headers: &[u8]) -> Result<(u16, usize), ClientError> {
+fn parse_headers(headers: &[u8]) -> Result<ParsedResponseHeaders, ClientError> {
     let headers = std::str::from_utf8(headers)
         .map_err(|_| ClientError::InvalidHttpResponse("headers were not UTF-8".to_owned()))?;
     let status = headers
@@ -1073,6 +1221,9 @@ fn parse_headers(headers: &[u8]) -> Result<(u16, usize), ClientError> {
         .and_then(|status| status.parse().ok())
         .ok_or_else(|| ClientError::InvalidHttpResponse("missing HTTP status".to_owned()))?;
     let mut content_length = None;
+    let mut connection_keep_alive = false;
+    let mut connection_close = false;
+    let mut advertises_keep_alive = false;
     for line in headers.lines().skip(1) {
         let Some((name, value)) = line.split_once(':') else {
             return Err(ClientError::InvalidHttpResponse(
@@ -1094,12 +1245,28 @@ fn parse_headers(headers: &[u8]) -> Result<(u16, usize), ClientError> {
             content_length = Some(value.trim().parse().map_err(|_| {
                 ClientError::InvalidHttpResponse("invalid Content-Length header".to_owned())
             })?);
+        } else if name.eq_ignore_ascii_case("connection") {
+            for token in value.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("keep-alive") {
+                    connection_keep_alive = true;
+                } else if token.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-coven-keep-alive") && value.trim() == "1" {
+            advertises_keep_alive = true;
         }
     }
     let content_length = content_length.ok_or_else(|| {
         ClientError::InvalidHttpResponse("missing Content-Length header".to_owned())
     })?;
-    Ok((status, content_length))
+    let server_keep_alive = connection_keep_alive && !connection_close;
+    Ok(ParsedResponseHeaders {
+        status,
+        content_length,
+        server_keep_alive,
+        advertises_keep_alive: advertises_keep_alive || server_keep_alive,
+    })
 }
 
 fn find_header_end(response: &[u8]) -> Option<(usize, usize)> {

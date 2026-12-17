@@ -73,7 +73,11 @@ pub(crate) struct PeerIdentity;
 pub(crate) struct TransportResponse {
     pub(crate) response: HttpResponse,
     pub(crate) peer_identity: PeerIdentity,
+    pub(crate) advertises_keep_alive: bool,
 }
+
+#[cfg(unix)]
+pub(crate) use unix::KeepAliveStream;
 
 /// Writes `buf` to a stream already in nonblocking mode, bounded by
 /// `deadline`. `WouldBlock`/`TimedOut` are treated as "try again" rather than
@@ -145,6 +149,51 @@ pub(crate) fn request_bound(
     expected_peer: &PeerIdentity,
 ) -> Result<TransportResponse, ClientError> {
     request_with_peer(endpoint, method, path, body, Some(expected_peer))
+}
+
+#[cfg(unix)]
+pub(crate) fn request_bound_keep_alive(
+    endpoint: &DaemonEndpoint,
+    cached: &mut Option<KeepAliveStream>,
+    method: &'static str,
+    path: &str,
+    body: Option<&[u8]>,
+    expected_peer: &PeerIdentity,
+    caller_deadline: Option<Instant>,
+) -> Result<TransportResponse, ClientError> {
+    validate_request_line(method, path)?;
+    if let Some(body) = body {
+        if body.len() > MAX_REQUEST_BODY_BYTES {
+            return Err(ClientError::RequestTooLarge {
+                max_bytes: MAX_REQUEST_BODY_BYTES,
+                actual_bytes: body.len(),
+            });
+        }
+    }
+    if let Some(deadline) = caller_deadline {
+        if deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .is_none()
+        {
+            return Err(ClientError::Io {
+                operation: "daemon request deadline expired",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "daemon request deadline expired",
+                ),
+            });
+        }
+    }
+    unix::request_keep_alive(
+        endpoint,
+        cached,
+        method,
+        path,
+        body,
+        expected_peer,
+        caller_deadline,
+    )
 }
 
 /// Use one caller deadline across negotiation and the bound diagnostic request.
