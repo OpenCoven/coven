@@ -3,28 +3,30 @@ import test from 'node:test';
 import { verifyExchange } from './packaged-recovery.mjs';
 
 const id = 'sample';
-const rows = [
-  ['output', 'fixture ready\r\n'],
-  ['input', 'turn 1\n'],
-  ['output', 'turn 1\r\nreply '],
-  ['output', '1 done\r\n'],
-  ['input', 'turn 2\n'],
-  ['output', 'reply 2 done\n'],
-  ['kill', null],
-  ['exit', null]
-].map(([kind, data], seq) => ({
-  seq, session_id: id, kind,
-  payload_json: JSON.stringify(data === null ? { status: kind === 'kill' ? 'killed' : 'failed' } : { data })
-}));
+function exchange(enter) {
+  return [
+    ['output', 'fixture ready\r\n'],
+    ['input', `turn 1${enter}`],
+    ['output', 'turn 1\r\nreply '],
+    ['output', '1 done\r\n'],
+    ['input', `turn 2${enter}`],
+    ['output', 'reply 2 done\n'],
+    ['kill', null],
+    ['exit', null]
+  ].map(([kind, data], seq) => ({
+    seq, session_id: id, kind,
+    payload_json: JSON.stringify(data === null ? { status: kind === 'kill' ? 'killed' : 'failed' } : { data })
+  }));
+}
+
+const rows = exchange('\n');
 
 test('accepts split output and ignores PTY input echo', () => {
   verifyExchange(id, rows, 2, 'linux');
 });
 
 test('ConPTY turns preserve the exact Enter key in durable input', () => {
-  const conpty = rows.map(event => event.kind === 'input'
-    ? { ...event, payload_json: JSON.stringify({ data: JSON.parse(event.payload_json).data.replace('\n', '\r') }) }
-    : event);
+  const conpty = exchange('\r');
   verifyExchange(id, conpty, 2, 'win32');
   assert.throws(() => verifyExchange(id, rows, 2, 'win32'));
   assert.throws(() => verifyExchange(id, conpty, 2, 'linux'));
