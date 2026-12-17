@@ -27,9 +27,19 @@ Every top-level entry is exactly one of:
 
 | Class | Created by | Rule |
 |---|---|---|
-| **daemon** | the Rust daemon and CLI | Names are fixed in code (`coven.sqlite3*`, `coven.sock`, `daemon.json`, `*.lock`, `daemon*.log`, `familiars.toml`, `repos.toml`, `config.toml`, `privacy.toml`, `adapters/`, `bin/`, `engine/`, `runtime/`, `defaults/`, `mobile/`, `policy/`). Clients and familiars never rename, move, or clean these. A lock or socket whose PID is dead is a **bug report**, not a cleanup task. |
+| **daemon** | the Rust daemon and CLI | Names are fixed in code (`coven.sqlite3*`, `coven.sock`, `daemon.json`, `*.lock`, `daemon*.log`, `familiars.toml`, `remote-screens.toml`, `repos.toml`, `config.toml`, `privacy.toml`, `adapters/`, `bin/`, `engine/`, `runtime/`, `defaults/`, `mobile/`, `policy/`). Clients and familiars never rename, move, or clean these. A lock or socket whose PID is dead is a **bug report**, not a cleanup task. |
 | **cave** | Coven Cave | Everything Cave owns lives under `cave/`. No `cave-*` files at the top level; Cave's own home migration moves legacy ones in. Cave sweeps its own lock and `state.json.*` siblings. |
 | **shared** | familiars and the operator | Human-readable knowledge and coordination. Each shared root carries a `README.md` stating owner, scope, layout, conventions, and recovery. |
+
+`remote-screens.toml` names the Mac each familiar's `computer` tool may work
+on: a `version = 1` table and one `[familiars.<id>]` entry with `url` and
+`user` per familiar. Only [`coven familiar screen`](reference/cli-familiar-screen.md)
+writes it, owner-only, under `remote-screens.toml.lock`, through a hidden
+staged sibling that is renamed into place. It never holds a password; that is
+in the OS keychain. It is kept out of `familiars.toml`, which Cave also writes
+and the familiar ledger reads for identity revisions: a machine-local screen is
+not part of a familiar's identity, and a roster writer that does not know the
+key could drop it.
 
 Anything at the top level that is not in the daemon list, not `cave/`, and not a
 documented shared root is **unclassified**. It stays where it is and appears in
@@ -134,6 +144,8 @@ a skill reads, `repos/` for read-only clones). Undeclared extras are drift.
    hand-run cleanup.
 
 ## Changelog
+
+- `remote-screens.toml` and its lock join the daemon list (coven#1970).
 
 - v1 — first contract. Added `tools/`, `projects/`, and the declared-directories
   rule after the first worked example showed every workspace needs them; added

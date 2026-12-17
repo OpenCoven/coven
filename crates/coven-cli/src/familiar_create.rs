@@ -60,6 +60,18 @@ pub(crate) enum FamiliarsCommand {
         #[arg(long, help = "Print the result as JSON (machine-readable)")]
         json: bool,
     },
+    #[command(about = "Set, show or clear the Mac a familiar's computer tool works on")]
+    #[command(
+        long_about = "Set, show or clear the Mac a familiar's computer tool works on.\n\nA familiar can name one remote screen: a Mac on your tailnet, reached over Screen Sharing (VNC). Coven keeps the address and account in <COVEN_HOME>/remote-screens.toml and the password in the OS keychain, and hands them to Coven Code only for that familiar's runs. Off by default."
+    )]
+    #[command(after_help = "Examples:
+  coven familiar screen set sage --url vnc://studio-mac.example.ts.net --user owner
+  coven familiar screen show sage
+  coven familiar screen clear sage")]
+    Screen {
+        #[command(subcommand)]
+        command: crate::remote_screen::ScreenCommand,
+    },
 }
 
 /// What to create, as the user asked for it. Every field is validated by
@@ -148,14 +160,17 @@ impl fmt::Display for ReportedAsJson {
 impl std::error::Error for ReportedAsJson {}
 
 pub(crate) fn run(command: FamiliarsCommand) -> anyhow::Result<()> {
-    let FamiliarsCommand::Create {
-        display_name,
-        id,
-        emoji,
-        role,
-        description,
-        json,
-    } = command;
+    let (display_name, id, emoji, role, description, json) = match command {
+        FamiliarsCommand::Create {
+            display_name,
+            id,
+            emoji,
+            role,
+            description,
+            json,
+        } => (display_name, id, emoji, role, description, json),
+        FamiliarsCommand::Screen { command } => return crate::remote_screen::run(command),
+    };
     let request = CreateRequest {
         display_name,
         id,

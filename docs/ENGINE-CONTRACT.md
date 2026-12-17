@@ -75,6 +75,30 @@ version.
                               engine applies to its Claude Code backend. See
                               [Claude Code permission policy](CLAUDE-PERMISSIONS.md)
 - `COVEN_CODE_*`              engine-owned namespace; coven never overrides
+- `COVEN_REMOTE_SCREEN_URL`, `COVEN_REMOTE_SCREEN_USER`,
+  `COVEN_REMOTE_SCREEN_KEYCHAIN_SERVICE`
+                              a familiar's remote screen for the engine's
+                              `computer` tool (OpenCoven/coven-code#648), set
+                              with [`coven familiar screen`](reference/cli-familiar-screen.md):
+                              the `vnc://host[:port]` address (default port
+                              5900; no userinfo, path, query or fragment), the
+                              Mac account, and the OS keychain service
+                              `ai.opencoven.coven.remote-screen.<familiar>`.
+                              The password is the keychain item (service,
+                              account); the engine reads it itself, and it is
+                              never in env, argv, files or output. Coven sets
+                              the three only for the engine, and only for a
+                              familiar with a screen, on `coven run` launches
+                              (streamed or not) and ordinary daemon launches.
+                              Every other engine launch, including Runtime
+                              Authority envelope launches, removes them, so a
+                              value in the owner's shell never reaches another
+                              familiar. Scoped read launches start from an
+                              empty environment and never receive them. With
+                              the three set, a workspace-scoped run offers
+                              `computer` and allows its actions without asking:
+                              naming the screen is the owner's grant. This is
+                              launch environment, not a new harness.
 
 ## Stream-json events (subset coven parses)
 
