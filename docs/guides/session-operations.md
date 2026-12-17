@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Tracks the session listing and lifecycle command examples checked by scripts/cli-docs-test.mjs."
 title: "Operate Coven sessions"
 summary: "List, inspect, replay, archive, restore, and deliberately delete project-scoped Coven sessions."
 read_when:
@@ -57,15 +58,13 @@ coven summon session-1
 
 ## Stop or delete deliberately
 
-On Unix-like hosts, preserve the event log while ending a running session's
-managed process:
+Stop a running session while keeping its event log.
 
 ```sh
 coven kill session-1
 ```
 
-On Windows, use a named-pipe-capable local integration to request
-`POST /api/v1/sessions/:id/kill` from the daemon that owns the session.
+See [platform support](../reference/cli-kill.md#platform-support) for the Windows command and the alternative for v0.5.3.
 
 For an eligible non-running session without adopted or historical reserved
 evidence, permanently delete the record and event history only with explicit

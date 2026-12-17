@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Mirrors post_session_kill in main.rs and the process and history guarantees exercised in windows_daemon_lifecycle.rs."
 summary: "Kill a running session's process."
 read_when:
   - Looking up kill
@@ -14,15 +15,11 @@ coven kill <session-id>
 
 ## Platform support
 
-`coven kill` is available only on Unix-like systems because its direct CLI
-request uses a Unix socket. On Windows, do not expect `coven kill` to cancel a
-session. A Windows-capable local integration asks the daemon session owner to
-cancel through `POST /api/v1/sessions/:id/kill` over the daemon's owner-only
-named pipe.
+The CLI asks the daemon that owns the session to stop its harness. It uses a local socket on Unix and the owner-only named pipe on Windows. The daemon marks the session `killed` and records a kill event. The session record and append-only event log are kept.
 
-Kill stops a running session's harness process. The daemon (which owns the
-process) performs the kill, marks the session `killed`, and records a kill
-event. The session record and its append-only event log are kept.
+The Windows command requires a build that includes #2200. In Windows v0.5.3, use a local client that supports the owner's named pipe and `POST /api/v1/sessions/:id/kill`.
+
+If the request ends without confirmation, check `coven daemon status` and `coven sessions` before trying again. The client does not automatically repeat the request.
 
 ## Behavior
 

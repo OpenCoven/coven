@@ -1,4 +1,5 @@
 ---
+source_adjacent_reason: "Documents the archive precondition and retained session behavior checked by scripts/onboarding-docs-test.mjs."
 summary: "Archive a non-running session."
 read_when:
   - Looking up archive
@@ -17,10 +18,7 @@ of the active list without deleting their history.
 
 ## Behavior
 
-`coven archive` refuses a running session. On Unix-like hosts, kill it first
-with `coven kill <session-id>`; on Windows, use a named-pipe-capable local
-integration to request `POST /api/v1/sessions/:id/kill` from the daemon that
-owns the session. You can also let the harness finish before archiving.
+Archive refuses a running session. Let the harness finish or use [`coven kill <session-id>`](./cli-kill.md) to stop it before archiving.
 
 For a non-running session, archive sets the session's `archived_at` timestamp and
 preserves the session record plus append-only event log. The session disappears

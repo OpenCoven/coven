@@ -746,8 +746,9 @@ fn abrupt_daemon_termination_kills_child_stalled_before_per_session_job_attachme
     Ok(())
 }
 
-#[test]
-fn daemon_stop_kills_live_piped_descendants() -> Result<()> {
+fn with_descendant_fixture(
+    exercise: impl FnOnce(&Path, &OsString, &Path, &Path) -> Result<()>,
+) -> Result<()> {
     let _real_daemon = real_daemon_test_lock();
     let temp = tempfile::tempdir()?;
     let coven_home = temp.path().join("coven-home");
@@ -781,14 +782,15 @@ fn daemon_stop_kills_live_piped_descendants() -> Result<()> {
         &coven_home,
     )?;
     assert_success("start Windows daemon descendant fixture", &start);
-    let status = wait_for_daemon_status(&coven_home, &path)?;
-    let launch_stream = send_launch_request(&status, &project, "hold descendant for stop")?;
+    exercise(&coven_home, &path, &project, &descendant_pid_file)
+}
 
+fn wait_for_descendant(descendant_pid_file: &Path) -> Result<u32> {
     // Wait for a parseable pid, not just the path: a file observed between
     // its creation and its write reads as an empty string.
     let mut descendant_pid = None;
     wait_until("Windows daemon descendant pid", || {
-        descendant_pid = std::fs::read_to_string(&descendant_pid_file)
+        descendant_pid = std::fs::read_to_string(descendant_pid_file)
             .ok()
             .and_then(|raw| raw.trim().parse::<u32>().ok());
         Ok(descendant_pid.is_some())
@@ -796,22 +798,101 @@ fn daemon_stop_kills_live_piped_descendants() -> Result<()> {
     let descendant_pid = descendant_pid.context("descendant pid was not published")?;
     assert!(process_is_alive(descendant_pid));
 
-    let started = Instant::now();
-    let stop = Command::new(env!("CARGO_BIN_EXE_coven"))
-        .args(["daemon", "stop"])
-        .env("COVEN_HOME", &coven_home)
-        .env("PATH", &path)
-        .output()?;
-    // Public CLI stop remains covered here; abrupt lifetime-Job closure is
-    // selected separately by the pre-attachment fixture above.
-    assert_success("Windows daemon stop with descendant", &stop);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "Windows daemon stop exceeded its documented two-second contract"
-    );
-    wait_until("Windows daemon descendant termination", || {
-        Ok(!process_is_alive(descendant_pid))
-    })?;
-    drop(launch_stream);
-    Ok(())
+    Ok(descendant_pid)
+}
+
+#[test]
+fn daemon_stop_kills_live_piped_descendants() -> Result<()> {
+    with_descendant_fixture(|coven_home, path, project, pid_file| {
+        let status = wait_for_daemon_status(coven_home, path)?;
+        let launch_stream = send_launch_request(&status, project, "hold descendant for stop")?;
+        let descendant_pid = wait_for_descendant(pid_file)?;
+        let started = Instant::now();
+        let stop = Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args(["daemon", "stop"])
+            .env("COVEN_HOME", coven_home)
+            .env("PATH", path)
+            .output()?;
+        // Public CLI stop remains covered here; abrupt lifetime-Job closure is
+        // selected separately by the pre-attachment fixture above.
+        assert_success("Windows daemon stop with descendant", &stop);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Windows daemon stop exceeded its documented two-second contract"
+        );
+        wait_until("Windows daemon descendant termination", || {
+            Ok(!process_is_alive(descendant_pid))
+        })?;
+        drop(launch_stream);
+        Ok(())
+    })
+}
+
+#[test]
+fn cli_kill_stops_the_piped_tree_and_keeps_the_daemon_and_history() -> Result<()> {
+    use coven_client::{DaemonClient, DaemonEndpoint, WriteEndpoint};
+
+    with_descendant_fixture(|home, path, project, pid_file| {
+        wait_for_daemon_status(home, path)?;
+        // Wait for both the daemon's admission reply and the child. Merely
+        // seeing a PID does not prove the kill handle has been published.
+        let launched: serde_json::Value = DaemonClient::new(DaemonEndpoint::discover(home)?)
+            .post_json(
+                WriteEndpoint::Sessions,
+                &serde_json::json!({
+                    "projectRoot": project,
+                    "harness": "codex",
+                    "launchMode": "nonInteractive",
+                    "prompt": "hold descendant for CLI kill"
+                }),
+            )?;
+        let id = launched["id"]
+            .as_str()
+            .context("missing running session ID")?;
+        let descendant_pid = wait_for_descendant(pid_file)?;
+        let run = |args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_coven"))
+                .args(args)
+                .env("COVEN_HOME", home)
+                .env("PATH", path)
+                .output()
+        };
+        let inspect = |args: &[&str]| -> Result<serde_json::Value> {
+            let result = run(args)?;
+            assert_success("inspect Windows session", &result);
+            Ok(serde_json::from_slice(&result.stdout)?)
+        };
+        let daemon = inspect(&["daemon", "status", "--json"])?;
+        assert_eq!(daemon["status"], "running");
+        let kill = run(&["kill", id])?;
+        assert_success("kill through the Windows CLI", &kill);
+        wait_until("Windows session descendant termination", || {
+            Ok(!process_is_alive(descendant_pid))
+        })?;
+        let status = inspect(&["daemon", "status", "--json"])?;
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["pid"], daemon["pid"]);
+        let session = inspect(&["sessions", "show", id, "--json"])?;
+        assert_eq!(session["status"], "killed");
+        let repeat = run(&["kill", id])?;
+        assert!(!repeat.status.success());
+        assert!(String::from_utf8_lossy(&repeat.stderr).contains("is not running"));
+
+        let history = inspect(&["sessions", "events", id, "--json"])?;
+        let events = history["events"]
+            .as_array()
+            .context("missing event history")?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "kill")
+                .count(),
+            1
+        );
+        assert_success(
+            "stop the surviving Windows daemon",
+            &run(&["daemon", "stop"])?,
+        );
+        Ok(())
+    })
 }

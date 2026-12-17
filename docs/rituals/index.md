@@ -41,17 +41,13 @@ Plain `delete` would invite muscle-memory mistakes. Plain `hide` would lose the 
 | Archive | yes, refuses live | yes, via summon | no |
 | Summon | n/a | n/a | no |
 | Sacrifice | yes; also refuses adopted/reserved | **no** | requires `--yes` |
-| Kill | only acts on live | events preserved | no (Unix-like CLI only) |
+| Kill | only acts on live | events preserved | no |
 
 For retained adoption evidence, sacrifice reports: `session adoption evidence
 is retained; sacrifice is unavailable until an approved retention/fence
 contract resolves it`. O3 defines no retention expiry or release.
 
-The session browser surfaces every ritual as a labeled action. On Unix-like
-hosts, the CLI exposes them as explicit verbs (`coven archive <id>`, `coven
-summon <id>`, `coven sacrifice <id> --yes`, `coven kill <id>`). On Windows, a
-named-pipe-capable local integration requests
-`POST /api/v1/sessions/:id/kill` from the daemon that owns a live session.
+The session browser surfaces every ritual as a labeled action. The CLI exposes `coven archive <id>`, `coven summon <id>`, `coven sacrifice <id> --yes` and [`coven kill <id>`](../reference/cli-kill.md). Only the daemon that owns the session can stop a running harness.
 
 ## Related
 
