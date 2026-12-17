@@ -139,7 +139,7 @@ def check_location(path):
     """Refuse any path that could hold more than one task's build output."""
     if path != Path(os.path.realpath(path)):
         raise Held('path goes through a symlink')
-    if len(path.parts) < 4:
+    if len(path.parts) < 3:  # /tmp/my-target is a normal build folder; /target is not.
         raise Held('path is too close to the filesystem root')
     for root in protected_roots():
         if within(path, root) or within(root, path):

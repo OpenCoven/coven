@@ -329,6 +329,7 @@ class BuildTests(GitFixture):
             self.task / 'source.rs': 'tracked by Git',
             self.root / 'link': 'symlink',
             pathlib.Path('/target'): 'too close',
+            pathlib.Path('/'): 'too close',
         }
         for path, reason in cases.items():
             with self.subTest(str(path)):
@@ -340,6 +341,13 @@ class BuildTests(GitFixture):
         result = self.tool('build-register', '--issue', 42, '--familiar', 'cody', '--session', 'one')
         self.assertIn('Cargo did not create it', result.stderr)
         self.assertFalse((self.repo / '.git/task-builds').exists())
+
+    def test_a_folder_directly_under_the_temporary_directory_is_accepted(self):
+        module = self.module()
+        with self.inside_task():
+            module.check_location(module.normalize(f'/tmp/coven-{os.getpid()}-no-such-target'))
+            with self.assertRaisesRegex(module.Held, 'too close'):
+                module.check_location(pathlib.Path('/target'))
 
     def test_overlapping_registrations_are_refused(self):
         self.register()
