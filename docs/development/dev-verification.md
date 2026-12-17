@@ -231,3 +231,18 @@ node scripts/benchmark-cli.mjs --binary /path/to/coven --iterations 30 --session
 Choose a fresh output path for each run. Alternate revisions in both orders on the same host. The `sessions_N` scenario reads a bounded first page. The `overview_N` scenario uses the same N open sessions and checks the count after each timed response. Both exclude seeding. Report registration errors separately and retain failed runs. Check the raw samples for outliers before comparing median and p95.
 
 For a memory check, sample the fixture daemon’s resident size after seeding and during repeated overview requests. With no familiar IDs, the overview should retain no collection proportional to the session count. Investigate a sustained rise across repeated reads or a repeatable p95 regression. Compare like datasets and report the OS, load and sampling interval. Resident memory includes allocator and SQLite caches, so a single high sample cannot establish a leak.
+
+## Measuring concurrent external registration
+
+On macOS or Linux, save the pinned release binaries and their commit IDs as above. Run from the checkout containing the benchmark. Choose a new output file for each run. A short temporary path leaves room for the Unix socket name.
+
+```bash
+TMPDIR=/tmp node scripts/benchmark-registration.mjs /path/to/coven 32 > trial.jsonl
+TMPDIR=/tmp node scripts/benchmark-registration.mjs /path/to/coven 1,2,4,8,16,32,64 > sweep.jsonl
+```
+
+Each level starts a disposable daemon and submits 1,000 distinct external sessions under one project root. A worker starts another request as soon as one completes. Timing excludes startup, the live list, a same-ID retry and the restart check. JSON lines include every attempt, elapsed time, successful requests per second and latency percentiles. Require a zero exit status as well as 1,000 successes. The runner checks exact IDs before and after restart and leaves failed homes for inspection. Keep those homes private.
+
+Warm up both builds, then alternate baseline, candidate, candidate, baseline. Reverse the order and repeat under compilation load. Require zero unexpected failures, lost acknowledgements or extra sessions. At 32 clients, aim for twice the original throughput, half the p95 and 30% of the original p99 against the pre-coordination baseline from #2139. Investigate repeatable single-client regressions outside run-to-run variation. Keep adverse trials and compare equivalent counts on the same machine.
+
+For database lock errors near five seconds, measure connection setup, queue wait, the immediate transaction wait, reservation validation and commit separately. Check the persisted IDs before retrying. For disconnects at 64 clients, check handler turnover separately from SQLite. An observer polling health alongside 64 concurrent Stop requests can arrive before any handler returns. The listener holds at most one waiting socket and shares one second of waiting across the entire backlog, checking for shutdown every 25 ms. A returned slot allows service but does not renew the budget until the listener drains the backlog. After a timeout the listener rejects excess requests immediately until a handler returns. A validated shutdown request deducts admission waiting from its cleanup budget. Check Stop and health under mixed load before drawing conclusions about interactive latency.

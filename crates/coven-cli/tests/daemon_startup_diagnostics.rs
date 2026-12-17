@@ -196,6 +196,15 @@ fn exercise_startup_with(
     unavailable_log: bool,
     after_launch: impl FnOnce(&Path, &mut OwnedChild) -> Result<()>,
 ) -> Result<()> {
+    exercise_daemon(fail_mobile, unavailable_log, after_launch, |_, _| Ok(()))
+}
+
+fn exercise_daemon(
+    fail_mobile: bool,
+    unavailable_log: bool,
+    after_launch: impl FnOnce(&Path, &mut OwnedChild) -> Result<()>,
+    after_ready: impl FnOnce(&Path, &mut OwnedChild) -> Result<()>,
+) -> Result<()> {
     // Short synthetic paths also fit the Unix socket pathname limit on macOS.
     let temp_base = if cfg!(unix) {
         PathBuf::from("/tmp")
@@ -283,6 +292,7 @@ fn exercise_startup_with(
             assert_runtime_phases(&home, RUNTIME_PHASES)?;
             assert_store_closes_after(&home, "api-accept-loop-enter", deadline)?;
         }
+        after_ready(&home, &mut daemon)?;
     }
     daemon.terminate()?;
     assert!(
@@ -638,4 +648,87 @@ fn unknown_psyche_adjunct_refuses_startup_without_mutating_the_store() -> Result
         message.contains("psyche-schema-unsupported") && message.contains("pre-upgrade backup")
     );
     Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn real_listener_hands_off_one_slot_then_rejects_sustained_overload() -> Result<()> {
+    exercise_daemon(
+        false,
+        false,
+        |_, _| Ok(()),
+        |home, daemon| {
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(home.join("daemon.json"))?)?;
+            let socket = status["socket"]
+                .as_str()
+                .context("missing local endpoint")?;
+            #[cfg(unix)]
+            let connect = || std::os::unix::net::UnixStream::connect(socket);
+            #[cfg(windows)]
+            let connect = || -> Result<interprocess::local_socket::Stream> {
+                use interprocess::{
+                    local_socket::{prelude::*, ConnectOptions, GenericNamespaced},
+                    ConnectWaitMode,
+                };
+                Ok(ConnectOptions::new()
+                    .name(socket.to_ns_name::<GenericNamespaced>()?)
+                    .wait_mode(ConnectWaitMode::Timeout(Duration::from_secs(3)))
+                    .connect_sync()?)
+            };
+            let partial = || -> Result<_> {
+                let mut stream = connect()?;
+                stream.write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\n")?;
+                Ok(stream)
+            };
+            // Responses are read off-thread so even a stalled pipe has a test deadline.
+            let probe = || -> Result<_> {
+                let mut stream = partial()?;
+                stream.write_all(b"\r\n")?;
+                let (send, recv) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let mut prefix = [0; 12];
+                    let ok = stream.read_exact(&mut prefix).is_ok() && prefix == *b"HTTP/1.1 200";
+                    let _ = send.send(ok);
+                });
+                Ok(recv)
+            };
+            let guard = Duration::from_secs(5);
+            let mut held = (0..64).map(|_| partial()).collect::<Result<Vec<_>>>()?;
+            let next = probe()?;
+            // A complete request behind 64 unfinished headers must remain pending,
+            // neither served by a 65th worker nor rejected at the old limit.
+            assert_eq!(
+                next.recv_timeout(Duration::from_millis(100)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(held.pop());
+            assert!(next.recv_timeout(guard)?);
+            held.push(partial()?);
+            assert!(!probe()?.recv_timeout(guard)?);
+            // Complete overload may close the socket before the write completes.
+            if let Ok(extra) = probe() {
+                assert!(!extra.recv_timeout(guard)?);
+            }
+            drop(held.pop());
+            // The listener can take a moment to observe the returning permit.
+            let deadline = Instant::now() + guard;
+            loop {
+                if let Ok(recovered) = probe() {
+                    if recovered.recv_timeout(guard)? {
+                        break;
+                    }
+                }
+                anyhow::ensure!(Instant::now() < deadline, "listener never recovered");
+            }
+            // Shutdown must not wait for partial request bodies to drain.
+            let root = home.parent().context("missing test root")?;
+            let mut stop = OwnedChild(command(root, &["daemon", "stop"]).spawn_serialized()?);
+            let deadline = Instant::now() + guard;
+            assert!(wait_exit(&mut stop, deadline)?.success());
+            assert!(wait_exit(daemon, deadline)?.success());
+            drop(held);
+            Ok(())
+        },
+    )
 }

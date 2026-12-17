@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
+import { register, verifyIds } from './benchmark-registration.mjs';
 
 import {
   buildReport,
@@ -1183,6 +1184,22 @@ test('socketRequest sends an external-session fixture over a local socket', asyn
   assert.deepEqual(response, { statusCode: 201, body: '{"ok":true}' });
 });
 
+test('socketRequest rejects a truncated response instead of leaving a pending worker', { timeout: 5000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'coven-short-'));
+  const socketPath = join(directory, 'daemon.sock');
+  const server = createServer((_request, response) => {
+    response.socket.end('HTTP/1.1 201 Created\r\nContent-Length: 100\r\n\r\n{}');
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+  await assert.rejects(socketRequest(socketPath, externalSessionRequest({
+    id: 'partial', projectRoot: directory
+  })), /aborted|reset/i);
+});
+
 test('socketRequest rejects when a local daemon request stalls', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'coven-benchmark-timeout-'));
   const socketPath = join(directory, 'daemon.sock');
@@ -1217,4 +1234,39 @@ test('waitForHealth resolves after the local daemon health response', async (t) 
   });
 
   await waitForHealth(socketPath, { attempts: 1, delayMs: 0 });
+});
+
+test('refills completed slots and records failures without skipping later IDs', async () => {
+  const calls = [];
+  let release;
+  const slow = new Promise(resolve => { release = resolve; });
+  const result = await register({
+    clients: 2, count: 5, projectRoot: '/fixture',
+    request: async ({ body }) => {
+      const { id, projectRoot } = JSON.parse(body);
+      calls.push(id);
+      assert.equal(projectRoot, '/fixture');
+      if (id === 'writer-2-1') await slow;
+      if (id === 'writer-2-2') throw new Error('connection closed');
+      if (id === 'writer-2-3') {
+        release();
+        return { statusCode: 500, body: '{"error":{"code":"internal_error"}}' };
+      }
+      return { statusCode: 201, body: JSON.stringify({ id }) };
+    }
+  });
+  assert.deepEqual(calls, [1, 2, 3, 4, 5].map(i => `writer-2-${i}`));
+  assert.equal(result.successes, 3);
+  assert.equal(result.samples.length, 5);
+  assert.match(result.samples[0].error, /connection closed/);
+  assert.ok(result.samples.some(s => s.status === 500));
+  const rows = [5, 4, 1].map(i => ({ id: `writer-2-${i}` }));
+  verifyIds(result.samples, rows);
+  assert.throws(() => verifyIds(result.samples, rows.slice(1)));
+  assert.throws(() => verifyIds(result.samples, [...rows, rows[0]]));
+  assert.throws(() => verifyIds(result.samples, [...rows, { id: 'writer-2-3' }]));
+});
+
+test('rejects an acknowledgement naming a different session', () => {
+  assert.throws(() => verifyIds([{ id: 'a', status: 201, returned: 'b' }], [{ id: 'a' }]));
 });

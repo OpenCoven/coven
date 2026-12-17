@@ -255,6 +255,8 @@ export function socketRequest(socketPath, {
       },
       (response) => {
         let responseBody = '';
+        response.once('aborted', () => reject(new Error('socket response aborted')));
+        response.once('error', reject);
         response.setEncoding('utf8');
         response.on('data', (chunk) => {
           responseBody += chunk;
