@@ -1012,7 +1012,7 @@ jobs:
         run: |
           test "$(lipo -archs target/x86_64-apple-darwin/release/coven)" = x86_64
           cargo build --release -p coven-afs --features mount --bins --target x86_64-apple-darwin
-      - run: node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan
+      - run: node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan --with-recovery
 
   npm-onboarding-main:
     name: npm onboarding smoke (${{ matrix.npm-target }})
@@ -1068,7 +1068,7 @@ jobs:
       - name: Build the AFS mount export helper (macOS only)
         if: startsWith(matrix.npm-target, 'macos')
         run: cargo build --release -p coven-afs --features mount --bins --target ${{ matrix.rust-target }}
-      - run: node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan
+      - run: node scripts/test-cli-prepublish.mjs --target=${{ matrix.npm-target }} --skip-build --skip-secrets-scan --with-recovery
         env:
           COVEN_NPM_DRY_RUN_VERSION: 999.0.0
 

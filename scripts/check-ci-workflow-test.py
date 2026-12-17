@@ -558,6 +558,16 @@ class CheckCiWorkflowTests(unittest.TestCase):
                 CI_TEXT,
             )
 
+    def test_packaged_recovery_runs_on_queue_and_main_only(self) -> None:
+        for name in ('npm-onboarding-pr', 'npm-onboarding-queue', 'npm-onboarding-main'):
+            with self.subTest(job=name):
+                commands = re.findall(
+                    r'^      - run: node scripts/test-cli-prepublish[.]mjs (.+)$',
+                    ci_job_block(name), re.MULTILINE,
+                )
+                self.assertEqual(len(commands), 1)
+                self.assertEqual('--with-recovery' in commands[0].split(), name != 'npm-onboarding-pr')
+
     def test_intel_onboarding_has_scoped_outer_build_capacity(self) -> None:
         job = ci_job_block('npm-onboarding-main')
         timeout = re.search(r'^    timeout-minutes: (.+)$', job, re.MULTILINE).group(1)

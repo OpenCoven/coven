@@ -42,7 +42,13 @@ def classify(paths: list[str]) -> dict[str, bool]:
             or path == 'Cargo.toml'
             or path.endswith('/Cargo.toml')
         )
-        is_rust = is_cargo_metadata or path.startswith('crates/') or path.endswith('.rs')
+        # Keep Rust coverage when these paths move out of the unclassified fallback.
+        is_recovery = path in {
+            'scripts/packaged-recovery.mjs',
+            'scripts/packaged-recovery-test.mjs',
+            'scripts/fixtures/fake-harness-windows.rs',
+        }
+        is_rust = is_recovery or is_cargo_metadata or path.startswith('crates/') or path.endswith('.rs')
         is_afs = is_cargo_metadata or path.startswith('crates/coven-afs/') or path == 'crates/coven-cli/src/afs_mount.rs' or path == 'scripts/afs-mount-smoke.sh'
         is_channels = path.startswith('packages/channels/') or path.startswith('crates/coven-channels/')
         is_openclaw = path.startswith('packages/openclaw-coven/') or path.startswith('crates/coven-openclaw/')
@@ -56,7 +62,7 @@ def classify(paths: list[str]) -> dict[str, bool]:
                 'scripts/cli-docs-test.mjs',
             }
         )
-        is_npm = is_cargo_metadata or path.startswith('npm/') or path.startswith('crates/coven-cli/') or path in {
+        is_npm = is_recovery or is_cargo_metadata or path.startswith('npm/') or path.startswith('crates/coven-cli/') or path in {
             'scripts/authorize-release-publication.mjs',
             'scripts/authorize-release-publication.test.mjs',
             'scripts/publish-npm.mjs',
