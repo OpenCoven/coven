@@ -5,6 +5,7 @@ use crate::mobile_memory::assurance::{
     NewAuthorizationKey,
 };
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use rand::random;
 
 const AUDIENCE: [u8; 32] = [7; 32];
 
@@ -921,7 +922,7 @@ mod ledger {
             revision: 2,
             previous_digest: Some(head.digest),
             policy: fixture.policy.clone(),
-            nonce: [6; 32],
+            nonce: random::<[u8; 32]>(),
             issued_at: fixture.now,
             expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
