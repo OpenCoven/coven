@@ -1,0 +1,1 @@
+module CovenMobile { header "CovenMobile.h" export * }
