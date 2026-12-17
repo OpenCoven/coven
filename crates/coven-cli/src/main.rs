@@ -4141,6 +4141,19 @@ fn print_doctor_prose(report: &DoctorReport) {
     }
 
     println!("\nNext steps:");
+    match report.default_harness.as_deref() {
+        Some(harness) => {
+            if report.engine.is_none() && matches!(harness, "codex" | "claude" | "copilot") {
+                println!("  You can run {harness} directly without the Coven engine.");
+            }
+            println!("  Check your provider sign-in first. Running a prompt may incur charges.");
+            println!("  Run the example from a project you want the harness to inspect.");
+        }
+        None => {
+            println!("  Choose one harness and install it using the instructions above.");
+            println!("  Run only its setup command. Your provider handles sign-in.");
+        }
+    }
     for line in doctor_next_steps(report.default_harness.as_deref()) {
         print_doctor_line(format!("  {line}"));
     }
@@ -4160,8 +4173,7 @@ fn doctor_next_steps(default_harness: Option<&str>) -> Vec<String> {
             "GitHub Copilot CLI: coven setup copilot".to_string(),
             "If PATH changed, open a new terminal and run `coven doctor` again.".to_string(),
             "Then run: coven daemon start".to_string(),
-            "Install docs: https://github.com/OpenCoven/coven/blob/main/docs/install/index.md"
-                .to_string(),
+            "Install docs: https://docs.opencoven.ai/docs/guide/install".to_string(),
         ],
     }
 }
@@ -5925,9 +5937,8 @@ fn credentials_lines(
             ));
         } else {
             lines.push(format!(
-                "  [--] {} — not installed ({})",
-                h.label,
-                h.install_hint.trim()
+                "  [--] {} — not installed. See Harnesses above.",
+                h.label
             ));
         }
     }

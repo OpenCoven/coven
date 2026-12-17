@@ -2272,6 +2272,49 @@ fn doctor_reports_no_familiars_when_manifest_absent() -> anyhow::Result<()> {
 }
 
 #[test]
+fn doctor_separates_direct_runs_from_interactive_engine_readiness() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let bin = temp.path().join("bin");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&home)?;
+    write_fake_codex(&bin)?;
+    let doctor = |args: &[&str]| {
+        Command::new(coven_bin())
+            .args(args)
+            .current_dir(temp.path())
+            .env("HOME", &home)
+            .env("COVEN_HOME", home.join(".coven"))
+            .env("PATH", &bin)
+            .env_remove("COVEN_ENGINE_BIN")
+            .env_remove("COVEN_HARNESS_ADAPTER_MANIFEST")
+            .env_remove("COVEN_HARNESS_ADAPTER_DIRS")
+            .output_serialized()
+    };
+    let prose = doctor(&["doctor"])?;
+    assert_eq!(prose.status.code(), Some(1));
+    let text = String::from_utf8(prose.stdout)?;
+    assert!(text.contains("run codex directly without the Coven engine"));
+    assert!(text.contains("may incur charges"));
+    assert!(text.contains("coven run codex"));
+    assert!(text.contains("authentication not verified"));
+    let json = doctor(&["doctor", "--json"])?;
+    assert_eq!(json.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&json.stdout)?;
+    let checks = report["checks"].as_array().context("doctor checks")?;
+    assert!(checks
+        .iter()
+        .any(|c| c["id"] == "engine" && c["status"] == "fail"));
+    assert!(checks
+        .iter()
+        .any(|c| c["id"] == "harness:codex" && c["status"] == "pass"));
+    assert!(report["nextSteps"][0]
+        .as_str()
+        .is_some_and(|s| s.starts_with("coven run codex ")));
+    Ok(())
+}
+
+#[test]
 fn doctor_missing_harness_prints_cross_platform_setup_loop() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");
@@ -2326,6 +2369,10 @@ fn doctor_missing_harness_prints_cross_platform_setup_loop() -> anyhow::Result<(
     ] {
         assert_stdout_contains("doctor without harnesses", &output, command);
     }
+    let prose = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(prose.matches("Install Codex with").count(), 1);
+    assert!(prose.contains("Your provider handles sign-in"));
+    assert!(!prose.contains("without the Coven engine"));
     assert_stdout_not_contains("doctor without harnesses", &output, "claude doctor");
     assert_stdout_contains(
         "doctor without harnesses",
@@ -2336,7 +2383,7 @@ fn doctor_missing_harness_prints_cross_platform_setup_loop() -> anyhow::Result<(
     assert_stdout_contains(
         "doctor without harnesses",
         &output,
-        "Install docs: https://github.com/OpenCoven/coven/blob/main/docs/install/index.md",
+        "Install docs: https://docs.opencoven.ai/docs/guide/install",
     );
     Ok(())
 }
