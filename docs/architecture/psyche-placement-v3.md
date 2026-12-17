@@ -21,3 +21,5 @@ Production activation is outside this draft. Before activation require independe
 ## Isolated denial checks
 
 Use the matching Psyche #204 fixture and a private directory containing the built `coven`, `psyche`, `psyche-implementer-worker` and `psyche-reviewer-worker` binaries. Run `PYTHONPATH="$PSYCHE_SOURCE/profiles/authenticated-automation" python3 -B scripts/qualify-psyche-placement.py "$BIN_DIR"` on macOS. The runner starts only disposable daemons and verifies HTTP 403, `AUTHORITY_REQUIRED`, zero attempts and zero entries for each refusal. It restores the valid owner projection for a positive control and tests a fresh unplaced v2 submission against the reservation in another disposable home.
+
+The producer label `local-authority` can repeat across installations. Each membership projection therefore pins the trusted dispatch key ID as `authorityKeyId`. Signing compares it against the binding, admission against the verified pin, and historical checking against the original authentication. Rotate the owner projection before new work under a replacement key. Key rotation never creates a distinct familiar for separation.

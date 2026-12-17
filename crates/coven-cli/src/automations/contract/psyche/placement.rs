@@ -22,6 +22,7 @@ struct Member {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Snapshot {
     producer_instance: String,
+    authority_key_id: String,
     familiar_id: String,
     order: String,
     identity_digest: String,
@@ -210,12 +211,17 @@ fn read(_: &Path) -> Result<Option<Policy>> {
     Ok(None)
 }
 
-pub(crate) fn resolve(home: &Path, inv: &Value) -> Result<Option<Value>> {
+pub(crate) fn resolve(home: &Path, inv: &Value, authority_key: &Value) -> Result<Option<Value>> {
     let policy = read(home)?;
     if inv["profile"] == PLACEMENT {
-        return Ok(Some(
-            policy.context("missing placement policy")?.resolve(inv)?,
-        ));
+        let p = policy.context("missing placement policy")?;
+        ensure!(
+            p.identities
+                .iter()
+                .all(|s| !s.authority_key_id.is_empty() && authority_key == &s.authority_key_id),
+            "untrusted identity origin"
+        );
+        return Ok(Some(p.resolve(inv)?));
     }
     if let Some(p) = policy {
         // Keep the disabled policy through rollback. Both definition and
@@ -227,7 +233,7 @@ pub(crate) fn resolve(home: &Path, inv: &Value) -> Result<Option<Value>> {
 }
 
 pub(crate) fn current(home: &Path, inv: &Value) -> Result<()> {
-    let selection = resolve(home, inv)?;
+    let selection = resolve(home, inv, &inv["authentication"]["keyId"])?;
     ensure!(
         inv.get("familiarSelections") == selection.as_ref(),
         "placement revoked"
@@ -246,7 +252,9 @@ pub(super) fn verified(inv: &Value) -> Result<Value> {
         let c: Choice = serde_json::from_value(v["choice"].clone())?;
         let s: Snapshot = serde_json::from_value(v["snapshot"].clone())?;
         ensure!(
-            selection(inv, j, &c, &s)? == *v && identities.insert(s.familiar_id),
+            inv["authentication"]["keyId"] == s.authority_key_id
+                && selection(inv, j, &c, &s)? == *v
+                && identities.insert(s.familiar_id),
             "invalid placement"
         );
     }
@@ -258,6 +266,7 @@ fn example() -> Policy {
     let ids = ["builder", "examiner"];
     let identities = [0, 1].map(|j| Snapshot {
         producer_instance: "local-authority".into(),
+        authority_key_id: "key:synthetic-paired-v1".into(),
         familiar_id: ids[j].into(),
         order: ids[j].into(),
         identity_digest: digest(&json!(ids[j])).unwrap(),
@@ -305,7 +314,7 @@ mod tests {
         let enrollment = json!({"catalogDigest":CATALOG_V2,"workers":workers});
         let catalog = RoleCatalog::parse(PLACEMENT, &enrollment).unwrap();
         let mut policy = example();
-        let mut invocation = json!({"profile":PLACEMENT,"producerInstance":"local-authority","automationId":"pair",
+        let mut invocation = json!({"authentication":{"keyId":"key:synthetic-paired-v1"},"profile":PLACEMENT,"producerInstance":"local-authority","automationId":"pair",
             "automationRevision":1,"requestDigest":policy.request_digest,"workerEnrollment":enrollment});
         policy.enrollment = enrollment.clone();
         assert!(policy.check_generic(&enrollment).is_err());

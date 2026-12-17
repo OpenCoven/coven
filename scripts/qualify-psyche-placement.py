@@ -25,7 +25,7 @@ def qualify(home, workers, legacy):
     policy = home.home / "psyche-placement-v3.json"
     original = json.loads(policy.read_bytes())
     tests = ["legacy"] if legacy else [
-        "missing", "unauthorized", "disabled", "stale", "instance", "inactive", "duplicate", "unknown",
+        "missing", "unauthorized", "disabled", "stale", "instance", "foreign-key", "inactive", "duplicate", "unknown",
         "other-order", "self", "changed-enrollment", "architect", "orchestrator",
     ]
     for case in tests:
@@ -38,6 +38,8 @@ def qualify(home, workers, legacy):
             config["enabled"] = False
         elif case == "stale":
             builder["identityDigest"] = pair.digest_json("changed")
+        elif case == "foreign-key":
+            builder["authorityKeyId"] = "foreign"
         elif case == "instance":
             builder["producerInstance"] = "other"
         elif case == "inactive":
