@@ -5743,6 +5743,13 @@ fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Resu
         None => None,
     };
 
+    // SQLite loads the schema on the first lookup. When many launches poll
+    // together, competing cold readers can delay both that lookup and the
+    // event writer. Take turns only through the first query, never across
+    // the page transaction. If an opener stalls, fall back to independent
+    // reads after a bounded wait. Each request still owns a fresh connection.
+    static READER_START: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
+    let turn = READER_START.try_lock_for(std::time::Duration::from_millis(500));
     let mut conn = store::open_event_page(&store_path(coven_home))?;
     if store::get_session(&conn, session_id)?.is_none() {
         return api_error(
@@ -5753,6 +5760,7 @@ fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Resu
         );
     }
 
+    drop(turn);
     let requested_limit = limit
         .map(|limit| usize::try_from(limit).context("validated events limit was not representable"))
         .transpose()?;
@@ -30875,6 +30883,57 @@ pub(crate) mod tests {
         assert_eq!(after.status, 200);
         assert_eq!(after_body["events"].as_array().unwrap().len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn simultaneous_event_polls_see_new_commits_without_sharing_snapshots() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        insert_test_session(root, "poll")?;
+        let mut writer = store::open_store(&store_path(root))?;
+        let transaction = writer.transaction()?;
+        store::insert_json_event(
+            &transaction,
+            "poll",
+            "output",
+            &json!({"data": "first"}),
+            "2026-05-19T00:00:00Z",
+        )?;
+
+        // Start together on each side of a real commit. Join every reader
+        // before the next phase so no wall-clock assumption selects the result.
+        let poll = |expected: usize| -> anyhow::Result<()> {
+            let start = parking_lot::RwLock::new(());
+            std::thread::scope(|scope| {
+                // Unwinding during spawn also releases the waiting readers.
+                let hold = start.write();
+                let readers = (0..16)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            drop(start.read());
+                            list_session_events(root, "poll", "limit=1")
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                drop(hold);
+                for reader in readers {
+                    let response = reader.join().expect("event reader panicked")?;
+                    assert_eq!(response.status, 200);
+                    let body: serde_json::Value = serde_json::from_str(&response.body)?;
+                    let events = body["events"].as_array().unwrap();
+                    assert_eq!(events.len(), expected);
+                    for event in events {
+                        assert_eq!(event["session_id"], "poll");
+                        assert_eq!(event["kind"], "output");
+                        assert_eq!(event["payload_json"], json!({"data": "first"}).to_string());
+                    }
+                }
+                Ok(())
+            })
+        };
+        poll(0)?;
+        transaction.commit()?;
+        poll(1)
     }
 
     #[test]
