@@ -277,7 +277,7 @@ pub(super) struct App {
     /// the active session is worth scanning for a codex session-id banner.
     active_session_harness: Option<String>,
     /// Only the opening lines of an owned first turn may establish a thread.
-    codex_header_open: bool,
+    codex_header: CodexHeader,
     /// Most recent user prompt the chat sent through `run_harness_prompt`,
     /// stashed so stale-id recovery can auto-resend it with no hint instead
     /// of asking the user to retype.
@@ -528,7 +528,7 @@ impl App {
             project_root,
             chat_owns_active_session: false,
             active_session_harness: None,
-            codex_header_open: false,
+            codex_header: CodexHeader::Closed,
             last_chat_prompt: None,
             auto_retry_consumed: false,
             suppressed_session_ids: HashSet::new(),
@@ -893,7 +893,7 @@ impl App {
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
-        self.codex_header_open = false;
+        self.codex_header = CodexHeader::Closed;
         self.origins.clear();
         self.work = None;
         self.follow_up = None;
@@ -925,7 +925,7 @@ impl App {
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
-        self.codex_header_open = false;
+        self.codex_header = CodexHeader::Closed;
         self.origins.clear();
         self.work = None;
         self.follow_up = None;
@@ -1511,8 +1511,12 @@ impl App {
             Ok(session) => {
                 self.browser.reset_review();
                 self.workspace.bind(&session);
-                self.codex_header_open =
-                    harness == "codex" && !self.harness_conversation_ids.contains_key("codex");
+                self.codex_header =
+                    if harness == "codex" && !self.harness_conversation_ids.contains_key("codex") {
+                        CodexHeader::Open
+                    } else {
+                        CodexHeader::Closed
+                    };
                 self.remember_origin(harness, &session.id);
                 self.persist_conversations();
                 self.active_session_id = Some(session.id.clone());
@@ -2068,14 +2072,14 @@ impl App {
     /// Feed complete PTY lines only. Startup warnings and the banner can share
     /// a read, and a single UUID can span several reads.
     fn maybe_capture_codex_session_id(&mut self, session_id: &str, lines: &str) {
-        if !self.codex_header_open
+        if matches!(self.codex_header, CodexHeader::Closed)
             || !self.chat_owns_active_session
             || self.active_session_id.as_deref() != Some(session_id)
             || self.active_session_harness.as_deref() != Some("codex")
         {
             return;
         }
-        if let Some(id) = extract_codex_session_id(lines, &mut self.codex_header_open) {
+        if let Some(id) = extract_codex_session_id(lines, &mut self.codex_header) {
             self.harness_conversation_ids
                 .insert("codex".to_string(), id);
             self.remember_origin("codex", session_id);
@@ -3220,22 +3224,53 @@ fn detect_stale_session(harness: &str, data: &str) -> bool {
     }
 }
 
-/// Stop permanently at the first non-header line, even if a later output
-/// event starts with an apparent banner quoted by a user, tool or assistant.
-fn extract_codex_session_id(data: &str, header_open: &mut bool) -> Option<String> {
-    for line in data.lines().map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("session id:") {
-            *header_open = false;
-            let id = rest.trim();
-            Uuid::parse_str(id).ok()?;
-            return Some(id.to_string());
-        }
-        if !is_codex_metadata_line(line) && !is_codex_startup_diagnostic(line) {
-            *header_open = false;
-            break;
+#[derive(Clone, Copy)]
+enum CodexHeader {
+    Closed,
+    Open,
+    Notice(usize),
+}
+
+/// Stop permanently at the first non-header line. A command, prompt or reply
+/// quoting a later banner must never establish a continuation destination.
+fn extract_codex_session_id(data: &str, header: &mut CodexHeader) -> Option<String> {
+    // Read-only exec can print this approval notice across multiple events.
+    // Only accept the ordered preamble followed by the actual version banner.
+    const NOTICE: [&str; 4] = [
+        "- To review requests yourself,",
+        "- To change the thread's saved reviewer,",
+        "- To disable approval prompts for this and future turns,",
+        "OpenAI Codex v",
+    ];
+    for line in data.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match *header {
+            CodexHeader::Closed => return None,
+            _ if is_codex_startup_diagnostic(line) => continue,
+            CodexHeader::Notice(i) if line.starts_with(NOTICE[i]) => {
+                *header = if i + 1 == NOTICE.len() {
+                    CodexHeader::Open
+                } else {
+                    CodexHeader::Notice(i + 1)
+                };
+            }
+            CodexHeader::Open
+                if line.starts_with(
+                    "WARNING: This thread is configured to ask a human for approval.",
+                ) =>
+            {
+                *header = CodexHeader::Notice(0);
+            }
+            CodexHeader::Open if line.starts_with("session id:") => {
+                *header = CodexHeader::Closed;
+                let id = line.strip_prefix("session id:")?.trim();
+                Uuid::parse_str(id).ok()?;
+                return Some(id.to_string());
+            }
+            CodexHeader::Open if is_codex_metadata_line(line) => continue,
+            _ => {
+                *header = CodexHeader::Closed;
+                return None;
+            }
         }
     }
     None
@@ -7148,7 +7183,7 @@ pub(super) mod tests {
     #[test]
     fn extract_codex_session_id_parses_banner_lines_only() {
         let extract = |data: &str| {
-            let mut open = true;
+            let mut open = CodexHeader::Open;
             extract_codex_session_id(data, &mut open)
         };
         for data in [

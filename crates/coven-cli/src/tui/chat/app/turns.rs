@@ -121,7 +121,8 @@ impl App {
             prompt,
         } = work.plan.intent
         {
-            if self.run_turn("codex", &prompt, Some(&work.root)).is_some() {
+            if let Some(launch) = self.run_turn("codex", &prompt, Some(&work.root)) {
+                self.browser.approved_work(launch);
                 self.review_session();
             }
         }

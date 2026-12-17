@@ -10,6 +10,7 @@ pub(in crate::tui::chat::browser) struct ComponentLayout {
     hunk: usize,
     lines: usize,
     paragraph: Paragraph<'static>,
+    scroll: u16,
 }
 
 fn table(text: &str, width: usize) -> Vec<Line<'static>> {
@@ -201,7 +202,18 @@ impl Browser {
         let flag = |id: usize| flags.get(id).copied().unwrap_or(false);
         if !self.focus_detail {
             fill(f, list, SURFACE_STRONG);
-            line(f, row(list, 0), format!(" {subtitle}"), ink(DIM));
+            let indicator = format!("{} / {} ", i + 1, rows.len());
+            let heading = row(list, 0);
+            line(f, heading, format!(" {subtitle}"), ink(DIM));
+            if subtitle.width() + indicator.len() + 2 < list.width as usize {
+                let n = indicator.len() as u16;
+                line(
+                    f,
+                    Rect::new(heading.right() - n, heading.y, n, 1),
+                    indicator,
+                    ink(ACCENT),
+                );
+            }
             let stride = if list.height as usize > rows.len() * 2 && list.height >= 13 {
                 2
             } else {
@@ -216,8 +228,19 @@ impl Browser {
             {
                 let r = row(list, (offset * stride + 1) as u16);
                 let mark = if i == index { "›" } else { " " };
+                let report = self.live_tab()
+                    && matches!(self.tab(), Tab::Overview | Tab::Evidence)
+                    && item.id.starts_with("run-");
+                let alert = report
+                    && self.panel.data.as_ref().is_some_and(|r| {
+                        r.runs
+                            .iter()
+                            .any(|run| run.id() == item.id && run.needs_attention())
+                    });
                 let style = if i == index {
                     selected()
+                } else if alert {
+                    ink(DANGER)
                 } else if item.kind == Kind::Heading {
                     strong()
                 } else if item.kind == Kind::Task && flag(index) {
@@ -225,7 +248,14 @@ impl Browser {
                 } else {
                     ink(TEXT)
                 };
-                let label = format!("{mark} {}  {}", prefix(item.kind, flag(index)), item.label);
+                let icon = if alert {
+                    " ! ".into()
+                } else if report {
+                    " ›_".into()
+                } else {
+                    prefix(item.kind, flag(index))
+                };
+                let label = format!("{mark} {icon}  {}", item.label);
                 line(
                     f,
                     r,
@@ -236,12 +266,16 @@ impl Browser {
             }
         }
         let pane = detail.inner(Margin::new(if detail.width >= 60 { 3 } else { 1 }, 0));
-        let count = selected_row
-            .detail
-            .lines()
-            .filter(|l| l.starts_with("@@"))
-            .count();
-        let suffix = if selected_row.kind == Kind::Diff && count > 0 {
+        let count = if selected_row.kind == Kind::Diff {
+            selected_row
+                .detail
+                .lines()
+                .filter(|l| l.starts_with("@@"))
+                .count()
+        } else {
+            0
+        };
+        let suffix = if count > 0 {
             if self.hunk > 0 {
                 format!("   ·   hunk {} / {count}", self.hunk)
             } else if count == 1 {
@@ -271,33 +305,47 @@ impl Browser {
         );
         self.detail_area = Some(body);
         let expanded = flag(i);
-        // The cache holds only one selection. Compare actual bytes too, so a
-        // refresh or a revision reusing an ID cannot display earlier evidence.
-        if self.component_layout.as_ref().is_none_or(|c| {
-            c.width != body.width
-                || c.hunk != self.hunk
-                || c.expanded != expanded
-                || c.row != *selected_row
+        // Keep a short history of small diffs. Highlighting and measuring
+        // every hunk on every Up/Down key is expensive. Match actual content
+        // too: an ID can survive a refresh or a revision. Keep large or
+        // non-diff rows only as the current selection.
+        let history = &mut self.component_layout;
+        let entry = if let Some(i) = history.iter().position(|c| {
+            c.width == body.width
+                && c.hunk == self.hunk
+                && c.expanded == expanded
+                && c.row == *selected_row
         }) {
+            history.remove(i).unwrap()
+        } else {
             let lines = body_lines(selected_row, expanded, body.width as usize, self.hunk);
             let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-            self.component_layout = Some(ComponentLayout {
+            ComponentLayout {
                 row: selected_row.clone(),
                 width: body.width,
                 hunk: self.hunk,
                 expanded,
                 lines: paragraph.line_count(body.width),
                 paragraph,
-            });
+                scroll: 0,
+            }
+        };
+        if history
+            .front()
+            .is_some_and(|c| c.row.kind != Kind::Diff || c.row.detail.len() > 8192 || c.lines > 512)
+        {
+            history.pop_front();
         }
-        let cache = self.component_layout.as_ref().unwrap();
+        history.truncate(9);
+        history.push_front(entry);
+        let cache = history.front_mut().unwrap();
         let max = cache.lines.saturating_sub(body.height as usize) as u16;
         self.scroll = self.scroll.min(max);
-        if self.scroll == 0 {
-            f.render_widget(&cache.paragraph, body);
-        } else {
-            f.render_widget(cache.paragraph.clone().scroll((self.scroll, 0)), body);
+        if self.scroll != cache.scroll {
+            cache.paragraph = std::mem::take(&mut cache.paragraph).scroll((self.scroll, 0));
+            cache.scroll = self.scroll;
         }
+        f.render_widget(&cache.paragraph, body);
         if max > 0 {
             line(
                 f,

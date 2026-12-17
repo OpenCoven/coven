@@ -307,6 +307,8 @@ fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
     b.panel.data = Some(session::Review {
         session: super::super::app::tests::test_session("s", "codex", "Live", "running"),
         edits: vec![],
+        runs: vec![],
+        links: Default::default(),
         title: "Live".into(),
         summary: "codex".into(),
         pages: [
@@ -369,6 +371,46 @@ fn menu_routes_and_snapshot_caches_are_scoped_to_visible_content() {
 }
 
 #[test]
+fn diff_history_respects_content_size_scroll_and_context() {
+    let mut b = Browser::default();
+    let rows = (0..14)
+        .map(|i| Row {
+            id: i.to_string(),
+            label: format!("src/{i}.rs"),
+            kind: Kind::Diff,
+            detail: format!("@@ -1 +1 @@\n+start{i}\n{}\n+end{i}", "+line\n".repeat(30)),
+        })
+        .collect();
+    b.accept(
+        Document::new(Page {
+            title: "Diffs".into(),
+            rows,
+        }),
+        false,
+        "",
+    );
+    for i in 0..14 {
+        assert!(draw(&mut b, 96, 24).contains(&format!("+start{i}")));
+        assert!(b.component_layout.len() <= 10);
+        if i < 13 {
+            b.key(K::Down);
+        }
+    }
+    b.scroll = u16::MAX;
+    assert!(draw(&mut b, 96, 24).contains("+end13"));
+    b.key(K::Up);
+    b.key(K::Down);
+    assert!(draw(&mut b, 96, 24).contains("+start13"));
+    b.state.generated.as_mut().unwrap().page.rows[13].detail = "+replacement 雨".into();
+    for width in [96, 61, 153, 96] {
+        let contents = draw(&mut b, width, 24);
+        assert!(contents.contains("+replacement 雨") && !contents.contains("+start13"));
+    }
+    b.reset_review();
+    assert!(b.component_layout.is_empty());
+}
+
+#[test]
 #[ignore = "manual component latency measurement"]
 fn measure_review_paint() {
     use std::time::Instant;
@@ -391,6 +433,10 @@ fn measure_review_paint() {
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| b.render(f, false)).unwrap();
         let mut timings = vec![];
+        // Split the slowest frame into dispatch, drawing and backend work.
+        // These wall times include scheduling delays. Do not gate CI on them.
+        let mut slowest = None;
+        let mut peak = std::time::Duration::ZERO;
         for i in 0..200 {
             let start = Instant::now();
             b.key(match i % 16 {
@@ -399,14 +445,33 @@ fn measure_review_paint() {
                 8..15 => K::Up,
                 _ => K::Char(']'),
             });
-            term.draw(|f| b.render(f, false)).unwrap();
-            timings.push(start.elapsed());
+            let dispatch = start.elapsed();
+            let mut painted = dispatch;
+            term.draw(|f| {
+                b.render(f, false);
+                painted = start.elapsed();
+            })
+            .unwrap();
+            let elapsed = start.elapsed();
+            if elapsed > peak {
+                peak = elapsed;
+                slowest = Some((
+                    i,
+                    dispatch,
+                    painted - dispatch,
+                    elapsed - painted,
+                    std::time::SystemTime::now(),
+                ));
+            }
+            timings.push(elapsed);
         }
         timings.sort();
         println!(
             "{width}x{height} 200 navigation + draw p50 {:?} p95 {:?} max {:?}",
             timings[99], timings[189], timings[199]
         );
+        let (frame, dispatch, render, backend, end) = slowest.unwrap();
+        println!("slowest frame {frame} dispatch {dispatch:?} render {render:?} backend {backend:?} end_us {}", end.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros());
         assert!(!b.busy());
     }
 }

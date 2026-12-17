@@ -50,6 +50,14 @@ impl Document {
                 .zip(&self.checked)
                 .all(|(r, c)| !*c || matches!(r.kind, Kind::Group | Kind::Task))
             && (!self.imported || self.source.is_none())
+            && self.checklist.as_ref().is_none_or(|key| {
+                self.imported
+                    && key.valid()
+                    && self
+                        .origin
+                        .as_ref()
+                        .is_none_or(|t| t.scope.session == key.session)
+            })
             && self.origin.as_ref().is_none_or(|t| {
                 let segment = |id: &str| {
                     !id.is_empty()

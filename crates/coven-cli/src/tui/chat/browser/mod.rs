@@ -1,12 +1,14 @@
 //! Native pages live inside the existing chat event loop. Only explicit
 //! generation can use a local model. The only repository input is an explicitly
 //! reviewed excerpt. Document text is never interpreted as a command.
+mod checklist;
 mod checkout;
 mod edits;
 mod github;
 mod library;
 mod pages;
 mod render;
+mod runs;
 mod sample;
 mod selection;
 mod session;
@@ -73,6 +75,8 @@ struct Document {
     checked: Vec<bool>,
     imported: bool,
     #[serde(default)]
+    checklist: Option<checklist::Binding>,
+    #[serde(default)]
     origin: Option<coven_workspace::Target>,
     source: Option<selection::Source>,
 }
@@ -84,6 +88,7 @@ impl Document {
             scroll: 0,
             checked: vec![false; page.rows.len()],
             imported: false,
+            checklist: None,
             origin: None,
             source: None,
             page,
@@ -183,7 +188,7 @@ pub(super) struct Browser {
     scroll: u16,
     palette: Option<usize>,
     detail_area: Option<Rect>,
-    component_layout: Option<render::ComponentLayout>,
+    component_layout: std::collections::VecDeque<render::ComponentLayout>,
     focus_detail: bool,
     hunk: usize,
     doc_top: usize,
@@ -708,6 +713,11 @@ impl Browser {
     }
     pub(super) fn event(&mut self, event: Event) {
         self.capture_cursor();
+        // While replay is paging, a manual navigation takes priority over
+        // a pending checklist jump. A resize should not cancel it.
+        if !self.busy() && matches!(event, Event::Key(_) | Event::Mouse(_)) {
+            self.panel.jump = None;
+        }
         let key = match event {
             Event::Key(k) if k.kind == KeyEventKind::Press => k.code,
             Event::Paste(text) if self.mode.is_some() => {
@@ -807,6 +817,10 @@ impl Browser {
             K::Char(c) if self.mode.is_none() => K::Char(c.to_ascii_lowercase()),
             other => other,
         };
+        if key == K::Char('f') && self.checkout.source.is_some() && self.live_tab() {
+            self.live_key(key);
+            return;
+        }
         if let Some(view) = &mut self.checkout.source {
             if matches!(key, K::Char('s' | 'q') | K::Esc | K::Backspace | K::Enter) {
                 self.checkout.source = None;
@@ -853,7 +867,7 @@ impl Browser {
             self.palette = Some(0);
             return;
         }
-        if self.page_key(key) {
+        if self.page_key(key) || self.checklist_key(key) {
             return;
         }
         if self.tab() == Tab::Page && key == K::Char('s') {

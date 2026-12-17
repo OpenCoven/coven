@@ -113,12 +113,17 @@ fn codex_header_after_startup_diagnostics_restores_the_review_origin() {
     let header = format!(
         "2026-12-16T19:00:08.420942Z ERROR transport: offline\n\
          2026-12-16T19:00:08.421013Z  WARN startup: retry\n\
+         WARNING: This thread is configured to ask a human for approval. Non-interactive.\n\
+         - To review requests yourself, example\n\
+         - To change the thread's saved reviewer, example\n\
+         - To disable approval prompts for this and future turns, example\n\
          OpenAI Codex v0.177.4\r\n--------\r\nworkdir: /tmp\r\nmodel: example\r\n\
          session id: {thread}\r\n--------\r\nuser\r\nhello\r\n"
     );
     for split in [
         0,
         20,
+        header.find("- To change").unwrap(),
         header.find("Codex").unwrap(),
         header.find(&thread).unwrap() + 9,
     ] {
@@ -157,6 +162,9 @@ fn codex_header_cannot_reopen_from_later_output_or_after_reset() {
         "exec",
         "apply patch",
         "unrelated output",
+        "WARNING: This thread is configured to ask a human for approval.",
+        "- To review requests yourself, unrelated",
+        "WARNING: generic",
         "session id: invalid",
         "/new",
         "/clear",

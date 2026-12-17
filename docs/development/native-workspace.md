@@ -36,10 +36,20 @@ The selected review follows new daemon events while its tab is visible. The read
 
 | Key | View | What to look for |
 | --- | --- | --- |
-| 1 | Overview | Request, harness, project, status, reply and outstanding questions. Enter jumps from a summary to its records. |
+| 1 | Overview | The latest command needing attention, request, harness, project, reply and outstanding questions. Enter jumps from a summary to its records. |
 | 2 | Changes | N and P move between files. Brackets cycle through text hunks and the full excerpt. Enter expands the patch. A jumps to a reported edit’s event in recent activity. D looks up a Ward proposal by ID. |
-| 3 | Activity | The latest 128 events with up to 1,024 characters per input or output excerpt. Stay at the top to follow new events or select an older event to hold your place. |
-| 4 | Evidence | Handoff, signals, reply provenance, daemon exit code or kill event. A process exit alone cannot prove that a check passed or a file was written. |
+| 3 | Activity | The latest 128 events and retained event references, with up to 1,024 characters per input or output excerpt. Stay at the top to follow new events or select an older event to hold your place. |
+| 4 | Evidence | Command and test reports, handoff, signals, reply provenance, daemon exit code or kill event. A process exit alone cannot prove that a check passed or a file was written. |
+
+### Investigate a check
+
+When a session reports commands, Overview highlights the latest one that needs attention. Enter opens the corresponding record in Evidence. Press 4 to browse the latest 24 command reports, including earlier failures after a successful retry. Missing, incomplete and unsupported reports give no assurance about the outcome. A failing test and a successful daemon exit can both be accurate. The exit describes the harness process.
+
+- C opens the command event. A opens the paired result or the original request when no result is available. The left arrow returns to the report. An event can contain several messages or only part of a message.
+- S opens a local snapshot at a supported diagnostic location using the same project and file restrictions as the diff viewer. The checkout can change after a command runs. F drafts a question using the event number and, when available, the selected source location. The suggested text excludes command output.
+- A permission denial reported by the harness describes a blocked request. The terminal also remembers its own explicit one-turn work confirmation until the review resets. The confirmation refers to the exact launch and grants no further access.
+
+The view recognizes Codex terminal shell reports for this project, paired Claude Code Bash requests and results, and the Copilot CLI shell denial format. It recognizes selected Rust, Python unittest and pytest summaries in paired output. Harness reports and locations remain unverified. Plain assistant prose, a missing summary and an exit code alone cannot establish a test result. Large output, split records and new harness formats can leave gaps. Inspect Activity for the recorded excerpts.
 
 ### Compare reported edits
 
@@ -47,7 +57,7 @@ The review separates harness reports from AgentFS records. It recognizes complet
 
 Press S on a file to read a snapshot from this terminal’s project. Brackets move between hunks, arrows scroll, and S returns to the diff. Comparison uses the reported Git blob ID or the after text reconstructed from a matching tool result. Matching bytes establish agreement with the report only. Later edits can make the line numbers stale. Source reads require an explicit keypress, a matching project and a regular UTF-8 file of at most 512 KiB. Hidden paths, symlinks and multiply linked files are excluded. No source is sent to a model by this action.
 
-AgentFS retains the inspector’s session binding checks and limits of two deltas and four files per delta. A write receipt names the recorded commit. A Ward decision belongs to its proposal and establishes no session link. Missing or stale evidence stays visible. If a selected reply cannot be matched on replay, refresh or reopen the session.
+AgentFS retains the inspector’s session binding checks and limits of two deltas and four files per delta. Press A on a bound diff to find its write receipt. A write receipt names the recorded commit. A Ward decision belongs to its proposal and establishes no session link. Missing or stale evidence stays visible. If a selected reply cannot be matched on replay, refresh or reopen the session.
 
 ### Start work and follow up
 
@@ -55,7 +65,7 @@ For a live trial, open native chat in a disposable Git project with Codex availa
 
 Press F on a review after the reply settles to draft a question in its original chat. Changes can include the selected filename and hunk line in the draft. Ctrl+U clears the suggested wording, Esc discards the draft, and Enter sends it after rechecking the session and conversation. Follow-ups never carry a one-turn write grant. The project’s conversation file retains up to 32 session-to-thread bindings created by native chat. Attached sessions, a different project, a changed thread and an existing draft prevent redirection. Use `/clear` or `/new` to forget those bindings.
 
-T makes a local follow-up checklist from a verified review. I imports a compatible completed reply from that review. S on either page requests the original session and validates the reference again. A page can outlive its source. Its checkboxes never change execution, decisions or receipts.
+T makes a local follow-up checklist from a verified review or from a session with command reports. A session-only checklist does not establish reply attribution. Select a file, command or process task and press A to recheck the session and locate the matching evidence. The page stores a task caption and fingerprint, and the client rebuilds destinations from the current records. A changed or missing record cannot redirect the task. General reminders have no event link. I imports a compatible completed reply from that review. S on either page requests the original session and validates the reference again. A page can outlive its source. Its checkboxes never change execution, decisions or receipts.
 
 ### Resize regression check
 

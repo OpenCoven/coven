@@ -75,13 +75,23 @@ impl Browser {
         self.buttons(
             f,
             actions,
-            &[
-                ('s', "S Diff"),
-                ('[', "[ Prev"),
-                (']', "] Next"),
-                ('k', "K Up"),
-                ('j', "J Down"),
-            ],
+            if source.targets.is_empty() {
+                &[
+                    ('s', "S Back"),
+                    ('f', "F Draft"),
+                    ('k', "K Up"),
+                    ('j', "J Down"),
+                ]
+            } else {
+                &[
+                    ('s', "S Diff"),
+                    ('f', "F Draft"),
+                    ('[', "[ Prev"),
+                    (']', "] Next"),
+                    ('k', "K Up"),
+                    ('j', "J Down"),
+                ]
+            },
             None,
         );
     }
