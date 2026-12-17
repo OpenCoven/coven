@@ -1265,6 +1265,23 @@ impl Drop for WardAuditReservation<'_> {
     }
 }
 
+/// Polling for output needs a fresh snapshot, but no writable connection
+/// setup. Preserve first-open initialization for cold homes and migrations.
+pub(crate) fn open_event_page(path: &Path) -> Result<Connection> {
+    if !store_was_initialized(path) {
+        return open_store(path);
+    }
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        ensure_private_store_directory(parent)?;
+    }
+    let conn = open_existing_store_read_only(path)?.context("event store disappeared")?;
+    anyhow::ensure!(
+        existing_store_file_present(path)?,
+        "event store disappeared"
+    );
+    Ok(conn)
+}
+
 pub fn open_existing_store_read_only(path: &Path) -> Result<Option<Connection>> {
     if !existing_store_file_present(path)? {
         return Ok(None);

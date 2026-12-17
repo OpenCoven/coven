@@ -2848,6 +2848,7 @@ pub(crate) fn launch_session(
         coven_home,
         body,
         authority,
+        runtime.registration_writer(),
         &mut |launch, writer| match writer {
             Some(writer) => runtime.launch_session_with_writer(launch, writer),
             None => runtime.launch_session(launch),
@@ -2859,6 +2860,7 @@ pub(crate) fn launch_session_with_executor(
     coven_home: &Path,
     body: Option<&str>,
     authority: RequestAuthority,
+    registration: Option<&store::registration::RegistrationWriter>,
     execute: &mut dyn FnMut(
         &SessionLaunch,
         Option<crate::maintenance_gate::WriterLease>,
@@ -3113,55 +3115,67 @@ pub(crate) fn launch_session_with_executor(
         labels: Vec::new(),
         visibility: None,
     });
-    // Reuse the connection opened for a child binding's parent lookup, if
-    // any; otherwise open (and thereby initialize) the store only now, after
-    // the maintenance gate has already admitted this launch. Root/unbound
-    // launches take the `None` arm here and below, preserving the existing
-    // maintenance-before-store-open precedence unchanged: no parent to
-    // revalidate means no reason to pay for a transaction.
-    let mut conn = match opened_conn {
-        Some(conn) => conn,
-        None => store::open_store(&store_path(coven_home))?,
+    // Bound launches own their parent transaction. Delegations keep their
+    // connection for Calls settlement. Only an independent launch borrows
+    // the daemon writer, after maintenance admission and before execution.
+    let path = store_path(coven_home);
+    let shared = registration
+        .filter(|_| record.execution_binding.is_none() && launch.caller_familiar_id.is_none());
+    let dedicated = if let Some(shared) = shared {
+        let result = shared.with_connection(&path, |conn| {
+            crate::dispatch::or_reserved(store::insert_session(conn, &record))
+        })?;
+        if let Err(response) = result {
+            return Ok(response);
+        }
+        None
+    } else {
+        let mut conn = match opened_conn {
+            Some(conn) => conn,
+            None => store::open_store(&path)?,
+        };
+        match record
+            .execution_binding
+            .as_ref()
+            .and_then(|binding| binding.parent.as_ref())
+        {
+            Some(parent) => {
+                // BLOCKER 1 (#728 final review): the pre-gate correlation above
+                // is advisory only — a concurrent writer can sacrifice/delete
+                // `parent`'s session between that check and this insert. Re-read
+                // and revalidate it here, inside a SQLite IMMEDIATE transaction
+                // on the very connection that performs the insert, and commit
+                // both together. That makes final parent validation and child
+                // admission a single atomic unit against concurrent writers,
+                // with no persistent FK/uniqueness constraint added to the
+                // schema.
+                let caller_familiar_id = raw_caller_familiar_id.as_str();
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Err(response) = correlate_child_parent(&tx, parent, caller_familiar_id)? {
+                    // Dropping `tx` without calling `commit()` rolls it back:
+                    // no child row is ever inserted on a revalidation failure.
+                    return Ok(response);
+                }
+                // A root a dispatch holds is refused here (#2095); dropping
+                // `tx` rolls the admission back.
+                if let Err(response) =
+                    crate::dispatch::or_reserved(store::insert_session(&tx, &record))?
+                {
+                    return Ok(response);
+                }
+                tx.commit()?;
+            }
+            None => {
+                if let Err(response) =
+                    crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
+                {
+                    return Ok(response);
+                }
+            }
+        }
+        Some(conn)
     };
-    match record
-        .execution_binding
-        .as_ref()
-        .and_then(|binding| binding.parent.as_ref())
-    {
-        Some(parent) => {
-            // BLOCKER 1 (#728 final review): the pre-gate correlation above
-            // is advisory only — a concurrent writer can sacrifice/delete
-            // `parent`'s session between that check and this insert. Re-read
-            // and revalidate it here, inside a SQLite IMMEDIATE transaction
-            // on the very connection that performs the insert, and commit
-            // both together. That makes final parent validation and child
-            // admission a single atomic unit against concurrent writers,
-            // with no persistent FK/uniqueness constraint added to the
-            // schema.
-            let caller_familiar_id = raw_caller_familiar_id.as_str();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            if let Err(response) = correlate_child_parent(&tx, parent, caller_familiar_id)? {
-                // Dropping `tx` without calling `commit()` rolls it back:
-                // no child row is ever inserted on a revalidation failure.
-                return Ok(response);
-            }
-            // A root a dispatch holds is refused here (#2095); dropping
-            // `tx` rolls the admission back.
-            if let Err(response) =
-                crate::dispatch::or_reserved(store::insert_session(&tx, &record))?
-            {
-                return Ok(response);
-            }
-            tx.commit()?;
-        }
-        None => {
-            if let Err(response) =
-                crate::dispatch::or_reserved(store::insert_session(&conn, &record))?
-            {
-                return Ok(response);
-            }
-        }
-    }
     if let Err(error) = execute(&launch, writer) {
         // Don't propagate to the accept loop — that crashes the daemon.
         // Runtime launch failures are user-facing (missing harness CLI,
@@ -3175,14 +3189,25 @@ pub(crate) fn launch_session_with_executor(
             .downcast_ref::<crate::daemon::RuntimeOwnershipRetainedError>()
             .is_some();
         if !ownership_retained {
-            let _ = store::update_session_status_if_current(
-                &conn,
-                &record.id,
-                "running",
-                "failed",
-                None,
-                &current_timestamp(),
-            )?;
+            // Launch may have exhausted the process descriptor limit. Reuse
+            // the admission connection instead of requiring a fresh open.
+            let fail = |conn: &rusqlite::Connection| {
+                store::update_session_status_if_current(
+                    conn,
+                    &record.id,
+                    "running",
+                    "failed",
+                    None,
+                    &current_timestamp(),
+                )
+            };
+            if let Some(conn) = dedicated {
+                fail(&conn)?;
+            } else {
+                shared
+                    .context("missing launch writer")?
+                    .with_connection(&path, fail)?;
+            }
         }
         return api_error(
             500,
@@ -3193,7 +3218,9 @@ pub(crate) fn launch_session_with_executor(
     }
     // Record the inter-familiar delegation as a Coven Call. Best-effort: a
     // write failure must not abort a successful launch.
-    if let (Some(caller_id), Some(callee_id)) = (&launch.caller_familiar_id, &launch.familiar_id) {
+    if let (Some(caller_id), Some(callee_id), Some(conn)) =
+        (&launch.caller_familiar_id, &launch.familiar_id, dedicated)
+    {
         if let Err(_err) = crate::coven_calls::emit_running_from(
             coven_home,
             &conn,
@@ -5716,7 +5743,7 @@ fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Resu
         None => None,
     };
 
-    let mut conn = store::open_store(&store_path(coven_home))?;
+    let mut conn = store::open_event_page(&store_path(coven_home))?;
     if store::get_session(&conn, session_id)?.is_none() {
         return api_error(
             404,
@@ -26570,7 +26597,10 @@ pub(crate) mod tests {
         seed_familiars_toml(temp_dir.path())?;
         let project_root = temp_dir.path().join("repo");
         std::fs::create_dir_all(&project_root)?;
-        let runtime = RecordingRuntime::default();
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
         let body = json!({
             "projectRoot": project_root,
             "harness": "codex",
@@ -26580,7 +26610,13 @@ pub(crate) mod tests {
         })
         .to_string();
 
-        let response = post_adopted_bound_body(temp_dir.path(), &body, &runtime)?;
+        // Bound admission must work even while the independent writer is busy.
+        let response = runtime
+            .registration_writer()
+            .unwrap()
+            .with_connection(&store_path(temp_dir.path()), |_| {
+                post_adopted_bound_body(temp_dir.path(), &body, &runtime)
+            })?;
 
         assert_eq!(response.status, 201, "{}", response.body);
         let response: Value = serde_json::from_str(&response.body)?;
@@ -26709,7 +26745,10 @@ pub(crate) mod tests {
             .expect("fixture root binding should parse");
         insert_bound_session(temp_dir.path(), "parent-1", "cody", Some(parent_binding))?;
 
-        let runtime = RecordingRuntime::default();
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
         let binding = child_binding("sage", "parent-1", "graph-1", "node-1", "attempt-1");
         let body = json!({
             "projectRoot": project_root,
@@ -26721,7 +26760,13 @@ pub(crate) mod tests {
         })
         .to_string();
 
-        let response = post_adopted_bound_body(temp_dir.path(), &body, &runtime)?;
+        // Bound admission must work even while the independent writer is busy.
+        let response = runtime
+            .registration_writer()
+            .unwrap()
+            .with_connection(&store_path(temp_dir.path()), |_| {
+                post_adopted_bound_body(temp_dir.path(), &body, &runtime)
+            })?;
 
         assert_eq!(response.status, 201, "{}", response.body);
         let response: Value = serde_json::from_str(&response.body)?;
@@ -27862,7 +27907,10 @@ pub(crate) mod tests {
             .expect("fixture root binding should parse");
         insert_bound_session(temp_dir.path(), "parent-1", "cody", Some(parent_binding))?;
 
-        let runtime = RecordingRuntime::default();
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
         let binding = child_binding("sage", "parent-1", "graph-1", "node-1", "attempt-1");
         let body = json!({
             "projectRoot": project_root,
@@ -27884,7 +27932,13 @@ pub(crate) mod tests {
                 .expect("concurrent parent delete");
         });
 
-        let response = post_adopted_bound_body(temp_dir.path(), &body, &runtime)?;
+        // Bound admission must work even while the independent writer is busy.
+        let response = runtime
+            .registration_writer()
+            .unwrap()
+            .with_connection(&store_path(temp_dir.path()), |_| {
+                post_adopted_bound_body(temp_dir.path(), &body, &runtime)
+            })?;
 
         // Caught by the in-transaction revalidation, which reports the
         // parent exactly like a launch against an always-missing parent
@@ -28259,6 +28313,110 @@ pub(crate) mod tests {
             response.body
         );
         assert!(runtime.launches.borrow().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delegation_settles_a_call_while_the_independent_writer_is_busy() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        seed_familiars_toml(home.path())?;
+        let root = home.path().join("repo");
+        std::fs::create_dir(&root)?;
+        let body = json!({"projectRoot":root,"harness":"codex","prompt":"hello",
+            "callerFamiliarId":"cody","familiarId":"sage"})
+        .to_string();
+        let writer = store::registration::RegistrationWriter::default();
+        let response = writer.with_connection(&store_path(home.path()), |conn| {
+            launch_session_with_executor(
+                home.path(),
+                Some(&body),
+                RequestAuthority::OwnerLocalIpc,
+                Some(&writer),
+                &mut |launch, _| {
+                    store::update_session_status(
+                        conn,
+                        &launch.id,
+                        "completed",
+                        Some(0),
+                        &current_timestamp(),
+                    )?;
+                    Ok(())
+                },
+            )
+        })?;
+        assert_eq!(response.status, 201, "{}", response.body);
+        let row: store::SessionRecord = serde_json::from_str(&response.body)?;
+        let calls = crate::coven_calls::load_calls(home.path())?;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].session_id.as_deref(), Some(row.id.as_str()));
+        assert_eq!(calls[0].status, "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn independent_launch_commits_and_returns_the_writer_before_execution() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = store_path(home.path());
+        let project_root = home.path().join("repo");
+        std::fs::create_dir(&project_root)?;
+        let body =
+            json!({"projectRoot":project_root,"harness":"codex","prompt":"hello"}).to_string();
+        let writer = store::registration::RegistrationWriter::default();
+        for cancel in [false, true] {
+            let mut observed = None;
+            let response = launch_session_with_executor(
+                home.path(),
+                Some(&body),
+                RequestAuthority::OwnerLocalIpc,
+                Some(&writer),
+                &mut |launch, _lease| {
+                    // An independent reader must see the commit before the
+                    // runtime starts. The same writer must be available too.
+                    let reader =
+                        store::open_existing_store_read_only(&path)?.context("missing database")?;
+                    assert_eq!(
+                        store::get_session(&reader, &launch.id)?.unwrap().status,
+                        "running"
+                    );
+                    writer.with_connection(&path, |conn| {
+                        // A TEMP trigger only observes updates on this connection.
+                        conn.execute_batch(
+                            "CREATE TEMP TABLE IF NOT EXISTS cleanup(id TEXT);
+                            CREATE TEMP TRIGGER IF NOT EXISTS see_cleanup AFTER UPDATE ON sessions
+                            BEGIN INSERT INTO cleanup VALUES (NEW.id); END;",
+                        )?;
+                        if cancel {
+                            store::update_session_status_if_current(
+                                conn,
+                                &launch.id,
+                                "running",
+                                "killed",
+                                None,
+                                &current_timestamp(),
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                    observed = Some(launch.id.clone());
+                    anyhow::bail!("fixture launch failed")
+                },
+            )?;
+            assert_eq!(response.status, 500);
+            assert!(response.body.contains("launch_failed"));
+            writer.with_connection(&path, |conn| {
+                let count: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM cleanup WHERE id=?1",
+                    [observed.as_ref().unwrap()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 1);
+                Ok(())
+            })?;
+            let conn = store::open_store(&path)?;
+            let row =
+                store::get_session(&conn, &observed.context("runtime did not run")?)?.unwrap();
+            assert_eq!(row.status, if cancel { "killed" } else { "failed" });
+        }
         Ok(())
     }
 
@@ -28826,6 +28984,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct RecordingRuntime {
+        registration: Option<store::registration::RegistrationWriter>,
         launches: std::cell::RefCell<Vec<SessionLaunch>>,
         inputs: std::cell::RefCell<Vec<String>>,
         // Retains the exact `send_input` payload (issue #728 Task 4) so
@@ -29246,6 +29405,10 @@ pub(crate) mod tests {
     }
 
     impl SessionRuntime for RecordingRuntime {
+        fn registration_writer(&self) -> Option<&store::registration::RegistrationWriter> {
+            self.registration.as_ref()
+        }
+
         fn launch_session(&self, launch: &SessionLaunch) -> Result<()> {
             self.launches.borrow_mut().push(launch.clone());
             Ok(())
@@ -30711,6 +30874,27 @@ pub(crate) mod tests {
         let after_body: serde_json::Value = serde_json::from_str(&after.body)?;
         assert_eq!(after.status, 200);
         assert_eq!(after_body["events"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn event_poll_initializes_cold_homes_then_reads_fresh_commits_read_only() -> anyhow::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let path = store_path(home.path());
+        let cold = list_session_events(home.path(), "missing", "")?;
+        assert_eq!(cold.status, 404);
+        let first = store::open_event_page(&path)?;
+        assert!(first.is_readonly("main")?);
+        assert!(first.execute_batch("CREATE TABLE unexpected(id)").is_err());
+        let writer = store::open_store(&path)?;
+        writer.execute_batch("CREATE TABLE page_test(id); INSERT INTO page_test VALUES (42)")?;
+        let second = store::open_event_page(&path)?;
+        assert!(second.is_readonly("main")?);
+        assert_eq!(
+            second.query_row("SELECT id FROM page_test", [], |row| row.get::<_, i64>(0))?,
+            42
+        );
         Ok(())
     }
 

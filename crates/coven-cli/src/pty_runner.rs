@@ -2379,13 +2379,14 @@ unsafe fn guardian_remap_and_close_unrelated_fds(
     pid_read: libc::c_int,
     ack_write: libc::c_int,
     receipt_write: Option<libc::c_int>,
-    max_fd: libc::c_int,
+    #[cfg(not(target_os = "macos"))] max_fd: libc::c_int,
+    #[cfg(target_os = "macos")] inherited: &mut InheritedDescriptorSweep,
 ) -> Option<(libc::c_int, libc::c_int, libc::c_int, Option<libc::c_int>)> {
     // A guardian is forked from a multithreaded daemon and intentionally does
     // not exec. Without this close sweep it would retain accepted API sockets,
     // store locks, and listeners after the request handler dropped them. First
     // duplicate the three protocol fds out of the fixed range so dup2 cannot
-    // overwrite a still-needed source, then keep only 3/4/5.
+    // overwrite a still-needed source, then keep only 3/4/5 and the optional receipt on 6.
     let owner_temp = unsafe { libc::fcntl(owner_read, libc::F_DUPFD_CLOEXEC, 64) };
     let pid_temp = unsafe { libc::fcntl(pid_read, libc::F_DUPFD_CLOEXEC, 64) };
     let ack_temp = unsafe { libc::fcntl(ack_write, libc::F_DUPFD_CLOEXEC, 64) };
@@ -2428,7 +2429,21 @@ unsafe fn guardian_remap_and_close_unrelated_fds(
     unsafe {
         libc::closefrom(6);
     }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // The guardian never execs. Close each handle after remapping
+        // the protocol channels and abort on any incomplete sweep.
+        inherited
+            .visit_listed(first_unrelated_fd, |_, fd| {
+                if libc::close(fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .ok()?;
+    }
     #[cfg(not(any(
+        target_os = "macos",
         target_os = "linux",
         target_os = "android",
         target_os = "freebsd",
@@ -2443,6 +2458,80 @@ unsafe fn guardian_remap_and_close_unrelated_fds(
         unsafe { libc::close(fd) };
     }
     Some((3, 4, 5, receipt_temp.map(|_| 6)))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn guardian_closes_handles_above_the_soft_limit_and_keeps_protocol_channels() {
+    use std::os::fd::AsRawFd;
+    let (mut reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let source = writer.as_raw_fd();
+    for receipt in [false, true] {
+        let mut inherited = InheritedDescriptorSweep::prepare();
+        // SAFETY: only the child lowers its own limit and remaps descriptors.
+        // It uses preallocated state and exits without unwinding or running Drop.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                    libc::_exit(1);
+                }
+                if limit.rlim_cur <= 256 {
+                    limit.rlim_cur = 257;
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                        libc::_exit(6);
+                    }
+                }
+                let high = libc::fcntl(source, libc::F_DUPFD_CLOEXEC, 256);
+                if high < 256 {
+                    libc::_exit(7);
+                }
+                limit.rlim_cur = 192;
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    libc::_exit(2);
+                }
+                let Some((owner, pid_read, ack, optional)) = guardian_remap_and_close_unrelated_fds(
+                    source,
+                    source,
+                    source,
+                    receipt.then_some(source),
+                    &mut inherited,
+                ) else {
+                    libc::_exit(3)
+                };
+                if libc::fcntl(high, libc::F_GETFD) != -1
+                    || (!receipt && libc::fcntl(6, libc::F_GETFD) != -1)
+                {
+                    libc::_exit(4);
+                }
+                for fd in [Some(owner), Some(pid_read), Some(ack), optional]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !guardian_write_all(fd, &[fd as u8]) {
+                        libc::_exit(5);
+                    }
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        // SAFETY: wait for the child created above and inspect its exit status.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        let mut bytes = [0; 4];
+        let len = if receipt { 4 } else { 3 };
+        std::io::Read::read_exact(&mut reader, &mut bytes[..len]).unwrap();
+        assert_eq!(&bytes[..len], &[3, 4, 5, 6][..len]);
+    }
 }
 
 #[cfg(unix)]
@@ -2581,6 +2670,11 @@ impl ProcessSupervisorGuardian {
             }
         };
 
+        // Node can raise the open-file limit above one million. Size a
+        // buffer before fork and enumerate the actual child handles instead.
+        #[cfg(target_os = "macos")]
+        let mut inherited = InheritedDescriptorSweep::prepare();
+        #[cfg(not(target_os = "macos"))]
         let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) }
             .clamp(64, libc::c_int::MAX as libc::c_long) as libc::c_int;
         let guardian_pid = unsafe { libc::fork() };
@@ -2623,7 +2717,10 @@ impl ProcessSupervisorGuardian {
                         pid_channel[0],
                         ack_channel[1],
                         receipt.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+                        #[cfg(not(target_os = "macos"))]
                         max_fd,
+                        #[cfg(target_os = "macos")]
+                        &mut inherited,
                     )
                 else {
                     libc::_exit(71);

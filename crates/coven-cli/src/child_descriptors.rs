@@ -119,7 +119,7 @@ impl InheritedDescriptorSweep {
         }
         #[cfg(target_os = "macos")]
         {
-            unsafe { self.mark_listed() }
+            unsafe { self.visit_listed(3, |sweep, fd| sweep.mark(fd)) }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -127,10 +127,19 @@ impl InheritedDescriptorSweep {
         }
     }
 
-    /// Marks each descriptor `proc_pidinfo` lists, failing when the listing
-    /// failed or may have been truncated.
+    /// Visit actual inherited descriptors, including those above the current
+    /// soft limit. A partial listing or failed operation aborts the sweep.
+    ///
+    /// # Safety
+    /// Run only in the single-threaded child after fork. Prepare the buffer
+    /// before forking. The visitor must be async-signal-safe and must not
+    /// open descriptors or disturb any other entry in the listing.
     #[cfg(target_os = "macos")]
-    unsafe fn mark_listed(&mut self) -> io::Result<()> {
+    pub(crate) unsafe fn visit_listed(
+        &mut self,
+        first: libc::c_int,
+        mut visit: impl FnMut(&Self, libc::c_int) -> io::Result<()>,
+    ) -> io::Result<()> {
         let entry = std::mem::size_of::<libc::proc_fdinfo>();
         let capacity = (self.listed.capacity() * entry).min(libc::c_int::MAX as usize);
         let written = unsafe {
@@ -148,10 +157,14 @@ impl InheritedDescriptorSweep {
         if written as usize >= capacity {
             return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
         }
+        if !(written as usize).is_multiple_of(entry) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         for index in 0..written as usize / entry {
+            // SAFETY: the kernel returned complete entries within capacity.
             let fd = unsafe { (*self.listed.as_ptr().add(index)).proc_fd };
-            if fd >= 3 {
-                unsafe { self.mark(fd) }?;
+            if fd >= first {
+                visit(self, fd)?;
             }
         }
         Ok(())

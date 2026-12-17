@@ -5,11 +5,13 @@ import test from 'node:test';
 import {
   buildReport,
   chaosCoverage,
+  observeWriterHealth,
   parseOptions,
   residentSetBytesFromProcessList,
   summarizeRuntimeMetrics,
   storageMetricStatus,
   summarize,
+  summarizeLaunches,
   validateReport
 } from './benchmark-chaos.mjs';
 
@@ -50,6 +52,28 @@ test('summarizes p50, p95, and p99 using nearest rank', () => {
     p99Ms: 9,
     maxMs: 9
   });
+});
+
+test('measures the time left after each individual launch response', () => {
+  const phases = summarizeLaunches([
+    { responseMs: 10, firstOutputMs: 100 },
+    { responseMs: 50, firstOutputMs: 51 },
+    { responseMs: 60, firstOutputMs: 62 }
+  ]);
+  assert.equal(phases.launchToResponse.p50Ms, 50);
+  assert.equal(phases.responseToFirstMeaningfulOutput.p50Ms, 2);
+  assert.equal(phases.responseToFirstMeaningfulOutput.maxMs, 90);
+  assert.equal(phases.launchToFirstMeaningfulOutput.p50Ms, 62);
+});
+
+test('a failed health observation remains reportable after concurrent work settles', async () => {
+  const failure = new Error('socket hang up');
+  const observation = observeWriterHealth('fixture', [], () => true, async () => { throw failure; });
+  // Cross an event-loop turn before awaiting the observation, like a launch.
+  await new Promise((resolve) => setImmediate(resolve));
+  const error = await observation;
+  assert.match(error.message, /writer health observation failed/);
+  assert.equal(error.cause, failure);
 });
 
 test('describes live writer metrics and deterministic fault equivalents', () => {

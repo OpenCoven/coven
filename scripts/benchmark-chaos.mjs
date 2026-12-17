@@ -89,6 +89,18 @@ export function summarize(samples) {
   };
 }
 
+// Pair the two observations per launch before calculating percentiles.
+// The API response includes process attachment as well as durable admission.
+export function summarizeLaunches(launches) {
+  return {
+    launchToResponse: summarize(launches.map(({ responseMs }) => responseMs)),
+    responseToFirstMeaningfulOutput: summarize(
+      launches.map(({ firstOutputMs, responseMs }) => firstOutputMs - responseMs)
+    ),
+    launchToFirstMeaningfulOutput: summarize(launches.map(({ firstOutputMs }) => firstOutputMs))
+  };
+}
+
 export function redactedEnvironment(environment = process.env) {
   return {
     platform: process.platform,
@@ -228,10 +240,17 @@ async function runtimeHealthSnapshot(socketPath, request = socketRequest) {
   return { eventWriter: health.eventWriter };
 }
 
-async function observeWriterHealth(socketPath, samples, isRunning) {
-  while (isRunning()) {
-    samples.push(await runtimeHealthSnapshot(socketPath));
-    await new Promise((resolve) => setTimeout(resolve, POLL_DELAY_MS));
+// Attach the rejection handler immediately. Otherwise a dropped health
+// socket can terminate Node while the measured launches are still in flight,
+// before the scenario's finally block has a chance to stop its daemon.
+export async function observeWriterHealth(socketPath, samples, isRunning, request = socketRequest) {
+  try {
+    while (isRunning()) {
+      samples.push(await runtimeHealthSnapshot(socketPath, request));
+      await new Promise((resolve) => setTimeout(resolve, POLL_DELAY_MS));
+    }
+  } catch (cause) {
+    return new Error(`writer health observation failed: ${cause.message}`, { cause });
   }
 }
 
@@ -432,6 +451,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
     const startedAt = process.hrtime.bigint();
     let observing = true;
     const observation = observeWriterHealth(socketPath, runtimeSamples, () => observing);
+    let observationError;
     let elapsedMs;
     let cancellationMs;
     let launches;
@@ -440,6 +460,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
         Array.from({ length: concurrency }, async () => {
           const launchedAt = process.hrtime.bigint();
           const response = await socketRequest(socketPath, harnessSessionRequest({ projectRoot: root }));
+          const responseMs = Number(process.hrtime.bigint() - launchedAt) / 1_000_000;
           if (response.statusCode !== 201) throw new Error(`launch returned ${response.statusCode}`);
           const id = JSON.parse(response.body).id;
           if (typeof id !== 'string' || id.length === 0) throw new Error('launch response has no id');
@@ -463,7 +484,7 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
               fixtureRoot: root
             }));
           }
-          return { id, firstOutputMs: Number(process.hrtime.bigint() - launchedAt) / 1_000_000 };
+          return { id, responseMs, firstOutputMs: Number(process.hrtime.bigint() - launchedAt) / 1_000_000 };
         })
       );
       // Close the throughput window the instant every launch resolves, before
@@ -481,21 +502,22 @@ export async function runConcurrencyScenario({ binary, root, concurrency, enviro
         })
       );
       cancellationMs = Number(process.hrtime.bigint() - cancellationStartedAt) / 1_000_000;
+      ids = [];
     } finally {
       // Keep the periodic 25ms observer sampling through launch AND cancellation
       // so the sampled queue/RSS maxima cover the full measured interval; only
       // tear it down once cancellation timing has been captured.
       observing = false;
-      await observation;
+      observationError = await observation;
     }
-    ids = [];
+    if (observationError) throw observationError;
     const footprintAfter = await storeFootprint(covenHome);
     runtimeSamples.push(await fullRuntimeSnapshot({ binary, covenHome, env, socketPath }));
 
     return {
       status: 'passed',
       concurrency,
-      launchToFirstMeaningfulOutput: summarize(launches.map((launch) => launch.firstOutputMs)),
+      ...summarizeLaunches(launches),
       throughputSessionsPerSecond: Number((concurrency / (elapsedMs / 1_000)).toFixed(3)),
       cancellation: { allSessionsMs: Number(cancellationMs.toFixed(3)), terminalStates: concurrency },
       diskGrowthBytes: footprintAfter.totalBytes - footprintBefore.totalBytes,
