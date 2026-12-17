@@ -27,7 +27,7 @@ All consumers presenting verified familiar statements or actions must follow the
 
 The daemon records attribution evidence for every `input`, `output`, `cast.summary`, `exit` and `kill` event it writes. Three additive routes let a client cite a reply, check a citation and continue the cited exchange. Existing routes and record shapes are unchanged.
 
-**Negotiation.** `GET /api/v1/health` reports `capabilities.replyAttributionContracts`, a string array. It is `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. Older daemons omit it. A client that does not find the exact contract string must not call these routes and must present every attribution as unverified. This field is additive and is not yet listed in the common capability table below.
+**Negotiation.** `GET /api/v1/health` reports `capabilities.replyAttributionContracts`, a string array. It is `["coven.reply_attribution.v1"]` over owner-local IPC and `[]` over TCP. Older daemons omit it. A client that does not find the exact contract string must not call these routes and must present every attribution as unverified. See [Capability fields](#capability-fields) for the common field list.
 
 **Access.** The routes answer only on owner-local IPC. Every other caller, and every reference that matches nothing, receives the same response:
 

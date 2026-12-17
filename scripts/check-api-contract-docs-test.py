@@ -568,6 +568,25 @@ Marks only stale unowned `created` rows without launch-adoption or historical re
                     module.validate_session_launch_policy_docs(changed),
                 )
 
+    def test_attribution_negotiation_points_to_the_common_fields(self) -> None:
+        path = "docs/API-CONTRACT.md"
+        documents = {
+            name: (module.ROOT / name).read_text(encoding="utf-8")
+            for name in module.SESSION_LAUNCH_POLICY_DOCS
+        }
+        link = "[Capability fields](#capability-fields)"
+        stale = "This field is additive and is not yet listed in the common capability table below."
+        for change in ("", stale, link + " " + stale, stale + " " + link):
+            with self.subTest(change=change):
+                changed = dict(documents)
+                changed[path] = self.replace_once(
+                    changed[path], f"See {link} for the common field list.", change
+                )
+                self.assertIn(
+                    f"{path}: reply attribution capability reference is stale",
+                    module.validate_session_launch_policy_docs(changed),
+                )
+
     def test_every_public_capability_list_is_guarded(self) -> None:
         documents = {
             path: (module.ROOT / path).read_text(encoding="utf-8")

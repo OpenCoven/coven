@@ -2010,6 +2010,16 @@ def validate_session_launch_policy_docs(documents: dict[str, str]) -> list[str]:
             if f"`{field}`" not in documents[path]:
                 errors.append(f"{path}: capability list missing {field}")
 
+    path = "docs/API-CONTRACT.md"
+    attribution = markdown_section(documents[path], "Familiar reply attribution")
+    negotiation = markdown_paragraphs(attribution or "", "**Negotiation.**")
+    claim = " ".join(negotiation[0].split()) if len(negotiation) == 1 else ""
+    if (
+        "[Capability fields](#capability-fields)" not in claim
+        or "not yet listed in the common capability table" in claim.lower()
+    ):
+        errors.append(f"{path}: reply attribution capability reference is stale")
+
     expected_count = len(HEALTH_CAPABILITY_FIELDS)
     for path in HEALTH_CAPABILITY_COUNT_DOCS:
         if path == "docs/API-CONTRACT.md":
