@@ -902,6 +902,9 @@ test('wrapper gives private, version-specific recovery for a broken native insta
         assert.match(result.stderr, reason);
         assert.match(result.stderr, /npm prefix -g/);
         assert.match(result.stderr, /npm install -g @opencoven\/cli@0\.5\.3 --include=optional/);
+        assert.ok(result.stderr.includes(`npm ls --parseable --all ${hostPackage}`));
+        assert.match(result.stderr, /move aside only that package/i);
+        assert.match(result.stderr, /npm install --include=optional/);
         assert.match(result.stderr, /coven --version/);
         assert.doesNotMatch(result.stderr, /coven private|coven%20private|Require stack|node:internal|private-argument/);
       }

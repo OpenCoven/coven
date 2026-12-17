@@ -56,7 +56,9 @@ function failNativeLaunch(code) {
   }
   console.error('For a global install, confirm the prefix with `npm prefix -g` before reinstalling:');
   console.error(`  npm install -g @opencoven/cli@${version} --include=optional`);
-  console.error('For a local npm install, run `npm install --include=optional` in the project.');
+  console.error(`For a project install, locate the package with \`npm ls --parseable --all ${packageName}\`.`);
+  console.error("If damaged, move aside only that package in the project's node_modules. Leave links alone.");
+  console.error('Run `npm install --include=optional` in the project to restore the missing package.');
   console.error('Check the repair with `coven --version`, then run `coven doctor`.');
   process.exit(1);
 }
