@@ -564,6 +564,19 @@ fn upgrade_hint(active_upgrade: Option<&str>) -> String {
     }
 }
 
+/// PATH may reach one command through a linked directory or a linked shim.
+/// Keep the first spelling for display and origin detection. A failed lookup
+/// provides no evidence that two installations are the same.
+fn retain_distinct_commands(
+    found: &mut Vec<Installation>,
+    resolve: &dyn Fn(&Path) -> Option<PathBuf>,
+) {
+    if found.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|install| resolve(&install.path).is_none_or(|path| seen.insert(path)));
+    }
+}
+
 /// Resolve against the real environment and filesystem.
 pub fn current_installations(name: &str) -> Vec<Installation> {
     let path_var = std::env::var("PATH").ok();
@@ -575,6 +588,7 @@ pub fn current_installations(name: &str) -> Vec<Installation> {
         Platform::current(),
         &is_runnable,
     );
+    retain_distinct_commands(&mut found, &canonical);
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
         .or_else(|| dirs_next::home_dir().map(|home| home.join(".cargo")));
@@ -1187,6 +1201,35 @@ mod tests {
             &probe(vec![at("/usr/local/bin", "coven")]),
         );
         assert_eq!(found.len(), 1, "a duplicated PATH entry is not a conflict");
+    }
+
+    #[test]
+    fn only_confirmed_aliases_are_removed_in_path_order() {
+        let mut found = vec![
+            install("linked", "coven.cmd"),
+            install("other", "coven.exe"),
+            install("real", "coven.cmd"),
+            install("unknown", "coven.cmd"),
+            install("unreadable", "coven.cmd"),
+        ];
+        retain_distinct_commands(&mut found, &|path| {
+            if path.starts_with("linked") || path.starts_with("real") {
+                Some(at("real", "coven.cmd"))
+            } else if path.starts_with("other") {
+                Some(path.to_owned())
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            rendered(&found),
+            vec![
+                at("linked", "coven.cmd"),
+                at("other", "coven.exe"),
+                at("unknown", "coven.cmd"),
+                at("unreadable", "coven.cmd"),
+            ]
+        );
     }
 
     #[test]
