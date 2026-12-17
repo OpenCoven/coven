@@ -879,6 +879,76 @@ test('wrapper no-window mode is an explicit exact-value opt-in', () => {
   assert.match(bin, /windowsHide: hideNativeWindow/);
 });
 
+const hostPackage = targetPackageName(defaultTargetName(process.platform, process.arch));
+
+test('wrapper gives private, version-specific recovery for a broken native install',
+  { skip: !hostPackage }, () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'coven private café-'));
+    try {
+      const wrapper = path.join(root, 'bin', 'coven.js');
+      mkdirSync(path.dirname(wrapper));
+      copyFileSync(new URL('../npm/coven/bin/coven.js', import.meta.url), wrapper);
+      writeFileSync(path.join(root, 'package.json'), JSON.stringify({
+        name: '@opencoven/cli', version: '0.5.3', type: 'module'
+      }));
+      const binary = path.join(root, 'node_modules', hostPackage, 'bin',
+        process.platform === 'win32' ? 'coven.exe' : 'coven');
+      function check(reason, args = ['doctor'], flags = []) {
+        const result = spawnSync(process.execPath, [...flags, wrapper, ...args], {
+          encoding: 'utf8', env: { ...process.env, NODE_PATH: '', COVEN_WINDOWS_HIDE_NATIVE_WINDOW: '1' }
+        });
+        assert.equal(result.status, 1, result.stderr);
+        assert.equal(result.stdout, '');
+        assert.match(result.stderr, reason);
+        assert.match(result.stderr, /npm prefix -g/);
+        assert.match(result.stderr, /npm install -g @opencoven\/cli@0\.5\.3 --include=optional/);
+        assert.ok(result.stderr.includes(`npm ls --parseable --all ${hostPackage}`));
+        assert.match(result.stderr, /move aside only that package/i);
+        assert.match(result.stderr, /npm install --include=optional/);
+        assert.match(result.stderr, /coven --version/);
+        assert.doesNotMatch(result.stderr, /coven private|coven%20private|Require stack|node:internal|private-argument/);
+      }
+      check(/missing/);
+      mkdirSync(path.dirname(binary), { recursive: true });
+      writeFileSync(binary, '', { mode: 0o755 });
+      check(/empty/);
+      check(/empty/, ['--print-native-binary-path']);
+      if (process.platform !== 'win32') {
+        writeFileSync(binary, '#!/bin/sh\nexit 0\n');
+        chmodSync(binary, 0o600);
+        check(/permission/i);
+      }
+      // Force both Node failure channels regardless of the host's executable loader.
+      const preload = path.join(root, 'failure.cjs');
+      for (const failure of [
+        'throw error',
+        "const child = new (require('node:events').EventEmitter)(); process.nextTick(() => child.emit('error', error)); return child"
+      ]) {
+        writeFileSync(preload, `
+          require('node:child_process').spawn = () => {
+            const error = Object.assign(new Error('private-argument'), { code: 'ENOEXEC' });
+            ${failure};
+          };
+          require('node:module').syncBuiltinESMExports();
+        `);
+        writeFileSync(binary, 'invalid');
+        check(/ENOEXEC/, ['run', 'codex', 'private-argument'], ['--require', preload]);
+      }
+      writeFileSync(preload, `
+        require('node:child_process').spawn = () => { throw Object.assign(new Error(), { code: 'EMFILE' }); };
+        require('node:module').syncBuiltinESMExports();
+      `);
+      const limited = spawnSync(process.execPath, ['--require', preload, wrapper, 'doctor'], {
+        encoding: 'utf8'
+      });
+      assert.equal(limited.status, 1);
+      assert.match(limited.stderr, /EMFILE/);
+      assert.doesNotMatch(limited.stderr, /npm install/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
 test('wrapper exposes a strict native-binary path discovery contract', () => {
   const binPath = new URL(['..', 'npm', 'coven', 'bin', 'coven.js'].join('/'), import.meta.url);
   const bin = readFileSync(binPath, 'utf8');

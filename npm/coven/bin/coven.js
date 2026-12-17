@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { constants as osConstants } from 'node:os';
 import path from 'node:path';
@@ -27,19 +28,56 @@ const MEMORY_DASHBOARD_HANDOFF_ENV = [
 ];
 const PRINT_NATIVE_BINARY_PATH_ARG = '--print-native-binary-path';
 
+// Raw Node errors can contain paths, the require stack and command arguments.
+function failNativeLaunch(code) {
+  if (['EAGAIN', 'EMFILE', 'ENFILE', 'ENOMEM'].includes(code)) {
+    console.error(`Coven could not start (${code}). The system is low on resources.`);
+    console.error('No command ran. Close unused applications and retry `coven --version`.');
+    process.exit(1);
+  }
+  const reasons = {
+    MODULE_NOT_FOUND: 'the executable is missing',
+    ENOENT: 'the executable or its runtime loader is missing',
+    EACCES: 'permission denied',
+    EPERM: 'permission denied',
+    ENOEXEC: 'invalid executable format (ENOEXEC)',
+    EMPTY: 'the executable is empty'
+  };
+  const reason = reasons[code] ?? 'the operating system could not load the executable';
+  console.error(`Coven could not start ${packageName} on ${platformKey}: ${reason}.`);
+  console.error('This command did not run. Keep your Coven profile intact.');
+  if (platformKey === 'linux-x64') {
+    console.error('The Linux x64 package requires glibc. Alpine is unsupported.');
+  }
+  const { version } = require('../package.json');
+  if (typeof version !== 'string' || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?$/.test(version)) {
+    console.error('Check the installed version with `npm list -g @opencoven/cli` before repairing it.');
+    process.exit(1);
+  }
+  console.error('For a global install, confirm the prefix with `npm prefix -g` before reinstalling:');
+  console.error(`  npm install -g @opencoven/cli@${version} --include=optional`);
+  console.error(`For a project install, locate the package with \`npm ls --parseable --all ${packageName}\`.`);
+  console.error("If damaged, move aside only that package in the project's node_modules. Leave links alone.");
+  console.error('Run `npm install --include=optional` in the project to restore the missing package.');
+  console.error('Check the repair with `coven --version`, then run `coven doctor`.');
+  process.exit(1);
+}
+
 function resolveBinary() {
   if (!packageName) {
-    throw new Error(
-      `Unsupported platform ${platformKey}. Coven v0 publishes native npm packages for macOS Apple Silicon, Intel macOS x64, glibc-based Linux x64, and Windows x64.`
+    console.error(
+      `Unsupported platform ${platformKey}. Coven v0 publishes native npm packages for macOS Apple Silicon, Intel macOS x64, glibc-based Linux x64, and Windows x64. See https://docs.opencoven.ai/docs/guide/platforms for source installation options.`
     );
+    process.exit(1);
   }
 
   try {
-    return require.resolve(`${packageName}/bin/${binaryName}`);
+    const binary = require.resolve(`${packageName}/bin/${binaryName}`);
+    // Some Unix loaders treat an empty executable as a successful shell script.
+    if (statSync(binary).size === 0) failNativeLaunch('EMPTY');
+    return binary;
   } catch (error) {
-    throw new Error(
-      `Could not find native Coven package ${packageName}. Reinstall @opencoven/cli so npm can install the optional dependency for ${platformKey}. Linux x64 support requires a glibc-based distribution; Alpine is not supported. Windows support requires x64 Windows. Original error: ${error.message}`
-    );
+    failNativeLaunch(error.code);
   }
 }
 
@@ -70,14 +108,7 @@ function supportsMemoryDashboard(nodeVersion) {
   return Number.isInteger(major) && major >= MEMORY_DASHBOARD_MIN_NODE_MAJOR;
 }
 
-let binary;
-try {
-  binary = resolveBinary();
-} catch (error) {
-  console.error(error.message);
-  process.exit(1);
-}
-
+const binary = resolveBinary();
 // Delegate every argument — including a lone --version/-V — to the native
 // binary, which renders the full `coven vX (engine coven-code …, pinned …)`
 // line. (The wrapper previously short-circuited --version to its own
@@ -153,14 +184,26 @@ if (opensMemoryDashboard) {
 // inherit Windows handles. The opt-in desktop path therefore uses pipes and
 // transparently forwards them; ordinary terminal-owned CLI launches retain
 // direct inherited stdio and their existing console/Ctrl-C behavior.
-const child = spawn(binary, args, {
-  stdio: hideNativeWindow ? ['pipe', 'pipe', 'pipe'] : 'inherit',
-  windowsHide: hideNativeWindow,
-  env: childEnv
+let child;
+try {
+  child = spawn(binary, args, {
+    stdio: hideNativeWindow ? ['pipe', 'pipe', 'pipe'] : 'inherit',
+    windowsHide: hideNativeWindow,
+    env: childEnv
+  });
+} catch (error) {
+  failNativeLaunch(error.code);
+}
+
+// A failed Windows spawn may have no stdio streams to forward.
+child.on('error', (error) => {
+  if (child.pid === undefined) failNativeLaunch(error.code);
+  console.error('Coven wrapper could not control the running native process.');
+  process.exit(1);
 });
 
 let forwardingError = null;
-if (hideNativeWindow) {
+if (hideNativeWindow && child.pid !== undefined) {
   const failForwarding = (label, error) => {
     if (
       label === 'stdin' &&
@@ -203,11 +246,6 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     }
   });
 }
-
-child.on('error', (error) => {
-  console.error(`Failed to launch Coven binary at ${binary}: ${error.message}`);
-  process.exit(1);
-});
 
 child.on(hideNativeWindow ? 'close' : 'exit', (code, signal) => {
   if (hideNativeWindow) {
