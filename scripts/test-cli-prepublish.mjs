@@ -29,6 +29,8 @@
 //                         gates). Off by default to keep local runs fast.
 //   --skip-secrets-scan   Skip the secret-guard unit tests and full scan for
 //                         local iteration; CI still runs both.
+//   --with-recovery       Require live ordered replies, Stop and durable history
+//                         through daemon restart on this host.
 //   --keep-tempdir        Leave the temp install dir on disk for inspection.
 //   COVEN_NPM_DRY_RUN_VERSION=vX.Y.Z
 //                         Override the synthesized dry-run version to skip
@@ -146,7 +148,8 @@ step('onboarding, PR readiness, and publish guardrails', () => {
     'scripts/pr-readiness-test.mjs',
     'scripts/publish-npm-test.mjs',
     'scripts/test-cli-prepublish-test.mjs',
-    'scripts/user-journey-e2e-test.mjs'
+    'scripts/user-journey-e2e-test.mjs',
+    'scripts/packaged-recovery-test.mjs'
   ], { timeoutMs: GUARDRAILS_TIMEOUT_MS });
 });
 
@@ -201,8 +204,9 @@ if (!skipBuild || process.env.CI) {
 }
 
 let tempDir;
-step(`install wrapper + native package in a temp project (${targetName})`, () => {
+step(`install wrapper + native package in a temp project (${targetName})`, async () => {
   if (targetName !== defaultTargetName(process.platform, process.arch)) {
+    if (flag('--with-recovery')) fail('Packaged recovery requires the native host target.');
     console.log(
       `skipping install test: target ${targetName} differs from local platform ${process.platform}-${process.arch}; ` +
         'the wrapper would refuse to launch a cross-platform binary.'
@@ -259,11 +263,14 @@ step(`install wrapper + native package in a temp project (${targetName})`, () =>
     }
   }
 
-  const result = runPackagedUserJourney({
+  const options = {
     dashboardExpected: Boolean(dashboardTarball),
     keepScratchDir: keepTempdir,
     wrapperBin
-  });
+  };
+  const result = flag('--with-recovery')
+    ? await (await import('./packaged-recovery.mjs')).runPackagedRecovery(options)
+    : runPackagedUserJourney(options);
   console.log(`packaged user journey ok (session ${result.sessionId})`);
   if (keepTempdir) {
     console.log(`packaged user journey scratch preserved at ${result.scratchRoot}`);

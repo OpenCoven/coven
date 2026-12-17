@@ -51,6 +51,7 @@ const STRIP_ENV_PREFIXES = [
 ];
 const STRIP_ENV_EXACT = [
   'COVEN_ENGINE_BIN',
+  'COVEN_FAKE_LIVE',
   'COVEN_HOME',
   'COVEN_SETTINGS_PATH',
   'GH_TOKEN',
@@ -473,7 +474,8 @@ export function buildJourneyEnv({
   wrapperBin
 }) {
   const env = sanitizeBaseEnv(baseEnv, platform);
-  const pathValue = [path.dirname(wrapperBin), layout.nodeShimDir, fixtureBinDir, gitBinDir]
+  // A shared prefix may also contain real harnesses. The fixture must win.
+  const pathValue = [fixtureBinDir, path.dirname(wrapperBin), layout.nodeShimDir, gitBinDir]
     .filter(Boolean)
     .join(path.delimiter);
   env.COVEN_FAKE_FIXTURE_LOG = layout.fixtureLogPath;
@@ -835,7 +837,7 @@ export function assertInvalidCwdFailure(output) {
   }
 }
 
-function assertDaemonMetadataCleanup(layout, platform) {
+export function assertDaemonMetadataCleanup(layout, platform) {
   if (existsSync(path.join(layout.covenHome, 'daemon.json'))) {
     fail('daemon stop should remove daemon.json');
   }

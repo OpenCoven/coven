@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { createInterface } from 'node:readline';
 import { appendFileSync, readFileSync } from 'node:fs';
 
 const args = process.argv.slice(2);
@@ -43,6 +44,15 @@ function runCodexFixture(argv, stdinPrompt) {
     return;
   }
 
+  if (process.env.COVEN_FAKE_LIVE === '1') {
+    const lines = createInterface({ input: process.stdin });
+    lines.on('line', line => {
+      const turn = /^turn ([0-9]+)$/.exec(line);
+      if (turn) process.stdout.write(`reply ${turn[1]} done\n`);
+    });
+    process.stdout.write('fixture ready\n');
+    return;
+  }
   const prompt = promptText(argv, stdinPrompt);
   process.stdout.write('fake codex harness=codex\n');
   process.stdout.write(`fake codex complete: ${prompt}\n`);

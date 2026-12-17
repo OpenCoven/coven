@@ -111,10 +111,8 @@ function assertSetupStepOptions(options, layout) {
   assert.deepEqual(options.allowedExitCodes, [1]);
   assert.equal(options.cwd, layout.projectRoot);
   assert.equal(options.env.COVEN_HOME, layout.covenHome);
-  assert.ok(
-    options.env.PATH.split(path.delimiter).includes(layout.fixtureBinDir),
-    'setup must run with the fake harness on PATH'
-  );
+  assert.equal(options.env.PATH.split(path.delimiter)[0], layout.fixtureBinDir);
+  assert.equal(options.env.COVEN_FAKE_LIVE, undefined);
 }
 
 function createScriptedRunner(script) {
