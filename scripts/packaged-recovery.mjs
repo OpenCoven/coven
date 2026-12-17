@@ -11,6 +11,9 @@ import {
   createCommandRunner, createJourneyLayout, isMainModule, runPackagedUserJourney
 } from './user-journey-e2e.mjs';
 
+// Only fixed reasons or numeric HTTP status codes may enter the CI report.
+class RecoveryFailure extends Error {}
+
 function outputOf(events) {
   return events.filter(e => e.kind === 'output').map(e => JSON.parse(e.payload_json).data).join('');
 }
@@ -79,7 +82,9 @@ async function recovery(wrapperBin, layout, runner, stage) {
     const socket = await endpoint(covenHome);
     const send = async (request, expected) => {
       const result = await socketRequest(socket, request);
-      assert.equal(result.statusCode, expected);
+      if (result.statusCode !== expected) {
+        throw new RecoveryFailure(Number.isInteger(result.statusCode) ? 'http-' + result.statusCode : 'invalid-status');
+      }
       return result.body;
     };
     stage('launch');
@@ -97,10 +102,10 @@ async function recovery(wrapperBin, layout, runner, stage) {
         };
         const { events } = JSON.parse(await send(request, 200));
         if (ready(events)) return;
-        assert.ok(!events.some(e => e.kind === 'exit'));
+        if (events.some(e => e.kind === 'exit')) throw new RecoveryFailure('early-exit');
         await delay(50);
       } while (performance.now() < deadline);
-      throw new Error('fixture output deadline');
+      throw new RecoveryFailure('output-deadline');
     }
     await observe(events => outputOf(events).includes('fixture ready'));
     const count = 3;
@@ -164,7 +169,8 @@ export async function runPackagedRecovery({ wrapperBin, dashboardExpected = fals
     return result;
   } catch (error) {
     // Keep the private fixture for diagnosis. Never print raw command errors or payloads.
-    const reason = error instanceof assert.AssertionError ? 'unexpected-result'
+    const reason = error instanceof RecoveryFailure ? error.message
+      : error instanceof assert.AssertionError ? 'unexpected-result'
       : error instanceof SyntaxError ? 'invalid-json' : 'command-or-transport';
     report('failed', reason);
     throw new Error('Packaged recovery failed at ' + stage);

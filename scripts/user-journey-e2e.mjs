@@ -485,6 +485,12 @@ export function buildJourneyEnv({
   wrapperBin
 }) {
   const env = sanitizeBaseEnv(baseEnv, platform);
+  // Recovery rebuilds the environment after the first daemon stops. Unlike
+  // Unix, Windows has no Git shim in nodeShimDir. Repository admission needs
+  // the real Git directory even when the caller did not supply it.
+  if (platform === 'win32' && !gitBinDir) {
+    gitBinDir = path.dirname(resolveExecutableOnPath('git', { baseEnv, platform }));
+  }
   // A shared prefix may also contain real harnesses. The fixture must win.
   const pathValue = [fixtureBinDir, path.dirname(wrapperBin), layout.nodeShimDir, gitBinDir]
     .filter(Boolean)

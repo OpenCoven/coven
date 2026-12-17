@@ -302,6 +302,22 @@ test('windowsCommandInvocation preserves percent characters outside shell text',
   assert.doesNotMatch(invocation.commandArgs.at(-1), /100%|TEMP/);
 });
 
+test('Windows recovery retains Git for repository admission without inheriting PATH', () =>
+  withScratch('journey-recovery-git', (scratch) => {
+    const layout = createJourneyLayout(scratch);
+    const wrapperBin = path.join(scratch, 'installed', 'coven.cmd');
+    const gitBin = path.join(scratch, 'Git bin');
+    mkdirSync(gitBin);
+    writeFileSync(path.join(gitBin, 'git.EXE'), 'fixture');
+    const env = buildJourneyEnv({
+      baseEnv: { Path: [path.join(scratch, 'other'), gitBin].join(path.delimiter) },
+      platform: 'win32', fixtureBinDir: layout.fixtureBinDir, layout, wrapperBin
+    });
+    assert.deepEqual(env.PATH.split(path.delimiter),
+      [layout.fixtureBinDir, path.dirname(wrapperBin), layout.nodeShimDir, gitBin]);
+    assert.equal(env.Path, env.PATH);
+  }));
+
 test('buildJourneyEnv strips inherited npm configuration', () =>
   withScratch('journey-env-isolation', (scratch) => {
     const wrapperBin = path.join(scratch, 'installed', 'coven');
