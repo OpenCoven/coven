@@ -1056,7 +1056,8 @@ pub(super) fn configure_read_only_connection(conn: &Connection) -> Result<()> {
     // configuration story and no writable path is ever accidentally opened
     // without it.
     conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
+        "PRAGMA query_only = ON;
+         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;
          PRAGMA recursive_triggers = ON;",
     )

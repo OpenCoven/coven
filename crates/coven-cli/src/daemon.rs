@@ -263,6 +263,7 @@ fn recover_startup_after_launch_error(
 #[derive(Default)]
 pub struct LiveSessionRuntime {
     registration: crate::store::registration::RegistrationWriter,
+    store_pool: crate::store::pool::StorePool,
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
@@ -695,6 +696,7 @@ impl LiveSessionRuntime {
         let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
             registration: Default::default(),
+            store_pool: Default::default(),
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
@@ -1261,6 +1263,10 @@ static CLAUDE_JSON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 impl SessionRuntime for LiveSessionRuntime {
     fn registration_writer(&self) -> Option<&crate::store::registration::RegistrationWriter> {
         Some(&self.registration)
+    }
+
+    fn store_pool(&self) -> Option<&crate::store::pool::StorePool> {
+        Some(&self.store_pool)
     }
 
     fn host_worker(&self) -> Option<&crate::host_sync::Workers> {

@@ -25,6 +25,7 @@ use crate::{
 
 pub(crate) mod direct_owner;
 mod durability;
+pub(crate) mod pool;
 pub(crate) mod registration;
 mod schema;
 
@@ -2548,7 +2549,7 @@ pub fn mark_stale_created_sessions_failed(
 
 pub fn get_session(conn: &Connection, session_id: &str) -> Result<Option<SessionRecord>> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions
@@ -2570,7 +2571,7 @@ pub fn get_latest_session_by_conversation_id(
     conversation_id: &str,
 ) -> Result<Option<SessionRecord>> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions
@@ -2595,7 +2596,7 @@ pub fn list_sessions(conn: &Connection) -> Result<Vec<SessionRecord>> {
 /// corrupt record still fails the overview.
 pub(crate) fn open_session_summary(conn: &Connection) -> Result<(u32, HashSet<String>)> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions WHERE archived_at IS NULL"
         ))
         .context("failed to prepare session list query")?;
@@ -2662,7 +2663,7 @@ pub fn list_session_page(conn: &Connection, query: SessionListQuery<'_>) -> Resu
         ""
     };
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions
@@ -2731,7 +2732,7 @@ fn list_sessions_with_archive_filter(
         "WHERE archived_at IS NULL"
     };
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions
@@ -4014,18 +4015,22 @@ fn insert_event_raw(
     conn.execute_batch("SAVEPOINT insert_event_raw")
         .context("failed to start event insertion savepoint")?;
     let result = (|| {
-        conn.execute(
-            "INSERT INTO events (
-                id,
-                session_id,
-                kind,
-                payload_json,
-                created_at,
-                redaction_status,
-                sensitive,
-                request_adoption_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
+        let mut statement = conn
+            .prepare_cached(
+                "INSERT INTO events (
+                    id,
+                    session_id,
+                    kind,
+                    payload_json,
+                    created_at,
+                    redaction_status,
+                    sensitive,
+                    request_adoption_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .context("failed to prepare event insert")?;
+        statement
+            .execute(params![
                 &record.id,
                 &record.session_id,
                 &record.kind,
@@ -4034,9 +4039,8 @@ fn insert_event_raw(
                 redaction_status,
                 if sensitive { 1 } else { 0 },
                 request_adoption_id,
-            ],
-        )
-        .with_context(|| format!("failed to insert event {}", record.id))?;
+            ])
+            .with_context(|| format!("failed to insert event {}", record.id))?;
         // Same savepoint as the event: the evidence commits or rolls back with
         // the row it describes, even when the caller has no outer transaction.
         crate::reply_attribution::record_event_attribution(
@@ -4487,13 +4491,13 @@ pub(crate) fn resolve_event_after_rowid(
     let Some(event_id) = opts.after_event_id.as_ref() else {
         return Ok(None);
     };
-    conn.query_row(
-        "SELECT rowid FROM events WHERE id = ?1 AND session_id = ?2 LIMIT 1",
-        params![event_id, session_id],
-        |row| row.get::<_, i64>(0),
-    )
-    .optional()
-    .context("failed to resolve event cursor by event id")
+    let mut statement = conn
+        .prepare_cached("SELECT rowid FROM events WHERE id = ?1 AND session_id = ?2 LIMIT 1")
+        .context("failed to prepare event cursor lookup")?;
+    statement
+        .query_row(params![event_id, session_id], |row| row.get::<_, i64>(0))
+        .optional()
+        .context("failed to resolve event cursor by event id")
 }
 
 pub(crate) fn list_event_candidates(
@@ -4556,7 +4560,7 @@ pub(crate) fn list_event_candidates(
         )
     };
     let mut statement = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .context("failed to prepare bounded event candidate query")?;
     let mut rows = statement
         .query(rusqlite::params_from_iter(params))
@@ -4597,15 +4601,17 @@ pub(crate) fn get_event_by_seq(
     session_id: &str,
     seq: i64,
 ) -> Result<Option<EventRecord>> {
-    conn.query_row(
-        "SELECT rowid AS seq, id, session_id, kind, payload_json, created_at, redaction_status
-         FROM events
-         WHERE session_id = ?1 AND rowid = ?2",
-        params![session_id, seq],
-        event_record_from_row,
-    )
-    .optional()
-    .context("failed to load bounded event candidate")
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT rowid AS seq, id, session_id, kind, payload_json, created_at, redaction_status
+             FROM events
+             WHERE session_id = ?1 AND rowid = ?2",
+        )
+        .context("failed to prepare bounded event candidate lookup")?;
+    statement
+        .query_row(params![session_id, seq], event_record_from_row)
+        .optional()
+        .context("failed to load bounded event candidate")
 }
 
 fn event_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
@@ -4649,7 +4655,7 @@ pub fn list_events_with_options(
     }
 
     let mut statement = conn
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .context("failed to prepare event list query")?;
 
     let events = match (after_rowid, opts.limit) {
@@ -4702,13 +4708,16 @@ pub fn get_sensitive_artifact(
 ) -> Result<Option<SensitiveArtifactRecord>> {
     use rusqlite::OptionalExtension;
 
-    conn.query_row(
-        "SELECT id, session_id, event_id, kind, nonce, ciphertext, created_at, expires_at
-         FROM sensitive_artifacts
-         WHERE id = ?1 AND session_id = ?2
-         LIMIT 1",
-        params![artifact_id, session_id],
-        |row| {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT id, session_id, event_id, kind, nonce, ciphertext, created_at, expires_at
+             FROM sensitive_artifacts
+             WHERE id = ?1 AND session_id = ?2
+             LIMIT 1",
+        )
+        .context("failed to prepare sensitive artifact lookup")?;
+    statement
+        .query_row(params![artifact_id, session_id], |row| {
             Ok(SensitiveArtifactRecord {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -4719,10 +4728,9 @@ pub fn get_sensitive_artifact(
                 created_at: row.get(6)?,
                 expires_at: row.get(7)?,
             })
-        },
-    )
-    .optional()
-    .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
+        })
+        .optional()
+        .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
 }
 
 #[cfg(test)]
