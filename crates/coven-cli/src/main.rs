@@ -3011,6 +3011,8 @@ fn run_setup_command(
     if summary.completed() {
         Ok(())
     } else {
+        // A closed diagnostic stream must not replace the setup outcome.
+        let _ = setup::render_recovery(&summary, &mut io::stderr().lock());
         Err(anyhow::Error::new(SetupIncomplete))
     }
 }
