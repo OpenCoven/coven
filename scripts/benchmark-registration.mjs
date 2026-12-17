@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { isMainModule } from './script-entrypoint.mjs';
 import {
   externalSessionRequest, isolatedEnvironment, socketRequest, startDaemon,
   stopDaemon, summarizeSamples
@@ -65,9 +65,11 @@ async function trial(binary, clients) {
     const result = await register({ clients, count: 1000, projectRoot: covenHome, request });
     console.log(JSON.stringify(result));
     async function check() {
-      const response = await request({ method: 'GET', path: '/api/v1/sessions?limit=1000' });
+      const response = await request({ method: 'GET', path: '/api/v1/sessions?limit=1000&includeArchived=true' });
       assert.equal(response.statusCode, 200);
-      verifyIds(result.samples, JSON.parse(response.body).sessions);
+      const page = JSON.parse(response.body);
+      assert.equal(page.next_cursor, null, 'unexpected sessions beyond the first page');
+      verifyIds(result.samples, page.sessions);
     }
     await check();
     const first = result.samples.find(s => s.status === 201);
@@ -77,19 +79,24 @@ async function trial(binary, clients) {
       assert.equal(JSON.parse(retry.body).id, first.id);
     }
     stopDaemon(options);
-    socket = undefined;
     socket = await startDaemon(options);
     await check();
     assert.equal(result.successes, result.count);
     passed = true;
   } finally {
-    if (socket) stopDaemon(options);
+    // Startup can fail after spawning but before returning a socket.
+    try {
+      stopDaemon(options);
+    } catch (error) {
+      console.error(`Could not stop trial daemon at ${covenHome}`, error);
+      if (passed) throw error;
+    }
     if (passed) await rm(covenHome, { recursive: true, force: true });
     else console.error(`Trial failed. Preserved disposable home at ${covenHome}`);
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   const [, , binary, levels = '32'] = process.argv;
   assert.ok(binary, 'usage: node scripts/benchmark-registration.mjs BINARY [1,2,4,8,16,32,64]');
   for (const clients of levels.split(',').map(Number)) {

@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 const MAX_INFLIGHT: usize = 64;
 // Stop can occupy all 64 handlers for hundreds of milliseconds. Allow
-// one waiting socket per burst, checking for shutdown every 25 ms. Once
+// one shared wait budget until the accept backlog drains. Once
 // the wait expires, reject overload immediately until a permit returns.
 const HANDOFF: Duration = Duration::from_secs(1);
 const SHUTDOWN_CHECK: Duration = Duration::from_millis(25);
@@ -15,6 +15,8 @@ const SHUTDOWN_CHECK: Duration = Duration::from_millis(25);
 struct Capacity {
     active: usize,
     saturated: bool,
+    waited: Duration,
+    shutdown_wait: Duration,
 }
 
 #[derive(Default)]
@@ -24,6 +26,25 @@ pub(super) struct Slots {
 }
 
 impl Slots {
+    // Only WouldBlock proves the listener has drained its backlog. A
+    // single handler returning must not renew the budget for the next
+    // socket behind it. Keep the overload latch until a handler exits.
+    pub(super) fn drained(&self) {
+        self.capacity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waited = Duration::ZERO;
+    }
+
+    pub(super) fn cleanup_budget(&self) -> Duration {
+        let waited = self
+            .capacity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_wait;
+        Duration::from_millis(1800).saturating_sub(waited)
+    }
+
     pub(super) fn acquire(self: &Arc<Self>) -> Option<Permit> {
         self.acquire_for(HANDOFF, super::daemon_termination_requested)
     }
@@ -40,8 +61,11 @@ impl Slots {
                 if capacity.saturated || stopping() {
                     return None;
                 }
-                let remaining = budget.saturating_sub(started.elapsed());
+                let remaining = budget
+                    .saturating_sub(capacity.waited)
+                    .saturating_sub(started.elapsed());
                 if remaining.is_zero() {
+                    capacity.waited = budget;
                     capacity.saturated = true;
                     return None;
                 }
@@ -50,14 +74,29 @@ impl Slots {
                     .wait_timeout(capacity, remaining.min(SHUTDOWN_CHECK))
                     .unwrap_or_else(|err| err.into_inner());
             }
+            capacity.waited += started.elapsed();
+            // A wakeup can be scheduled after the deadline even if a
+            // permit became available in the meantime.
+            if capacity.waited >= budget {
+                return None;
+            }
         }
         capacity.active += 1;
-        Some(Permit(Arc::clone(self)))
+        Some(Permit(Arc::clone(self), capacity.waited))
     }
 }
 
 /// The closure owns the slot even if spawning its thread fails.
-pub(super) struct Permit(Arc<Slots>);
+pub(super) struct Permit(Arc<Slots>, Duration);
+
+impl Permit {
+    // Charge the backlog ahead of this validated shutdown request before
+    // publishing the termination flag. Concurrent requests cannot extend it.
+    pub(super) fn charge_shutdown(&self) {
+        let mut capacity = self.0.capacity.lock().unwrap_or_else(|e| e.into_inner());
+        capacity.shutdown_wait = capacity.shutdown_wait.max(self.1);
+    }
+}
 
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -119,6 +158,27 @@ mod tests {
         .is_err());
         let _replacement = waiter.join().unwrap().unwrap();
         assert!(slots.acquire_for(Duration::ZERO, || false).is_none());
+    }
+
+    #[test]
+    fn turnover_does_not_refresh_backlog_or_shutdown_budgets() {
+        let slots = Arc::new(Slots::default());
+        let mut permits: Vec<_> = (0..MAX_INFLIGHT)
+            .map(|_| slots.acquire().unwrap())
+            .collect();
+        // Account for a preceding wait without sleeping on the test clock.
+        slots.capacity.lock().unwrap().waited = HANDOFF;
+        drop(permits.pop());
+        let next = slots.acquire().unwrap();
+        assert!(slots.acquire().is_none());
+        slots.drained();
+        next.charge_shutdown();
+        assert_eq!(slots.cleanup_budget(), Duration::from_millis(800));
+        assert!(slots
+            .acquire_for(HANDOFF, || panic!("still saturated"))
+            .is_none());
+        drop(next);
+        assert_eq!(slots.acquire().unwrap().1, Duration::ZERO);
     }
 
     #[test]

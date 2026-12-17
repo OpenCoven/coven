@@ -6768,6 +6768,7 @@ pub fn serve_forever(
                 break;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                slots.drained();
                 wait_for_api_connection(&unix_listener);
                 continue;
             }
@@ -6793,7 +6794,6 @@ pub fn serve_forever(
         let spawn_result = std::thread::Builder::new()
             .name("coven-unix-api".into())
             .spawn(move || {
-                let _permit = permit;
                 match serve_accepted_connection(
                     stream,
                     &conn_home,
@@ -6801,6 +6801,7 @@ pub fn serve_forever(
                     conn_runtime.as_ref(),
                 ) {
                     Ok(Some(stream)) => {
+                        permit.charge_shutdown();
                         retain_shutdown_connection(&conn_shutdown_connections, stream);
                     }
                     Ok(None) => {}
@@ -6831,7 +6832,7 @@ pub fn serve_forever(
     // client before it kills live sessions.
     // One absolute budget includes session, scheduler, TCP and mobile cleanup.
     // Leave room for accept-loop observation and the stop controller's polling.
-    let shutdown_deadline = Instant::now() + Duration::from_millis(1800);
+    let shutdown_deadline = Instant::now() + slots.cleanup_budget();
     if let Some(worker) = &mobile_gateway {
         worker.request_shutdown();
     }
@@ -7931,6 +7932,7 @@ fn serve_forever_with_lifetime_job_installer(
         let stream = match listener.accept() {
             Ok(s) => s,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                slots.drained();
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
@@ -7957,7 +7959,6 @@ fn serve_forever_with_lifetime_job_installer(
         let spawn_result = std::thread::Builder::new()
             .name("coven-windows-api".into())
             .spawn(move || {
-                let _permit = permit;
                 match serve_named_pipe_connection(
                     &stream,
                     &conn_home,
@@ -7965,6 +7966,7 @@ fn serve_forever_with_lifetime_job_installer(
                     conn_runtime.as_ref(),
                 ) {
                     Ok(HttpStreamOutcome::HoldForShutdown) => {
+                        permit.charge_shutdown();
                         retain_windows_shutdown_connection(&conn_shutdown_connections, stream);
                     }
                     Ok(HttpStreamOutcome::Complete) => {}
@@ -7981,7 +7983,7 @@ fn serve_forever_with_lifetime_job_installer(
     }
     // The exact same absolute stop budget includes scheduler/session work
     // before the native authority boundary is asked to stop.
-    let shutdown_deadline = Instant::now() + Duration::from_millis(1800);
+    let shutdown_deadline = Instant::now() + slots.cleanup_budget();
     if let Some(worker) = mobile_gateway.as_ref() {
         worker.request_shutdown();
     }
