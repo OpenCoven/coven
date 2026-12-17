@@ -1,5 +1,5 @@
 {
-  "policy_sha256": "e4ed5ee03be9fbe50b0497054d35be63e1ecde276b3bba75091a36d03f39c7c0",
+  "policy_sha256": "6f201bd1b630910aa1b78654bfdd4c345e89d3c0501908a216fc829883340640",
   "commands": [
     [
       "python3",
@@ -197,6 +197,11 @@
       "node",
       "--test",
       "scripts/verify-release-tag.test.mjs"
+    ],
+    [
+      "node",
+      "--test",
+      "scripts/verify-coven-client-package.test.mjs"
     ],
     [
       "node",
