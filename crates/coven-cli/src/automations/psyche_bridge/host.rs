@@ -74,13 +74,19 @@ impl Installed {
         serde_json::to_writer(&mut input, packet)?;
         input.flush()?;
         let mut command = crate::pty_runner::sealed_command(executable);
-        command
-            .env_clear()
-            .arg("--config")
-            .arg(config)
-            .arg("automation");
+        command.env_clear().arg("--config").arg(config);
+        if matches!(operation, HostOperation::FiniteRead) {
+            ensure!(
+                input.as_file().metadata()?.len() <= 16384,
+                "finite input too large"
+            );
+            command.arg("finite-inspect").stdin(input.reopen()?);
+        } else {
+            command.arg("automation");
+        }
         let mut event_query;
         match operation {
+            HostOperation::FiniteRead => {}
             HostOperation::ProtectedStep
             | HostOperation::ProtectedLookup
             | HostOperation::ProtectedClose
@@ -145,8 +151,10 @@ pub(super) fn converse(
     packet: &Value,
     operation: HostOperation<'_>,
 ) -> Result<Value> {
+    if !matches!(operation, HostOperation::FiniteRead) {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
@@ -466,6 +474,13 @@ fn finish(
         ),
         "extra consumer output"
     );
+    if matches!(operation, HostOperation::FiniteRead) {
+        ensure!(
+            status.success() && response["status"] == "historical",
+            "historical agreement unavailable"
+        );
+        return Ok(response);
+    }
     if matches!(
         operation,
         HostOperation::ProtectedStep
