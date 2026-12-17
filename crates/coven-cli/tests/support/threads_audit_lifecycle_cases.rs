@@ -1924,6 +1924,8 @@ fn owner_restore_refuses_ambiguous_or_unverified_windows() -> Result<()> {
     for (case, why) in [
         ("diverged", "restore-evidence-diverged"),
         ("missing", "restore-evidence-missing"),
+        ("untrusted-diverged", "restore-evidence-diverged"),
+        ("untrusted-missing", "restore-evidence-missing"),
         ("untrusted-mismatch", "restore-evidence-invalid"),
         ("duplicate", "restore-history-invalid"),
         ("applying", "restore-artifacts-ambiguous"),
@@ -1937,11 +1939,11 @@ fn owner_restore_refuses_ambiguous_or_unverified_windows() -> Result<()> {
                 restore_fixture(fixture, capability, case.starts_with("untrusted"))?;
             let conn = fixture.store()?;
             match case {
-                "diverged" => fs::write(
+                "diverged" | "untrusted-diverged" => fs::write(
                     fixture.workspace.join(FORMAT_PATH),
                     format!("{FORMAT_BEFORE} "),
                 )?,
-                "missing" => {
+                "missing" | "untrusted-missing" => {
                     conn.execute(
                         "DELETE FROM coven_window_replay WHERE proposal_id=?1",
                         [&id],
@@ -1998,11 +2000,16 @@ fn owner_restore_refuses_ambiguous_or_unverified_windows() -> Result<()> {
 
 #[test]
 fn owner_restore_survives_interruptions_and_concurrent_scheduler() -> Result<()> {
+    interruption_cases("restore-interrupt", false)?;
+    interruption_cases("restore-untrusted", true)
+}
+
+fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
     for phase in ["before", "after", "race"] {
         run_lifecycle_journey(
-            &format!("restore-interrupt-{phase}"),
+            &format!("{kind}-{phase}"),
             |fixture, capability| {
-                let (id, pending, damaged, original) = restore_fixture(fixture, capability, false)?;
+                let (id, pending, damaged, original) = restore_fixture(fixture, capability, untrusted)?;
                 fixture.start_daemon()?;
                 let clock = fixture
                     .coven_home
@@ -2049,7 +2056,12 @@ fn owner_restore_survives_interruptions_and_concurrent_scheduler() -> Result<()>
                         fs::remove_file(clock.join("restore-before-commit"))?;
                     }
                     fixture.start_daemon()?;
-                    let held = census(fixture, &id, "interrupted", "quarantined_opening")?;
+                    let class = if untrusted {
+                        "untrusted_artifacts"
+                    } else {
+                        "quarantined_opening"
+                    };
+                    let held = census(fixture, &id, "interrupted", class)?;
                     anyhow::ensure!(
                         held["restoreRows"].as_array().unwrap().len()
                             == usize::from(phase == "after")
@@ -2097,14 +2109,26 @@ fn owner_restore_survives_interruptions_and_concurrent_scheduler() -> Result<()>
 
 #[test]
 fn owner_restore_after_deadline_requires_explicit_supersession() -> Result<()> {
-    run_lifecycle_journey("restore-overdue-mixed", |fixture, capability| {
-        let (id, pending, damaged, original) = restore_fixture(fixture, capability, false)?;
+    overdue_case("restore-overdue-mixed", false)?;
+    overdue_case("restore-overdue-untrusted", true)
+}
+
+fn overdue_case(name: &str, untrusted: bool) -> Result<()> {
+    run_lifecycle_journey(name, |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, untrusted)?;
         let other = pending.with_extension("json.partial");
-        fs::write(&other, b"untrusted")?;
+        if !untrusted {
+            fs::write(&other, b"untrusted")?;
+        }
         fixture.start_daemon()?;
         advance_clock_to_offset(fixture, capability, 7200)?;
         tick_scheduler(fixture, capability)?;
-        let held = census(fixture, &id, "held", "quarantined_opening")?;
+        let class = if untrusted {
+            "untrusted_artifacts"
+        } else {
+            "quarantined_opening"
+        };
+        let held = census(fixture, &id, "held", class)?;
         anyhow::ensure!(held["terminalRows"] == json!([]));
         let result = request_restore(fixture, &id)?;
         anyhow::ensure!(result.status == 200, "{result:?}");
@@ -2154,7 +2178,7 @@ fn owner_restore_after_deadline_requires_explicit_supersession() -> Result<()> {
         assert_window_terminal(fixture, next, "proposal_vetoed", "vetoed", Value::Null)?;
         anyhow::ensure!(
             fs::read(damaged)? == b"never trust this body"
-                && fs::read(other)? == b"untrusted"
+                && (untrusted || fs::read(other)? == b"untrusted")
                 && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE
         );
         Ok(())
