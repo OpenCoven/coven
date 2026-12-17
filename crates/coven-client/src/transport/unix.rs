@@ -579,11 +579,18 @@ impl LinuxProcessHandle {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn process_stat_missing(error: &std::io::Error) -> bool {
+    // Linux can report ENOENT when opening /proc/<pid>/stat or ESRCH
+    // when the process disappears between opening and reading the file.
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn unix_process_identity(pid: u32) -> Result<Option<UnixProcessIdentity>, ClientError> {
     let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) if process_stat_missing(&source) => return Ok(None),
         Err(source) => {
             return Err(ClientError::Io {
                 operation: "failed to inspect Coven daemon process identity",
@@ -1125,6 +1132,16 @@ mod tests {
         io::{Cursor, Read},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn process_stat_missing_distinguishes_exit_from_inspection_failure() {
+        let missing = |code| super::process_stat_missing(&std::io::Error::from_raw_os_error(code));
+        assert!(missing(libc::ENOENT));
+        assert!(missing(libc::ESRCH));
+        assert!(!missing(libc::EACCES));
+        assert!(!missing(libc::EPERM));
+        assert!(!missing(libc::EIO));
+    }
 
     #[test]
     fn deadline_timeout_preserves_sub_resolution_durations_and_rejects_expiry() {

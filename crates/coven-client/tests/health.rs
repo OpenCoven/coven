@@ -2128,6 +2128,99 @@ fn lifecycle_probe_rejects_trickling_and_unbounded_responses_quickly() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn lifecycle_shutdown_distinguishes_external_peer_exit_from_eof() {
+    use std::{
+        io::{Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    const MODE: &str = "COVEN_TEST_SHUTDOWN_PEER";
+    if let Ok(mode) = std::env::var(MODE) {
+        let home = std::env::current_dir().unwrap();
+        let socket = home.join("coven.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(home.join("ready"), []).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).unwrap();
+        assert!(request.starts_with("POST /api/v1/internal/lifecycle/shutdown HTTP/1.1\r\n"));
+        let body = serde_json::json!({
+            "ok": true, "apiVersion": PROTOCOL_VERSION,
+            "capabilities": { "structuredErrors": true },
+            "daemon": lifecycle_status(&home),
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        drop(stream);
+        drop(listener);
+        if mode == "hold" {
+            // Only the test parent can release this peer, after its shutdown call returns.
+            assert_eq!(std::io::stdin().read(&mut [0]).unwrap(), 0);
+        }
+        return;
+    }
+
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for (mode, outcome) in [
+        ("exit", UnixDaemonShutdown::Exited),
+        ("hold", UnixDaemonShutdown::TimedOut),
+    ] {
+        let home = TestHome::new();
+        let mut peer = Peer(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lifecycle_shutdown_distinguishes_external_peer_exit_from_eof",
+                ])
+                .current_dir(&home.path)
+                .env(MODE, mode)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let ready = home.path.join("ready");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(peer.0.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "peer failed to bind");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let expected = LifecycleDaemonStatus {
+            pid: peer.0.id(),
+            ..lifecycle_status(&home.path)
+        };
+        let result = shutdown_unix_daemon(&home.path, &expected, Duration::from_secs(1)).unwrap();
+        assert_eq!(result, outcome);
+        drop(peer.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = peer.0.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            assert!(Instant::now() < deadline, "peer failed to exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 #[test]
 fn lifecycle_shutdown_waits_for_eof_on_the_authenticated_connection() {
     use std::{
