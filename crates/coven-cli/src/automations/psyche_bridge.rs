@@ -243,7 +243,14 @@ impl std::error::Error for Refused {}
 fn refused(code: ErrorCode, message: &'static str) -> anyhow::Error {
     Refused(code, message).into()
 }
-/// The digest profile and the four separately enrolled pair profiles.
+/// Do not disclose private role details or report a policy denial as a server failure.
+pub(super) fn placement_refused() -> anyhow::Error {
+    refused(
+        ErrorCode::AuthorityRequired,
+        "Current familiar placement authorization required.",
+    )
+}
+/// The digest profile and the separately enrolled pair profiles.
 fn bridge_profile(profile: &str) -> bool {
     profile == PROFILE || pair_profile(profile)
 }
@@ -828,6 +835,7 @@ fn host_admission(tx: &Connection, home: &Path, packet: &Value, nonce: &str) -> 
         "unreserved invocation"
     );
     stop::check(tx, packet)?;
+    placement::current(home, inv).map_err(|_| placement_refused())?;
     authorize_host_entry(tx, packet)?;
     let now = UtcTime::now();
     let binding = &packet["executionBinding"];
@@ -897,50 +905,53 @@ fn validate_result(packet: &Value, result: &Value) -> Result<()> {
         .unwrap_or_default();
     let versioned = r.outcome.is_some() || r.failed_dependency.is_some();
     let catalogued = r.catalog_digest.is_some() || r.admitted_digest.is_some();
-    let correct_profile =
-        match (&request, invocation["profile"].as_str()) {
-            (PsycheRequest::Pair(pair), Some(ROLE_CATALOG_PROFILE))
-                if pair.profile() == ROLE_CATALOG_PROFILE =>
-            {
-                // The admitted set is recomputed from catalog v1, the signed enrollment and
-                // the binding's grant. The result contributes only its entry digests.
-                !versioned
-                    && RoleCatalog::parse(ROLE_CATALOG_PROFILE, &invocation["workerEnrollment"])?
-                        .validates_result(invocation, result, &expected, PAIR_CAPABILITIES)?
-            }
-            (PsycheRequest::Pair(pair), Some(REVIEW_PROFILE))
-                if pair.profile() == REVIEW_PROFILE =>
-            {
-                // The whole aggregate, including the reviewer's verdict, is recomputed from
-                // the signed request, catalog v2 and the signed enrollment. An implementer
-                // result with no matching review is never a result.
-                RoleCatalog::parse(REVIEW_PROFILE, &invocation["workerEnrollment"])?
-                    .validates_review(invocation, pair, result, PAIR_CAPABILITIES)?
-            }
-            (PsycheRequest::Pair(pair), Some(PAIR_PROFILE)) if pair.profile() == PAIR_PROFILE => {
-                let workers = Workers::parse(&invocation["workerEnrollment"])?;
-                !versioned
-                    && !catalogued
-                    && r.workers.is_some()
-                    && workers.validates_result(invocation, result, &expected)?
-            }
-            (PsycheRequest::Pair(pair), Some(OUTCOME_PAIR_PROFILE))
-                if pair.profile() == OUTCOME_PAIR_PROFILE =>
-            {
-                // The whole aggregate, including which lane failed, is recomputed from the
-                // signed request. The presented result only contributes its entry digests.
-                !catalogued
-                    && Workers::parse(&invocation["workerEnrollment"])?
-                        .validates_outcome(invocation, pair, result)?
-            }
-            (PsycheRequest::Digest(_), Some(PROFILE)) => {
-                !versioned
-                    && !catalogued
-                    && r.profile == "psyche.automation.result.v1"
-                    && r.workers.is_none()
-            }
-            _ => false,
-        };
+    let correct_profile = match (&request, invocation["profile"].as_str()) {
+        (PsycheRequest::Pair(pair), Some(ROLE_CATALOG_PROFILE))
+            if pair.profile() == ROLE_CATALOG_PROFILE =>
+        {
+            // The admitted set is recomputed from catalog v1, the signed enrollment and
+            // the binding's grant. The result contributes only its entry digests.
+            !versioned
+                && RoleCatalog::parse(ROLE_CATALOG_PROFILE, &invocation["workerEnrollment"])?
+                    .validates_result(invocation, result, &expected, PAIR_CAPABILITIES)?
+        }
+        (PsycheRequest::Pair(pair), Some(profile @ (REVIEW_PROFILE | PLACEMENT)))
+            if pair.profile() == profile =>
+        {
+            // The whole aggregate, including the reviewer's verdict, is recomputed from
+            // the signed request, catalog v2 and the signed enrollment. An implementer
+            // result with no matching review is never a result.
+            RoleCatalog::parse(profile, &invocation["workerEnrollment"])?.validates_review(
+                invocation,
+                pair,
+                result,
+                PAIR_CAPABILITIES,
+            )?
+        }
+        (PsycheRequest::Pair(pair), Some(PAIR_PROFILE)) if pair.profile() == PAIR_PROFILE => {
+            let workers = Workers::parse(&invocation["workerEnrollment"])?;
+            !versioned
+                && !catalogued
+                && r.workers.is_some()
+                && workers.validates_result(invocation, result, &expected)?
+        }
+        (PsycheRequest::Pair(pair), Some(OUTCOME_PAIR_PROFILE))
+            if pair.profile() == OUTCOME_PAIR_PROFILE =>
+        {
+            // The whole aggregate, including which lane failed, is recomputed from the
+            // signed request. The presented result only contributes its entry digests.
+            !catalogued
+                && Workers::parse(&invocation["workerEnrollment"])?
+                    .validates_outcome(invocation, pair, result)?
+        }
+        (PsycheRequest::Digest(_), Some(PROFILE)) => {
+            !versioned
+                && !catalogued
+                && r.profile == "psyche.automation.result.v1"
+                && r.workers.is_none()
+        }
+        _ => false,
+    };
     if !correct_profile
         || invocation["producerInstance"] != r.producer_instance
         || invocation["invocationKey"] != r.invocation_key
