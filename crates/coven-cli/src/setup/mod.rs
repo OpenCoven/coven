@@ -232,12 +232,11 @@ impl Confirmer for SystemConfirmer {
             stderr.flush()?;
             let mut answer = String::new();
             match stdin.read_line(&mut answer) {
-                Ok(0) => return Ok(ConsentDecision::Cancelled),
-                Ok(_) => match answer.trim().to_ascii_lowercase().as_str() {
-                    "y" | "yes" => return Ok(ConsentDecision::Accepted),
-                    "n" | "no" | "" => return Ok(ConsentDecision::Declined),
-                    _ => continue,
-                },
+                Ok(_) => {
+                    if let Some(decision) = consent_answer(&answer) {
+                        return Ok(decision);
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                     return Ok(ConsentDecision::Cancelled);
                 }
@@ -245,6 +244,35 @@ impl Confirmer for SystemConfirmer {
             }
         }
     }
+}
+
+/// Only a submitted but unrecognized answer should prompt again.
+fn consent_answer(answer: &str) -> Option<ConsentDecision> {
+    // read_line can return bytes at EOF even when Enter was never pressed.
+    if !answer.ends_with('\n') {
+        return Some(ConsentDecision::Cancelled);
+    }
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(ConsentDecision::Accepted),
+        "n" | "no" | "" => Some(ConsentDecision::Declined),
+        _ => None,
+    }
+}
+
+#[test]
+fn provider_consent_requires_a_submitted_answer() {
+    use ConsentDecision::{Accepted, Cancelled, Declined};
+
+    for partial in ["", "y", "yes", " YES ", "y\r", "n", "maybe"] {
+        assert_eq!(consent_answer(partial), Some(Cancelled), "{partial:?}");
+    }
+    for yes in ["y\n", " YES \r\n"] {
+        assert_eq!(consent_answer(yes), Some(Accepted));
+    }
+    for no in ["n\n", " No \r\n", "\n"] {
+        assert_eq!(consent_answer(no), Some(Declined));
+    }
+    assert_eq!(consent_answer("maybe\n"), None);
 }
 
 pub trait TerminalState {
