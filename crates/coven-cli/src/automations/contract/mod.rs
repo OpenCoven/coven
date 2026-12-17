@@ -1,7 +1,5 @@
 //! Typed projections of the published Coven Automations v1 protocol.
 
-// The protocol surface lands before the command router that consumes it.
-#[allow(dead_code)]
 pub mod canonical_json;
 // Conformance results are verified here; no runner or production trust root is
 // supplied by this contract slice.
@@ -25,31 +23,8 @@ pub mod psyche;
 #[allow(dead_code)]
 pub mod types;
 
-// This binary crate has no external consumer yet; these define the intended
-// contract surface for the later routing and SDK integration slices.
-#[allow(unused_imports)]
-pub use authority::{
-    validate_authority_profile, AuthorityConsumerClass, AuthorityEvidenceVerifier,
-    AuthorityProfileDisposition, AuthorityProfileError, AuthorityProfileErrorCode,
-    AuthorityValidationPhase, AutomationAuthorityExtension,
-};
-#[allow(unused_imports)]
 pub use canonical_json::{canonicalize, canonicalize_without_integrity, sha256_digest, sha256_hex};
-#[allow(unused_imports)]
-pub use conformance::{
-    verify_conformance_result, ConformanceEnvironment, ConformanceProfile,
-    ConformanceProfileRequirement, ConformanceResult, ConformanceResultError,
-    ConformanceTrustPolicy, ConformanceVerificationClass, ExpectedArtifactBinding,
-    ExpectedPolicyBinding, ExpectedProtocolArtifactBinding, ExpectedRunnerBinding,
-    ExpectedSourceBinding, ExpectedSubjectArtifactBinding, VerifiedConformanceResult,
-};
-#[allow(unused_imports)]
-pub use error::{ErrorCode, ErrorEnvelope};
-#[allow(unused_imports)]
-pub use types::{
-    AutomationAttempt, AutomationDefinition, AutomationOccurrence, AutomationReceipt,
-    AutomationRun, CommandRequest, CommandResponse, EventEnvelope,
-};
+pub use types::{AutomationDefinition, AutomationReceipt, EventEnvelope};
 
 #[cfg(test)]
 mod authority_tests;
