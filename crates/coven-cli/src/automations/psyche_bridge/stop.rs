@@ -413,3 +413,43 @@ pub(super) fn projection(
         json!({"state":status,"adoptionKey":stop.key,"requestedAt":stop.requested,"confirmedAt":stop.confirmed,"attemptId":packet["invocation"]["attemptId"]}),
     )
 }
+
+/// A charge survives owner cancellation. Require the exact durable attempt,
+/// run and occurrence, including the stop evidence for a confirmed cancellation.
+/// An unsettled attempt never implies that a worker entered or stopped.
+pub(super) fn verify_charge_state(
+    conn: &Connection,
+    packet: &Value,
+    settled: Option<&str>,
+) -> Result<()> {
+    let (attempt, run, occurrence, receipt) = state(conn, packet)?;
+    let stop = projection(conn, packet, false, settled.is_some())?;
+    let disposition = stop["state"].as_str();
+    let consistent = match settled {
+        Some(outcome) => {
+            attempt == outcome
+                && run == outcome
+                && occurrence == outcome
+                && receipt.is_some()
+                && (stop.is_null() || disposition == Some("effect_observed"))
+        }
+        None if attempt == "started" => {
+            run == "running"
+                && occurrence == "running"
+                && receipt.is_none()
+                && (stop.is_null() || disposition == Some("requested"))
+        }
+        None => {
+            attempt == "cancelled"
+                && run == "cancelled"
+                && occurrence == "cancelled"
+                && receipt.is_none()
+                && matches!(
+                    disposition,
+                    Some("confirmed_no_entry" | "confirmed_terminated")
+                )
+        }
+    };
+    ensure!(consistent, "inconsistent charged attempt");
+    Ok(())
+}
