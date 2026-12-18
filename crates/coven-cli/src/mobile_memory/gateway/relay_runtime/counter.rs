@@ -82,6 +82,8 @@ struct CounterWorker {
 pub(super) struct Workers {
     #[cfg(test)]
     after_selection: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
+    after_load: Option<Box<dyn FnMut() + Send + Sync>>,
     workers: BTreeMap<Key, CounterWorker>,
     retries: BTreeMap<Key, Retry>,
     snapshots: BTreeMap<Uuid, Cache<Option<v2::Snapshot>>>,
@@ -209,6 +211,7 @@ impl Workers {
             .retain(|id, _| ids.contains(id) && !legacy.contains_key(id));
         self.load_retries.retain(|id, _| ids.contains(id));
         let mut snapshots = BTreeMap::new();
+        let mut raced_ids = std::collections::BTreeSet::new();
         for id in ids {
             if legacy.contains_key(id) {
                 continue;
@@ -228,15 +231,24 @@ impl Workers {
                 finished_ids.contains(id),
                 now,
                 || {
-                    v2::load(
+                    let result = v2::load(
                         &state.coven_home,
                         &state.registry,
                         signer.verifying_key(),
                         *id,
                         Transport::Relay,
-                    )
+                    );
+                    #[cfg(test)]
+                    if let Some(callback) = &mut self.after_load {
+                        callback();
+                    }
+                    result
                 },
             );
+            if cached.raced {
+                raced_ids.insert(*id);
+                continue;
+            }
             let current = cached
                 .value
                 .as_ref()
@@ -273,6 +285,7 @@ impl Workers {
             if snapshots
                 .get(&key.id)
                 .is_none_or(|snapshot| snapshot.generation != key.generation)
+                && !raced_ids.contains(&key.id)
             {
                 entry.worker.control.cancel();
             }
@@ -818,6 +831,53 @@ mod tests {
                     cancelled(&spare_control),
                     "an unproven spare room must still yield to the established channel"
                 );
+            });
+        }
+    }
+
+    #[test]
+    fn floor_write_during_snapshot_refresh_revalidates_once_before_cancellation() {
+        for changes in [1, 2] {
+            with_rooms(|rooms| {
+                let (progress, control) = rooms.room(0);
+                progress.store(CONSUMED, Ordering::Release);
+                rooms.workers.snapshots.clear();
+                let state = Arc::clone(&rooms.state);
+                let host = Arc::clone(&rooms.host);
+                let id = rooms.id;
+                let reads = Arc::new(AtomicU8::new(0));
+                let observed = Arc::clone(&reads);
+                rooms.workers.after_load = Some(Box::new(move || {
+                    let pass = observed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if pass <= changes {
+                        v2::resync_direct(
+                            &state.coven_home,
+                            &state.registry,
+                            &host,
+                            id,
+                            Transport::Relay,
+                            0,
+                            pass.into(),
+                        )
+                        .unwrap();
+                    }
+                }));
+                rooms.pass();
+                assert!(
+                    !cancelled(&control),
+                    "a raced snapshot must not close the live room"
+                );
+                assert_eq!(reads.load(Ordering::Relaxed), 1);
+                for _ in 1..changes {
+                    rooms.pass();
+                    assert!(
+                        !cancelled(&control),
+                        "a second raced snapshot must remain live"
+                    );
+                }
+                rooms.pass();
+                assert!(!cancelled(&control));
+                assert_eq!(reads.load(Ordering::Relaxed), changes + 1);
             });
         }
     }
