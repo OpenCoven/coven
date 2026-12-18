@@ -1027,6 +1027,16 @@ pub(super) fn read_operation_input(
     scopes: &[Value],
     path: &str,
 ) -> Result<String> {
+    read_checked_operation_input(home, project, scopes, path, None)
+}
+
+fn read_checked_operation_input(
+    home: &Path,
+    project: &Path,
+    scopes: &[Value],
+    path: &str,
+    checked: Option<&std::fs::Metadata>,
+) -> Result<String> {
     let protected = scoped_read::protected_paths(home, std::env::home_dir().as_deref(), home);
     let protected = protected.iter().map(|p| p.as_path()).collect::<Vec<_>>();
     let mut reader = ScopedReader::new(
@@ -1039,6 +1049,16 @@ pub(super) fn read_operation_input(
         },
     )
     .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche project read refused."))?;
+    if let Some(metadata) = checked {
+        reader
+            .require_bound_root(RootKind::Project, project, metadata)
+            .map_err(|_| {
+                refused(
+                    ErrorCode::AuthorityRequired,
+                    "Disposable project changed before read.",
+                )
+            })?;
+    }
     let input = reader
         .serve(&json!({"operation":"read_file","root":"project","path":path}))
         .map_err(|_| refused(ErrorCode::AuthorityRequired, "Psyche input read refused."))?;
