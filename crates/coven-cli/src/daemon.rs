@@ -210,6 +210,16 @@ impl std::fmt::Display for NotLiveError {
 
 impl std::error::Error for NotLiveError {}
 
+/// Still running and cancellable, but permission covered only the initial prompt.
+#[derive(Debug)]
+pub(crate) struct EditTurnClosed;
+impl std::fmt::Display for EditTurnClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An approved edit turn cannot accept follow-ups")
+    }
+}
+impl std::error::Error for EditTurnClosed {}
+
 /// Privacy-safe launch disposition: runtime ownership may still be registered
 /// after cleanup failed, so callers must preserve an active, killable state.
 #[derive(Debug)]
@@ -544,6 +554,7 @@ impl Drop for LiveLaunchAdmission {
 enum LiveSessionKind {
     Pty,
     Stream,
+    EditTurn,
 }
 
 /// Registered live session. `input` and `killer` each sit behind their own
@@ -1875,6 +1886,21 @@ impl LiveSessionRuntime {
                 );
             }
             let stream_protocol = crate::harness::declared_stream_protocol(&launch.harness);
+            let edit_turn = matches!(
+                launch.launch_policy,
+                Some(crate::harness::LaunchPolicy::AntigravityEditTurn)
+            );
+            if edit_turn {
+                anyhow::ensure!(
+                    launch.harness == "agy"
+                        && launch.stream_text
+                        && !strict_containment
+                        && !launch.prompt.trim().is_empty()
+                        && launch.cwd == launch.project_root
+                        && stream_protocol == crate::harness::StreamProtocol::AgyStreamJson,
+                    "Expected one Antigravity project edit"
+                );
+            }
             let (piped, _provisional_killer) = launch_admission.spawn_owned(|publish| {
                 let piped = pty_runner::spawn_piped_stream_session(
                     &command,
@@ -1892,7 +1918,11 @@ impl LiveSessionRuntime {
             let activation = piped.activate(|input, process_tree| {
                 self.register_kind_with_registration(
                     launch.id.clone(),
-                    LiveSessionKind::Stream,
+                    if edit_turn {
+                        LiveSessionKind::EditTurn
+                    } else {
+                        LiveSessionKind::Stream
+                    },
                     input,
                     Box::new(process_tree),
                     registration,
@@ -2031,7 +2061,7 @@ impl LiveSessionRuntime {
         launch: &SessionLaunch,
         budget: Duration,
     ) -> Result<()> {
-        let input = {
+        let (input, edit_turn) = {
             let sessions = self
                 .sessions
                 .lock()
@@ -2042,7 +2072,10 @@ impl LiveSessionRuntime {
                 })
             })?;
             anyhow::ensure!(
-                session.kind == LiveSessionKind::Stream,
+                matches!(
+                    session.kind,
+                    LiveSessionKind::Stream | LiveSessionKind::EditTurn
+                ),
                 "initial stream prompt requires a stream process"
             );
             session
@@ -2051,7 +2084,10 @@ impl LiveSessionRuntime {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("stream turn state lock poisoned"))?
                 .begin();
-            Arc::clone(&session.input)
+            (
+                Arc::clone(&session.input),
+                session.kind == LiveSessionKind::EditTurn,
+            )
         };
         let prompt = launch.prompt.clone();
         let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(1);
@@ -2061,7 +2097,16 @@ impl LiveSessionRuntime {
                 let result = input
                     .lock()
                     .map_err(|_| anyhow::anyhow!("live session input lock poisoned"))
-                    .and_then(|mut input| write_stream_message(input.as_mut(), &prompt));
+                    .and_then(|mut input| {
+                        if edit_turn {
+                            // EOF after the approved message, even if the write fails.
+                            let mut once =
+                                std::mem::replace(&mut *input, Box::new(std::io::sink()));
+                            write_stream_message(once.as_mut(), &prompt)
+                        } else {
+                            write_stream_message(input.as_mut(), &prompt)
+                        }
+                    });
                 let _ = completed_tx.send(result);
             })
             .context("failed to start bounded main-session prompt delivery")?;
@@ -2099,6 +2144,13 @@ impl LiveSessionRuntime {
             .cloned();
         let delivery = match startup {
             Some(monitor) => self.write_initial_stream_prompt_bounded(launch, monitor.remaining()),
+            None if matches!(
+                launch.launch_policy,
+                Some(crate::harness::LaunchPolicy::AntigravityEditTurn)
+            ) =>
+            {
+                self.write_initial_stream_prompt_bounded(launch, Duration::from_secs(30))
+            }
             None => SessionRuntime::send_input(
                 self,
                 &launch.id,
@@ -2188,6 +2240,7 @@ impl LiveSessionRuntime {
                     .flush()
                     .context("failed to flush live session input")?;
             }
+            LiveSessionKind::EditTurn => return Err(EditTurnClosed.into()),
             LiveSessionKind::Stream => {
                 // Reserve before writing: the child may return a result before
                 // the write call returns. Failed writes leave idleness unknown.
@@ -11471,6 +11524,32 @@ mod tests {
     }
 
     #[test]
+    fn agy_edit_turn_accepts_only_the_initial_message() -> Result<()> {
+        let runtime = LiveSessionRuntime::default();
+        let writer = SharedBuffer::default();
+        let mut launch = stream_launch_fixture("edit", "write notes\nsecond line");
+        launch.harness = "agy".into();
+        launch.launch_policy = Some(crate::harness::LaunchPolicy::AntigravityEditTurn);
+        runtime.register_kind(
+            launch.id.clone(),
+            LiveSessionKind::EditTurn,
+            Box::new(writer.clone()),
+            Box::new(RecordingKiller::default()),
+        )?;
+        let extra = || runtime.send_input("edit", &json!({"data":"another task"}));
+        assert!(extra().is_err());
+        runtime.deliver_initial_stream_prompt(&launch)?;
+        assert!(extra().is_err());
+        assert_eq!(writer.text().lines().count(), 1);
+        assert_eq!(
+            Arc::strong_count(&writer.data),
+            1,
+            "stdin must close after delivery"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn main_session_startup_cleanup_failure_returns_while_writer_remains_owned() -> Result<()> {
         struct HeldWriter {
             entered: std::sync::mpsc::Sender<()>,
@@ -11906,6 +11985,7 @@ mod tests {
         assert_eq!(runtime.live_session_accepts_turn("missing")?, None);
         for (id, kind, expected) in [
             ("stream", LiveSessionKind::Stream, true),
+            ("edit", LiveSessionKind::EditTurn, false),
             ("one-shot", LiveSessionKind::Pty, false),
         ] {
             runtime.register_kind(

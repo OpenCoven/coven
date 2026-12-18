@@ -1,0 +1,720 @@
+use super::super::Composer;
+use super::*;
+
+pub(super) fn dim(buf: &mut Buffer, area: Rect) {
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let c = &mut buf[(x, y)];
+            c.set_fg(mix(c.fg, theme::home::SCRIM, 68));
+            c.set_bg(mix(c.bg, theme::home::SCRIM, 68));
+        }
+    }
+}
+pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
+    let tight = r.width < 50;
+    let accent = tone(app.home.order);
+    let key = if r.width < 30 {
+        2
+    } else if r.width < 34 {
+        3
+    } else if tight {
+        4
+    } else {
+        6
+    };
+    let avatar = if tight { 4 } else { 6 };
+    let text_x = r.x + avatar + 2;
+    let start = r.right() - key * 3 - 1;
+    let width = start - text_x - 1;
+    let entry = Composer::new(&app.input, app.cursor_pos, usize::from(width - 1));
+    let rows = (entry.rows.len().min(5) as u16).min(r.height.saturating_sub(7).max(1));
+    let preview = if app.home.file.is_some() {
+        if r.height > 12 {
+            3
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    // Keep the portraits and buttons inside the outline, even with an
+    // attachment or a wrapped draft above them.
+    let roomy = r.height >= 16 && !tight;
+    let content = rows.max(if roomy { 3 } else { 1 });
+    let height = content + 2 + preview;
+    let box_r = Rect::new(r.x, r.bottom() - height, r.width, height);
+    let buf = f.buffer_mut();
+    let bg = mix(SURFACE, accent, 4);
+    card(
+        buf,
+        box_r,
+        bg,
+        mix(bg, accent, if app.input.is_empty() { 35 } else { 61 }),
+    );
+    let tile_height = if roomy { 3 } else { 1 };
+    let y = r.bottom() - 1 - tile_height;
+    let pic = Rect::new(r.x + 1, y, avatar, tile_height);
+    app.home.graphics.avatar(buf, pic, app.home.order);
+    app.home.hit(pic, Action::Order);
+    if let Some(file) = &app.home.file {
+        let a = Rect::new(r.x + 2, box_r.y + 1, r.width - 7, preview);
+        file.draw(buf, a);
+        app.home.hit(a, Action::Preview);
+        let remove = Rect::new(a.right(), a.y, 4, 1);
+        center(buf, remove, "×", accent);
+        app.home.hit(remove, Action::Remove);
+    }
+    let first = (entry.caret.0 + 1).saturating_sub(rows as usize);
+    let first_y = r.bottom() - content - 1 + (content - rows) / 2;
+    if app.input.is_empty() {
+        let label = if app.work_pending() || app.has_pending_cast_confirmation() {
+            "Type your decision".to_string()
+        } else if app.home_external() {
+            "Session input…".to_owned()
+        } else {
+            format!("Message {}…", name(app.home.order))
+        };
+        text(
+            buf,
+            Rect::new(text_x + 1, first_y, width - 1, 1),
+            if label.width() < usize::from(width) {
+                &label
+            } else {
+                "Message…"
+            },
+            DIM,
+            false,
+        )
+    } else {
+        for (i, line) in entry
+            .rows
+            .iter()
+            .skip(first)
+            .take(rows as usize)
+            .enumerate()
+        {
+            let bounds = Rect::new(text_x, first_y + i as u16, width, 1);
+            app.copy_map.add(text_x, bounds, line);
+            text(buf, bounds, line, INK, false);
+        }
+    }
+    let busy = app.is_responding;
+    let last = if busy || app.home.voice.is_some() {
+        Action::Stop
+    } else if app.has_pending_cast_confirmation() || app.work_pending() {
+        Action::Ignore
+    } else if app.input.is_empty() && app.home.file.is_none() {
+        Action::Voice
+    } else {
+        Action::Send
+    };
+    for (i, a) in [Action::File, Action::Harness, last]
+        .into_iter()
+        .enumerate()
+    {
+        let target = Rect::new(start + key * i as u16, y, key, tile_height);
+        let tile = Rect::new(target.x, y, (key - 1).max(2), tile_height);
+        let hot = app.home.hot(a);
+        let tint = match a {
+            Action::Stop | Action::Send => accent,
+            _ => mix(bg, accent, if hot { 21 } else { 7 }),
+        };
+        rounded(buf, tile, tint);
+        let icon = Rect::new(tile.x, tile.y + tile.height / 2, tile.width, 1);
+        match a {
+            Action::Harness => {
+                let harness = app.home_harness().to_owned();
+                app.home.graphics.harness(buf, icon, &harness);
+                if key > 4 {
+                    text(
+                        buf,
+                        Rect::new(target.right() - 1, y + tile_height / 2, 1, 1),
+                        "⌄",
+                        DIM,
+                        false,
+                    )
+                }
+            }
+            Action::Ignore => continue,
+            Action::Stop => center(buf, tile, "■", BG),
+            Action::Send => center(buf, tile, "↑", BG),
+            Action::Voice if app.home.graphics.push(12, icon) => {}
+            Action::File if app.home.graphics.push(11, icon) => {}
+            Action::Voice => center(buf, tile, "♩", INK),
+            _ => center(
+                buf,
+                tile,
+                if app.home.file.is_some() { "◆" } else { "+" },
+                INK,
+            ),
+        }
+        app.home.hit(target, a);
+    }
+    if app.home.menu == Menu::Closed
+        && !app.home.drawer
+        && !app.key_guide
+        && !app.show_help
+        && !app.show_session_overlay
+    {
+        f.set_cursor_position((
+            text_x + (entry.caret.1 as u16).min(width - 1),
+            first_y + (entry.caret.0 - first) as u16,
+        ));
+    }
+    box_r
+}
+
+fn basename(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(path)
+}
+fn face(app: &App, i: usize) -> Option<usize> {
+    let s = &app.sessions[i];
+    if let Some(id) = &s.familiar_id {
+        return FACES
+            .iter()
+            .position(|(n, _, _)| n.eq_ignore_ascii_case(id));
+    }
+    app.home.session_faces.get(&s.id).copied()
+}
+pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
+    let h = &app.home;
+    let accent = tone(h.order);
+    let shown = match h.hover {
+        Some(Action::Session(i)) => app.sessions.get(i).map(|s| {
+            let who = s
+                .familiar_id
+                .as_deref()
+                .unwrap_or_else(|| face(app, i).map_or("Unbound", name));
+            format!(
+                "{who} · {} · {} · {}",
+                face(app, i).map_or("No Order", |v| FACES[v].1),
+                s.harness,
+                s.status
+            )
+        }),
+        Some(Action::Signal) => Some(format!(
+            "{} · Alt+M to change",
+            ["Wave", "Helix", "Orbit"][h.motif]
+        )),
+        Some(Action::Order) => Some(format!("{} · {} · Alt+F", name(h.order), FACES[h.order].1)),
+        Some(Action::Harness) => Some(format!("{} · Alt+H to change", app.active_agent_label())),
+        Some(Action::Voice) => Some("Dictate a draft · Alt+D".into()),
+        Some(Action::File) => Some("Attach project file · Alt+A".into()),
+        Some(Action::Send) => Some("Send · Enter".into()),
+        Some(Action::Stop) => Some("Stop".into()),
+        Some(Action::New) => Some("Start a new conversation".into()),
+        _ => None,
+    };
+    if app.has_pending_cast_confirmation() || app.work_pending() {
+        let action = if app.work_pending() {
+            "Review one turn · Esc cancel"
+        } else {
+            "Cast confirmation · type accept or reject"
+        };
+        text(buf, r, action, accent, true);
+        return;
+    }
+    let important = app.home_external() || app.drafting_follow_up();
+    let info = if important {
+        None
+    } else if h.voice.is_some() {
+        Some("Listening…  Esc cancels".to_string())
+    } else {
+        h.notice.as_ref().map(|n| n.1.clone()).or(shown)
+    };
+    if let Some(label) = info {
+        text(buf, r, &label, accent, false);
+        return;
+    }
+    let keys = if r.width >= 67 { 24 } else { 0 };
+    let mut status = if app.active_agent.is_none() && !important {
+        format!("{} · No agents · coven doctor", app.chat_status())
+    } else if app.home_harness() == "agy" {
+        let scope = if app.editing_with_agy() {
+            "editing"
+        } else {
+            "read only"
+        };
+        format!("{} · Antigravity · {scope}", app.chat_status())
+    } else {
+        format!("{} · {}", app.chat_status(), app.home_harness())
+    };
+    if r.width >= 54 {
+        status.push_str(" · ");
+        status.push_str(basename(app.project_label()));
+    }
+    text(
+        buf,
+        Rect {
+            width: r.width - keys,
+            ..r
+        },
+        &status,
+        if important || app.is_responding {
+            accent
+        } else {
+            DIM
+        },
+        false,
+    );
+    if keys != 0 {
+        for (i, (s, a)) in [("F2 Browse", Action::Browse), ("F3 Review", Action::Review)]
+            .into_iter()
+            .enumerate()
+        {
+            let b = Rect::new(r.right() - keys + i as u16 * 12, r.y, 12, 1);
+            center(buf, b, s, if h.hot(a) { accent } else { DIM })
+        }
+        app.home
+            .hit(Rect::new(r.right() - 24, r.y, 12, 1), Action::Browse);
+        app.home
+            .hit(Rect::new(r.right() - 12, r.y, 12, 1), Action::Review);
+    }
+}
+pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
+    let accent = tone(app.home.order);
+    let ground = mix(GROUND, accent, 3);
+    fill(buf, r, ground);
+    let tall = r.height >= 24;
+    let head_h = if r.height >= 12 { 3 } else { 2 };
+    let toggle = Rect::new(1, 1, 5, head_h);
+    let projects = Rect::new(7, 1, r.width - 8, head_h);
+    for (a, target) in [(Action::Rail, toggle), (Action::Projects, projects)] {
+        rounded(
+            buf,
+            target,
+            mix(SURFACE, accent, if app.home.hot(a) { 17 } else { 8 }),
+        );
+        app.home.hit(target, a)
+    }
+    center(buf, toggle, "◧", accent);
+    let current = app.home_root();
+    let visible = app
+        .home
+        .projects
+        .iter()
+        .filter(|p| !app.home.hidden.contains(*p))
+        .collect::<Vec<_>>();
+    let display = visible.first().map_or(current.as_str(), |s| s.as_str());
+    let label = if visible.len() > 1 {
+        format!("{} +{}", basename(display), visible.len() - 1)
+    } else {
+        basename(display).to_string()
+    };
+    text(
+        buf,
+        Rect::new(9, head_h - 1, r.width - 14, 1),
+        &label,
+        INK,
+        true,
+    );
+    text(
+        buf,
+        Rect::new(r.width - 4, head_h - 1, 1, 1),
+        "⌄",
+        DIM,
+        false,
+    );
+    let bottom = r.bottom() - 1;
+    let mut y = head_h + 2;
+    // One pass over the snapshot, even with many visible projects.
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &(i, _) in &app.session_overlay_entries {
+        if let Some(s) = app
+            .sessions
+            .get(i)
+            .filter(|s| !s.external && s.archived_at.is_none())
+        {
+            groups.entry(&s.project_root).or_default().push(i);
+        }
+    }
+    let mut entries = vec![];
+    for (idx, path) in app.home.projects.iter().enumerate() {
+        if app.home.hidden.contains(path) {
+            continue;
+        }
+        let sessions = groups
+            .get(path.as_str())
+            .filter(|_| !app.home.folded.contains(path));
+        entries.push((idx, None));
+        if let Some(sessions) = sessions {
+            entries.extend(sessions.iter().map(|&i| (idx, Some(i))));
+        }
+    }
+    app.home.offset = app.home.offset.min(entries.len().saturating_sub(1));
+    let mut rest = &entries[app.home.offset..];
+    while let Some(&(idx, first)) = rest.first() {
+        let path = &app.home.projects[idx];
+        let local = path == &current;
+        let has_header = first.is_none();
+        let top = if has_header { 2 } else { 1 };
+        if y + top + 1 > bottom {
+            break;
+        }
+        if has_header {
+            rest = &rest[1..];
+        }
+        let limit = usize::from((bottom - y - top) / 3);
+        let count = rest
+            .iter()
+            .take(limit)
+            .take_while(|(project, _)| *project == idx)
+            .count();
+        if !has_header && count == 0 {
+            break;
+        }
+        let height = top + (3 * count as u16).max(1);
+        let group = Rect::new(1, y, r.width - 2, height);
+        let a = Action::Fold(idx);
+        let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
+        rounded(buf, group, bg);
+        if has_header {
+            let folded = app.home.folded.contains(path);
+            let target = Rect::new(1, y, r.width - if local { 6 } else { 2 }, top);
+            text(
+                buf,
+                Rect::new(2, y + 1, target.width - 2, 1),
+                &format!("{} {}", if folded { "›" } else { "⌄" }, basename(path)),
+                INK,
+                true,
+            );
+            if tall && !folded {
+                text(
+                    buf,
+                    Rect::new(r.width - 10, y, 8, 1),
+                    "⠉⠉⠒⠒⠤⢄⡀⢀",
+                    mix(bg, accent, 22),
+                    false,
+                );
+            }
+            app.home.hit(target, a);
+            if local {
+                let add = Rect::new(r.width - 5, y, 4, top);
+                center(
+                    buf,
+                    Rect::new(add.x, y + 1, 4, 1),
+                    "+",
+                    if app.home.hot(Action::New) {
+                        INK
+                    } else {
+                        accent
+                    },
+                );
+                app.home.hit(add, Action::New);
+            }
+        }
+        y += top;
+        for &(_, id) in &rest[..count] {
+            let Some(i) = id else { continue };
+            let s = &app.sessions[i];
+            let a = Action::Session(i);
+            let known = face(app, i);
+            let color = known.map_or(LAV, tone);
+            let selected = app.active_session_id() == Some(s.id.as_str());
+            let hot = app.home.hot(a);
+            let row = Rect::new(2, y, r.width - 4, 2);
+            if selected || hot {
+                fill(buf, row, mix(SURFACE, color, if selected { 12 } else { 7 }));
+            }
+            app.home
+                .graphics
+                .avatar(buf, Rect::new(2, y, 4, 2), known.unwrap_or(9));
+            let title = if s.title.is_empty() {
+                s.id.as_str()
+            } else {
+                &s.title
+            };
+            text(buf, Rect::new(7, y, r.width - 10, 1), title, INK, selected);
+            let detail = if hot {
+                let who = s
+                    .familiar_id
+                    .as_deref()
+                    .unwrap_or_else(|| known.map_or("Unbound", name));
+                format!("{who} · {}", known.map_or("No Order", |k| FACES[k].1))
+            } else {
+                format!("{} · {}", s.harness, s.status)
+            };
+            text(
+                buf,
+                Rect::new(7, y + 1, r.width - 10, 1),
+                &detail,
+                if selected || hot { color } else { DIM },
+                false,
+            );
+            app.home.hit(row, a);
+            y += 3;
+        }
+        rest = &rest[count..];
+        y = group.bottom() + u16::from(tall);
+    }
+    let foot = Rect::new(0, bottom, r.width, 1);
+    rounded(
+        buf,
+        foot,
+        mix(
+            SURFACE,
+            accent,
+            if app.home.hot(Action::Settings) {
+                12
+            } else {
+                2
+            },
+        ),
+    );
+    center(buf, foot, "⚙ Settings", DIM);
+    app.home.hit(foot, Action::Settings)
+}
+
+pub(super) fn count(app: &App) -> usize {
+    match app.home.menu {
+        Menu::Orders => 9,
+        Menu::Settings => 5,
+        Menu::Harness => app.agents.len(),
+        Menu::Projects => app.home.projects.len() + 1,
+        Menu::New => 2,
+        Menu::Session(i)
+            if app
+                .sessions
+                .get(i)
+                .is_some_and(|s| s.project_root == app.home_root()) =>
+        {
+            3
+        }
+        _ => 1,
+    }
+}
+fn label(app: &App, i: usize) -> (String, bool) {
+    let h = &app.home;
+    match h.menu {
+        Menu::Projects if i == 0 => ("All projects".into(), h.hidden.is_empty()),
+        Menu::Projects => {
+            let p = &h.projects[i - 1];
+            (basename(p).to_owned(), !h.hidden.contains(p))
+        }
+        Menu::Settings => match i {
+            0 => (
+                format!("Motion          {}", if h.paused { "Off" } else { "On" }),
+                !h.paused,
+            ),
+            1 => (
+                format!("Signal          {}", ["Wave", "Helix", "Orbit"][h.motif]),
+                false,
+            ),
+            2 => ("Background      F4".into(), false),
+            3 => ("Refresh sessions".into(), false),
+            _ => ("Commands & help".into(), false),
+        },
+        Menu::New => (["Cancel", "End threads · start new"][i].into(), false),
+        Menu::Session(_) => (
+            ["Review in browser", "Attach for input", "Read chat"][i].into(),
+            false,
+        ),
+        Menu::Harness => (app.agents[i].label.clone(), app.active_agent == Some(i)),
+        _ => (String::new(), false),
+    }
+}
+pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, rail: Rect) {
+    let m = app.home.menu;
+    let accent = tone(app.home.order);
+    let left = matches!(
+        m,
+        Menu::Projects | Menu::Settings | Menu::Session(_) | Menu::New
+    );
+    let title = match m {
+        Menu::Orders => "Familiar · visual profile",
+        Menu::Projects => "Projects",
+        Menu::Settings => "Settings",
+        Menu::New => "New conversation?",
+        Menu::Session(_) => "Session",
+        Menu::Harness => "Harness",
+        Menu::File => "Project path · Enter to stage",
+        Menu::Preview => "Project reference",
+        _ => return,
+    };
+    let width = match m {
+        Menu::Orders => 47,
+        Menu::File | Menu::Preview => 64,
+        Menu::Harness => 31,
+        _ => rail.width - 2,
+    }
+    .min(area.width - 2);
+    let count = count(app);
+    let grid = m == Menu::Orders;
+    let cols = if grid { 3 } else { 1 };
+    let available = area.height - 5;
+    let step = if grid {
+        (available / 3).clamp(1, 6)
+    } else if usize::from(available) >= count.saturating_mul(2) {
+        2
+    } else {
+        1
+    };
+    let rows = if grid {
+        3
+    } else {
+        count.min(usize::from(available / step)) as u16
+    };
+    let height = match m {
+        Menu::File => 6,
+        Menu::Preview => 10,
+        _ => rows * step + 4,
+    }
+    .min(area.height - 1);
+    let x = if left {
+        rail.x + 1
+    } else if m == Menu::Harness {
+        composer.right().saturating_sub(width)
+    } else {
+        composer.x
+    }
+    .clamp(1, area.width - width - 1);
+    let y = match m {
+        Menu::Projects => 4,
+        Menu::Settings => rail.bottom().saturating_sub(height + 2),
+        _ => composer.top().saturating_sub(height),
+    }
+    .clamp(0, area.height - height);
+    let panel = Rect::new(x, y, width, height);
+    app.home.graphics.cover(panel);
+    app.home.hits.clear();
+    app.home.hit(area, Action::Close);
+    app.home.hit(panel, Action::Ignore);
+    card(buf, panel, SURFACE, mix(SURFACE, accent, 24));
+    text(buf, Rect::new(x + 2, y + 1, width - 5, 1), title, INK, true);
+    let close = Rect::new(panel.right() - 4, y + 1, 3, 1);
+    center(buf, close, "×", DIM);
+    app.home.hit(close, Action::Close);
+    if m == Menu::File {
+        let path = &app.home.path;
+        let mut value = path.as_str();
+        while value.width() > usize::from(width - 6) {
+            value = &value[value.chars().next().unwrap().len_utf8()..]
+        }
+        text(
+            buf,
+            Rect::new(x + 2, y + 3, width - 4, 1),
+            &format!("› {value}▏"),
+            accent,
+            false,
+        );
+        text(
+            buf,
+            Rect::new(x + 2, y + 4, width - 4, 1),
+            app.home
+                .notice
+                .as_ref()
+                .map_or("Only the project path is sent", |n| n.1.as_str()),
+            DIM,
+            false,
+        );
+        return;
+    }
+    if m == Menu::Preview {
+        if let Some(file) = &app.home.file {
+            file.draw(buf, Rect::new(x + 2, y + 2, width - 4, height - 4));
+        }
+        text(
+            buf,
+            Rect::new(x + 2, panel.bottom() - 2, width - 4, 1),
+            "Esc back · Delete removes",
+            DIM,
+            false,
+        );
+        return;
+    }
+    let i0 = if grid {
+        0
+    } else {
+        (app.home.index + 1).saturating_sub(usize::from(rows))
+    };
+    for j in 0..rows * cols {
+        let i = i0 + usize::from(j);
+        if i >= count {
+            break;
+        }
+        let w = (width - 2) / cols;
+        let cell = Rect::new(x + 1 + (j % cols) * w, y + 3 + (j / cols) * step, w, step);
+        let hover = app.home.hot(Action::Item(i));
+        let focus = app.home.index == i;
+        let (name, selected) = if grid {
+            (name(i).to_owned(), i == app.home.order)
+        } else {
+            label(app, i)
+        };
+        let tint = if grid { tone(i) } else { accent };
+        let k = if selected {
+            16
+        } else if hover {
+            10
+        } else if focus {
+            7
+        } else {
+            1
+        };
+        fill(buf, cell, mix(SURFACE, tint, k));
+        if grid {
+            if step > 2 {
+                app.home.graphics.avatar(
+                    buf,
+                    Rect {
+                        height: step - 2,
+                        ..cell
+                    },
+                    i,
+                );
+            }
+            let top = cell.bottom() - step.min(2);
+            center(
+                buf,
+                Rect {
+                    y: top,
+                    height: 1,
+                    ..cell
+                },
+                &name,
+                if selected { tint } else { INK },
+            );
+            if step > 1 {
+                center(
+                    buf,
+                    Rect {
+                        y: top + 1,
+                        height: 1,
+                        ..cell
+                    },
+                    FACES[i].1,
+                    DIM,
+                )
+            }
+        } else {
+            let offset = if m == Menu::Harness {
+                app.home.graphics.harness(
+                    buf,
+                    Rect {
+                        width: 4,
+                        x: cell.x + 2,
+                        ..cell
+                    },
+                    &app.agents[i].harness,
+                );
+                7
+            } else {
+                2
+            };
+            text(
+                buf,
+                Rect::new(cell.x + offset, cell.y, cell.width - offset - 1, 1),
+                &name,
+                if selected || hover || focus { INK } else { DIM },
+                selected,
+            )
+        }
+        if focus || hover {
+            text(buf, Rect::new(cell.x, cell.y, 1, 1), "›", tint, true)
+        }
+        app.home.hit(cell, Action::Item(i))
+    }
+}

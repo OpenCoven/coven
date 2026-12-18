@@ -1,0 +1,511 @@
+//! Native Home view for the existing chat controller. Visual profiles have no
+//! authority: only the native controller can launch, attach, stop or send.
+mod assets;
+mod attachment;
+mod graphics;
+mod input;
+pub(super) mod motion;
+mod panel;
+mod transcript;
+pub(in crate::tui::chat) use transcript::Transcript;
+mod voice;
+use crate::theme;
+use crate::tui::chat::app::{App, InputMode};
+pub(in crate::tui::chat) use input::{refresh, route};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Margin, Rect},
+    style::{Color, Style},
+    widgets::{Block, BorderType, Borders, Widget},
+    Frame,
+};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::{Duration, Instant},
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::theme::home::{adapt, mix, BG, DIM, FACES, GROUND, INK, LAV, SURFACE};
+fn name(i: usize) -> &'static str {
+    FACES.get(i).map_or("Coven", |v| v.0)
+}
+fn tone(i: usize) -> Color {
+    FACES.get(i).map_or(LAV, |v| v.2)
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Menu {
+    #[default]
+    Closed,
+    Orders,
+    Harness,
+    Settings,
+    Projects,
+    File,
+    New,
+    Preview,
+    Session(usize),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Rail,
+    Focus,
+    Projects,
+    Settings,
+    New,
+    Session(usize),
+    Fold(usize),
+    Signal,
+    Order,
+    Harness,
+    File,
+    Send,
+    Voice,
+    Stop,
+    Preview,
+    Remove,
+    Item(usize),
+    Browse,
+    Review,
+    Close,
+    Ignore,
+}
+#[derive(Default)]
+pub(in crate::tui::chat) struct State {
+    pub(in crate::tui::chat) enabled: bool,
+    pub(in crate::tui::chat) too_small: bool,
+    pub(in crate::tui::chat) graphics: graphics::Graphics,
+    rail_width: u16,
+    session_target: Option<String>,
+    pub(in crate::tui::chat) order: usize,
+    pub(in crate::tui::chat) authors: HashMap<usize, usize>,
+    pub(in crate::tui::chat) session_faces: HashMap<String, usize>,
+    menu: Menu,
+    index: usize,
+    hits: Vec<(Rect, Action)>,
+    hover: Option<Action>,
+    hidden: BTreeSet<String>,
+    folded: BTreeSet<String>,
+    projects: Vec<String>,
+    offset: usize,
+    collapsed: bool,
+    drawer: bool,
+    rail_keys: bool,
+    compact: bool,
+    paused: bool,
+    custom_filter: bool,
+    suspended: bool,
+    motif: usize,
+    phase: f32,
+    last: Option<Instant>,
+    path: String,
+    file: Option<attachment::Attachment>,
+    voice: Option<voice::Voice>,
+    notice: Option<(Instant, String)>,
+}
+impl State {
+    pub(in crate::tui::chat) fn enable(&mut self) {
+        self.enabled = true;
+        self.graphics.detect();
+        self.paused = true;
+        self.phase = 0.73;
+    }
+    pub(in crate::tui::chat) fn suspend(&mut self, value: bool) {
+        self.suspended = value;
+    }
+    fn hint(&mut self, s: impl Into<String>) {
+        self.notice = Some((Instant::now(), s.into()))
+    }
+    fn hit(&mut self, r: Rect, a: Action) {
+        if !r.is_empty() {
+            self.hits.push((r, a))
+        }
+    }
+    fn at(&self, x: u16, y: u16) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains((x, y).into()))
+            .map(|(_, a)| *a)
+    }
+    fn hot(&self, a: Action) -> bool {
+        self.hover == Some(a)
+    }
+    fn close(&mut self) {
+        self.session_target = None;
+        self.menu = Menu::Closed;
+        self.hover = None;
+        self.index = 0
+    }
+    fn open(&mut self, m: Menu, i: usize) {
+        self.menu = m;
+        self.index = i;
+        self.hover = None;
+        self.notice = None
+    }
+    fn running(&self) -> bool {
+        !self.paused && !self.suspended && self.menu == Menu::Closed && !self.drawer
+    }
+}
+fn author(app: &App, i: usize) -> Option<usize> {
+    if i == app.messages.len() {
+        return (!app.home_external()).then_some(app.home.order);
+    }
+    app.home.authors.get(&i).copied()
+}
+fn active(app: &App) -> bool {
+    app.home.enabled
+        && !app.key_guide
+        && app.rail.history.is_none()
+        && app.preview_background.is_none()
+        && !app.browser.open
+        && !app.workspace.open
+        && !app.show_help
+        && !app.show_session_overlay
+}
+pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
+    if !app.home.enabled {
+        return None;
+    }
+    let timeout = if app.home.voice.is_some() {
+        80
+    } else if !active(app) {
+        return None;
+    } else if app.home.running() {
+        60
+    } else if app.home.notice.is_some() {
+        240
+    } else {
+        return None;
+    };
+    Some(Duration::from_millis(timeout))
+}
+pub(in crate::tui::chat) fn advance(app: &mut App) -> bool {
+    if !app.home.enabled {
+        return false;
+    }
+    if let Some(result) = app.home.voice.as_mut().and_then(voice::Voice::poll) {
+        app.home.voice = None;
+        match result {
+            Ok(text) if active(app) && app.can_pick_agent() && app.input.is_empty() => {
+                app.insert_str(&text)
+            }
+            Ok(_) => app.home.hint("Draft changed · dictation discarded"),
+            Err(reason) => app.home.hint(reason),
+        }
+        return true;
+    }
+    let h = &mut app.home;
+    if h.notice
+        .as_ref()
+        .is_some_and(|(t, _)| t.elapsed() >= Duration::from_secs(5))
+    {
+        h.notice = None;
+        return true;
+    }
+    if !active(app) || !app.home.running() {
+        app.home.last = None;
+        return false;
+    }
+    let dt = app
+        .home
+        .last
+        .map_or(Duration::from_millis(60), |t| t.elapsed());
+    if dt < Duration::from_millis(58) {
+        return false;
+    }
+    app.home.last = Some(Instant::now());
+    app.home.phase = (app.home.phase
+        + dt.as_secs_f32().min(0.1) * if app.is_responding { 3. } else { 1. })
+        % 10000.;
+    true
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(512)
+        .collect()
+}
+fn text(buf: &mut Buffer, r: Rect, label: &str, fg: Color, bold: bool) {
+    let r = r.intersection(buf.area);
+    if r.is_empty() {
+        return;
+    }
+    let style = Style::default().fg(fg);
+    let label = clean(label);
+    let s = super::truncate_for_width(&label, r.width as usize);
+    buf.set_stringn(
+        r.x,
+        r.y,
+        &s,
+        r.width as usize,
+        if bold { style.bold() } else { style },
+    );
+}
+fn center(buf: &mut Buffer, r: Rect, label: &str, fg: Color) {
+    let gap = r
+        .width
+        .saturating_sub(label.width().min(u16::MAX as usize) as u16)
+        / 2;
+    text(
+        buf,
+        Rect::new(
+            r.x + gap,
+            r.y + r.height.saturating_sub(1) / 2,
+            r.width - gap,
+            1,
+        ),
+        label,
+        fg,
+        true,
+    )
+}
+fn fill(buf: &mut Buffer, r: Rect, bg: Color) {
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.reset();
+                c.set_bg(bg);
+            }
+        }
+    }
+}
+fn card(buf: &mut Buffer, r: Rect, bg: Color, edge: Color) {
+    fill(buf, r, bg);
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(edge))
+        .render(r, buf)
+}
+fn rounded(buf: &mut Buffer, r: Rect, bg: Color) {
+    if r.width < 3 || r.height < 3 {
+        fill(buf, r, bg);
+        return;
+    }
+    let matte = buf[(r.x, r.y)].bg;
+    card(buf, r, bg, mix(bg, INK, 7));
+    // The glyph describes the curve. Soften the rectangular backing on
+    // just its four corner cells against the underlying surface.
+    for x in [r.x, r.right() - 1] {
+        for y in [r.y, r.bottom() - 1] {
+            buf[(x, y)].set_bg(mix(matte, bg, 32));
+        }
+    }
+}
+pub(super) fn show_rail(app: &mut App) {
+    app.focus_chat = false;
+    app.home.drawer = app.home.compact;
+    app.home.collapsed = false;
+    app.home.rail_keys = true;
+    app.refresh_rail();
+}
+
+pub(super) fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    app.home.hits.clear();
+    if app.home.too_small {
+        center(f.buffer_mut(), area, "Resize to 28 × 9", DIM);
+        return;
+    }
+    let compact = area.width < 96 || area.height < 24;
+    if app.home.compact != compact {
+        app.home.rail_keys = false;
+        app.home.drawer = false;
+        app.home.compact = compact;
+    }
+    let rail_width = if compact {
+        35.min(area.width - 2)
+    } else {
+        (area.width / 5 + 2).clamp(32, 36)
+    };
+    app.home.rail_width = rail_width;
+    let accent = tone(app.home.order);
+    let rail = Rect::new(area.x, area.y, rail_width, area.height);
+    let inset = if compact || app.home.collapsed || app.focus_chat {
+        0
+    } else {
+        rail_width
+    };
+    let stage = Rect::new(area.x + inset, area.y, area.width - inset, area.height);
+    let ground = mix(GROUND, accent, 3);
+    let buf = f.buffer_mut();
+    fill(buf, area, ground);
+    // A quiet wash behind the artwork, derived from this profile only.
+    card(buf, stage, BG, mix(BG, accent, 12));
+    if matches!(theme::mode(), theme::TerminalMode::TrueColor) {
+        for y in stage.y + 1..stage.bottom() - 1 {
+            let v = ((y - stage.y) as f32 / stage.height as f32 - 0.33) * 1.55;
+            for x in stage.x + 1..stage.right() - 1 {
+                let u = ((x - stage.x) as f32 / stage.width as f32 - 0.57) * 2.12;
+                let glow = (1.0 - u * u - v * v).max(0.).powi(2);
+                let k = (glow * 4.0).round() as u16;
+                if k > 0 {
+                    buf[(x, y)].set_bg(mix(BG, accent, k));
+                }
+            }
+        }
+    }
+    let inner = stage.inner(Margin::new(1, 1));
+    let margin = if inner.width >= 76 {
+        3
+    } else if inner.width >= 44 {
+        1
+    } else {
+        0
+    };
+    let w = (inner.width - 2 * margin).min(112);
+    let x = inner.x + (inner.width - w) / 2;
+    let top = inner.y;
+    let header = Rect::new(inner.x, top, inner.width, 3);
+    let height = if area.height < 17 || app.focus_chat {
+        1
+    } else {
+        3
+    };
+    if height == 3 {
+        motion::signal(
+            buf,
+            header,
+            app.home.phase + app.browser.ambient.wave_phase(),
+            app.is_responding,
+            accent,
+            app.home.motif,
+        );
+        let n = (header.width.min(200) * 32 / 100).clamp(10, 46);
+        app.home.hit(
+            Rect::new(header.x + (header.width - n) / 2, top, n, 3),
+            Action::Signal,
+        )
+    }
+    if app.focus_chat {
+        text(
+            buf,
+            Rect::new(inner.x + 1, top, inner.width - 1, 1),
+            "F9  Exit focus",
+            DIM,
+            false,
+        );
+        app.home.hit(Rect::new(inner.x, top, 15, 1), Action::Focus);
+    } else if inset == 0 {
+        let toggle = Rect::new(inner.x, top, 5, height);
+        rounded(buf, toggle, mix(SURFACE, accent, 8));
+        center(buf, toggle, "◧", accent);
+        app.home.hit(toggle, Action::Rail)
+    }
+    let footer = inner.bottom() - 1;
+    let input_area = panel::composer(f, app, Rect::new(x, top + height, w, footer - top - height));
+    let body = Rect::new(
+        x,
+        top + height,
+        w,
+        input_area.top().saturating_sub(top + height),
+    );
+    let interactive = !app.home.drawer
+        && app.home.menu == Menu::Closed
+        && !app.show_help
+        && !app.key_guide
+        && !app.show_session_overlay
+        && !app.work_pending()
+        && !app.has_pending_cast_confirmation()
+        && !app.slash_popup_is_open()
+        && app.input_mode == InputMode::Normal;
+    let body = if interactive {
+        app.browser.render_activity(
+            f,
+            body,
+            app.workspace.timeline.session(),
+            app.active_agent
+                .and_then(|i| app.agents.get(i))
+                .map(|a| a.harness.as_str()),
+            &mut app.chat_hits,
+        )
+    } else {
+        app.browser.blur_activity();
+        body
+    };
+    app.chat_page = usize::from(body.height.saturating_sub(1).max(1));
+    let no_agent = "No agents available. Run `coven doctor` to check your setup.";
+    let welcome = app
+        .messages
+        .iter()
+        .all(|m| m.startup_notice || m.content == no_agent)
+        && app.partial_reply.is_empty();
+    if welcome {
+        let buf = f.buffer_mut();
+        let count = if body.height >= 17 { 3 } else { 2 };
+        let gap = u16::from(body.height >= 15) + u16::from(body.height >= 25);
+        let art_height = body.height.saturating_sub(gap + count);
+        let art_width = w.saturating_sub(2).min(114) * 44 / 114;
+        let cap = art_height.min(art_width).min(44);
+        let background = app.browser.ambient.background;
+        let tiara =
+            background.scene == crate::tui::chat::scenes::Scene::Tiara && !background.hide_art;
+        let slot = Rect::new(x, body.y + gap, w, art_height);
+        let drawn = if tiara {
+            cap
+        } else {
+            background.art_height(slot)
+        };
+        let offset = if drawn >= 8 {
+            art_height.saturating_sub(drawn) / 2
+        } else {
+            0
+        };
+        app.browser.ambient.draw(
+            buf,
+            body,
+            if tiara { Rect::default() } else { slot },
+            &[],
+            interactive,
+        );
+        if tiara && body.height >= 8 + count {
+            let tint = if background.palette == crate::theme::BackdropPalette::Mono {
+                DIM
+            } else {
+                accent
+            };
+            motion::crown(buf, slot, app.home.phase, tint);
+        }
+        if body.height >= count {
+            center(
+                buf,
+                Rect::new(x, body.bottom() - count - offset, w, 1),
+                "What are we working on?",
+                INK,
+            )
+        }
+    } else {
+        transcript::draw(f, app, body)
+    }
+    panel::status(f.buffer_mut(), app, Rect::new(x, footer, w, 1));
+    if inset != 0 || app.home.drawer {
+        app.rail.area = rail;
+        if app.home.drawer {
+            app.home.graphics.begin();
+            panel::dim(f.buffer_mut(), area);
+            app.home.hits.clear();
+            app.home.hit(area, Action::Close);
+        }
+        panel::rail(f.buffer_mut(), app, rail)
+    }
+    if app.slash_popup_is_open() && !app.home.drawer && app.home.menu == Menu::Closed {
+        app.home.graphics.begin();
+        super::chrome::palette(f, app, body)
+    }
+    if app.input_mode == InputMode::AgentSelect && app.home.menu == Menu::Closed {
+        app.home.open(Menu::Harness, app.agent_select_index)
+    }
+    if app.home.menu != Menu::Closed {
+        panel::menu(f.buffer_mut(), app, area, input_area, rail)
+    }
+    if app.key_guide || app.show_help || app.show_session_overlay {
+        app.home.graphics.begin();
+    }
+    if !interactive {
+        app.copy_map.clear();
+    }
+    adapt(f.buffer_mut());
+}
+
+#[cfg(test)]
+mod tests;

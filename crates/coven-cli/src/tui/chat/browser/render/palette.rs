@@ -7,7 +7,6 @@ const ROUTES: &[(char, &str)] = &[
     ('1', "Session review"),
     ('0', "GitHub"),
     ('l', "Saved pages"),
-    ('g', "Generate a page"),
     ('6', "Documentation"),
     ('8', "Quick guide"),
 ];

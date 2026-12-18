@@ -158,12 +158,11 @@ fn prefix(kind: Kind, flag: bool) -> String {
 
 impl Browser {
     pub(super) fn components(&mut self, f: &mut Frame, area: Rect, subtitle: &str) {
-        let area = area.inner(Margin::new(area.width.saturating_sub(174) / 2, 0));
         let (list, detail) = if self.focus_detail {
             (Rect::default(), area)
         } else if area.width >= 84 {
             let [a, b] = Layout::horizontal([
-                Constraint::Length((area.width * 2 / 5).clamp(32, 58)),
+                Constraint::Length((area.width.saturating_mul(2) / 5).clamp(32, 58)),
                 Constraint::Min(1),
             ])
             .areas(area);
@@ -193,7 +192,7 @@ impl Browser {
                 &[][..],
             )
         } else {
-            (&self.sessions[..], &[][..])
+            return;
         };
         let i = self.state.pos.index;
         let Some(selected_row) = rows.get(i) else {

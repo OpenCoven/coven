@@ -26,6 +26,7 @@ const CHANGED: &str = "Session changed · refresh to review again";
 
 #[derive(Clone)]
 pub(super) struct Selection {
+    expected: Option<SessionRecord>,
     pub id: String,
     pub reply: Option<Target>,
     pub proposal: Option<String>,
@@ -44,7 +45,7 @@ pub(super) struct Review {
 }
 
 pub(super) enum Answer {
-    Sessions(Vec<SessionRecord>),
+    Sessions(Box<collections::Snapshot>),
     Review(Box<Update>),
 }
 
@@ -72,6 +73,7 @@ pub(super) struct Live {
 pub(super) struct Panel {
     pub home: Option<PathBuf>,
     pub(super) jump: Option<checklist::Jump>,
+    pub(super) inspect: Option<activity::Record>,
     pub(super) binding: Option<checklist::Binding>,
     pub(super) grant: Option<SessionRecord>,
     pub root: Option<PathBuf>,
@@ -83,7 +85,7 @@ pub(super) struct Panel {
     pub(super) pending: Option<Receiver<Result<Answer>>>,
 }
 
-pub(super) fn text(s: &str, limit: usize) -> String {
+pub(in crate::tui::chat) fn text(s: &str, limit: usize) -> String {
     s.chars()
         .take(limit)
         .filter(|c| {
@@ -233,7 +235,7 @@ impl Events {
     }
 }
 
-pub(super) fn same_session(a: &SessionRecord, b: &SessionRecord) -> bool {
+pub(in crate::tui::chat) fn same_session(a: &SessionRecord, b: &SessionRecord) -> bool {
     a.id == b.id
         && a.external == b.external
         && a.execution_binding == b.execution_binding
@@ -254,6 +256,13 @@ fn load(
     let id = &selected.id;
     let session = client.get_session(id).map_err(|_| UNAVAILABLE)?;
     if session.id != *id || session.archived_at.is_some() {
+        return Err(CHANGED);
+    }
+    if selected
+        .expected
+        .as_ref()
+        .is_some_and(|s| !same_session(s, &session))
+    {
         return Err(CHANGED);
     }
     let scope = Scope {
@@ -610,9 +619,9 @@ fn assemble(
 // Cancellation drops the receiver. Keep the concurrency limit in force
 // until the outstanding IPC or filesystem operation actually returns.
 static READERS: AtomicUsize = AtomicUsize::new(0);
-pub(super) struct ReadSlot;
+pub(in crate::tui::chat) struct ReadSlot;
 impl ReadSlot {
-    pub(super) fn reserve() -> Result<Self> {
+    pub(in crate::tui::chat) fn reserve() -> Result<Self> {
         READERS
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 3).then_some(n + 1)
@@ -639,10 +648,12 @@ impl Panel {
         }
         self.pending = None;
         self.jump = None;
+        self.inspect = None;
         true
     }
     fn stop(&mut self) {
         self.jump = None;
+        self.inspect = None;
         self.pending = None;
         self.live = Live::default();
         self.binding = None;
@@ -656,6 +667,7 @@ impl Panel {
         let slot = ReadSlot::reserve()?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
+        let root = self.root.clone();
         let feed = self.live.feed.take();
         self.live.background = background;
         self.live.next = None;
@@ -664,10 +676,11 @@ impl Panel {
             let answer = match select {
                 Some(selection) => load(&home, &mut client, &selection, feed)
                     .map(|data| Answer::Review(Box::new(data))),
-                None => client
-                    .list_sessions()
-                    .map(Answer::Sessions)
-                    .map_err(|_| UNAVAILABLE),
+                None => Ok(Answer::Sessions(Box::new(collections::snapshot(
+                    &home,
+                    client.session_snapshot().ok(),
+                    root.as_deref(),
+                )))),
             };
             drop(slot);
             let _ = tx.send(answer);
@@ -678,6 +691,7 @@ impl Panel {
 
 impl Browser {
     pub(in crate::tui::chat) fn reset_review(&mut self) {
+        self.activity = None;
         self.checkout = Default::default();
         self.component_layout.clear();
         self.panel.stop();
@@ -686,7 +700,7 @@ impl Browser {
         self.panel.data = None;
         self.panel.error = None;
         self.panel.newer = false;
-        self.sessions.clear();
+        self.collections = Default::default();
         if self.live_tab() || self.tab() == Tab::Sessions {
             self.go(Tab::GitHub);
         }
@@ -726,6 +740,17 @@ impl Browser {
         session: Option<&str>,
         reply: Option<Target>,
     ) {
+        self.open_selection(session, reply, None);
+    }
+    pub(in crate::tui::chat) fn open_project_session(&mut self, s: &SessionRecord) {
+        self.open_selection(Some(&s.id), None, Some(s.clone()));
+    }
+    fn open_selection(
+        &mut self,
+        session: Option<&str>,
+        reply: Option<Target>,
+        expected: Option<SessionRecord>,
+    ) {
         if self.busy()
             || self.checkout.source.is_some()
             || self.mode.is_some()
@@ -749,6 +774,7 @@ impl Browser {
             return;
         };
         self.panel.selection = Some(Selection {
+            expected,
             id,
             reply,
             proposal: None,
@@ -762,13 +788,11 @@ impl Browser {
 
     pub(in crate::tui::chat) fn refresh_sessions(&mut self) {
         self.refresh = false;
-        self.sessions.clear();
-        self.notice = self
-            .panel
-            .request(None, false)
-            .err()
-            .unwrap_or_default()
-            .into();
+        self.collections.begin();
+        self.notice.clear();
+        if self.panel.request(None, false).is_err() {
+            self.load_sessions(None);
+        }
     }
     fn reload_session(&mut self) {
         self.panel.data = None;
@@ -851,11 +875,16 @@ impl Browser {
             .iter()
             .any(|s| same_session(s, &review.session))
         {
+            let policy = if review.session.harness == "agy" {
+                "Antigravity file edits"
+            } else {
+                "Codex workspace-write"
+            };
             let approval = item(
                 "work-grant",
                 Kind::Card,
                 "Approved here · one work turn",
-                &format!("Local confirmation · Codex workspace-write\nSession {}\n{}\n{}\n\nThis terminal accepted one turn. The daemon session identifies the launch. The local decision is not an execution receipt and expires with this client.",review.session.id, review.session.project_root, review.session.created_at),
+                &format!("Local confirmation · {policy}\nSession {}\n{}\n{}\n\nThis terminal accepted one turn. The daemon session identifies the launch. The local decision is not an execution receipt and expires with this client.",review.session.id, review.session.project_root, review.session.created_at),
             );
             review.pages[0].push(approval.clone());
             review.pages[3].push(approval);
@@ -867,6 +896,14 @@ impl Browser {
             .as_ref()
             .is_some_and(|feed| feed.events.partial)
         {
+            if let Some(record) = self.panel.inspect.take() {
+                anchor = None;
+                if let Some(position) = record.locate(&review) {
+                    self.state.pos = position;
+                } else {
+                    self.notice = "Record changed or unavailable · review current records".into();
+                }
+            }
             if let Some(jump) = self.panel.jump.take() {
                 if let Some(position) = review.locate(jump) {
                     anchor = None;
@@ -922,7 +959,8 @@ impl Browser {
         self.panel.pending = None;
         let background = std::mem::take(&mut self.panel.live.background);
         match answer {
-            Ok(Answer::Sessions(list)) => self.load_sessions(Some(list)),
+            Ok(Answer::Sessions(list)) => self.load_sessions(Some(*list)),
+            Err(_) if self.tab() == Tab::Sessions => self.load_sessions(None),
             Ok(Answer::Review(update)) => return self.install_update(*update),
             Err(e) => {
                 self.panel.data = None;
@@ -976,6 +1014,9 @@ impl Browser {
     }
 
     pub(in crate::tui::chat) fn approved_work(&mut self, launch: SessionRecord) {
+        if let Some(activity) = &mut self.activity {
+            activity.approve(&launch);
+        }
         self.panel.grant = Some(launch);
     }
     pub(super) fn current_run(&self) -> Option<&runs::Run> {
@@ -1296,6 +1337,7 @@ mod tests {
         let mut client =
             RecordingChatClient::with_session(test_session("s", "codex", "active", "running"));
         let select = Selection {
+            expected: None,
             id: "s".into(),
             reply: None,
             proposal: None,
@@ -1346,12 +1388,21 @@ mod tests {
         let mut client =
             RecordingChatClient::with_session(test_session("s", "codex", "active", "running"));
         let select = Selection {
+            expected: None,
             id: "s".into(),
             reply: None,
             proposal: None,
         };
         let first = load(home.path(), &mut client, &select, None).unwrap();
+        let pinned = Selection {
+            expected: Some(client.sessions.borrow()[0].clone()),
+            ..select.clone()
+        };
         client.sessions.borrow_mut()[0].project_root = "/elsewhere".into();
+        assert!(matches!(
+            load(home.path(), &mut client, &pinned, None),
+            Err(CHANGED)
+        ));
         assert!(matches!(
             load(home.path(), &mut client, &select, first.feed),
             Err(CHANGED)
@@ -1393,8 +1444,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         b.panel.pending = Some(rx);
         assert!(b.cancel());
-        assert!(tx.send(Ok(Answer::Sessions(vec![]))).is_err());
+        assert!(tx.send(Ok(Answer::Sessions(Box::default()))).is_err());
         b.panel.selection = Some(Selection {
+            expected: None,
             id: "prior".into(),
             reply: None,
             proposal: Some("old".into()),

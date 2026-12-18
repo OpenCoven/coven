@@ -6,7 +6,7 @@ impl Browser {
         let Some(source) = self.checkout.source.as_ref() else {
             return;
         };
-        let area = area.inner(Margin::new((area.width.saturating_sub(164) / 2).max(1), 0));
+        let area = area.inner(Margin::new(1, 0));
         let [title, meta, body, footer, actions] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),

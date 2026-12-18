@@ -2,6 +2,11 @@
 //! ratatui widgets. The entry point is `render_ui`; the other render_* fns
 //! are private helpers it composes.
 
+mod chrome;
+pub(super) mod home;
+pub(super) use chrome::{guide_key, Transcript};
+
+use super::ambient::{Background, Surface};
 use super::workspace::ChatWorkspace;
 use ratatui::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
@@ -16,8 +21,8 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{
-    self, Status, AGENT_LABEL, BACKDROP, DIM, HINT_KEY, HINT_LABEL, PRIMARY, PRIMARY_STRONG,
-    SCROLL_TRACK, SURFACE, SURFACE_STRONG, TEXT, TEXT_DIM, USER_LABEL,
+    self, Status, AGENT_LABEL, DIM, HINT_KEY, HINT_LABEL, PRIMARY, PRIMARY_STRONG, SCROLL_TRACK,
+    SURFACE, SURFACE_STRONG, TEXT, TEXT_DIM, USER_LABEL,
 };
 
 use super::app::{App, InputMode, MessageRole, SPINNER_FRAMES};
@@ -25,21 +30,43 @@ use super::highlight;
 
 #[derive(Clone, Copy)]
 pub(super) enum ChatAction {
+    Key(crossterm::event::KeyCode),
+    Complete(usize),
+    Guide(char),
     Agents,
     Choose(usize),
     Browse,
-    Review,
+    Background,
+    Activity,
+    Inspect(usize),
+    Chat(usize),
+    HideRail,
     Stop,
 }
 
 pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
+    app.home.graphics.begin();
+    app.copy_map.clear();
     app.chat_hits.clear();
+    app.rail.area = Rect::default();
     let area = f.area();
 
+    app.home.too_small = area.width < 28 || area.height < 9;
     // Guard against impossibly small terminals
+    if area.is_empty() {
+        return;
+    }
     if area.width < 10 || area.height < 5 {
+        app.browser.blur_activity();
+        f.buffer_mut()
+            .set_style(area, Style::default().bg(Surface::Ground.color()));
         let msg = Paragraph::new("Terminal too small").style(theme::ratatui_style(PRIMARY));
         f.render_widget(msg, area);
+        return;
+    }
+
+    if let Some(preview) = app.preview_background {
+        gallery(f, app, preview);
         return;
     }
 
@@ -50,26 +77,58 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
                 .reviewed_session()
                 .is_some_and(|s| app.current_origin(s));
         app.browser.render(f, app.is_responding, can_ask);
+        app.browser.take_copy_map(&mut app.copy_map);
         return;
     }
 
-    // Background fill
-    f.render_widget(
-        Block::default().style(Style::default().bg(theme::ratatui_color(BACKDROP))),
-        area,
-    );
-
     if app.workspace.open {
+        f.buffer_mut().set_style(
+            area,
+            Style::default().bg(theme::ratatui_color(theme::BACKDROP)),
+        );
         app.workspace.render(f, app.active_session_id.is_some());
         return;
     }
-    let area = area.inner(Margin::new(area.width.saturating_sub(110) / 2, 0));
+    // Also paint blank rows and the last column of the chat viewport.
+    f.buffer_mut()
+        .set_style(area, Style::default().bg(Surface::Ground.color()));
+    if app.rail.history.is_some() && (area.width < 28 || area.height < 10) {
+        f.render_widget(
+            Paragraph::new("History · Esc back").style(theme::ratatui_style(PRIMARY)),
+            area,
+        );
+        return;
+    }
+    if app.home.enabled && app.rail.history.is_none() {
+        home::draw(f, app);
+        if !app.home.too_small {
+            if app.key_guide {
+                chrome::guide(f, app, area);
+            } else if app.show_help {
+                render_help_overlay(f, app, area);
+            }
+            if app.show_session_overlay {
+                render_session_overlay(f, app, area);
+            }
+        }
+        app.copy_map.managed = true;
+        return;
+    }
+    if app.native_chat && area.width >= 28 && area.height >= 10 {
+        chrome::draw(f, app, area);
+        app.copy_map.managed = true;
+        return;
+    }
     let input = Composer::new(
         &app.input,
         app.cursor_pos,
         area.width.saturating_sub(6) as usize,
     );
-    let input_height = (input.rows.len().min(6) as u16 + 2).min(area.height.saturating_sub(2));
+    let input_height = if area.height <= 10 && input.rows.len() == 1 {
+        area.height.saturating_sub(8).clamp(1, 2)
+    } else {
+        (input.rows.len().min(6) as u16 + 2).min(area.height.saturating_sub(2))
+    };
     // The activity rail only exists while a response is in flight, and only
     // where there is height to spare. A zero-length constraint renders
     // nothing, so an idle frame is laid out exactly as it was before.
@@ -88,18 +147,30 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     .split(area);
 
     render_status_bar(f, app, chunks[0]);
-    render_input(f, app, chunks[3], input);
-    render_messages(f, app, chunks[1]);
-    if rail_height > 0 {
-        render_activity_rail(
+    let interactive = !app.show_help
+        && !app.show_session_overlay
+        && app.input_mode == InputMode::Normal
+        && !app.slash_popup_is_open()
+        && !app.work_pending()
+        && !app.has_pending_cast_confirmation();
+    let messages = if interactive {
+        app.browser.render_activity(
             f,
-            app,
-            Rect {
-                width: chunks[2].width.min(36),
-                ..chunks[2]
-            },
-            theme::mode(),
-        );
+            chunks[1],
+            app.workspace.timeline.session(),
+            app.active_agent
+                .and_then(|i| app.agents.get(i))
+                .map(|a| a.harness.as_str()),
+            &mut app.chat_hits,
+        )
+    } else {
+        app.browser.blur_activity();
+        chunks[1]
+    };
+    render_input(f, app, chunks[3], input);
+    render_messages(f, app, messages);
+    if rail_height > 0 {
+        render_activity_rail(f, app, chunks[2], theme::mode());
     }
 
     render_hint_bar(f, app, chunks[4]);
@@ -111,7 +182,10 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         render_slash_popup(f, app, chunks[3]);
     }
 
-    if app.show_help {
+    if app.key_guide {
+        chrome::guide(f, app, area);
+    } else if app.show_help {
+        app.chat_hits.clear();
         render_help_overlay(f, app, f.area());
     }
 
@@ -124,8 +198,104 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
     }
 }
 
+fn gallery(f: &mut Frame, app: &mut App, preview: Background) {
+    let scene = preview.scene;
+    let motion = preview.motion.label();
+    let name = if preview.hide_art {
+        "No art"
+    } else {
+        scene.title()
+    };
+    let palette = preview.palette.label();
+    use super::scenes::Scene;
+    let area = f.area();
+    let width = area.width;
+    let bottom = area.bottom() - 1;
+    // On short panes use the title row for the scene name and reserve the
+    // last row for controls. The background always reaches both side edges.
+    let compact = area.height < 10;
+    let art = Rect::new(
+        area.x,
+        area.y + 1,
+        width,
+        area.height - if compact { 2 } else { 3 },
+    );
+    let buf = f.buffer_mut();
+    buf.set_style(area, Style::default().bg(Surface::Ground.color()));
+    let ambient = &mut app.browser.ambient;
+    ambient.preview(preview, buf, art);
+    let status = if preview == ambient.background {
+        "Current"
+    } else {
+        "Preview"
+    };
+    let number = if preview.hide_art {
+        "No art".to_owned()
+    } else {
+        format!("{} / {}", scene.index() + 1, Scene::ALL.len())
+    };
+    let title = if compact {
+        let both = format!("{name} · {motion} · {palette}");
+        if both.width() <= width as usize {
+            both
+        } else if width >= 16 {
+            format!("{name} {motion}")
+        } else {
+            name.to_owned()
+        }
+    } else if width >= 36 {
+        format!("Background    {number}    {status}")
+    } else if width >= 18 {
+        format!("{number}  {status}")
+    } else {
+        number
+    };
+    welcome_line(buf, area, area.y, &title, theme::ratatui_style(TEXT_DIM));
+    if !compact {
+        let label = if width >= 46 {
+            format!("‹  {name}  ›    ·    Motion  {motion}    ·    {palette}")
+        } else if width >= 25 {
+            format!("{name} · {motion} · {palette}")
+        } else if width >= 16 {
+            format!("{name} {motion}")
+        } else {
+            name.to_owned()
+        };
+        welcome_line(
+            buf,
+            area,
+            bottom - 1,
+            &label,
+            theme::ratatui_style(PRIMARY).bold(),
+        );
+    }
+    let hint = if app.scene_save_failed {
+        "Save error".to_owned()
+    } else if width >= 72 {
+        let toggle = if preview.hide_art {
+            "Show art"
+        } else {
+            "No art"
+        };
+        format!("←→ Art   ↑↓ Motion   N {toggle}   C Color   Enter Save   Esc Cancel")
+    } else if width >= 48 {
+        "←→ Art  ↑↓ Motion N Art C Color  Enter Save  Esc".to_owned()
+    } else if width >= 32 {
+        "←→ Art  ↑↓ FX  N Art  C  ↵  Esc".to_owned()
+    } else if width >= 25 {
+        "←→ ↑↓  N Art  C  ↵  Esc".to_owned()
+    } else if width >= 16 {
+        format!("N  C {palette}  Esc")
+    } else {
+        format!("{motion} Esc")
+    };
+    welcome_line(buf, area, bottom, &hint, theme::ratatui_style(TEXT));
+}
+
 fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
-    let agent = if app.active_agent_harness() == "agy" {
+    let agent = if app.editing_with_agy() {
+        "Antigravity · editing"
+    } else if app.active_agent_harness() == "agy" {
         "Antigravity · read only"
     } else {
         app.active_agent_label()
@@ -178,7 +348,7 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         ));
     }
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(theme::ratatui_color(SURFACE))),
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Surface::Card.color())),
         area,
     );
 }
@@ -272,12 +442,12 @@ fn render_activity_rail(f: &mut Frame, app: &App, area: Rect, mode: theme::Termi
             };
             spans.push(Span::styled(
                 "─",
-                Style::default().fg(color).bg(tint(BACKDROP)),
+                Style::default().fg(color).bg(tint(SURFACE)),
             ));
         }
     }
 
-    let rail = Paragraph::new(Line::from(spans)).style(Style::default().bg(tint(BACKDROP)));
+    let rail = Paragraph::new(Line::from(spans)).style(Style::default().bg(tint(SURFACE)));
     f.render_widget(rail, area);
 }
 
@@ -292,8 +462,111 @@ fn format_elapsed(elapsed: std::time::Duration) -> String {
     }
 }
 
+// A styled Line would recolor the entire row, including the background
+// animation. Write only the centered cells belonging to the foreground.
+fn welcome_line(
+    buffer: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    y: u16,
+    text: &str,
+    style: Style,
+) {
+    let width = text.width();
+    if width <= usize::from(area.width) {
+        let x = area.x + (area.width - width as u16) / 2;
+        buffer.set_stringn(x, y, text, width, style);
+    }
+}
+
+fn visible_message(app: &App, msg: &super::app::ChatMessage) -> bool {
+    if msg.startup_notice {
+        return false;
+    }
+    // Routine transport messages stay in diagnostics and exports. Never
+    // suppress errors, confirmation prompts or assistant text.
+    if !app.show_diagnostics
+        && matches!(msg.role, MessageRole::System)
+        && (matches!(
+            msg.content.as_str(),
+            "Connected. Waiting for the reply." | "Session completed."
+        ) || msg.content.starts_with("Cast outcome\n  launched  ")
+            || (msg.content.starts_with("Starting ") && msg.content.ends_with("...")))
+    {
+        return false;
+    }
+    true
+}
+
+fn welcome(f: &mut Frame, app: &mut App, area: Rect, inner: Rect) {
+    let width = inner.width as usize;
+    let heading = match app.chat_status() {
+        _ if app.agents.is_empty() => "No agent available",
+        "Resume" => "Continue your conversation",
+        "Offline" => "Connect to start chatting",
+        _ if width < 23 => "Ask Coven",
+        _ => "What are we working on?",
+    };
+    let detail = match app.chat_status() {
+        _ if app.agents.is_empty() => "Run coven doctor to check setup.",
+        "Offline" => "Run coven daemon start in a terminal.",
+        "Resume" => "Send a follow-up or type /new to start fresh.",
+        _ if app.active_agent_harness() == "agy" => {
+            "Read only · /work <task> requests one edit turn."
+        }
+        _ if app.active_agent_harness() == "claude" => {
+            "Replies stream here. Keep typing to follow up."
+        }
+        _ => "Ask about this project or describe a task.",
+    };
+    let heading = if heading.width() <= width {
+        heading
+    } else {
+        "Ask Coven"
+    };
+    let show_detail = detail.width() <= width && inner.height >= 7;
+    let labels = 1 + u16::from(show_detail);
+    let space = inner.height - labels;
+    let gap = u16::from(space >= 6 && !app.browser.ambient.background.hide_art);
+    let padding = space.saturating_sub(9).min(2);
+    let available = Rect::new(area.x, inner.y, area.width, space - gap - padding);
+    let height = app.browser.ambient.background.art_height(available);
+    // Center the artwork and caption as one unit in tall splits.
+    let top = inner.y + (space - height - gap) / 2;
+    let art = Rect::new(available.x, top, available.width, height);
+    let center = art.bottom() + gap;
+    let protected = [Rect::new(area.x, center - gap, area.width, labels + gap)];
+    let idle = app.input.is_empty()
+        && !app.show_help
+        && !app.key_guide
+        && !app.show_session_overlay
+        && app.input_mode == InputMode::Normal
+        && !app.work_pending()
+        && !app.has_pending_cast_confirmation();
+    app.browser
+        .ambient
+        .draw(f.buffer_mut(), area, art, &protected, idle);
+    welcome_line(
+        f.buffer_mut(),
+        inner,
+        center,
+        heading,
+        theme::ratatui_style(TEXT).bold(),
+    );
+    if show_detail {
+        welcome_line(
+            f.buffer_mut(),
+            inner,
+            center + 1,
+            detail,
+            theme::ratatui_style(TEXT_DIM),
+        );
+    }
+    app.scroll_offset = 0;
+    app.last_bottom = 0;
+}
+
 fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
-    let inner = area.inner(Margin::new(1, 0));
+    let inner = area.inner(Margin::new(if area.width >= 80 { 2 } else { 1 }, 0));
     let width = inner.width as usize;
     if width == 0 {
         return;
@@ -303,19 +576,7 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line<'_>> = Vec::new();
 
     for msg in &app.messages {
-        if msg.startup_notice {
-            continue;
-        }
-        // Routine transport messages stay in diagnostics and exports. Never
-        // suppress errors, confirmation prompts or assistant text.
-        if !app.show_diagnostics
-            && matches!(msg.role, MessageRole::System)
-            && (matches!(
-                msg.content.as_str(),
-                "Connected. Waiting for the reply." | "Session completed."
-            ) || msg.content.starts_with("Cast outcome\n  launched  ")
-                || (msg.content.starts_with("Starting ") && msg.content.ends_with("...")))
-        {
+        if !visible_message(app, msg) {
             continue;
         }
         // Blank line between messages (except first)
@@ -397,36 +658,8 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
         );
     }
     if lines.is_empty() && inner.height >= 4 && app.input_mode == InputMode::Normal {
-        let center = inner.y + inner.height / 2 - 1;
-        let heading = match app.chat_status() {
-            _ if app.agents.is_empty() => "No agent available",
-            "Resume" => "Continue your conversation",
-            "Offline" => "Connect to start chatting",
-            _ => "What are we working on?",
-        };
-        let detail = match app.chat_status() {
-            _ if app.agents.is_empty() => "Run coven doctor to check setup.",
-            "Offline" => "Run coven daemon start in a terminal.",
-            "Resume" => "Send a follow-up or type /new to start fresh.",
-            _ if app.active_agent_harness() == "agy" => {
-                "Live until you exit. Writes and commands are denied."
-            }
-            _ if app.active_agent_harness() == "claude" => {
-                "Replies stream here. Keep typing to follow up."
-            }
-            _ => "Ask about this project or describe a task.",
-        };
-        for (y, label, style) in [
-            (center, heading, theme::ratatui_style(TEXT).bold()),
-            (center + 1, detail, theme::ratatui_style(TEXT_DIM)),
-        ] {
-            if label.width() <= width {
-                f.render_widget(
-                    Line::styled(label, style).centered(),
-                    Rect::new(inner.x, y, inner.width, 1),
-                );
-            }
-        }
+        welcome(f, app, area, inner);
+        return;
     }
     let total_lines = lines.len();
     let visible_height = inner.height as usize;
@@ -445,13 +678,7 @@ fn render_messages(f: &mut Frame, app: &mut App, area: Rect) {
         .take(visible_height)
         .collect();
 
-    let chat_block = Block::default()
-        .borders(Borders::NONE)
-        .style(Style::default().bg(theme::ratatui_color(BACKDROP)));
-
-    let messages_widget = Paragraph::new(Text::from(visible_lines))
-        .block(chat_block)
-        .wrap(Wrap { trim: false });
+    let messages_widget = Paragraph::new(Text::from(visible_lines)).wrap(Wrap { trim: false });
 
     f.render_widget(messages_widget, inner);
 
@@ -526,6 +753,17 @@ pub(super) fn compact_codex_startup(content: &str) -> std::borrow::Cow<'_, str> 
 /// wrapped line and indent continuations under the text, and runs of blank
 /// lines collapse to a single separator.
 fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap_width: usize) {
+    agent_rows(lines, content, wrap_width, |_, _, _| {});
+}
+
+// Report source rows as they are laid out. Gutters, language chips, rules
+// and streaming placeholders never become clipboard content.
+fn agent_rows<'a>(
+    lines: &mut Vec<Line<'a>>,
+    content: &str,
+    wrap_width: usize,
+    mut record: impl FnMut(std::ops::Range<usize>, usize, bool),
+) {
     let text_style = theme::ratatui_style(TEXT);
     let dim_style = theme::ratatui_style(TEXT_DIM);
     // Fenced code renders on a lifted surface rather than a bare gutter, so a
@@ -540,6 +778,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
     let mut last_was_blank = true;
 
     for raw_line in content.lines() {
+        let start = lines.len();
         let line = raw_line.trim_end_matches(['\r']);
 
         let trimmed = line.trim_start();
@@ -603,6 +842,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
                 spans.push(Span::styled(visible, code_text_style));
             }
             lines.push(code_surface_line(spans, wrap_width, code_surface));
+            record(start..lines.len(), 4, true);
             last_was_blank = false;
             continue;
         }
@@ -624,6 +864,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
                 spans.extend(parse_inline_markdown(&wl, style));
                 lines.push(Line::from(spans));
             }
+            record(start..lines.len(), 2, false);
             continue;
         }
 
@@ -649,6 +890,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
                 spans.extend(parse_inline_markdown(&wl, dim_style));
                 lines.push(Line::from(spans));
             }
+            record(start..lines.len(), 4, false);
             continue;
         }
 
@@ -674,6 +916,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
                 spans.extend(parse_inline_markdown(&cont, text_style));
                 lines.push(Line::from(spans));
             }
+            record(start..lines.len(), 2, false);
             continue;
         }
 
@@ -699,6 +942,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
                 spans.extend(parse_inline_markdown(&cont, text_style));
                 lines.push(Line::from(spans));
             }
+            record(start..lines.len(), indent_first.width(), false);
             continue;
         }
 
@@ -713,6 +957,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
             let visible_budget = wrap_width.saturating_sub(2).max(1);
             let visible = truncate_for_width(body, visible_budget);
             lines.push(Line::from(Span::styled(format!("  {visible}"), text_style)));
+            record(start..lines.len(), 2, false);
             continue;
         }
 
@@ -722,6 +967,7 @@ fn append_agent_content_lines<'a>(lines: &mut Vec<Line<'a>>, content: &str, wrap
             spans.extend(parse_inline_markdown(&wl, text_style));
             lines.push(Line::from(spans));
         }
+        record(start..lines.len(), 2, false);
     }
 
     if in_code_block {
@@ -899,7 +1145,7 @@ fn is_table_row(line: &str) -> bool {
 /// arithmetic like `2 * 3 * 4` and casual mentions of asterisks survive
 /// as literal text). Inline `` ` `` always wins over `*` so a paragraph
 /// like `` `*foo*` `` renders as inline code, not as code-then-italic.
-fn parse_inline_markdown<'a>(text: &str, default_style: Style) -> Vec<Span<'a>> {
+pub(super) fn parse_inline_markdown<'a>(text: &str, default_style: Style) -> Vec<Span<'a>> {
     let mut spans: Vec<Span<'a>> = Vec::new();
     let mut buf = String::new();
     let mut i = 0;
@@ -1026,19 +1272,20 @@ impl<'a> Composer<'a> {
         let (mut start, mut col) = (0, 0);
         let mut rows = Vec::new();
         let mut caret = (0, 0);
-        for (i, ch) in input.char_indices() {
-            let w = ch.width().unwrap_or(0);
+        use unicode_segmentation::UnicodeSegmentation;
+        for (i, ch) in input.grapheme_indices(true) {
+            let w = ch.width();
             if col + w > width && w > 0 {
                 rows.push(&input[start..i]);
                 start = i;
                 col = 0;
             }
-            if i == cursor {
+            if (i..i + ch.len()).contains(&cursor) {
                 caret = (rows.len(), col);
             }
-            if ch == '\n' {
+            if ch == "\n" || ch == "\r\n" {
                 rows.push(&input[start..i]);
-                start = i + 1;
+                start = i + ch.len();
                 col = 0;
             } else {
                 col += w;
@@ -1054,7 +1301,7 @@ impl<'a> Composer<'a> {
 
 fn render_input(f: &mut Frame, app: &App, area: Rect, input: Composer<'_>) {
     f.render_widget(
-        Block::default().style(Style::default().bg(theme::ratatui_color(SURFACE))),
+        Block::default().style(Style::default().bg(Surface::Card.color())),
         area,
     );
     let top = area.y + u16::from(area.height >= 3);
@@ -1090,12 +1337,24 @@ fn render_input(f: &mut Frame, app: &App, area: Rect, input: Composer<'_>) {
             );
         }
     }
-    if !app.show_help && !app.show_session_overlay && app.input_mode == InputMode::Normal {
+    if !app.show_help
+        && !app.show_session_overlay
+        && app.input_mode == InputMode::Normal
+        && !app.browser.activity_focused()
+    {
         f.set_cursor_position((
             area.x + 4 + input.caret.1 as u16,
             top + (input.caret.0 - first) as u16,
         ));
     }
+}
+
+pub(super) fn shortcut(text: &str) -> Line<'_> {
+    let (key, label) = text.split_once(' ').unwrap_or((text, ""));
+    Line::from(vec![
+        Span::styled(key, theme::ratatui_style(HINT_KEY).bold()),
+        Span::styled(format!(" {label}"), theme::ratatui_style(HINT_LABEL)),
+    ])
 }
 
 fn render_hint_bar(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1104,6 +1363,16 @@ fn render_hint_bar(f: &mut Frame, app: &mut App, area: Rect) {
         && !app.slash_popup_is_open()
         && app.input_mode == InputMode::Normal
     {
+        if app.browser.activity_focused() {
+            f.render_widget(
+                Line::styled(
+                    "  ↑↓ Select   Enter Inspect   Esc Chat",
+                    theme::ratatui_style(TEXT),
+                ),
+                area,
+            );
+            return;
+        }
         let idle = app.can_pick_agent();
         let compact = area.width < 39;
         let mut x = area.x + if compact { 1 } else { 2 };
@@ -1116,19 +1385,15 @@ fn render_hint_bar(f: &mut Frame, app: &mut App, area: Rect) {
             if let Some(action) = action {
                 app.chat_hits.push((r, action));
             }
-            let (key, label) = text.split_once(' ').unwrap();
-            f.render_widget(
-                Line::from(vec![
-                    Span::styled(key, theme::ratatui_style(HINT_KEY).bold()),
-                    Span::styled(format!(" {label}"), theme::ratatui_style(HINT_LABEL)),
-                ]),
-                r,
-            );
+            f.render_widget(shortcut(text), r);
             x += width + if compact { 1 } else { 3 };
         };
         if app.is_responding && app.input.is_empty() {
             button("Esc Stop", Some(ChatAction::Stop));
-            button("F3 Review", Some(ChatAction::Review));
+            button(
+                "F3 Sessions",
+                Some(ChatAction::Key(crossterm::event::KeyCode::F(3))),
+            );
             return;
         }
         if idle {
@@ -1144,20 +1409,19 @@ fn render_hint_bar(f: &mut Frame, app: &mut App, area: Rect) {
                 Some(ChatAction::Browse),
             );
             button(
-                if app.workspace.timeline.session().is_some() {
-                    "F3 Review"
-                } else {
-                    "F3 Sessions"
-                },
-                Some(ChatAction::Review),
+                "F3 Sessions",
+                Some(ChatAction::Key(crossterm::event::KeyCode::F(3))),
             );
+            if app.input.is_empty() {
+                button("F4 Art", Some(ChatAction::Background));
+            }
             return;
         }
     }
     let hints = hint_bar_spans(app);
     let hint_line = Paragraph::new(Line::from(hints)).style(
         Style::default()
-            .bg(theme::ratatui_color(SURFACE))
+            .bg(Surface::Ground.color())
             .fg(theme::ratatui_color(HINT_LABEL)),
     );
     f.render_widget(hint_line, area);
@@ -1262,19 +1526,18 @@ fn hint_bar_spans<'a>(app: &App) -> Vec<Span<'a>> {
 }
 
 fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
-    let help_items = vec![
+    let mut help_items = vec![
         (
             "Basics",
             vec![
                 ("/help, /h", "Toggle this help overlay"),
+                ("Shift+Tab", "Browse session activity when visible"),
                 ("/clear, /cls", "Clear chat history"),
                 ("/exit, /quit, /q", "Exit Coven chat"),
                 ("/export", "Save conversation to ~/.coven/exports/"),
                 ("/browser, F2", "Open the terminal browser"),
-                (
-                    "/browser review, F3",
-                    "Inspect this session and its changes",
-                ),
+                ("/background, F4", "Choose artwork and motion"),
+                ("/browser review", "Inspect this session and its changes"),
                 ("/palette", "Toggle this command palette"),
             ],
         ),
@@ -1295,7 +1558,11 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
         (
             "Sessions",
             vec![
-                ("/sessions", "Open daemon session overlay"),
+                if app.native_chat {
+                    ("/sessions, F3", "Browse sessions, chats and profiles")
+                } else {
+                    ("/sessions", "Browse daemon sessions")
+                },
                 (
                     "/workspace, Ctrl+G",
                     "Inspect reply footnotes · Esc returns",
@@ -1329,6 +1596,22 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line<'_>> = Vec::new();
     lines.push(Line::from(""));
 
+    if app.home.enabled {
+        help_items.insert(
+            0,
+            (
+                "Coven Home",
+                vec![
+                    ("Alt+F / Alt+H", "Visual profile / harness"),
+                    ("Alt+M / Alt+D", "Change signal / dictate a draft"),
+                    ("Alt+A / Alt+P", "Stage project path / preview"),
+                    ("F6 / F7 / F8", "Rail / projects / settings"),
+                    ("Space / o", "Toggle project / show one"),
+                    ("Alt+N", "Start a new conversation with confirmation"),
+                ],
+            ),
+        );
+    }
     for (section, commands) in &help_items {
         lines.push(Line::from(Span::styled(
             format!("  {section}"),
@@ -1834,6 +2117,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn welcome_style_stays_inside_the_mark_on_odd_and_even_rows() {
+        use ratatui::{buffer::Buffer, style::Color};
+        for width in [23, 24] {
+            let area = Rect::new(2, 1, width, 1);
+            let mut buffer = Buffer::empty(area);
+            for cell in &mut buffer.content {
+                cell.set_char('·').set_fg(Color::DarkGray);
+            }
+            let before = buffer.clone();
+            welcome_line(
+                &mut buffer,
+                area,
+                1,
+                "▄██▄",
+                Style::default().fg(Color::Magenta).bold(),
+            );
+            let start = area.x + (width - 4) / 2;
+            for x in area.left()..area.right() {
+                if (start..start + 4).contains(&x) {
+                    assert_eq!(buffer[(x, 1)].fg, Color::Magenta);
+                } else {
+                    assert_eq!(buffer[(x, 1)], before[(x, 1)]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compact_codex_startup_preserves_reply_and_unrecognized_lines() {
         let pair = "time ERROR rmcp::transport::worker: AuthRequired(x)\ntime WARN codex_mcp_startup: MCP server unavailable reason=authentication required\n";
         let warning = "WARNING: This thread is configured to ask a human for approval. Codex immediately rejects approval requests it receives.\n- To review requests yourself, use the TUI.\n- To change the thread's saved reviewer, see help.\n- To disable approval prompts for this and future turns, see help.\n";
@@ -1942,6 +2253,72 @@ mod tests {
         app.responding_since =
             Some(std::time::Instant::now() - std::time::Duration::from_millis(elapsed_ms));
         app
+    }
+
+    #[test]
+    fn resize_repaints_chat_gallery_and_picker_like_a_fresh_frame() {
+        use super::super::scenes::Scene;
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = responding_app(0);
+        app.is_responding = false;
+        app.messages.clear();
+        app.browser.ambient.background.scene = Scene::Psyche;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        for screen in 0..3 {
+            app.preview_background = (screen == 1).then_some(Background {
+                scene: Scene::Grimoire,
+                motion: crate::tui::chat::ambient::Motion::Aurora,
+                ..Default::default()
+            });
+            app.browser.open = screen == 2;
+            for (width, height) in [
+                (80, 24),
+                (185, 62),
+                (32, 12),
+                (44, 14),
+                (12, 6),
+                (10, 5),
+                (80, 24),
+                (240, 86),
+                (41, 76),
+                (116, 9),
+                (86, 45),
+            ] {
+                term.backend_mut().resize(width, height);
+                term.draw(|f| render_ui(f, &mut app)).unwrap();
+                let mut fresh = Terminal::new(TestBackend::new(width, height)).unwrap();
+                fresh.draw(|f| render_ui(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                assert_eq!(
+                    buf,
+                    fresh.backend().buffer(),
+                    "screen {screen}, {width}x{height}"
+                );
+                if theme::mode() != theme::TerminalMode::NoColor {
+                    assert!(buf
+                        .content
+                        .iter()
+                        .all(|c| c.bg != ratatui::style::Color::Reset));
+                    if width >= 32 && height >= 12 {
+                        assert!(
+                            buf.content.iter().any(|c| c
+                                .symbol()
+                                .chars()
+                                .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))),
+                            "no art on screen {screen}, {width}x{height}"
+                        );
+                    }
+                }
+                let text = buffer_to_plain_text(buf);
+                if screen == 1 {
+                    assert!(text.contains("Grimoire"));
+                    assert!(text.contains("Aurora"), "{width}x{height}");
+                    assert!(text.contains("Esc"));
+                } else if screen == 2 && width >= 32 && height >= 12 {
+                    assert!(text.contains("OpenCoven projects"));
+                }
+            }
+        }
     }
 
     #[test]

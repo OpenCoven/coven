@@ -1,0 +1,128 @@
+//! Small terminal glyphs drawn at their final display size. A photograph
+//! sampled down to four or six pixels loses the face entirely.
+use crate::theme::home::{ICON, INK};
+use ratatui::{buffer::Buffer, layout::Rect};
+use unicode_width::UnicodeWidthStr;
+
+// Ears, face, collar and (where space permits) the body. Keep the middle
+// two lines readable on their own in a session row.
+const PORTRAITS: [[&str; 4]; 9] = [
+    ["⢀⣀  ⣀⡀", "⣷⠤⠤⣾", "•ᴗ•", "⠸⣆◇⣰⠇"],
+    ["⢀⡴⠒⠒⢦⡀", "⣴⠊⠑⣦", "╱∷∷╲", "⡜⢇⣀⡸⢣"],
+    ["⢀    ⡀", "⢣⣀⣀⡜", "◉⌄◉", "⠸⣄⠿⣠⠇"],
+    ["⢀⡤  ⢰⡀", "⠑⢧⣸⠇", "•ᴗ•", "⠰⣄♡⣠⠆"],
+    ["⣀    ⣀", "⢻⠦⠴⡟", "▪ᴥ▪", "⢀⠏◇⠹⡀"],
+    ["⡀    ⢀", "⠹⣄⣠⠏", "˙ᴗ˙", "⣀⡼✧⢧⣀"],
+    ["⢀⡴⠒⠒⢦⡀", "⢸⠉⠉⡇", "⠸•⠿⠦", "⢠⣾⡿⠃"],
+    ["⢀⡀  ⢀⡀", "⢻⠙⠋⡟", "˘ᴥ˘", "⢸⢢♢⡔⡇"],
+    ["⠐⠒⢦⡴⠒⠂", "⣤⢣⡜⣤", "◉✦◉", "⠘⠯⣀⣀⠽⠃"],
+];
+
+pub(super) fn avatar(buf: &mut Buffer, area: Rect, order: usize) {
+    if area.is_empty() || area.width < 2 {
+        return;
+    }
+    let Some(lines) = PORTRAITS.get(order) else {
+        mark(buf, area, '◇');
+        return;
+    };
+    if area.height == 1 || area.width < 4 {
+        mark(
+            buf,
+            area,
+            ['✧', '✳', '◉', '♡', '♢', '✦', '◒', '◇', '❖'][order],
+        );
+        return;
+    }
+    let height = area.height.min(4);
+    let top = area.y + (area.height - height) / 2;
+    let start = usize::from(height < 4);
+    for row in 0..height {
+        let part = start + usize::from(row);
+        let line = lines[part];
+        let width = line.width() as u16;
+        let left = area.x + area.width.saturating_sub(width) / 2;
+        for (offset, ch) in line.chars().take(area.width as usize).enumerate() {
+            if let Some(cell) = buf.cell_mut((left + offset as u16, top + row)) {
+                cell.set_char(ch)
+                    .set_fg(if part == 2 { INK } else { super::tone(order) });
+            }
+        }
+    }
+}
+
+pub(super) fn harness(buf: &mut Buffer, area: Rect, name: &str) {
+    let glyph = match name.to_ascii_lowercase().as_str() {
+        "claude" | "claude code" => '✳',
+        "codex" => '⬡',
+        "copilot" | "copilot-cli" | "github copilot cli" => '◈',
+        "agy" => '△',
+        _ => '›',
+    };
+    mark(buf, area, glyph);
+}
+
+fn mark(buf: &mut Buffer, area: Rect, glyph: char) {
+    if !area.is_empty() {
+        let x = area.left() + area.width / 2;
+        let y = area.top() + area.height / 2;
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_char(glyph).set_fg(ICON);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_order_art_at_each_scale() {
+        for side in [2, 4, 6, 8, 12, 16] {
+            let area = Rect::new(3, 4, side, side / 2);
+            let mut seen = Vec::new();
+            for order in 0..PORTRAITS.len() {
+                let mut buf = Buffer::empty(area);
+                avatar(&mut buf, area, order);
+                assert!(buf
+                    .content()
+                    .iter()
+                    .all(|c| c.symbol() != "▀" && c.symbol().width() == 1));
+                assert!(!seen.contains(&buf));
+                seen.push(buf);
+            }
+        }
+    }
+
+    #[test]
+    fn nonzero_origin_clips_instead_of_resizing() {
+        let area = Rect::new(0, 0, 8, 4);
+        let clip = Rect::new(5, 3, 6, 2);
+        let mut full = Buffer::empty(area);
+        let mut view = Buffer::empty(clip);
+        avatar(&mut full, area, 2);
+        avatar(&mut view, area, 2);
+        for pos in clip.positions() {
+            if area.contains(pos) {
+                assert_eq!(view[pos], full[pos]);
+            } else {
+                assert_eq!(view[pos].symbol(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_rectangles_and_unknown_names_do_not_claim_an_identity() {
+        let area = Rect::new(0, 0, 4, 2);
+        let mut buf = Buffer::empty(area);
+        avatar(&mut buf, Rect::default(), usize::MAX);
+        avatar(&mut buf, Rect::new(0, 0, 1, 1), 4);
+        assert_eq!(buf, Buffer::empty(area));
+        harness(&mut buf, area, "Claude Code");
+        let claude = buf.clone();
+        harness(&mut buf, area, "codex");
+        assert_ne!(buf, claude);
+        harness(&mut buf, area, "unknown");
+        assert_eq!(buf[(2, 1)].symbol(), "›");
+    }
+}

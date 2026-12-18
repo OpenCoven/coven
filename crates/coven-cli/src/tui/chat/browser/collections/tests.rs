@@ -1,0 +1,211 @@
+use super::*;
+use ratatui::{buffer::Buffer, style::Color};
+
+fn fixture(ids: &[&str]) -> Snapshot {
+    let mut data = Snapshot::default();
+    data.tabs[0] = ids
+        .iter()
+        .map(|&s| Record {
+            id: s.into(),
+            title: "hiya".into(),
+            status: "Running".into(),
+            byline: "Jev".into(),
+            mark: "J".into(),
+            subtitle: "Jev · Claude Code".into(),
+            quote: ("Session summary", "Running".into()),
+            link: Some((3, "jev".into())),
+            meta: vec![
+                ("Harness", "Claude Code".into()),
+                ("Familiar", "Jev".into()),
+                ("Session ID", s.into()),
+            ],
+            ..Default::default()
+        })
+        .collect();
+    data.tabs[3].push(Record {
+        id: "jev".into(),
+        title: "Jev".into(),
+        mark: "J".into(),
+        byline: "Familiar".into(),
+        status: "Active".into(),
+        subtitle: "Revision 42 · 2 sessions".into(),
+        quote: ("Recent work", "Review edge cases".into()),
+        meta: vec![
+            ("Root", "0123456789abcdef".repeat(5)),
+            ("Revision", "42".into()),
+            ("Last harness", "Claude Code".into()),
+            ("Latest work", "Review edge cases".into()),
+        ],
+        link: ids.first().map(|id| (0, id.to_string())),
+        ..Default::default()
+    });
+    data
+}
+
+fn draw(v: &mut Collections, w: u16, h: u16) -> Buffer {
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    let mut targets = Targets::default();
+    catalog::render(v, 0.73, area, &mut buf, &mut targets);
+    v.targets = targets;
+    buf
+}
+
+#[test]
+fn refresh_follows_ids_across_reorder_and_forgets_stale_rows() {
+    let mut v = Collections::default();
+    v.install(Some(fixture(&["a", "b"])));
+    v.key(Down);
+    v.key(Char('/'));
+    v.paste("HiYa\r\n\u{202e} Jev");
+    v.key(Enter);
+    v.key(Down);
+    assert_eq!(v.current().unwrap().id, "b");
+    v.key(Right);
+    assert_eq!(v.current().unwrap().id, "jev");
+    v.key(Left);
+    assert_eq!(v.cursor().query, "HiYa Jev");
+    draw(&mut v, 132, 42);
+    v.begin();
+    assert!(v.current().is_none() && v.targets.hits.is_empty());
+    v.key(Enter);
+    assert!(v.review.is_none());
+    v.install(Some(fixture(&["b", "a"])));
+    v.key(Enter);
+    assert_eq!(v.review.take().as_deref(), Some("b"));
+    v.begin();
+    v.install(None);
+    assert!(v.current().is_none() && !v.has_back());
+    assert!(v.data.errors.iter().all(Option::is_some));
+}
+
+#[test]
+fn metadata_is_one_inset_with_full_values_in_focus() {
+    let mut v = Collections::default();
+    v.install(Some(fixture(&["a"])));
+    v.key(Char('4'));
+    let buf = draw(&mut v, 132, 42);
+    let mut rows = Vec::new();
+    for label in ["Root", "Revision", "Last harness", "Latest work"] {
+        let (y, line) = buf
+            .content
+            .chunks(132)
+            .enumerate()
+            .find(|(_, row)| {
+                let text: String = row[60..].iter().map(|c| c.symbol()).collect();
+                text.contains(label) && text.contains('│') && !text.contains("Active")
+            })
+            .unwrap();
+        let x = line
+            .windows(label.len())
+            .position(|s| s.iter().map(|c| c.symbol()).collect::<String>() == label)
+            .unwrap();
+        assert_eq!(line[x].bg, paint::METADATA);
+        assert_eq!(line[x + 14].bg, line[x].bg);
+        assert_eq!(line[x - 3].symbol(), "│");
+        rows.push((x, y));
+    }
+    for pair in rows.windows(2) {
+        assert_eq!((pair[0].0, pair[0].1 + 2), pair[1]);
+    }
+    let (x, y) = rows[0];
+    assert_eq!(buf[((x - 3) as u16, (y - 1) as u16)].symbol(), "╭");
+    assert_eq!(buf[((x - 3) as u16, (rows[3].1 + 1) as u16)].symbol(), "╰");
+    v.key(F(8));
+    let focus = draw(&mut v, 132, 42);
+    let text: String = focus.content.iter().map(|c| c.symbol()).collect();
+    assert_eq!(text.matches("abcdef").count(), 5);
+}
+
+#[test]
+fn compact_layouts_and_pointer_targets_stay_inside_the_terminal() {
+    let mut v = Collections::default();
+    v.install(Some(fixture(&["a", "b"])));
+    for (w, h) in [
+        (32, 12),
+        (39, 18),
+        (48, 24),
+        (80, 36),
+        (92, 26),
+        (132, 42),
+        (205, 73),
+    ] {
+        for key in [
+            Char('1'),
+            Char('2'),
+            Char('3'),
+            Char('5'),
+            Char('6'),
+            Char('4'),
+            Enter,
+            Esc,
+            F(8),
+            F(8),
+            Char('.'),
+            Esc,
+            F(1),
+            Esc,
+        ] {
+            v.key(key);
+            let mut b = draw(&mut v, w, h);
+            assert!(v
+                .targets
+                .hits
+                .iter()
+                .all(|(r, _)| r.right() <= w && r.bottom() <= h));
+            paint::adapt(
+                &mut b,
+                theme::TerminalMode::NoColor,
+                theme::Appearance::Light,
+            );
+            assert!(b
+                .content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+        }
+    }
+    let (r, _) = v
+        .targets
+        .hits
+        .iter()
+        .find(|(_, act)| matches!(act, Action::View(2)))
+        .unwrap();
+    v.mouse(MouseEvent {
+        column: r.x,
+        row: r.y,
+        kind: MouseEventKind::Down(MouseButton::Left),
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert_eq!(v.page.tab, 2);
+    v.key(F(4));
+    assert!(!v.animating());
+    v.key(F(4));
+    assert!(v.animating());
+    v.key(F(2));
+    assert!(v.close);
+}
+
+#[test]
+fn large_sessions_use_both_edges_and_only_art_above_the_tabs() {
+    let mut v = Collections::default();
+    v.install(Some(fixture(&["a"])));
+    let buf = draw(&mut v, 205, 73);
+    let banner: String = buf
+        .content
+        .iter()
+        .take(205 * 5)
+        .map(|c| c.symbol())
+        .collect();
+    assert!(banner
+        .chars()
+        .all(|c| matches!(c, ' ' | '\u{2800}'..='\u{28ff}')));
+    assert!(!banner.trim().is_empty());
+    for x in [0, 204] {
+        assert_eq!(buf[(x, 6)].symbol(), "─");
+        assert_ne!(buf[(x, 72)].symbol(), " ");
+    }
+    assert_eq!(v.targets.detail.unwrap().right(), 205);
+    v.key(F(8));
+    draw(&mut v, 205, 73);
+    assert_eq!(v.targets.detail.unwrap().width, 205);
+}

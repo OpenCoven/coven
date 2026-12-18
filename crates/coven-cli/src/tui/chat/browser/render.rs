@@ -3,6 +3,7 @@ mod components;
 mod document;
 mod palette;
 mod project;
+pub(super) use project::short;
 mod review;
 mod shelf;
 mod source;
@@ -12,6 +13,7 @@ use crate::theme::{
     PRIMARY_STRONG as ACCENT, SCROLL_TRACK, SUCCESS, SURFACE, SURFACE_STRONG, TEXT,
     TEXT_DIM as DIM,
 };
+use crate::tui::chat::ambient::Surface;
 pub(super) use components::ComponentLayout;
 pub(super) use document::DocumentLayout;
 use ratatui::{
@@ -81,13 +83,63 @@ impl Browser {
         }
     }
 
+    fn input_field(&self, f: &mut Frame, area: Rect, prefix: &str) {
+        let mut tail = self.input.as_str();
+        let mut width = prefix.width() + tail.width();
+        while !tail.is_empty() && width >= area.width as usize {
+            let ch = tail.chars().next().unwrap();
+            tail = &tail[ch.len_utf8()..];
+            width = prefix.width() + tail.width();
+        }
+        line(
+            f,
+            area,
+            format!("{prefix}{tail}"),
+            if self.mode == Some(Mode::Project) {
+                ink(TEXT).bg(Surface::Card.color())
+            } else {
+                strong().bg(color(SCROLL_TRACK))
+            },
+        );
+        f.set_cursor_position((area.x + width.min(area.width as usize - 1) as u16, area.y));
+    }
+
     pub(in crate::tui::chat) fn render(&mut self, f: &mut Frame, active: bool, can_ask: bool) {
         self.hits.clear();
         self.detail_area = None;
+        if self.reading_repo() {
+            if let Some(reader) = self.repo_reader.as_mut() {
+                reader.render(f);
+                return;
+            }
+        }
         let area = f.area();
+        let picker = self.tab() == Tab::GitHub
+            && self.project_view.library_index.is_none()
+            && self.github.current().is_none()
+            && !self.github.reader().busy()
+            && !self.github.failed();
+        if picker
+            && area.width >= 12
+            && area.height >= 6
+            && self.palette.is_none()
+            && self.review.is_none()
+            && self.checkout.source.is_none()
+            && matches!(self.mode, None | Some(Mode::Project))
+        {
+            self.picker(f, area, active);
+            return;
+        }
         fill(f, area, SURFACE);
         if area.width < 32 || area.height < 12 {
             line(f, area, "Need 32×12 · Esc chat", strong());
+            return;
+        }
+        if self.in_collections() {
+            let phase = self
+                .ambient
+                .collection_wave(self.collections.animating() && area.height >= 19);
+            self.collections.render(f, phase);
             return;
         }
         if self.checkout.source.is_some() {
@@ -112,8 +164,11 @@ impl Browser {
             Constraint::Length(1),
         ])
         .areas(area);
-        fill(f, top, SURFACE_STRONG);
-        fill(f, actions, SURFACE_STRONG);
+        let base = color(SURFACE);
+        let bar = color(SURFACE_STRONG);
+        f.buffer_mut().set_style(top, Style::default().bg(bar));
+        f.buffer_mut().set_style(actions, Style::default().bg(bar));
+        f.buffer_mut().set_style(status, Style::default().bg(base));
         let title = match tab {
             Tab::Overview if !self.state.pos.sample => "Session review",
             Tab::Page if self.shelf.cursor.is_some() => "Saved pages",
@@ -135,6 +190,7 @@ impl Browser {
             Rect::new(back.right(), top.y, top.width - 17, 1),
         );
         let provenance = match tab {
+            Tab::GitHub if self.github.url().is_none() => "Public GitHub · read only",
             Tab::GitHub => "Public repository · read only",
             _ if self.following() && self.panel.error.is_some() => "Reconnecting · R Retry",
             _ if self.following() => "● Following this session",
@@ -180,7 +236,7 @@ impl Browser {
                 }
                 _ => format!(" {provenance}{saved}"),
             },
-            ink(DIM).bg(color(SURFACE)),
+            ink(DIM).bg(base),
         );
         let body = body.inner(Margin::new(
             if wide { 3 } else { 1 },
@@ -195,28 +251,19 @@ impl Browser {
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
             self.document(f, body);
         } else if tab == Tab::Help {
-            self.text(f,body,"Quick guide\n\nF2    Return to the conversation\nF3    Review the current session\n.     Choose a page\n\n↑ ↓   Select a row\nEnter Open the selection\n←     Go back\nEsc   Close\n\nIn a session\nA     Inspect the result\nS     Read the source\nF     Draft a follow-up\nT     Create a checklist\n\nOn GitHub\nO     Open a repository\n/     Filter files\nX     Create a page from a selection");
+            self.text(f,body,"Quick guide\n\nF2    Return to the conversation\nF3    Browse sessions\n.     Choose a page\n\n↑ ↓   Select a row\nEnter Open the selection\n←     Go back\nEsc   Close\n\nIn a session\nA     Inspect the result\nS     Read the source\nF     Draft a follow-up\nT     Create a checklist\n\nOn GitHub\nEnter Open the reader\n/     Search repositories\n?     Reader keys\nV     HTML explorer");
         } else {
             self.content(f, body)
         }
         if let Some(mode) = self.mode {
-            let prefix = format!(" {} › ", mode.label());
-            let mut tail = self.input.as_str();
-            while !tail.is_empty() && prefix.width() + tail.width() >= actions.width as usize {
-                tail = &tail[tail.chars().next().unwrap().len_utf8()..];
-            }
-            line(f, actions, format!("{prefix}{tail}"), strong());
-            f.set_cursor_position((
-                actions.x + (prefix.width() + tail.width()).min(actions.width as usize - 1) as u16,
-                actions.y,
-            ));
+            self.input_field(f, actions, &format!(" {} › ", mode.label()));
         } else if self.busy() {
-            let task = if self.job.is_some() {
-                "Generating locally"
-            } else if self.checkout.pending.is_some() {
+            let task = if self.checkout.pending.is_some() {
                 "Reading local source"
             } else if self.panel.busy() {
                 "Reading session"
+            } else if self.project_view.search.is_some() {
+                "Searching GitHub"
             } else if tab == Tab::GitHub {
                 "Reading GitHub"
             } else {
@@ -232,14 +279,15 @@ impl Browser {
             "Enter Confirm   Esc Cancel"
         } else if self.focus_detail {
             "↑↓ Scroll   Esc Collapse"
-        } else if tab == Tab::GitHub && self.anchor.is_some() {
-            "Move to the last line and press X to review."
+        } else if tab == Tab::GitHub
+            && !self.project_view.results.is_empty()
+            && self.project_view.library_index.is_none()
+        {
+            "↑↓ Choose   Esc Back"
         } else if active {
             "Reply in progress · F2 Chat"
         } else if tab == Tab::GitHub && self.github.current().is_some() {
-            "← Files   Backspace Parent"
-        } else if tab == Tab::Sessions && self.sessions.is_empty() {
-            "No sessions yet. Send a message in chat."
+            "← Files   Backspace Parent   G Reader"
         } else if self.live_tab() && tab != Tab::Overview {
             "← Back"
         } else {
@@ -287,18 +335,13 @@ impl Browser {
             }
             Tab::GitHub if self.github.failed() => &[('t', "T Retry"), ('w', "W Browser")],
             Tab::GitHub if self.github.current().is_none() => {
-                &[('o', "O Open repo"), ('b', "B Saved")]
+                &[('\n', "Enter Open"), ('/', "/ Search"), ('b', "B Saved")]
             }
-            Tab::GitHub if self.github.directory() => &[
-                ('\n', "Enter Open"),
-                ('/', "/ Filter"),
-                ('x', "X Create page"),
-            ],
-            Tab::GitHub => &[('f', "F Find"), ('x', "X Create page"), ('w', "W Browser")],
-            Tab::Sessions if self.sessions.is_empty() => &[('r', "R Refresh")],
+            Tab::GitHub if self.github.directory() => &[('\n', "Enter Open"), ('/', "/ Filter")],
+            Tab::GitHub => &[('f', "F Find"), ('w', "W Browser")],
             Tab::Sessions => &[('\n', "Enter Review"), ('r', "R Refresh")],
-            Tab::Page if self.shelf.cursor.is_some() => &[('\n', "Enter Open"), ('g', "G New")],
-            Tab::Page if self.state.generated.is_none() => &[('g', "G Generate"), ('l', "L Saved")],
+            Tab::Page if self.shelf.cursor.is_some() => &[('\n', "Enter Open")],
+            Tab::Page if self.state.generated.is_none() => &[('l', "L Saved")],
             Tab::Page
                 if self
                     .state
@@ -308,10 +351,8 @@ impl Browser {
             {
                 &[('a', "A Inspect"), ('s', "S Review"), ('p', "P Save")]
             }
-            Tab::Page if self.source().is_some() => {
-                &[('s', "S Source"), ('p', "P Save"), ('e', "E Revise")]
-            }
-            Tab::Page => &[('p', "P Save"), ('l', "L Saved"), ('g', "G New")],
+            Tab::Page if self.source().is_some() => &[('s', "S Source"), ('p', "P Save")],
+            Tab::Page => &[('p', "P Save"), ('l', "L Saved")],
             Tab::Docs if self.reader.items().is_empty() => {
                 &[('d', "D Coven docs"), ('o', "O Open")]
             }
@@ -343,15 +384,12 @@ impl Browser {
         }
     }
     fn session_content(&mut self, f: &mut Frame, area: Rect) {
-        let area = area.inner(Margin::new(area.width.saturating_sub(174) / 2, 0));
         let Some(data) = self.panel.data.as_ref() else {
             line(f, row(area, 0), self.tab().name(), strong());
             let msg = if self.panel.busy() {
                 "Reading session records…"
             } else {
-                self.panel
-                    .error
-                    .unwrap_or("7 Sessions · F3 current · R retry")
+                self.panel.error.unwrap_or("F3 Sessions · R retry")
             };
             line(f, row(area, 2), msg, ink(DIM));
             return;
@@ -392,9 +430,9 @@ impl Browser {
                 .state
                 .generated
                 .as_ref()
-                .map_or_else(|| "Create a page".into(), |d| d.page.title.clone()),
+                .map_or_else(|| "Saved pages".into(), |d| d.page.title.clone()),
             Tab::Docs => "Document reader".into(),
-            Tab::Sessions => format!("Daemon sessions · {} shown", self.sessions.len()),
+            Tab::Sessions => "Sessions".into(),
             Tab::GitHub | Tab::Help => return,
         };
         line(
@@ -520,7 +558,7 @@ impl Browser {
         let rest = Rect::new(body.x, body.y + offset, body.width, body.height - offset);
         if ids.is_empty() {
             let info = match tab {
-                Tab::Page => "L opens project pages. I imports a completed reply. G generates locally.\n\nTry: Build a packing checklist for a weekend in Kyoto.\n\nThe optional local model can combine notes, checkboxes and percentage bars. E revises the result.",
+                Tab::Page => "Press L to open saved pages.",
                 Tab::Sessions => "No session records. R refreshes the snapshot.\nEsc returns to chat.",
                 Tab::Docs => "D opens https://docs.opencoven.ai/docs\nEnter opens https://ratatui.rs/\nO opens an approved public document, e.g. https://docs.rs/ratatui/\n\nText and links only. Documents stay out of prompts.",
                 _ => "No matching checks. Press A to show all."
@@ -528,7 +566,7 @@ impl Browser {
             self.text(f, rest, info);
             return;
         }
-        if matches!(tab, Tab::Page | Tab::Sessions) {
+        if tab == Tab::Page {
             self.components(f, rest, &subtitle);
             return;
         }

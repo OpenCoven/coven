@@ -8,6 +8,10 @@ source_adjacent_reason: "Describes the in-tree interaction model, its opt-in bui
 
 Use `coven tui --native` with a running local daemon. The header shows the agent, connection or reply state, and project. Type a message and press Enter. With an empty composer, Tab opens the agent picker when multiple agents are available. F2 opens GitHub and F3 opens the current session or the session list. You can also click these actions. The picker prioritizes agents that support conversational follow-ups.
 
+Chat, session review and GitHub use the full terminal width. A single line above the composer summarizes recent commands, tests, edits or blocked actions. Click the summary to inspect the highlighted record. Click the activity shortcut or press Shift+Tab to browse, then use the arrows and press Enter to inspect a record. Esc returns focus to the draft. Narrow panes show one record at a time. Reports remain unverified even when a command appears successful. A local work approval records your decision separately. Inspecting activity never runs a command or sends the draft.
+
+Press F4 or type `/background` in chat to preview the 12 built-in backgrounds. Use the arrow keys or scroll wheel to browse, Enter to save to this profile, or Esc to cancel. Tiara is the default. The chosen scene appears on the welcome screen and above the GitHub picker when space permits. The drifting light is generated locally and carries no session data. Motion pauses while you type, search or read content, and when a terminal reports focus loss. Set `COVEN_REDUCE_MOTION=1` to freeze the scene or `NO_COLOR=1` for plain output.
+
 Native chat selects Claude Code when available. Its process stays connected between turns until you close the chat or end the session. The client requests `streamText` on Claude and Antigravity stream launches. Compatible daemons record incremental text alongside ordinary output. The composer shows up to 64 KiB of provisional text and replaces it with the completed message. Older daemons may deliver whole text blocks. Codex and Copilot CLI launch another process to resume each thread. Check the selected agent before sending.
 
 To use [Google Antigravity](../harnesses/antigravity-cli.md), sign in through the official `agy` CLI and run `coven adapter install agy` in the same Coven profile as the daemon. Open chat, press Tab and select Antigravity, or type `/agent agy`. Messages use one live process until you stop it, start a new chat or quit. F3 can draft a follow-up only while that exact process is still connected here. After exit, you can review the record and begin a fresh conversation.
@@ -83,7 +87,9 @@ On macOS, review a completed session with a reported file edit in a 118 × 32 te
 
 ### GitHub projects
 
-Tab 0 opens the GitHub project picker. It makes no network request until you choose a project. Press O and enter `Organization/Repo`, paste a canonical GitHub tree or blob URL, or select a suggestion. In native chat use `/browser OpenCoven/coven`. You can also open a project or file from the command line.
+F2 opens the GitHub picker. Inside a Git checkout, including a nested folder or linked worktree, the picker shows only the repository named by the local GitHub origin. Otherwise it offers OpenCoven/coven, OpenCoven/coven-code and OpenCoven/coven-docs. Opening the picker makes no network request. A sandboxed preview launcher can pass its original absolute folder in `COVEN_TUI_GITHUB_DIR` for repository discovery only. Chat and source access still use the actual working directory.
+
+Press / or O to search by name or open `owner/repo` directly. You can also paste a GitHub repository, tree or blob URL. Only Enter submits typed or pasted text. A name search requests up to ten public matches from GitHub’s repository search API without credentials. Press Esc to cancel or return from results. Use the arrows and Enter or click a row to open a repository. In native chat use `/browser OpenCoven/coven`. You can also open a project or file from the command line.
 
 ```sh
 coven tui --browser OpenCoven/coven
@@ -96,19 +102,15 @@ T refreshes the page or retries an unsuccessful request. Esc discards a pending 
 
 P toggles a bookmark for the current page and position. B shows bookmarks and recent projects. Enter resumes a location, Delete removes it, and Esc returns. The local profile keeps up to 20 bookmarks, 12 recent repositories and 40 reading positions in `github-reading.json`. This file stores URLs and row numbers. No page bodies or generated answers are saved there. Positions can shift when the branch changes. To forget all saved locations, close the UI and remove that file from your Coven home.
 
-### From source to an interactive page
+### Saved GitHub excerpts
 
-Browse without a model, or configure the optional local model described below. On a directory, X previews a sample of the directory listing and README. In a file, X previews up to 40 rows starting at the cursor. For an exact range, press A at one end, move to the other and press X. The excerpt is limited to 4 KiB. Inspect it with the arrows. Press C to create a local reading plan without any inference. For model assistance, choose 1 for an overview, 2 for an onboarding checklist or 3 for an explanation. Only Y submits this excerpt and the chosen instruction to the local model. Esc closes the review without sending. Cancelling after submission discards the response but cannot retract input already sent.
-
-The page on tab 5 is an unverified draft. Space toggles tasks locally. X shows the original excerpt, and S returns to the source position. A live URL may change after the snapshot. E sends the previous draft with the revision request. No command inside an excerpt or model response is executed. Neither browsing nor generation grants permission to change a repository.
+The page creator and local revision commands are unavailable. In a previously saved page, X shows its original excerpt and S returns to the source position. A live URL may have changed since the snapshot.
 
 ### Other pages
 
 On tab 6 press D for the Coven manual or O for an approved URL. The reader groups headings, paragraphs, code and links. Wide terminals also show an outline. Use N for the next heading, L for the next link, Enter to follow it and brackets for document history. Press F to find text, P to pin the current block and B to browse pins. The same source restrictions and size limits apply as in the inspector.
 
 Ask for a Markdown list in chat, then use `/browser reply` or press I in the browser. Tab 5 accepts up to 32 list items. A line like `- [ ] Pack boots` creates a checkbox and `- 40% Food` creates a bar. Imported checkboxes start unchecked. Space toggles the selected task and U undoes a change. Imported pages are unverified local notes. They cannot run commands or authorize actions.
-
-With the optional local model configured below, G sends a one-line instruction for a new page and E sends the revision instruction and previous locally generated page. These explicit page requests are separate from `/ai`. G and E never automatically attach a chat list, reader content or daemon record. A revised page can contain text derived from an excerpt you previously submitted. The reply can contain up to 12 rows. Revising keeps checks and focus on unambiguous rows whose kind, label and content are unchanged. Esc discards a pending result. Revise an imported page through chat and import it again.
 
 ### Keep or forget a page
 

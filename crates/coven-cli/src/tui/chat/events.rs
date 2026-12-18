@@ -3,10 +3,11 @@
 
 use super::workspace::ChatWorkspace;
 use std::io::Stdout;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::SynchronizedUpdate;
 use ratatui::{backend::CrosstermBackend, Terminal};
 
 #[cfg(test)]
@@ -35,6 +36,18 @@ fn read_terminal_event(wait: TerminalWait) -> Result<Option<Event>> {
     }
 }
 
+// Only collapse adjacent resize notifications. Keep the first subsequent
+// event for dispatch after the hit targets have been laid out again.
+fn coalesce_resize(mut read: impl FnMut() -> Result<Option<Event>>) -> Result<Option<Event>> {
+    for _ in 0..64 {
+        match read()? {
+            Some(Event::Resize(..)) => {}
+            next => return Ok(next),
+        }
+    }
+    Ok(None)
+}
+
 fn terminal_event_requests_redraw(input_event: &Event) -> bool {
     use crossterm::event::{MouseButton, MouseEventKind};
     match input_event {
@@ -53,18 +66,132 @@ pub(super) fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     app: &mut App,
 ) -> Result<()> {
+    use super::render::home;
+    let reduced = std::env::var_os("COVEN_REDUCE_MOTION").is_some()
+        || std::env::var_os("COVEN_REDUCED_MOTION").is_some();
+    let mut display = super::browser::MediaDisplay::default();
+    let mut selection = super::selection::Selection::default();
+    let mut focused = true;
     let mut needs_redraw = true;
+    let mut resized = false;
+    let mut queued = None;
     loop {
+        app.home.suspend(reduced || !focused);
+        needs_redraw |= selection.poll(&app.copy_map);
         if needs_redraw {
-            terminal.draw(|f| render_ui(f, app))?;
+            app.browser
+                .ambient
+                .begin(reduced || !focused || app.is_responding);
+            // Keep the clear and repaint together on terminals supporting
+            // synchronized updates. Always query the real size: resize events
+            // can be stale, or a shrink and grow can end at the old size.
+            std::io::stdout().sync_update(|out| -> std::io::Result<()> {
+                if resized {
+                    terminal.resize(terminal.size()?.into())?;
+                }
+                terminal.draw(|f| {
+                    render_ui(f, app);
+                    selection.paint(f, app.rail.area);
+                    app.home.graphics.reserve(f.buffer_mut(), resized);
+                })?;
+                app.home.graphics.sync(&mut *out)?;
+                app.browser.paint_media(&mut display, out, resized)?;
+                Ok(())
+            })??;
+            resized = false;
             needs_redraw = false;
         }
 
-        if let Some(input_event) = read_terminal_event(next_terminal_wait(app.tick_timeout()))? {
+        let tick = app.tick_timeout().into_iter().chain(home::delay(app)).min();
+        let wait = app.browser.ambient.wait(Instant::now(), tick);
+        let next = match queued.take() {
+            Some(event) => Some(event),
+            None => read_terminal_event(next_terminal_wait(selection.wait(wait)))?,
+        };
+        if let Some(mut input_event) = next {
             if terminal_event_requests_redraw(&input_event) {
                 needs_redraw = true;
             }
+            if selection.handle(&input_event, &app.copy_map)? {
+                needs_redraw = true;
+                continue;
+            }
+            if home::route(app, &mut input_event) {
+                needs_redraw = true;
+                app.tick();
+                home::advance(app);
+                continue;
+            }
             match input_event {
+                Event::Resize(..) => {
+                    resized = true;
+                    queued = coalesce_resize(|| {
+                        read_terminal_event(TerminalWait::Timed(Duration::ZERO))
+                    })?;
+                }
+                Event::FocusGained => {
+                    if !focused {
+                        app.refresh_rail();
+                    }
+                    focused = true;
+                }
+                Event::FocusLost => {
+                    focused = false;
+                    app.browser.pause_media();
+                }
+                event if app.preview_background.is_some() => {
+                    use crossterm::event::MouseEventKind;
+                    let key = match event {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && key.code == KeyCode::Char('d')
+                            {
+                                return Ok(());
+                            }
+                            key.code
+                        }
+                        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollUp => {
+                            KeyCode::Left
+                        }
+                        Event::Mouse(mouse) if mouse.kind == MouseEventKind::ScrollDown => {
+                            KeyCode::Right
+                        }
+                        _ => continue,
+                    };
+                    if let Some(preview) = app.preview_background.as_mut() {
+                        match key {
+                            KeyCode::Left | KeyCode::Right => {
+                                preview.scene = preview.scene.step(key == KeyCode::Right);
+                                preview.hide_art = false;
+                                app.scene_save_failed = false;
+                            }
+                            KeyCode::Up | KeyCode::Down => {
+                                preview.motion = preview.motion.step(key == KeyCode::Down);
+                                app.scene_save_failed = false;
+                            }
+                            KeyCode::Char('n' | 'N') => {
+                                preview.hide_art = !preview.hide_art;
+                                app.scene_save_failed = false;
+                            }
+                            KeyCode::Char('c' | 'C') => {
+                                preview.palette = preview.palette.toggle();
+                                app.scene_save_failed = false;
+                            }
+                            KeyCode::Enter => app.save_background(),
+                            KeyCode::Esc | KeyCode::F(4) => app.preview_background = None,
+                            _ => {}
+                        }
+                    }
+                }
+                // One route for the keyboard and clickable F3 controls, including
+                // while streaming, reading history, or inspecting a run.
+                Event::Key(key)
+                    if key.kind == KeyEventKind::Press
+                        && key.code == KeyCode::F(3)
+                        && key.modifiers.is_empty() =>
+                {
+                    app.open_collection(0);
+                }
                 Event::Key(key)
                     if app.browser.open
                         && key.kind == KeyEventKind::Press
@@ -83,7 +210,6 @@ pub(super) fn run_event_loop(
                     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
                     match key.code {
-                        KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if ctrl => app.workspace.toggle(),
                         KeyCode::Char('c') if ctrl => {
                             app.interrupt_active_session();
@@ -98,6 +224,16 @@ pub(super) fn run_event_loop(
                         continue;
                     }
 
+                    if app.rail.history.is_some() {
+                        if key.modifiers.contains(KeyModifiers::CONTROL) {
+                            if key.code == KeyCode::Char('d') {
+                                return Ok(());
+                            }
+                        } else {
+                            app.rail_key(key.code);
+                        }
+                        continue;
+                    }
                     if app.show_session_overlay {
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('q') => {
@@ -129,9 +265,19 @@ pub(super) fn run_event_loop(
                         continue;
                     }
 
+                    if app.key_guide {
+                        match key.code {
+                            KeyCode::F(1) | KeyCode::Esc => app.key_guide = false,
+                            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                super::render::guide_key(app, c);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if app.show_help {
                         match key.code {
-                            KeyCode::Esc | KeyCode::Char('q') => {
+                            KeyCode::F(1) | KeyCode::Esc | KeyCode::Char('q') => {
                                 app.show_help = false;
                                 app.help_scroll = 0;
                             }
@@ -155,22 +301,46 @@ pub(super) fn run_event_loop(
                         continue;
                     }
 
+                    if key.modifiers.is_empty()
+                        && !app.slash_popup_is_open()
+                        && app.rail_key(key.code)
+                    {
+                        continue;
+                    }
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && app.browser.activity_key(key.code)
+                    {
+                        continue;
+                    }
                     match key.code {
+                        KeyCode::F(1) if app.native_chat => app.key_guide = true,
+                        KeyCode::F(9) if app.native_chat => app.focus_chat = !app.focus_chat,
+                        KeyCode::F(4) => app.open_gallery(),
                         KeyCode::F(2) => app.browser.browse_projects(),
-                        KeyCode::F(3) => app.review_session(),
                         KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             app.workspace.toggle()
                         }
-                        KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                        KeyCode::Char('j')
+                            if app.native_chat && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                        {
+                            app.insert_newline()
+                        }
+                        KeyCode::Enter
+                            if key.modifiers.contains(KeyModifiers::SHIFT)
+                                || (app.native_chat
+                                    && key.modifiers.contains(KeyModifiers::ALT)) =>
+                        {
                             app.insert_newline();
                         }
                         // Tab completes the highlighted slash-command suggestion
-                        // when the popup is open, or otherwise inserts a literal
-                        // tab so multi-line composer pastes still survive.
+                        // when open. The native harness picker retains drafts.
+                        // Pasted tabs always go through the paste path.
                         KeyCode::Tab => {
                             if app.slash_popup_is_open() {
                                 app.apply_slash_suggestion();
-                            } else if app.input.is_empty() {
+                            } else if app.input.is_empty()
+                                || (app.native_chat && app.can_pick_agent())
+                            {
                                 app.pick_agent();
                             } else {
                                 app.insert_char('\t');
@@ -257,11 +427,19 @@ pub(super) fn run_event_loop(
                             app.history_next();
                         }
                         KeyCode::PageUp => {
-                            let page = terminal.size()?.height.saturating_sub(6) as usize;
+                            let page = if app.native_chat {
+                                app.chat_page
+                            } else {
+                                terminal.size()?.height.saturating_sub(6) as usize
+                            };
                             app.scroll_offset = app.scroll_offset.saturating_sub(page);
                         }
                         KeyCode::PageDown => {
-                            let page = terminal.size()?.height.saturating_sub(6) as usize;
+                            let page = if app.native_chat {
+                                app.chat_page
+                            } else {
+                                terminal.size()?.height.saturating_sub(6) as usize
+                            };
                             app.scroll_offset = app.scroll_offset.saturating_add(page);
                             // Will be clamped during render
                         }
@@ -296,11 +474,22 @@ pub(super) fn run_event_loop(
                         _ => {}
                     }
                 }
+                Event::Mouse(_) | Event::Paste(_)
+                    if app.native_chat && (app.show_help || app.show_session_overlay) => {}
+                Event::Paste(_)
+                    if app.key_guide
+                        || (app.native_chat && app.input_mode == InputMode::AgentSelect) => {}
                 Event::Mouse(mouse) => {
                     use super::render::ChatAction;
                     use crossterm::event::{MouseButton, MouseEventKind};
                     match mouse.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
+                            if app.rail.focused
+                                && !app.rail.area.contains((mouse.column, mouse.row).into())
+                            {
+                                app.rail.focused = false;
+                                continue;
+                            }
                             let Some(&(_, action)) = app
                                 .chat_hits
                                 .iter()
@@ -309,35 +498,86 @@ pub(super) fn run_event_loop(
                                 continue;
                             };
                             match action {
+                                // Route pointer shortcuts through the same state checks as
+                                // keyboard input, including confirmation and draft handling.
+                                ChatAction::Key(code) => queued = Some(Event::Key(code.into())),
+                                ChatAction::Complete(i) => {
+                                    app.slash_suggestion_index = i;
+                                    app.apply_slash_suggestion();
+                                }
+                                ChatAction::Guide(c) => super::render::guide_key(app, c),
                                 ChatAction::Agents => app.pick_agent(),
                                 ChatAction::Choose(i) => app.switch_agent_by_index(i),
+                                ChatAction::Background => app.open_gallery(),
                                 ChatAction::Browse => app.browser.browse_projects(),
-                                ChatAction::Review => app.review_session(),
+                                ChatAction::Chat(index) => app.open_rail_row(index),
+                                ChatAction::HideRail => {
+                                    app.rail.collapsed = true;
+                                    app.rail.focused = false;
+                                }
+                                ChatAction::Activity => {
+                                    app.browser.activity_key(KeyCode::BackTab);
+                                }
+                                ChatAction::Inspect(index) => app.browser.inspect_activity(index),
                                 ChatAction::Stop => {
                                     app.interrupt_active_session();
                                 }
                             }
                         }
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                            if app.key_guide
+                                || app.input_mode == InputMode::AgentSelect
+                                || app.slash_popup_is_open() =>
+                        {
+                            if !app.key_guide {
+                                let code = if mouse.kind == MouseEventKind::ScrollUp {
+                                    KeyCode::Up
+                                } else {
+                                    KeyCode::Down
+                                };
+                                queued = Some(Event::Key(code.into()));
+                            }
+                        }
+                        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                            if app.rail.area.contains((mouse.column, mouse.row).into()) =>
+                        {
+                            app.rail.step(if mouse.kind == MouseEventKind::ScrollUp {
+                                -2
+                            } else {
+                                2
+                            });
+                        }
                         MouseEventKind::ScrollUp => {
-                            app.scroll_offset = app.scroll_offset.saturating_sub(3);
+                            if let Some(view) = &mut app.rail.history {
+                                view.scroll(-3)
+                            } else {
+                                app.scroll_offset = app.scroll_offset.saturating_sub(3);
+                            }
                         }
                         MouseEventKind::ScrollDown => {
-                            app.scroll_offset = app.scroll_offset.saturating_add(3);
+                            if let Some(view) = &mut app.rail.history {
+                                view.scroll(3)
+                            } else {
+                                app.scroll_offset = app.scroll_offset.saturating_add(3);
+                            }
                         }
                         _ => {}
                     }
                 }
-                Event::Resize(..) => {
-                    // Terminal will redraw on next loop
-                }
                 Event::Paste(value) if app.workspace.open => app.workspace.paste(&value),
+                Event::Paste(_) if app.rail.history.is_some() => {}
                 Event::Paste(value) => {
+                    app.rail.focused = false;
+                    app.browser.blur_activity();
                     app.insert_str(&value);
                 }
-                _ => {}
             }
         }
 
+        needs_redraw |= home::advance(app);
+        if app.browser.ambient.advance(Instant::now()) {
+            needs_redraw = true;
+        }
         if app.tick() {
             needs_redraw = true;
         }
@@ -382,6 +622,20 @@ mod tests {
             next_terminal_wait(Some(Duration::from_millis(37))),
             TerminalWait::Timed(Duration::from_millis(37))
         );
+    }
+
+    #[test]
+    fn resize_bursts_preserve_the_next_input_and_its_order() {
+        let mut events = [
+            Event::Resize(30, 10),
+            Event::Resize(120, 34),
+            Event::Paste("draft".into()),
+            Event::FocusLost,
+        ]
+        .into_iter();
+        let next = coalesce_resize(|| Ok(events.next())).unwrap();
+        assert_eq!(next, Some(Event::Paste("draft".into())));
+        assert_eq!(events.next(), Some(Event::FocusLost));
     }
 
     #[test]

@@ -4686,16 +4686,31 @@ fn session_launch_from_payload(payload: &Value) -> Result<SessionLaunch> {
                         || (harness == "agy"
                             && matches!(
                                 launch_policy,
-                                Some(LaunchPolicy::EnforcedPermission(
-                                    crate::harness::Permission::ReadOnly
-                                ))
+                                Some(
+                                    LaunchPolicy::EnforcedPermission(
+                                        crate::harness::Permission::ReadOnly
+                                    ) | LaunchPolicy::AntigravityEditTurn
+                                )
                             ))),
-                "streamText requires a Claude or read-only Antigravity stream"
+                "streamText requires a Claude or policy-enforced Antigravity stream"
             );
             true
         }
         _ => anyhow::bail!("streamText must be a boolean"),
     };
+    if matches!(launch_policy, Some(LaunchPolicy::AntigravityEditTurn)) {
+        anyhow::ensure!(
+            stream_text
+                && paths.cwd == paths.project_root
+                && paths.cwd.parent().is_some()
+                && !prompt.trim().is_empty()
+                && conversation.is_none()
+                && conversation_id.is_none()
+                && familiar_id.is_none()
+                && caller_familiar_id.is_none(),
+            "Antigravity edits require one fresh project prompt"
+        );
+    }
     Ok(SessionLaunch {
         stream_text,
         id: Uuid::new_v4().to_string(),
@@ -4734,10 +4749,15 @@ fn launch_policy_from_payload(
     // Older daemons reject this policy rather than silently launching agy
     // with its broader defaults. Only local owner IPC accepts launchPolicy.
     if harness == "agy" {
+        if launch_mode == HarnessLaunchMode::Stream
+            && value == &json!({"sandbox":"accept-edits","approval":"one-turn"})
+        {
+            return Ok(Some(LaunchPolicy::AntigravityEditTurn));
+        }
         anyhow::ensure!(
             launch_mode == HarnessLaunchMode::Stream
                 && value == &json!({"sandbox":"read-only","approval":"never"}),
-            "Antigravity chat requires the exact read-only stream policy"
+            "Antigravity chat requires an exact read-only or one-turn edit policy"
         );
         return Ok(Some(LaunchPolicy::EnforcedPermission(
             crate::harness::Permission::ReadOnly,
@@ -5320,6 +5340,13 @@ pub(crate) fn record_input(
                 .is_some()
             {
                 session_not_live_response(session_id)
+            } else if error.is::<crate::daemon::EditTurnClosed>() {
+                api_error(
+                    409,
+                    "edit_turn_closed",
+                    &error.to_string(),
+                    Some(json!({"sessionId":session_id})),
+                )
             } else {
                 api_error(
                     500,
@@ -17025,6 +17052,14 @@ pub(crate) mod tests {
     #[test]
     fn agy_chat_policy_is_exact_and_stream_only() {
         use crate::harness::{HarnessLaunchMode as Mode, LaunchPolicy, Permission};
+        let mut edit = json!({"launchPolicy":{"approval":"one-turn","sandbox":"accept-edits"}});
+        assert_eq!(
+            launch_policy_from_payload(&edit, "agy", Mode::Stream).unwrap(),
+            Some(LaunchPolicy::AntigravityEditTurn)
+        );
+        assert!(launch_policy_from_payload(&edit, "agy", Mode::NonInteractive).is_err());
+        edit["launchPolicy"]["addDirs"] = json!([]);
+        assert!(launch_policy_from_payload(&edit, "agy", Mode::Stream).is_err());
         let request = json!({"launchPolicy":{"approval":"never","sandbox":"read-only"}});
         assert_eq!(
             launch_policy_from_payload(&request, "agy", Mode::Stream).unwrap(),
