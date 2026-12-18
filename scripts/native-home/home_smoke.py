@@ -22,6 +22,9 @@ import time
 import zlib
 
 
+TILES = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render" / "home" / "assets" / "kitty"
+
+
 def fixture():
     """Create a tiny local two-colour PNG without a graphics dependency."""
     def chunk(tag, payload):
@@ -47,6 +50,8 @@ def snapshot(folder, name, screen):
     out = ['<!doctype html><meta charset="utf-8"><title>Coven Home</title>',
            '<style>body{background:#101012;color:#f1eff4}pre{position:relative;display:inline-block;font:14px/17px monospace;'
            'font-variant-ligatures:none}span{display:inline-block;vertical-align:top;height:17px;text-align:center}</style><pre>']
+    # Draw cell fills, negative-z graphics, live cell glyphs, then positive-z icons.
+    glyphs=[]
     for y in range(screen.lines):
         row = screen.buffer[y]
         for x in range(screen.columns):
@@ -58,10 +63,14 @@ def snapshot(folder, name, screen):
             style = f"color:{fg};background:{bg};width:{width}ch"
             if c.bold:
                 style += ";font-weight:bold"
-            out.append(f'<span style="{style}">{html.escape(c.data)}</span>')
+            out.append(f'<span style="{style}"> </span>')
+            if c.data.strip():
+                weight="bold" if c.bold else "normal"
+                glyphs.append(f'<span style="position:absolute;z-index:3;left:{x}ch;top:{y*17}px;width:{width}ch;color:{fg};font-weight:{weight}">{html.escape(c.data)}</span>')
         out.append("\n")
-    for x,y,w,h,body in getattr(screen,"placements",{}).values():
-        out.append(f'<img style="position:absolute;left:{x}ch;top:{y*17}px;width:{w}ch;height:{h*17}px" src="data:image/png;base64,{body}">')
+    out.extend(glyphs)
+    for x,y,w,h,body,z,(sx,sy,sw,sh,iw,ih),key in getattr(screen,"placements",{}).values():
+        out.append(f'<svg data-art="{key}" viewBox="{sx} {sy} {sw} {sh}" preserveAspectRatio="none" style="overflow:hidden;position:absolute;left:{x}ch;top:{y*17}px;width:{w}ch;height:{h*17}px;z-index:{z+3}"><image width="{iw}" height="{ih}" href="data:image/png;base64,{body}"/></svg>')
     out.append("</pre>")
     (folder / f"{name}.html").write_text("".join(out), encoding="utf-8")
 
@@ -77,6 +86,7 @@ class GraphicsStream:
         self.stream, self.screen = stream, screen
         self.pending = b""
         self.images = {}
+        self.art = {p.read_bytes():p.relative_to(TILES).as_posix() for p in TILES.rglob("*.png")}
         self.seen = set()
         self.pieces = []
         screen.placements = {}
@@ -109,7 +119,7 @@ class GraphicsStream:
                 if opt["m"]=="0":
                     body=b"".join(self.pieces)
                     png=base64.b64decode(body,validate=True)
-                    assert png.startswith(b"\x89PNG") and struct.unpack(">II",png[16:24]) in {(64,64), (204,204), (256,256)}
+                    assert png.startswith(b"\x89PNG") and png in self.art
                     self.images[self.image_id]=body.decode()
                     self.seen.add(png)
                     self.pieces.clear()
@@ -117,7 +127,14 @@ class GraphicsStream:
                 cursor=self.screen.cursor
                 w,h=int(opt["c"]),int(opt["r"])
                 assert 0<=cursor.x<=self.screen.columns-w and 0<=cursor.y<=self.screen.lines-h
-                self.screen.placements[opt["i"],opt["p"]]=(cursor.x,cursor.y,w,h,self.images[opt["i"]])
+                img=self.images[opt["i"]]
+                data=base64.b64decode(img)
+                iw,ih=struct.unpack(">II",data[16:24])
+                sx,sy,sw,sh=[int(opt.get(k,v)) for k,v in zip("xywh",(0,0,iw,ih))]
+                assert 0<=sx<iw and 0<=sy<ih and 0<sw<=iw-sx and 0<sh<=ih-sy
+                z=int(opt.get("z",0))
+                assert z in (-2,-1,1)
+                self.screen.placements[opt["i"],opt["p"]]=(cursor.x,cursor.y,w,h,img,z,(sx,sy,sw,sh,iw,ih),self.art[data])
             elif action=="d":
                 if opt["d"]=="i":
                     self.screen.placements.pop((opt["i"],opt["p"]))
@@ -220,19 +237,68 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         canvas = {screen.buffer[y][x].bg for y in range(1, 30) for x in range(33, 119)}
         assert len(canvas) == 1 and "default" not in canvas, canvas
         assert all("▀" not in row for row in screen.display)
-        assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
-        assert screen.display[4][1] == "╭" and screen.display[6][1] == "╰"
-        assert screen.display[5][2] == "⌄"
-        assert "F3 Review" in screen.display[-1]
+        if not graphics:
+            assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
+            assert screen.display[4][1] == "╭" and screen.display[6][1] == "╰"
+            assert screen.display[5][2] == "⌄"
+        assert "F3 Review" in screen.display[-2 if graphics else -1]
         if graphics:
-            renderer = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render"
-            tiles = renderer / "home" / "assets" / "kitty"
-
+            tiles=TILES
+            def geometry():
+                cells=list(screen.placements.values())
+                rim=[v for v in cells if "/composer/" in v[-1]]
+                assert len(rim)==9, [v[-1] for v in cells]
+                x,y=min(c[0] for c in rim),min(c[1] for c in rim)
+                right=max(c[0]+c[2] for c in rim)
+                bottom=max(c[1]+c[3] for c in rim)
+                occupied=set()
+                for a,b,w,h,_,z,_,_ in rim:
+                    assert z==-2
+                    region={(xx,yy) for xx in range(a,a+w) for yy in range(b,b+h)}
+                    assert occupied.isdisjoint(region)
+                    occupied.update(region)
+                assert len(occupied)==(right-x)*(bottom-y)
+                keys=[c for c in cells if c[5]==1 and c[1]==bottom-3 and c[0]>=x and c[0]<right]
+                assert len(keys)==4, [c[-1] for c in cells]
+                for a,b,w,h,_,z,_,key in keys:
+                    assert x<a and a+w<right and b>=y and b+h==bottom
+                    assert not set("╭╮╰╯─│").intersection("".join(s[a:a+w] for s in screen.display[b:b+h]))
+                    assert (w,h)==((4,3) if "/compact/" in key else (6,3))
+                return right-x,bottom-y
+            geometry()
+            def wait_art(suffix):
+                until=time.monotonic()+6
+                while time.monotonic()<until:
+                    for item in screen.placements.values():
+                        if item[-1].endswith(suffix) or (not suffix.startswith("/") and base64.b64decode(item[4])==(TILES / suffix).read_bytes()):
+                            return item
+                    pump(.02)
+                raise AssertionError(f"Missing placement {suffix}")
+            icon=wait_art("/attach/idle.png")
+            send(f"\x1b[<35;{icon[0]+2};{icon[1]+2}M".encode())
+            wait_art("/attach/hover.png")
+            send(b"\x1b[<35;1;1M")
+            wait_art("/attach/idle.png")
+            print("PASS  Pointer hover and restoration on the paperclip")
+            for w,h in [(32,12),(33,13),(42,16),(48,17),(51,21),(52,22),(54,22),(72,22),(95,30),(96,23),(96,24),(115,40),(260,81),(120,40)]:
+                resize(w,h)
+                until=time.monotonic()+5
+                while time.monotonic()<until:
+                    pump(.05)
+                    if not stream.pending and screen.display[0].endswith("╮") and any("/composer/" in v[-1] and v[1]+v[3]==h-2 for v in screen.placements.values()):
+                        if "Message" in "".join(screen.display) and any(v[0]+v[2]>=w//2 for v in screen.placements.values()): break
+                while select.select([master],[],[],.04)[0]:pump(.01)
+                cw,ch=geometry()
+                assert ch==3 and cw<=w-2
+                assert any("/composer/" in v[-1] and v[1]+v[3]==h-2 for v in screen.placements.values())
+                if w in (32,51,54,96,260):
+                    snapshot(captures, f"size-{w}x{h}",screen)
+            print("PASS  14 resize cases, nine disjoint slices, full coverage and four bleed-free controls")
             def displayed(name):
                 png = (tiles / f"{name}.png").read_bytes()
                 until = time.monotonic() + 5
                 while time.monotonic() < until:
-                    if any(base64.b64decode(item[-1]) == png for item in screen.placements.values()):
+                    if any(base64.b64decode(item[4]) == png for item in screen.placements.values()):
                         return
                     pump(0.05)
                 raise AssertionError(f"Missing active control {name}")
@@ -240,8 +306,8 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             for tile in ("avatar", "attach", "voice"):
                 displayed(f"builder/{tile}/idle")
             # Move over the actual artwork and back to the header.
-            x, y, w, h, _ = next(item for item in screen.placements.values()
-                                 if base64.b64decode(item[-1]) == (tiles / "builder/voice/idle.png").read_bytes())
+            x, y, w, h, *_ = next(item for item in screen.placements.values()
+                                 if base64.b64decode(item[4]) == (tiles / "builder/voice/idle.png").read_bytes())
             send(f"\x1b[<35;{x+w//2+1};{y+h//2+1}M".encode())
             displayed("builder/voice/hover")
             send(b"\x1b[<35;1;1M")
@@ -278,6 +344,17 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         send(b"\x1b[C")
         send(b"\r")
         expect("Message Silk", absent=(menu,))
+        if graphics:
+            for who,order in zip(("Vesper","Lyra","Nyx","Ember","Corvus","Aurelia","Lumen","Jev","Silk"),
+                                 ("examiner","muse","sentinel","strategist","herald","supreme","keeper","builder","weaver")):
+                send(b"\x1bf")
+                expect(menu)
+                send(b"\x1b[C\r")
+                expect("Message "+who,absent=(menu,))
+                wait_art(order+"/avatar/idle.png")
+                wait_art(order+"/composer/idle.png")
+                wait_art(order+"/voice/idle.png")
+            print("PASS  All nine Order-specific portraits and composer surfaces with the shared voice icon")
         draft = "Review edge cases"
         send(draft.encode())
         expect(draft)
@@ -305,9 +382,14 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             assert all(screen.buffer[y][x].bg != "default"
                        for y in range(height) for x in (0, width - 1))
         resize(72, 22)
-        expect(welcome, "◧", draft, "swatch.png", absent=("Settings",))
+        expect(welcome, "" if graphics else "◧", draft, "swatch.png", absent=("Settings",))
         snapshot(captures, "05-compact", screen)
-        click("◧")
+        if graphics:
+            button=next(t for t in screen.placements.values() if "/toggle/" in t[-1])
+            code=f"\x1b[<0;{button[0]+2};{button[1]+1}".encode()
+            send(code+b"M"+code+b"m")
+        else:
+            click("◧")
         expect("Settings")
         snapshot(captures, "06-drawer", screen)
         send(b"\x1b")
@@ -322,6 +404,11 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             send(b"\x1bd")
             expect("A draft from the helper")
             snapshot(captures, "07-dictation", screen)
+        if graphics and voice:
+            send(b"\x1b[200~\nReview the release notes\nand flag open questions\x1b[201~")
+            expect("and flag open questions")
+            assert geometry()[1]>=5
+            snapshot(captures,"09-multiline",screen)
         send(b"\x04")
         until = time.monotonic() + 6
         while proc.poll() is None and time.monotonic() < until:

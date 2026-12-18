@@ -314,9 +314,12 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
     match event {
         Event::Mouse(m) => {
             let target = app.home.at(m.column, m.row);
+            let was_keyboard = std::mem::take(&mut app.home.keyboard);
             match m.kind {
+                Mouse::Up(MouseButton::Left) => app.home.pressed.take().is_some(),
                 Mouse::Moved => {
-                    if app.home.hover == target {
+                    let released = app.home.pressed.take().is_some();
+                    if !was_keyboard && !released && app.home.hover == target {
                         return false;
                     }
                     app.home.hover = target;
@@ -330,6 +333,7 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                     let Some(a) = target else {
                         return modal_open || drawer;
                     };
+                    app.home.pressed = Some(a);
                     if a == Action::Send {
                         *event = Event::Key(K::Enter.into());
                         return block_submission(app);
@@ -363,6 +367,8 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
             modal_open || drawer
         }
         Event::Key(k) if k.kind == KeyEventKind::Press => {
+            app.home.pressed = None;
+            app.home.keyboard = true;
             let code = k.code;
             let ctrl = k.modifiers.contains(Mods::CONTROL);
             if app.home.voice.take().is_some()

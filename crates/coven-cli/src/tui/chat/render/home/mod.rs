@@ -1,6 +1,8 @@
 //! Native Home view for the existing chat controller. Visual profiles have no
 //! authority: only the native controller can launch, attach, stop or send.
 mod assets;
+mod atlas;
+use atlas::tile;
 mod attachment;
 mod graphics;
 mod input;
@@ -84,6 +86,8 @@ pub(in crate::tui::chat) struct State {
     index: usize,
     hits: Vec<(Rect, Action)>,
     hover: Option<Action>,
+    pressed: Option<Action>,
+    keyboard: bool,
     hidden: BTreeSet<String>,
     folded: BTreeSet<String>,
     projects: Vec<String>,
@@ -132,7 +136,19 @@ impl State {
     fn hot(&self, a: Action) -> bool {
         self.hover == Some(a)
     }
+    fn visual(&self, a: Action) -> &'static str {
+        if self.pressed == Some(a) {
+            "pressed"
+        } else if !self.hot(a) {
+            "idle"
+        } else if self.keyboard {
+            "focus"
+        } else {
+            "hover"
+        }
+    }
     fn close(&mut self) {
+        self.pressed = None;
         self.session_target = None;
         self.rail_keys = false;
         self.menu = Menu::Closed;
@@ -140,6 +156,7 @@ impl State {
         self.index = 0
     }
     fn open(&mut self, m: Menu, i: usize) {
+        self.pressed = None;
         self.menu = m;
         self.index = i;
         self.hover = None;
@@ -406,14 +423,22 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         text(buf, Rect::new(x, top, w, 1), "F9  Exit focus", DIM, false);
         app.home.hit(Rect::new(x, top, 14, 1), Action::Focus);
     } else if inset == 0 {
-        let toggle = Rect::new(inner.x, top, 5, height);
-        rounded(buf, toggle, mix(SURFACE, accent, 8));
-        center(buf, toggle, "◧", accent);
+        let toggle = Rect::new(inner.x, top, if height == 3 { 6 } else { 4 }, height);
+        let icon = tile(
+            app.home.order,
+            "toggle",
+            app.home.visual(Action::Rail),
+            false,
+        );
+        if !app.home.graphics.layered() || !app.home.graphics.push(icon, toggle) {
+            rounded(buf, toggle, mix(SURFACE, accent, 8));
+            center(buf, toggle, "◧", accent);
+        }
         app.home.hit(toggle, Action::Rail)
     }
     // Use the bottom frame as the status line on taller panes. This
     // returns a row to the composer without hiding connection or approval state.
-    let footer = if area.height >= 24 {
+    let footer = if area.height >= 24 && (!app.home.graphics.layered() || app.focus_chat) {
         inner.bottom()
     } else {
         inner.bottom() - 1
@@ -457,15 +482,16 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         && app.partial_reply.is_empty();
     if welcome {
         let buf = f.buffer_mut();
-        // The native rim reserves two more rows than the browser's
-        // sub-cell border. Give the welcome art one of those rows back.
-        let count = 2;
+        // Layered panels put the outline behind the controls, freeing a row
+        // above the prompt. Text panels reserve the rim on its own row.
+        let layered = app.home.graphics.layered();
+        let count = 2 + u16::from(layered && body.height >= 17);
         let gap = u16::from(body.height >= 15)
             + u16::from(body.height >= 25)
-            + u16::from(body.height >= 28);
+            + u16::from(!layered && body.height >= 28);
         let art_height = body
             .height
-            .saturating_sub(gap + count + u16::from(area.height >= 24));
+            .saturating_sub(gap + count + u16::from(!layered && area.height >= 24));
         let art_width = w.saturating_sub(2).min(114) * 44 / 114;
         let cap = art_height.min(art_width).min(44);
         let background = app.browser.ambient.background;
@@ -502,7 +528,8 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 buf,
                 Rect::new(
                     x,
-                    slot.bottom() - offset + u16::from(offset > 0 || area.height >= 24),
+                    slot.bottom() - offset
+                        + u16::from(!layered && (offset > 0 || area.height >= 24)),
                     w,
                     1,
                 ),

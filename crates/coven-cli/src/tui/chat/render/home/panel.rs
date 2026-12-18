@@ -17,7 +17,10 @@ fn shade(buf: &mut Buffer, area: Rect, amount: u16) {
 pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let tight = r.width < 50;
     let accent = tone(app.home.order);
-    let key = if r.width < 30 {
+    let layered = app.home.graphics.layered();
+    let key = if layered && tight {
+        4
+    } else if r.width < 30 {
         2
     } else if r.width < 34 {
         3
@@ -27,7 +30,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         6
     };
     // A three-row logo needs six columns, plus its disclosure arrow.
-    let roomy = r.height >= 16 && !tight;
+    let roomy = !layered && r.height >= 16 && !tight;
     let extra = if roomy { 2 } else { 0 };
     let avatar = if tight { 4 } else { 6 };
     let text_x = r.x + avatar + 2;
@@ -47,7 +50,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     // Keep the portraits and buttons inside the outline, even with an
     // attachment or a wrapped draft above them.
     let content = rows.max(1 + extra);
-    let height = content + 2 + preview;
+    let height = content + 2 + preview + u16::from(layered && preview > 0 && rows == 1);
     let box_r = Rect::new(r.x, r.bottom() - height, r.width, height);
     let buf = f.buffer_mut();
     let bg = theme::home::EDITOR;
@@ -56,14 +59,36 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         accent,
         if app.input.is_empty() { 29 } else { 69 },
     );
-    surface(buf, box_r, mix(bg, accent, 6), SURFACE, edge);
-    let tile_height = 1 + extra;
-    let y = r.bottom() - 1 - tile_height;
+    let rim = if !app.input.is_empty() || app.home.file.is_some() {
+        "typing"
+    } else if matches!(
+        app.home.hover,
+        Some(Action::Order | Action::Harness | Action::Voice | Action::File)
+    ) {
+        "hover"
+    } else {
+        "idle"
+    };
+    if app
+        .home
+        .graphics
+        .skin(app.home.order, "composer", rim, box_r)
+    {
+        fill(buf, box_r, BG);
+    } else {
+        surface(buf, box_r, mix(bg, accent, 6), SURFACE, edge);
+    }
+    let tile_height = if layered { 3 } else { 1 + extra };
+    let y = r.bottom() - u16::from(!layered) - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
-    app.home
-        .graphics
-        .portrait(buf, pic, app.home.order, app.home.hot(Action::Order), pulse);
+    app.home.graphics.portrait(
+        buf,
+        pic,
+        app.home.order,
+        app.home.visual(Action::Order),
+        pulse,
+    );
     app.home.hit(pic, Action::Order);
     if let Some(file) = &app.home.file {
         let a = Rect::new(r.x + 2, box_r.y + 1, r.width - 7, preview);
@@ -135,9 +160,20 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
             Action::Send => Some(Control::Send),
             _ => None,
         };
-        if roomy
-            && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, hot))
+        let state = if a == Action::Send && app.active_agent.is_none() && !app.home_external() {
+            "disabled"
+        } else {
+            app.home.visual(a)
+        };
+        if (roomy || layered)
+            && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, state))
         {
+            app.home.hit(target, a);
+            continue;
+        }
+        if layered && a == Action::Harness {
+            let logo = assets::Logo::for_harness(app.home_harness());
+            app.home.graphics.harness(buf, target, logo);
             app.home.hit(target, a);
             continue;
         }
@@ -331,18 +367,40 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let ground = mix(GROUND, accent, 3);
     fill(buf, r, ground);
     let tall = r.height >= 24;
+    let order = app.home.order;
+    let layered = app.home.graphics.layered();
     let head_h = if r.height >= 12 { 3 } else { 2 };
-    let toggle = Rect::new(1, 1, 5, head_h);
-    let projects = Rect::new(7, 1, r.width - 8, head_h);
+    let toggle = Rect::new(1, 1, if layered { 6 } else { 5 }, head_h);
+    let projects = Rect::new(toggle.right() + 1, 1, r.width - toggle.right() - 2, head_h);
     for (a, target) in [(Action::Rail, toggle), (Action::Projects, projects)] {
-        rounded(
-            buf,
-            target,
-            mix(SURFACE, accent, if app.home.hot(a) { 17 } else { 8 }),
-        );
-        app.home.hit(target, a)
+        let kind = if app.home.menu == Menu::Projects {
+            "selector-open"
+        } else {
+            "selector"
+        };
+        let drawn = if !layered {
+            false
+        } else if a == Action::Rail {
+            app.home
+                .graphics
+                .push(tile(order, "toggle", app.home.visual(a), false), target)
+        } else {
+            app.home
+                .graphics
+                .skin(order, kind, app.home.visual(a), target)
+        };
+        if !drawn {
+            rounded(
+                buf,
+                target,
+                mix(SURFACE, accent, if app.home.hot(a) { 17 } else { 8 }),
+            );
+            if a == Action::Rail {
+                center(buf, toggle, "◧", accent);
+            }
+        }
+        app.home.hit(target, a);
     }
-    center(buf, toggle, "◧", accent);
     let current = app.home_root();
     let visible = app
         .home
@@ -358,24 +416,26 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     };
     text(
         buf,
-        Rect::new(9, head_h - 1, r.width - 14, 1),
+        Rect::new(projects.x + 2, head_h - 1, projects.width - 6, 1),
         &label,
         INK,
         true,
     );
-    text(
-        buf,
-        Rect::new(r.width - 4, head_h - 1, 1, 1),
-        if app.home.menu == Menu::Projects {
-            "⌃"
-        } else {
-            "⌄"
-        },
-        DIM,
-        false,
-    );
-    let bottom = r.bottom() - if tall { 2 } else { 1 };
-    let mut y = head_h + 1;
+    if !layered {
+        text(
+            buf,
+            Rect::new(r.width - 4, head_h - 1, 1, 1),
+            if app.home.menu == Menu::Projects {
+                "⌃"
+            } else {
+                "⌄"
+            },
+            DIM,
+            false,
+        );
+    }
+    let bottom = r.bottom() - if tall && !layered { 2 } else { 1 };
+    let mut y = head_h + 1 + u16::from(layered && r.height >= 17);
     // One pass over the snapshot, even with many visible projects.
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
     for &(i, _) in &app.session_overlay_entries {
@@ -430,45 +490,80 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         let group = Rect::new(1, y, r.width - 2, height);
         let a = Action::Fold(idx);
         let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
-        surface(
-            buf,
-            group,
-            bg,
-            mix(bg, GROUND, 29),
-            theme::home::PROJECT_EDGE,
-        );
+        if !app.home.graphics.skin(order, "rail", "card", group) {
+            surface(
+                buf,
+                group,
+                bg,
+                mix(bg, GROUND, 29),
+                theme::home::PROJECT_EDGE,
+            );
+        }
         if has_header {
             let folded = app.home.folded.contains(path);
-            let target = Rect::new(1, y, r.width - if local { 6 } else { 2 }, top);
-            text(
-                buf,
-                Rect::new(2, y + 1, target.width - 2, 1),
-                &format!("{} {}", if folded { "›" } else { "⌄" }, basename(path)),
-                INK,
-                true,
+            let target = Rect::new(
+                1,
+                y,
+                r.width - if local { 6 } else { 2 },
+                top + u16::from(layered && (count == 0 || spacer > 0)),
             );
-            if tall && !folded {
-                text(
-                    buf,
-                    Rect::new(r.width - 10, y, 8, 1),
-                    "⠉⠉⠒⠒⠤⢄⡀⢀",
-                    mix(bg, accent, 22),
+            if layered {
+                if app.home.hot(a) {
+                    app.home.graphics.skin(order, "menu", "hover", target);
+                }
+                let arrow = tile(
+                    order,
+                    if folded { "fold" } else { "unfold" },
+                    app.home.visual(a),
                     false,
                 );
+                app.home.graphics.push(arrow, Rect::new(2, y + 1, 2, 1));
+                text(
+                    buf,
+                    Rect::new(4, y + 1, target.width - 4, 1),
+                    basename(path),
+                    INK,
+                    true,
+                );
+            } else {
+                text(
+                    buf,
+                    Rect::new(2, y + 1, target.width - 2, 1),
+                    &format!("{} {}", if folded { "›" } else { "⌄" }, basename(path)),
+                    INK,
+                    true,
+                );
+                if tall && !folded {
+                    text(
+                        buf,
+                        Rect::new(r.width - 10, y, 8, 1),
+                        "⠉⠉⠒⠒⠤⢄⡀⢀",
+                        mix(bg, accent, 22),
+                        false,
+                    );
+                }
             }
             app.home.hit(target, a);
             if local {
-                let add = Rect::new(r.width - 5, y, 4, top);
-                center(
-                    buf,
-                    Rect::new(add.x, y + 1, 4, 1),
-                    "+",
-                    if app.home.hot(Action::New) {
-                        INK
-                    } else {
-                        accent
-                    },
-                );
+                let add = Rect::new(r.width - 5, y, 4, target.height);
+                let icon = tile(order, "plus", app.home.visual(Action::New), false);
+                if !app.home.graphics.layered()
+                    || !app
+                        .home
+                        .graphics
+                        .push(icon, Rect::new(add.x + 1, y + 1, 2, 1))
+                {
+                    center(
+                        buf,
+                        Rect::new(add.x, y + 1, 4, 1),
+                        "+",
+                        if app.home.hot(Action::New) {
+                            INK
+                        } else {
+                            accent
+                        },
+                    );
+                }
                 app.home.hit(add, Action::New);
             }
         }
@@ -500,9 +595,16 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                     );
                 }
             }
-            app.home
-                .graphics
-                .avatar(buf, Rect::new(2, y, 4, 2), known.unwrap_or(9));
+            let portrait = Rect::new(2, y, 4, 2);
+            let id = known.unwrap_or(FACES.len());
+            if !app.home.graphics.layered()
+                || !app
+                    .home
+                    .graphics
+                    .push(tile(id, "session", app.home.visual(a), false), portrait)
+            {
+                app.home.graphics.avatar(buf, portrait, id);
+            }
             let title = if s.title.is_empty() {
                 s.id.as_str()
             } else {
@@ -552,7 +654,19 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             mix(buf[(0, bottom)].bg, GROUND, 38),
         );
     }
-    center(buf, foot, "⚙ Settings", theme::home::ICON);
+    let icon = tile(order, "settings", app.home.visual(Action::Settings), false);
+    let settings = Rect::new(foot.x + (foot.width - 11) / 2, bottom, 2, 1);
+    if layered && app.home.graphics.push(icon, settings) {
+        text(
+            buf,
+            Rect::new(settings.x + 3, bottom, 8, 1),
+            "Settings",
+            INK,
+            false,
+        );
+    } else {
+        center(buf, foot, "⚙ Settings", theme::home::ICON);
+    }
     app.home.hit(foot, Action::Settings)
 }
 
@@ -635,7 +749,9 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     let available = area.height - 5;
     let step = if grid {
         (available / 3).clamp(1, 6)
-    } else if m == Menu::Harness && usize::from(available) >= count.saturating_mul(3) {
+    } else if (m == Menu::Harness || app.home.graphics.layered())
+        && usize::from(available) >= count.saturating_mul(3)
+    {
         3
     } else if usize::from(available) >= count.saturating_mul(2) {
         2
@@ -675,10 +791,26 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     app.home.hits.clear();
     app.home.hit(area, Action::Close);
     app.home.hit(panel, Action::Ignore);
-    card(buf, panel, SURFACE, mix(SURFACE, accent, 24));
+    if app
+        .home
+        .graphics
+        .skin(app.home.order, "menu", "surface", panel)
+    {
+        fill(buf, panel, BG);
+    } else {
+        card(buf, panel, SURFACE, mix(SURFACE, accent, 24));
+    }
     text(buf, Rect::new(x + 2, y + 1, width - 5, 1), title, INK, true);
     let close = Rect::new(panel.right() - 4, y + 1, 3, 1);
-    center(buf, close, "×", DIM);
+    let icon = tile(
+        app.home.order,
+        "close",
+        app.home.visual(Action::Close),
+        false,
+    );
+    if !app.home.graphics.layered() || !app.home.graphics.push(icon, close) {
+        center(buf, close, "×", DIM);
+    }
     app.home.hit(close, Action::Close);
     if m == Menu::File {
         let path = &app.home.path;
@@ -747,17 +879,44 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         } else {
             1
         };
-        fill(buf, cell, mix(SURFACE, tint, k));
+        let mode = if app.home.pressed == Some(Action::Item(i)) {
+            "pressed"
+        } else if selected {
+            "selected"
+        } else if hover {
+            "hover"
+        } else {
+            "focus"
+        };
+        if k > 1
+            && app
+                .home
+                .graphics
+                .skin(if grid { i } else { app.home.order }, "menu", mode, cell)
+        {
+            fill(buf, cell, SURFACE);
+        } else if !app.home.graphics.layered() {
+            fill(buf, cell, mix(SURFACE, tint, k));
+        }
         if grid {
             if step > 2 {
-                app.home.graphics.avatar(
-                    buf,
-                    Rect {
-                        height: step - 2,
-                        ..cell
-                    },
-                    i,
-                );
+                let bounds = Rect {
+                    height: step - 2,
+                    ..cell
+                };
+                let state = if focus {
+                    "focus"
+                } else {
+                    app.home.visual(Action::Item(i))
+                };
+                if !app.home.graphics.layered()
+                    || !app
+                        .home
+                        .graphics
+                        .push(tile(i, "avatar", state, false), bounds)
+                {
+                    app.home.graphics.avatar(buf, bounds, i);
+                }
             }
             let top = cell.bottom() - step.min(2);
             center(

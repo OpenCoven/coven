@@ -163,6 +163,20 @@ impl Card {
         let x = area.right() - self.width;
         let mut portrait_box = None;
         let end = area.right() - 1;
+        // A clipped card must never manufacture a new top or bottom edge.
+        let painted = match self.kind {
+            Kind::Reply {
+                portrait: Some(i), ..
+            } if skip == 0 && self.height() == usize::from(area.height) && area.height <= 12 => {
+                graphics.skin(
+                    i,
+                    "reply",
+                    "plate",
+                    Rect::new(x, area.y, self.width, area.height),
+                )
+            }
+            _ => false,
+        };
         for y in area.top()..area.bottom() {
             let row = skip + usize::from(y - area.y);
             let (pad, top) = match self.kind {
@@ -178,7 +192,9 @@ impl Card {
                     portrait,
                 } => {
                     let accent = portrait.map(tone).unwrap_or(DIM);
-                    face(buf, x, end, y, row, self.height(), Some(accent));
+                    if !painted {
+                        face(buf, x, end, y, row, self.height(), Some(accent));
+                    }
                     if row == 1 {
                         let mut pos = x + 2;
                         if let Some(id) = portrait {
@@ -213,7 +229,11 @@ impl Card {
             }
         }
         if let Some((bounds, id)) = portrait_box {
-            graphics.avatar(buf, bounds, id)
+            if !graphics.layered()
+                || !graphics.push(super::tile(id, "reply-avatar", "idle", false), bounds)
+            {
+                graphics.avatar(buf, bounds, id)
+            }
         }
     }
 }

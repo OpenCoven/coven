@@ -13,7 +13,7 @@ use std::io::{self, Write};
 macro_rules! tiles {
     ($($name:literal),*) => {[$(include_bytes!(concat!("assets/kitty/", $name, ".png")) as &[u8]),*]};
 }
-const TILES: [&[u8]; 15] = tiles!(
+pub(super) static TILES: [&[u8]; 15] = tiles!(
     "builder",
     "weaver",
     "examiner",
@@ -47,59 +47,32 @@ pub(super) enum Control {
     Stop,
     Avatar,
 }
-macro_rules! controls {
-    ($order:literal; $($path:literal),+ $(,)?) => {
-        [$(include_bytes!(concat!("assets/kitty/", $order, "/", $path, ".png")) as &[u8]),+]
-    }
-}
-macro_rules! profile {
-    ($order:literal) => {
-        controls!($order;
-            "attach/idle","attach/hover",
-            "attach-marked/idle","attach-marked/hover",
-            "engine-claude/idle","engine-claude/hover",
-            "engine-codex/idle","engine-codex/hover",
-            "engine-claude-open/idle","engine-claude-open/hover",
-            "engine-codex-open/idle","engine-codex-open/hover",
-            "voice/idle","voice/hover",
-            "listening/idle","listening/hover",
-            "send/idle","send/hover",
-            "stop/idle","stop/hover",
-            "avatar/idle","avatar/hover",
-            "avatar/busy-0","avatar/busy-1","avatar/busy-2","avatar/busy-3","avatar/busy-4",
-            "avatar/busy-5","avatar/busy-6","avatar/busy-7","avatar/busy-8",
-        )
-    }
-}
-const PULSE: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1];
-const BUSY: usize = (Control::Avatar as usize + 1) * 2;
-const PER_PROFILE: usize = BUSY + 9;
-static CONTROLS: [[&[u8]; PER_PROFILE]; super::FACES.len()] = [
-    profile!("builder"),
-    profile!("weaver"),
-    profile!("examiner"),
-    profile!("muse"),
-    profile!("sentinel"),
-    profile!("strategist"),
-    profile!("herald"),
-    profile!("supreme"),
-    profile!("keeper"),
-];
-const COUNT: usize = TILES.len() + super::FACES.len() * PER_PROFILE;
-fn image(i: usize) -> &'static [u8] {
-    if let Some(tile) = TILES.get(i) {
-        return tile;
-    }
-    let index = i - TILES.len();
-    CONTROLS[index / PER_PROFILE][index % PER_PROFILE]
-}
 impl Control {
-    fn index(self, order: usize, hot: bool) -> usize {
-        if order >= CONTROLS.len() {
-            return COUNT;
+    fn role(self) -> &'static str {
+        match self {
+            Self::Attach => "attach",
+            Self::Attached => "attach-marked",
+            Self::Claude => "engine-claude",
+            Self::ClaudeOpen => "engine-claude-open",
+            Self::Codex => "engine-codex",
+            Self::CodexOpen => "engine-codex-open",
+            Self::Voice => "voice",
+            Self::Listening => "listening",
+            Self::Send => "send",
+            Self::Stop => "stop",
+            Self::Avatar => "avatar",
         }
-        TILES.len() + order * PER_PROFILE + self as usize * 2 + usize::from(hot)
     }
+}
+use super::atlas::{image, tile, COUNT};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Placement {
+    id: usize,
+    area: Rect,
+    background: Color,
+    z: i32,
+    crop: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -108,8 +81,8 @@ pub(in crate::tui::chat) struct Graphics {
     force: bool,
     base: u32,
     loaded: std::collections::BTreeSet<usize>,
-    front: Vec<(usize, Rect, Color)>,
-    next: Vec<(usize, Rect, Color)>,
+    front: Vec<Placement>,
+    next: Vec<Placement>,
 }
 
 impl Graphics {
@@ -117,7 +90,7 @@ impl Graphics {
         self.protocol = Protocol::detect();
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
             // Reserve an unpredictable ID range for this invocation alone.
-            self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_fe00) + 1;
+            self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_f800) + 1;
         }
     }
     pub(in crate::tui::chat) fn begin(&mut self) {
@@ -127,16 +100,72 @@ impl Graphics {
     // Ratatui repaints skipped cells when the image moves or disappears.
     pub(in crate::tui::chat) fn reserve(&mut self, buf: &mut Buffer, resized: bool) {
         self.force = resized;
-        self.next.retain(|(_, r, _)| r.intersection(buf.area) == *r);
-        for (_, r, bg) in &mut self.next {
-            *bg = buf[(r.x, r.y)].bg;
+        self.next
+            .retain(|p| p.area.intersection(buf.area) == p.area);
+        // Kitty draws separate layers. Only inline iTerm images own cells.
+        if self.protocol != Protocol::Iterm {
+            return;
+        }
+        for placement in &mut self.next {
+            let r = placement.area;
+            placement.background = buf[(r.x, r.y)].bg;
             for pos in r.positions() {
                 buf[pos].set_diff_option(CellDiffOption::Skip);
             }
         }
     }
     pub(super) fn cover(&mut self, r: Rect) {
-        self.next.retain(|(_, b, _)| !r.intersects(*b))
+        self.next.retain(|p| !r.intersects(p.area))
+    }
+    pub(super) fn layered(&self) -> bool {
+        self.base != 0 && self.protocol == Protocol::Kitty
+    }
+    fn layer(&mut self, id: usize, area: Rect, z: i32) -> bool {
+        if self.base == 0 || id >= COUNT || area.is_empty() || (z < 0 && !self.layered()) {
+            return false;
+        }
+        self.next.push(Placement {
+            id,
+            area,
+            z,
+            crop: None,
+            background: Color::Reset,
+        });
+        true
+    }
+    pub(super) fn skin(&mut self, order: usize, kind: &str, state: &str, r: Rect) -> bool {
+        let z = if kind == "menu" && state != "surface" {
+            -1
+        } else {
+            -2
+        };
+        let id = tile(order, kind, state, false);
+        if kind != "composer" || r.width < 5 || r.height < 3 {
+            return self.layer(id, r, z);
+        }
+        if !self.layered() || id >= COUNT {
+            return false;
+        }
+        // Preserve the four corners and one-pixel rim when the draft wraps.
+        // The 2x composer is 1344 x 102. Only the middle spans stretch.
+        let xs = [r.x, r.x + 2, r.right() - 2, r.right()];
+        let ys = [r.y, r.y + 1, r.bottom() - 1, r.bottom()];
+        let sx = [0, 34, 1310, 1344];
+        let sy = [0, 34, 68, 102];
+        for j in 0..3 {
+            for i in 0..3 {
+                let dst = Rect::new(xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]);
+                let src = Rect::new(sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j]);
+                self.next.push(Placement {
+                    id,
+                    area: dst,
+                    z,
+                    crop: Some(src),
+                    background: Color::Reset,
+                });
+            }
+        }
+        true
     }
     pub(super) fn push(&mut self, i: usize, r: Rect) -> bool {
         if self.base == 0 || i >= COUNT || r.height == 0 || r.width < 2 {
@@ -144,32 +173,40 @@ impl Graphics {
         }
         let h = r.height.min(r.width / 2);
         let w = 2 * h;
-        self.next.push((
+        self.layer(
             i,
             Rect::new(r.x + (r.width - w) / 2, r.y + (r.height - h) / 2, w, h),
-            Color::Reset,
-        ));
-        true
+            1,
+        )
     }
-    pub(super) fn button(&mut self, r: Rect, order: usize, control: Control, hot: bool) -> bool {
-        self.push(control.index(order, hot), r)
+    pub(super) fn button(&mut self, r: Rect, order: usize, control: Control, state: &str) -> bool {
+        let compact = r.width == 4 && r.height == 3 && self.layered();
+        let id = tile(order, control.role(), state, compact);
+        if self.layered() {
+            self.layer(id, r, 1)
+        } else {
+            self.push(id, r)
+        }
     }
     pub(super) fn portrait(
         &mut self,
         buf: &mut Buffer,
         r: Rect,
         order: usize,
-        hot: bool,
+        state: &str,
         phase: Option<f32>,
     ) {
-        let id = if let Some(phase) = phase.filter(|_| order < CONTROLS.len()) {
-            // The Home clock advances three phase units per second while busy.
-            let frame = (phase / (3.0 * 0.1375)) as usize % PULSE.len();
-            TILES.len() + order * PER_PROFILE + BUSY + PULSE[frame]
+        const PULSE: [&str; 9] = [
+            "busy-0", "busy-1", "busy-2", "busy-3", "busy-4", "busy-5", "busy-6", "busy-7",
+            "busy-8",
+        ];
+        let state = if let Some(phase) = phase {
+            let frame = (phase / (3.0 * 0.1375)) as usize % 16;
+            PULSE[frame.min(16 - frame)]
         } else {
-            Control::Avatar.index(order, hot)
+            state
         };
-        if !self.push(id, r) {
+        if !self.button(r, order, Control::Avatar, state) {
             assets::avatar(buf, r, order);
         }
     }
@@ -190,29 +227,39 @@ impl Graphics {
         }
         let mut updates = Vec::new();
         updates.extend_from_slice(b"\x1b7");
-        for (idx, (i, _, _)) in self.front.iter().enumerate() {
+        for (idx, old) in self.front.iter().enumerate() {
             if self.protocol == Protocol::Kitty
                 && (force || self.front.get(idx) != self.next.get(idx))
             {
                 write!(
                     updates,
                     "\x1b_Ga=d,d=i,i={},p={},q=2\x1b\\",
-                    self.base + *i as u32,
+                    self.base + old.id as u32,
                     idx + 1
                 )?;
             }
         }
-        for (idx, &(i, r, bg)) in self.next.iter().enumerate() {
+        for (
+            idx,
+            &Placement {
+                id: i,
+                area: r,
+                background: bg,
+                z,
+                crop,
+            },
+        ) in self.next.iter().enumerate()
+        {
             if !force && self.front.get(idx) == self.next.get(idx) {
                 continue;
             }
             // Clear the former tile under transparent parts of the next one.
-            crate::theme::write_cell_background(&mut updates, bg)?;
-            for y in r.top()..r.bottom() {
-                write!(updates, "\x1b[{};{}H", y + 1, r.x + 1)?;
-                updates.extend(std::iter::repeat_n(b' ', usize::from(r.width)));
-            }
             if self.protocol == Protocol::Iterm {
+                crate::theme::write_cell_background(&mut updates, bg)?;
+                for y in r.top()..r.bottom() {
+                    write!(updates, "\x1b[{};{}H", y + 1, r.x + 1)?;
+                    updates.extend(std::iter::repeat_n(b' ', usize::from(r.width)));
+                }
                 write!(updates, "\x1b[{};{}H\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=1;doNotMoveCursor=1:{}\x07",
                     r.y+1, r.x+1, image(i).len(), r.width, r.height, STANDARD.encode(image(i)))?;
                 continue;
@@ -234,9 +281,12 @@ impl Graphics {
                 }
                 self.loaded.insert(i);
             }
+            let source = crop
+                .map(|s| format!(",x={},y={},w={},h={}", s.x, s.y, s.width, s.height))
+                .unwrap_or_default();
             write!(
                 updates,
-                "\x1b[{};{}H\x1b_Ga=p,i={id},p={},q=2,C=1,c={},r={}\x1b\\",
+                "\x1b[{};{}H\x1b_Ga=p,i={id},p={},q=2,C=1,z={z}{source},c={},r={}\x1b\\",
                 r.y + 1,
                 r.x + 1,
                 idx + 1,
@@ -284,7 +334,12 @@ mod tests {
                 graphics.begin();
                 let area = Rect::new(1, 1, 6, h);
                 graphics.harness(&mut buf, area, assets::Logo::for_harness(name));
-                let &[(id, placement, _)] = graphics.next.as_slice() else {
+                let &[Placement {
+                    id,
+                    area: placement,
+                    ..
+                }] = graphics.next.as_slice()
+                else {
                     panic!("missing {name}");
                 };
                 assert_eq!(TILES[id], png);
@@ -329,27 +384,33 @@ mod tests {
                 (Control::Voice, "voice"),
                 (Control::Avatar, "avatar"),
             ] {
-                for (hot, state) in [(false, "idle"), (true, "hover")] {
+                for state in ["idle", "hover", "pressed", "focus"] {
                     let file = folder.join(name).join(format!("{state}.png"));
-                    assert_eq!(image(control.index(i, hot)), std::fs::read(file).unwrap());
+                    assert_eq!(
+                        image(tile(i, control.role(), state, false)),
+                        std::fs::read(file).unwrap()
+                    );
                 }
             }
-            for (frame, n) in PULSE.iter().enumerate() {
+            for (frame, n) in [0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1]
+                .iter()
+                .enumerate()
+            {
                 g.begin();
                 g.portrait(
                     &mut buf,
                     area,
                     i,
-                    false,
+                    "idle",
                     Some((frame as f32 + 0.5) * 3.0 * 0.1375),
                 );
                 assert_eq!(
-                    image(g.next[0].0),
+                    image(g.next[0].id),
                     std::fs::read(folder.join(format!("avatar/busy-{n}.png"))).unwrap()
                 );
             }
         }
-        assert!(!g.button(area, usize::MAX, Control::Stop, false));
+        assert!(!g.button(area, usize::MAX, Control::Stop, "idle"));
     }
     #[test]
     fn only_bundled_tiles_are_uploaded_and_unchanged_frames_are_silent() {
@@ -423,5 +484,116 @@ mod tests {
         assert!(g.next.is_empty());
         let empty = Buffer::empty(r);
         assert_eq!(buf.diff(&empty).len(), 18);
+    }
+}
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+    #[test]
+    fn all_rims_partition_the_box_without_gaps_or_overdraw() {
+        for order in 0..9 {
+            for state in ["idle", "hover", "typing", "drop"] {
+                let id = tile(order, "composer", state, false);
+                assert_eq!(&image(id)[16..24], &[0, 0, 5, 64, 0, 0, 0, 102]);
+                for width in [30, 31, 45, 49, 50, 51, 72, 94, 112] {
+                    for height in 3..=10 {
+                        let mut g = Graphics {
+                            base: 1,
+                            protocol: Protocol::Kitty,
+                            ..Default::default()
+                        };
+                        let rect = Rect::new(4, 7, width, height);
+                        assert!(g.skin(order, "composer", state, rect));
+                        assert_eq!(g.next.len(), 9);
+                        let mut area = 0;
+                        for (
+                            k,
+                            &Placement {
+                                id: i,
+                                area: d,
+                                z,
+                                crop: src,
+                                ..
+                            },
+                        ) in g.next.iter().enumerate()
+                        {
+                            assert_eq!((i, z), (id, -2));
+                            assert_eq!(d.intersection(rect), d);
+                            assert!(g.next[..k].iter().all(|prev| !prev.area.intersects(d)));
+                            let s = src.unwrap();
+                            assert!(s.right() <= 1344 && s.bottom() <= 102);
+                            area += d.area();
+                        }
+                        assert_eq!(area, rect.area());
+                        g.cover(rect);
+                        assert!(g.next.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resize_replays_crops_without_reuploading_or_erasing_live_text() {
+        let mut g = Graphics {
+            base: 1,
+            protocol: Protocol::Kitty,
+            ..Default::default()
+        };
+        let area = Rect::new(1, 2, 48, 5);
+        let mut buf = Buffer::empty(area);
+        buf[(10, 4)].set_symbol("雨");
+        let initial = buf.clone();
+        let mut bytes = Vec::new();
+        for resize in [false, true] {
+            g.begin();
+            assert!(g.skin(0, "composer", "typing", area));
+            g.reserve(&mut buf, resize);
+            assert_eq!(buf, initial);
+            bytes.clear();
+            g.sync(&mut bytes).unwrap();
+            let commands = std::str::from_utf8(&bytes).unwrap();
+            assert_eq!(commands.matches("a=t,").count(), usize::from(!resize));
+            assert_eq!(commands.matches("a=p,").count(), 9);
+            assert_eq!(commands.matches("z=-2,x=").count(), 9);
+        }
+        g.begin();
+        g.reserve(&mut buf, false);
+        bytes.clear();
+        g.sync(&mut bytes).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap().matches("d=i,").count(),
+            9
+        );
+    }
+
+    #[test]
+    fn portraits_and_buttons_share_a_canvas_in_both_modes() {
+        for i in 0..9 {
+            for compact in [false, true] {
+                for role in [
+                    "avatar",
+                    "voice",
+                    "send",
+                    "listening",
+                    "attach",
+                    "attach-marked",
+                    "engine-claude",
+                    "engine-codex",
+                    "engine-claude-open",
+                    "engine-codex-open",
+                    "stop",
+                ] {
+                    for state in ["idle", "hover", "focus", "pressed"] {
+                        let bytes = image(tile(i, role, state, compact));
+                        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+                        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+                        assert_eq!((w, h), if compact { (102, 153) } else { (204, 204) });
+                    }
+                }
+            }
+        }
+        assert_eq!(tile(9, "avatar", "idle", false), COUNT);
+        assert_eq!(tile(0, "unknown", "idle", false), COUNT);
     }
 }
