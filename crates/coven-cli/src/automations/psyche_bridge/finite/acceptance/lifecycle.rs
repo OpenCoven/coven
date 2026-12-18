@@ -102,6 +102,20 @@ pub(super) fn status(
 ) -> Result<Value> {
     let tx = conn.unchecked_transaction()?;
     let (terms, revoked, receipt) = accepted(&tx, &ticket, principal, fingerprint)?;
+    let mut result = observation(&tx, &terms, revoked, &receipt)?;
+    result["ticket"] = json!(ticket);
+    tx.commit()?;
+    Ok(result)
+}
+
+// Both recovery paths use the same owner snapshot, clock and accounting.
+pub(super) fn observation(
+    tx: &Transaction<'_>,
+    terms: &Terms,
+    revoked: bool,
+    receipt: &Value,
+) -> Result<Value> {
+    let fingerprint = &terms.pin;
     // A missing result means only that no settlement was retained. It is
     // never proof of non-entry, a safe cancellation, or a refundable charge.
     let (checks, repairs, unsettled): (u32, u32, u32) = tx.query_row(
@@ -115,15 +129,13 @@ pub(super) fn status(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     let now = UtcTime::now();
-    let status = state(&tx, &terms, revoked, checks, now.timestamp_millis())?;
-    let result = json!({
-        "ticket":ticket, "fingerprint":fingerprint, "at":receipt["at"],
+    let status = state(tx, terms, revoked, checks, now.timestamp_millis())?;
+    Ok(json!({
+        "fingerprint":fingerprint, "at":receipt["at"],
         "automationId":terms.automation,"revision":terms.revision,
         "status":status,"observedAt":now.millis_z(),
         "expiresAt":UtcTime::from_timestamp_millis(terms.expiry_ms).context("expiry")?.millis_z(),
         "checks":budget(terms.checks,checks)?,"repairs":budget(terms.repairs,repairs)?,
         "checksWithoutSettlement":unsettled
-    });
-    tx.commit()?;
-    Ok(result)
+    }))
 }
