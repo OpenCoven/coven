@@ -6,11 +6,17 @@ source_adjacent_reason: "Describes the in-tree interaction model, its opt-in bui
 
 # Native reply inspection
 
-Use `coven tui --native` with a running local daemon. The header shows the agent, connection or reply state, and project. Type a message and press Enter. With an empty composer, Tab opens the agent picker when multiple agents are available. F2 opens GitHub and F3 opens the current session or the session list. You can also click these actions. The picker prioritizes agents that support conversational follow-ups.
+Start `coven tui --native` from your project directory. The status line shows the harness, connection or reply state and, when space permits, the project. Type a message and press Enter. Tab on an empty draft or Alt+H opens the harness picker. F2 opens GitHub. F3 and `/sessions` open the same six views for sessions, providers, accounts, familiars, harnesses and chats.
+
+The project rail starts with the working directory. F6 focuses the rail or opens it as a drawer on smaller screens. Select a project heading to fold it. Use F7 to filter projects and F8 for settings. Selecting another project changes what you see. It does not change the working directory, authorize an attachment there or switch a running harness. Review a session from its menu without interrupting the current turn. Use Alt+N to start a new conversation when the draft is empty and the chat is idle.
+
+Alt+F selects a visual profile for future responses. This changes the portrait and accent, without changing the account, permissions or harness. Kitty and iTerm-compatible terminals can display the bundled PNGs. Text-only panes and multiplexers get character portraits. Use `COVEN_TUI_GRAPHICS=cells` to force text. Alt+M changes the signal pattern. F9 toggles focus. Press F1 for shortcuts or Ctrl+K for the full list.
+
+Alt+A stages a project-relative file path. Alt+P previews the reference. The local thumbnail stays on this machine. The chat receives a path description. Regular files up to 4 MiB are supported. Hidden paths, links and changes since staging are rejected. Editing the draft while the file is being checked cancels submission. Alt+D can start a trusted executable specified by absolute path in `COVEN_TUI_DICTATE`. Dictation inserts an editable draft. Press Esc to cancel.
 
 Chat, session review and GitHub use the full terminal width. A single line above the composer summarizes recent commands, tests, edits or blocked actions. Click the summary to inspect the highlighted record. Click the activity shortcut or press Shift+Tab to browse, then use the arrows and press Enter to inspect a record. Esc returns focus to the draft. Narrow panes show one record at a time. Reports remain unverified even when a command appears successful. A local work approval records your decision separately. Inspecting activity never runs a command or sends the draft.
 
-Press F4 or type `/background` in chat to preview the 12 built-in backgrounds. Use the arrow keys or scroll wheel to browse, Enter to save to this profile, or Esc to cancel. Tiara is the default. The chosen scene appears on the welcome screen and above the GitHub picker when space permits. The drifting light is generated locally and carries no session data. Motion pauses while you type, search or read content, and when a terminal reports focus loss. Set `COVEN_REDUCE_MOTION=1` to freeze the scene or `NO_COLOR=1` for plain output.
+Press F4 or type `/background` in chat to preview Psyche, Tiara, Grimoire, Castle, Moth, Familiar, Circle, Raven and Portal. Use the arrow keys or scroll wheel to browse, Enter to save to this profile, or Esc to cancel. Tiara is the default. The gallery also supports no artwork and monochrome or duochrome palettes. Background motion starts off. The chosen scene appears on the welcome screen and above the GitHub picker when space permits. The drifting light is generated locally and carries no session data. Motion pauses while you type, search or read content, and when a terminal reports focus loss. Set `COVEN_REDUCE_MOTION=1` to freeze the scene or `NO_COLOR=1` for plain output.
 
 Native chat selects Claude Code when available. Its process stays connected between turns until you close the chat or end the session. The client requests `streamText` on Claude and Antigravity stream launches. Compatible daemons record incremental text alongside ordinary output. The composer shows up to 64 KiB of provisional text and replaces it with the completed message. Older daemons may deliver whole text blocks. Codex and Copilot CLI launch another process to resume each thread. Check the selected agent before sending.
 
@@ -44,7 +50,7 @@ Run `coven tui --browser` or press F2 in native chat. Esc returns to the previou
 
 ### Inspect a session
 
-From chat or the Ctrl+G inspector, F3 opens the current session or the selected reply. The overview focuses on your request, reply and any reported issues. Select Evidence for process receipts and session identifiers. A Claude or Antigravity result marked unverified links to its recorded output and cannot serve as an attributed reply. Chat also accepts `/browser review`. Use 7 and Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.
+In chat, press F3 and choose a session to inspect its review. The overview focuses on your request, reply and any reported issues. Select Evidence for process receipts and session identifiers. A Claude or Antigravity result marked unverified links to its recorded output and cannot serve as an attributed reply. Chat also accepts `/browser review`. Return to Sessions and press Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.
 
 The selected review follows new daemon events while its tab is visible. The reader checks running sessions about every 600 ms and idle streams every two seconds. It loads up to 2,048 events per request cycle, then continues from the cursor. A quiet cycle reuses the rendered review. Exit and kill records stop live polling. R reloads from the beginning through the normal local daemon client. After a connection failure the reader retries up to three times. A changed identity or archive invalidates the review.
 
@@ -148,4 +154,18 @@ cargo test --locked -p coven-workspace live_read_only -- --ignored
 
 Build the CLI with `cargo build --locked -p coven-cli --features local-layout` for `/ai`. Set `COVEN_WORKSPACE_OLLAMA_PORT` only for a trusted private Ollama service on 127.0.0.1 with cloud disabled and a locally installed `gpt-oss:20b`. There is no model download or fallback. Review the instruction before submitting. Only the typed instruction, layout vocabulary and temporary record IDs go to that service. Try `/ai Show signals followed by change with compact density`. Esc discards the proposal. The request is bounded to 90 seconds, with a 512-byte proposal limit. The same revision and a refreshed authorized view are required before applying a layout. Use `cargo test --locked -p coven-workspace --features local-layout local_model -- --ignored` to exercise that explicit service.
 
-The six-page Coven Native study informed the interactions and visual hierarchy. This implementation uses original Rust code. No study source, fonts, images or executable are bundled in the repository. The opt-in workspace does not migrate Chat or Cave or change their runtime defaults. For rollback, leave the native route. The additive receipt capability is safe to omit.
+Home adapts the supplied Rust reference and bundles its portrait PNGs, icons and crown dot data. The HTML reference and its runtime are not required. The opt-in workspace does not migrate Chat or Cave or change their runtime defaults. For rollback, leave the native route. The additive receipt capability is safe to omit.
+
+## Native Home qualification
+
+Build the CLI and run the Unix PTY checks with Python 3.11 or newer and `pyte==0.8.2` in a disposable environment. Each check creates a private home and project. The first two runs exercise text and emulated graphics. The last starts a real local daemon with a deterministic offline Codex fixture. These tests do not establish live provider availability.
+
+```sh
+cargo build --locked -p coven-cli --bin coven
+python3 scripts/native-home/home_smoke.py target/debug/coven --voice --harnesses
+python3 scripts/native-home/home_smoke.py target/debug/coven --voice --harnesses --kitty
+python3 scripts/native-home/home_daemon_smoke.py target/debug/coven
+cargo test --locked -p coven-cli --bin coven measure_native_conversation_frames -- --ignored --nocapture
+```
+
+An optional `--screenshots DIRECTORY` on the PTY commands saves locally rendered HTML and plain text frames for comparison. A real graphics terminal is still needed to judge font metrics and protocol support. Compare the same toolchain, build profile and terminal dimensions when measuring frame times.
