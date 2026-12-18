@@ -4633,6 +4633,16 @@ The original dispatch key signs `reportEvidence` in the `opencoven:coven-psyche-
 
 After a lost reply, use the original key. Historical reads and exact replay use retained evidence without resampling or replenishing the allowance. A fresh check requires a new key. To roll back, stop new admissions and retain a compatible daemon for outstanding work and history. Older readers can reject the definition or skip the report read. Preserve the existing database and signed records together.
 
+### Disposable rehearsal application history
+
+The owner-local capability `coven.automations.psyche.rehearsal.lookup.v1` reads a retained local-state application. Send only this `action` and the original `ticket` containing `operation`, `approvalId`, `decisionId` and `actionDigest`. The operation is a canonical lowercase, hyphenated, nonzero UUID. Match all four fields to the reviewed request. Never substitute a marker ticket, a registration or a different request for the same artifact.
+
+The serialized result is at most 4 KiB. It contains `profile` (`coven.rehearsal.local-state.v1`), `status` (`applied`), `operation`, `actionDigest`, `decisionId`, `target` (`disposable/rehearsal-state`), `revision`, `artifactDigest` and `appliedAt` (an RFC 3339 UTC timestamp with millisecond precision). The target is an append-only local slot. The reader checks the original owner decision, signed approval, consumption and each preceding revision in one snapshot. Match the artifact digest to the selected bytes and the returned revision to the expected target revision plus one. A historical receipt establishes neither the current contents nor a fresh verification.
+
+Pending, withdrawn, unknown, inconsistent and mismatched records return the same refusal. Preserve the ticket and reconcile with the owner. A refusal cannot establish whether an effect occurred or permit another application. The reader creates no tables or owner, exposes no artifact bytes and issues no approval. The trusted coordinator still has to verify every current input and obtain a fresh owner confirmation for each new effect.
+
+For rollback, stop new applications and retain the entire local store. An older reader can lack this capability. Return to a compatible reader for recovery. A missing row or a moved slot with surviving decision evidence blocks a new application. A complete rollback of all records to a consistent earlier snapshot requires an independent later record to detect.
+
 ### Role-catalog pin
 
 A definition may instead opt into the experimental `coven.psyche.role-catalog.v1` request. The request is `{"profile":"coven.psyche.role-catalog.v1","operation":"sha256-then-verify","text":"public input","catalogDigest":"sha256:82a3236df417fa7dfa109838c7af48ceebe76aaa0528361a09f32b40e637e19e"}`.
