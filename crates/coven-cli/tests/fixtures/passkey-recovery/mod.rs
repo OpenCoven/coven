@@ -9,6 +9,7 @@ use crate::mobile_memory::owner_policy::PolicyProposal;
 use crate::mobile_memory::registry::DeviceRegistry;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::pkcs8::EncodePublicKey;
+use rand::{rngs::OsRng, RngCore};
 
 const AUDIENCE: [u8; 32] = [7; 32];
 const RP_ID: &str = "coven.example.org";
@@ -81,11 +82,13 @@ const ROOT: [u8; 32] = [90; 32];
 fn install(fixture: &Threshold) -> SigningKey {
     let root = SigningKey::from_slice(&ROOT).unwrap();
     let store = OwnerPolicyStore::open(fixture.home.path(), AUDIENCE).unwrap();
+    let mut proposal_nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut proposal_nonce);
     let proposal = PolicyProposal {
         revision: 1,
         previous_digest: None,
         policy: fixture.policy.clone(),
-        nonce: [4; 32],
+        nonce: proposal_nonce,
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
