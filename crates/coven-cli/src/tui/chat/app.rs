@@ -428,20 +428,12 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
         summary: "Read conversations in this directory",
     },
     SlashCommand {
-        name: "/providers",
-        summary: "Inspect model providers",
-    },
-    SlashCommand {
-        name: "/accounts",
-        summary: "Inspect harness sign-in profiles",
+        name: "/connections",
+        summary: "Inspect harnesses, providers and account setup",
     },
     SlashCommand {
         name: "/familiars",
         summary: "Inspect the familiar roster and current revisions",
-    },
-    SlashCommand {
-        name: "/harnesses",
-        summary: "Inspect local harness availability",
     },
     SlashCommand {
         name: "/workspace",
@@ -3592,11 +3584,11 @@ fn collection_command(input: &str, native: bool) -> Option<usize> {
     }
     match input.to_ascii_lowercase().as_str() {
         "/sessions" | "/session" => Some(0),
-        "/providers" => Some(1),
-        "/accounts" => Some(2),
-        "/familiars" => Some(3),
-        "/harnesses" => Some(4),
-        "/chats" => Some(5),
+        "/connections" | "/providers" | "/accounts" | "/harnesses" => {
+            Some(super::browser::CONNECTIONS)
+        }
+        "/familiars" => Some(super::browser::FAMILIARS),
+        "/chats" => Some(super::browser::CHATS),
         _ => None,
     }
 }
@@ -3615,6 +3607,7 @@ fn is_chat_local_slash(input: &str) -> bool {
             | "/background"
             | "/focus"
             | "/chats"
+            | "/connections"
             | "/providers"
             | "/accounts"
             | "/familiars"
@@ -4792,7 +4785,7 @@ pub(super) mod tests {
         app.insert_str("/sessions");
         app.handle_input();
         let inspector = render_app_plain(&mut app, 132, 42);
-        assert!(inspector.contains("Recent sessions") && inspector.contains("Providers"));
+        assert!(inspector.contains("Recent sessions") && inspector.contains("Connections"));
 
         app.browser.open = false;
         app.insert_str("unsent");
@@ -4810,6 +4803,7 @@ pub(super) mod tests {
     fn collection_commands_are_local_while_drafting_a_follow_up() {
         for command in [
             "/sessions",
+            "/connections",
             "/providers",
             "/accounts",
             "/familiars",
@@ -4826,7 +4820,15 @@ pub(super) mod tests {
             assert_eq!(mirror.calls.borrow().len(), before);
             assert!(!app.show_session_overlay);
             let frame = render_app_plain(&mut app, 132, 42);
-            assert!(frame.to_lowercase().contains(&command[1..]));
+            let expected = match command {
+                "/providers" | "/accounts" | "/harnesses" => "connections",
+                _ => &command[1..],
+            };
+            assert!(frame.to_lowercase().contains(expected));
+            assert_eq!(
+                collection_command(command, true),
+                collection_command(&format!("/{expected}"), true)
+            );
             use crate::tui::chat::ambient::Motion;
             app.browser.ambient.background.motion = Motion::Off;
             render_app_plain(&mut app, 132, 42);

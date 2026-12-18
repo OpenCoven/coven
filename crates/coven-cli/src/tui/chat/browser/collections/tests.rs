@@ -13,7 +13,7 @@ fn fixture(ids: &[&str]) -> Snapshot {
             mark: "J".into(),
             subtitle: "Jev · Claude Code".into(),
             quote: ("Session summary", "Running".into()),
-            link: Some((3, "jev".into())),
+            link: Some((FAMILIARS, "jev".into())),
             meta: vec![
                 ("Harness", "Claude Code".into()),
                 ("Familiar", "Jev".into()),
@@ -22,7 +22,7 @@ fn fixture(ids: &[&str]) -> Snapshot {
             ..Default::default()
         })
         .collect();
-    data.tabs[3].push(Record {
+    data.tabs[FAMILIARS].push(Record {
         id: "jev".into(),
         title: "Jev".into(),
         mark: "J".into(),
@@ -83,7 +83,7 @@ fn refresh_follows_ids_across_reorder_and_forgets_stale_rows() {
 fn metadata_is_one_inset_with_full_values_in_focus() {
     let mut v = Collections::default();
     v.install(Some(fixture(&["a"])));
-    v.key(Char('4'));
+    v.key(Char('3'));
     let buf = draw(&mut v, 132, 42);
     let mut rows = Vec::new();
     for label in ["Root", "Revision", "Last harness", "Latest work"] {
@@ -216,4 +216,58 @@ fn large_sessions_use_both_edges_and_only_art_above_the_tabs() {
         .unwrap();
     assert_eq!(root[0].bg, paint::METADATA);
     assert_eq!(root[204].bg, paint::METADATA);
+}
+
+#[test]
+fn connections_keep_search_and_selection_on_round_trip_and_refresh() {
+    use crate::tui::chat::app::tests::test_session;
+    let home = tempfile::tempdir().unwrap();
+    let data = || {
+        snapshot(
+            home.path(),
+            Some(vec![test_session("last", "codex", "Demo", "completed")]),
+            None,
+        )
+    };
+    let mut v = Collections::default();
+    v.install(Some(data()));
+    v.key(Char('2'));
+    v.key(Char('/'));
+    v.paste("OpenAI");
+    v.key(Char('6'));
+    assert_eq!(v.cursor().query, "OpenAI6");
+    v.key(Backspace);
+    v.key(Enter);
+    assert_eq!(v.rows().len(), 1);
+    assert_eq!(v.current().unwrap().id, "codex");
+    v.key(Enter);
+    for (w, h) in [(32, 9), (40, 12), (60, 18), (80, 24), (120, 40), (256, 80)] {
+        let b = draw(&mut v, w, h);
+        let text: String = b.content.iter().map(|c| c.symbol()).collect();
+        assert!(
+            text.contains("Connections") && text.contains("Codex"),
+            "{w}x{h}"
+        );
+        assert!(!text.contains("Providers") && !text.contains("Accounts"));
+    }
+    v.key(Right);
+    assert_eq!(v.current().unwrap().id, "last");
+    v.key(Left);
+    assert!(v.page.review);
+    assert_eq!(v.cursor().query, "OpenAI");
+    v.begin();
+    v.install(Some(data()));
+    assert_eq!(v.current().unwrap().id, "codex");
+    assert!(v.page.review);
+    for (key, expected) in [
+        ('3', FAMILIARS),
+        ('4', CHATS),
+        ('5', CONNECTIONS),
+        ('6', CHATS),
+    ] {
+        v.key(Char(key));
+        assert_eq!(v.page.tab, expected);
+    }
+    v.key(Tab);
+    assert_eq!(v.page.tab, 0);
 }

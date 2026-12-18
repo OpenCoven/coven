@@ -4,6 +4,7 @@ mod activity;
 mod checklist;
 mod checkout;
 mod collections;
+pub(super) use collections::{CHATS, CONNECTIONS, FAMILIARS};
 mod edits;
 mod github;
 mod library;

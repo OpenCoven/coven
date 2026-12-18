@@ -188,7 +188,8 @@ impl App {
                         let return_to_chats = view.from_chats;
                         self.rail.history = None;
                         if return_to_chats {
-                            self.browser.open_collections(5);
+                            self.browser
+                                .open_collections(crate::tui::chat::browser::CHATS);
                         }
                     }
                     K::F(5) => self.browser.open_project_session(&view.session),

@@ -11,7 +11,7 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{layout::Rect, Frame};
 use records::Record;
 pub(super) use records::Snapshot;
-use records::CHATS;
+pub(in crate::tui::chat) use records::{CHATS, CONNECTIONS, FAMILIARS};
 use unicode_segmentation::UnicodeSegmentation;
 type Row<'a> = &'a Record;
 
@@ -396,6 +396,19 @@ impl Collections {
             }
             return;
         }
+        // Keep the old harness and chat shortcuts outside the filter editor.
+        if self.search.is_none() || self.sheet == Sheet::Menu {
+            let tab = match key {
+                Char(c @ '1'..='4') => Some(c as usize - '1' as usize),
+                Char('5') => Some(CONNECTIONS),
+                Char('6') => Some(CHATS),
+                _ => None,
+            };
+            if let Some(tab) = tab {
+                self.switch(tab);
+                return;
+            }
+        }
         if self.sheet == Sheet::Menu {
             let n = TABS.len() + 2;
             match key {
@@ -409,7 +422,6 @@ impl Collections {
                 Char('0') => self.projects = true,
                 Enter if self.menu_idx == TABS.len() + 1 => self.projects = true,
                 Enter => self.switch(self.menu_idx),
-                Char(c @ '1'..='6') => self.switch(c as usize - '1' as usize),
                 _ => {}
             }
             return;
@@ -456,7 +468,6 @@ impl Collections {
                 p.focus = !p.focus;
                 p.scroll = 0;
             }
-            Char(c @ '1'..='6') => self.switch(c as usize - '1' as usize),
             Tab | BackTab => self
                 .switch((self.page.tab + if key == Tab { 1 } else { TABS.len() - 1 }) % TABS.len()),
             Char('/') => {

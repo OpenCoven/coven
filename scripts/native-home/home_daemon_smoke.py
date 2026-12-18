@@ -130,6 +130,21 @@ def exercise(binary, env, project, captures, detached_only=False):
             click("Exit focus")
             expect("Settings", DRAFT, REPLY)
             send(b"\x1bOR")  # F3
+            expect("Recent sessions", SEED, "Connections", "Familiars", "Chats",
+                   absent=("Providers", "Accounts", "Harnesses"))
+            click("Connections")
+            expect("Local harnesses", "Codex", "OpenAI", "Installed", "Not verified",
+                   "coven setup codex", "Latest session")
+            snapshot(captures, "11-connections", screen)
+            send(b"/openai\r")
+            expect("1 / 1", "Codex", absent=("Anthropic",))
+            send(b"\r")
+            expect("Local harnesses", "manages sign-in", "coven setup codex")
+            click("Latest session")
+            expect("Recent sessions", SEED)
+            send(b"\x1b[D")
+            expect("Local harnesses", "1 / 1", "manages sign-in")
+            send(b"1")
             expect("Recent sessions", SEED)
             send(b"\r")
             expect("Session review", "Overview", "Changes", "Activity", "Evidence",

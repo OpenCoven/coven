@@ -14,11 +14,9 @@ use crate::{
 
 pub(super) const LIMIT: usize = 100;
 const SESSIONS: usize = 0;
-const PROVIDERS: usize = 1;
-const ACCOUNTS: usize = 2;
-const FAMILIARS: usize = 3;
-const HARNESSES: usize = 4;
-pub(super) const CHATS: usize = 5;
+pub(in crate::tui::chat) const CONNECTIONS: usize = 1;
+pub(in crate::tui::chat) const FAMILIARS: usize = 2;
+pub(in crate::tui::chat) const CHATS: usize = 3;
 
 #[derive(Default)]
 pub struct Snapshot {
@@ -92,7 +90,6 @@ pub(super) fn snapshot(
     sessions: Option<Vec<SessionRecord>>,
 ) -> Snapshot {
     let mut result = Snapshot::default();
-    result.inventory(harness::configured_harnesses());
     let mut sessions = sessions.unwrap_or_else(|| {
         result.errors[SESSIONS] = Some("Daemon unavailable");
         Vec::new()
@@ -100,6 +97,7 @@ pub(super) fn snapshot(
     sessions.truncate(MAX_LISTED_SESSIONS);
     sessions.retain(|s| s.archived_at.is_none());
     sessions.sort_by_cached_key(|s| Reverse(parse_rfc3339(&s.updated_at).ok()));
+    result.inventory(harness::configured_harnesses(), &sessions);
     result.roster(home, &sessions);
     result.tabs[SESSIONS] = sessions
         .iter()
@@ -141,7 +139,7 @@ impl Snapshot {
     }
 
     fn harness_label(&self, id: &str) -> String {
-        self.lookup(HARNESSES, id)
+        self.lookup(CONNECTIONS, id)
             .map_or_else(|| display(id), |h| h.title.clone())
     }
 
@@ -158,8 +156,8 @@ impl Snapshot {
             .and_then(|id| self.lookup(FAMILIARS, id))
             .map(|f| (FAMILIARS, f.id.clone()))
             .or_else(|| {
-                self.lookup(HARNESSES, &s.harness)
-                    .map(|h| (HARNESSES, h.id.clone()))
+                self.lookup(CONNECTIONS, &s.harness)
+                    .map(|h| (CONNECTIONS, h.id.clone()))
             });
         let (time, date) = updated(&s.updated_at);
         let state = status(&s.status);
@@ -313,13 +311,17 @@ impl Snapshot {
 
     // Installation only reports local executable discovery. Never infer the
     // signed-in account, active model or remote availability from it.
-    fn inventory(&mut self, configured: anyhow::Result<Vec<HarnessSummary>>) {
-        let inventory = configured.unwrap_or_else(|_| {
-            for tab in [PROVIDERS, ACCOUNTS, HARNESSES] {
-                self.errors[tab] = Some("Adapters unavailable · showing built-ins");
-            }
+    fn inventory(
+        &mut self,
+        configured: anyhow::Result<Vec<HarnessSummary>>,
+        sessions: &[SessionRecord],
+    ) {
+        let mut inventory = configured.unwrap_or_else(|_| {
+            self.errors[CONNECTIONS] = Some("Adapters unavailable · showing built-ins");
             harness::built_in_harnesses()
         });
+        // Put installed tools first, preserving the picker order within each group.
+        inventory.sort_by_key(|h| !h.available);
         for h in inventory.into_iter().take(LIMIT) {
             let (provider, setup) = match h.id.as_str() {
                 "claude" => ("Anthropic", Some(ProviderId::Claude)),
@@ -335,84 +337,60 @@ impl Snapshot {
             } else {
                 "Not found"
             };
-            let mut body = Vec::new();
+            let source = match h.source.as_str() {
+                "bundled" => "Built-in",
+                _ if h.id == "agy" => "Experimental",
+                _ => "Adapter",
+            };
+            let quote = if h.available {
+                (
+                    "Account",
+                    format!("Use {label} to check which account is signed in."),
+                )
+            } else {
+                (
+                    "Local setup",
+                    "Install the CLI or check your PATH, then press R to refresh.".into(),
+                )
+            };
+            let mut meta = vec![
+                ("Provider", provider.into()),
+                ("Account", "Not verified".into()),
+                ("Command", display(&h.executable)),
+                ("Source", display(&h.source)),
+            ];
+            let mut body = vec![(
+                "Account",
+                format!("{label} manages sign-in. This view only checks for the local executable."),
+            )];
+            // Never present commands from third-party manifests as setup instructions.
+            if !h.available && h.source == "bundled" {
+                body.push(("Installation", display(&h.install_hint)));
+            }
             if let Some(id) = setup {
-                body.push(("Setup command", format!("coven setup {}", id.as_str())));
+                meta.push(("Sign in", format!("coven setup {}", id.as_str())));
+            } else if h.id == "agy" {
+                body.push((
+                    "Antigravity",
+                    "Sign in through the interactive Antigravity CLI.".into(),
+                ));
             }
-            body.push((
-                "Availability",
-                "Local discovery checks for the executable. No provider request was made.".into(),
-            ));
-            let known = setup.is_some() || h.id == "agy";
-            if known {
-                self.tabs[PROVIDERS].push(Record {
-                    id: h.id.clone(),
-                    title: provider.into(),
-                    subtitle: label.clone(),
-                    status: if setup.is_some() {
-                        "External"
-                    } else {
-                        "Experimental"
-                    }
-                    .into(),
-                    mark: mark(provider),
-                    byline: "Provider".into(),
-                    meta: vec![
-                        ("Harness", label.clone()),
-                        ("Profile", "Harness managed".into()),
-                        ("Sign-in", "Unknown".into()),
-                        ("Local CLI", local.into()),
-                    ],
-                    quote: (
-                        "Connection",
-                        format!("{label} manages sign-in and model selection."),
-                    ),
-                    body: body.clone(),
-                    link: Some((ACCOUNTS, h.id.clone())),
-                    ..Default::default()
-                });
-                self.tabs[ACCOUNTS].push(Record {
-                    id: h.id.clone(),
-                    title: label.clone(),
-                    subtitle: format!("{provider} · External"),
-                    status: "Unknown".into(),
-                    mark: mark(&label),
-                    byline: "Account profile".into(),
-                    meta: vec![
-                        ("Provider", provider.into()),
-                        ("Sign-in", label.clone()),
-                        ("Status", "Unknown".into()),
-                        ("Local CLI", local.into()),
-                    ],
-                    quote: (
-                        "Sign-in status",
-                        format!("Check the active account in {label}."),
-                    ),
-                    body: vec![(
-                        "Privacy",
-                        "Account details stay with the harness. This view reads no credentials."
-                            .into(),
-                    )],
-                    link: Some((HARNESSES, h.id.clone())),
-                    ..Default::default()
-                });
-            }
-            self.tabs[HARNESSES].push(Record {
-                link: known.then(|| (PROVIDERS, h.id.clone())),
+            let link = sessions
+                .iter()
+                .take(LIMIT)
+                .find(|s| s.harness == h.id)
+                .map(|s| (SESSIONS, s.id.clone()));
+            self.tabs[CONNECTIONS].push(Record {
                 id: h.id,
                 subtitle: provider.into(),
                 status: local.into(),
                 mark: mark(&label),
-                byline: "Harness".into(),
-                meta: vec![
-                    ("Provider", provider.into()),
-                    ("Command", display(&h.executable)),
-                    ("Sign-in", "Unknown".into()),
-                    ("Source", display(&h.source)),
-                ],
-                quote: ("Local setup", format!("{label} · {local}")),
+                byline: source.into(),
+                meta,
+                quote,
                 title: label,
                 body,
+                link,
                 ..Default::default()
             });
         }
@@ -473,31 +451,64 @@ mod tests {
         assert!(result.tabs[SESSIONS].is_empty());
         assert_eq!(result.tabs[FAMILIARS][0].status, "Unknown");
         assert_eq!(result.tabs[FAMILIARS][0].meta[2].1, "Unavailable");
-        assert!(result.lookup(HARNESSES, "codex").is_some());
+        assert!(result.lookup(CONNECTIONS, "codex").is_some());
         assert!(!crate::api::store_path(home.path()).exists());
     }
 
     #[test]
     fn adapter_failure_exposes_only_builtins_and_a_generic_notice() {
         let mut result = Snapshot::default();
-        result.inventory(Err(anyhow::anyhow!("private path")));
-        for tab in [PROVIDERS, ACCOUNTS, HARNESSES] {
-            assert_eq!(
-                result.errors[tab],
-                Some("Adapters unavailable · showing built-ins")
-            );
-            for record in &result.tabs[tab] {
-                if let Some((target, id)) = &record.link {
-                    assert!(result.lookup(*target, id).is_some());
-                }
-            }
-        }
+        result.inventory(Err(anyhow::anyhow!("private path")), &[]);
         assert_eq!(
-            result.lookup(PROVIDERS, "claude").unwrap().title,
-            "Anthropic"
+            result.errors[CONNECTIONS],
+            Some("Adapters unavailable · showing built-ins")
         );
-        assert_eq!(result.lookup(ACCOUNTS, "claude").unwrap().status, "Unknown");
-        assert!(result.lookup(PROVIDERS, "coven-code").is_none());
+        assert_eq!(
+            result.tabs[CONNECTIONS].len(),
+            harness::built_in_harnesses().len()
+        );
+        let claude = result.lookup(CONNECTIONS, "claude").unwrap();
+        assert_eq!(claude.subtitle, "Anthropic");
+        assert!(claude.meta.contains(&("Account", "Not verified".into())));
+        assert!(claude
+            .meta
+            .contains(&("Sign in", "coven setup claude".into())));
+        assert!(result
+            .lookup(CONNECTIONS, "coven-code")
+            .unwrap()
+            .meta
+            .iter()
+            .all(|(k, _)| *k != "Sign in"));
+    }
+
+    #[test]
+    fn connections_group_provider_and_account_without_inventing_credentials_or_setup() {
+        let mut result = Snapshot::default();
+        let mut tools = harness::built_in_harnesses();
+        for h in &mut tools {
+            h.available = h.id == "claude";
+        }
+        let mut adapter = tools[0].clone();
+        adapter.id = "agy".into();
+        adapter.label = "Antigravity".into();
+        adapter.source = "manifest".into();
+        adapter.executable = "agy".into();
+        adapter.install_hint = "untrusted setup".into();
+        tools.push(adapter);
+        let recent = test_session("current", "claude", "Latest", "completed");
+        let old = test_session("older", "claude", "Old", "completed");
+        result.inventory(Ok(tools), &[recent, old]);
+        let rows = &result.tabs[CONNECTIONS];
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].id, "claude");
+        assert_eq!(rows[0].link, Some((SESSIONS, "current".into())));
+        assert!(rows[0].matches("anthropic installed claude"));
+        let agy = result.lookup(CONNECTIONS, "agy").unwrap();
+        assert_eq!(agy.byline, "Experimental");
+        assert!(agy.matches("google agy"));
+        assert!(!agy.matches("untrusted"));
+        assert!(!agy.matches("coven setup"));
+        assert!(agy.link.is_none());
     }
 
     #[test]
@@ -519,7 +530,7 @@ mod tests {
         assert_eq!(result.tabs[FAMILIARS][0].title, "Nova");
         assert_eq!(
             result.tabs[SESSIONS][0].link,
-            Some((HARNESSES, "claude".into()))
+            Some((CONNECTIONS, "claude".into()))
         );
     }
 
@@ -540,6 +551,6 @@ mod tests {
         assert_eq!(row.status, "Running");
         assert!(row.time.contains(':'));
         assert_eq!(row.meta[1].1, "Unbound");
-        assert_eq!(row.link, Some((HARNESSES, "codex".into())));
+        assert_eq!(row.link, Some((CONNECTIONS, "codex".into())));
     }
 }

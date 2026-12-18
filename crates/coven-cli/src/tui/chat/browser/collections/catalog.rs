@@ -7,28 +7,17 @@ use super::{
 use crossterm::event::KeyCode::*;
 use ratatui::{buffer::Buffer, layout::Rect, style::Color};
 use unicode_segmentation::UnicodeSegmentation;
-pub(super) const TABS: [&str; 6] = [
-    "Sessions",
-    "Providers",
-    "Accounts",
-    "Familiars",
-    "Harnesses",
-    "Chats",
-];
-const HEADINGS: [&str; 6] = [
+pub(super) const TABS: [&str; 4] = ["Sessions", "Connections", "Familiars", "Chats"];
+const HEADINGS: [&str; TABS.len()] = [
     "Recent sessions",
-    "Model providers",
-    "Sign-in profiles",
-    "Your familiars",
     "Local harnesses",
+    "Your familiars",
     "Project chats",
 ];
-const HINTS: [&str; 6] = [
+const HINTS: [&str; TABS.len()] = [
     "Search by title, familiar, harness, or state…",
-    "Search by provider or harness…",
-    "Search by provider, harness, or sign-in method…",
+    "Search by harness, provider, or status…",
     "Search by name, revision, or recent work…",
-    "Search by harness, provider, or availability…",
     "Search chats in this directory…",
 ];
 fn tone(s: &str) -> Color {
@@ -160,7 +149,7 @@ pub(super) fn header(c: &mut Canvas, tabs: &[&str], tab: usize, phase: f32) -> i
     } else {
         command(c, 0, tab_y, &(tab + 1).to_string(), Action::View(tab));
         c.put(4, tab_y, tabs[tab], FOCUS, true);
-        c.hit(3, tab_y, 11, 1, Action::OpenMenu);
+        c.hit(3, tab_y, 1 + width(tabs[tab]), 1, Action::OpenMenu);
         if !tiny {
             line(c, 0, tab_y + 1, 4 + width(tabs[tab]), LAV);
         }
@@ -218,10 +207,8 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
             (
                 [
                     "No sessions yet",
-                    "No providers",
-                    "No sign-in profiles",
-                    "No familiars yet",
                     "No harnesses",
+                    "No familiars yet",
                     "No chats in this directory",
                 ][tab],
                 "R to refresh",
@@ -639,7 +626,9 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
         end -= 1;
     }
     let link = related.map(|(tab, idx)| {
-        if tab == 0 {
+        if v.page.tab == super::CONNECTIONS {
+            "Latest session".to_string()
+        } else if tab == 0 {
             "View session".to_string()
         } else {
             format!("View {}", v.data.tabs[tab][idx].title)
