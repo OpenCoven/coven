@@ -127,6 +127,8 @@ def exercise(binary, env, project, captures, detached_only=False):
                 line = next(row for row in screen.display if label in row)
                 assert line.startswith("│") and line.endswith("│"), (label, line)
             snapshot(captures, "09-focus", screen)
+            canvas = {screen.buffer[y][x].bg for y in range(2, 16) for x in range(screen.columns)}
+            assert len(canvas) == 1 and "default" not in canvas, canvas
             click("Exit focus")
             expect("Settings", DRAFT, REPLY)
             send(b"\x1bOR")  # F3

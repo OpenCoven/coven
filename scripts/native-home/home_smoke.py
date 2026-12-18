@@ -215,6 +215,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         welcome, menu = "What are we working on?", "Familiar · visual profile"
         expect(welcome, "Settings", "Message Jev", timeout=15)
         snapshot(captures, "01-home", screen)
+        # Static truecolor art and its empty margins share one canvas, including
+        # under the signal. A low-step radial tint leaves bands on wide panes.
+        canvas = {screen.buffer[y][x].bg for y in range(1, 30) for x in range(33, 119)}
+        assert len(canvas) == 1 and "default" not in canvas, canvas
         assert all("▀" not in row for row in screen.display)
         assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
         assert screen.display[4][1] == "╭" and screen.display[6][1] == "╰"

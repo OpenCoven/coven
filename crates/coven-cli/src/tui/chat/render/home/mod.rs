@@ -353,7 +353,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     };
     let stage = Rect::new(area.x + inset, area.y, area.width - inset, area.height);
     let buf = f.buffer_mut();
-    // A quiet wash behind the artwork, derived from this profile only.
+    // Keep static backgrounds flat. Only explicit motion paints a field.
     if app.focus_chat {
         fill(buf, stage, BG);
         Block::default()
@@ -363,19 +363,6 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             .render(Rect::new(stage.x, stage.y, stage.width, 1), buf);
     } else {
         card(buf, stage, BG, mix(BG, accent, 12));
-    }
-    if matches!(theme::mode(), theme::TerminalMode::TrueColor) {
-        for y in stage.y + 1..stage.bottom() - 1 {
-            let v = ((y - stage.y) as f32 / stage.height as f32 - 0.33) * 1.55;
-            for x in stage.x + 1..stage.right() - 1 {
-                let u = ((x - stage.x) as f32 / stage.width as f32 - 0.57) * 2.12;
-                let glow = (1.0 - u * u - v * v).max(0.).powi(2);
-                let k = (glow * 4.0).round() as u16;
-                if k > 0 {
-                    buf[(x, y)].set_bg(mix(BG, accent, k));
-                }
-            }
-        }
     }
     let inner = stage.inner(Margin::new(1, 1));
     let margin = if inner.width >= 76 {
