@@ -601,25 +601,33 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32, phase: f
         let name = crop(mark, n);
         c.field(tx, iy, &name, mark);
         c.put(tx, iy, &name, INK, true);
-        let note = if tab == 0 {
-            let familiar = row
-                .meta
-                .iter()
-                .find(|(k, _)| *k == "Familiar")
-                .map_or("", |(_, s)| s);
-            format!("{} · {familiar}", row.title)
-        } else if tab == super::CONNECTIONS {
-            if row.byline == "Experimental" {
-                format!("{} · Experimental", row.subtitle)
-            } else {
-                row.subtitle.clone()
-            }
-        } else {
-            row.byline.clone()
+        // Each value owns its cells. A hover on a cropped title should copy
+        // the whole title without the separator or the adjacent familiar.
+        let (primary, secondary) = match tab {
+            0 => (
+                row.title.as_str(),
+                row.meta
+                    .iter()
+                    .find(|(k, _)| *k == "Familiar")
+                    .map(|(_, s)| s.as_str()),
+            ),
+            super::CONNECTIONS => (
+                row.subtitle.as_str(),
+                (row.byline == "Experimental").then_some(row.byline.as_str()),
+            ),
+            _ => (row.byline.as_str(), None),
         };
-        let note_visible = crop(&note, n);
-        c.field(tx, iy + 1, &note_visible, &note);
-        c.put(tx, iy + 1, &note_visible, DIM, false);
+        let text = crop(primary, n);
+        c.field(tx, iy + 1, &text, primary);
+        c.put(tx, iy + 1, &text, DIM, false);
+        let remaining = n - width(primary) - 3;
+        if let Some(tag) = secondary.filter(|_| remaining >= 3) {
+            let pos = tx + width(primary);
+            c.put(pos, iy + 1, " · ", HINT, false);
+            let text = crop(tag, remaining);
+            c.field(pos + 3, iy + 1, &text, tag);
+            c.put(pos + 3, iy + 1, &text, DIM, false);
+        }
         let title_y = iy + if roomy { 3 } else { 2 };
         let status = crop(&format!("● {}", row.status), avail);
         c.field(x + 2, title_y, status.trim_start_matches("● "), &row.status);

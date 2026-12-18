@@ -7,6 +7,7 @@ Requires Python 3.9+, pyte, git, and home_smoke.py alongside this script.
 Example: python3 home_daemon_smoke.py target/debug/coven --screenshots ./frames
 """
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -56,6 +57,8 @@ def exercise(binary, env, project, captures, detached_only=False):
     # A session label can precede its lower border by a PTY read.
     # Match only frames the native loop has finished presenting.
     pending = bytearray()
+    clipboard = bytearray()
+    osc52 = b"\x1b]52;c;"
     frame_end = b"\x1b[?2026l"
 
     def pump():
@@ -63,6 +66,7 @@ def exercise(binary, env, project, captures, detached_only=False):
             data = os.read(master, 65536)
             cursor_query = b"\x1b[6n" in pending[-3:] + data
             pending.extend(data)
+            clipboard.extend(data)
             end = pending.rfind(frame_end)
             if end >= 0:
                 boundary = end + len(frame_end)
@@ -96,7 +100,8 @@ def exercise(binary, env, project, captures, detached_only=False):
         raise AssertionError(f"Cannot click {label!r}")
 
     try:
-        proc = subprocess.Popen([str(binary), "tui", "--native"], cwd=project, env=env,
+        proc = subprocess.Popen([str(binary), "tui", "--native"], cwd=project,
+                                env={**env, "SSH_CONNECTION": "fixture"},
                                 stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=controlling_tty)
         expect("What are we working on?", "Settings", "Message Jev")
@@ -141,6 +146,18 @@ def exercise(binary, env, project, captures, detached_only=False):
             resize(144, 48)
             expect("Workspace", "Recent sessions", SEED)
             snapshot(captures, "12-workspace", screen)
+            # Inspect the OSC 52 output in the private PTY, leaving the host clipboard alone.
+            y, hero = next((i, row) for i, row in enumerate(screen.display, 1)
+                           if PROMPT + " · Unbound" in row)
+            x = hero.index(PROMPT + " · Unbound") + 1
+            clipboard.clear()
+            send(f"\x1b[<35;{x};{y}M".encode())
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and b"\x07" not in clipboard.partition(osc52)[2]:
+                pump()
+            payload, terminator, _ = clipboard.partition(osc52)[2].partition(b"\x07")
+            assert terminator, "Missing OSC 52 clipboard response"
+            assert base64.b64decode(payload, validate=True) == PROMPT.encode(), payload
             click("◫")
             expect("Recent sessions", SEED, absent=("Workspace",))
             send(b"\x1b[17~")  # F6
