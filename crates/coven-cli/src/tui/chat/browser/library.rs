@@ -136,7 +136,7 @@ impl Library {
         } else {
             self.saved.insert(0, p);
             self.saved.truncate(SAVED);
-            "Bookmarked · B library"
+            "Bookmarked"
         }
     }
     pub fn remove(&mut self, index: usize) {

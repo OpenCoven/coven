@@ -395,6 +395,13 @@ enum Launch {
 }
 
 pub(super) fn evaluate(vector: &Value) -> Result<(bool, Vec<Value>), &'static str> {
+    evaluate_with(vector, observe)
+}
+
+fn evaluate_with(
+    vector: &Value,
+    mut observe: impl FnMut(Scenario) -> Result<Outcome, &'static str>,
+) -> Result<(bool, Vec<Value>), &'static str> {
     let vectors: VectorSet = serde_json::from_value(vector.clone()).map_err(|_| INVALID)?;
     // Every scenario, once each.
     if vectors.schema_version != SCHEMA || vectors.cases.len() != Scenario::ALL.len() {
@@ -635,19 +642,44 @@ fn resign(authentication: &mut Value) {
 mod tests {
     use super::*;
 
-    /// Every checked-in case ends as its vector says. The message names each
-    /// case that does not, with what it ended as.
-    #[test]
-    fn checked_in_vectors_match() {
-        let vector: Value = serde_json::from_str(include_str!(
-            "../../../../../conformance/automations/runner/scoped-read-authority.vectors.json"
-        ))
+    const VECTORS: &str = include_str!(
+        "../../../../../conformance/automations/runner/scoped-read-authority.vectors.json"
+    );
+
+    // Only the checked-in test reports scenario names. Never print the
+    // harness error or data from a supplied vector.
+    fn check_vectors(mut run_case: impl FnMut(Scenario) -> Result<Outcome, &'static str>) {
+        let vector: Value = serde_json::from_str(VECTORS).unwrap();
+        let (passed, observations) = evaluate_with(&vector, |scenario| {
+            Ok(run_case(scenario).unwrap_or_else(|_| panic!("execution failed for {scenario:?}")))
+        })
         .unwrap();
-        let (passed, observations) = evaluate(&vector).unwrap();
         let wrong: Vec<&Value> = observations
             .iter()
             .filter(|observation| observation["matches"] != json!(true))
             .collect();
         assert!(passed, "{}", serde_json::to_string_pretty(&wrong).unwrap());
+    }
+
+    #[test]
+    fn checked_in_vectors_match() {
+        check_vectors(observe);
+    }
+
+    #[test]
+    fn execution_error_names_the_failing_scenario() {
+        let vectors: VectorSet = serde_json::from_str(VECTORS).unwrap();
+        let mut cases = vectors.cases.into_iter();
+        let first = cases.next().unwrap();
+        let second = cases.next().unwrap();
+        let panic = std::panic::catch_unwind(move || {
+            let mut results = [Ok(first.expected), Err("private fixture detail")].into_iter();
+            check_vectors(|_| results.next().unwrap());
+        })
+        .expect_err("the second observation must abort the test");
+        assert_eq!(
+            panic.downcast_ref::<String>().unwrap(),
+            &format!("execution failed for {:?}", second.scenario)
+        );
     }
 }

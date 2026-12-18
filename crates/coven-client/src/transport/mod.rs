@@ -250,12 +250,10 @@ fn request_with_peer(
 
 #[cfg(unix)]
 mod unix;
-#[cfg(target_os = "linux")]
-pub(crate) use unix::unix_process_identity;
 #[cfg(unix)]
 pub(crate) use unix::{
     request_retaining_connection, request_with_timeout, request_with_timeout_bound,
-    AuthenticatedUnixResponse,
+    unix_process_identity, AuthenticatedUnixResponse,
 };
 #[cfg(any(windows, test))]
 mod windows;

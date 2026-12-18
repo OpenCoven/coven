@@ -193,7 +193,18 @@ pub(crate) fn probe_stdout(
     total_deadline: Instant,
     output_limit: usize,
 ) -> Option<(std::process::ExitStatus, Vec<u8>)> {
-    probe_stdout_diagnostic(binary, args, total_deadline, output_limit).ok()
+    probe_stdout_diagnostic(binary, args, total_deadline, output_limit, None).ok()
+}
+
+/// Monotonic observations only. The reader runs independently and may still
+/// be waiting for EOF when the parent has to terminate the process tree.
+#[derive(Default)]
+pub(crate) struct ProbeTiming {
+    pub interval: Option<(Instant, Duration)>,
+    pub spawned: Option<Instant>,
+    pub first_byte: Option<Instant>,
+    pub stdout_eof: Option<Instant>,
+    pub exited: Option<Instant>,
 }
 
 // Only static failure phases may cross the installer boundary. In particular,
@@ -203,6 +214,7 @@ pub(crate) fn probe_stdout_diagnostic(
     args: &[&str],
     total_deadline: Instant,
     output_limit: usize,
+    mut timing: Option<&mut ProbeTiming>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), &'static str> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -220,6 +232,10 @@ pub(crate) fn probe_stdout_diagnostic(
     let (mut child, mut process_tree) =
         crate::pty_runner::spawn_strict_child_process_tree(&mut command)
             .map_err(|_| "launch failed")?;
+    let first_byte = timing.as_deref_mut().map(|t| {
+        t.spawned = Some(Instant::now());
+        std::sync::Arc::new(std::sync::OnceLock::new())
+    });
     let terminate_and_reap = |process_tree: &mut crate::pty_runner::StrictChildProcessTree,
                               child: &mut std::process::Child| {
         process_tree.terminate(child);
@@ -244,12 +260,21 @@ pub(crate) fn probe_stdout_diagnostic(
         }
     };
     let (sender, receiver) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+    let reader_start = first_byte.clone();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = stdout
-            .take((output_limit + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
+        let result = (|| {
+            let mut stream = stdout.take((output_limit + 1) as u64);
+            if let Some(first_byte) = reader_start {
+                // Count this byte against the same cap, even on overflow.
+                if (&mut stream).take(1).read_to_end(&mut bytes)? == 0 {
+                    return Ok(bytes);
+                }
+                let _ = first_byte.set(Instant::now());
+            }
+            stream.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })();
         let _ = sender.send(result);
     });
 
@@ -261,8 +286,18 @@ pub(crate) fn probe_stdout_diagnostic(
             // The reader wakes us as soon as stdout is complete. Still check
             // the direct child regularly if a descendant inherits the pipe.
             let remaining = probe_deadline.saturating_duration_since(Instant::now());
-            match receiver.recv_timeout(remaining.min(Duration::from_millis(10))) {
-                Ok(Ok(bytes)) if bytes.len() <= output_limit => output = Some(bytes),
+            let received = receiver.recv_timeout(remaining.min(Duration::from_millis(10)));
+            // Snapshot the reader before any timeout cleanup can close the pipe.
+            if let (Some(t), Some(first_byte)) = (timing.as_deref_mut(), &first_byte) {
+                t.first_byte = first_byte.get().copied();
+            }
+            match received {
+                Ok(Ok(bytes)) if bytes.len() <= output_limit => {
+                    if let Some(t) = timing.as_deref_mut() {
+                        t.stdout_eof = Some(Instant::now());
+                    }
+                    output = Some(bytes);
+                }
                 Ok(Ok(_)) => {
                     terminate_and_reap(&mut process_tree, &mut child);
                     return Err("output limit exceeded");
@@ -278,6 +313,9 @@ pub(crate) fn probe_stdout_diagnostic(
         if status.is_none() {
             match child.try_wait() {
                 Ok(Some(exit_status)) => {
+                    if let Some(t) = timing.as_deref_mut() {
+                        t.exited = Some(Instant::now());
+                    }
                     status = Some(exit_status);
                     // The direct engine has exited. Terminate anything it left
                     // behind before waiting for pipe EOF; a descendant that
@@ -395,7 +433,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent.exe");
         let probe =
-            |deadline| probe_stdout_diagnostic(&missing, &["--version"], deadline, 16 * 1024);
+            |deadline| probe_stdout_diagnostic(&missing, &["--version"], deadline, 16 * 1024, None);
         assert_eq!(probe(Instant::now()).unwrap_err(), "deadline expired");
         assert_eq!(
             probe(Instant::now() + PROBE_TIMEOUT).unwrap_err(),
@@ -416,6 +454,7 @@ mod tests {
                 &["-c", script],
                 Instant::now() + PROBE_TIMEOUT,
                 4,
+                Some(&mut ProbeTiming::default()),
             )
         };
         // EOF by itself is not success. The direct child can still fail.

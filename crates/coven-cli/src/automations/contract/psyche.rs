@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 
 pub(crate) mod placement;
 pub(crate) const PLACEMENT: &str = "coven.psyche.role-catalog.v3";
+mod report_input;
+pub use report_input::InputProjection;
+pub(crate) use report_input::Report;
+
 pub(crate) const RUNTIME: &str = "psyche";
 pub(crate) const PROFILE: &str = "coven.psyche.invocation.v1";
 pub(crate) const HOST_ADMISSION: &str = "coven.psyche.host-admission.v1";
@@ -324,6 +328,24 @@ pub(crate) fn validate_definition(def: &RoutineDefinition) -> Result<(), String>
         .authority
         .as_ref()
         .and_then(|a| a.psyche_request.as_ref());
+    if let Some(authority) = def
+        .authority
+        .as_ref()
+        .filter(|a| a.psyche_input_projection.is_some())
+    {
+        if authority.proposal_safe
+            || !authority
+                .psyche_finite_outcome
+                .as_deref()
+                .is_some_and(|v| v.starts_with(FINITE_REFERENCE))
+            || !action.is_some_and(|request| report_input::validate_template(request).is_ok())
+        {
+            return Err(
+                "A disposable report requires an owner registration and a canonical v2 expectation"
+                    .into(),
+            );
+        }
+    }
     if let Some(pin) = def
         .authority
         .as_ref()

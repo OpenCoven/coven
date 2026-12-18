@@ -2639,6 +2639,32 @@ struct SessionCursor {
     id: String,
 }
 
+fn session_page_sql(include_archived: bool, has_cursor: bool) -> String {
+    let archive_filter = if include_archived {
+        ""
+    } else {
+        "WHERE archived_at IS NULL"
+    };
+    let cursor_filter = if has_cursor {
+        if include_archived {
+            "WHERE (created_at, id) < (?1, ?2)"
+        } else {
+            "AND (created_at, id) < (?1, ?2)"
+        }
+    } else {
+        ""
+    };
+    format!(
+        "SELECT
+            {SESSION_COLUMNS}
+        FROM sessions
+        {archive_filter}
+        {cursor_filter}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?3"
+    )
+}
+
 pub fn list_session_page(conn: &Connection, query: SessionListQuery<'_>) -> Result<SessionPage> {
     if query.limit == 0 || query.limit > MAX_SESSION_PAGE_LIMIT {
         anyhow::bail!(
@@ -2647,30 +2673,9 @@ pub fn list_session_page(conn: &Connection, query: SessionListQuery<'_>) -> Resu
         );
     }
     let cursor = query.cursor.map(decode_session_cursor).transpose()?;
-    let archive_filter = if query.include_archived {
-        ""
-    } else {
-        "WHERE archived_at IS NULL"
-    };
-    let cursor_filter = if cursor.is_some() {
-        if query.include_archived {
-            "WHERE (created_at < ?1 OR (created_at = ?1 AND id < ?2))"
-        } else {
-            "AND (created_at < ?1 OR (created_at = ?1 AND id < ?2))"
-        }
-    } else {
-        ""
-    };
+    let sql = session_page_sql(query.include_archived, cursor.is_some());
     let mut statement = conn
-        .prepare(&format!(
-            "SELECT
-                {SESSION_COLUMNS}
-            FROM sessions
-            {archive_filter}
-            {cursor_filter}
-            ORDER BY created_at DESC, id DESC
-            LIMIT ?3"
-        ))
+        .prepare(&sql)
         .context("failed to prepare paginated session list query")?;
     let limit = i64::try_from(query.limit + 1).expect("bounded session page limit fits i64");
     let mut sessions = match cursor {
@@ -3920,14 +3925,13 @@ fn pragma_integrity_check(conn: &Connection) -> Result<Vec<String>> {
 }
 
 pub fn insert_event(conn: &Connection, record: &EventRecord) -> Result<()> {
-    let config = PrivacyConfig::default();
-    let redacted_payload = privacy::redact_payload_json_with_config(&record.payload_json, &config);
-    let sensitive = redacted_payload != record.payload_json;
+    let compiled = privacy::CompiledPrivacyConfig::default_shared();
+    let (redacted_payload, sensitive) = compiled.redact_payload_json_cow(&record.payload_json);
     let redaction_status = if sensitive { "redacted" } else { "clean" };
     insert_event_raw(
         conn,
         record,
-        &redacted_payload,
+        redacted_payload.as_ref(),
         redaction_status,
         sensitive,
         None,
@@ -3948,59 +3952,136 @@ pub fn insert_event_with_privacy_and_adoption(
     record: &EventRecord,
     request_adoption_id: Option<&str>,
 ) -> Result<()> {
-    let config = privacy::load_config(coven_home).unwrap_or_default();
-    let redacted_payload = privacy::redact_payload_json_with_config(&record.payload_json, &config);
-    let sensitive = redacted_payload != record.payload_json;
-    let mut redaction_status = if sensitive { "redacted" } else { "clean" };
+    let compiled = privacy::load_compiled_config(coven_home)
+        .unwrap_or_else(|_| privacy::CompiledPrivacyConfig::default_shared());
+    insert_event_with_compiled_privacy(conn, coven_home, record, &compiled, request_adoption_id)
+}
+
+pub(crate) fn insert_event_with_compiled_privacy(
+    conn: &Connection,
+    coven_home: &Path,
+    record: &EventRecord,
+    compiled: &privacy::CompiledPrivacyConfig,
+    request_adoption_id: Option<&str>,
+) -> Result<()> {
+    let (redacted_payload, sensitive) = compiled.redact_payload_json_cow(&record.payload_json);
+    let redaction_status = if sensitive { "redacted" } else { "clean" };
     insert_event_raw(
         conn,
         record,
-        &redacted_payload,
+        redacted_payload.as_ref(),
         redaction_status,
         sensitive,
         request_adoption_id,
     )?;
 
-    if config.persist_raw_artifacts && sensitive {
-        let artifact_result = retention_expires_at(
+    if compiled.config.persist_raw_artifacts && sensitive {
+        persist_sensitive_artifact_for_event(
+            conn,
+            coven_home,
+            &record.id,
+            &record.session_id,
+            &record.kind,
             &record.created_at,
-            config.raw_artifact_retention_days.max(1),
-        )
-        .and_then(|expires_at| {
-            SensitiveArtifactStore::load(coven_home)
-                .and_then(|store| {
-                    store.encrypt(
-                        &record.session_id,
-                        &record.id,
-                        &record.kind,
-                        record.payload_json.as_bytes(),
-                    )
-                })
-                .and_then(|encrypted| {
-                    insert_sensitive_artifact(
-                        conn,
-                        &SensitiveArtifactRecord {
-                            id: record.id.clone(),
-                            session_id: record.session_id.clone(),
-                            event_id: record.id.clone(),
-                            kind: record.kind.clone(),
-                            nonce: encrypted.nonce,
-                            ciphertext: encrypted.ciphertext,
-                            created_at: record.created_at.clone(),
-                            expires_at,
-                        },
-                    )
-                })
-        });
-        redaction_status = if artifact_result.is_ok() {
-            "redacted_raw_encrypted"
-        } else {
-            "redacted_raw_unavailable"
-        };
-        set_event_redaction_status(conn, &record.id, redaction_status)?;
+            record.payload_json.as_bytes(),
+            &compiled.config,
+        )?;
     }
 
     Ok(())
+}
+
+/// Persist a coalesced `output` event (`{"data": ...}`) without round-tripping
+/// the JSON envelope through `serde_json::Value` for privacy redaction.
+pub(crate) fn insert_output_event_with_compiled_privacy(
+    conn: &Connection,
+    coven_home: &Path,
+    id: &str,
+    session_id: &str,
+    data: &str,
+    created_at: &str,
+    compiled: &privacy::CompiledPrivacyConfig,
+) -> Result<()> {
+    let redacted_data = compiled.redact_text_cow(data);
+    let sensitive = matches!(redacted_data, std::borrow::Cow::Owned(_));
+    let payload_json =
+        serde_json::to_string(&serde_json::json!({ "data": redacted_data.as_ref() }))
+            .context("failed to serialize raw output")?;
+    let redaction_status = if sensitive { "redacted" } else { "clean" };
+    let record = EventRecord {
+        seq: 0,
+        id: id.to_string(),
+        session_id: session_id.to_string(),
+        kind: "output".to_string(),
+        payload_json,
+        created_at: created_at.to_string(),
+    };
+    insert_event_raw(
+        conn,
+        &record,
+        &record.payload_json,
+        redaction_status,
+        sensitive,
+        None,
+    )?;
+
+    if compiled.config.persist_raw_artifacts && sensitive {
+        let raw_payload_json = serde_json::to_string(&serde_json::json!({ "data": data }))
+            .context("failed to serialize unredacted raw output")?;
+        persist_sensitive_artifact_for_event(
+            conn,
+            coven_home,
+            &record.id,
+            &record.session_id,
+            &record.kind,
+            &record.created_at,
+            raw_payload_json.as_bytes(),
+            &compiled.config,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_sensitive_artifact_for_event(
+    conn: &Connection,
+    coven_home: &Path,
+    event_id: &str,
+    session_id: &str,
+    kind: &str,
+    created_at: &str,
+    raw_payload_bytes: &[u8],
+    config: &PrivacyConfig,
+) -> Result<()> {
+    let artifact_result =
+        retention_expires_at(created_at, config.raw_artifact_retention_days.max(1)).and_then(
+            |expires_at| {
+                SensitiveArtifactStore::load(coven_home)
+                    .and_then(|store| store.encrypt(session_id, event_id, kind, raw_payload_bytes))
+                    .and_then(|encrypted| {
+                        insert_sensitive_artifact(
+                            conn,
+                            &SensitiveArtifactRecord {
+                                id: event_id.to_string(),
+                                session_id: session_id.to_string(),
+                                event_id: event_id.to_string(),
+                                kind: kind.to_string(),
+                                nonce: encrypted.nonce,
+                                ciphertext: encrypted.ciphertext,
+                                created_at: created_at.to_string(),
+                                expires_at,
+                            },
+                        )
+                    })
+            },
+        );
+    let redaction_status = if artifact_result.is_ok() {
+        "redacted_raw_encrypted"
+    } else {
+        "redacted_raw_unavailable"
+    };
+    set_event_redaction_status(conn, event_id, redaction_status)
 }
 
 fn insert_event_raw(
@@ -4624,29 +4705,31 @@ fn event_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecor
     Ok(record)
 }
 
+fn events_list_sql(has_cursor: bool, has_limit: bool) -> String {
+    // All user-provided values are bound via parameterized placeholders
+    // (?1, ?2, ?3), so there is no SQL injection risk.
+    let mut sql = String::from(
+        "SELECT rowid AS seq, id, session_id, kind, payload_json, created_at, redaction_status
+         FROM events WHERE session_id = ?1",
+    );
+    if has_cursor {
+        sql.push_str(" AND rowid > ?2");
+    }
+    sql.push_str(" ORDER BY rowid ASC");
+    if has_limit {
+        let pos = if has_cursor { "?3" } else { "?2" };
+        sql.push_str(&format!(" LIMIT {pos}"));
+    }
+    sql
+}
+
 pub fn list_events_with_options(
     conn: &Connection,
     session_id: &str,
     opts: &EventsQueryOptions,
 ) -> Result<Vec<EventRecord>> {
     let after_rowid = resolve_event_after_rowid(conn, session_id, opts)?;
-
-    // The query is built dynamically based on which optional parameters are
-    // present.  All user-provided values are bound via parameterized placeholders
-    // (?1, ?2, ?3), so there is no SQL injection risk.
-    let mut sql = String::from(
-        "SELECT rowid AS seq, id, session_id, kind, payload_json, created_at, redaction_status
-         FROM events WHERE session_id = ?1",
-    );
-    let has_cursor = after_rowid.is_some();
-    if has_cursor {
-        sql.push_str(" AND rowid > ?2");
-    }
-    sql.push_str(" ORDER BY rowid ASC");
-    if opts.limit.is_some() {
-        let pos = if has_cursor { "?3" } else { "?2" };
-        sql.push_str(&format!(" LIMIT {pos}"));
-    }
+    let sql = events_list_sql(after_rowid.is_some(), opts.limit.is_some());
 
     let mut statement = conn
         .prepare(&sql)
@@ -9478,6 +9561,144 @@ END;
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn keyset_event_tail_and_session_queries_use_supporting_indexes_without_temp_sort() -> Result<()>
+    {
+        let temp_dir = tempfile::tempdir()?;
+        let conn = open_store(&temp_dir.path().join("coven.db"))?;
+
+        let event_tail_plan = explain_query_plan(
+            &conn,
+            &events_list_sql(true, true),
+            params!["session-1", 10_i64, 50_i64],
+        )?;
+        let event_all_plan =
+            explain_query_plan(&conn, &events_list_sql(false, false), params!["session-1"])?;
+        for plan in [&event_tail_plan, &event_all_plan] {
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_events_session_id")),
+                "expected idx_events_session_id in query plan: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|detail| detail.contains("USE TEMP B-TREE")),
+                "unexpected temp b-tree sort in event query plan: {plan:?}"
+            );
+            assert!(
+                !plan
+                    .iter()
+                    .any(|detail| detail.starts_with("SCAN events") && !detail.contains("INDEX")),
+                "unexpected full table scan in event query plan: {plan:?}"
+            );
+        }
+        assert!(
+            event_tail_plan
+                .iter()
+                .any(|detail| detail.contains("rowid>?")),
+            "expected rowid range seek in event tail query plan: {event_tail_plan:?}"
+        );
+
+        let active_first_plan = explain_query_plan(
+            &conn,
+            &session_page_sql(false, false),
+            params!["", "", 101_i64],
+        )?;
+        let active_cursor_plan = explain_query_plan(
+            &conn,
+            &session_page_sql(false, true),
+            params!["2026-04-27T08:00:00Z", "session-1", 101_i64],
+        )?;
+        for plan in [&active_first_plan, &active_cursor_plan] {
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_sessions_active_created_at_id")),
+                "expected idx_sessions_active_created_at_id in query plan: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|detail| detail.contains("USE TEMP B-TREE")),
+                "unexpected temp b-tree sort in active session page plan: {plan:?}"
+            );
+        }
+
+        let all_first_plan = explain_query_plan(
+            &conn,
+            &session_page_sql(true, false),
+            params!["", "", 101_i64],
+        )?;
+        let all_cursor_plan = explain_query_plan(
+            &conn,
+            &session_page_sql(true, true),
+            params!["2026-04-27T08:00:00Z", "session-1", 101_i64],
+        )?;
+        for plan in [&all_first_plan, &all_cursor_plan] {
+            assert!(
+                plan.iter()
+                    .any(|detail| detail.contains("idx_sessions_created_at_id")),
+                "expected idx_sessions_created_at_id in query plan: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|detail| detail.contains("USE TEMP B-TREE")),
+                "unexpected temp b-tree sort in all-sessions page plan: {plan:?}"
+            );
+        }
+
+        let overview_sql =
+            format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE archived_at IS NULL");
+        let overview_plan = explain_query_plan(&conn, &overview_sql, [])?;
+        assert!(
+            overview_plan
+                .iter()
+                .any(|detail| detail.contains("idx_sessions_active_created_at_id")),
+            "expected idx_sessions_active_created_at_id in overview query plan: {overview_plan:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_store_migration_adds_keyset_indexes_after_archived_at_column() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let path = temp_dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&path)?;
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    project_root TEXT NOT NULL,
+                    harness TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE events (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );",
+            )?;
+        }
+
+        let conn = open_store(&path)?;
+        let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+        let indexes: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for expected in [
+            "idx_events_session_id",
+            "idx_sessions_created_at_id",
+            "idx_sessions_active_created_at_id",
+        ] {
+            assert!(
+                indexes.contains(expected),
+                "expected migrated index {expected}; got {indexes:?}"
+            );
+        }
         Ok(())
     }
 

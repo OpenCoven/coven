@@ -32,10 +32,16 @@ pub(super) enum Adjunct {
     /// Authenticated host terminations that confirm a stop of a running worker.
     Termination,
     Finite,
+    Acceptance,
 }
 
 impl Adjunct {
-    const ALL: [Self; 3] = [Self::Stop, Self::Termination, Self::Finite];
+    const ALL: [Self; 4] = [
+        Self::Stop,
+        Self::Termination,
+        Self::Finite,
+        Self::Acceptance,
+    ];
 
     /// The exact table every object of this adjunct belongs to.
     fn table(self) -> &'static str {
@@ -43,6 +49,7 @@ impl Adjunct {
             Self::Stop => "automation_psyche_stops_v1",
             Self::Termination => "automation_psyche_terminations_v1",
             Self::Finite => "automation_psyche_finite_v1",
+            Self::Acceptance => "automation_psyche_acceptance_v1",
         }
     }
 
@@ -51,6 +58,7 @@ impl Adjunct {
             Self::Stop => super::stop::SCHEMA,
             Self::Termination => super::stop::TERMINATION_SCHEMA,
             Self::Finite => super::finite::SCHEMA,
+            Self::Acceptance => super::finite::acceptance::SCHEMA,
         }
     }
 }
@@ -149,7 +157,7 @@ fn layout(conn: &Connection) -> Result<Layout> {
         UnsupportedBridgeSchema
     );
     // A termination only ever confirms a retained stop.
-    let [stop, termination, _] = adjuncts;
+    let [stop, termination, ..] = adjuncts;
     ensure!(stop || !termination, UnsupportedBridgeSchema);
     Ok(Layout {
         generation,

@@ -5,6 +5,8 @@ use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+pub mod comparison;
+
 /// Chunk size in characters (~400 chars ≈ ~100 tokens — good for 768-dim nomic)
 const CHUNK_SIZE: usize = 400;
 /// Overlap between chunks
@@ -100,7 +102,7 @@ pub fn ingest_dir(
     Ok((files, chunks))
 }
 
-/// Sliding window chunker — returns (byte_offset, chunk_text) pairs
+/// Sliding windows retain their original Unicode scalar offset before trimming.
 fn chunk_text(text: &str) -> Vec<(usize, String)> {
     let mut chunks = Vec::new();
     let chars: Vec<char> = text.chars().collect();
@@ -121,9 +123,9 @@ fn chunk_text(text: &str) -> Vec<(usize, String)> {
     chunks
 }
 
-fn hex_hash(s: &str) -> String {
+fn hex_hash(s: impl AsRef<[u8]>) -> String {
     let mut h = Sha256::new();
-    h.update(s.as_bytes());
+    h.update(s);
     // sha2 0.11's `finalize()` returns a `hybrid_array::Array`, which no longer
     // implements `LowerHex`; hex-encode the bytes directly. Output is identical
     // lowercase hex, so existing chunk hashes stay stable.

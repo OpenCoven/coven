@@ -22,18 +22,6 @@ use zeroize::Zeroizing;
 
 type AnyRecords = Box<dyn Records + Send>;
 
-impl<R: Records + ?Sized> Records for Box<R> {
-    fn send(&mut self, bytes: &[u8], deadline: Instant) -> Result<()> {
-        (**self).send(bytes, deadline)
-    }
-    fn receive(&mut self, deadline: Instant) -> Result<Vec<u8>> {
-        (**self).receive(deadline)
-    }
-    fn receive_idle(&mut self) -> Result<Vec<u8>> {
-        (**self).receive_idle()
-    }
-}
-
 struct Pin {
     scope: Uuid,
     pairing: Pairing,

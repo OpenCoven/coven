@@ -1,9 +1,8 @@
 use super::*;
-use crate::tui::chat::browser::github::SUGGESTIONS;
 use unicode_width::UnicodeWidthChar;
 
 // Preserve both the project and the leaf, including the file extension.
-pub(super) fn short(s: &str, width: usize) -> String {
+pub(in crate::tui::chat::browser) fn short(s: &str, width: usize) -> String {
     if s.width() <= width {
         return s.to_owned();
     }
@@ -60,10 +59,9 @@ impl Browser {
             return;
         }
         if self.github.current().is_none() {
-            self.picker(f, body);
+            self.picker_body(f, body);
             return;
         }
-        let body = body.inner(Margin::new(body.width.saturating_sub(172) / 2, 0));
         let root = self.github.root().unwrap_or_default();
         let branch = self.github.branch();
         let path = self
@@ -95,14 +93,9 @@ impl Browser {
             let width = if split {
                 (body.width / 3).clamp(30, 54)
             } else {
-                body.width.min(110)
+                body.width
             };
-            let x = if split {
-                body.x
-            } else {
-                body.x + (body.width - width) / 2
-            };
-            let list = Rect::new(x, body.y, width, body.height);
+            let list = Rect::new(body.x, body.y, width, body.height);
             self.file_list(f, list, dir || tree);
             if !split {
                 return;
@@ -225,8 +218,7 @@ impl Browser {
             self.hits.push((r, Hit::Entry(id)));
         }
     }
-    fn library(&mut self, f: &mut Frame, body: Rect, i: usize) {
-        let pane = body.inner(Margin::new(body.width.saturating_sub(96) / 2, 0));
+    fn library(&mut self, f: &mut Frame, pane: Rect, i: usize) {
         let lib = &self.project_view.library;
         fill(f, pane, SURFACE_STRONG);
         line(f, row(pane, 0), "  ◆  GitHub library", strong());
@@ -256,44 +248,195 @@ impl Browser {
             self.hits.push((r, Hit::Saved(n)));
         }
     }
-    fn picker(&mut self, f: &mut Frame, body: Rect) {
-        let pane = body.inner(Margin::new(
-            body.width.saturating_sub(72) / 2,
-            body.height.saturating_sub(15) / 2,
-        ));
-        fill(f, pane, SURFACE_STRONG);
-        let roomy = pane.height >= 13;
-        let y = u16::from(roomy);
-        line(f, row(pane, y), "  ◆  GitHub projects", strong());
-        let field = row(pane, y + 1 + y);
-        line(f, field, "  O   Organization/Repo", selected());
-        self.hits.push((field, Hit::Key(K::Char('o'))));
-        let start = y + 3 + y;
-        line(
-            f,
-            row(pane, start - 1),
-            "  Explore a public repository",
-            ink(DIM),
+    pub(super) fn picker(&mut self, f: &mut Frame, area: Rect, active: bool) {
+        use crate::tui::chat::render::shortcut;
+        let compact = area.width < 32 || area.height < 12;
+        let editing = self.mode == Some(Mode::Project);
+        let busy = self.busy();
+        let inset = if area.width < 39 { 1 } else { 2 };
+        let footer = row(area, area.height - 1);
+        let header = row(area, 0);
+        let field_height = if area.height >= 12 { 3 } else { 1 };
+        let field = Rect::new(area.x, footer.y - field_height, area.width, field_height);
+        let body = Rect::new(
+            area.x,
+            header.bottom(),
+            area.width,
+            field.y - header.bottom(),
         );
-        for (i, name) in SUGGESTIONS.iter().enumerate() {
-            let active = i == self.suggestion;
-            let r = row(pane, start + (i as u16) * (1 + y) + y);
-            let mark = if active { "›" } else { " " };
-            line(
-                f,
-                r,
-                format!("  {mark}  {name}"),
-                if active { selected() } else { ink(TEXT) },
-            );
-            self.hits.push((r, Hit::Row(i)));
+        let buf = f.buffer_mut();
+        buf.set_style(area, Style::default().bg(Surface::Ground.color()));
+        for band in [header, field] {
+            buf.set_style(band, Style::default().bg(Surface::Card.color()));
         }
-        if roomy {
-            line(
-                f,
-                row(pane, pane.height - 2),
-                "  ↑↓ Choose a project   Enter Open",
-                ink(DIM),
+
+        // Match the chat status bar. Keep the shortcut targets separate from
+        // the label, including when the terminal is too narrow for provenance.
+        let mut right = header.right() - inset;
+        if !editing {
+            for (key, label) in [(K::Char('.'), ". Menu"), (K::F(2), "F2 Chat")] {
+                if (key == K::Char('.') && (busy || area.width < 32)) || right - header.x < 16 {
+                    continue;
+                }
+                let width = label.width() as u16;
+                let button = Rect::new(right - width, header.y, width, 1);
+                f.render_widget(shortcut(label), button);
+                self.hits.push((button, Hit::Key(key)));
+                right = button.x - 2;
+            }
+        }
+        let title = Rect::new(header.x + inset, header.y, right - header.x - inset, 1);
+        let mut spans = vec![Span::styled("GitHub", strong())];
+        if title.width >= 28 {
+            spans.push(Span::styled("  ·  Public, read only", ink(DIM)));
+        } else if title.width >= 20 {
+            spans.push(Span::styled("  ·  Read only", ink(DIM)));
+        }
+        f.render_widget(Line::from(spans), title);
+        self.picker_body(f, body);
+
+        let input = row(field, field_height / 2);
+        if editing {
+            self.input_field(f, input, if compact { "/ " } else { "  /  " });
+        } else {
+            let prompt = if busy {
+                "Searching GitHub…"
+            } else if area.width >= 41 {
+                "Search GitHub or enter owner/repo"
+            } else if area.width >= 26 {
+                "Search or owner/repo"
+            } else {
+                "Search"
+            };
+            let lead = if compact { " / " } else { "  /  " };
+            f.render_widget(
+                Line::from(vec![
+                    Span::styled(lead, ink(PRIMARY).bold()),
+                    Span::styled(prompt, ink(crate::theme::DIM)),
+                ]),
+                input,
             );
+            if !busy {
+                self.hits.push((field, Hit::Key(K::Char('/'))));
+            }
+        }
+
+        let mut x = footer.x + inset;
+        let gap = if area.width < 39 { 1 } else { 3 };
+        let mut hint = |key: K, label: &str| {
+            let width = label.width() as u16;
+            if x + width > footer.right() {
+                return;
+            }
+            let button = Rect::new(x, footer.y, width, 1);
+            f.render_widget(shortcut(label), button);
+            self.hits.push((button, Hit::Key(key)));
+            x = button.right() + gap;
+        };
+        if editing || busy {
+            if editing {
+                hint(
+                    K::Enter,
+                    if compact {
+                        "↵ Find"
+                    } else {
+                        "Enter Search or open"
+                    },
+                );
+            }
+            hint(K::Esc, if compact { "Esc Back" } else { "Esc Cancel" });
+        } else {
+            if area.width < 17 {
+                hint(K::F(2), "F2 Chat");
+            }
+            hint(K::Enter, if compact { "↵ Open" } else { "Enter Open" });
+            hint(K::Char('/'), "/ Search");
+            hint(K::Char('b'), "B Saved");
+
+            if !self.project_view.results.is_empty() {
+                hint(K::Esc, "Esc Back");
+            }
+        }
+        if !editing && !busy && (!self.notice.is_empty() || active) {
+            let msg = if self.notice.is_empty() {
+                "Reply in progress"
+            } else {
+                &self.notice
+            };
+            if x + msg.width() as u16 + inset <= footer.right() {
+                f.render_widget(
+                    Line::styled(msg, ink(DIM)).right_aligned(),
+                    footer.inner(Margin::new(inset, 0)),
+                );
+            } else {
+                let notice = row(body, 0);
+                f.render_widget(ratatui::widgets::Clear, notice);
+                line(
+                    f,
+                    notice,
+                    format!(" {}", short(msg, notice.width as usize - 2)),
+                    ink(DIM).bg(Surface::Ground.color()),
+                );
+            }
+        }
+    }
+
+    fn picker_body(&mut self, f: &mut Frame, body: Rect) {
+        let view = &self.project_view;
+        let count = view.choice_count();
+        let idle = self.mode.is_none() && !self.busy();
+        let compact = body.width < 32 || body.height < 7;
+        let visible = if compact {
+            1.min(count)
+        } else {
+            count.min(usize::from(body.height - 4)).min(8)
+        };
+        let list_height = visible as u16 + u16::from(!compact);
+        let canvas = Rect::new(body.x, body.y, body.width, body.height - list_height);
+        let list = Rect::new(body.x, canvas.bottom(), body.width, list_height);
+        // Reserve a little breathing room around the scene just as chat does.
+        let pad = u16::from(canvas.height >= 9);
+        self.ambient.draw(
+            f.buffer_mut(),
+            canvas,
+            canvas.inner(Margin::new(0, pad)),
+            &[],
+            idle,
+        );
+        if !compact {
+            let heading = if !view.results.is_empty() {
+                format!("Search results  {} / {count}", self.suggestion + 1)
+            } else if view.origin.is_some() {
+                "Current repository".into()
+            } else {
+                "OpenCoven projects".into()
+            };
+            line(f, row(list, 0), format!("  {heading}"), ink(TEXT).bold());
+        }
+        let first = self
+            .suggestion
+            .saturating_sub(visible / 2)
+            .min(count - visible);
+        for i in first..first + visible {
+            let Some(name) = view.name(i) else { continue };
+            let active = idle && i == self.suggestion;
+            let rect = row(list, u16::from(!compact) + (i - first) as u16);
+            let lead = match (compact, active) {
+                (true, true) => "› ",
+                (true, false) => "  ",
+                (false, true) => "  › ",
+                (false, false) => "    ",
+            };
+            let label = short(name, usize::from(list.width) - lead.width());
+            let style = if active {
+                ink(TEXT).bold().bg(Surface::Selection.color())
+            } else {
+                ink(DIM)
+            };
+            line(f, rect, format!("{lead}{label}"), style);
+            if idle {
+                self.hits.push((rect, Hit::Row(i)));
+            }
         }
     }
 }

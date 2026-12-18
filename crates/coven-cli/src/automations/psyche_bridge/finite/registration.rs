@@ -27,6 +27,7 @@ pub(super) fn resolve(conn: &Connection, reference: &str, packet: &Value) -> Res
     check(&t, packet)?;
     if let Some(link) = &t.registration {
         link.verify(conn, &t, Some(packet))?;
+        acceptance::verify_registration(conn, &t)?;
     }
     Ok(t)
 }
@@ -46,79 +47,117 @@ impl Registration {
         Ok(())
     }
 
-    fn owner_subject(&self, conn: &Connection, t: &Terms, packet: Option<&Value>) -> Result<Value> {
-        let revision = self.automation_revision;
-        let stored_revision = i64::try_from(revision)?;
-        ensure!(
-            self.reference
-                .strip_prefix(FINITE_REFERENCE)
-                .is_some_and(valid)
-                && revision > 0
-                && owner_grants::current_and_active(conn, &t.automation, revision)?.is_ok(),
-            "invalid or inactive finite registration"
-        );
-        let (def, hash) = definition_at_revision(conn, &t.automation, revision)?;
-        let raw: String = conn.query_row(
-            "SELECT definition_json FROM automation_definitions WHERE id=?1 AND revision=?2",
-            params![t.automation, stored_revision],
-            |r| r.get(0),
-        )?;
-        let stored: Value = serde_json::from_str(&raw)?;
-        profile_request(&def, OUTCOME_PAIR_PROFILE)?;
-        ensure!(
-            hash == t.definition
-                && digest(&stored)? == format!("sha256:{hash}")
-                && stored["authority"]["psycheFiniteOutcome"] == self.reference,
-            "changed registered definition"
-        );
-        let grant: String = conn.query_row(
-            "SELECT g.request_digest FROM automation_owner_grants g
-             JOIN automation_owner_principal p ON p.singleton=1 AND p.principal_id=g.principal_id
-             JOIN automation_command_adoptions c ON c.adoption_key=g.adoption_key
-             AND c.command=g.command AND c.outcome='committed' AND c.revision=g.revision
-             AND c.automation_id=g.automation_id AND c.request_digest=g.request_digest
-             WHERE g.authority='owner_local' AND g.automation_id=?1 AND g.revision=?2 AND g.principal_id=?3",
-             params![t.automation,stored_revision,t.principal], |r| r.get(0))?;
-        let live = crate::familiar_ledger::live_head(
+    pub(super) fn owner_subject(
+        &self,
+        conn: &Connection,
+        t: &Terms,
+        packet: Option<&Value>,
+    ) -> Result<Value> {
+        let subject = current_subject(
             conn,
-            def.familiar_id.as_deref().context("missing familiar")?,
-        )?
-        .context("missing active familiar")?;
+            &t.automation,
+            self.automation_revision,
+            &self.reference,
+        )?;
+        let d = &subject["dispatch"];
         ensure!(
-            live.root.retired_at.is_none()
-                && live.head.revoked_at.is_none()
-                && live.head.status == "active"
-                && live.head.revision_id == t.familiar_revision
-                && live.head.declaration_digest == t.declaration
-                && valid(&grant),
+            d["principal"] == t.principal
+                && d["definition"] == format!("sha256:{}", t.definition)
+                && d["identity"] == t.familiar_revision
+                && d["declaration"] == format!("sha256:{}", t.declaration),
             "changed registered subject"
         );
-        let proof = format!("owner-grant:{grant}");
-        let policy = crate::familiar_issuer::FRESHNESS_POLICY_VERSION;
-        let ceiling = crate::familiar_issuer::FRESHNESS_BOUND_SECONDS;
         if let Some(p) = packet {
             let b = &p["executionBinding"];
             let f = &b["familiar"];
             ensure!(
-                b["base"]["automationRevision"] == revision
-                    && b["principal"]["authorizationProofRef"] == proof
-                    && f["familiarRootId"] == live.root.root_id
-                    && f["freshnessPolicyVersion"] == policy
-                    && f["freshnessBoundSeconds"] == ceiling
-                    && p["invocation"]["audience"] == "psyche.automation.v1",
+                b["base"]["automationRevision"] == self.automation_revision
+                    && b["principal"]["authorizationProofRef"] == d["proof"]
+                    && f["familiarRootId"] == d["root"]
+                    && f["freshnessPolicyVersion"] == d["policy"]
+                    && f["freshnessBoundSeconds"] == d["ceiling"]
+                    && p["invocation"]["audience"] == d["audience"],
                 "registered packet differs"
             );
         }
-        Ok(json!({
-            "dispatch": {
-                "principal": t.principal, "proof": proof, "audience":"psyche.automation.v1",
-                "automation":t.automation, "revision":revision, "definition":format!("sha256:{hash}"),
-                "root":live.root.root_id, "identity":live.head.revision_id,
-                "declaration":format!("sha256:{}",live.head.declaration_digest),
-                "policy":policy,"ceiling":ceiling
-            },
-            "generation": live.root.generation, "bundle":format!("sha256:{}",live.head.bundle_digest),
-            "restrictions":digest(&stored["authority"])?
-        }))
+        Ok(subject)
     }
+}
+
+/// Both the draft and the acceptance path derive this value independently
+/// from the owner's current snapshot. No client-supplied subject is trusted.
+pub(super) fn current_subject(
+    conn: &Connection,
+    automation: &str,
+    revision: u64,
+    reference: &str,
+) -> Result<Value> {
+    let stored_revision = i64::try_from(revision)?;
+    ensure!(
+        !conn.is_autocommit()
+            && reference.strip_prefix(FINITE_REFERENCE).is_some_and(valid)
+            && revision > 0
+            && owner_grants::current_and_active(conn, automation, revision)?.is_ok(),
+        "invalid or inactive finite registration"
+    );
+    let (def, hash) = definition_at_revision(conn, automation, revision)?;
+    let raw: String = conn.query_row(
+        "SELECT definition_json FROM automation_definitions WHERE id=?1 AND revision=?2",
+        params![automation, stored_revision],
+        |r| r.get(0),
+    )?;
+    let stored: Value = serde_json::from_str(&raw)?;
+    profile_request(&def, OUTCOME_PAIR_PROFILE)?;
+    ensure!(
+        stored["id"] == automation
+            && digest(&stored)? == format!("sha256:{hash}")
+            && stored["authority"]["psycheFiniteOutcome"] == reference,
+        "changed registered definition"
+    );
+    let (grant, principal): (String, String) = conn.query_row(
+        "SELECT g.request_digest, g.principal_id FROM automation_owner_grants g
+         JOIN automation_owner_principal p ON p.singleton=1 AND p.principal_id=g.principal_id
+         JOIN automation_command_adoptions c ON c.adoption_key=g.adoption_key
+         AND c.command=g.command AND c.outcome='committed' AND c.revision=g.revision
+         AND c.automation_id=g.automation_id AND c.request_digest=g.request_digest
+         WHERE g.authority='owner_local' AND g.automation_id=?1 AND g.revision=?2",
+        params![automation, stored_revision],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let live = crate::familiar_ledger::existing_live_head(
+        conn,
+        def.familiar_id.as_deref().context("missing familiar")?,
+    )?
+    .context("missing active familiar")?;
+    let home = authority_keys::store_home(conn).context("persistent home required")?;
+    ensure!(
+        live.root.retired_at.is_none()
+            && live.head.revoked_at.is_none()
+            && live.head.status == "active"
+            && valid(&grant)
+            && crate::familiar_ledger::head_is_current(&home, &live)?,
+        "changed registered subject"
+    );
+    Ok(json!({
+        "dispatch": {
+            "principal":principal, "proof":format!("owner-grant:{grant}"), "audience":"psyche.automation.v1",
+            "automation":automation, "revision":revision, "definition":format!("sha256:{hash}"),
+            "root":live.root.root_id, "identity":live.head.revision_id,
+            "declaration":format!("sha256:{}",live.head.declaration_digest),
+            "policy":crate::familiar_issuer::FRESHNESS_POLICY_VERSION,
+            "ceiling":crate::familiar_issuer::FRESHNESS_BOUND_SECONDS
+        },
+        "generation": live.root.generation, "bundle":format!("sha256:{}",live.head.bundle_digest),
+        "restrictions":digest(&stored["authority"])?
+    }))
+}
+
+pub(super) fn principal_pin(subject: &Value) -> Result<String> {
+    let dispatch = &subject["dispatch"];
+    let identity = json!({
+        "principalId":dispatch["principal"],
+        "authorizationProofRef":dispatch["proof"],
+        "authenticationState":"authenticated"
+    });
+    digest(&json!(["psyche.automation.v1", identity]))
 }

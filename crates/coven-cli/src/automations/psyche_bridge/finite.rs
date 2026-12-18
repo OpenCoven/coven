@@ -4,7 +4,9 @@
 use super::*;
 use schema::Adjunct;
 
+pub(super) mod acceptance;
 mod registration;
+pub(super) mod subject;
 #[cfg(test)]
 mod tests;
 pub(crate) use registration::Registration;
@@ -66,8 +68,7 @@ fn prior(conn: &Connection, root: &str) -> Result<Option<(i64, String)>> {
     Ok(conn.query_row("SELECT revision,pin FROM automation_psyche_finite_v1 WHERE root=?1 AND kind='terms' ORDER BY revision DESC LIMIT 1",[root],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
 }
 
-// Deliberately internal until the trusted acceptance reader is connected.
-#[allow(dead_code)]
+// Production callers install only in the same transaction as signed acceptance.
 pub(crate) fn install(tx: &Transaction<'_>, t: &Terms) -> Result<()> {
     ensure!(
         !t.root.is_empty()
@@ -110,7 +111,7 @@ pub(crate) fn install(tx: &Transaction<'_>, t: &Terms) -> Result<()> {
     Ok(())
 }
 
-fn current(conn: &Connection, pin: &str) -> Result<Terms> {
+fn retained(conn: &Connection, pin: &str) -> Result<(Terms, bool)> {
     ensure!(
         !conn.is_autocommit() && schema::has(conn, Adjunct::Finite)?,
         "missing agreement"
@@ -119,21 +120,28 @@ fn current(conn: &Connection, pin: &str) -> Result<Terms> {
         "SELECT root,revision,body,operation,EXISTS(SELECT 1 FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='revoked')
          FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='terms'",[pin],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let terms: Terms = serde_json::from_str(&body)?;
+    ensure!(
+        terms.root == root
+            && terms.revision == revision
+            && terms.pin == pin
+            && terms.reference() == operation,
+        "stored agreement differs"
+    );
+    Ok((terms, revoked))
+}
+
+fn current(conn: &Connection, pin: &str) -> Result<Terms> {
+    let (terms, revoked) = retained(conn, pin)?;
     let now = UtcTime::now().timestamp_millis();
     ensure!(
         !revoked
-            && terms.root == root
-            && terms.revision == revision
-            && terms.pin == pin
-            && terms.reference() == operation
-            && prior(conn, &root)? == Some((revision, pin.to_owned()))
+            && prior(conn, &terms.root)? == Some((terms.revision, pin.to_owned()))
             && (terms.start_ms..terms.expiry_ms).contains(&now),
         "inactive agreement"
     );
     Ok(terms)
 }
 
-#[allow(dead_code)]
 pub(crate) fn revoke(tx: &Transaction<'_>, pin: &str) -> Result<()> {
     ensure!(schema::has(tx, Adjunct::Finite)?, "missing agreement");
     ensure!(tx.execute(
@@ -178,8 +186,18 @@ fn check(t: &Terms, packet: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn reserve_check(conn: &Connection, reference: &str, packet: &Value) -> Result<()> {
+pub(super) fn reserve_check(
+    conn: &Connection,
+    reference: &str,
+    packet: &Value,
+    adapter: &TrustedAuthority<'_>,
+    sample: Option<&Report>,
+) -> Result<()> {
     let t = registration::resolve(conn, reference, packet)?;
+    let body = match sample {
+        Some(report) => report::charge_body(conn, adapter, &t, packet, report)?,
+        None => digest(packet)?,
+    };
     charge(
         conn,
         &t,
@@ -187,9 +205,45 @@ pub(super) fn reserve_check(conn: &Connection, reference: &str, packet: &Value) 
         packet["invocation"]["invocationKey"]
             .as_str()
             .context("missing key")?,
-        &digest(packet)?,
+        &body,
         t.checks,
     )
+}
+
+/// Authenticate the original signed registration without consulting today's grant,
+/// expiry, project contents or a replacement agreement.
+pub(super) fn retained_report(
+    conn: &Connection,
+    reference: &str,
+    key: &str,
+    packet: &Value,
+) -> Result<Value> {
+    ensure!(schema::has(conn, Adjunct::Finite)?, "missing finite ledger");
+    let (terms,body,pin,root,revision):(String,String,String,String,i64)=conn.query_row(
+        "SELECT t.body,c.body,t.pin,t.root,t.revision FROM automation_psyche_finite_v1 t
+         JOIN automation_psyche_finite_v1 c ON c.pin=t.pin AND c.root=t.root AND c.revision=t.revision
+         WHERE t.kind='terms' AND t.operation=?1 AND c.kind='check' AND c.operation=?2",
+        params![reference,key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    let t: Terms = serde_json::from_str(&terms)?;
+    let evidence: Value = serde_json::from_str(&body)?;
+    let link = t
+        .registration
+        .as_ref()
+        .context("missing report registration")?;
+    ensure!(
+        t.root == root
+            && t.revision == revision
+            && t.pin == pin
+            && link.reference == reference
+            && t.repairs == 0
+            && packet["invocation"]["automationRevision"] == link.automation_revision
+            && evidence["agreement"] == pin
+            && evidence["agreementRevision"] == revision,
+        "different report registration"
+    );
+    check(&t, packet)?;
+    acceptance::verify_registration(conn, &t)?;
+    Ok(evidence)
 }
 
 pub(super) fn entry(conn: &Connection, packet: &Value) -> Result<()> {
@@ -208,8 +262,16 @@ pub(super) fn entry(conn: &Connection, packet: &Value) -> Result<()> {
         "changed checker definition"
     );
     let def: RoutineDefinition = serde_json::from_str(&raw)?;
-    if let Some(reference) = def.authority.and_then(|a| a.psyche_finite_outcome) {
-        let t = registration::resolve(conn, &reference, packet)?;
+    if let Some(reference) = def
+        .authority
+        .as_ref()
+        .and_then(|a| a.psyche_finite_outcome.as_deref())
+    {
+        let t = registration::resolve(conn, reference, packet)?;
+        if report::enabled(&def) {
+            let home = authority_keys::store_home(conn).context("missing issuer home")?;
+            return report::recheck(conn, &home, &def, packet, &t);
+        }
         let pin = &t.pin;
         let found:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='check' AND operation=?2 AND body=?3)",
             params![pin,packet["invocation"]["invocationKey"].as_str(),digest(packet)?],|r|r.get(0))?;
@@ -242,6 +304,10 @@ pub(crate) fn reserve_repair(
     );
     let (def, hash) = definition_at_revision(tx, &t.automation, revision)?;
     let auth = def.authority.as_ref().context("missing authority")?;
+    ensure!(
+        !report::enabled(&def),
+        "disposable reports cannot fund repairs"
+    );
     ensure!(
         hash == t.definition && auth.psyche_finite_outcome.as_deref() == Some(t.reference()),
         "changed agreement"
