@@ -522,7 +522,7 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
     let review = v.page.review;
     let tab = v.page.tab;
     let x = if v.page.focus {
-        0
+        i32::from(super::gutter(w as u16))
     } else if w >= 57 {
         4
     } else {
@@ -786,7 +786,11 @@ fn print_lines(
         let py = y + offset as i32 - start as i32;
         let height = (lines.len() - offset) as i32;
         let w = c.w - 2 * x;
-        c.fill(x, py, w, height, METADATA);
+        if v.page.focus {
+            c.fill(0, py, c.w, height, METADATA);
+        } else {
+            c.fill(x, py, w, height, METADATA);
+        }
         if framed {
             c.border(x, py, w, height, METADATA_BORDER);
         }

@@ -1485,7 +1485,7 @@ mod activity_tests {
     }
 
     #[test]
-    fn review_tabs_share_the_catalog_and_focus_uses_every_column() {
+    fn review_tabs_share_the_catalog_and_focus_has_only_small_gutters() {
         use super::super::Hit;
         use crate::theme::{self, collections as colors};
         use ratatui::{backend::TestBackend, Terminal};
@@ -1529,7 +1529,8 @@ mod activity_tests {
                     assert!(b.focus_detail);
                     t.draw(|f| b.render(f, false, false)).unwrap();
                     let detail = b.detail_area.unwrap();
-                    assert_eq!((detail.x, detail.right()), (0, w));
+                    let pad = if w < 64 { 1 } else { 2 };
+                    assert_eq!((detail.x, detail.right()), (pad, w - pad));
                     b.key(K::Esc);
                     assert!(!b.focus_detail);
                 }

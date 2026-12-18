@@ -8,14 +8,32 @@ impl Browser {
         let area = f.area();
         f.buffer_mut()
             .set_style(area, Style::new().bg(palette::BG).fg(palette::INK));
+        // One shared inset keeps headings, details, tabs and pointer targets
+        // aligned without reintroducing a maximum reading width.
+        let area = area.inner(Margin::new(
+            collections::gutter(area.width),
+            u16::from(area.height >= 30),
+        ));
         let tabs = [Tab::Overview, Tab::Changes, Tab::Activity, Tab::Evidence].map(Tab::name);
         let phase = self
             .ambient
             .collection_wave(self.collections.animating() && area.height >= 19);
-        let top =
-            collections::review_header(f, &tabs, self.tab().index() - 1, phase, &mut self.hits);
+        let top = collections::review_header(
+            f,
+            area,
+            &tabs,
+            self.tab().index() - 1,
+            phase,
+            &mut self.hits,
+        );
         let roomy = area.height >= 22;
-        let footer_height = if roomy { 3 } else { 2 };
+        let footer_height = if area.height >= 36 {
+            5
+        } else if roomy {
+            3
+        } else {
+            2
+        };
         let footer = Rect::new(
             area.x,
             area.bottom() - footer_height,
@@ -39,7 +57,7 @@ impl Browser {
             project::short(&title, area.width as usize),
             Style::new().fg(palette::INK).add_modifier(Modifier::BOLD),
         );
-        let y = top + 1 + u16::from(roomy);
+        let y = top + 1 + u16::from(roomy) + u16::from(self.focus_detail && area.height >= 36);
         let body = Rect::new(
             area.x,
             y,
@@ -70,7 +88,7 @@ impl Browser {
             );
         }
         let actions = row(area, 0).inner(Margin::new(pad, 0));
-        let status = row(area, 1).inner(Margin::new(pad, 0));
+        let status = row(area, area.height / 2).inner(Margin::new(pad, 0));
         if let Some(mode) = self.mode {
             line(
                 f,

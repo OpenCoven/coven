@@ -32,15 +32,23 @@ fn paint_region(f: &mut Frame, r: Rect, draw: impl FnOnce(&mut paint::Canvas)) -
     targets
 }
 
+pub(super) fn gutter(width: u16) -> u16 {
+    if width >= 64 {
+        2
+    } else {
+        1
+    }
+}
+
 pub(super) fn review_header(
     f: &mut Frame,
+    area: Rect,
     tabs: &[&str],
     tab: usize,
     phase: f32,
     hits: &mut Vec<(Rect, super::Hit)>,
 ) -> u16 {
     let mut y = 0;
-    let area = f.area();
     let targets = paint_region(f, area, |c| y = catalog::header(c, tabs, tab, 0.73 + phase));
     for (r, action) in targets.hits {
         let key = match action {
