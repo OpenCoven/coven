@@ -496,7 +496,10 @@ class CheckCiWorkflowTests(unittest.TestCase):
             "key: ${{ runner.os }}-${{ runner.arch }}-rust-engine-${{ hashFiles('Cargo.lock') }}",
             job,
         )
-        self.assertIn('cargo run -p coven-cli --locked -- engine install', job)
+        install = job.split('      - name: Install the pinned engine\n', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("          COVEN_ENGINE_INSTALL_TIMINGS: '1'", install)
+        self.assertEqual(job.count('COVEN_ENGINE_INSTALL_TIMINGS'), 1)
+        self.assertIn('cargo run -p coven-cli --locked -- engine install', install)
         self.assertIn('engine which', job)
         self.assertIn(
             'COVEN_ENGINE_BIN="$ENGINE" cargo test -p coven-cli --locked contract -- --nocapture',
