@@ -710,6 +710,10 @@ pub trait SessionRuntime {
         None
     }
 
+    fn store_pool(&self) -> Option<&store::pool::StorePool> {
+        None
+    }
+
     fn host_worker(&self) -> Option<&crate::host_sync::Workers> {
         None
     }
@@ -1202,7 +1206,7 @@ fn route_request(
         ("GET", p) if p.starts_with("/afs/sessions/") => afs_read(coven_home, p, query),
         ("POST", p) if p.starts_with("/afs/sessions/") => afs_write(coven_home, p, body),
         ("DELETE", p) if p.starts_with("/afs/sessions/") => afs_delete(coven_home, p),
-        ("GET", "/overview") => overview_response(coven_home),
+        ("GET", "/overview") => overview_response_with_pool(coven_home, runtime.store_pool()),
         ("POST", "/actions") => {
             let payload = match parse_body(body) {
                 Ok(payload) => payload,
@@ -1351,9 +1355,9 @@ fn route_request(
             let id = path
                 .trim_start_matches("/familiars/")
                 .trim_end_matches("/audit");
-            familiar_audit_response(coven_home, id, query)
+            familiar_audit_response(coven_home, id, query, runtime.store_pool())
         }
-        ("GET", "/threads/weaves") => threads_weaves_response(coven_home),
+        ("GET", "/threads/weaves") => threads_weaves_response(coven_home, runtime.store_pool()),
         (_, path)
             if (path == "/threads/proposals" || path.starts_with("/threads/proposals/"))
                 && !authority.allows_ward_proposal_access() =>
@@ -1674,7 +1678,7 @@ fn route_request(
         ("GET", "/research") => {
             json_response(200, &crate::cockpit_sources::read_research(coven_home)?)
         }
-        ("POST", "/store/vacuum") => vacuum_store(coven_home),
+        ("POST", "/store/vacuum") => vacuum_store(coven_home, runtime.store_pool()),
         ("POST", "/travel/profiles") => generate_travel_profile(coven_home, body),
         ("POST", "/travel/deltas") => {
             let q = query.unwrap_or_default();
@@ -1682,7 +1686,7 @@ fn route_request(
         }
         ("GET", "/travel/state") => {
             let q = query.unwrap_or_default();
-            travel_state(coven_home, q)
+            travel_state(coven_home, q, runtime.store_pool())
         }
         ("POST", "/scheduler/decisions") => {
             hub_mutation_response(coven_home, || scheduler_decision(coven_home, body))
@@ -1755,16 +1759,16 @@ fn route_request(
         ("GET", "/hub/routing") => crate::hub::list_routing_table(coven_home),
         ("GET", path) if path.starts_with("/scheduler/decisions/") => {
             let decision_id = path.trim_start_matches("/scheduler/decisions/");
-            get_scheduler_decision(coven_home, decision_id)
+            get_scheduler_decision(coven_home, decision_id, runtime.store_pool())
         }
         ("GET", path) if path.starts_with("/scheduler/loops/") => {
             let loop_id = path.trim_start_matches("/scheduler/loops/");
-            get_scheduler_loop_state(coven_home, loop_id)
+            get_scheduler_loop_state(coven_home, loop_id, runtime.store_pool())
         }
         (_, path) if path.starts_with("/attribution/") => crate::reply_attribution_routes::route(
             coven_home, method, path, body, runtime, authority,
         ),
-        ("GET", "/sessions") => list_sessions_response(coven_home, query),
+        ("GET", "/sessions") => list_sessions_response(coven_home, query, runtime.store_pool()),
         ("POST", "/sessions") => launch_session(coven_home, body, runtime, authority),
         ("POST", crate::dispatch::ROUTE) => crate::dispatch::launch(
             coven_home,
@@ -1795,7 +1799,7 @@ fn route_request(
         }
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/complete") => {
             let session_id = session_action_id(path, "/complete");
-            complete_external_session(coven_home, session_id, body)
+            complete_external_session(coven_home, session_id, body, runtime.store_pool())
         }
         ("POST", path) if path.starts_with("/sessions/") && path.ends_with("/input") => {
             let session_id = session_action_id(path, "/input");
@@ -1832,49 +1836,57 @@ fn route_request(
         }
         ("GET", path) if path.starts_with("/sessions/") && path.ends_with("/handoffs") => {
             let session_id = session_action_id(path, "/handoffs");
-            list_session_handoffs(coven_home, session_id, query.unwrap_or_default())
+            list_session_handoffs(
+                coven_home,
+                session_id,
+                query.unwrap_or_default(),
+                runtime.store_pool(),
+            )
         }
         ("GET", path) if path.starts_with("/sessions/") && path.ends_with("/log") => {
             let session_id = session_action_id(path, "/log");
-            list_session_log(coven_home, session_id)
+            list_session_log(coven_home, session_id, runtime.store_pool())
         }
         ("GET", path) if path.starts_with("/sessions/") && path.ends_with("/events") => {
             let session_id = session_action_id(path, "/events");
             let q = query.unwrap_or_default();
-            list_session_events(coven_home, session_id, q)
+            list_session_events_with_pool(coven_home, session_id, q, runtime.store_pool())
         }
         ("GET", path) if path.starts_with("/sessions/") && path.contains("/artifacts/") => {
             let q = query.unwrap_or_default();
-            get_session_artifact(coven_home, path, q)
+            get_session_artifact(coven_home, path, q, runtime.store_pool())
         }
         ("GET", path) if path.starts_with("/sessions/") => {
             let session_id = path.strip_prefix("/sessions/").unwrap_or(path);
-            let conn = store::open_store(&store_path(coven_home))?;
-            match store::get_session(&conn, session_id)? {
-                // A dispatched session also reports who dispatched it and
-                // under which permission. Every other record is unchanged.
-                Some(session) => match crate::dispatch::attribution(&conn, &session.id)? {
-                    Some(dispatch) => json_response(
-                        200,
-                        &crate::dispatch::DispatchedSession {
-                            session: &session,
-                            dispatch,
-                        },
+            with_read_store(runtime.store_pool(), coven_home, |conn| {
+                match store::get_session(conn, session_id)? {
+                    // A dispatched session also reports who dispatched it and
+                    // under which permission. Every other record is unchanged.
+                    Some(session) => match crate::dispatch::attribution(conn, &session.id)? {
+                        Some(dispatch) => json_response(
+                            200,
+                            &crate::dispatch::DispatchedSession {
+                                session: &session,
+                                dispatch,
+                            },
+                        ),
+                        None => json_response(200, &session),
+                    },
+                    None => api_error(
+                        404,
+                        "session_not_found",
+                        "Session was not found.",
+                        Some(json!({ "sessionId": session_id })),
                     ),
-                    None => json_response(200, &session),
-                },
-                None => api_error(
-                    404,
-                    "session_not_found",
-                    "Session was not found.",
-                    Some(json!({ "sessionId": session_id })),
-                ),
-            }
+                }
+            })
         }
         ("GET", "/events") => {
             let q = query.unwrap_or_default();
             match query_param(q, "sessionId") {
-                Some(session_id) => list_session_events(coven_home, session_id, q),
+                Some(session_id) => {
+                    list_session_events_with_pool(coven_home, session_id, q, runtime.store_pool())
+                }
                 None => api_error(
                     400,
                     "invalid_request",
@@ -1891,7 +1903,40 @@ pub(crate) fn store_path(coven_home: &Path) -> std::path::PathBuf {
     coven_home.join("coven.sqlite3")
 }
 
-fn vacuum_store(coven_home: &Path) -> Result<ApiResponse> {
+fn with_read_store<T>(
+    pool: Option<&store::pool::StorePool>,
+    coven_home: &Path,
+    read: impl FnOnce(&mut rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    let path = store_path(coven_home);
+    match pool {
+        Some(pool) => pool.with_read_connection(&path, read),
+        None => {
+            let mut conn = store::open_event_page(&path)?;
+            read(&mut conn)
+        }
+    }
+}
+
+fn with_write_store<T>(
+    pool: Option<&store::pool::StorePool>,
+    coven_home: &Path,
+    write: impl FnOnce(&mut rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    let path = store_path(coven_home);
+    match pool {
+        Some(pool) => pool.with_write_connection(&path, write),
+        None => {
+            let mut conn = store::open_store(&path)?;
+            write(&mut conn)
+        }
+    }
+}
+
+fn vacuum_store(coven_home: &Path, pool: Option<&store::pool::StorePool>) -> Result<ApiResponse> {
+    if let Some(pool) = pool {
+        pool.clear();
+    }
     let store_path = store_path(coven_home);
     match store::vacuum_store_path(&store_path) {
         Ok(report) => json_response(
@@ -2240,7 +2285,11 @@ fn upload_travel_delta(coven_home: &Path, body: Option<&str>, query: &str) -> Re
     )
 }
 
-fn travel_state(coven_home: &Path, query: &str) -> Result<ApiResponse> {
+fn travel_state(
+    coven_home: &Path,
+    query: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
     let Some(client_id) = query_param(query, "clientId") else {
         return api_error(
             400,
@@ -2249,95 +2298,96 @@ fn travel_state(coven_home: &Path, query: &str) -> Result<ApiResponse> {
             None,
         );
     };
-    let conn = store::open_store(&store_path(coven_home))?;
-    let latest = store::latest_travel_delta_for_client(&conn, client_id)?;
-    let requested_profile = match query_param(query, "profileId") {
-        Some(profile_id) => match store::get_travel_profile(&conn, profile_id)? {
-            Some(profile) => Some(profile),
-            None => {
-                return api_error(
-                    404,
-                    "travel_profile_not_found",
-                    "Travel profile was not found.",
-                    Some(json!({ "profileId": profile_id })),
-                );
-            }
-        },
-        None => None,
-    };
-    let valid_states = [
-        "hub_active",
-        "travel_local",
-        "travel_stale",
-        "handoff_pending",
-        "syncing_delta",
-        "hub_resumed",
-    ];
-    match latest {
-        Some(delta) => {
-            let profile = match store::get_travel_profile(&conn, &delta.profile_id)? {
+    with_read_store(pool, coven_home, |conn| {
+        let latest = store::latest_travel_delta_for_client(conn, client_id)?;
+        let requested_profile = match query_param(query, "profileId") {
+            Some(profile_id) => match store::get_travel_profile(conn, profile_id)? {
                 Some(profile) => Some(profile),
-                None => requested_profile,
-            };
-            let freshness = profile.as_ref().map(profile_freshness).unwrap_or("unknown");
-            let pending_delta_bytes =
-                if delta.state == "handoff_pending" || delta.state == "syncing_delta" {
-                    delta.raw_delta_json.len()
-                } else {
-                    0
+                None => {
+                    return api_error(
+                        404,
+                        "travel_profile_not_found",
+                        "Travel profile was not found.",
+                        Some(json!({ "profileId": profile_id })),
+                    );
+                }
+            },
+            None => None,
+        };
+        let valid_states = [
+            "hub_active",
+            "travel_local",
+            "travel_stale",
+            "handoff_pending",
+            "syncing_delta",
+            "hub_resumed",
+        ];
+        match latest {
+            Some(delta) => {
+                let profile = match store::get_travel_profile(conn, &delta.profile_id)? {
+                    Some(profile) => Some(profile),
+                    None => requested_profile,
                 };
-            json_response(
-                200,
-                &json!({
-                    "state": delta.state,
-                    "profileId": delta.profile_id,
-                    "pendingDeltaBytes": pending_delta_bytes,
-                    "lastSyncError": null,
-                    "hubReachable": true,
-                    "profileFreshness": freshness,
-                    "travelExecutionAllowed": freshness != "expired",
-                    "validStates": valid_states,
-                }),
-            )
-        }
-        None => {
-            if let Some(profile) = requested_profile {
-                let freshness = profile_freshness(&profile);
-                let state = match freshness {
-                    "fresh" => "travel_local",
-                    "stale" | "expired" => "travel_stale",
-                    _ => "travel_local",
-                };
+                let freshness = profile.as_ref().map(profile_freshness).unwrap_or("unknown");
+                let pending_delta_bytes =
+                    if delta.state == "handoff_pending" || delta.state == "syncing_delta" {
+                        delta.raw_delta_json.len()
+                    } else {
+                        0
+                    };
                 json_response(
                     200,
                     &json!({
-                        "state": state,
-                        "profileId": profile.id,
-                        "pendingDeltaBytes": 0,
+                        "state": delta.state,
+                        "profileId": delta.profile_id,
+                        "pendingDeltaBytes": pending_delta_bytes,
                         "lastSyncError": null,
-                        "hubReachable": false,
+                        "hubReachable": true,
                         "profileFreshness": freshness,
                         "travelExecutionAllowed": freshness != "expired",
                         "validStates": valid_states,
                     }),
                 )
-            } else {
-                json_response(
-                    200,
-                    &json!({
-                        "state": "hub_active",
-                        "profileId": null,
-                        "pendingDeltaBytes": 0,
-                        "lastSyncError": null,
-                        "hubReachable": true,
-                        "profileFreshness": "none",
-                        "travelExecutionAllowed": true,
-                        "validStates": valid_states,
-                    }),
-                )
+            }
+            None => {
+                if let Some(profile) = requested_profile {
+                    let freshness = profile_freshness(&profile);
+                    let state = match freshness {
+                        "fresh" => "travel_local",
+                        "stale" | "expired" => "travel_stale",
+                        _ => "travel_local",
+                    };
+                    json_response(
+                        200,
+                        &json!({
+                            "state": state,
+                            "profileId": profile.id,
+                            "pendingDeltaBytes": 0,
+                            "lastSyncError": null,
+                            "hubReachable": false,
+                            "profileFreshness": freshness,
+                            "travelExecutionAllowed": freshness != "expired",
+                            "validStates": valid_states,
+                        }),
+                    )
+                } else {
+                    json_response(
+                        200,
+                        &json!({
+                            "state": "hub_active",
+                            "profileId": null,
+                            "pendingDeltaBytes": 0,
+                            "lastSyncError": null,
+                            "hubReachable": true,
+                            "profileFreshness": "none",
+                            "travelExecutionAllowed": true,
+                            "validStates": valid_states,
+                        }),
+                    )
+                }
             }
         }
-    }
+    })
 }
 
 fn profile_freshness(profile: &store::TravelProfileRecord) -> &'static str {
@@ -2549,17 +2599,24 @@ fn scheduler_decision(coven_home: &Path, body: Option<&str>) -> Result<ApiRespon
     json_response(201, &response)
 }
 
-fn get_scheduler_decision(coven_home: &Path, decision_id: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    match store::get_scheduler_decision(&conn, decision_id)? {
-        Some(record) => json_response(200, &scheduler_decision_response(&record)?),
-        None => api_error(
-            404,
-            "scheduler_decision_not_found",
-            "Scheduler decision was not found.",
-            Some(json!({ "decisionId": decision_id })),
-        ),
-    }
+fn get_scheduler_decision(
+    coven_home: &Path,
+    decision_id: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    with_read_store(
+        pool,
+        coven_home,
+        |conn| match store::get_scheduler_decision(conn, decision_id)? {
+            Some(record) => json_response(200, &scheduler_decision_response(&record)?),
+            None => api_error(
+                404,
+                "scheduler_decision_not_found",
+                "Scheduler decision was not found.",
+                Some(json!({ "decisionId": decision_id })),
+            ),
+        },
+    )
 }
 
 fn scheduler_redispatch(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
@@ -2743,9 +2800,19 @@ fn scheduler_redispatch(coven_home: &Path, body: Option<&str>) -> Result<ApiResp
     )
 }
 
-fn get_scheduler_loop_state(coven_home: &Path, loop_id: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    let Some(record) = store::get_scheduler_loop_state(&conn, loop_id)? else {
+fn get_scheduler_loop_state(
+    coven_home: &Path,
+    loop_id: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let (record, queue) = with_read_store(pool, coven_home, |conn| {
+        let Some(record) = store::get_scheduler_loop_state(conn, loop_id)? else {
+            return Ok((None, None));
+        };
+        let queue = store::get_executor_queue(conn, &record.preserved_subqueue_node_id)?;
+        Ok((Some(record), queue))
+    })?;
+    let Some(record) = record else {
         return api_error(
             404,
             "scheduler_loop_not_found",
@@ -2757,7 +2824,6 @@ fn get_scheduler_loop_state(coven_home: &Path, loop_id: &str) -> Result<ApiRespo
         serde_json::from_str(&record.target_json).context("failed to parse scheduler target")?;
     let node_availability: Value = serde_json::from_str(&record.node_availability_json)
         .context("failed to parse scheduler node availability")?;
-    let queue = store::get_executor_queue(&conn, &record.preserved_subqueue_node_id)?;
     let job_ids: Value = match queue {
         Some(queue) => serde_json::from_str(&queue.job_ids_json)
             .context("failed to parse executor queue job ids")?,
@@ -4244,6 +4310,7 @@ fn complete_external_session(
     coven_home: &Path,
     session_id: &str,
     body: Option<&str>,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     let payload: Value = body
         .and_then(|b| serde_json::from_str(b).ok())
@@ -4256,33 +4323,34 @@ fn complete_external_session(
         Some(code) if code != 0 => "failed",
         _ => "completed",
     };
-    let conn = store::open_store(&store_path(coven_home))?;
-    match store::get_session(&conn, session_id)? {
-        None => api_error(
-            404,
-            "session_not_found",
-            "Session was not found.",
-            Some(json!({ "sessionId": session_id })),
-        ),
-        Some(session) if !session.external => api_error(
-            422,
-            "not_external_session",
-            "POST /sessions/<id>/complete is only valid for externally-registered sessions. Use POST /sessions/<id>/kill for daemon-managed sessions.",
-            Some(json!({ "sessionId": session_id })),
-        ),
-        Some(_) => {
-            store::update_session_status(
-                &conn,
-                session_id,
-                status,
-                exit_code,
-                &current_timestamp(),
-            )?;
-            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
-            let updated = store::get_session(&conn, session_id)?.expect("session vanished");
-            json_response(200, &updated)
+    with_write_store(pool, coven_home, |conn| {
+        match store::get_session(conn, session_id)? {
+            None => api_error(
+                404,
+                "session_not_found",
+                "Session was not found.",
+                Some(json!({ "sessionId": session_id })),
+            ),
+            Some(session) if !session.external => api_error(
+                422,
+                "not_external_session",
+                "POST /sessions/<id>/complete is only valid for externally-registered sessions. Use POST /sessions/<id>/kill for daemon-managed sessions.",
+                Some(json!({ "sessionId": session_id })),
+            ),
+            Some(_) => {
+                store::update_session_status(
+                    conn,
+                    session_id,
+                    status,
+                    exit_code,
+                    &current_timestamp(),
+                )?;
+                crate::coven_calls::settle_session_or_warn(coven_home, conn, session_id, None);
+                let updated = store::get_session(conn, session_id)?.expect("session vanished");
+                json_response(200, &updated)
+            }
         }
-    }
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -4355,17 +4423,26 @@ fn emit_handoff(coven_home: &Path, session_id: &str, body: Option<&str>) -> Resu
     )
 }
 
-fn list_session_handoffs(coven_home: &Path, session_id: &str, query: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
+fn list_session_handoffs(
+    coven_home: &Path,
+    session_id: &str,
+    query: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let handoffs = with_read_store(pool, coven_home, |conn| {
+        if store::get_session(conn, session_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(store::list_handoffs(conn, session_id)?))
+    })?;
+    let Some(mut handoffs) = handoffs else {
         return api_error(
             404,
             "session_not_found",
             "Session was not found.",
             Some(json!({ "sessionId": session_id })),
         );
-    }
-    let mut handoffs = store::list_handoffs(&conn, session_id)?;
+    };
     if query_param(query, "latest") == Some("true") {
         handoffs = handoffs.into_iter().rev().take(1).collect();
     }
@@ -5514,15 +5591,19 @@ fn report_coven_calls(
     }
 }
 
-fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiResponse> {
+fn list_sessions_response(
+    coven_home: &Path,
+    query: Option<&str>,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
     let query = query.unwrap_or_default();
     let limit = query_param(query, "limit");
     let cursor = query_param(query, "cursor");
     let include_archived = query_param(query, "includeArchived");
     if limit.is_none() && cursor.is_none() && include_archived.is_none() {
-        let conn = store::open_store(&store_path(coven_home))?;
-        reap_stale_created_sessions_throttled(&conn);
-        return json_response(200, &store::list_sessions(&conn)?);
+        reap_stale_created_sessions_if_due(coven_home, pool);
+        let sessions = with_read_store(pool, coven_home, |conn| store::list_sessions(conn))?;
+        return json_response(200, &sessions);
     }
 
     let limit = match limit {
@@ -5561,16 +5642,17 @@ fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiR
             );
         }
     }
-    let conn = store::open_store(&store_path(coven_home))?;
-    reap_stale_created_sessions_throttled(&conn);
-    let page = store::list_session_page(
-        &conn,
-        store::SessionListQuery {
-            limit,
-            cursor,
-            include_archived,
-        },
-    )?;
+    reap_stale_created_sessions_if_due(coven_home, pool);
+    let page = with_read_store(pool, coven_home, |conn| {
+        store::list_session_page(
+            conn,
+            store::SessionListQuery {
+                limit,
+                cursor,
+                include_archived,
+            },
+        )
+    })?;
     json_response(
         200,
         &SessionPageResponse {
@@ -5580,9 +5662,17 @@ fn list_sessions_response(coven_home: &Path, query: Option<&str>) -> Result<ApiR
     )
 }
 
+#[cfg(test)]
 fn overview_response(coven_home: &Path) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    let (open_sessions, open_familiars) = store::open_session_summary(&conn)?;
+    overview_response_with_pool(coven_home, None)
+}
+
+fn overview_response_with_pool(
+    coven_home: &Path,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let (open_sessions, open_familiars) =
+        with_read_store(pool, coven_home, |conn| store::open_session_summary(conn))?;
 
     // Dashboard semantics: a partial overview beats a 500, so unreadable
     // side sources degrade to empty. The leaf routes (/familiars, /skills,
@@ -5698,35 +5788,39 @@ fn submit_cast(
         None => code.clone(),
     };
 
-    let conn = store::open_store(&store_path(coven_home))?;
     let session_id = target.as_deref().unwrap_or("__cockpit__");
-    if session_id == "__cockpit__" {
-        ensure_cockpit_session(&conn)?;
-    } else if store::get_session(&conn, session_id)?.is_none() {
-        return api_error(
-            404,
-            "session_not_found",
-            "Target session was not found.",
-            Some(json!({ "sessionId": session_id })),
-        );
-    }
     let cast_event = json!({ "cast_id": cast_id, "code": code, "target": target });
-    if target.is_some() {
-        match runtime.can_record_session_event(session_id, "cast", &cast_event) {
-            Some(Ok(true)) | None => {}
-            Some(Ok(false)) => {
-                return api_error(
-                    413,
-                    "cast_too_large",
-                    "Cast payload exceeds the daemon event writer capacity.",
-                    Some(json!({ "sessionId": session_id })),
-                );
-            }
-            Some(Err(error)) => return Err(error.context("failed to preflight cast event")),
+    if let Some(response) = with_write_store(runtime.store_pool(), coven_home, |conn| {
+        if session_id == "__cockpit__" {
+            ensure_cockpit_session(conn)?;
+        } else if store::get_session(conn, session_id)?.is_none() {
+            return Ok(Some(api_error(
+                404,
+                "session_not_found",
+                "Target session was not found.",
+                Some(json!({ "sessionId": session_id })),
+            )?));
         }
-        record_direct_session_event(runtime, &conn, coven_home, session_id, "cast", cast_event)?;
-    } else {
-        insert_event(&conn, coven_home, session_id, "cast", cast_event)?;
+        if target.is_some() {
+            match runtime.can_record_session_event(session_id, "cast", &cast_event) {
+                Some(Ok(true)) | None => {}
+                Some(Ok(false)) => {
+                    return Ok(Some(api_error(
+                        413,
+                        "cast_too_large",
+                        "Cast payload exceeds the daemon event writer capacity.",
+                        Some(json!({ "sessionId": session_id })),
+                    )?));
+                }
+                Some(Err(error)) => return Err(error.context("failed to preflight cast event")),
+            }
+            record_direct_session_event(runtime, conn, coven_home, session_id, "cast", cast_event)?;
+        } else {
+            insert_event(conn, coven_home, session_id, "cast", cast_event)?;
+        }
+        Ok(None)
+    })? {
+        return Ok(response);
     }
     json_response(
         202,
@@ -5773,7 +5867,17 @@ fn session_not_live_response(session_id: &str) -> Result<ApiResponse> {
     )
 }
 
+#[cfg(test)]
 fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Result<ApiResponse> {
+    list_session_events_with_pool(coven_home, session_id, query, None)
+}
+
+fn list_session_events_with_pool(
+    coven_home: &Path,
+    session_id: &str,
+    query: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
     let after_seq = match query_param(query, "afterSeq") {
         Some(v) => match v.parse::<i64>() {
             Ok(n) => Some(n),
@@ -5803,25 +5907,6 @@ fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Resu
         },
         None => None,
     };
-
-    // SQLite loads the schema on the first lookup. When many launches poll
-    // together, competing cold readers can delay both that lookup and the
-    // event writer. Take turns only through the first query, never across
-    // the page transaction. If an opener stalls, fall back to independent
-    // reads after a bounded wait. Each request still owns a fresh connection.
-    static READER_START: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
-    let turn = READER_START.try_lock_for(std::time::Duration::from_millis(500));
-    let mut conn = store::open_event_page(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
-        return api_error(
-            404,
-            "session_not_found",
-            "Session was not found.",
-            Some(json!({ "sessionId": session_id })),
-        );
-    }
-
-    drop(turn);
     let requested_limit = limit
         .map(|limit| usize::try_from(limit).context("validated events limit was not representable"))
         .transpose()?;
@@ -5830,22 +5915,51 @@ fn list_session_events(coven_home: &Path, session_id: &str, query: &str) -> Resu
         after_event_id,
         limit: None,
     };
-    let transaction = conn
-        .transaction()
-        .context("failed to start bounded event page read")?;
-    let initial_after_rowid = store::resolve_event_after_rowid(&transaction, session_id, &opts)?;
-    let (response, _) = bounded_events_response_from_source(
-        requested_limit,
-        initial_after_rowid,
-        |after_rowid, candidate_limit| {
-            store::list_event_candidates(&transaction, session_id, after_rowid, candidate_limit)
-        },
-        |seq| store::get_event_by_seq(&transaction, session_id, seq),
-    )?;
-    transaction
-        .commit()
-        .context("failed to finish bounded event page read")?;
-    Ok(response)
+
+    let execute_page = |conn: &mut rusqlite::Connection,
+                        turn: Option<parking_lot::FairMutexGuard<'static, ()>>|
+     -> Result<ApiResponse> {
+        if store::get_session(conn, session_id)?.is_none() {
+            return api_error(
+                404,
+                "session_not_found",
+                "Session was not found.",
+                Some(json!({ "sessionId": session_id })),
+            );
+        }
+        drop(turn);
+        let transaction = conn
+            .transaction()
+            .context("failed to start bounded event page read")?;
+        let initial_after_rowid =
+            store::resolve_event_after_rowid(&transaction, session_id, &opts)?;
+        let (response, _) = bounded_events_response_from_source(
+            requested_limit,
+            initial_after_rowid,
+            |after_rowid, candidate_limit| {
+                store::list_event_candidates(&transaction, session_id, after_rowid, candidate_limit)
+            },
+            |seq| store::get_event_by_seq(&transaction, session_id, seq),
+        )?;
+        transaction
+            .commit()
+            .context("failed to finish bounded event page read")?;
+        Ok(response)
+    };
+
+    if let Some(pool) = pool {
+        return pool.with_read_connection(&store_path(coven_home), |conn| execute_page(conn, None));
+    }
+
+    // SQLite loads the schema on the first lookup. When many launches poll
+    // together without a warm daemon pool, competing cold readers can delay
+    // both that lookup and the event writer. Take turns only through the first
+    // query, never across the page transaction. If an opener stalls, fall back
+    // to independent reads after a bounded wait.
+    static READER_START: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
+    let turn = READER_START.try_lock_for(std::time::Duration::from_millis(500));
+    let mut conn = store::open_event_page(&store_path(coven_home))?;
+    execute_page(&mut conn, turn)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -6062,23 +6176,38 @@ struct LogLineDto {
     message: String,
 }
 
-fn list_session_log(coven_home: &Path, session_id: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
+fn list_session_log(
+    coven_home: &Path,
+    session_id: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let events = with_read_store(pool, coven_home, |conn| {
+        if store::get_session(conn, session_id)?.is_none() {
+            return Ok(None);
+        }
+        let opts = store::EventsQueryOptions::default();
+        Ok(Some(store::list_events_with_options(
+            conn, session_id, &opts,
+        )?))
+    })?;
+    let Some(events) = events else {
         return api_error(
             404,
             "session_not_found",
             "Session was not found.",
             Some(json!({ "sessionId": session_id })),
         );
-    }
-    let opts = store::EventsQueryOptions::default();
-    let events = store::list_events_with_options(&conn, session_id, &opts)?;
+    };
     let lines: Vec<LogLineDto> = events.into_iter().map(event_to_log_line).collect();
     json_response(200, &lines)
 }
 
-fn get_session_artifact(coven_home: &Path, path: &str, query: &str) -> Result<ApiResponse> {
+fn get_session_artifact(
+    coven_home: &Path,
+    path: &str,
+    query: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
     let Some(rest) = path.strip_prefix("/sessions/") else {
         return api_error(404, "not_found", "Route not found.", None);
     };
@@ -6103,16 +6232,25 @@ fn get_session_artifact(coven_home: &Path, path: &str, query: &str) -> Result<Ap
         );
     }
 
-    let conn = store::open_store(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
+    let lookup = with_read_store(pool, coven_home, |conn| {
+        if store::get_session(conn, session_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(store::get_sensitive_artifact(
+            conn,
+            session_id,
+            artifact_id,
+        )?))
+    })?;
+    let Some(maybe_artifact) = lookup else {
         return api_error(
             404,
             "session_not_found",
             "Session was not found.",
             Some(json!({ "sessionId": session_id })),
         );
-    }
-    let Some(artifact) = store::get_sensitive_artifact(&conn, session_id, artifact_id)? else {
+    };
+    let Some(artifact) = maybe_artifact else {
         return api_error(
             404,
             "artifact_not_found",
@@ -7638,6 +7776,7 @@ fn familiar_audit_response(
     coven_home: &Path,
     familiar_id: &str,
     query: Option<&str>,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     if familiar_id.is_empty() || familiar_id.contains('/') {
         return api_error(
@@ -7685,85 +7824,87 @@ fn familiar_audit_response(
         None => None,
     };
 
-    let conn = store::open_store(&store_path(coven_home))?;
-    let mut sql = String::from(
-        "SELECT id, event_type, proposal_id, ward_version, ward_hash,
-                CAST(tier AS TEXT),
-                decision, approver, diff_hash, detail, files_touched, channel,
-                thread_id, submitted_at, decided_at, recorded_at
-         FROM ward_audit WHERE familiar_id = ?1",
-    );
-    if event.is_some() {
-        sql.push_str(" AND event_type = ?3");
-    }
-    sql.push_str(" ORDER BY id DESC LIMIT ?2");
-    let mut statement = conn.prepare(&sql)?;
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
-        let ward_hash: Vec<u8> = row.get(4)?;
-        let tier = normalize_ward_audit_tier(row.get(5)?);
-        let diff_hash: Option<Vec<u8>> = row.get(8)?;
-        let detail: Option<String> = row.get(9)?;
-        let files_touched: String = row.get(10)?;
-        let files_touched = serde_json::from_str::<Value>(&files_touched)
-            .ok()
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
-        let (detail, detail_raw) = match detail {
-            Some(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(parsed) => (parsed, None),
-                Err(_) => (Value::Null, Some(raw)),
-            },
-            None => (Value::Null, None),
-        };
-        let mut record = serde_json::Map::from_iter([
-            ("id".to_string(), json!(row.get::<_, i64>(0)?)),
-            ("eventType".to_string(), json!(row.get::<_, String>(1)?)),
-            (
-                "proposalId".to_string(),
-                json!(row.get::<_, Option<String>>(2)?),
-            ),
-            (
-                "wardVersion".to_string(),
-                json!(row.get::<_, Option<String>>(3)?),
-            ),
-            ("wardHash".to_string(), json!(hex_string(&ward_hash))),
-            ("tier".to_string(), json!(tier)),
-            ("decision".to_string(), json!(row.get::<_, String>(6)?)),
-            (
-                "approver".to_string(),
-                json!(row.get::<_, Option<String>>(7)?),
-            ),
-            (
-                "diffSha256".to_string(),
-                json!(diff_hash.as_deref().map(hex_string)),
-            ),
-            ("detail".to_string(), detail),
-            ("filesTouched".to_string(), files_touched),
-            (
-                "channel".to_string(),
-                json!(row.get::<_, Option<String>>(11)?),
-            ),
-            (
-                "threadId".to_string(),
-                json!(row.get::<_, Option<String>>(12)?),
-            ),
-            ("submittedAt".to_string(), json!(row.get::<_, String>(13)?)),
-            ("decidedAt".to_string(), json!(row.get::<_, String>(14)?)),
-            ("recordedAt".to_string(), json!(row.get::<_, String>(15)?)),
-        ]);
-        if let Some(raw) = detail_raw {
-            record.insert("detailRaw".to_string(), Value::String(raw));
+    let records: Vec<Value> = with_read_store(pool, coven_home, |conn| {
+        let mut sql = String::from(
+            "SELECT id, event_type, proposal_id, ward_version, ward_hash,
+                    CAST(tier AS TEXT),
+                    decision, approver, diff_hash, detail, files_touched, channel,
+                    thread_id, submitted_at, decided_at, recorded_at
+             FROM ward_audit WHERE familiar_id = ?1",
+        );
+        if event.is_some() {
+            sql.push_str(" AND event_type = ?3");
         }
-        Ok(Value::Object(record))
-    };
-    let records: Vec<Value> = match event {
-        Some(event) => statement
-            .query_map(rusqlite::params![familiar_id, limit, event], map_row)?
-            .collect::<rusqlite::Result<_>>()?,
-        None => statement
-            .query_map(rusqlite::params![familiar_id, limit], map_row)?
-            .collect::<rusqlite::Result<_>>()?,
-    };
+        sql.push_str(" ORDER BY id DESC LIMIT ?2");
+        let mut statement = conn.prepare_cached(&sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+            let ward_hash: Vec<u8> = row.get(4)?;
+            let tier = normalize_ward_audit_tier(row.get(5)?);
+            let diff_hash: Option<Vec<u8>> = row.get(8)?;
+            let detail: Option<String> = row.get(9)?;
+            let files_touched: String = row.get(10)?;
+            let files_touched = serde_json::from_str::<Value>(&files_touched)
+                .ok()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([]));
+            let (detail, detail_raw) = match detail {
+                Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(parsed) => (parsed, None),
+                    Err(_) => (Value::Null, Some(raw)),
+                },
+                None => (Value::Null, None),
+            };
+            let mut record = serde_json::Map::from_iter([
+                ("id".to_string(), json!(row.get::<_, i64>(0)?)),
+                ("eventType".to_string(), json!(row.get::<_, String>(1)?)),
+                (
+                    "proposalId".to_string(),
+                    json!(row.get::<_, Option<String>>(2)?),
+                ),
+                (
+                    "wardVersion".to_string(),
+                    json!(row.get::<_, Option<String>>(3)?),
+                ),
+                ("wardHash".to_string(), json!(hex_string(&ward_hash))),
+                ("tier".to_string(), json!(tier)),
+                ("decision".to_string(), json!(row.get::<_, String>(6)?)),
+                (
+                    "approver".to_string(),
+                    json!(row.get::<_, Option<String>>(7)?),
+                ),
+                (
+                    "diffSha256".to_string(),
+                    json!(diff_hash.as_deref().map(hex_string)),
+                ),
+                ("detail".to_string(), detail),
+                ("filesTouched".to_string(), files_touched),
+                (
+                    "channel".to_string(),
+                    json!(row.get::<_, Option<String>>(11)?),
+                ),
+                (
+                    "threadId".to_string(),
+                    json!(row.get::<_, Option<String>>(12)?),
+                ),
+                ("submittedAt".to_string(), json!(row.get::<_, String>(13)?)),
+                ("decidedAt".to_string(), json!(row.get::<_, String>(14)?)),
+                ("recordedAt".to_string(), json!(row.get::<_, String>(15)?)),
+            ]);
+            if let Some(raw) = detail_raw {
+                record.insert("detailRaw".to_string(), Value::String(raw));
+            }
+            Ok(Value::Object(record))
+        };
+        let rows = match event {
+            Some(event) => statement
+                .query_map(rusqlite::params![familiar_id, limit, event], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => statement
+                .query_map(rusqlite::params![familiar_id, limit], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        Ok(rows)
+    })?;
     json_response(
         200,
         &json!({
@@ -8602,47 +8743,52 @@ fn threads_proposals_response(
     }
 }
 
-fn threads_weaves_response(coven_home: &Path) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    let mut entries = Vec::new();
-    for familiar in crate::cockpit_sources::read_familiars(coven_home)? {
-        let workspace = crate::cockpit_sources::familiar_workspace(coven_home, &familiar.id);
-        let config = match ward::WardConfig::load(&workspace) {
-            Ok(Some(config)) => config,
-            Ok(None) => continue,
-            Err(error) => {
-                let message = format!(
-                    "threads/weaves: skipping familiar {} because ward config failed to load: {error:#}",
-                    familiar.id
-                );
-                eprintln!("coven daemon: {message}");
-                crate::daemon::append_daemon_recovery_log(coven_home, &message);
-                entries.push(json!({
-                    "degraded": {
-                        "familiarId": familiar.id,
-                        "reason": DEGRADED_WARD_CONFIG_UNPARSEABLE,
-                        "error": sanitize_ward_config_error(&error, &workspace),
-                    }
-                }));
-                continue;
+fn threads_weaves_response(
+    coven_home: &Path,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let entries = with_read_store(pool, coven_home, |conn| {
+        let mut entries = Vec::new();
+        for familiar in crate::cockpit_sources::read_familiars(coven_home)? {
+            let workspace = crate::cockpit_sources::familiar_workspace(coven_home, &familiar.id);
+            let config = match ward::WardConfig::load(&workspace) {
+                Ok(Some(config)) => config,
+                Ok(None) => continue,
+                Err(error) => {
+                    let message = format!(
+                        "threads/weaves: skipping familiar {} because ward config failed to load: {error:#}",
+                        familiar.id
+                    );
+                    eprintln!("coven daemon: {message}");
+                    crate::daemon::append_daemon_recovery_log(coven_home, &message);
+                    entries.push(json!({
+                        "degraded": {
+                            "familiarId": familiar.id,
+                            "reason": DEGRADED_WARD_CONFIG_UNPARSEABLE,
+                            "error": sanitize_ward_config_error(&error, &workspace),
+                        }
+                    }));
+                    continue;
+                }
+            };
+            let state = crate::threads_gate::build_weave_state(
+                conn,
+                &familiar.id,
+                &workspace,
+                &config,
+                &[],
+                false,
+            )?;
+            let coherence = state.weave.coherence();
+            let mut weave = serde_json::to_value(state.weave.to_record())
+                .context("serializing weave record for Cave threads response")?;
+            if let Some(obj) = weave.as_object_mut() {
+                obj.insert("familiar_id".to_string(), json!(familiar.id));
             }
-        };
-        let state = crate::threads_gate::build_weave_state(
-            &conn,
-            &familiar.id,
-            &workspace,
-            &config,
-            &[],
-            false,
-        )?;
-        let coherence = state.weave.coherence();
-        let mut weave = serde_json::to_value(state.weave.to_record())
-            .context("serializing weave record for Cave threads response")?;
-        if let Some(obj) = weave.as_object_mut() {
-            obj.insert("familiar_id".to_string(), json!(familiar.id));
+            entries.push(json!({ "weave": weave, "coherence": coherence }));
         }
-        entries.push(json!({ "weave": weave, "coherence": coherence }));
-    }
+        Ok(entries)
+    })?;
     json_response(200, &entries)
 }
 
@@ -17022,7 +17168,7 @@ fn map_deterministic_threads_clock_error(error: anyhow::Error) -> Result<ApiResp
 /// read it piggybacks on. Startup recovery covers daemons nobody lists.
 const STALE_CREATED_REAP_INTERVAL_SECS: u64 = 60;
 
-fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
+fn reap_stale_created_sessions_if_due(coven_home: &Path, pool: Option<&store::pool::StorePool>) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LAST_REAP_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
 
@@ -17044,7 +17190,9 @@ fn reap_stale_created_sessions_throttled(conn: &rusqlite::Connection) {
     let cutoff = (UtcTime::now()
         - jiff::SignedDuration::from_secs(crate::daemon::STALE_CREATED_TTL_SECS))
     .nanos_z();
-    let _ = store::mark_stale_created_sessions_failed(conn, &cutoff, &current_timestamp());
+    let _ = with_write_store(pool, coven_home, |conn| {
+        store::mark_stale_created_sessions_failed(conn, &cutoff, &current_timestamp())
+    });
 }
 
 #[cfg(test)]
