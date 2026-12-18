@@ -147,8 +147,20 @@ def exercise(binary, env, project, captures, detached_only=False):
             send(b"\x1b[20~")  # F9
             expect("Exit focus", DRAFT, PROMPT, REPLY, absent=("Settings",))
             for label in ("You", REPLY, DRAFT):
-                line = next(row for row in screen.display if label in row)
-                assert line.startswith("│") and line.endswith("│"), (label, line)
+                y, line = next((i, row) for i, row in enumerate(screen.display) if label in row)
+                if graphics and label in (REPLY, DRAFT):
+                    # The PNG underlay owns the rim. Check every cell on the
+                    # label row instead of expecting overlapping border glyphs.
+                    role = "/reply/plate.png" if label == REPLY else "/composer/"
+                    spans = sorted((x, x + w) for x, top, w, h, _, z, _, key
+                                   in screen.placements.values() if z == -2 and role in key and top <= y < top + h)
+                    edge = 0
+                    for left, right in spans:
+                        assert left == edge and right > left, (label, spans)
+                        edge = right
+                    assert edge == cols and not line.startswith("│") and not line.endswith("│"), (label, spans)
+                else:
+                    assert line.startswith("│") and line.endswith("│"), (label, line)
             snapshot(captures, "09-focus", screen)
             canvas = {screen.buffer[y][x].bg for y in range(2, 16) for x in range(screen.columns)}
             assert len(canvas) == 1 and "default" not in canvas, canvas
