@@ -94,6 +94,7 @@ pub(crate) fn request_until(
     Ok(TransportResponse {
         response: read_response(&mut stream, deadline)?,
         peer_identity,
+        advertises_keep_alive: false,
     })
 }
 
