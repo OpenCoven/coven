@@ -565,6 +565,8 @@ struct LiveSessionRegistration {
     stream_turns: Mutex<crate::stream_turn_state::StreamTurnState>,
     writer: Mutex<Option<crate::maintenance_gate::WriterLease>>,
     event_order: Mutex<()>,
+    #[cfg(any(windows, test))]
+    pty_drained: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
     /// A scoped read launch's admitted launch: the attempt's channel and its
     /// launch folder. The registry owns it for the session's life, and it is
     /// finished when the session exits, is killed or is stopped by shutdown.
@@ -579,6 +581,8 @@ impl LiveSessionRegistration {
             stream_turns: Mutex::new(crate::stream_turn_state::StreamTurnState::default()),
             writer: Mutex::new(writer),
             event_order: Mutex::new(()),
+            #[cfg(any(windows, test))]
+            pty_drained: std::sync::OnceLock::new(),
             #[cfg(unix)]
             scoped: Mutex::new(None),
         }
@@ -1963,11 +1967,16 @@ impl LiveSessionRuntime {
         }
 
         let (input, provisional_killer) = launch_admission.spawn_owned(|publish| {
+            // Arm before spawn, even when the child exits immediately.
+            #[cfg(windows)]
+            let drained = windows_pty_stop::arm(&registration)?;
             let detached = pty_runner::spawn_detached_with_observer(&command, observer)?;
             let killer: Box<dyn RuntimeKiller> = Box::new(DetachedPtyKiller {
                 killer: detached.killer,
                 process_id: detached.process_id,
             });
+            #[cfg(windows)]
+            let killer = windows_pty_stop::wrap(killer, drained);
             publish(killer)?;
             Ok(detached.input)
         })?;
@@ -2324,6 +2333,9 @@ impl RuntimeKiller for Box<dyn portable_pty::ChildKiller + Send + Sync> {
     }
 }
 
+#[cfg(any(windows, test))]
+mod windows_pty_stop;
+
 /// A detached PTY session's killer plus its root pid. The PTY spawn makes the
 /// root a session leader, so on Unix that pid is also the process group.
 struct DetachedPtyKiller {
@@ -2408,6 +2420,12 @@ fn output_observer_with_cleanup(
             let registration = cleanup
                 .as_ref()
                 .map(|cleanup| Arc::clone(&cleanup.registration));
+            // Output is closed under the observer lock. Signal before taking
+            // event_order because Stop holds it until the kill record commits.
+            #[cfg(any(windows, test))]
+            if let Some(tx) = registration.as_ref().and_then(|r| r.pty_drained.get()) {
+                let _ = tx.send(());
+            }
             let _event_order = registration.as_ref().map(|registration| {
                 registration
                     .event_order
