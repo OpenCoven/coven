@@ -8,7 +8,7 @@ source_adjacent_reason: "Describes the in-tree interaction model, its opt-in bui
 
 Start `coven tui --native` from your project directory. The status line shows the harness, connection or reply state and, when space permits, the project. Type a message and press Enter. Tab on an empty draft or Alt+H opens the harness picker. F2 opens GitHub. F3 and `/sessions` open the same six views for sessions, providers, accounts, familiars, harnesses and chats.
 
-The project rail starts with the working directory. F6 focuses the rail or opens it as a drawer on smaller screens. Select a project heading to fold it. Use F7 to filter projects and F8 for settings. Selecting another project changes what you see. It does not change the working directory, authorize an attachment there or switch a running harness. Review a session from its menu without interrupting the current turn. Use Alt+N to start a new conversation when the draft is empty and the chat is idle.
+The project rail starts with the working directory. F6 focuses the rail or opens it as a drawer on smaller screens. Select a project heading to fold it. Use F7 to filter projects and F8 for settings. Selecting another project changes what you see. It does not change the working directory, authorize an attachment there or switch a running harness. Review a session from its menu without interrupting the current turn. Use Shift+F7 to switch between mouse controls and terminal selection. Use Alt+N to start a new conversation when the draft is empty and the chat is idle.
 
 Alt+F selects a visual profile for future responses. This changes the portrait and accent, without changing the account, permissions or harness. Kitty and iTerm-compatible terminals can display the bundled PNGs. Text-only panes and multiplexers get character portraits. Use `COVEN_TUI_GRAPHICS=cells` to force text. Alt+M changes the signal pattern. F9 toggles focus. Press F1 for shortcuts or Ctrl+K for the full list.
 
@@ -22,7 +22,7 @@ Native chat selects Claude Code when available. Its process stays connected betw
 
 To use [Google Antigravity](../harnesses/antigravity-cli.md), sign in through the official `agy` CLI and run `coven adapter install agy` in the same Coven profile as the daemon. Open chat, press Tab and select Antigravity, or type `/agent agy`. Messages use one live process until you stop it, start a new chat or quit. F3 can draft a follow-up only while that exact process is still connected here. After exit, you can review the record and begin a fresh conversation.
 
-Antigravity remains experimental. Chat requires a compatible local daemon and the adapter’s session-only rules denying file writes and shell commands. The restriction does not establish isolation for browser, MCP or other tools. Chat shows tool failures independently of the final answer. The default behavior of `coven run agy` is broader.
+Antigravity remains experimental. Ordinary chat requires a compatible local daemon and the adapter’s session-only rules denying file writes and shell commands. An approved `/work` edit runs separately and keeps the command denial. The restriction does not establish isolation for browser, MCP or other tools. Chat shows tool failures independently of the final answer. The default behavior of `coven run agy` is broader.
 
 You can type while a reply arrives. Enter during generation leaves the draft in place. Press Enter after the reply finishes to send it. Esc clears a draft first, then stops an active reply. Ctrl+D exits chat. Use `/help` for additional commands.
 
