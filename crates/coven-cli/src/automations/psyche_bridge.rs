@@ -41,6 +41,10 @@ use schema::ensure_schema;
 pub(crate) use schema::{check_existing_schema, UnsupportedBridgeSchema};
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.finite.prepare.v1",
+    "coven.automations.psyche.finite.approve.v1",
+    "coven.automations.psyche.finite.withdraw.v1",
+    "coven.automations.psyche.finite.lookup.v1",
     "coven.automations.psyche.protected.prepare.v1",
     "coven.automations.psyche.protected.approve.v1",
     "coven.automations.psyche.protected.expire.v1",
@@ -188,6 +192,17 @@ pub(crate) fn execute(
             "Psyche bridge requires owner-local IPC.",
         ));
     }
+    if payload["action"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("coven.automations.psyche.finite."))
+    {
+        return finite::acceptance::execute(conn, payload).map_err(|_| {
+            rejection(
+                ErrorCode::AuthorityRequired,
+                "Finite agreement or owner approval unavailable.",
+            )
+        });
+    }
     if payload["profile"] == PROTECTED_PROFILE || payload["profile"] == RECOVERABLE_PROFILE {
         return protected::execute(payload, conn).map_err(|e| {
             let (code, msg) = e
@@ -258,6 +273,7 @@ enum HostOperation<'a> {
     /// Names the exact pair profile the host must advertise with its enrollment.
     NegotiatePair(&'a str),
     NegotiateProtected,
+    FiniteRead,
     ProtectedStep,
     ProtectedLookup,
     ProtectedClose,

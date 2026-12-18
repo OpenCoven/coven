@@ -565,6 +565,8 @@ struct LiveSessionRegistration {
     stream_turns: Mutex<crate::stream_turn_state::StreamTurnState>,
     writer: Mutex<Option<crate::maintenance_gate::WriterLease>>,
     event_order: Mutex<()>,
+    #[cfg(any(windows, test))]
+    pty_drained: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
     /// A scoped read launch's admitted launch: the attempt's channel and its
     /// launch folder. The registry owns it for the session's life, and it is
     /// finished when the session exits, is killed or is stopped by shutdown.
@@ -579,6 +581,8 @@ impl LiveSessionRegistration {
             stream_turns: Mutex::new(crate::stream_turn_state::StreamTurnState::default()),
             writer: Mutex::new(writer),
             event_order: Mutex::new(()),
+            #[cfg(any(windows, test))]
+            pty_drained: std::sync::OnceLock::new(),
             #[cfg(unix)]
             scoped: Mutex::new(None),
         }
@@ -1963,11 +1967,16 @@ impl LiveSessionRuntime {
         }
 
         let (input, provisional_killer) = launch_admission.spawn_owned(|publish| {
+            // Arm before spawn, even when the child exits immediately.
+            #[cfg(windows)]
+            let drained = windows_pty_stop::arm(&registration)?;
             let detached = pty_runner::spawn_detached_with_observer(&command, observer)?;
             let killer: Box<dyn RuntimeKiller> = Box::new(DetachedPtyKiller {
                 killer: detached.killer,
                 process_id: detached.process_id,
             });
+            #[cfg(windows)]
+            let killer = windows_pty_stop::wrap(killer, drained);
             publish(killer)?;
             Ok(detached.input)
         })?;
@@ -2324,6 +2333,9 @@ impl RuntimeKiller for Box<dyn portable_pty::ChildKiller + Send + Sync> {
     }
 }
 
+#[cfg(any(windows, test))]
+mod windows_pty_stop;
+
 /// A detached PTY session's killer plus its root pid. The PTY spawn makes the
 /// root a session leader, so on Unix that pid is also the process group.
 struct DetachedPtyKiller {
@@ -2408,6 +2420,12 @@ fn output_observer_with_cleanup(
             let registration = cleanup
                 .as_ref()
                 .map(|cleanup| Arc::clone(&cleanup.registration));
+            // Output is closed under the observer lock. Signal before taking
+            // event_order because Stop holds it until the kill record commits.
+            #[cfg(any(windows, test))]
+            if let Some(tx) = registration.as_ref().and_then(|r| r.pty_drained.get()) {
+                let _ = tx.send(());
+            }
             let _event_order = registration.as_ref().map(|registration| {
                 registration
                     .event_order
@@ -2578,6 +2596,9 @@ fn check_owned_by_current_user(path: &Path, owner_uid: u32, euid: u32) -> Result
     Ok(())
 }
 
+const COVEN_HOME_RECOVERY: &str = "Check COVEN_HOME and access to its parent directory. Keep existing files in place. \
+    For a separate profile, set COVEN_HOME to a new private directory you own and retry `coven doctor`.";
+
 #[cfg(unix)]
 pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
     // Fail closed if the home already exists as a symlink: following it would
@@ -2587,7 +2608,7 @@ pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(coven_home) {
         if metadata.file_type().is_symlink() {
             anyhow::bail!(
-                "refusing to use Coven home {}: path is a symlink",
+                "refusing to use Coven home {}: path is a symlink. {COVEN_HOME_RECOVERY}",
                 coven_home.display()
             );
         }
@@ -2596,8 +2617,12 @@ pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
         check_owned_by_current_user(coven_home, metadata.uid(), unsafe { libc::geteuid() })?;
     }
     if !coven_home.is_dir() {
-        crate::durable_fs::create_dir_all(coven_home)
-            .with_context(|| format!("failed to create Coven home {}", coven_home.display()))?;
+        crate::durable_fs::create_dir_all(coven_home).with_context(|| {
+            format!(
+                "failed to create Coven home {}. {COVEN_HOME_RECOVERY}",
+                coven_home.display()
+            )
+        })?;
     }
     std::fs::set_permissions(coven_home, std::fs::Permissions::from_mode(0o700)).with_context(
         || {
@@ -2616,14 +2641,18 @@ pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(coven_home) {
         if metadata.file_type().is_symlink() {
             anyhow::bail!(
-                "refusing to use Coven home {}: path is a symlink",
+                "refusing to use Coven home {}: path is a symlink. {COVEN_HOME_RECOVERY}",
                 coven_home.display()
             );
         }
     }
     if !coven_home.is_dir() {
-        crate::durable_fs::create_dir_all(coven_home)
-            .with_context(|| format!("failed to create Coven home {}", coven_home.display()))?;
+        crate::durable_fs::create_dir_all(coven_home).with_context(|| {
+            format!(
+                "failed to create Coven home {}. {COVEN_HOME_RECOVERY}",
+                coven_home.display()
+            )
+        })?;
     }
     #[cfg(windows)]
     set_windows_owner_only_directory_security(coven_home)?;
@@ -14563,6 +14592,10 @@ mod tests {
             error.to_string().contains("symlink"),
             "error should name the symlink cause, got: {error}"
         );
+        assert!(error.to_string().contains("COVEN_HOME"));
+        assert!(error.to_string().contains("coven doctor"));
+        assert_eq!(std::fs::read_link(link)?, target);
+        assert!(std::fs::read_dir(target)?.next().is_none());
         Ok(())
     }
 

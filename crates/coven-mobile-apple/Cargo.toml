@@ -1,0 +1,20 @@
+[package]
+name = "coven-mobile-apple"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+coven-mobile-transport = { version = "0.1.0", path = "../coven-mobile-transport" }
+anyhow = "1"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "precomputed-tables", "std"] }
+uuid = "1"
+
+[dev-dependencies]
+serde_json = "1"

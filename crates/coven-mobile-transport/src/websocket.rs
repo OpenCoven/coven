@@ -388,7 +388,7 @@ fn client_deadline(stream: &mut MaybeTlsStream<DeadlineStream>, deadline: Instan
 /// Upgrade an already pinned/private TLS listener connection. The caller must
 /// validate routing and current pairing admission before sending the upgrade;
 /// Noise endpoint proof is still mandatory after the WebSocket handshake.
-pub(crate) fn accept_tls(
+pub fn accept_tls(
     mut tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
     request: tungstenite::http::Request<()>,
     deadline: Instant,
@@ -439,16 +439,16 @@ impl<S: Read + Write> WebSocketRecords<S> {
     /// Test-only: shorten the keepalive cadence so fixtures can observe several
     /// probes without waiting for the production interval. Production code has
     /// no way to change these budgets.
-    #[cfg(test)]
-    pub(super) fn set_keepalive(&mut self, interval: Duration, budget: Duration) {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn set_keepalive(&mut self, interval: Duration, budget: Duration) {
         self.keepalive = Keepalive { interval, budget };
     }
 
     /// Fixture barrier only: a pong proves the real router has registered this
     /// role and finished earlier writes on this connection. It is not endpoint
     /// authentication or proof of opposite-peer presence.
-    #[cfg(test)]
-    pub(crate) fn fixture_registration_barrier(&mut self) -> Result<()> {
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn fixture_registration_barrier(&mut self) -> Result<()> {
         self.set_deadline(Instant::now() + std::time::Duration::from_secs(30))?;
         self.socket
             .send(Message::Ping(b"registration-fixture".to_vec().into()))?;
@@ -551,16 +551,17 @@ impl<S: Read + Write> Records for WebSocketRecords<S> {
     }
 }
 
-#[cfg(test)]
-pub(super) fn fixture_connect(address: SocketAddr) -> Result<WebSocketRecords> {
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn fixture_connect(address: SocketAddr) -> Result<WebSocketRecords> {
     fixture_connect_cancellable(address, &Cancellation::default())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-fixtures"))]
 fn fixture_connect_cancellable(
     address: SocketAddr,
     cancellation: &Cancellation,
 ) -> Result<WebSocketRecords> {
+    ensure!(address.ip().is_loopback(), "fixture requires loopback");
     let attempt = cancellation.begin()?;
     super::diagnostics::initialize()?;
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
@@ -575,7 +576,13 @@ fn fixture_connect_cancellable(
     .map_err(|_| anyhow::anyhow!("fixture upgrade failed"))?;
     Ok(WebSocketRecords {
         socket,
-        deadline: client_deadline,
+        deadline: |stream, deadline| {
+            let MaybeTlsStream::Plain(stream) = stream else {
+                bail!("unexpected fixture stream")
+            };
+            stream.deadline = deadline;
+            Ok(())
+        },
         attempt,
         keepalive: Keepalive::default(),
     })

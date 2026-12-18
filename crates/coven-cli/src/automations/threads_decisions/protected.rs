@@ -113,8 +113,9 @@ pub(crate) fn consent(
     now: UtcTime,
 ) -> Result<Value> {
     anyhow::ensure!(
-        d.request["versions"]["manifest"] != super::artifact::PROFILE,
-        "separate artifact confirmation required"
+        d.request["versions"]["manifest"] != super::artifact::PROFILE
+            && d.request["versions"]["manifest"] != FINITE_PROFILE,
+        "separate profile-specific confirmation required"
     );
     consent_for(
         conn,
@@ -144,6 +145,29 @@ pub(super) fn artifact_consent(
         requested,
         now,
         "Apply the owner-confirmed disposable rehearsal state revision.",
+    )
+}
+
+pub(crate) const FINITE_PROFILE: &str = "coven.psyche.finite-registration.v1";
+
+pub(crate) fn finite_consent(
+    conn: &Connection,
+    home: &Path,
+    d: &ThreadsDecision,
+    requested: &Value,
+    now: UtcTime,
+) -> Result<Value> {
+    anyhow::ensure!(
+        d.request["versions"]["manifest"] == FINITE_PROFILE,
+        "wrong registration profile"
+    );
+    consent_for(
+        conn,
+        home,
+        d,
+        requested,
+        now,
+        "Register the exact owner-confirmed finite agreement revision.",
     )
 }
 

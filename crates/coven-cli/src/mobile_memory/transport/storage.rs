@@ -488,7 +488,7 @@ mod wire_vectors {
     #[test]
     fn routing_matches_independent_hkdf_vectors() {
         let vectors: serde_json::Value =
-            serde_json::from_str(include_str!("vectors/wire.json")).unwrap();
+            serde_json::from_str(coven_mobile_transport::WIRE_FIXTURE).unwrap();
         let seed = std::array::from_fn(|index| index as u8);
         let hex = |value: &[u8]| {
             value

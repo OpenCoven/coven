@@ -4,7 +4,11 @@ source_adjacent_reason: "Defines wire encodings, transport authority boundaries 
 
 # Returning-device endpoint transport
 
+The [shared Rust library](../../../../coven-mobile-transport/src/lib.rs) owns the channel, networking, cancellation, routing and [wire vectors](../../../../coven-mobile-transport/src/vectors). Paths for those modules below are relative to its source directory. Host policy, durable storage, migration and the relay integration tests remain here.
+
 Source-adjacent implementation notes for #787 / #1527. The outbound relay client, daemon relay workers and operator configuration commands shipped in #1551. Rendezvous recovery beyond the current slot (#1526), complete client UX and an independent human security review remain open under #787. Passing local controlled-broker and real-router fixtures is not NAT/mobile acceptance.
+
+[Build the Swift example](../../../../coven-mobile-apple/README.md) to exercise the shared V2 endpoint against a disposable Rust host.
 
 ## Cryptographic and authority boundary
 
@@ -101,7 +105,7 @@ Local qualification uses actual native children, encrypted relay requests, same-
 
 ## Verification boundary
 
-`vectors/wire.json` pins the current draft's signed binding/proof preimages, direct/relay prologues, and routing derivation outputs. Regenerate or check it with `python3 crates/coven-cli/src/mobile_memory/transport/vectors/generate.py --write` or `--check`. The generator uses a separate fixed-type encoder following [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html), standard-library HMAC/SHA-256 following [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html), and OpenSSL-derived public points for synthetic scalars 1 and 2. No private key file or new package is needed. Rust tests compare exact bytes across unsigned-integer encoding boundaries through `u64::MAX`, both proof roles, both transports and multiple routing slots. These are reproducible encoding/derivation review fixtures, not independent signature/Noise interoperability, a frozen protocol or security approval.
+`vectors/wire.json` pins the current draft's signed binding/proof preimages, direct/relay prologues, and routing derivation outputs. Regenerate or check it with `python3 crates/coven-mobile-transport/src/vectors/generate.py --write` or `--check`. The generator uses a separate fixed-type encoder following [RFC 8949](https://www.rfc-editor.org/rfc/rfc8949.html), standard-library HMAC/SHA-256 following [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html), and OpenSSL-derived public points for synthetic scalars 1 and 2. No private key file or new package is needed. Rust tests compare exact bytes across unsigned-integer encoding boundaries through `u64::MAX`, both proof roles, both transports and multiple routing slots. These are reproducible encoding/derivation review fixtures, not independent signature/Noise interoperability, a frozen protocol or security approval.
 
 The real relay registers peers after the HTTP upgrade, has no peer-ready notification, and closes an attempted forward with code 1013 when the opposite role is absent. An upgrade response therefore does not establish peer readiness. The outbound scheduler must tolerate this race with bounded reconnect/backoff and fresh Noise state; a fixed sleep before sending is not a correctness mechanism. The server deletes a room after both peers leave and does not persist consumed-room history, so any single-use policy must be enforced by the endpoints. These constraints must be covered by real-server acceptance before daemon wiring is enabled.
 

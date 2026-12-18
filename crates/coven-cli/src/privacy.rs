@@ -146,14 +146,6 @@ impl CompiledPrivacyConfig {
 
     pub(crate) fn redact_text_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let matches_built_in = built_in_pattern_set().is_match(text);
-        let matches_extra = self
-            .extra_set
-            .as_ref()
-            .is_some_and(|set| set.is_match(text));
-        if !matches_built_in && !matches_extra {
-            return Cow::Borrowed(text);
-        }
-
         let mut out = Cow::Borrowed(text);
         if matches_built_in {
             for regex in built_in_patterns() {
@@ -162,7 +154,13 @@ impl CompiledPrivacyConfig {
                 }
             }
         }
-        if matches_extra {
+        // Custom rules see the output of the built-ins. The set is only an
+        // optimization: individually compiled rules still apply if it failed.
+        if self
+            .extra_set
+            .as_ref()
+            .is_none_or(|set| set.is_match(out.as_ref()))
+        {
             for regex in &self.extra_regexes {
                 if let Cow::Owned(replaced) = regex.replace_all(out.as_ref(), REDACTED) {
                     out = Cow::Owned(replaced);
@@ -715,6 +713,33 @@ extra_patterns = ["toml-secret"]
 
     fn private_key_marker(boundary: &str) -> String {
         format!("-----{boundary} {}-----", "PRIVATE KEY")
+    }
+
+    #[test]
+    fn compiled_privacy_runs_custom_rules_after_builtin_replacement() {
+        let compiled = CompiledPrivacyConfig::from_config(PrivacyConfig {
+            extra_patterns: vec![format!("prefix {}", regex::escape(REDACTED))],
+            ..Default::default()
+        });
+        let input = format!("prefix {}", fake_openai_key());
+        let expected = redact_text_with_config(&input, &compiled.config);
+        assert_eq!(expected, REDACTED);
+        assert_eq!(compiled.redact_text_cow(&input), expected);
+    }
+
+    #[test]
+    fn compiled_privacy_keeps_individual_rules_without_a_combined_set() {
+        let mut compiled = CompiledPrivacyConfig::from_config(PrivacyConfig {
+            extra_patterns: vec!["fixture-marker".into()],
+            ..Default::default()
+        });
+        // Model an aggregate compilation limit without allocating a large pattern set.
+        compiled.extra_set = None;
+        assert_eq!(compiled.redact_text_cow("fixture-marker"), REDACTED);
+        assert!(matches!(
+            compiled.redact_text_cow("clean"),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

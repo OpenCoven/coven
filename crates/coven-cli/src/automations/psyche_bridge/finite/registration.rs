@@ -27,6 +27,7 @@ pub(super) fn resolve(conn: &Connection, reference: &str, packet: &Value) -> Res
     check(&t, packet)?;
     if let Some(link) = &t.registration {
         link.verify(conn, &t, Some(packet))?;
+        acceptance::verify_registration(conn, &t)?;
     }
     Ok(t)
 }
@@ -46,7 +47,12 @@ impl Registration {
         Ok(())
     }
 
-    fn owner_subject(&self, conn: &Connection, t: &Terms, packet: Option<&Value>) -> Result<Value> {
+    pub(super) fn owner_subject(
+        &self,
+        conn: &Connection,
+        t: &Terms,
+        packet: Option<&Value>,
+    ) -> Result<Value> {
         let revision = self.automation_revision;
         let stored_revision = i64::try_from(revision)?;
         ensure!(
