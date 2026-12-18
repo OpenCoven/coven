@@ -614,3 +614,41 @@ fn canonical_outcomes_have_sixteen_levels_including_root_and_leaves() {
         assert_eq!(Report::parse(&bytes).is_ok(), edges <= 15, "{edges} edges");
     }
 }
+
+#[test]
+fn checked_project_metadata_must_match_the_bound_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, project, _terms) = fixture();
+    let dir = project.path().canonicalize().unwrap();
+    let (def, _) = definition_at_revision(&home.conn, "digest", 1).unwrap();
+    let checked = report::project(home.path(), &def).unwrap();
+    let read = |metadata: &std::fs::Metadata| {
+        read_checked_operation_input(
+            home.path(),
+            &dir,
+            &def.authority.as_ref().unwrap().scopes,
+            INPUT,
+            Some(metadata),
+        )
+    };
+    let value = std::fs::read_to_string(dir.join(INPUT)).unwrap();
+    assert_eq!(read(&checked).unwrap(), value);
+    let refuses = |metadata: &std::fs::Metadata| {
+        let rejection = read(metadata).unwrap_err();
+        assert!(matches!(
+            rejection.downcast_ref::<Refused>(),
+            Some(Refused(
+                ErrorCode::AuthorityRequired,
+                "Disposable project changed before read."
+            ))
+        ));
+    };
+    let other = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    refuses(&other.path().symlink_metadata().unwrap());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+    refuses(&checked);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(read(&checked).unwrap(), value);
+    accounting(&home, 0);
+}

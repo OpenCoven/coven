@@ -16,7 +16,7 @@ pub(super) fn enabled(def: &RoutineDefinition) -> bool {
 // A fresh registration and every fresh gate require the exact owner-private
 // canonical project in temporary storage. Historical reads need no directory.
 #[cfg(unix)]
-pub(super) fn project(home: &Path, def: &RoutineDefinition) -> Result<()> {
+pub(super) fn project(home: &Path, def: &RoutineDefinition) -> Result<std::fs::Metadata> {
     use std::os::unix::fs::MetadataExt;
     let path = Path::new(def.cwd.as_deref().context("no report project")?);
     let dir = path.symlink_metadata()?;
@@ -32,11 +32,11 @@ pub(super) fn project(home: &Path, def: &RoutineDefinition) -> Result<()> {
             && dir.mode() & 0o077 == 0,
         "a private disposable project is required"
     );
-    Ok(())
+    Ok(dir)
 }
 
 #[cfg(not(unix))]
-pub(super) fn project(_home: &Path, _def: &RoutineDefinition) -> Result<()> {
+pub(super) fn project(_home: &Path, _def: &RoutineDefinition) -> Result<std::fs::Metadata> {
     Err(unsupported_host_platform())
 }
 
@@ -56,13 +56,14 @@ pub(super) fn read(
                 "Reports require admission for both workers.",
             ));
         }
-        project(home, definition).map_err(|_| {
+        let checked = project(home, definition).map_err(|_| {
             refused(
                 ErrorCode::AuthorityRequired,
                 "Disposable project unavailable.",
             )
         })?;
-        let text = read_operation_input(home, root, &authority.scopes, path)?;
+        let text =
+            read_checked_operation_input(home, root, &authority.scopes, path, Some(&checked))?;
         let source = Report::parse(&text)
             .map_err(|_| refused(ErrorCode::ValidationFailed, "Invalid disposable report."))?;
         return Ok((source.request(request)?, Some(source)));
