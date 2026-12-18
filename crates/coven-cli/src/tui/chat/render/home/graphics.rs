@@ -108,13 +108,15 @@ impl BorderTile {
                 };
                 let coverage = |v: f32| (100. * v.clamp(0., 1.)) as u16;
                 let bg = mix(self.matte, self.fill, coverage(0.5 - d));
-                let Color::Rgb(r, g, b) = mix(bg, self.edge, coverage(1.5 - d.abs())) else {
-                    return None;
-                };
+                let pixel = crate::theme::home::pixel_channels(mix(
+                    bg,
+                    self.edge,
+                    coverage(1.5 - d.abs()),
+                ))?;
                 let row = if self.bottom { 31 - y } else { y };
                 let col = if self.right { 31 - x } else { x };
                 let idx = (row * 32 + col) * 3;
-                pixels[idx..idx + 3].copy_from_slice(&[r, g, b]);
+                pixels[idx..idx + 3].copy_from_slice(&pixel);
             }
         }
         let mut bytes = Vec::new();
@@ -162,10 +164,9 @@ impl Graphics {
                 (true, true) => "╯",
             };
             if tip.symbol() != glyph
-                || !matches!(
-                    (matte, fill, tip.fg),
-                    (Color::Rgb(..), Color::Rgb(..), Color::Rgb(..))
-                )
+                || [matte, fill, tip.fg]
+                    .into_iter()
+                    .any(|c| crate::theme::home::pixel_channels(c).is_none())
             {
                 continue;
             }
@@ -623,6 +624,7 @@ mod tests {
 
     #[test]
     fn border_tiles_leave_text_intact_and_are_reused() {
+        use crate::theme::home::{BG, LAV, SURFACE};
         let r = Rect::new(2, 1, 24, 4);
         for protocol in [Protocol::Iterm, Protocol::Kitty] {
             let mut g = Graphics {
@@ -631,10 +633,10 @@ mod tests {
                 ..Default::default()
             };
             let mut buf = Buffer::empty(r);
-            super::super::card(&mut buf, r, Color::Rgb(32, 32, 32), Color::Rgb(80, 80, 80));
+            super::super::card(&mut buf, r, SURFACE, LAV);
             for _ in 0..2 {
                 g.begin();
-                g.frame(r, Color::Rgb(19, 19, 19));
+                g.frame(r, BG);
                 g.reserve(&mut buf, false);
                 assert_eq!(g.next.len(), 8);
                 assert_eq!(g.borders.len(), 8);
@@ -643,7 +645,7 @@ mod tests {
             }
             g.begin();
             buf[(5, 1)].set_symbol("A");
-            g.frame(r, Color::Rgb(19, 19, 19));
+            g.frame(r, BG);
             g.reserve(&mut buf, false);
             assert!(!g.next.iter().any(|p| p.area.contains((5, 1).into())));
         }

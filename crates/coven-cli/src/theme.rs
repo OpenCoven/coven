@@ -1218,6 +1218,14 @@ pub(crate) mod home {
             c.bg = map(c.bg)
         }
     }
+    /// Preserve terminal palette colors by leaving them to the cell renderer.
+    pub fn pixel_channels(color: Color) -> Option<[u8; 3]> {
+        match color {
+            Color::Rgb(r, g, b) => Some([r, g, b]),
+            _ => None,
+        }
+    }
+
     pub fn rgb(color: Color, fallback: Color) -> Color {
         match color {
             Color::Rgb(..) => color,
