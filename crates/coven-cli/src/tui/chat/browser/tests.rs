@@ -331,22 +331,37 @@ fn library_and_picker_survive_narrow_terminals_without_io() {
 #[ignore = "reads a public GitHub file over HTTPS and measures local rendering"]
 fn live_github_navigation_and_review() {
     use std::time::{Duration, Instant};
-    let mut b = Browser::default();
-    b.project_input("https://github.com/OpenCoven/coven/blob/main/crates/coven-cli/Cargo.toml#L2");
-    let started = Instant::now();
-    while b.busy() && started.elapsed() < Duration::from_secs(40) {
-        if !b.poll() {
-            std::thread::sleep(Duration::from_millis(10));
+    const URL: &str = "https://github.com/OpenCoven/coven/blob/main/crates/coven-cli/Cargo.toml#L2";
+    fn await_file(b: &mut Browser) {
+        let started = Instant::now();
+        assert!(b.busy());
+        while b.busy() && started.elapsed() < Duration::from_secs(40) {
+            if !b.poll() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
+        assert!(
+            !b.needs_poll(),
+            "source still pending after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(b.tab(), Tab::GitHub);
+        assert!(b.github.numbered(), "{}", b.notice);
+        assert_eq!(b.github.reader().index(), 1);
+        assert_eq!(b.project_url(), URL);
     }
-    assert!(b.github.numbered(), "{}", b.notice);
-    assert_eq!(b.github.reader().index(), 1);
-    assert!(b.project_url().ends_with("Cargo.toml#L2"));
+    let mut b = Browser::default();
+    b.project_input(URL);
+    await_file(&mut b);
     let excerpt = coven_workspace::page::Excerpt::capture(&b.github, None).unwrap();
     for key in ['x', 'g', '+'] {
         b.key(K::Char(key));
         assert!(b.review.is_none() && b.mode.is_none() && !b.busy());
     }
+    // The root shortcut opens the repository reader and drops the HTML
+    // history. Returning to the excerpt now requires a fresh download.
+    assert!(b.reading_repo());
+    assert!(b.github.current().is_none());
     assert!(!draw(&mut b, 140, 40).contains("Create page"));
     let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
     term.draw(|f| b.render(f, false, false)).unwrap();
@@ -380,8 +395,15 @@ fn live_github_navigation_and_review() {
     b.key(K::Char('x'));
     assert!(b.review.is_some());
     b.key(K::Char('s'));
+    assert!(b.review.is_none());
+    await_file(&mut b);
+
+    // Without leaving the reader, reopening this exact URL must still
+    // hit the cache and finish in a single poll.
+    b.project_input(URL);
     assert!(b.poll());
-    assert!(b.project_url().ends_with("Cargo.toml#L2"));
+    assert!(!b.needs_poll());
+    assert_eq!(b.project_url(), URL);
 }
 
 #[test]
