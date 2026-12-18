@@ -1,6 +1,7 @@
 //! Register restrictions only. The historical reader cannot grant authority.
 //! A signed decision and explicit single-use owner confirmation bind the full
 //! projection. Registration and consumption commit together or both roll back.
+mod lifecycle;
 use super::*;
 use crate::automations::{owner_grants, threads_decisions as threads};
 use threads::protected::{self, FINITE_PROFILE as PROFILE};
@@ -54,6 +55,19 @@ enum Command {
     Withdraw { ticket: Ticket },
     #[serde(rename = "coven.automations.psyche.finite.lookup.v1")]
     Lookup { operation: Uuid },
+    #[serde(rename = "coven.automations.psyche.finite.status.v1")]
+    Status {
+        ticket: Ticket,
+        expected_principal_id: String,
+        expected_fingerprint: String,
+    },
+    #[serde(rename = "coven.automations.psyche.finite.revoke.v1")]
+    Revoke {
+        ticket: Ticket,
+        expected_principal_id: String,
+        expected_fingerprint: String,
+        confirm_revocation: bool,
+    },
 }
 
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -428,6 +442,20 @@ pub(in crate::automations::psyche_bridge) fn execute(
             tx.commit()?;
             Ok(row)
         }
+        Command::Status {
+            ticket,
+            expected_principal_id,
+            expected_fingerprint,
+        } => lifecycle::status(conn, ticket, &expected_principal_id, &expected_fingerprint),
+        Command::Revoke {
+            ticket,
+            expected_principal_id,
+            expected_fingerprint,
+            confirm_revocation,
+        } => {
+            ensure!(confirm_revocation, "explicit revocation required");
+            lifecycle::stop(conn, ticket, &expected_principal_id, &expected_fingerprint)
+        }
         Command::Lookup { operation } => {
             let (ticket, p) = pending(conn, operation)?;
             Ok(terminal(conn, &ticket, &p)?.unwrap_or(p))
@@ -440,7 +468,7 @@ pub(in crate::automations::psyche_bridge) fn exercise(
     conn: &Connection,
     home: &Path,
     t: &Terms,
-) -> Result<()> {
+) -> Result<Value> {
     let reg = t.registration.as_ref().unwrap();
     let grant =
         owner_grants::activation_grant(conn, &t.automation, reg.automation_revision)?.unwrap();
@@ -534,5 +562,5 @@ pub(in crate::automations::psyche_bridge) fn exercise(
         resolve(conn, home, ticket(), |_| panic!("replay"))?
     );
     assert!(threads::consumed(conn, &ticket().decision_id)?);
-    Ok(())
+    Ok(receipt["ticket"].clone())
 }

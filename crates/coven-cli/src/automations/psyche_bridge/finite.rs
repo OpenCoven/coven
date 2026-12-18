@@ -110,7 +110,7 @@ pub(crate) fn install(tx: &Transaction<'_>, t: &Terms) -> Result<()> {
     Ok(())
 }
 
-fn current(conn: &Connection, pin: &str) -> Result<Terms> {
+fn retained(conn: &Connection, pin: &str) -> Result<(Terms, bool)> {
     ensure!(
         !conn.is_autocommit() && schema::has(conn, Adjunct::Finite)?,
         "missing agreement"
@@ -119,21 +119,28 @@ fn current(conn: &Connection, pin: &str) -> Result<Terms> {
         "SELECT root,revision,body,operation,EXISTS(SELECT 1 FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='revoked')
          FROM automation_psyche_finite_v1 WHERE pin=?1 AND kind='terms'",[pin],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
     let terms: Terms = serde_json::from_str(&body)?;
+    ensure!(
+        terms.root == root
+            && terms.revision == revision
+            && terms.pin == pin
+            && terms.reference() == operation,
+        "stored agreement differs"
+    );
+    Ok((terms, revoked))
+}
+
+fn current(conn: &Connection, pin: &str) -> Result<Terms> {
+    let (terms, revoked) = retained(conn, pin)?;
     let now = UtcTime::now().timestamp_millis();
     ensure!(
         !revoked
-            && terms.root == root
-            && terms.revision == revision
-            && terms.pin == pin
-            && terms.reference() == operation
-            && prior(conn, &root)? == Some((revision, pin.to_owned()))
+            && prior(conn, &terms.root)? == Some((terms.revision, pin.to_owned()))
             && (terms.start_ms..terms.expiry_ms).contains(&now),
         "inactive agreement"
     );
     Ok(terms)
 }
 
-#[allow(dead_code)]
 pub(crate) fn revoke(tx: &Transaction<'_>, pin: &str) -> Result<()> {
     ensure!(schema::has(tx, Adjunct::Finite)?, "missing agreement");
     ensure!(tx.execute(

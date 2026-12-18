@@ -146,6 +146,8 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.psyche.finite.approve.v1",
                     "coven.automations.psyche.finite.withdraw.v1",
                     "coven.automations.psyche.finite.lookup.v1",
+                    "coven.automations.psyche.finite.status.v1",
+                    "coven.automations.psyche.finite.revoke.v1",
                     "coven.automations.psyche.protected.prepare.v1",
                     "coven.automations.psyche.protected.approve.v1",
                     "coven.automations.psyche.protected.expire.v1",
