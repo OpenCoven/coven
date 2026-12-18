@@ -6,6 +6,7 @@ use schema::Adjunct;
 
 pub(super) mod acceptance;
 mod registration;
+pub(super) mod subject;
 #[cfg(test)]
 mod tests;
 pub(crate) use registration::Registration;

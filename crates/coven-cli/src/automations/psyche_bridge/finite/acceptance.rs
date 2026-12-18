@@ -44,6 +44,12 @@ struct Ticket {
 #[derive(Deserialize)]
 #[serde(tag = "action", deny_unknown_fields, rename_all_fields = "camelCase")]
 enum Command {
+    #[serde(rename = "coven.automations.psyche.finite.subject.v1")]
+    Subject {
+        automation_id: String,
+        expected_revision: u64,
+        expected_reference: String,
+    },
     #[serde(rename = "coven.automations.psyche.finite.prepare.v1")]
     Prepare { candidate: Candidate },
     #[serde(rename = "coven.automations.psyche.finite.approve.v1")]
@@ -104,7 +110,10 @@ impl Candidate {
             serde_json::to_vec(&input)?.len() <= 16384,
             "finite input too large"
         );
-        host::Installed::prepare(home)?.exchange(home, &input, HostOperation::FiniteRead)
+        let installed = host::Installed::prepare(home)?;
+        let report = installed.exchange(home, &input, HostOperation::FiniteRead)?;
+        subject::check_readback(&report, &subject::negotiate(&installed, home)?)?;
+        Ok(report)
     }
 
     fn bind(&self, conn: &Connection, report: &Value) -> Result<(Terms, Value)> {
@@ -169,10 +178,9 @@ impl Candidate {
         };
         let reg = t.registration.as_ref().context("missing registration")?;
         let subject = reg.owner_subject(conn, &t, None)?;
-        let identity = json!({"principalId":t.principal,"authorizationProofRef":subject["dispatch"]["proof"],"authenticationState":"authenticated"});
         ensure!(
             digest(&json!(["psyche.finite-subject.v1", subject]))? == reg.subject
-                && digest(&json!(["psyche.automation.v1", identity]))? == pin(v, "principal")?,
+                && registration::principal_pin(&subject)? == pin(v, "principal")?,
             "owner mismatch"
         );
         let now = UtcTime::now().timestamp_millis();
@@ -413,6 +421,17 @@ pub(in crate::automations::psyche_bridge) fn execute(
 ) -> Result<Value> {
     let home = authority_keys::store_home(conn).context("persistent home required")?;
     match serde_json::from_value(payload.clone())? {
+        Command::Subject {
+            automation_id,
+            expected_revision,
+            expected_reference,
+        } => subject::observe(
+            conn,
+            &automation_id,
+            expected_revision,
+            &expected_reference,
+            || subject::negotiate(&host::Installed::prepare(&home)?, &home),
+        ),
         Command::Prepare { candidate } => {
             let report = candidate.read(&home)?;
             prepare(conn, &home, candidate, report)
@@ -489,6 +508,10 @@ pub(in crate::automations::psyche_bridge) fn exercise(
  "scope":digest(&json!("scope"))?,"triggers":digest(&json!("triggers"))?,"checker":t.checker,
  "checks":t.checks,"repairs":t.repairs,"freshness_seconds":t.freshness_seconds,"response":"Propose",
  "start":UtcTime::from_timestamp_millis(t.start_ms).unwrap().millis_z(),"expiry":UtcTime::from_timestamp_millis(t.expiry_ms).unwrap().millis_z()}});
+    // Change one field at a time in a valid owner snapshot. A missing
+    // transaction must not accidentally make every negative case pass.
+    let tx = conn.unchecked_transaction()?;
+    c().bind(&tx, &report)?;
     for (field, value) in [
         ("checks", json!(0)),
         ("freshness_seconds", json!(0)),
@@ -501,11 +524,9 @@ pub(in crate::automations::psyche_bridge) fn exercise(
     ] {
         let mut invalid = report.clone();
         invalid["terms"][field] = value;
-        assert!(
-            c().bind(conn, &invalid).is_err(),
-            "accepted changed {field}"
-        );
+        assert!(c().bind(&tx, &invalid).is_err(), "accepted changed {field}");
     }
+    tx.commit()?;
     let p = prepare(conn, home, c(), report.clone())?;
     let confirm = json!({"action":"coven.automations.psyche.finite.approve.v1","ticket":p["ticket"],"confirmRegistration":true});
     assert!(crate::automations::psyche_bridge::execute(

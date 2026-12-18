@@ -41,6 +41,7 @@ use schema::ensure_schema;
 pub(crate) use schema::{check_existing_schema, UnsupportedBridgeSchema};
 
 pub(crate) const ACTIONS: &[&str] = &[
+    "coven.automations.psyche.finite.subject.v1",
     "coven.automations.psyche.finite.prepare.v1",
     "coven.automations.psyche.finite.approve.v1",
     "coven.automations.psyche.finite.withdraw.v1",
