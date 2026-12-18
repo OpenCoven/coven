@@ -1900,6 +1900,8 @@ mod pair_outcomes {
     use super::*;
     use crate::automations::contract::canonical_json::sha256_hex;
 
+    mod reports;
+
     const ORIGINAL: &str = "coven.psyche.two-lane-digest.v1";
     const OUTCOME: &str = "coven.psyche.two-lane-digest.v2";
     const EXECUTION: &str = "psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8";

@@ -34,6 +34,7 @@ mod finite;
 mod host;
 mod protected;
 mod recovery;
+mod report;
 mod schema;
 pub(super) mod stop;
 mod worker;
@@ -59,6 +60,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "coven.automations.psyche.pin.v1",
     "coven.automations.psyche.dispatch.v1",
     "coven.automations.psyche.lookup.v1",
+    report::LOOKUP,
     "coven.automations.psyche.reconcile.v1",
     "coven.automations.psyche.settle.v1",
 ];
@@ -121,6 +123,12 @@ enum Command {
     Lookup {
         profile: String,
         adoption_key: AdoptionKey,
+    },
+    #[serde(rename = "coven.automations.psyche.report.lookup.v1")]
+    ReportLookup {
+        profile: String,
+        adoption_key: AdoptionKey,
+        expected_fingerprint: String,
     },
     #[serde(rename = "coven.automations.psyche.reconcile.v1")]
     Reconcile {
@@ -215,7 +223,9 @@ pub(crate) fn execute(
             rejection(code, msg)
         });
     }
-    if !payload["profile"].as_str().is_some_and(bridge_profile) {
+    if !(payload["profile"].as_str().is_some_and(bridge_profile)
+        || (payload["action"] == report::LOOKUP && payload["profile"] == report::PROFILE))
+    {
         return Err(rejection(
             ErrorCode::CapabilityUnsupported,
             "Psyche bridge profile is unsupported.",
@@ -575,6 +585,17 @@ fn run(
             tx.commit()?;
             Ok(json!({"packet":packet,"result":result}))
         }
+        Command::ReportLookup {
+            profile,
+            adoption_key,
+            expected_fingerprint,
+        } => report::lookup(
+            conn,
+            home,
+            &profile,
+            adoption_key.as_str(),
+            &expected_fingerprint,
+        ),
         Command::Lookup {
             profile,
             adoption_key,
@@ -876,8 +897,8 @@ fn packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(stored)
 }
 
-// Only reconciliation may inspect unverified metadata, to report a retained
-// receipt ID after signer revocation without returning an authenticated result.
+// Callers must verify this packet before use. Only reconciliation may inspect
+// unauthenticated metadata, to report a retained ID after signer revocation.
 fn stored_packet(conn: &Connection, key: &str) -> Result<Option<Value>> {
     if !schema::installed(conn)? {
         return Ok(None);
@@ -1204,20 +1225,8 @@ fn reserve(
         bail!("unverified binding")
     };
     let binding = serde_json::to_value(&extension.execution_binding)?;
-    let project = Path::new(definition.cwd.as_deref().context("no project")?);
-    let path = request
-        .input_path()
-        .context("worker input requires a read-only request")?;
-    let expected = request
-        .text()
-        .context("worker input requires a read-only request")?;
-    if read_operation_input(home, project, &authority.scopes, path)? != expected {
-        return Err(refused(
-            ErrorCode::ValidationFailed,
-            "Psyche input differs from the authorized definition.",
-        ));
-    }
-    let invocation = adapter.psyche_invocation(&binding, request)?;
+    let (request, sample) = report::read(home, &definition, request, negotiated.worker_admission)?;
+    let invocation = adapter.psyche_invocation(&binding, &request)?;
     let packet = json!({"invocation":invocation,"executionBinding":binding,"request":request});
     let promoted=conn.execute(
         "UPDATE automation_attempts SET state='started',dispatch_generation=1,authority_extension_json=?2
@@ -1233,16 +1242,16 @@ fn reserve(
         "INSERT INTO automation_psyche_invocations_v1(adoption_key,attempt_id,packet) VALUES(?1,?2,?3)",
         params![key,attempt,serde_json::to_string(&packet)?],
     )?;
-    // Check the stored registration before any permit can leave the writer.
-    checker::verify(conn, key, &packet)?;
     if let Some(pin) = &authority.psyche_finite_outcome {
-        finite::reserve_check(conn, pin, &packet).map_err(|_| {
+        finite::reserve_check(conn, pin, &packet, &adapter, sample.as_ref()).map_err(|_| {
             refused(
                 ErrorCode::AuthorityRequired,
                 "No current finite check allowance for this definition.",
             )
         })?;
     }
+    // Reopen the registration and any signed source evidence before the writer commits.
+    checker::verify(conn, key, &packet)?;
     conn.execute(
         "INSERT INTO automation_psyche_admission_v2(adoption_key,stage) VALUES(?1,'prepared')",
         [key],
