@@ -24,7 +24,8 @@ def qualify(home, workers, legacy):
         placement_fixture.provision(home, lane, workers, "a")
     policy = home.home / "psyche-placement-v3.json"
     original = json.loads(policy.read_bytes())
-    tests = ["legacy"] if legacy else [
+    tests = ["legacy", "missing", "missing-restart", "broken", "gap", "no-journal"] if legacy else [
+        "empty-choices", "duplicate-choice", "extra-choice", "restricted", "wrong-vocabulary",
         "missing", "unauthorized", "disabled", "stale", "instance", "foreign-key", "inactive", "duplicate", "unknown",
         "other-order", "self", "changed-enrollment", "architect", "orchestrator",
     ]
@@ -60,10 +61,33 @@ def qualify(home, workers, legacy):
                 item["orderRole"] = case
         if case != "stale":
             config["choices"][0]["snapshotDigest"] = pair.digest_json(builder)
+        if case == "empty-choices":
+            config["choices"] = []
+        elif case == "duplicate-choice":
+            config["choices"][1] = config["choices"][0]
+        elif case == "extra-choice":
+            config["choices"].append(config["choices"][0])
+        elif case in ("restricted", "wrong-vocabulary"):
+            if case == "restricted":
+                member["restriction"] = "restricted"
+            else:
+                builder["order"] = "unknown"
+            config["choices"][0]["snapshotDigest"] = pair.digest_json(builder)
+        journal = home.home / "psyche-placement-v3.owner"
         if case == "missing":
             policy.unlink()
+        elif case == "missing-restart":
+            home.daemon("restart")
+        elif case == "broken":
+            fixture.write_private(policy, "{")
+        elif case == "gap":
+            (journal / "reservation").rename(home.root / "held")
+        elif case == "no-journal":
+            (home.root / "held").rename(journal / "reservation")
+            policy.unlink()
+            journal.rename(home.root / "journal")
         else:
-            fixture.write_private(policy, json.dumps(config))
+            placement_fixture.authorize(home, config)
         request = lane.command("dispatch", automationId="pair", expectedRevision=1,
                                adoptionKey="refusal:" + case)
         status, response = home.action_response(request)
@@ -74,7 +98,7 @@ def qualify(home, workers, legacy):
                         and pair.count_attempts(home) == 0
                         and lane.advertised(home)["counts"] == [0, 0], "unexpected admission")
     if not legacy:
-        fixture.write_private(policy, json.dumps(original))
+        placement_fixture.authorize(home, original)
         review.run(home, workers, lane, lane.advertised(home))
 
 

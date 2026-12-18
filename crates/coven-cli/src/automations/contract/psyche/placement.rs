@@ -181,13 +181,13 @@ impl Policy {
 // Owner-only unattended definition, independent of the caller's request.
 // The complete policy is replaced atomically, including the selected pins.
 #[cfg(unix)]
-fn read(home: &Path) -> Result<Option<Policy>> {
+fn private_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(home.join("psyche-placement-v3.json"))
+        .open(path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -203,33 +203,125 @@ fn read(home: &Path) -> Result<Option<Policy>> {
     let mut bytes = Vec::new();
     file.take(65537).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 65536, "oversized placement file");
-    Ok(Some(serde_json::from_slice(&bytes)?))
+    Ok(Some(bytes))
+}
+
+// The owner reserves first. Removing the mutable choice cannot unreserve
+// a definition or a worker. The newest immutable commitment is authoritative.
+#[cfg(unix)]
+fn authorized(home: &Path, inv: &Value) -> Result<Option<Policy>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = home.join("psyche-placement-v3.json");
+    let journal = home.join("psyche-placement-v3.owner");
+    let anchor = private_bytes(&home.join("psyche-placement-v3.head"))?;
+    let meta = match journal.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A pre-journal policy still reserves its workers, but cannot
+            // authorize fresh v3 execution until explicitly provisioned.
+            ensure!(
+                anchor.is_none() && inv["profile"] != PLACEMENT,
+                "owner reservation missing"
+            );
+            if let Some(bytes) = private_bytes(&path)? {
+                let old: Policy = serde_json::from_slice(&bytes)?;
+                old.exclude(inv)?;
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // SAFETY: geteuid has no arguments or preconditions.
+    ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        "unsafe owner journal"
+    );
+    let bytes = private_bytes(&journal.join("reservation"))?.context("incomplete reservation")?;
+    let anchor = anchor.context("missing owner head")?;
+    let (pin, generation) = std::str::from_utf8(&anchor)?
+        .split_once(':')
+        .context("invalid owner head")?;
+    ensure!(pin == super::sha256_hex(&bytes), "changed reservation");
+    let reserved: Policy = serde_json::from_slice(&bytes)?;
+    let workers = reserved.enrollment["workers"]
+        .as_array()
+        .context("missing roster")?;
+    ensure!(
+        !reserved.automation_id.is_empty()
+            && workers.len() == 2
+            && workers
+                .iter()
+                .all(|w| w["id"].as_str().is_some_and(|id| !id.trim().is_empty())
+                    && w["executableDigest"].as_str().is_some_and(known_digest)),
+        "incomplete roster"
+    );
+    if inv["profile"] != PLACEMENT {
+        reserved.exclude(inv)?;
+        return Ok(None);
+    }
+    let mut count = 0_u64;
+    let mut latest = 0_u64;
+    for entry in journal.read_dir()? {
+        let name = entry?.file_name();
+        if name == "reservation" {
+            continue;
+        }
+        let name = name.to_str().context("invalid owner generation")?;
+        let n = name.parse::<u64>()?;
+        ensure!(n > 0 && n.to_string() == name, "invalid owner generation");
+        count += 1;
+        latest = latest.max(n);
+        ensure!(count <= 65536, "owner journal full");
+    }
+    ensure!(
+        latest > 0 && count == latest && generation == latest.to_string(),
+        "incomplete owner generations"
+    );
+    let commitment =
+        private_bytes(&journal.join(latest.to_string()))?.context("missing commitment")?;
+    let bytes = private_bytes(&path)?.context("missing placement policy")?;
+    ensure!(
+        commitment == super::sha256_hex(&bytes).as_bytes(),
+        "stale placement authorization"
+    );
+    let current: Policy = serde_json::from_slice(&bytes)?;
+    ensure!(
+        current.automation_id == reserved.automation_id
+            && current.enrollment == reserved.enrollment,
+        "changed owner reservation"
+    );
+    Ok(Some(current))
+}
+
+impl Policy {
+    #[cfg(unix)]
+    fn exclude(&self, inv: &Value) -> Result<()> {
+        ensure!(
+            inv["automationId"] != self.automation_id,
+            "placement required"
+        );
+        self.check_generic(&inv["workerEnrollment"])
+    }
 }
 
 #[cfg(not(unix))]
-fn read(_: &Path) -> Result<Option<Policy>> {
+fn authorized(_: &Path, inv: &Value) -> Result<Option<Policy>> {
+    ensure!(inv["profile"] != PLACEMENT, "unsupported placement host");
     Ok(None)
 }
 
 pub(crate) fn resolve(home: &Path, inv: &Value, authority_key: &Value) -> Result<Option<Value>> {
-    let policy = read(home)?;
-    if inv["profile"] == PLACEMENT {
-        let p = policy.context("missing placement policy")?;
-        ensure!(
-            p.identities
-                .iter()
-                .all(|s| !s.authority_key_id.is_empty() && authority_key == &s.authority_key_id),
-            "untrusted identity origin"
-        );
-        return Ok(Some(p.resolve(inv)?));
-    }
-    if let Some(p) = policy {
-        // Keep the disabled policy through rollback. Both definition and
-        // enrollment are authoritative, even if the caller omits placement.
-        ensure!(inv["automationId"] != p.automation_id, "placement required");
-        p.check_generic(&inv["workerEnrollment"])?;
-    }
-    Ok(None)
+    let Some(p) = authorized(home, inv)? else {
+        return Ok(None);
+    };
+    ensure!(
+        p.identities
+            .iter()
+            .all(|s| !s.authority_key_id.is_empty() && authority_key == &s.authority_key_id),
+        "untrusted identity origin"
+    );
+    Ok(Some(p.resolve(inv)?))
 }
 
 pub(crate) fn current(home: &Path, inv: &Value) -> Result<()> {
@@ -304,6 +396,31 @@ fn example() -> Policy {
 mod tests {
     use super::*;
     use crate::automations::contract::psyche::{RoleCatalog, CATALOG_V2, PLACEMENT};
+
+    #[test]
+    fn generic_routes_respect_disabled_reservations() {
+        let mut policy = example();
+        policy.enabled = false;
+        let a = json!({"id":"a","executableDigest":"first"});
+        let b = json!({"id":"b","executableDigest":"second"});
+        let other = json!({"id":"x","executableDigest":"third"});
+        policy.enrollment = json!({"workers":[a,b]});
+        for conflict in [
+            json!({"id":"a","executableDigest":"changed"}),
+            json!({"id":"changed","executableDigest":"second"}),
+            json!({}),
+        ] {
+            assert!(policy
+                .check_generic(&json!({"digest":other,"verifier":conflict}))
+                .is_err());
+            assert!(policy
+                .check_generic(&json!({"workers":[conflict,other]}))
+                .is_err());
+        }
+        assert!(policy.check_generic(&json!({"workers":[other]})).is_ok());
+        #[cfg(unix)]
+        assert!(policy.exclude(&json!({"automationId":"pair"})).is_err());
+    }
 
     #[test]
     fn role_choice_changes_admission_without_changing_enrollment() {
