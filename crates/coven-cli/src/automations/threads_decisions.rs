@@ -448,6 +448,13 @@ pub(crate) fn recorded_existing(
     conn: &Connection,
     decision_id: &str,
 ) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
+    require_threads_schema(conn)?;
+    read_decision(conn, decision_id, |_| {
+        owner_grants::read_owner_principal_id(conn)?.context("missing retained owner")
+    })
+}
+
+fn require_threads_schema(conn: &Connection) -> Result<()> {
     fn definitions(conn: &Connection) -> Result<Vec<String>> {
         let mut query = conn.prepare(
             "SELECT sql FROM main.sqlite_schema
@@ -471,9 +478,7 @@ pub(crate) fn recorded_existing(
         &definitions(conn)? == expected,
         "incomplete Threads evidence"
     );
-    read_decision(conn, decision_id, |_| {
-        owner_grants::read_owner_principal_id(conn)?.context("missing retained owner")
-    })
+    Ok(())
 }
 
 fn read_decision(
