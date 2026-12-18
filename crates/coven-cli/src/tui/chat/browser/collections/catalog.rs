@@ -387,13 +387,7 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
         } else {
             HEADINGS[tab]
         };
-        c.put(
-            4,
-            ty,
-            &crop(&format!("{title} · Read only"), avail),
-            DIM,
-            false,
-        );
+        c.put(4, ty, &crop(title, avail), DIM, false);
     } else if q.is_empty() {
         let placeholder = if avail < width(HINTS[tab]) {
             format!("Search {}…", TABS[tab].to_lowercase())
@@ -687,7 +681,7 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
     // Scroll the inset as part of the record. A short pane keeps the tint but
     // gives the two border rows back to the text.
     let space = end - next - lines.len() as i32;
-    let framed = !v.page.focus && (review || space >= 6) && avail >= 32;
+    let framed = !v.page.focus && space >= row.meta.len() as i32 + 2 && avail >= 32;
     let inset = if v.page.focus {
         0
     } else if framed {
@@ -734,6 +728,9 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
         };
         pair(&mut meta, x + inset, inner, k, &value, s);
     }
+    // Wrapped values may still exceed the estimated height. Avoid clipping
+    // a frame at the scroll boundary, even when a long command wraps.
+    let framed = framed && space >= meta.len() as i32 + 2;
     let border_rows = i32::from(framed) * 2;
     let step = if space >= meta.len() as i32 * 2 - 1 + border_rows && roomy {
         2

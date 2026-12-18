@@ -249,6 +249,11 @@ fn connections_keep_search_and_selection_on_round_trip_and_refresh() {
             "{w}x{h}"
         );
         assert!(!text.contains("Providers") && !text.contains("Accounts"));
+        assert_eq!(
+            text.matches('╭').count(),
+            text.matches('╰').count(),
+            "{w}x{h}"
+        );
     }
     v.key(Right);
     assert_eq!(v.current().unwrap().id, "last");
