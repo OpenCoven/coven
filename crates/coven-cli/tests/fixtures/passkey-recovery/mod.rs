@@ -9,6 +9,8 @@ use crate::mobile_memory::owner_policy::PolicyProposal;
 use crate::mobile_memory::registry::DeviceRegistry;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use p256::pkcs8::EncodePublicKey;
+use rand::rngs::OsRng;
+use rand::RngCore;
 
 const AUDIENCE: [u8; 32] = [7; 32];
 const RP_ID: &str = "coven.example.org";
@@ -813,11 +815,13 @@ fn rotating_the_owner_root_retires_passkey_registrations() {
     let store = OwnerPolicyStore::open(fixture.home.path(), AUDIENCE).unwrap();
     let head = store.current().unwrap().unwrap();
     let new_root = SigningKey::from_slice(&[91; 32]).unwrap();
+    let mut nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
     let proposal = PolicyProposal {
         revision: head.revision + 1,
         previous_digest: Some(head.digest),
         policy: head.policy,
-        nonce: [34; 32],
+        nonce,
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
