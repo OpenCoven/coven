@@ -1026,6 +1026,20 @@ impl fmt::Display for Fg {
     }
 }
 
+/// Restore an already resolved cell behind a transparent terminal graphic.
+/// Preserve the palette index or RGB channels without applying appearance twice.
+/// Reset the background for an unpainted cell so the preceding tile cannot bleed.
+pub(crate) fn write_cell_background(
+    out: &mut impl std::io::Write,
+    bg: RatColor,
+) -> std::io::Result<()> {
+    match bg {
+        RatColor::Rgb(r, g, b) => write!(out, "\x1b[48;2;{r};{g};{b}m"),
+        RatColor::Indexed(v) => write!(out, "\x1b[48;5;{v}m"),
+        _ => out.write_all(b"\x1b[49m"),
+    }
+}
+
 #[cfg(test)]
 impl fmt::Display for Bg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1975,6 +1989,19 @@ mod tests {
             "",
         );
     }
+    #[test]
+    fn graphic_background_preserves_resolved_cells_and_resets_between_tiles() {
+        let mut bytes = Vec::new();
+        for bg in [
+            RatColor::Rgb(26, 24, 37),
+            RatColor::Indexed(238),
+            RatColor::Reset,
+        ] {
+            write_cell_background(&mut bytes, bg).unwrap();
+        }
+        assert_eq!(bytes, b"\x1b[48;2;26;24;37m\x1b[48;5;238m\x1b[49m");
+    }
+
     #[test]
     fn bg_emits_truecolor_escape() {
         assert_eq!(

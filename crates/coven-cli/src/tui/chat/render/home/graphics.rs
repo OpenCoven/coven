@@ -207,11 +207,7 @@ impl Graphics {
                 continue;
             }
             // Clear the former tile under transparent parts of the next one.
-            match bg {
-                Color::Rgb(r, g, b) => write!(updates, "\x1b[48;2;{r};{g};{b}m")?,
-                Color::Indexed(v) => write!(updates, "\x1b[48;5;{v}m")?,
-                _ => write!(updates, "\x1b[49m")?,
-            }
+            crate::theme::write_cell_background(&mut updates, bg)?;
             for y in r.top()..r.bottom() {
                 write!(updates, "\x1b[{};{}H", y + 1, r.x + 1)?;
                 updates.extend(std::iter::repeat_n(b' ', usize::from(r.width)));
