@@ -3613,7 +3613,7 @@ fn run_auth_command(args: &[OsString]) -> Result<()> {
     if auth_login_requested(args) && auth_help_requested(args) {
         // The pinned engine accepts raw auth args and would otherwise treat
         // `--help` as a login request, so answer this wrapper-level help here.
-        println!("{}", anthropic_oauth_login_help_message());
+        println!("Usage: coven code auth login\n\nStart the Anthropic OAuth login flow.");
         return Ok(());
     }
 
