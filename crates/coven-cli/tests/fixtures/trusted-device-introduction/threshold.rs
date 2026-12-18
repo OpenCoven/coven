@@ -536,11 +536,13 @@ mod ledger {
     fn installed(fixture: &Fixture) -> (IntroductionLedger, IntroductionEnvelope) {
         let store = OwnerPolicyStore::open(fixture.home.path(), AUDIENCE).unwrap();
         let root = SigningKey::from_slice(&[90; 32]).unwrap();
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).unwrap();
         let proposal = PolicyProposal {
             revision: 1,
             previous_digest: None,
             policy: fixture.policy.clone(),
-            nonce: [4; 32],
+            nonce,
             issued_at: fixture.now,
             expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
