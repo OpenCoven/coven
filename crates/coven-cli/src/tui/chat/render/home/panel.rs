@@ -76,6 +76,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     {
         fill(buf, box_r, BG);
     } else {
+        app.home.graphics.frame(box_r, BG);
         surface(buf, box_r, mix(bg, accent, 6), SURFACE, edge);
     }
     let tile_height = if layered { 3 } else { 1 + extra };
@@ -389,6 +390,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 .skin(order, kind, app.home.visual(a), target)
         };
         if !drawn {
+            app.home.graphics.frame(target, ground);
             rounded(
                 buf,
                 target,
@@ -490,6 +492,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         let a = Action::Fold(idx);
         let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
         if !app.home.graphics.skin(order, "rail", "card", group) {
+            app.home.graphics.frame(group, ground);
             surface(
                 buf,
                 group,
@@ -818,6 +821,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     {
         fill(buf, panel, BG);
     } else {
+        app.home.graphics.frame(panel, BG);
         card(buf, panel, SURFACE, mix(SURFACE, accent, 24));
     }
     text(buf, Rect::new(x + 2, y + 1, width - 5, 1), title, INK, true);

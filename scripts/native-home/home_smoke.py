@@ -119,7 +119,13 @@ class GraphicsStream:
                 if opt["m"]=="0":
                     body=b"".join(self.pieces)
                     png=base64.b64decode(body,validate=True)
-                    assert png.startswith(b"\x89PNG") and png in self.art
+                    if png not in self.art:
+                        # Session corners are generated from theme colors. Only a
+                        # fixed 32×32 RGB tile can be used in the border strips.
+                        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+                        assert png[12:29] == b"IHDR" + struct.pack(">IIBBBBB",32,32,8,2,0,0,0)
+                        assert len(png) < 4096
+                        self.art[png]="theme-border"
                     self.images[self.image_id]=body.decode()
                     self.seen.add(png)
                     self.pieces.clear()
@@ -129,6 +135,8 @@ class GraphicsStream:
                 assert 0<=cursor.x<=self.screen.columns-w and 0<=cursor.y<=self.screen.lines-h
                 img=self.images[opt["i"]]
                 data=base64.b64decode(img)
+                if self.art[data]=="theme-border":
+                    assert (w==1 or h==1) and opt["z"]=="1"
                 iw,ih=struct.unpack(">II",data[16:24])
                 sx,sy,sw,sh=[int(opt.get(k,v)) for k,v in zip("xywh",(0,0,iw,ih))]
                 assert 0<=sx<iw and 0<=sy<ih and 0<sw<=iw-sx and 0<sh<=ih-sy

@@ -77,6 +77,9 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
                 .reviewed_session()
                 .is_some_and(|s| app.current_origin(s));
         app.browser.render(f, app.is_responding, can_ask);
+        for &(r, matte) in app.browser.collection_frames() {
+            app.home.graphics.frame(r, matte);
+        }
         app.browser.take_copy_map(&mut app.copy_map);
         return;
     }
