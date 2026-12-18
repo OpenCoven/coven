@@ -40,7 +40,7 @@ pub(super) struct Job {
 }
 
 enum Prepared {
-    Staged(Attachment),
+    Staged(Box<Attachment>),
     Send(String),
 }
 
@@ -60,7 +60,9 @@ impl Job {
                 if let Some(file) = file {
                     file.prompt(root.as_deref(), &draft).map(Prepared::Send)
                 } else {
-                    stage(root.as_deref(), &path).map(Prepared::Staged)
+                    stage(root.as_deref(), &path)
+                        .map(Box::new)
+                        .map(Prepared::Staged)
                 }
             });
         let Ok(worker) = worker else {
@@ -106,7 +108,7 @@ impl Job {
         }
         match job.worker.join() {
             Ok(Ok(Prepared::Staged(file))) if app.home.menu == super::Menu::File => {
-                app.home.file = Some(file);
+                app.home.file = Some(*file);
                 app.home.path.clear();
                 app.home.close();
                 app.home
