@@ -212,7 +212,7 @@ fn large_sessions_use_both_edges_and_only_art_above_the_tabs() {
     let root = focused
         .content
         .chunks(205)
-        .find(|r| r[0].symbol() == "H" && r[1].symbol() == "a")
+        .find(|r| r[0].symbol() == "F" && r[1].symbol() == "a")
         .unwrap();
     assert_eq!(root[0].bg, paint::METADATA);
     assert_eq!(root[204].bg, paint::METADATA);

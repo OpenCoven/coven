@@ -4827,6 +4827,12 @@ pub(super) mod tests {
             assert!(!app.show_session_overlay);
             let frame = render_app_plain(&mut app, 132, 42);
             assert!(frame.to_lowercase().contains(&command[1..]));
+            use crate::tui::chat::ambient::Motion;
+            app.browser.ambient.background.motion = Motion::Off;
+            render_app_plain(&mut app, 132, 42);
+            assert!(app.browser.ambient.wait(Instant::now(), None).is_none());
+            app.browser.ambient.background.motion = Motion::Silk;
+            render_app_plain(&mut app, 132, 42);
             assert!(app.browser.ambient.wait(Instant::now(), None).is_some());
         }
     }
