@@ -47,6 +47,7 @@ fn stamps(home: &Path, names: &[impl AsRef<str>]) -> Result<Vec<Option<Stamp>>> 
 pub(super) struct Cache<T> {
     stamp: Option<Vec<Option<Stamp>>>,
     pub(super) value: Option<T>,
+    pub(super) raced: bool,
     failures: usize,
     retry_after: Option<Instant>,
 }
@@ -56,6 +57,7 @@ impl<T> Default for Cache<T> {
         Self {
             stamp: None,
             value: None,
+            raced: false,
             failures: 0,
             retry_after: None,
         }
@@ -71,6 +73,7 @@ impl<T> Cache<T> {
         now: Instant,
         load: impl FnOnce() -> Result<T>,
     ) {
+        self.raced = false;
         let Ok(before) = stamps(home, names) else {
             self.stamp = None;
             self.value = None;
@@ -97,6 +100,7 @@ impl<T> Cache<T> {
                 self.retry_after = Some(now + retry_delay(self.failures));
             }
         } else {
+            self.raced = true;
             self.stamp = None;
             self.value = None;
         }

@@ -80,6 +80,10 @@ struct CounterWorker {
 }
 #[derive(Default)]
 pub(super) struct Workers {
+    #[cfg(test)]
+    after_selection: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
+    after_load: Option<Box<dyn FnMut() + Send + Sync>>,
     workers: BTreeMap<Key, CounterWorker>,
     retries: BTreeMap<Key, Retry>,
     snapshots: BTreeMap<Uuid, Cache<Option<v2::Snapshot>>>,
@@ -207,6 +211,7 @@ impl Workers {
             .retain(|id, _| ids.contains(id) && !legacy.contains_key(id));
         self.load_retries.retain(|id, _| ids.contains(id));
         let mut snapshots = BTreeMap::new();
+        let mut raced_ids = std::collections::BTreeSet::new();
         for id in ids {
             if legacy.contains_key(id) {
                 continue;
@@ -226,15 +231,24 @@ impl Workers {
                 finished_ids.contains(id),
                 now,
                 || {
-                    v2::load(
+                    let result = v2::load(
                         &state.coven_home,
                         &state.registry,
                         signer.verifying_key(),
                         *id,
                         Transport::Relay,
-                    )
+                    );
+                    #[cfg(test)]
+                    if let Some(callback) = &mut self.after_load {
+                        callback();
+                    }
+                    result
                 },
             );
+            if cached.raced {
+                raced_ids.insert(*id);
+                continue;
+            }
             let current = cached
                 .value
                 .as_ref()
@@ -271,6 +285,7 @@ impl Workers {
             if snapshots
                 .get(&key.id)
                 .is_none_or(|snapshot| snapshot.generation != key.generation)
+                && !raced_ids.contains(&key.id)
             {
                 entry.worker.control.cancel();
             }
@@ -308,15 +323,28 @@ impl Workers {
                 .max_by_key(|(key, _)| key.counter)
                 .map(|(key, _)| *key);
             if let Some(winner) = winner {
+                #[cfg(test)]
+                if let Some(after_selection) = self.after_selection.take() {
+                    after_selection();
+                }
                 // Preserve the established channel and its permit. Rebuild the
                 // next window only after it exits, never beyond W held rooms.
                 // A closed channel is never the winner, and a reconnect that is
                 // already past the host proof is kept so its room is not lost.
                 for (key, entry) in &self.workers {
-                    if key.id == id
-                        && *key != winner
-                        && routing_may_cancel(entry.consumption.load(Ordering::Acquire))
-                    {
+                    if key.id != id || *key == winner {
+                        continue;
+                    }
+                    // A reconnect can commit between selection and this scan.
+                    // Use one observation for both checks so a newer channel
+                    // survives until the next pass can select it. CONSUMED
+                    // is the only live committed state in the winner filter.
+                    // The manager ticks periodically even without a close.
+                    let progress = entry.consumption.load(Ordering::Acquire);
+                    let newer_channel = progress == CONSUMED
+                        && key.generation == winner.generation
+                        && key.counter > winner.counter;
+                    if !newer_channel && routing_may_cancel(progress) {
                         entry.worker.control.cancel();
                     }
                 }
@@ -805,6 +833,127 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn floor_write_during_snapshot_refresh_revalidates_once_before_cancellation() {
+        for changes in [1, 2] {
+            with_rooms(|rooms| {
+                let (progress, control) = rooms.room(0);
+                progress.store(CONSUMED, Ordering::Release);
+                rooms.workers.snapshots.clear();
+                let state = Arc::clone(&rooms.state);
+                let host = Arc::clone(&rooms.host);
+                let id = rooms.id;
+                let reads = Arc::new(AtomicU8::new(0));
+                let observed = Arc::clone(&reads);
+                rooms.workers.after_load = Some(Box::new(move || {
+                    let pass = observed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if pass <= changes {
+                        v2::resync_direct(
+                            &state.coven_home,
+                            &state.registry,
+                            &host,
+                            id,
+                            Transport::Relay,
+                            0,
+                            pass.into(),
+                        )
+                        .unwrap();
+                    }
+                }));
+                rooms.pass();
+                assert!(
+                    !cancelled(&control),
+                    "a raced snapshot must not close the live room"
+                );
+                assert_eq!(reads.load(Ordering::Relaxed), 1);
+                for _ in 1..changes {
+                    rooms.pass();
+                    assert!(
+                        !cancelled(&control),
+                        "a second raced snapshot must remain live"
+                    );
+                }
+                rooms.pass();
+                assert!(!cancelled(&control));
+                assert_eq!(reads.load(Ordering::Relaxed), changes + 1);
+            });
+        }
+    }
+
+    #[test]
+    fn reconnect_committed_during_winner_selection_survives_the_same_pass() {
+        with_rooms(|rooms| {
+            let (old, old_control) = rooms.room(0);
+            let (next, next_control) = rooms.room(1);
+            let (_, spare_control) = rooms.room(2);
+            old.store(CONSUMED, Ordering::Release);
+            next.store(PROOF_VERIFIED, Ordering::Release);
+            rooms.workers.after_selection = Some(Box::new(move || {
+                old.store(CLOSED, Ordering::Release);
+                next.store(CONSUMED, Ordering::Release);
+            }));
+            rooms.pass();
+            assert!(rooms.workers.after_selection.is_none());
+            assert!(
+                !cancelled(&next_control),
+                "stale winner cancelled the committed reconnect"
+            );
+            assert!(cancelled(&spare_control));
+            rooms.pass();
+            assert!(cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+        });
+    }
+
+    #[test]
+    fn newer_commit_supersedes_a_still_open_winner_on_the_next_pass() {
+        with_rooms(|rooms| {
+            let (old, old_control) = rooms.room(0);
+            let (next, next_control) = rooms.room(1);
+            old.store(CONSUMED, Ordering::Release);
+            next.store(PROOF_VERIFIED, Ordering::Release);
+            rooms.workers.after_selection = Some(Box::new(move || {
+                next.store(CONSUMED, Ordering::Release);
+            }));
+            rooms.pass();
+            assert!(!cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+            rooms.pass();
+            assert!(cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+        });
+    }
+
+    #[test]
+    fn higher_committed_counter_cannot_override_generation_policy() {
+        with_rooms(|rooms| {
+            let (current, current_control) = rooms.room(0);
+            let (other, other_control) = rooms.room(1);
+            let key = Key {
+                id: rooms.id,
+                generation: 0,
+                counter: 1,
+                endpoint: 0,
+            };
+            let workers = &mut rooms.workers.workers;
+            let entry = workers.remove(&key).unwrap();
+            assert!(workers
+                .insert(
+                    Key {
+                        generation: 1,
+                        ..key
+                    },
+                    entry
+                )
+                .is_none());
+            current.store(CONSUMED, Ordering::Release);
+            other.store(CONSUMED, Ordering::Release);
+            rooms.pass();
+            assert!(!cancelled(&current_control));
+            assert!(cancelled(&other_control));
+        });
     }
 
     #[test]
