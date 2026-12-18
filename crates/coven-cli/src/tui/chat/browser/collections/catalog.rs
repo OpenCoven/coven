@@ -69,14 +69,15 @@ pub(super) fn render(v: &Collections, phase: f32, r: Rect, b: &mut Buffer, targe
         top: i32::from(r.y),
         end: i32::from(r.bottom()),
     };
-    let y = header(&mut c, &TABS, v.page.tab, phase);
+    let y = super::shell::layout(&mut c, v, phase);
+    let w = c.w;
     let rows = v.rows();
     let f = footer(&mut c, v, rows.is_empty());
     let area = f - y;
     let detail = v.page.review || v.page.focus;
-    let split = w >= 84 && area >= 13 && !detail && !rows.is_empty();
+    let split = w >= 68 && area >= 14 && !detail && !rows.is_empty();
     let stack = !split && !detail && area >= 22 && !rows.is_empty();
-    let gap = if w >= 94 { 3 } else { 2 };
+    let gap = if w >= 94 { 2 } else { 1 };
     let list_w = if split { w * 39 / 100 } else { w };
     let list_h = if stack {
         (area / 2).clamp(12, 17)
@@ -84,7 +85,16 @@ pub(super) fn render(v: &Collections, phase: f32, r: Rect, b: &mut Buffer, targe
         area
     };
     if !detail || rows.is_empty() {
-        listing(&mut c, v, &rows, y, list_w, list_h);
+        let inset = i32::from(list_h >= 10);
+        if inset != 0 {
+            c.fill(0, y, list_w, list_h, CARD);
+            c.border(0, y, list_w, list_h, SHELL_EDGE);
+        }
+        c.left += inset;
+        c.w = list_w - 2 * inset;
+        listing(&mut c, v, &rows, y + inset, list_h - 2 * inset);
+        c.w = w;
+        c.left -= inset;
     }
     if let Some(row) = rows.get(v.cursor().pos) {
         if detail || split || stack {
@@ -93,7 +103,7 @@ pub(super) fn render(v: &Collections, phase: f32, r: Rect, b: &mut Buffer, targe
             let ow = c.w;
             c.left += shift;
             c.w -= shift;
-            inspector(&mut c, v, row, y + dy, area - dy);
+            inspector(&mut c, v, row, y + dy, area - dy, phase);
             c.left -= shift;
             c.w = ow;
         }
@@ -169,24 +179,24 @@ pub(super) fn header(c: &mut Canvas, tabs: &[&str], tab: usize, phase: f32) -> i
             2
         }
 }
-fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32) {
+fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, h: i32) {
+    let w = c.w;
     let idx = v.cursor().pos;
     let tab = v.page.tab;
-    let header = i32::from(h >= 6) + i32::from(h >= 12) + i32::from(h >= 22);
+    let header = i32::from(h >= 6) + i32::from(h >= 12);
     let count = format!(
         "{} / {}",
         if rows.is_empty() { 0 } else { idx + 1 },
         rows.len()
     );
-    let base = y + i32::from(h >= 22);
     if header > 0 {
         let heading = if v.data.tabs[tab].len() >= super::records::LIMIT && w >= 32 {
             format!("{} · {} max", HEADINGS[tab], super::records::LIMIT)
         } else {
             HEADINGS[tab].into()
         };
-        c.put(1, base, &crop(&heading, w - width(&count) - 3), INK, true);
-        c.put(w - width(&count) - 1, base, &count, HINT, false);
+        c.put(1, y, &crop(&heading, w - width(&count) - 3), INK, true);
+        c.put(w - width(&count) - 1, y, &count, HINT, false);
     }
     if rows.is_empty() {
         let t = y + h / 2 - 1;
@@ -214,9 +224,13 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
                 "R to refresh",
             )
         };
+        if h >= 12 {
+            c.put(w / 2, t - 2, "✧", LILAC, false);
+        }
         let label = crop(label, w - 2);
         c.put((w - width(&label)) / 2, t, &label, INK, true);
-        c.put((w - width(desc)) / 2, t + 1, desc, DIM, false);
+        let desc = crop(desc, w - 2);
+        c.put((w - width(&desc)) / 2, t + 1, &desc, DIM, false);
         return;
     }
     let available = h - header;
@@ -240,7 +254,14 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
         let row_y = yy + pad;
         let ht = if step == 1 { 1 } else { 2 + 2 * pad };
         if on {
-            c.selection(yy, w, ht, pad);
+            c.fill(0, yy, w, ht, CURRENT);
+            if pad > 0 {
+                c.border(0, yy, w, ht, TILE_EDGE);
+            } else {
+                for dy in 0..ht {
+                    c.put(0, yy + dy, "▏", LILAC, true);
+                }
+            }
         }
         let marker = match row.status.as_str() {
             "Completed" | "Idle" => "○",
@@ -249,6 +270,7 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
         };
         let col = tone(row.status.as_str());
         c.put(2, row_y, marker, col, false);
+        let right = w - 1 - pad;
         let end = if row.time.is_empty() || step == 1 {
             row.status.as_str()
         } else {
@@ -256,13 +278,13 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
         };
         let end = crop(end, w / 2 - 1);
         let end = end.as_str();
-        let n_title = w - 6 - width(end) - 1;
+        let n_title = right - 6 - width(end);
         let title = crop(&row.title, n_title);
         c.field(5, row_y, &title, &row.title);
-        c.field(w - 1 - width(end), row_y, end, end);
+        c.field(right - width(end), row_y, end, end);
         c.put(5, row_y, &title, if on { INK } else { ROW_TEXT }, on);
         c.put(
-            w - 1 - width(end),
+            right - width(end),
             row_y,
             end,
             if end == row.status.as_str() {
@@ -273,11 +295,11 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
             false,
         );
         if step > 1 {
-            let mut limit = w - 6;
+            let mut limit = right - 5;
             if !row.time.is_empty() {
                 let state = crop(&row.status, w / 2 - 1);
-                c.field(w - 1 - width(&state), row_y + 1, &state, &row.status);
-                c.put(w - 1 - width(&state), row_y + 1, &state, col, false);
+                c.field(right - width(&state), row_y + 1, &state, &row.status);
+                c.put(right - width(&state), row_y + 1, &state, col, false);
                 limit -= width(&state) + 2;
             }
             let subtitle = crop(&row.subtitle, limit);
@@ -288,20 +310,22 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
     }
 }
 fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
-    let h = if c.h >= 36 {
-        5
-    } else if c.h >= 18 {
-        3
-    } else {
-        2
-    };
-    let y = c.end - h;
     let w = c.w;
     let tab = v.page.tab;
-    let ty = y + h / 2;
     let editing = v.search.is_some();
     let review = v.page.review;
-    let mut pos = 2;
+    let framed = c.h >= 18;
+    let hints = c.end - 1;
+    let y = hints
+        - if c.h >= 40 {
+            4
+        } else if framed {
+            3
+        } else {
+            1
+        };
+    let ty = y + i32::from(framed);
+    let mut pos = 0;
     let error = v.data.errors[tab];
     let label = if v.loading {
         "Reading…"
@@ -315,16 +339,14 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
         "Read only"
     };
     let end = w - width(label) - 4;
-    if h > 2 {
-        c.border(0, y, w, h, if editing { FOCUS } else { LAV });
-    } else {
-        line(c, 0, y, w, EDGE);
+    c.fill(0, y, w, if framed { 3 } else { 1 }, SEARCH);
+    if framed {
+        c.border(0, y, w, 3, if editing { LILAC } else { TILE_EDGE });
     }
     let mut cap = |k: &str, s: &str, act: Action| {
         let n = width(k) + width(s) + 5;
         if pos + n <= end {
-            c.fill(pos, y, n, 1, BG);
-            c.button(pos + 1, y, k, s, act);
+            c.button(pos + 1, hints, k, s, act);
             pos += n;
         }
     };
@@ -344,7 +366,7 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
             cap("←", "Back", Key(Left));
         }
         cap("↑↓", "Select", Key(Down));
-        if w >= 82 {
+        if w >= 66 {
             cap("Tab", "Switch", Key(Tab));
         }
         cap("R", "Refresh", Key(Char('r')));
@@ -352,10 +374,9 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
             cap("Esc", "Clear", Key(Esc));
         }
     }
-    c.fill(end, y, w - end - 2, 1, BG);
     c.put(
-        end + 1,
-        y,
+        end + 2,
+        hints,
         label,
         if error.is_some() { AMBER } else { HINT },
         false,
@@ -378,7 +399,11 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
         "↵ Inspect"
     };
     let bx = w - width(button) - 4;
-    let avail = bx - 5;
+    let slash = !editing && !review && w >= 48;
+    if slash {
+        c.cap(bx - 5, ty, "/");
+    }
+    let avail = bx - if slash { 10 } else { 5 };
     let q = &v.cursor().query;
     c.put(2, ty, "›", if editing { FOCUS } else { DIM }, true);
     if review {
@@ -396,15 +421,17 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
         };
         c.put(4, ty, &crop(&placeholder, avail), HINT, false);
         if editing {
-            c.pixel(3, ty, '▕', FOCUS, BG);
+            c.pixel(3, ty, '▕', FOCUS, SEARCH);
         }
     } else {
-        let mut start = 0;
-        for (i, _) in q.grapheme_indices(true) {
-            start = i;
-            if width(&q[i..]) < avail - 1 {
+        let mut start = q.len();
+        let mut remaining = avail - 1;
+        for (i, g) in q.grapheme_indices(true).rev() {
+            remaining -= width(g);
+            if remaining < 0 {
                 break;
             }
+            start = i;
         }
         if start > 0 {
             c.put(3, ty, "…", HINT, false);
@@ -415,7 +442,7 @@ fn footer(c: &mut Canvas, v: &Collections, empty: bool) -> i32 {
         }
     }
     if !review {
-        c.hit(1, y + 1, bx - 1, h - 1, Action::Search);
+        c.hit(1, y, bx - 1, if framed { 3 } else { 1 }, Action::Search);
     }
     command(
         c,
@@ -495,7 +522,7 @@ fn paragraph(lines: &mut Vec<Vec<Entry>>, x: i32, n: i32, key: &str, val: &str) 
         }]);
     }
 }
-fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
+fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32, phase: f32) {
     let w = c.w;
     c.targets.detail = Some(Rect::new(c.left as u16, y as u16, w as u16, h as u16));
     let roomy = h >= 24;
@@ -528,25 +555,15 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
         print_lines(c, v, &lines, y + 1, h - 1, None);
         return;
     }
-    if v.page.focus {
-        c.fill(0, y, w, h, CARD);
-    } else {
-        card(c, y, h);
+    c.fill(0, y, w, h, CARD);
+    if !v.page.focus {
+        c.border(0, y, w, h, SHELL_EDGE);
+        if w >= 51 && h >= 19 {
+            super::shell::ribbon(c, w - 24, y + 1, 22, phase, true);
+        }
     }
     let iy = y + if roomy { 2 } else { 1 };
-    let mark = if tab == 0 {
-        row.byline.as_str()
-    } else {
-        row.title.as_str()
-    };
-    let note = if tab != 0 {
-        row.byline.as_str()
-    } else if row.meta.get(1).is_some_and(|(_, s)| s == "Unbound") {
-        "Unbound"
-    } else {
-        row.meta.first().map_or("", |(_, s)| s.as_str())
-    };
-    let mut title_y = iy;
+    let mark = if tab == 0 { &row.byline } else { &row.title };
     let mut next;
     if condensed {
         let state = crop(&row.status, avail / 2);
@@ -573,22 +590,37 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
         );
         next = iy + 1;
     } else {
-        c.fill(x, iy, 3, 1, MARK);
-        c.put(x + 1, iy, row.mark.as_str(), INK, true);
-        c.put(x + 3, iy, "•", LAV, true);
-        c.field(x + 5, iy, &crop(mark, avail - 5), mark);
-        c.put(x + 5, iy, &crop(mark, avail - 5), INK, true);
-        let extra = x + 7 + width(mark);
-        if extra + width(note) < w - x && (w < 47 || extra + width(note) < w * 67 / 100 || !roomy) {
-            c.field(extra, iy, note, note);
-            c.put(extra, iy, note, HINT, false);
+        let badge = if roomy { 5 } else { 3 };
+        let tx = x + badge + 1;
+        c.fill(x, iy, badge, if roomy { 3 } else { 1 }, TILE);
+        if roomy {
+            c.border(x, iy, badge, 3, EDGE);
         }
-        title_y += if roomy { 2 } else { 1 };
-        if tab == 0 {
-            c.field(x, title_y, &crop(&row.title, avail), &row.title);
-            c.put(x, title_y, &crop(row.title.as_str(), avail), INK, true);
-            title_y += 1;
-        }
+        c.put(x + badge / 2, iy + i32::from(roomy), &row.mark, LILAC, true);
+        let n = w - x - tx;
+        let name = crop(mark, n);
+        c.field(tx, iy, &name, mark);
+        c.put(tx, iy, &name, INK, true);
+        let note = if tab == 0 {
+            let familiar = row
+                .meta
+                .iter()
+                .find(|(k, _)| *k == "Familiar")
+                .map_or("", |(_, s)| s);
+            format!("{} · {familiar}", row.title)
+        } else if tab == super::CONNECTIONS {
+            if row.byline == "Experimental" {
+                format!("{} · Experimental", row.subtitle)
+            } else {
+                row.subtitle.clone()
+            }
+        } else {
+            row.byline.clone()
+        };
+        let note_visible = crop(&note, n);
+        c.field(tx, iy + 1, &note_visible, &note);
+        c.put(tx, iy + 1, &note_visible, DIM, false);
+        let title_y = iy + if roomy { 3 } else { 2 };
         let status = crop(&format!("● {}", row.status), avail);
         c.field(x + 2, title_y, status.trim_start_matches("● "), &row.status);
         c.put(x, title_y, &status, tone(row.status.as_str()), false);
@@ -700,8 +732,8 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
             && tab == 0
             && k == "Harness"
             && h >= 13
-            && w >= 57
-            && (s == &row.byline || x + 7 + width(mark) + width(note) < w * 67 / 100)
+            && width(s) <= avail - 6
+            && s == &row.byline
         {
             continue;
         }
@@ -779,6 +811,11 @@ fn print_lines(
         }
         if framed {
             c.border(x, py, w, height, METADATA_BORDER);
+            for (i, row) in lines[offset..].iter().enumerate() {
+                if row.is_empty() && i > 0 && i + 1 < height as usize {
+                    line(c, x + 2, py + i as i32, w - 4, SHELL_EDGE);
+                }
+            }
         }
         c.top = top;
         c.end = end;
@@ -803,107 +840,68 @@ fn print_lines(
     }
 }
 fn sheet(c: &mut Canvas, v: &Collections) {
+    if v.sheet == Sheet::Menu {
+        super::shell::menu(c, v);
+        return;
+    }
     c.dim();
     c.targets.hits.clear();
-    let menu = v.sheet == Sheet::Menu;
-    let w = c.w.min(if menu { 56 } else { 68 });
-    let h = c.h.min(if menu { 21 } else { 23 });
+    let w = c.w.min(68);
+    let h = c.h.min(23);
     let x = (c.w - w) / 2;
     let y = c.top + (c.h - h) / 2;
     c.fill(x, y, w, h, CARD);
     c.border(x, y, w, h, SHEET_EDGE);
-    c.put(
-        x + 2,
-        y + 1,
-        if menu { "Go to" } else { "Keyboard shortcuts" },
-        INK,
-        true,
-    );
+    c.put(x + 2, y + 1, "Keyboard shortcuts", INK, true);
     c.button(x + w - 7, y + 1, "Esc", "", Key(Esc));
     let start = y + if h >= 16 { 4 } else { 3 };
-    if menu {
-        let step = if h >= 21 { 2 } else { 1 };
-        let visible = ((y + h - 3 - start) / step + 1).max(1) as usize;
-        let skip = (v.menu_idx + 1).saturating_sub(visible);
-        for (i, title) in TABS
-            .into_iter()
-            .chain(["Live chat", "Project browser"])
-            .enumerate()
-            .skip(skip)
-            .take(visible)
-        {
-            let yy = start + (i - skip) as i32 * step;
-            if v.menu_idx == i {
-                c.fill(x + 1, yy, w - 2, 1, TINT);
-                c.put(x + 2, yy, "›", FOCUS, true);
-            }
-            let k = if i == TABS.len() + 1 {
-                "0".into()
-            } else if i == TABS.len() {
-                "F2".into()
-            } else {
-                (i + 1).to_string()
-            };
-            c.cap(x + 4, yy, &k);
-            c.put(
-                x + 10,
-                yy,
-                title,
-                if v.menu_idx == i { INK } else { DIM },
-                v.menu_idx == i,
-            );
-            if i == v.page.tab {
-                c.put(x + w - 10, yy, "Current", LAV, false);
-            }
-            c.hit(x + 1, yy, w - 2, 1, Action::Menu(i));
+    let entries = [
+        ("Tab", "Next view", "Shift Tab", "Previous view"),
+        ("↑↓", "Select row", "Enter", "Inspect / back"),
+        ("/", "Search", "Esc", "Back / cancel"),
+        ("→", "Related", "←", "Return"),
+        ("< >", "Scroll", "R", "Refresh"),
+        ("F2", "Chat", ".", "Go to"),
+        (
+            "F8",
+            "Focus",
+            "F4",
+            if v.paused { "Play wave" } else { "Pause wave" },
+        ),
+    ];
+    let step = if h >= 22 { 2 } else { 1 };
+    for (i, (key, name, k, s)) in entries.into_iter().enumerate() {
+        let yy = start + step * i as i32;
+        if yy >= y + h - 1 {
+            break;
         }
-        c.put(x + 3, y + h - 2, "↑↓  Select    ↵  Open", HINT, false);
-    } else {
-        let entries = [
-            ("Tab", "Next view", "Shift Tab", "Previous view"),
-            ("↑↓", "Select row", "Enter", "Inspect / back"),
-            ("/", "Search", "Esc", "Back / cancel"),
-            ("→", "Related", "←", "Return"),
-            ("< >", "Scroll", "R", "Refresh"),
-            ("F2", "Chat", ".", "Go to"),
-            (
-                "F8",
-                "Focus",
-                "F4",
-                if v.paused { "Play wave" } else { "Pause wave" },
-            ),
-        ];
-        let step = if h >= 20 { 2 } else { 1 };
-        for (i, (key, name, k, s)) in entries.into_iter().enumerate() {
-            let yy = start + step * i as i32;
-            if w < 56 {
-                let (short, desc) = [
-                    ("Tab", "Switch view"),
-                    ("↑↓", "Select row"),
-                    ("Enter", "Inspect or return"),
-                    ("/", "Search"),
-                    ("→ ←", "Follow or return"),
-                    ("F2", "Chat"),
-                    ("F8", "Focus"),
-                ][i];
-                c.cap(x + 2, yy, short);
-                c.put(x + 11, yy, desc, DIM, false);
-            } else {
-                c.cap(x + 3, yy, key);
-                c.put(x + 11, yy, name, DIM, false);
-                c.cap(x + w / 2 - 2, yy, k);
-                c.put(x + w / 2 + 10, yy, &crop(s, w / 2 - 12), DIM, false);
-            }
+        if w < 56 {
+            let (short, desc) = [
+                ("Tab", "Switch view"),
+                ("↑↓", "Select row"),
+                ("Enter", "Inspect or return"),
+                ("/", "Search"),
+                ("→ ←", "Follow or return"),
+                ("F2", "Chat"),
+                ("F8", "Focus"),
+            ][i];
+            c.cap(x + 2, yy, short);
+            c.put(x + 11, yy, desc, DIM, false);
+        } else {
+            c.cap(x + 3, yy, key);
+            c.put(x + 11, yy, name, DIM, false);
+            c.cap(x + w / 2 - 2, yy, k);
+            c.put(x + w / 2 + 10, yy, &crop(s, w / 2 - 12), DIM, false);
         }
-        if h >= 18 {
-            line(c, x + 2, y + h - 5, w - 4, EDGE);
-            c.put(
-                x + 3,
-                y + h - 3,
-                &crop("0  Project browser    Ctrl+D  Quit", w - 6),
-                HINT,
-                false,
-            );
-        }
+    }
+    if h >= 18 {
+        line(c, x + 2, y + h - 5, w - 4, EDGE);
+        c.put(
+            x + 3,
+            y + h - 3,
+            &crop("0  Projects    F6  Sidebar    Ctrl+D  Quit", w - 6),
+            HINT,
+            false,
+        );
     }
 }

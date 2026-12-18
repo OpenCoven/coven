@@ -423,7 +423,14 @@ pub(crate) mod collections {
         Color::Rgb(n, n, n)
     }
     pub const BG: Color = gray(19);
-    pub const CARD: Color = gray(27);
+    pub const CARD: Color = Color::Rgb(27, 27, 30);
+    pub const RAIL: Color = Color::Rgb(17, 17, 21);
+    pub const SHELL_EDGE: Color = Color::Rgb(45, 44, 49);
+    pub const TILE: Color = Color::Rgb(36, 35, 41);
+    pub const TILE_EDGE: Color = Color::Rgb(81, 74, 103);
+    pub const CURRENT: Color = Color::Rgb(44, 41, 54);
+    pub const SEARCH: Color = Color::Rgb(34, 33, 38);
+    pub const LILAC: Color = Color::Rgb(200, 186, 247);
     pub const SELECT: Color = gray(44);
     pub const EDGE: Color = gray(56);
     pub const INK: Color = Color::Rgb(241, 239, 244);
@@ -442,7 +449,6 @@ pub(crate) mod collections {
     pub const METADATA_BORDER: Color = Color::Rgb(62, 60, 67);
     pub const RECESSED: Color = gray(22);
     pub const FADE: Color = gray(29);
-    pub const MARK: Color = gray(54);
     pub const TRACK: Color = gray(69);
     pub const SHEET_EDGE: Color = gray(80);
     pub const CARD_EDGE: Color = gray(62);
@@ -473,7 +479,7 @@ pub(crate) mod collections {
         };
         let value = if appearance == Appearance::Light {
             match color {
-                LAV | FOCUS => theme::PRIMARY_STRONG,
+                LAV | LILAC | FOCUS => theme::PRIMARY_STRONG,
                 GREEN => theme::SUCCESS,
                 DARK => theme::SURFACE,
                 HINT | DIM => theme::DIM,

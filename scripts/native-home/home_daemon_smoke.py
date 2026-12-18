@@ -82,6 +82,10 @@ def exercise(binary, env, project, captures, detached_only=False):
                 return
         raise AssertionError(f"Timed out waiting for {labels}, excluding {absent}")
 
+    def resize(width, height):
+        screen.resize(lines=height, columns=width)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
     def click(label):
         for y, line in enumerate(screen.display, 1):
             if label in line:
@@ -134,12 +138,21 @@ def exercise(binary, env, project, captures, detached_only=False):
             send(b"\x1bOR")  # F3
             expect("Recent sessions", SEED, "Connections", "Familiars", "Chats",
                    absent=("Providers", "Accounts", "Harnesses"))
+            resize(144, 48)
+            expect("Workspace", "Recent sessions", SEED)
+            snapshot(captures, "12-workspace", screen)
+            click("◫")
+            expect("Recent sessions", SEED, absent=("Workspace",))
+            send(b"\x1b[17~")  # F6
+            expect("Workspace", "Connections")
             click("Connections")
             expect("Local harnesses", "Codex", "OpenAI", "Installed", "Not verified",
                    "coven setup codex", "Latest session")
             snapshot(captures, "11-connections", screen)
             send(b"/openai\r")
             expect("1 / 1", "Codex", absent=("Anthropic",))
+            resize(cols, lines)
+            expect("1 / 1", "Connections", "openai", absent=("Workspace", "Anthropic"))
             send(b"\r")
             expect("Local harnesses", "manages sign-in", "coven setup codex")
             click("Latest session")

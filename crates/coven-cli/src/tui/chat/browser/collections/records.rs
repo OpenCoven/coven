@@ -147,11 +147,6 @@ impl Snapshot {
         let harness = self.harness_label(&s.harness);
         let alias = s.familiar_id.as_deref();
         let familiar = alias.map_or_else(|| "Unbound".into(), display);
-        let byline = if alias.is_some() {
-            familiar.clone()
-        } else {
-            harness.clone()
-        };
         let link = alias
             .and_then(|id| self.lookup(FAMILIARS, id))
             .map(|f| (FAMILIARS, f.id.clone()))
@@ -172,8 +167,8 @@ impl Snapshot {
             id: s.id.clone(),
             title: display(&s.title),
             subtitle: format!("{familiar} · {harness}"),
-            mark: mark(&byline),
-            byline,
+            mark: mark(&harness),
+            byline: harness.clone(),
             time,
             quote: ("Session summary", format!("{state} · {date}")),
             status: state,

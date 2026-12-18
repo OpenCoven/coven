@@ -3,6 +3,7 @@
 mod catalog;
 mod paint;
 mod records;
+mod shell;
 use crate::store::SessionRecord;
 use crate::theme;
 use catalog::TABS;
@@ -151,6 +152,7 @@ pub(super) struct Collections {
     targets: Targets,
     selected: [Option<String>; TABS.len()],
     paused: bool,
+    collapsed: bool,
     loading: bool,
     pub(super) close: bool,
     pub(super) refresh: bool,
@@ -373,6 +375,11 @@ impl Collections {
             self.sheet = Sheet::None;
             return;
         }
+        if key == F(6) && self.sheet == Sheet::None && !self.page.focus {
+            self.collapsed = !self.collapsed;
+            self.targets = Targets::default();
+            return;
+        }
         if key == F(4) {
             self.paused = !self.paused;
             return;
@@ -410,17 +417,12 @@ impl Collections {
             }
         }
         if self.sheet == Sheet::Menu {
-            let n = TABS.len() + 2;
+            let n = TABS.len();
             match key {
                 Esc | Char('.') => self.sheet = Sheet::None,
                 Down | Tab | Char('j') => self.menu_idx = (self.menu_idx + 1) % n,
                 Up | BackTab | Char('k') => self.menu_idx = (self.menu_idx + n - 1) % n,
-                Enter if self.menu_idx == TABS.len() => {
-                    self.close = true;
-                    self.sheet = Sheet::None;
-                }
                 Char('0') => self.projects = true,
-                Enter if self.menu_idx == TABS.len() + 1 => self.projects = true,
                 Enter => self.switch(self.menu_idx),
                 _ => {}
             }
@@ -492,6 +494,8 @@ impl Collections {
             }
             Esc | Left if !self.history.is_empty() => self.back(),
             Esc | Char('q' | 'Q') => self.close = true,
+            Enter if !has_record && has_query => self.key(Esc),
+            Enter if !has_record => self.refresh = !self.loading,
             Char('l' | 'L') | Right => self.go_link(),
             Enter | Char(' ') if has_record && p.tab == CHATS => {
                 self.chat = self

@@ -9,8 +9,8 @@ fn fixture(ids: &[&str]) -> Snapshot {
             id: s.into(),
             title: "hiya".into(),
             status: "Running".into(),
-            byline: "Jev".into(),
-            mark: "J".into(),
+            byline: "Claude Code".into(),
+            mark: "C".into(),
             subtitle: "Jev · Claude Code".into(),
             quote: ("Session summary", "Running".into()),
             link: Some((FAMILIARS, "jev".into())),
@@ -187,25 +187,47 @@ fn compact_layouts_and_pointer_targets_stay_inside_the_terminal() {
 }
 
 #[test]
-fn large_sessions_use_both_edges_and_only_art_above_the_tabs() {
+fn workspace_rail_reflows_without_moving_the_selection_or_narrowing_focus() {
     let mut v = Collections::default();
-    v.install(Some(fixture(&["a"])));
-    let buf = draw(&mut v, 205, 73);
-    let banner: String = buf
-        .content
-        .iter()
-        .take(205 * 5)
-        .map(|c| c.symbol())
-        .collect();
-    assert!(banner
-        .chars()
-        .all(|c| matches!(c, ' ' | '\u{2800}'..='\u{28ff}')));
-    assert!(!banner.trim().is_empty());
-    for x in [0, 204] {
-        assert_eq!(buf[(x, 6)].symbol(), "─");
-        assert_ne!(buf[(x, 72)].symbol(), " ");
+    v.install(Some(fixture(&["a", "b"])));
+    v.key(Down);
+    for (w, h, rail) in [
+        (127, 32, false),
+        (128, 31, false),
+        (128, 32, true),
+        (205, 73, true),
+    ] {
+        let buf = draw(&mut v, w, h);
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(text.contains("Workspace"), rail);
+        assert_eq!(v.current().unwrap().id, "b");
+        assert_eq!(
+            v.targets.detail.unwrap().right(),
+            if rail { w - 2 } else { w }
+        );
+        if rail {
+            assert_eq!(buf[(0, h - 1)].bg, paint::RAIL);
+            assert_eq!(buf[(23, 0)].symbol(), "╭");
+            assert_eq!(buf[(w - 1, h - 1)].symbol(), "╯");
+            assert!(text
+                .chars()
+                .take(usize::from(w) * 4)
+                .any(|ch| matches!(ch, '\u{2800}'..='\u{28ff}')));
+        }
     }
-    assert_eq!(v.targets.detail.unwrap().right(), 205);
+    v.key(F(6));
+    let collapsed = draw(&mut v, 205, 73);
+    assert_eq!(collapsed[(0, 0)].symbol(), "╭");
+    let key = v.mouse(MouseEvent {
+        column: 3,
+        row: 2,
+        kind: MouseEventKind::Down(MouseButton::Left),
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+    assert_eq!(key, Some(F(6)));
+    v.key(key.unwrap());
+    assert!(!v.collapsed);
+    assert_eq!(v.current().unwrap().id, "b");
     v.key(F(8));
     let focused = draw(&mut v, 205, 73);
     assert_eq!(v.targets.detail.unwrap().width, 205);
@@ -275,4 +297,33 @@ fn connections_keep_search_and_selection_on_round_trip_and_refresh() {
     }
     v.key(Tab);
     assert_eq!(v.page.tab, 0);
+}
+
+#[test]
+fn menu_contains_only_visible_views_and_intercepts_background_clicks() {
+    let mut v = Collections::default();
+    v.install(Some(fixture(&["a", "b"])));
+    for (w, h) in [(32, 9), (68, 24), (128, 32), (160, 48)] {
+        v.key(Char('1'));
+        v.key(Char('.'));
+        v.key(Up);
+        assert_eq!(v.menu_idx, CHATS);
+        draw(&mut v, w, h);
+        assert_eq!(v.targets.hits.len(), TABS.len() + 1);
+        let outside = v.mouse(MouseEvent {
+            column: 1,
+            row: 1,
+            kind: MouseEventKind::Down(MouseButton::Left),
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(outside, Some(Esc));
+        v.key(outside.unwrap());
+        assert!(v.sheet == Sheet::None);
+        assert_eq!(v.page.tab, 0);
+        v.key(Char('.'));
+        v.key(Up);
+        v.key(Enter);
+        assert_eq!(v.page.tab, CHATS);
+        assert!(!v.close && !v.projects);
+    }
 }
