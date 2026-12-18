@@ -694,6 +694,7 @@ impl Browser {
         self.activity = None;
         self.checkout = Default::default();
         self.component_layout.clear();
+        self.patch_map.clear();
         self.panel.stop();
         self.panel.grant = None;
         self.panel.selection = None;

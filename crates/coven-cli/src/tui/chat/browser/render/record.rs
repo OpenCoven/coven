@@ -139,6 +139,19 @@ impl Browser {
         for &(key, label) in primary {
             button(if key == '\n' { K::Enter } else { K::Char(key) }, label);
         }
+        if let Some(body) = self
+            .detail_area
+            .filter(|body| self.patch_map.managed && body.width >= codiff::MIN_SPLIT)
+        {
+            button(
+                K::Char('v'),
+                if codiff::split(body.width, self.patch_split) {
+                    "V Unified"
+                } else {
+                    "V Split"
+                },
+            );
+        }
         button(K::F(2), "F2 Chat");
         if !primary.iter().any(|(key, _)| *key == '7') {
             button(K::Char('7'), "7 Sessions");

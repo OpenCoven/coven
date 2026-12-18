@@ -84,6 +84,13 @@ pub(crate) mod reader {
     pub(crate) fn addition() -> Color {
         tone(0x232129, 0xebe8f1)
     }
+    pub(crate) fn changed_word(added: bool) -> Color {
+        if added {
+            tone(0x453d59, 0xd9cdec)
+        } else {
+            tone(0x39383e, 0xdad8df)
+        }
+    }
     pub(crate) fn table_heading() -> Color {
         tone(0x302d38, 0xe4deee)
     }

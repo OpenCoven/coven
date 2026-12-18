@@ -116,6 +116,7 @@ impl Browser {
 
     pub(in crate::tui::chat) fn render(&mut self, f: &mut Frame, active: bool, can_ask: bool) {
         self.hits.clear();
+        self.patch_map.clear();
         self.detail_area = None;
         if self.reading_repo() {
             if let Some(reader) = self.repo_reader.as_mut() {

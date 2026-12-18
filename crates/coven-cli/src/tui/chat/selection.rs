@@ -104,7 +104,7 @@ impl TextMap {
             "",
         );
     }
-    fn register(
+    pub(super) fn register(
         &mut self,
         pane: u16,
         mut area: Rect,

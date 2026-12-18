@@ -25,6 +25,7 @@ use std::{
 enum Target {
     Key(K),
     Entry(usize),
+    Viewed(usize),
     Media(usize),
     Line(usize),
     Fold(usize),
@@ -51,6 +52,7 @@ impl Reader {
 
     pub(super) fn busy(&self) -> bool {
         self.copying.is_some()
+            || self.syntax.busy()
             || self.busy.contains(&true)
             || self.player.as_ref().is_some_and(media::Player::loading)
     }
@@ -136,7 +138,7 @@ impl Reader {
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         if self.prompt.is_none() {
                             match hit {
-                                Some(Target::Entry(_)) => self.read = false,
+                                Some(Target::Entry(_) | Target::Viewed(_)) => self.read = false,
                                 Some(
                                     Target::Media(_)
                                     | Target::Line(_)
@@ -167,6 +169,10 @@ impl Reader {
                                 p.pos = pos;
                             }
                             K::Enter
+                        }
+                        Some(Target::Viewed(index)) => {
+                            self.toggle_viewed(index);
+                            return Action::Stay;
                         }
                         Some(Target::Entry(pos)) => {
                             self.read = false;
@@ -317,7 +323,9 @@ pub(super) struct Reader {
     needle: String,
     source: Option<(usize, Item)>,
     changed: Vec<File>,
-    rows: Vec<diff::Row>,
+    rows: Arc<[diff::Row]>,
+    syntax: diff::Syntax,
+    viewed: HashSet<usize>,
     patch: diff::Layout,
     story: ui::Story,
     split_override: Option<bool>,
@@ -365,7 +373,9 @@ impl Reader {
             needle: String::new(),
             source: None,
             changed: vec![],
-            rows: vec![],
+            rows: Arc::default(),
+            syntax: diff::Syntax::default(),
+            viewed: HashSet::new(),
             patch: Default::default(),
             story: Default::default(),
             split_override: None,
@@ -412,6 +422,7 @@ impl Reader {
             .player
             .as_mut()
             .is_some_and(|p| p.poll(std::time::Instant::now()));
+        dirty |= self.syntax.poll();
         if let Some(rx) = &self.copying {
             if let Ok(message) = rx.try_recv().or_else(|e| match e {
                 mpsc::TryRecvError::Disconnected => Ok("Copy failed"),
@@ -514,6 +525,7 @@ impl Reader {
                 Ok(Data::Diff(t, item, v)) => {
                     self.source = Some((t, item));
                     self.changed = v;
+                    self.viewed.clear();
                     self.loaded[4] = true;
                     self.pane[4] = Pane::default();
                     self.reparse();
@@ -628,10 +640,21 @@ impl Reader {
         self.pane[t].pos = self.selected(t).unwrap_or(0);
         self.pane[t].filter.clear();
     }
+    fn toggle_viewed(&mut self, index: usize) {
+        if index < self.changed.len() && !self.viewed.insert(index) {
+            self.viewed.remove(&index);
+        }
+    }
+
     fn reparse(&mut self) {
-        self.rows = self
+        (self.rows, self.syntax) = self
             .selected(4)
-            .map(|i| diff::parse(&self.changed[i]))
+            .map(|i| {
+                let file = &self.changed[i];
+                let rows = Arc::from(diff::parse(file));
+                let syntax = diff::Syntax::new(file, &rows);
+                (rows, syntax)
+            })
             .unwrap_or_default();
         self.patch = diff::Layout::default();
         // Establish logical jump positions even before the first frame.
@@ -681,7 +704,9 @@ impl Reader {
         self.tab = 4;
         self.read = true;
         self.changed.clear();
-        self.rows.clear();
+        self.rows = Arc::default();
+        self.syntax = diff::Syntax::default();
+        self.viewed.clear();
         self.patch = diff::Layout::default();
         self.pane[4] = Pane::default();
         self.loaded[4] = false;
@@ -880,6 +905,9 @@ impl Reader {
                 })
                 .collect();
         }
+        if p.kind == 'f' {
+            return diff::matches(&self.rows, &p.q, offset, limit);
+        }
         if p.kind == 't' {
             return self
                 .paths
@@ -986,6 +1014,12 @@ impl Reader {
                 };
                 self.prompt = None;
                 match kind {
+                    'f' => {
+                        if let Some((y, x)) = self.patch.locate(&self.rows, index, &q) {
+                            self.pane[4].scroll = y;
+                            self.pane[4].x = x;
+                        }
+                    }
                     'c' => {
                         self.copy(index);
                         return;
@@ -1181,6 +1215,19 @@ impl Reader {
                 };
             }
             K::Char('d') if matches!(t, 1 | 3) => self.switch(4),
+            K::Char('f') if t == 4 && !self.rows.is_empty() => {
+                self.read = true;
+                self.prompt = Some(Prompt {
+                    kind: 'f',
+                    pos: 0,
+                    q: String::new(),
+                });
+            }
+            K::Char('x') if t == 4 => {
+                if let Some(index) = self.selected(4) {
+                    self.toggle_viewed(index);
+                }
+            }
             K::Char('s') if t == 4 && self.patch.width >= diff::MIN_SPLIT => {
                 let split = !self.patch.split;
                 self.split_override =

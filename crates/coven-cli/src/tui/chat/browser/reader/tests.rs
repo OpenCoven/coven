@@ -1147,3 +1147,136 @@ fn refresh_failure_keeps_last_good_file_and_discussion() {
         );
     }
 }
+
+#[test]
+fn codiff_pairs_consecutive_runs_and_searches_exact_source_positions() {
+    use diff::Side;
+    let mut a = sample();
+    let long = format!("{} 界 e\u{301} 👩‍💻 needle", "abcd ".repeat(29));
+    a.changed[0].patch=format!("--- a/lib.rs\n+++ b/lib.rs\n@@ -1,2 +1,2 @@\n-let old = 1;\n+let new = 1;\n--- keep\n+{long}");
+    a.changed[0].add = 2;
+    a.reparse();
+    assert_eq!(a.rows.len(), 3);
+    assert_eq!(a.rows[2].left.as_ref().unwrap().1, "-- keep");
+    keys(&mut a, "5");
+    for (w, h) in [
+        (32, 9),
+        (40, 12),
+        (60, 18),
+        (80, 24),
+        (100, 30),
+        (120, 40),
+        (132, 42),
+        (160, 48),
+        (200, 60),
+        (256, 80),
+        (33, 42),
+    ] {
+        screen(&mut a, w, h);
+        keys(&mut a, "fneedle\n");
+        let picture = screen(&mut a, w, h);
+        let line = a.patch.lines[a.pane[4].scroll];
+        assert_eq!(line.index, 2, "{picture}");
+        if a.patch.split {
+            assert!(picture.contains("needle"), "{picture}");
+        } else {
+            let order: Vec<_> = a
+                .patch
+                .lines
+                .iter()
+                .filter(|l| l.start == 0 && l.index != 0)
+                .map(|l| (l.index, l.side))
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    (1, Side::Minus),
+                    (1, Side::Plus),
+                    (2, Side::Minus),
+                    (2, Side::Plus)
+                ]
+            );
+            assert_eq!(line.side, Side::Plus);
+            assert!((line.start..line.end).contains(&long.find("needle").unwrap()));
+        }
+    }
+}
+
+#[test]
+fn codiff_changed_words_and_independent_comment_states_reach_the_terminal() {
+    use ratatui::style::Modifier;
+    let mut a = sample();
+    a.changed[0].patch = [
+        "@@ -1,3 +1,3 @@",
+        "-let total = price * 2;",
+        "+let total = price * quantity;",
+        "-/* a",
+        "+// a",
+        " let count = 1;",
+        "@@ -9 +9 @@",
+        " let end = 2;",
+    ]
+    .join("\n");
+    a.changed[0].add = 2;
+    a.reparse();
+    keys(&mut a, "5");
+    for width in [148, 80] {
+        let mut term = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        term.draw(|f| a.render(f)).unwrap();
+        let buf = term.backend().buffer();
+        let accented: String = buf
+            .content
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::UNDERLINED))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(accented.contains("2quantity"), "{accented}");
+        let italic: String = buf
+            .content
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::ITALIC))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(
+            italic.matches("let count").count(),
+            usize::from(a.patch.split)
+        );
+        assert!(!italic.contains("let end"));
+    }
+}
+
+#[test]
+fn viewed_clicks_follow_original_file_through_filter_and_clear_on_refresh() {
+    let mut a = sample();
+    a.changed.push(File {
+        name: "other.rs".into(),
+        patch: "@@ -0,0 +1 @@\n+ok".into(),
+        add: 1,
+        ..Default::default()
+    });
+    keys(&mut a, "5");
+    screen(&mut a, 150, 32);
+    let (hit, _) = a
+        .targets
+        .iter()
+        .find(|(_, target)| matches!(target, Target::Viewed(1)))
+        .unwrap();
+    a.event(click_at(hit.x, hit.y));
+    assert_eq!(a.selected(4), Some(0));
+    assert!(screen(&mut a, 150, 32).contains("1/2 viewed"));
+    keys(&mut a, "/other\n");
+    assert_eq!(a.selected(4), Some(1));
+    assert!(screen(&mut a, 80, 24).contains("[x]"));
+    keys(&mut a, "x");
+    assert!(a.viewed.is_empty());
+    keys(&mut a, "x");
+    let (kind, item) = a.source.clone().unwrap();
+    a.tx.send((
+        4,
+        a.seq[4],
+        Ok(Data::Diff(kind, item, std::mem::take(&mut a.changed))),
+    ))
+    .unwrap();
+    a.poll();
+    assert!(a.viewed.is_empty());
+}

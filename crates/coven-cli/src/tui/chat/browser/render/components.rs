@@ -1,7 +1,7 @@
 //! The same list/detail renderer serves local drafts and session evidence.
 //! Only the surrounding view can dispatch an action.
 use super::*;
-use crate::tui::chat::highlight::{highlight_line, tokenizer_for, Lang, TokenizerState};
+use crate::tui::chat::highlight::{highlight_line, tokenizer_for, TokenizerState};
 
 pub(in crate::tui::chat::browser) struct ComponentLayout {
     row: Row,
@@ -10,6 +10,7 @@ pub(in crate::tui::chat::browser) struct ComponentLayout {
     hunk: usize,
     lines: usize,
     paragraph: Paragraph<'static>,
+    patch: Option<codiff::Excerpt>,
     scroll: u16,
 }
 
@@ -53,33 +54,21 @@ fn table(text: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn body_lines(item: &Row, expanded: bool, width: usize, hunk: usize) -> Vec<Line<'static>> {
+fn body_lines(item: &Row, expanded: bool, width: usize) -> Vec<Line<'static>> {
     let detail = &item.detail;
     match item.kind {
         Kind::Table => table(detail, width),
         Kind::Group if !expanded => vec![Line::styled("Enter to expand", ink(DIM))],
         Kind::Link => vec![Line::styled("Enter to jump within this page", ink(DIM))],
-        Kind::Code | Kind::Diff => {
+        Kind::Diff => unreachable!("patches have a separate cell layout"),
+        Kind::Code => {
             let mut state = TokenizerState::default();
-            let lang = if item.kind == Kind::Diff {
-                Some(Lang::Diff)
-            } else {
-                tokenizer_for(item.label.rsplit('.').next().unwrap_or_default())
-            };
-            let mut at = 0;
+            let lang = tokenizer_for(item.label.rsplit('.').next().unwrap_or_default());
             detail
                 .lines()
-                .filter_map(|s| {
-                    if s.starts_with("@@") {
-                        at += 1;
-                    }
-                    if hunk != 0 && hunk != at {
-                        return None;
-                    }
-                    Some(match lang {
-                        Some(l) => Line::from(highlight_line(s, l, ink(TEXT), &mut state)),
-                        None => Line::styled(s.to_string(), ink(TEXT)),
-                    })
+                .map(|s| match lang {
+                    Some(l) => Line::from(highlight_line(s, l, ink(TEXT), &mut state)),
+                    None => Line::styled(s.to_string(), ink(TEXT)),
                 })
                 .collect()
         }
@@ -319,7 +308,7 @@ impl Browser {
         } else {
             0
         };
-        let suffix = if count > 0 {
+        let suffix = if count > 0 && (pane.width >= 48 || self.hunk > 0) {
             if self.hunk > 0 {
                 format!("   ·   hunk {} / {count}", self.hunk)
             } else if count == 1 {
@@ -366,23 +355,48 @@ impl Browser {
         // every hunk on every Up/Down key is expensive. Match actual content
         // too: an ID can survive a refresh or a revision. Keep large or
         // non-diff rows only as the current selection.
+        let split = live && codiff::split(body.width, self.patch_split);
         let history = &mut self.component_layout;
+        let opening_patch = live
+            && selected_row.kind == Kind::Diff
+            && history.front().is_none_or(|c| {
+                c.row != *selected_row
+                    || c.hunk != self.hunk
+                    || c.width != body.width
+                    || c.patch.as_ref().is_some_and(|p| p.split != split)
+            });
         let entry = if let Some(i) = history.iter().position(|c| {
             c.width == body.width
                 && c.hunk == self.hunk
+                && c.patch.as_ref().is_none_or(|p| p.split == split)
                 && c.expanded == expanded
                 && c.row == *selected_row
         }) {
             history.remove(i).unwrap()
         } else {
-            let lines = body_lines(selected_row, expanded, body.width as usize, self.hunk);
-            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let (patch, paragraph, lines) = if selected_row.kind == Kind::Diff {
+                let patch = codiff::excerpt(
+                    &selected_row.label,
+                    &selected_row.detail,
+                    self.hunk,
+                    body.width,
+                    split,
+                );
+                let lines = patch.len();
+                (Some(patch), Paragraph::default(), lines)
+            } else {
+                let lines = body_lines(selected_row, expanded, body.width as usize);
+                let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+                let lines = paragraph.line_count(body.width);
+                (None, paragraph, lines)
+            };
             ComponentLayout {
                 row: selected_row.clone(),
                 width: body.width,
                 hunk: self.hunk,
                 expanded,
-                lines: paragraph.line_count(body.width),
+                lines,
+                patch,
                 paragraph,
                 scroll: 0,
             }
@@ -396,8 +410,20 @@ impl Browser {
         history.truncate(9);
         history.push_front(entry);
         let cache = history.front_mut().unwrap();
-        let max = cache.lines.saturating_sub(body.height as usize) as u16;
+        let max = cache
+            .lines
+            .saturating_sub(body.height as usize)
+            .min(u16::MAX as usize) as u16;
+        if opening_patch && self.scroll == 0 && body.height < 12 {
+            if let Some(patch) = &cache.patch {
+                self.scroll = patch.initial_scroll(body.height);
+            }
+        }
         self.scroll = self.scroll.min(max);
+        if let Some(patch) = &cache.patch {
+            patch.draw(f, body, self.scroll, &mut self.patch_map);
+            return;
+        }
         if self.scroll != cache.scroll {
             cache.paragraph = std::mem::take(&mut cache.paragraph).scroll((self.scroll, 0));
             cache.scroll = self.scroll;

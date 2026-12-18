@@ -52,6 +52,14 @@ External content is untrusted. The reader uses query-free HTTPS on docs.rs, gpui
 
 Run `coven tui --browser` or press F2 in native chat. Esc returns to the previous view and preserves the draft. Use Tab or the numbers to switch tabs. Press the period key or click Menu to choose another page. Press ? for help. At 32 × 12 and above, narrow windows stack the list and detail. Enter expands a detail, arrows or the wheel scroll it, and Esc collapses it. The release sample is available separately on 9.
 
+### Read a diff
+
+In F2 GitHub, select a PR or commit and press `d`. Use `s` for split or unified, `p` and `n` for hunks, and `[` and `]` for files. Press `f` to find exact text in the current patch, or `/` to filter filenames. Click a file checkbox or press `x` to mark it viewed locally. A new comparison or a successful refresh clears these marks. Nothing is sent to GitHub.
+
+In F3 Review, open Changes and expand a patch with Enter. Press `v` to change the layout, `[` and `]` to step through hunks and `s` to compare the local source. The harness report and any associated receipt keep their original attribution.
+
+Both views adapt [Codiff’s terminal renderer](https://github.com/nkzw-tech/codiff) at `2d57f4c001d8`. At 96 available columns, before and after appear side by side. Below 56 columns, the viewer keeps one wrapped column. Underlining marks the words that changed in similar lines. Large or substantially rewritten lines retain the line marks alone.
+
 ### Inspect a session
 
 In chat, press F3 and choose a session to inspect its review. The overview focuses on your request, reply and any reported issues. Select Evidence for process receipts and session identifiers. A Claude or Antigravity result marked unverified links to its recorded output and cannot serve as an attributed reply. Chat also accepts `/browser review`. Return to Sessions and press Enter to inspect another daemon session. The list shows up to 100 sessions. Inspecting a session leaves chat and any unsent draft alone. Ctrl+C cancels a pending read first and otherwise stops the active chat session, even when inspecting a different session.

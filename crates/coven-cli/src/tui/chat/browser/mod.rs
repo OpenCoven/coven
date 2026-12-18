@@ -3,6 +3,7 @@
 mod activity;
 mod checklist;
 mod checkout;
+mod codiff;
 mod collections;
 pub(super) use collections::{CHATS, CONNECTIONS, FAMILIARS};
 mod edits;
@@ -17,6 +18,7 @@ mod runs;
 mod sample;
 mod selection;
 mod session;
+mod wrap;
 use coven_workspace::{
     page::{Kind, Page, Row},
     reader::{
@@ -189,6 +191,8 @@ pub(super) struct Browser {
     scroll: u16,
     palette: Option<usize>,
     detail_area: Option<Rect>,
+    patch_map: super::selection::TextMap,
+    patch_split: Option<bool>,
     component_layout: std::collections::VecDeque<render::ComponentLayout>,
     focus_detail: bool,
     hunk: usize,
@@ -206,6 +210,8 @@ impl Browser {
         if self.in_collections() {
             self.collections.take_copy_map(map);
             map.managed = true;
+        } else if self.patch_map.managed {
+            std::mem::swap(map, &mut self.patch_map);
         } else if self.reading_repo() {
             if let Some(reader) = &mut self.repo_reader {
                 std::mem::swap(map, &mut reader.copy_map);
@@ -977,6 +983,22 @@ impl Browser {
                 K::End => u16::MAX,
                 _ => 0,
             };
+            return;
+        }
+        if key == K::Char('v')
+            && self.tab() == Tab::Changes
+            && self.live_tab()
+            && self
+                .session_rows()
+                .get(self.state.pos.index)
+                .is_some_and(|row| row.kind == Kind::Diff)
+        {
+            if let Some(body) = self.detail_area {
+                if body.width >= codiff::MIN_SPLIT {
+                    let split = !codiff::split(body.width, self.patch_split);
+                    self.patch_split = (split != codiff::split(body.width, None)).then_some(split);
+                }
+            }
             return;
         }
         if self.hunk_key(key) {

@@ -255,13 +255,22 @@ fn sidebar(f: &mut Frame, r: Rect, a: &mut Reader) {
             row(f, r, y, format!("{mark}{:indent$} {icon} {label}", ""), s)
         } else if t == 4 {
             let v = &a.changed[idx];
+            let check = if a.viewed.contains(&idx) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            a.targets.push((
+                Rect::new(r.x + 2, r.y + y as u16, 3, 1),
+                Target::Viewed(idx),
+            ));
             row(
                 f,
                 r,
                 y,
                 format!(
-                    "{mark} {}",
-                    tail(&v.name, r.width.saturating_sub(3) as usize)
+                    "{mark} {check} {}",
+                    tail(&v.name, r.width.saturating_sub(7) as usize)
                 ),
                 s,
             );
@@ -605,7 +614,20 @@ pub fn draw(f: &mut Frame, a: &mut Reader) {
                 let path = a
                     .selected(4)
                     .map_or("Choose a comparison", |i| a.changed[i].name.as_str());
-                let prefix = format!(" {id}  /  ");
+                let check = if let Some(i) = a.selected(4).filter(|_| !show && width >= 26) {
+                    a.targets.push((
+                        Rect::new(heading.x + 1, heading.y, 3, 1),
+                        Target::Key(K::Char('x')),
+                    ));
+                    if a.viewed.contains(&i) {
+                        "[x] "
+                    } else {
+                        "[ ] "
+                    }
+                } else {
+                    ""
+                };
+                let prefix = format!(" {check}{id}  /  ");
                 Line::raw(format!(
                     "{prefix}{}",
                     tail(path, width.saturating_sub(prefix.width() + 1))
@@ -822,6 +844,7 @@ fn overlay(f: &mut Frame, r: Rect, a: &mut Reader) {
     f.render_widget(b, area);
     let label = match p.kind {
         't' => "Find file",
+        'f' => "Find in patch",
         'l' => "Filter",
         ':' => "Line",
         '@' => "Symbol",

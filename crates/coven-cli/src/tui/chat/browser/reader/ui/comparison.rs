@@ -48,6 +48,10 @@ pub(super) fn status(a: &Reader, width: usize, short: bool) -> String {
     if width >= 72 && a.patch.split && p.x > 0 {
         text += &format!("  ·  Col {}", p.x + 1);
     }
+    let progress = format!("  ·  {}/{} viewed", a.viewed.len(), a.changed.len());
+    if !a.viewed.is_empty() && text.width() + progress.width() < width {
+        text += &progress;
+    }
     text
 }
 
@@ -162,37 +166,27 @@ pub(super) fn draw(f: &mut Frame, r: Rect, a: &mut Reader) {
                 let (ink, ground, sign) = colors(if source.change { side } else { Side::Both });
                 let prefix = format!("{boundary}{n:>digits$} {sign} ");
                 let space = (area.width as usize).saturating_sub(prefix.width());
-                let value = if text.width() > p.x + space && space > 0 {
-                    cut(text, p.x, space - 1) + "›"
-                } else {
-                    cut(text, p.x, space)
-                };
-                let text_area = split(sub(area, offset as u16, 1), prefix.width() as u16).1;
-                let visible = if text.width() > p.x + space && space > 0 {
-                    value.strip_suffix('›').unwrap_or(&value)
-                } else {
-                    &value
-                };
-                a.copy_map.add(area.x, text_area, visible);
-                row(
-                    f,
-                    area,
-                    offset,
-                    Line::from(vec![
-                        Span::styled(
-                            prefix,
-                            style(if current {
-                                ring()
-                            } else if source.change {
-                                ink
-                            } else {
-                                faint()
-                            }),
-                        ),
-                        Span::raw(value),
-                    ]),
-                    style(ink).bg(ground),
-                );
+                let (crop, pad, more) = window(text, p.x, space);
+                let text_area = split(sub(area, offset as u16, 1), (prefix.width() + pad) as u16).1;
+                a.copy_map.add(area.x, text_area, &text[crop.clone()]);
+                let mut parts = vec![Span::styled(
+                    prefix,
+                    style(if current {
+                        ring()
+                    } else if source.change {
+                        ink
+                    } else {
+                        faint()
+                    }),
+                )];
+                if pad > 0 {
+                    parts.push(Span::raw(" ".repeat(pad)));
+                }
+                parts.extend(source.paint(side == Side::Plus, crop, &a.syntax, line.index));
+                if more {
+                    parts.push(Span::styled("›", style(faint())));
+                }
+                row(f, area, offset, Line::from(parts), style(ink).bg(ground));
             }
         } else {
             let cell = if line.side == Side::Plus {
@@ -226,17 +220,58 @@ pub(super) fn draw(f: &mut Frame, r: Rect, a: &mut Reader) {
             let value = &text[line.start..line.end];
             let text_area = split(sub(r, offset as u16, 1), prefix.width() as u16 + 2).1;
             a.copy_map.add(r.x, text_area, value);
-            row(
-                f,
-                r,
-                offset,
-                Line::from(vec![
-                    Span::styled(prefix, style(if current { ring() } else { faint() })),
-                    Span::styled(format!("{marker} "), style(ink).bold()),
-                    Span::raw(value),
-                ]),
-                style(ink).bg(ground),
-            );
+            let mut parts = vec![
+                Span::styled(prefix, style(if current { ring() } else { faint() })),
+                Span::styled(format!("{marker} "), style(ink).bold()),
+            ];
+            parts.extend(source.paint(
+                line.side != Side::Minus,
+                line.start..line.end,
+                &a.syntax,
+                line.index,
+            ));
+            row(f, r, offset, Line::from(parts), style(ink).bg(ground));
         }
+    }
+}
+
+// If a pan bisects a wide glyph, reserve its remaining cell without
+// putting a synthetic space or the overflow chevron in the clipboard.
+fn window(text: &str, x: usize, width: usize) -> (std::ops::Range<usize>, usize, bool) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut col = 0;
+    let mut start = None;
+    let mut pad = 0;
+    let mut last_fit = 0;
+    for (i, g) in text.grapheme_indices(true) {
+        if col >= x && start.is_none() {
+            start = Some(i);
+            pad = (col - x).min(width.saturating_sub(1));
+            last_fit = i;
+        }
+        col += g.width();
+        if let Some(begin) = start {
+            if col > x + width {
+                return (begin..last_fit, pad, width > 0);
+            }
+            if col < x + width {
+                last_fit = i + g.len();
+            }
+        }
+    }
+    (start.unwrap_or(text.len())..text.len(), pad, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window;
+
+    #[test]
+    fn panning_does_not_split_double_width_glyphs_or_copy_the_chevron() {
+        let text = "雨e\u{301}👩‍💻abcd";
+        let (crop, pad, more) = window(text, 1, 6);
+        assert_eq!((&text[crop], pad, more), ("e\u{301}👩‍💻a", 1, true));
+        let (crop, pad, more) = window(text, 3, 6);
+        assert_eq!((&text[crop], pad, more), ("👩‍💻abcd", 0, false));
     }
 }

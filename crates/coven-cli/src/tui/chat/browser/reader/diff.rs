@@ -1,11 +1,161 @@
+use super::super::codiff::{self, States, Words};
 use super::File;
+use crate::tui::chat::highlight::Lang;
+use ratatui::text::Span;
+use std::ops::Range;
+use std::sync::{mpsc, Arc, OnceLock};
+
 #[derive(Debug, Default)]
 pub struct Row {
     pub label: String,
     pub left: Option<(usize, String)>,
     pub right: Option<(usize, String)>,
     pub change: bool,
+    run_start: bool,
+    words: OnceLock<Box<Words>>,
 }
+
+// The low bit selects the added side. Only context's new coordinate is
+// offered, regardless of which presentation is active.
+pub(super) fn matches(
+    rows: &[Row],
+    query: &str,
+    offset: usize,
+    limit: usize,
+) -> Vec<(usize, String)> {
+    rows.iter()
+        .enumerate()
+        .flat_map(|(index, row)| {
+            [&row.left, &row.right]
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(side, cell)| {
+                    if !row.change && side == 0 {
+                        return None;
+                    }
+                    let (n, text) = cell.as_ref()?;
+                    let byte = text.find(query)?;
+                    let sign = if !row.change {
+                        " "
+                    } else if side == 0 {
+                        "−"
+                    } else {
+                        "+"
+                    };
+                    Some((index * 2 + side, n, sign, text, byte))
+                })
+        })
+        .skip(offset)
+        .take(limit)
+        .map(|(key, n, sign, text, byte)| {
+            let start = text[..byte]
+                .char_indices()
+                .rev()
+                .nth(12)
+                .map_or(0, |(i, _)| i);
+            let lead = if start == 0 { "" } else { "…" };
+            let snippet: String = text[start..].chars().take(140).collect();
+            (key, format!("{sign}{n:>5}  {lead}{snippet}"))
+        })
+        .collect()
+}
+
+impl Row {
+    pub fn paint(
+        &self,
+        plus: bool,
+        crop: Range<usize>,
+        syntax: &Syntax,
+        index: usize,
+    ) -> Vec<Span<'static>> {
+        let cell = if plus { &self.right } else { &self.left };
+        let Some((_, text)) = cell else {
+            return vec![];
+        };
+        let mut state = syntax.seeds.get(index).copied().unwrap_or_default()[usize::from(plus)];
+        let mut ranges = &[][..];
+        if let (true, Some((_, old)), Some((_, new))) = (self.change, &self.left, &self.right) {
+            let pair = self
+                .words
+                .get_or_init(|| Box::new(codiff::changed_words(old, new)));
+            ranges = if plus { &pair.1 } else { &pair.0 };
+        }
+        codiff::spans(text, crop, syntax.lang, &mut state, ranges, plus)
+    }
+}
+
+// Only lexer seeds scale with the file. Compute them away from the event
+// loop for large patches. Discard the receiver on file changes so a late
+// result can never recolor a different file.
+#[derive(Default)]
+pub(super) struct Syntax {
+    lang: Option<Lang>,
+    seeds: Vec<States>,
+    pending: Option<mpsc::Receiver<Vec<States>>>,
+}
+
+impl Syntax {
+    pub fn new(file: &File, rows: &Arc<[Row]>) -> Self {
+        let Some(lang) = codiff::language(&file.name) else {
+            return Self::default();
+        };
+        let mut syntax = Self {
+            lang: Some(lang),
+            ..Self::default()
+        };
+        if file.patch.len() <= 8192 && rows.len() <= 256 {
+            syntax.seeds = Self::scan(rows, lang, false);
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let rows = Arc::clone(rows);
+            if std::thread::Builder::new()
+                .name("diff-syntax".into())
+                .spawn(move || {
+                    let _ = tx.send(Self::scan(&rows, lang, true));
+                })
+                .is_ok()
+            {
+                syntax.pending = Some(rx);
+            }
+        }
+        syntax
+    }
+    fn scan(rows: &Arc<[Row]>, lang: Lang, background: bool) -> Vec<States> {
+        let mut seeds = Vec::with_capacity(rows.len());
+        let mut states = States::default();
+        for (i, row) in rows.iter().enumerate() {
+            if background && i % 32 == 0 && Arc::strong_count(rows) == 1 {
+                break;
+            }
+            if row.label.starts_with("@@") {
+                states = States::default();
+            }
+            seeds.push(states);
+            for (state, cell) in states.iter_mut().zip([&row.left, &row.right]) {
+                if let Some((_, text)) = cell {
+                    codiff::advance(text, lang, state);
+                }
+            }
+        }
+        seeds
+    }
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = &self.pending else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(seeds) => self.seeds = seeds,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pending = None;
+        true
+    }
+}
+
 pub fn parse(f: &File) -> Vec<Row> {
     let mut rows = vec![];
     let mut left = vec![];
@@ -15,8 +165,9 @@ pub fn parse(f: &File) -> Vec<Row> {
     fn flush(out: &mut Vec<Row>, l: &mut Vec<(usize, String)>, r: &mut Vec<(usize, String)>) {
         let n = l.len().max(r.len());
         let (mut x, mut y) = (l.drain(..), r.drain(..));
-        for _ in 0..n {
+        for index in 0..n {
             out.push(Row {
+                run_start: index == 0,
                 left: x.next(),
                 right: y.next(),
                 change: true,
@@ -24,8 +175,13 @@ pub fn parse(f: &File) -> Vec<Row> {
             })
         }
     }
+    let mut in_hunk = false;
     for line in f.patch.lines() {
+        if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            continue;
+        }
         if let Some(v) = line.strip_prefix("@@ ") {
+            in_hunk = true;
             flush(&mut rows, &mut left, &mut right);
             let mut nums = v
                 .split_whitespace()
@@ -38,6 +194,10 @@ pub fn parse(f: &File) -> Vec<Row> {
                 ..Default::default()
             })
         } else if let Some(s) = line.strip_prefix('-') {
+            // Codiff pairs a removal run only with the additions immediately following it.
+            if !right.is_empty() {
+                flush(&mut rows, &mut left, &mut right);
+            }
             left.push((a, s.into()));
             a = a.saturating_add(1);
             dels += 1
@@ -112,10 +272,38 @@ pub(super) struct Layout {
     anchor: Option<(usize, DisplayRow)>,
 }
 
-pub(super) const MIN_SPLIT: usize = 56;
-pub(super) const AUTO_SPLIT: usize = 96;
+pub(super) const MIN_SPLIT: usize = codiff::MIN_SPLIT as usize;
+pub(super) const AUTO_SPLIT: usize = codiff::AUTO_SPLIT as usize;
 
 impl Layout {
+    pub fn locate(&mut self, rows: &[Row], key: usize, q: &str) -> Option<(usize, usize)> {
+        use unicode_width::UnicodeWidthStr;
+        let i = key / 2;
+        let row = rows.get(i)?;
+        let (cell, side) = if key % 2 == 1 {
+            (&row.right, Side::Plus)
+        } else {
+            (&row.left, Side::Minus)
+        };
+        let text = &cell.as_ref()?.1;
+        let byte = text.find(q)?;
+        let y = self.lines.iter().position(|r| {
+            r.index == i
+                && (self.split
+                    || ((r.side == Side::Both || r.side == side)
+                        && r.start <= byte
+                        && (byte < r.end || r.start == r.end)))
+        })?;
+        self.anchor = None;
+        let col = text[..byte].width();
+        let x = if self.split && col + q.width() > (self.width / 2).saturating_sub(self.digits + 5)
+        {
+            col.saturating_sub(4).min(self.max_pan)
+        } else {
+            0
+        };
+        Some((y, x))
+    }
     pub fn compact(&self) -> bool {
         self.width < MIN_SPLIT
     }
@@ -196,7 +384,12 @@ impl Layout {
                 });
             } else if r.change {
                 // Unified patches show the entire removal block before additions.
-                let end = i + rows[i..].iter().take_while(|r| r.change).count();
+                let end = i
+                    + 1
+                    + rows[i + 1..]
+                        .iter()
+                        .take_while(|r| r.change && !r.run_start)
+                        .count();
                 for side in [Side::Minus, Side::Plus] {
                     for (offset, row) in rows[i..end].iter().enumerate() {
                         let c = if side == Side::Minus {

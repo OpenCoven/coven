@@ -215,6 +215,10 @@ pub(super) fn footer(f: &mut Frame, r: Rect, a: &mut Reader) {
             }
             button(&[(K::Char('/'), "/")], "Filter");
         }
+        if !a.rows.is_empty() {
+            button(&[(K::Char('f'), "f")], "Find");
+            button(&[(K::Char('x'), "x")], "Viewed");
+        }
     } else {
         if a.read {
             button(&[(K::Esc, "Esc")], "List");
@@ -282,6 +286,8 @@ const DIFF: Keys = &[
     ("[ ]", "Prev / next file"),
     ("/", "Filter files"),
     ("s", "Split / unified"),
+    ("f", "Find in patch · exact"),
+    ("x", "Toggle viewed locally"),
     ("h l", "Pan split view"),
 ];
 const MOVE: Keys = &[
