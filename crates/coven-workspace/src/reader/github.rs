@@ -1,5 +1,6 @@
-//! Public GitHub HTML only. Keep project navigation independent of the docs
+//! Public GitHub HTML and explicit public repository searches. Keep navigation independent of the docs
 //! allowlist, with no ambient credentials, redirects or executable content.
+pub mod review;
 use super::{clean, BlockKind, Item, Page, Reader, Result, Url, REFUSED};
 use scraper::{Html, Selector};
 use std::{collections::HashSet, str::FromStr};
@@ -7,11 +8,80 @@ use std::{collections::HashSet, str::FromStr};
 #[derive(Clone, Debug)]
 pub struct Project(Url, Option<usize>);
 
+/// Only the fixed search endpoint receives an explicitly submitted query.
+/// No project path, authorization, or repository contents are attached.
+pub fn search_repositories(query: &str) -> Result<Vec<String>> {
+    let query = query.trim();
+    if query.is_empty()
+        || query.len() > 120
+        || !query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+        || !query.bytes().any(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("Enter a repository name or Organization/Repo");
+    }
+    let mut url = Url::parse("https://api.github.com/search/repositories").map_err(|_| REFUSED)?;
+    url.query_pairs_mut()
+        .append_pair("q", &format!("{query} in:name is:public"))
+        .append_pair("per_page", "10");
+    bounded_download(|| {
+        let body = Page::fetch_text(&url, "application/json")
+            .map_err(|_| "Search unavailable · try Organization/Repo")?;
+        repository_names(&body)
+    })
+}
+
+fn repository_names(body: &str) -> Result<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct Results {
+        items: Vec<Repo>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Repo {
+        full_name: String,
+        private: bool,
+    }
+    let results: Results = serde_json::from_str(body).map_err(|_| "Unreadable GitHub results")?;
+    let mut names = Vec::new();
+    for item in results.items.into_iter().take(10) {
+        let name = item.full_name;
+        if !item.private
+            && name.matches('/').count() == 1
+            && name.parse::<Project>().is_ok()
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+// Esc drops the result. Keep the network limit across cancel/reopen cycles.
+fn bounded_download<T, E: From<&'static str>>(
+    download: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    ACTIVE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 4).then_some(n + 1)
+        })
+        .map_err(|_| "Previous downloads still finishing")?;
+    let result = download();
+    ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    result
+}
+
 const INVALID: &str = "Expected Organization/Repo or GitHub tree/blob URL";
 
 impl Project {
     pub fn url(&self) -> &str {
         self.0.as_str()
+    }
+    pub fn repository(&self) -> Option<&str> {
+        let slug = self.0.path().strip_prefix('/')?;
+        (slug.matches('/').count() == 1).then_some(slug)
     }
     pub fn line(&self) -> Option<usize> {
         self.1
@@ -285,6 +355,13 @@ pub struct Explorer {
 }
 
 impl Explorer {
+    pub fn show_picker(&mut self) {
+        // A closed document still has a current page. Drop that history so
+        // the picker cannot resurrect a repository after leaving the reader.
+        self.reader = Reader::default();
+        self.folder = None;
+        self.target = None;
+    }
     pub fn reader(&self) -> &Reader {
         &self.reader
     }
@@ -333,18 +410,7 @@ impl Explorer {
     }
     fn fetch(&mut self, url: Url) -> Result<()> {
         self.reader.load(url, |url| {
-            // Dropping a cancelled receiver discards the result. Bound the
-            // outstanding connections even across rapid cancel/reopen cycles.
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-            ACTIVE
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n < 4).then_some(n + 1)
-                })
-                .map_err(|_| "Previous downloads still finishing")?;
-            let result = Page::fetch_html(&url).and_then(|html| parse(&url, &html));
-            ACTIVE.fetch_sub(1, Ordering::Relaxed);
-            result
+            bounded_download(|| Page::fetch_html(&url).and_then(|html| parse(&url, &html)))
         })
     }
     pub fn reload(&mut self) -> Result<()> {
@@ -532,6 +598,21 @@ impl Explorer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_results_are_public_validated_slugs_only() {
+        let body = r#"{"items":[{"full_name":"org/tool","private":false},{"full_name":"org/tool","private":false},{"full_name":"private/repo","private":true},{"full_name":"owner/repo/tree/main","private":false},{"full_name":"https://github.com/user/repo","private":false},{"full_name":"other/ok","private":false}]}"#;
+        assert_eq!(repository_names(body).unwrap(), ["org/tool", "other/ok"]);
+        for bad in [
+            "..",
+            "owner/repo",
+            "x?token=1",
+            "foo\nbar",
+            "https://host.org",
+        ] {
+            assert!(search_repositories(bad).is_err());
+        }
+    }
 
     #[test]
     fn only_project_names_and_same_project_file_links() {

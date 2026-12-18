@@ -1,6 +1,7 @@
 //! Ratatui-based chat TUI. State lives in `app`, view in `render`, event loop
 //! in `events`. The entry point `run_chat` manages the raw-terminal lifecycle.
 
+mod ambient;
 mod app;
 mod browser;
 pub(crate) mod client;
@@ -8,6 +9,8 @@ mod events;
 mod highlight;
 mod persistence;
 mod render;
+mod scenes;
+mod selection;
 mod settings;
 mod workspace;
 
@@ -23,7 +26,10 @@ use std::io::{stdout, Stdout};
 
 use anyhow::Result;
 use crossterm::{
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -49,6 +55,7 @@ fn start_chat(
     app.browser.open = browser.is_some();
     if native {
         app.prefer_live_chat();
+        app.refresh_rail();
     }
     if let Some(Some(project)) = browser {
         app.browser.open_project(project);
@@ -58,8 +65,10 @@ fn start_chat(
     // we release the terminal. Covers every normal exit path — /exit,
     // double Ctrl+C, Ctrl+D, plus errors from the event loop — so a
     // closed chat doesn't leave a claude process running in the daemon.
+    let graphics = app.home.graphics.finish(stdout().lock());
     app.shutdown();
     terminal.restore()?;
+    graphics?;
     result
 }
 
@@ -76,6 +85,7 @@ impl TerminalSession {
             terminal_stdout,
             EnterAlternateScreen,
             EnableMouseCapture,
+            EnableFocusChange,
             EnableBracketedPaste
         ) {
             let _ = disable_raw_mode();
@@ -91,6 +101,7 @@ impl TerminalSession {
                     stdout,
                     LeaveAlternateScreen,
                     DisableMouseCapture,
+                    DisableFocusChange,
                     DisableBracketedPaste
                 );
                 return Err(error.into());
@@ -111,6 +122,7 @@ impl TerminalSession {
             self.terminal.backend_mut(),
             LeaveAlternateScreen,
             DisableMouseCapture,
+            DisableFocusChange,
             DisableBracketedPaste
         )?;
         self.terminal.show_cursor()?;

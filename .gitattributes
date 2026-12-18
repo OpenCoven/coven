@@ -12,3 +12,6 @@ conformance/automations/runner/conformance.mjs text eol=lf
 # Cave writes this manifest with LF line endings; the agy recipe test
 # compares it byte for byte.
 crates/coven-cli/tests/fixtures/agy/cave-registry-manifest.json text eol=lf
+
+# Preserve the Home sprite atlas and crown samples on every checkout.
+crates/coven-cli/src/tui/chat/render/home/crown.dots binary

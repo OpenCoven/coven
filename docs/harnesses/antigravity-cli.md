@@ -78,9 +78,11 @@ for authentication, prints a login URL on stderr, and exits with status 1.
 
 ## Native chat
 
-With the experimental recipe installed, start `coven tui --native` in your project. Press Tab and select Antigravity or enter `/agent agy`. A message starts a live session and subsequent messages use the same process. F3 opens session review. An editable follow-up from review requires the same active conversation. After stopping the process or exiting chat, start a new conversation.
+With the experimental recipe installed, start `coven tui --native` in your project. Press Tab and select Antigravity or enter `/agent agy`. A message starts a live session and subsequent messages use the same process. F3 opens Sessions. Select a session to review it. An editable follow-up from review requires the same active conversation. After stopping the process or exiting chat, start a new conversation.
 
 Native chat requests `launchPolicy` with `approval` set to `never` and `sandbox` set to `read-only` over local owner IPC. This applies the file-write and shell-command deny rules described below. A daemon that cannot apply this policy must reject the launch. Chat also disables slash-command expansion in `agy`. These choices apply to native chat only.
+
+For one edit, enter `/work <task>` in an idle Antigravity chat. Review the project and requested access. If Cast needs separate confirmation, `accept` advances to the access review. Type `work` to authorize the edit, or press Esc to cancel. This starts a fresh stream using `--mode accept-edits` with `command(*)` denied. The daemon closes input after the initial prompt and refuses further input to the edit stream. A subsequent chat message returns to the read-only conversation. The edit grant relies on the harness's file policy and does not provide an operating-system sandbox.
 
 ## Adapter contract
 

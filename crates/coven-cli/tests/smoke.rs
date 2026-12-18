@@ -3182,6 +3182,73 @@ fn installed_fake_agy() -> anyhow::Result<AgyFixture> {
     })
 }
 
+/// Run the real adapter, IPC, process supervisor and event writer. The fake
+/// executable waits for EOF before acknowledging the one approved input.
+#[test]
+fn agy_daemon_edit_stream_closes_stdin_and_rejects_follow_ups() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let home = &fixture.coven_home;
+    fs::write(
+        fixture.repo.parent().unwrap().join("bin/agy"),
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo 'agy 1.5.32'; exit 0; fi
+printf '%s\n' "$@" > options
+IFS= read -r first
+printf '%s' "$first" > prompt
+if IFS= read -r extra; then exit 31; fi
+echo '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"edit-ready"}}'
+while [ ! -f finish ]; do sleep 0.1; done
+echo '{"event":"result","result":{"status":"SUCCESS","response":"edit-ready"}}'
+"#,
+    )?;
+    let coven = coven_bin();
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: fixture.path.clone(),
+    };
+    assert_success(
+        "daemon start",
+        &run_coven(&coven, home, &fixture.path, &["daemon", "start"])?,
+    );
+    wait_for_daemon_health(home)?;
+    let body = json!({"projectRoot":fixture.repo,"harness":"agy","launchMode":"stream","streamText":true,"prompt":"edit notes\nsecond line","launchPolicy":{"sandbox":"accept-edits","approval":"one-turn"}});
+    for (field, value) in [
+        ("conversationId", json!("old")),
+        ("streamText", json!(false)),
+        ("prompt", json!(" ")),
+    ] {
+        let mut bad = body.clone();
+        bad[field] = value;
+        let (status, reply) = unix_http_request(home, "POST", "/sessions", Some(&bad.to_string()))?;
+        assert_eq!(status, 400, "{field}: {reply}");
+    }
+    let (status, reply) = unix_http_request(home, "POST", "/sessions", Some(&body.to_string()))?;
+    assert_eq!(status, 201, "{reply}");
+    let session = serde_json::from_str::<Value>(&reply)?;
+    let id = session["id"].as_str().unwrap();
+    wait_for_event_text(home, id, "edit-ready")?;
+    let options = fs::read_to_string(fixture.repo.join("options"))?;
+    assert!(options.contains("--mode\naccept-edits\n"));
+    assert!(options.contains(r#"--settings={"permissions":{"deny":["command(*)"]}}"#));
+    assert!(options.contains("--disable-slash-commands"));
+    assert!(!options.contains("edit notes"));
+    let prompt: Value = serde_json::from_str(&fs::read_to_string(fixture.repo.join("prompt"))?)?;
+    assert_eq!(prompt["message"]["content"], body["prompt"]);
+    let (status, reply) = unix_http_request(
+        home,
+        "POST",
+        &format!("/sessions/{id}/input"),
+        Some(r#"{"data":"unapproved"}"#),
+    )?;
+    assert_eq!(status, 409, "{reply}");
+    assert!(reply.contains("edit_turn_closed"), "{reply}");
+    fs::write(fixture.repo.join("finish"), "")?;
+    wait_for_event_text(home, id, "exit")?;
+    Ok(())
+}
+
 /// `coven run agy --stream-json` reads agy's own event stream and prints
 /// the frames Coven's stream consumers read: the tool call, its result, the
 /// response, and a result carrying agy's conversation id and token usage.

@@ -1,17 +1,24 @@
-//! Native pages live inside the existing chat event loop. Only explicit
-//! generation can use a local model. The only repository input is an explicitly
-//! reviewed excerpt. Document text is never interpreted as a command.
+//! Native pages live inside the chat event loop. Saved documents and imported
+//! replies are data, never instructions or prompts for a local model.
+mod activity;
 mod checklist;
 mod checkout;
+mod codiff;
+mod collections;
+pub(super) use collections::{CHATS, CONNECTIONS, FAMILIARS};
 mod edits;
 mod github;
 mod library;
 mod pages;
+mod reader;
+pub(super) use reader::copy_text;
+pub(super) use reader::{Display as MediaDisplay, Protocol as GraphicsProtocol};
 mod render;
 mod runs;
 mod sample;
 mod selection;
 mod session;
+mod wrap;
 use coven_workspace::{
     page::{Kind, Page, Row},
     reader::{
@@ -22,6 +29,7 @@ use coven_workspace::{
 use crossterm::event::{Event, KeyCode as K, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::layout::Rect;
 use sample::CHECKS;
+pub(super) use session::{same_session, text as safe_text, ReadSlot};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,8 +134,6 @@ enum Mode {
     Filter,
     Line,
     Find,
-    Generate,
-    Edit,
 }
 impl Mode {
     fn label(self) -> &'static str {
@@ -142,8 +148,6 @@ impl Mode {
             Self::Filter => "Files",
             Self::Line => "Line",
             Self::Find => "Find",
-            Self::Generate => "Local AI",
-            Self::Edit => "Edit · local AI",
         }
     }
 }
@@ -156,9 +160,9 @@ enum Hit {
     Page(usize),
     Saved(usize),
 }
-type Reply = Result<Page, &'static str>;
 #[derive(Default)]
 pub(super) struct Browser {
+    pub(super) ambient: super::ambient::Ambient,
     pub(super) open: bool,
     pub(super) refresh: bool,
     pub(super) import: bool,
@@ -166,7 +170,6 @@ pub(super) struct Browser {
     back: Vec<Location>,
     forward: Vec<Location>,
     shelf: pages::Shelf,
-    editing: bool,
     undo: Vec<State>,
     marks: Vec<Location>,
     mode: Option<Mode>,
@@ -175,19 +178,21 @@ pub(super) struct Browser {
     pub(super) draft: Option<(crate::store::SessionRecord, String)>,
     reader: Reader,
     github: Explorer,
+    repo_reader: Option<Box<reader::Reader>>,
     project_view: github::View,
     suggestion: usize,
     panel: session::Panel,
+    activity: Option<activity::Activity>,
     checkout: checkout::View,
-    sessions: Vec<Row>,
-    job: Option<Receiver<Reply>>,
-    anchor: Option<usize>,
+    collections: collections::Collections,
+    pub(super) read_chat: Option<(crate::store::SessionRecord, usize)>,
     review: Option<selection::Source>,
-    pending_source: Option<selection::Source>,
     hits: Vec<(Rect, Hit)>,
     scroll: u16,
     palette: Option<usize>,
     detail_area: Option<Rect>,
+    patch_map: super::selection::TextMap,
+    patch_split: Option<bool>,
     component_layout: std::collections::VecDeque<render::ComponentLayout>,
     focus_detail: bool,
     hunk: usize,
@@ -201,6 +206,19 @@ fn remember<T>(stack: &mut Vec<T>, entry: T) {
     stack.push(entry)
 }
 impl Browser {
+    pub(super) fn take_copy_map(&mut self, map: &mut super::selection::TextMap) {
+        if self.in_collections() {
+            self.collections.take_copy_map(map);
+            map.managed = true;
+        } else if self.patch_map.managed {
+            std::mem::swap(map, &mut self.patch_map);
+        } else if self.reading_repo() {
+            if let Some(reader) = &mut self.repo_reader {
+                std::mem::swap(map, &mut reader.copy_map);
+                map.managed = true;
+            }
+        }
+    }
     pub(super) fn browse_projects(&mut self) {
         self.open = true;
         self.notice.clear();
@@ -229,7 +247,6 @@ impl Browser {
                 .as_ref()
                 .map_or(0, |d| d.page.rows.len()))
                 .collect(),
-            Tab::Sessions => (0..self.sessions.len()).collect(),
             Tab::Overview | Tab::Changes => CHECKS
                 .iter()
                 .enumerate()
@@ -284,6 +301,9 @@ impl Browser {
             ))
         {
             pos.index = 0;
+        }
+        if tab == Tab::Sessions && pos.tab != Tab::Sessions {
+            self.collections.switch(0);
         }
         pos.tab = tab;
         pos.page = None;
@@ -356,41 +376,61 @@ impl Browser {
             self.state.pos.index = ids[i.saturating_add_signed(d).min(ids.len() - 1)];
         }
     }
-    pub(super) fn load_sessions(&mut self, list: Option<Vec<crate::store::SessionRecord>>) {
-        self.sessions.clear();
-        let Some(list) = list else {
-            self.notice = "Daemon unavailable · R to retry".into();
+    fn in_collections(&self) -> bool {
+        self.tab() == Tab::Sessions
+            && self.mode.is_none()
+            && self.palette.is_none()
+            && self.review.is_none()
+            && self.checkout.source.is_none()
+    }
+
+    pub(super) fn open_collections(&mut self, tab: usize) {
+        // Keep pending prompts and source inspection intact.
+        if self.mode.is_some()
+            || self.review.is_some()
+            || self.checkout.source.is_some()
+            || self.checkout.pending.is_some()
+        {
             return;
-        };
-        let short = |s: &str| {
-            s.chars()
-                .filter(|c| {
-                    !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                })
-                .take(96)
-                .collect::<String>()
-        };
-        self.sessions = list
-            .into_iter()
-            .take(100)
-            .map(|s| Row {
-                id: s.id.clone(),
-                label: format!("{} · {}", short(&s.status), short(&s.title)),
-                detail: format!(
-                    "{}\n{}\n{}",
-                    format_args!(
-                        "{} · {}\n{}",
-                        short(&s.harness),
-                        short(s.familiar_id.as_deref().unwrap_or("Unbound")),
-                        short(&s.title)
-                    ),
-                    short(&s.id),
-                    short(&s.updated_at)
-                ),
-                kind: Kind::Note,
+        }
+        self.palette = None;
+        self.pause_media();
+        self.open = true;
+        self.go(Tab::Sessions);
+        self.collections.switch(tab);
+        self.refresh_sessions();
+    }
+
+    fn collection_key(&mut self, key: K) {
+        self.collections.key(key);
+        let close = std::mem::take(&mut self.collections.close);
+        let projects = std::mem::take(&mut self.collections.projects);
+        if close || projects {
+            self.panel.cancel();
+            self.refresh = false;
+            self.save_positions();
+            self.open = !close;
+            self.go(Tab::GitHub);
+        } else if std::mem::take(&mut self.collections.refresh) {
+            self.refresh = true;
+        } else if let Some(chat) = self.collections.chat.take() {
+            self.read_chat = Some(chat);
+        } else if let Some(id) = self.collections.review.take() {
+            self.open_session(Some(&id), None);
+        }
+    }
+
+    fn load_sessions(&mut self, list: Option<collections::Snapshot>) {
+        self.notice = list
+            .as_ref()
+            .and_then(|s| s.errors[0])
+            .unwrap_or(if list.is_none() {
+                "Records unavailable"
+            } else {
+                ""
             })
-            .collect();
-        self.clamp();
+            .into();
+        self.collections.install(list);
     }
     pub(super) fn import_reply(&mut self, reply: Option<&str>) {
         self.import = false;
@@ -410,12 +450,42 @@ impl Browser {
     pub(super) fn busy(&self) -> bool {
         self.checkout.pending.is_some()
             || self.panel.busy()
+            || self.project_view.search.is_some()
             || self.github.reader().busy()
             || self.reader.busy()
-            || self.job.is_some()
+    }
+    // Async reader downloads need ticks, but must not block chat, session
+    // review or the workspace menu while the user is on another page.
+    pub(super) fn needs_poll(&self) -> bool {
+        self.busy()
+            || self
+                .repo_reader
+                .as_ref()
+                .is_some_and(|r| r.busy() || (self.open && self.reading_repo() && r.playing()))
+    }
+    pub(super) fn paint_media(
+        &mut self,
+        display: &mut MediaDisplay,
+        out: &mut impl std::io::Write,
+        resized: bool,
+    ) -> std::io::Result<()> {
+        let packet = if self.open && self.reading_repo() {
+            self.repo_reader.as_mut().and_then(|r| r.packet.take())
+        } else {
+            None
+        };
+        display.paint(out, packet, resized)
+    }
+    pub(super) fn pause_media(&mut self) {
+        if let Some(reader) = self.repo_reader.as_mut() {
+            reader.pause();
+        }
     }
     pub(super) fn poll(&mut self) -> bool {
-        if self.poll_checkout() || self.poll_panel() {
+        if self.repo_reader.as_mut().is_some_and(|r| r.poll()) {
+            return true;
+        }
+        if self.poll_search() || self.poll_checkout() || self.poll_panel() {
             return true;
         }
         if let Some(result) = self.github.poll() {
@@ -427,31 +497,17 @@ impl Browser {
             self.notice = result.err().unwrap_or_default().into();
             return true;
         }
-        let Some(rx) = &self.job else { return false };
-        let answer = match rx.try_recv() {
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("Model unavailable"),
-            Ok(v) => v,
-        };
-        self.job = None;
-        let source = self.pending_source.take();
-        let edit = std::mem::take(&mut self.editing);
-        match answer {
-            Ok(page) => {
-                self.accept(
-                    Document {
-                        source,
-                        ..Document::new(page)
-                    },
-                    edit,
-                    "Generated locally · E revise · U undo",
-                );
-            }
-            Err(e) => self.notice = e.into(),
-        }
-        true
+        false
     }
     pub(super) fn cancel(&mut self) -> bool {
+        if self.reading_repo() {
+            self.close_reader();
+            return true;
+        }
+        if self.in_collections() {
+            self.collection_key(K::Esc);
+            return true;
+        }
         if self.checkout.source.take().is_some() || self.checkout.pending.take().is_some() {
             self.notice.clear();
             return true;
@@ -460,13 +516,11 @@ impl Browser {
             || self.review.take().is_some()
             || self.mode.take().is_some()
             || self.panel.cancel()
+            || self.project_view.search.take().is_some()
             || self.github.cancel()
             || self.reader.cancel()
-            || self.job.take().is_some()
         {
             self.input.clear();
-            self.editing = false;
-            self.pending_source = None;
             self.project_view.restore = None;
             self.scroll = 0;
             self.notice = "Cancelled".into();
@@ -476,10 +530,6 @@ impl Browser {
         }
     }
     fn start(&mut self, mode: Mode) {
-        if !cfg!(feature = "local-layout") && matches!(mode, Mode::Generate | Mode::Edit) {
-            self.notice = "Local AI needs local-layout · I imports a chat list".into();
-            return;
-        }
         self.mode = Some(mode);
         self.input.clear();
         self.notice = match mode {
@@ -487,10 +537,8 @@ impl Browser {
             Mode::Forget => "Remove this page and saved copy · type forget · Esc cancel",
             Mode::Decision => "Read an independent Ward proposal for this familiar",
             Mode::Ask => "Try: show blockers, compare platforms, make a checklist",
-            Mode::Generate => "Local model · e.g. Build a 4-step packing checklist",
-            Mode::Edit => "Enter sends this page and your instruction to the local model",
             Mode::Address => "Organization/Repo, coven://overview or approved HTTPS docs",
-            Mode::Project => "Organization/Repo or public GitHub URL · Enter opens",
+            Mode::Project => "Name, owner/repo or GitHub URL",
             Mode::Branch => "Enter a branch name · blank returns to the default branch",
             Mode::Filter => "Filter filenames · Enter keeps matches · Esc cancels",
             Mode::Line => "Go to source line",
@@ -502,7 +550,7 @@ impl Browser {
         match mode {
             Mode::Rename => self.rename_page(line),
             Mode::Forget => self.forget_page(line),
-            Mode::Project => self.project_input(line),
+            Mode::Project => self.search_or_open(line),
             Mode::Filter => self.filter_files(line),
             Mode::Line => {
                 self.notice = self
@@ -542,27 +590,6 @@ impl Browser {
             Mode::Find => self.notice = self.reader.find(line).err().unwrap_or("Match").into(),
             Mode::Decision => self.choose_decision(line),
             Mode::Ask => self.command(line),
-            Mode::Generate | Mode::Edit => {
-                #[cfg(feature = "local-layout")]
-                {
-                    let previous = if mode == Mode::Edit {
-                        self.state.generated.as_ref().map(|d| &d.page)
-                    } else {
-                        None
-                    };
-                    match coven_workspace::page::generate(line, previous) {
-                        Ok(rx) => {
-                            self.editing = mode == Mode::Edit;
-                            self.job = Some(rx);
-                        }
-                        Err(e) => self.notice = e.into(),
-                    }
-                }
-                #[cfg(not(feature = "local-layout"))]
-                {
-                    self.notice = "Local AI needs a build with local-layout".into();
-                }
-            }
         }
     }
     fn open_url(&mut self, url: &str) {
@@ -619,7 +646,7 @@ impl Browser {
                 && filter.is_none()
                 && !has(&["all", "reset", "release"])
             {
-                self.notice = "Unknown filter · G generates a new page".into();
+                self.notice = "Unknown filter".into();
                 return;
             }
             self.checkpoint();
@@ -652,7 +679,7 @@ impl Browser {
             return;
         }
         if self.tab() == Tab::Page && self.state.generated.is_none() {
-            self.start(Mode::Generate);
+            self.page_key(K::Char('l'));
             return;
         }
         if self.ids().is_empty() {
@@ -702,10 +729,6 @@ impl Browser {
                 }
                 self.go(Tab::Activity)
             }
-            Tab::Sessions => {
-                let id = self.sessions[i].id.clone();
-                self.open_session(Some(&id), None);
-            }
             _ => self.go(Tab::Evidence),
         }
     }
@@ -720,15 +743,43 @@ impl Browser {
         );
     }
     pub(super) fn event(&mut self, event: Event) {
+        if self.reading_repo() {
+            self.reader_event(event);
+            return;
+        }
         self.capture_cursor();
         // While replay is paging, a manual navigation takes priority over
         // a pending checklist jump. A resize should not cancel it.
         if !self.busy() && matches!(event, Event::Key(_) | Event::Mouse(_)) {
             self.panel.jump = None;
         }
+        if self.in_collections() {
+            match event {
+                Event::Key(k) if k.kind == KeyEventKind::Press => self.collection_key(k.code),
+                Event::Paste(text) => self.collections.paste(&text),
+                Event::Mouse(mouse) => {
+                    if let Some(k) = self.collections.mouse(mouse) {
+                        self.collection_key(k)
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let key = match event {
             Event::Key(k) if k.kind == KeyEventKind::Press => k.code,
             Event::Paste(text) if self.mode.is_some() => {
+                self.edit_input(&text);
+                return;
+            }
+            Event::Paste(text)
+                if self.tab() == Tab::GitHub
+                    && self.github.url().is_none()
+                    && self.palette.is_none()
+                    && self.project_view.library_index.is_none()
+                    && !self.busy() =>
+            {
+                self.start(Mode::Project);
                 self.edit_input(&text);
                 return;
             }
@@ -820,6 +871,10 @@ impl Browser {
         self.key(key);
     }
     fn key(&mut self, key: K) {
+        if self.in_collections() {
+            self.collection_key(key);
+            return;
+        }
         // Caps Lock or Shift should not change the shortcut layer.
         let key = match key {
             K::Char(c) if self.mode.is_none() => K::Char(c.to_ascii_lowercase()),
@@ -835,6 +890,11 @@ impl Browser {
             } else {
                 view.key(key);
             }
+            return;
+        }
+        if key == K::F(2) && self.tab() == Tab::GitHub && self.busy() {
+            self.save_positions();
+            self.open = false;
             return;
         }
         if key == K::Esc && self.cancel() {
@@ -925,6 +985,22 @@ impl Browser {
             };
             return;
         }
+        if key == K::Char('v')
+            && self.tab() == Tab::Changes
+            && self.live_tab()
+            && self
+                .session_rows()
+                .get(self.state.pos.index)
+                .is_some_and(|row| row.kind == Kind::Diff)
+        {
+            if let Some(body) = self.detail_area {
+                if body.width >= codiff::MIN_SPLIT {
+                    let split = !codiff::split(body.width, self.patch_split);
+                    self.patch_split = (split != codiff::split(body.width, None)).then_some(split);
+                }
+            }
+            return;
+        }
         if self.hunk_key(key) {
             return;
         }
@@ -950,6 +1026,26 @@ impl Browser {
         ) {
             self.scroll = 0;
             self.hunk = 0;
+        }
+        if key == K::Esc
+            && self.live_tab()
+            && self.back.last().is_some_and(|p| p.tab == Tab::Sessions)
+        {
+            self.history(false);
+            return;
+        }
+        if self.live_tab() {
+            match key {
+                K::F(4) => return self.collections.key(key),
+                K::F(8) if !self.session_rows().is_empty() => {
+                    self.focus_detail = !self.focus_detail;
+                    self.scroll = 0;
+                    return;
+                }
+                K::Tab if self.tab() == Tab::Evidence => return self.go(Tab::Overview),
+                K::BackTab if self.tab() == Tab::Overview => return self.go(Tab::Evidence),
+                _ => {}
+            }
         }
         if self.live_tab() && self.live_key(key) {
             return;
@@ -982,12 +1078,7 @@ impl Browser {
             {
                 self.notice = "Revise in chat, then press I to import again".into()
             }
-            K::Char('g' | '+') => self.start(Mode::Generate),
-            K::Char('e') if self.tab() == Tab::Page && self.state.generated.is_some() => {
-                self.start(Mode::Edit)
-            }
             K::Char('u') => self.undo(),
-            K::Char('r') if self.tab() == Tab::Sessions => self.refresh = true,
             K::Char('d') if self.tab() == Tab::Docs => {
                 self.open_url("https://docs.opencoven.ai/docs")
             }

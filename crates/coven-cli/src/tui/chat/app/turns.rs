@@ -19,7 +19,7 @@ impl App {
     pub(super) fn request_work(&mut self, prompt: &str) {
         if prompt.is_empty() {
             self.push_system_message(
-                "Use /work <task> for one Codex workspace-write turn. Confirmation required.",
+                "Use /work <task> for one edit turn with Antigravity or Codex. Confirmation required.",
             );
             return;
         }
@@ -40,11 +40,16 @@ impl App {
             );
             return;
         };
+        let harness = if self.active_agent_harness() == "agy" {
+            CastHarness::Antigravity
+        } else {
+            CastHarness::Codex
+        };
         let intent = CastIntent::HarnessSpell {
-            harness: CastHarness::Codex,
+            harness,
             prompt: prompt.into(),
         };
-        let plan = match build_plan(intent, || Some(CastHarness::Codex)) {
+        let plan = match build_plan(intent, || Some(harness)) {
             Ok(p) => p,
             Err(e) => {
                 self.push_system_message(&e.to_string());
@@ -59,7 +64,7 @@ impl App {
         self.work = Some(Work {
             plan,
             root,
-            conversation: self.harness_conversation_ids.get("codex").cloned(),
+            conversation: self.harness_conversation_ids.get(harness.id()).cloned(),
         });
         self.work_notice();
     }
@@ -70,6 +75,14 @@ impl App {
         };
         if let SafetyDecision::Confirm { reason, suggestion } = &work.plan.decision {
             self.push_system_message(&format!("Cast confirmation required. {reason}. {suggestion} Type accept to review write access or reject to cancel."));
+        } else if matches!(
+            work.plan.intent,
+            CastIntent::HarnessSpell {
+                harness: CastHarness::Antigravity,
+                ..
+            }
+        ) {
+            self.push_system_message(&format!("Antigravity · one edit turn in {}. Separate thread. File edits allowed without further prompts. Shell commands denied. Type work to allow this turn or Esc to cancel.",work.root.display()));
         } else {
             let dest = if work.conversation.is_some() {
                 "resume"
@@ -103,22 +116,20 @@ impl App {
             self.work_notice();
             return;
         }
+        let CastIntent::HarnessSpell { harness, prompt } = work.plan.intent else {
+            return;
+        };
         if !self.can_pick_agent()
-            || self.harness_conversation_ids.get("codex") != work.conversation.as_ref()
+            || (harness == CastHarness::Antigravity && self.active_agent_harness() != "agy")
+            || self.harness_conversation_ids.get(harness.id()) != work.conversation.as_ref()
             || std::env::current_dir().ok().as_ref() != Some(&work.root)
         {
             self.push_system_message("Work cancelled because the project or conversation changed.");
             return;
         }
         self.auto_retry_consumed = true;
-        if let CastIntent::HarnessSpell {
-            harness: CastHarness::Codex,
-            prompt,
-        } = work.plan.intent
-        {
-            if let Some(launch) = self.run_turn("codex", &prompt, Some(&work.root)) {
-                self.browser.approved_work(launch);
-            }
+        if let Some(launch) = self.run_turn(harness.id(), &prompt, Some(&work.root)) {
+            self.browser.approved_work(launch);
         }
     }
 
@@ -202,7 +213,7 @@ impl App {
                 .message("Wait for chat to finish · F drafts a follow-up");
         } else if !self.current_origin(&session) {
             self.browser
-                .message("No matching idle chat here · F3 current · Esc back");
+                .message("No matching idle chat here · F3 Sessions · Esc back");
         } else {
             self.browser.open = false;
             if self.workspace.open {
