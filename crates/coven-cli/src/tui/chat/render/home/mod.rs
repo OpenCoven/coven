@@ -308,8 +308,8 @@ fn surface(buf: &mut Buffer, r: Rect, start: Color, end: Color, edge: Color) {
             let bg = mix(start, end, (horizontal + vertical) as u16);
             let cap = y == r.top() || y + 1 == r.bottom();
             let coverage = match (side, cap) {
-                (true, true) => 12,
-                (true, false) | (false, true) => 55,
+                (true, true) => 7,
+                (true, false) | (false, true) => 24,
                 _ => 100,
             };
             buf[(x, y)].set_bg(mix(matte, bg, coverage));
@@ -455,8 +455,12 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         && app.partial_reply.is_empty();
     if welcome {
         let buf = f.buffer_mut();
-        let count = if body.height >= 17 { 3 } else { 2 };
-        let gap = u16::from(body.height >= 15) + u16::from(body.height >= 25);
+        // The native rim reserves two more rows than the browser's
+        // sub-cell border. Give the welcome art one of those rows back.
+        let count = 2;
+        let gap = u16::from(body.height >= 15)
+            + u16::from(body.height >= 25)
+            + u16::from(body.height >= 28);
         let art_height = body.height.saturating_sub(gap + count);
         let art_width = w.saturating_sub(2).min(114) * 44 / 114;
         let cap = art_height.min(art_width).min(44);
@@ -492,7 +496,12 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         if body.height >= count {
             center(
                 buf,
-                Rect::new(x, body.bottom() - count - offset, w, 1),
+                Rect::new(
+                    x,
+                    body.bottom() - count - offset + u16::from(offset > 0),
+                    w,
+                    1,
+                ),
                 "What are we working on?",
                 INK,
             )
