@@ -324,7 +324,9 @@ impl Workers {
                     }
                     // A reconnect can commit between selection and this scan.
                     // Use one observation for both checks so a newer channel
-                    // survives until the next pass can select it.
+                    // survives until the next pass can select it. CONSUMED
+                    // is the only live committed state in the winner filter.
+                    // The manager ticks periodically even without a close.
                     let progress = entry.consumption.load(Ordering::Acquire);
                     let newer_channel = progress == CONSUMED
                         && key.generation == winner.generation
@@ -842,6 +844,55 @@ mod tests {
             rooms.pass();
             assert!(cancelled(&old_control));
             assert!(!cancelled(&next_control));
+        });
+    }
+
+    #[test]
+    fn newer_commit_supersedes_a_still_open_winner_on_the_next_pass() {
+        with_rooms(|rooms| {
+            let (old, old_control) = rooms.room(0);
+            let (next, next_control) = rooms.room(1);
+            old.store(CONSUMED, Ordering::Release);
+            next.store(PROOF_VERIFIED, Ordering::Release);
+            rooms.workers.after_selection = Some(Box::new(move || {
+                next.store(CONSUMED, Ordering::Release);
+            }));
+            rooms.pass();
+            assert!(!cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+            rooms.pass();
+            assert!(cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+        });
+    }
+
+    #[test]
+    fn higher_committed_counter_cannot_override_generation_policy() {
+        with_rooms(|rooms| {
+            let (current, current_control) = rooms.room(0);
+            let (other, other_control) = rooms.room(1);
+            let key = Key {
+                id: rooms.id,
+                generation: 0,
+                counter: 1,
+                endpoint: 0,
+            };
+            let workers = &mut rooms.workers.workers;
+            let entry = workers.remove(&key).unwrap();
+            assert!(workers
+                .insert(
+                    Key {
+                        generation: 1,
+                        ..key
+                    },
+                    entry
+                )
+                .is_none());
+            current.store(CONSUMED, Ordering::Release);
+            other.store(CONSUMED, Ordering::Release);
+            rooms.pass();
+            assert!(!cancelled(&current_control));
+            assert!(cancelled(&other_control));
         });
     }
 
