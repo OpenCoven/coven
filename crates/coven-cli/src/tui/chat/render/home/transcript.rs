@@ -33,8 +33,12 @@ struct Card {
 }
 
 impl Card {
-    fn sent(text: &str, width: u16) -> Self {
-        let limit = usize::from(width.saturating_sub(11).clamp(1, 72));
+    fn sent(text: &str, width: u16, focus: bool) -> Self {
+        let limit = if focus {
+            usize::from(width.saturating_sub(9).max(1))
+        } else {
+            usize::from(width.saturating_sub(11).clamp(1, 72))
+        };
         let mut lines = Vec::new();
         let mut copy = Vec::new();
         for line in text.split('\n') {
@@ -51,7 +55,11 @@ impl Card {
             kind: Kind::Sent,
             copy,
             lines,
-            width: (longest + 9).min(usize::from(width)) as u16,
+            width: if focus {
+                width
+            } else {
+                (longest + 9).min(usize::from(width)) as u16
+            },
         }
     }
 
@@ -326,7 +334,7 @@ impl Stream {
 // and after a resize. Older pages are materialized only on scrollback.
 #[derive(Default)]
 pub(in crate::tui::chat) struct Transcript {
-    shape: (u16, bool, bool),
+    shape: (u16, bool, bool, bool),
     first: usize,
     processed: usize,
     stream: Stream,
@@ -360,7 +368,7 @@ fn message(app: &App, i: usize, width: u16) -> Option<Card> {
         return None;
     }
     Some(match m.role {
-        MessageRole::User => Card::sent(&m.content, width),
+        MessageRole::User => Card::sent(&m.content, width, app.focus_chat),
         MessageRole::Agent => {
             let body = if !app.show_diagnostics && m.sender.eq_ignore_ascii_case("codex") {
                 compact_codex_startup(&m.content)
@@ -379,7 +387,12 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     if area.width < 16 || area.height == 0 {
         return;
     }
-    let shape = (area.width, area.height >= 15, app.show_diagnostics);
+    let shape = (
+        area.width,
+        area.height >= 15,
+        app.show_diagnostics,
+        app.focus_chat,
+    );
     let visible = usize::from(area.height);
     let mut layout = std::mem::take(&mut app.transcript);
     let count = app.messages.len();
@@ -474,10 +487,18 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
 mod tests {
     use super::*;
     #[test]
+    fn focus_wraps_long_prompts_only_at_the_pane_edge() {
+        let text = "a".repeat(190);
+        let card = Card::sent(&text, 200, true);
+        assert_eq!((card.width, card.lines.len()), (200, 1));
+        assert_eq!(Card::sent(&text, 200, false).lines.len(), 3);
+    }
+
+    #[test]
     fn sent_cards_fit_and_keep_the_last_wrapped_line() {
         let area = Rect::new(3, 2, 27, 6);
         let mut buf = Buffer::empty(area);
-        let card = Card::sent("a wide 🦉 message for the last row\nEND", area.width);
+        let card = Card::sent("a wide 🦉 message for the last row\nEND", area.width, false);
         assert!(card.lines.len() >= 3);
         card.draw(
             &mut buf,

@@ -389,7 +389,7 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/focus",
-        summary: "Toggle Focus (F8)",
+        summary: "Toggle Focus (F9)",
     },
     SlashCommand {
         name: "/background",

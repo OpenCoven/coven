@@ -55,6 +55,29 @@ fn click(app: &mut App, a: Action) -> bool {
     )
 }
 #[test]
+fn focus_tracks_both_terminal_edges_and_restores_the_docked_draft() {
+    let (mut app, _) = setup();
+    app.insert_str("draft");
+    app.is_responding = true;
+    app.partial_reply = "open response ".repeat(35);
+    app.focus_chat = true;
+    for (w, h) in [(132, 42), (256, 80), (32, 9), (80, 24), (200, 60), (96, 24)] {
+        let grid = render(&mut app, w, h);
+        assert!(app.rail.area.is_empty());
+        assert!(grid.contains("draft"));
+        assert!(app.home.at(0, 1) == Some(Action::Focus));
+        let edges = grid
+            .lines()
+            .filter(|l| l.starts_with('╭') && l.ends_with('╮') && l.width() == usize::from(w))
+            .count();
+        assert!(edges >= if h >= 24 { 2 } else { 1 }, "{w}x{h}: {grid}");
+    }
+    assert!(click(&mut app, Action::Focus));
+    assert!(render(&mut app, 132, 42).contains("draft"));
+    assert!(!app.rail.area.is_empty());
+}
+
+#[test]
 fn renderer_handles_short_and_narrow_terminals_and_unicode() {
     let (mut app, _) = setup();
     for (w, h) in [

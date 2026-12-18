@@ -354,7 +354,11 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let stage = Rect::new(area.x + inset, area.y, area.width - inset, area.height);
     let buf = f.buffer_mut();
     // A quiet wash behind the artwork, derived from this profile only.
-    card(buf, stage, BG, mix(BG, accent, 12));
+    if app.focus_chat {
+        fill(buf, stage, BG);
+    } else {
+        card(buf, stage, BG, mix(BG, accent, 12));
+    }
     if matches!(theme::mode(), theme::TerminalMode::TrueColor) {
         for y in stage.y + 1..stage.bottom() - 1 {
             let v = ((y - stage.y) as f32 / stage.height as f32 - 0.33) * 1.55;
@@ -376,8 +380,14 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     } else {
         0
     };
-    let w = (inner.width - 2 * margin).min(112);
-    let x = inner.x + (inner.width - w) / 2;
+    // Focus uses the same edge-to-edge bounds for wrapping, drawing,
+    // selection, the caret and pointer targets.
+    let (x, w) = if app.focus_chat {
+        (stage.x, stage.width)
+    } else {
+        let w = (inner.width - 2 * margin).min(112);
+        (inner.x + (inner.width - w) / 2, w)
+    };
     let top = inner.y;
     let header = Rect::new(inner.x, top, inner.width, 3);
     let height = if area.height < 17 || app.focus_chat {
@@ -401,14 +411,8 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         )
     }
     if app.focus_chat {
-        text(
-            buf,
-            Rect::new(inner.x + 1, top, inner.width - 1, 1),
-            "F9  Exit focus",
-            DIM,
-            false,
-        );
-        app.home.hit(Rect::new(inner.x, top, 15, 1), Action::Focus);
+        text(buf, Rect::new(x, top, w, 1), "F9  Exit focus", DIM, false);
+        app.home.hit(Rect::new(x, top, 14, 1), Action::Focus);
     } else if inset == 0 {
         let toggle = Rect::new(inner.x, top, 5, height);
         rounded(buf, toggle, mix(SURFACE, accent, 8));
