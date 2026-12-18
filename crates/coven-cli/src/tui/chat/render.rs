@@ -762,7 +762,35 @@ fn agent_rows<'a>(
     lines: &mut Vec<Line<'a>>,
     content: &str,
     wrap_width: usize,
+    record: impl FnMut(std::ops::Range<usize>, usize, bool),
+) {
+    agent_segment(
+        lines,
+        content,
+        wrap_width,
+        record,
+        &mut MarkdownState::default(),
+        true,
+    );
+}
+
+// Resume only at a complete source line, preserving fence, syntax and blank
+// line state. An unfinished final line can change meaning with the next byte.
+#[derive(Clone, Copy, Default)]
+struct MarkdownState {
+    fenced: bool,
+    language: Option<highlight::Lang>,
+    tokenizer: highlight::TokenizerState,
+    previous_content: bool,
+}
+
+fn agent_segment<'a>(
+    lines: &mut Vec<Line<'a>>,
+    content: &str,
+    wrap_width: usize,
     mut record: impl FnMut(std::ops::Range<usize>, usize, bool),
+    state: &mut MarkdownState,
+    show_open_fence: bool,
 ) {
     let text_style = theme::ratatui_style(TEXT);
     let dim_style = theme::ratatui_style(TEXT_DIM);
@@ -772,10 +800,10 @@ fn agent_rows<'a>(
     let code_text_style = text_style.bg(code_surface);
     let code_gutter_style = dim_style.bg(code_surface);
 
-    let mut in_code_block = false;
-    let mut code_lang: Option<highlight::Lang> = None;
-    let mut code_state = highlight::TokenizerState::default();
-    let mut last_was_blank = true;
+    let mut in_code_block = state.fenced;
+    let mut code_lang = state.language;
+    let mut code_state = state.tokenizer;
+    let mut last_was_blank = !state.previous_content;
 
     for raw_line in content.lines() {
         let start = lines.len();
@@ -970,7 +998,13 @@ fn agent_rows<'a>(
         record(start..lines.len(), 2, false);
     }
 
-    if in_code_block {
+    *state = MarkdownState {
+        fenced: in_code_block,
+        language: code_lang,
+        tokenizer: code_state,
+        previous_content: !last_was_blank,
+    };
+    if show_open_fence && in_code_block {
         // A fence opened mid-stream and hasn't closed yet; leave a subtle
         // marker so the reader knows the code block is still flowing.
         lines.push(code_surface_line(

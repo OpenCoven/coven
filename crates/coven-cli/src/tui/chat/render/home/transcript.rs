@@ -1,7 +1,9 @@
 //! Reuse the native transcript's markdown parser, including incremental code
 //! highlighting. Lay out complete cards before slicing so scrolling a very
 //! tall reply never redraws its top or bottom edge in the middle of the text.
-use super::super::{agent_rows, compact_codex_startup, visible_message};
+use super::super::{
+    agent_rows, agent_segment, compact_codex_startup, visible_message, MarkdownState,
+};
 use super::{author, graphics::Graphics, name, tone};
 use crate::tui::chat::app::{App, MessageRole};
 use ratatui::{
@@ -251,6 +253,75 @@ fn face(
     }
 }
 
+// Keep a single provisional reply. Only complete source lines commit
+// parser state. The last partial line and open-fence marker are disposable.
+#[derive(Default)]
+struct Stream {
+    text: String,
+    stable_bytes: usize,
+    stable_lines: usize,
+    stable_copies: usize,
+    parser: MarkdownState,
+    card: Option<Card>,
+}
+
+impl Stream {
+    fn update(&mut self, sender: &str, text: &str, portrait: Option<usize>, width: u16) -> Card {
+        let mut card = self
+            .card
+            .take()
+            .unwrap_or_else(|| Card::reply(sender, "", portrait, width));
+        if let Kind::Reply {
+            sender: label,
+            portrait: face,
+        } = &mut card.kind
+        {
+            if label != sender {
+                sender.clone_into(label)
+            }
+            *face = portrait;
+        }
+        if self.text == text {
+            return card;
+        }
+        if !text.starts_with(&self.text[..self.stable_bytes]) {
+            self.stable_bytes = 0;
+            self.stable_lines = 0;
+            self.stable_copies = 0;
+            self.parser = MarkdownState::default();
+        }
+        let wrap = usize::from(width.saturating_sub(4).max(6));
+        card.lines.truncate(self.stable_lines);
+        card.copy.truncate(self.stable_copies);
+        self.text.truncate(self.stable_bytes);
+        let tail = &text[self.stable_bytes..];
+        self.text.push_str(tail);
+        if let Some(end) = tail.rfind('\n') {
+            agent_segment(
+                &mut card.lines,
+                &tail[..=end],
+                wrap,
+                |r, n, c| card.copy.push((r, n, c)),
+                &mut self.parser,
+                false,
+            );
+            self.stable_bytes += end + 1;
+            self.stable_lines = card.lines.len();
+            self.stable_copies = card.copy.len();
+        }
+        let mut provisional = self.parser;
+        agent_segment(
+            &mut card.lines,
+            &text[self.stable_bytes..],
+            wrap,
+            |r, n, c| card.copy.push((r, n, c)),
+            &mut provisional,
+            true,
+        );
+        card
+    }
+}
+
 // The immutable prefix is laid out once. Start at the tail on first paint
 // and after a resize. Older pages are materialized only on scrollback.
 #[derive(Default)]
@@ -258,6 +329,7 @@ pub(in crate::tui::chat) struct Transcript {
     shape: (u16, bool, bool),
     first: usize,
     processed: usize,
+    stream: Stream,
     cards: std::collections::VecDeque<Card>,
     height: usize,
 }
@@ -270,10 +342,10 @@ impl Transcript {
             self.cards.push_back(card)
         }
     }
-    fn pop(&mut self) {
-        if let Some(card) = self.cards.pop_back() {
-            self.height -= card.height() + usize::from(self.shape.1 && !self.cards.is_empty());
-        }
+    fn pop(&mut self) -> Option<Card> {
+        let card = self.cards.pop_back()?;
+        self.height -= card.height() + usize::from(self.shape.1 && !self.cards.is_empty());
+        Some(card)
     }
     pub(in crate::tui::chat) fn invalidate_last(&mut self, count: usize) {
         if self.processed == count && count > 0 {
@@ -336,15 +408,15 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     layout.processed = count;
     let live = app.is_responding && !app.partial_reply.is_empty();
     if live {
-        layout.append(
-            Card::reply(
-                app.active_agent_label(),
-                &app.partial_reply,
-                author(app, count),
-                area.width,
-            ),
-            false,
+        let card = layout.stream.update(
+            app.active_agent_label(),
+            &app.partial_reply,
+            author(app, count),
+            area.width,
         );
+        layout.append(card, false);
+    } else {
+        layout.stream = Stream::default();
     }
     let mut scroll = app.scroll_offset;
     // Prepend enough rows for the previous page while keeping the current
@@ -376,7 +448,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         end = start.saturating_sub(usize::from(shape.1));
     }
     if live {
-        layout.pop()
+        layout.stream.card = layout.pop();
     }
     app.transcript = layout;
     app.scroll_offset = scroll;
@@ -423,5 +495,28 @@ mod tests {
         card.draw(&mut buf, area, 4, &mut Graphics::default());
         assert_eq!(buf[(6, 3)].symbol(), "s");
         assert_eq!(buf[(6, 4)].symbol(), "t");
+    }
+
+    #[test]
+    fn every_stream_split_and_retraction_matches_fresh_markdown_and_copy_map() {
+        let source = "## Heading\n\n```rust\n/* A\ncomment */ let x = 42;\n```\n\n- Café 界\n> End";
+        for width in [23, 48, 105] {
+            let mut stream = Stream::default();
+            for end in source.char_indices().map(|(i, _)| i).chain([
+                source.len(),
+                4,
+                12,
+                source.len(),
+                source.len(),
+                0,
+            ]) {
+                let text = &source[..end];
+                let actual = stream.update("claude", text, None, width);
+                let fresh = Card::reply("claude", text, None, width);
+                assert_eq!(actual.lines, fresh.lines, "split at {end}");
+                assert_eq!(actual.copy, fresh.copy);
+                stream.card = Some(actual);
+            }
+        }
     }
 }
