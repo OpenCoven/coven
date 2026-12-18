@@ -193,9 +193,9 @@ mod tests {
             ),
             ("agy", include_bytes!("assets/kitty/agy.png").as_slice()),
         ] {
-            for h in [1, 2] {
+            for h in [1, 2, 3] {
                 graphics.begin();
-                let area = Rect::new(1, 1, 4, h);
+                let area = Rect::new(1, 1, 6, h);
                 graphics.harness(&mut buf, area, assets::Logo::for_harness(name));
                 let &[(id, placement, _)] = graphics.next.as_slice() else {
                     panic!("missing {name}");

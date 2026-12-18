@@ -1143,6 +1143,9 @@ pub(crate) mod home {
     pub const ICON: Color = Color::Rgb(195, 191, 209);
     pub const SUBTLE: Color = Color::Rgb(192, 187, 199);
     pub const SENT: Color = Color::Rgb(33, 33, 37);
+    pub const EDITOR: Color = Color::Rgb(34, 33, 38);
+    pub const RIM: Color = Color::Rgb(49, 48, 53);
+    pub const PROJECT_EDGE: Color = Color::Rgb(57, 57, 60);
 
     pub fn pixel(r: u8, g: u8, b: u8) -> Color {
         Color::Rgb(r, g, b)

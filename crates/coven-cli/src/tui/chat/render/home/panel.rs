@@ -2,11 +2,14 @@ use super::super::Composer;
 use super::*;
 
 pub(super) fn dim(buf: &mut Buffer, area: Rect) {
+    shade(buf, area, 68)
+}
+fn shade(buf: &mut Buffer, area: Rect, amount: u16) {
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             let c = &mut buf[(x, y)];
-            c.set_fg(mix(c.fg, theme::home::SCRIM, 68));
-            c.set_bg(mix(c.bg, theme::home::SCRIM, 68));
+            c.set_fg(mix(c.fg, theme::home::SCRIM, amount));
+            c.set_bg(mix(c.bg, theme::home::SCRIM, amount));
         }
     }
 }
@@ -22,9 +25,12 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     } else {
         6
     };
+    // A three-row logo needs six columns, plus its disclosure arrow.
+    let roomy = r.height >= 16 && !tight;
+    let extra = if roomy { 2 } else { 0 };
     let avatar = if tight { 4 } else { 6 };
     let text_x = r.x + avatar + 2;
-    let start = r.right() - key * 3 - 1;
+    let start = r.right() - key * 3 - extra - 1;
     let width = start - text_x - 1;
     let entry = Composer::new(&app.input, app.cursor_pos, usize::from(width - 1));
     let rows = (entry.rows.len().min(5) as u16).min(r.height.saturating_sub(7).max(1));
@@ -39,19 +45,18 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     };
     // Keep the portraits and buttons inside the outline, even with an
     // attachment or a wrapped draft above them.
-    let roomy = r.height >= 16 && !tight;
-    let content = rows.max(if roomy { 3 } else { 1 });
+    let content = rows.max(1 + extra);
     let height = content + 2 + preview;
     let box_r = Rect::new(r.x, r.bottom() - height, r.width, height);
     let buf = f.buffer_mut();
-    let bg = mix(SURFACE, accent, 4);
-    card(
-        buf,
-        box_r,
-        bg,
-        mix(bg, accent, if app.input.is_empty() { 35 } else { 61 }),
+    let bg = theme::home::EDITOR;
+    let edge = mix(
+        theme::home::RIM,
+        accent,
+        if app.input.is_empty() { 29 } else { 69 },
     );
-    let tile_height = if roomy { 3 } else { 1 };
+    surface(buf, box_r, mix(bg, accent, 6), SURFACE, edge);
+    let tile_height = 1 + extra;
     let y = r.bottom() - 1 - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     app.home.graphics.avatar(buf, pic, app.home.order);
@@ -108,18 +113,26 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     } else {
         Action::Send
     };
-    for (i, a) in [Action::File, Action::Harness, last]
-        .into_iter()
-        .enumerate()
-    {
-        let target = Rect::new(start + key * i as u16, y, key, tile_height);
-        let tile = Rect::new(target.x, y, (key - 1).max(2), tile_height);
+    let mut left = start;
+    for a in [Action::File, Action::Harness, last] {
+        let span = key + if a == Action::Harness { extra } else { 0 };
+        let target = Rect::new(left, y, span, tile_height);
+        left += span;
+        let tile = Rect::new(target.x, y, (span - 1).max(2), tile_height);
         let hot = app.home.hot(a);
         let tint = match a {
-            Action::Stop | Action::Send => accent,
-            _ => mix(bg, accent, if hot { 21 } else { 7 }),
+            Action::Stop | Action::Send => mix(theme::home::RIM, accent, if hot { 95 } else { 81 }),
+            Action::Harness if app.home.menu == Menu::Harness => mix(SURFACE, INK, 10),
+            _ if hot => mix(SURFACE, INK, 11),
+            Action::File => mix(SURFACE, INK, 3),
+            _ => mix(SURFACE, INK, 6),
         };
-        rounded(buf, tile, tint);
+        if a == Action::Ignore {
+            continue;
+        }
+        // Tool buttons share the composer's rim. Inset independent frames
+        // would put a second set of corners behind the transparent PNGs.
+        fill(buf, tile, tint);
         let icon = Rect::new(tile.x, tile.y + tile.height / 2, tile.width, 1);
         match a {
             Action::Harness => {
@@ -127,7 +140,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
                 app.home.graphics.harness(
                     buf,
                     Rect {
-                        width: tile.width.min(4),
+                        width: tile.width - u16::from(key > 4),
                         ..tile
                     },
                     logo,
@@ -146,7 +159,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
                     )
                 }
             }
-            Action::Ignore => continue,
             Action::Stop => center(buf, tile, "■", BG),
             Action::Send => center(buf, tile, "↑", BG),
             Action::Voice if app.home.graphics.push(12, icon) => {}
@@ -329,7 +341,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         DIM,
         false,
     );
-    let bottom = r.bottom() - 1;
+    let bottom = r.bottom() - if tall { 2 } else { 1 };
     let mut y = head_h + 2;
     // One pass over the snapshot, even with many visible projects.
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -381,7 +393,13 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         let group = Rect::new(1, y, r.width - 2, height);
         let a = Action::Fold(idx);
         let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
-        rounded(buf, group, bg);
+        surface(
+            buf,
+            group,
+            bg,
+            mix(bg, GROUND, 29),
+            theme::home::PROJECT_EDGE,
+        );
         if has_header {
             let folded = app.home.folded.contains(path);
             let target = Rect::new(1, y, r.width - if local { 6 } else { 2 }, top);
@@ -461,7 +479,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         rest = &rest[count..];
         y = group.bottom() + u16::from(tall);
     }
-    let foot = Rect::new(0, bottom, r.width, 1);
+    let foot = Rect::new(0, bottom, r.width, r.bottom() - bottom);
     rounded(
         buf,
         foot,
@@ -475,7 +493,14 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             },
         ),
     );
-    center(buf, foot, "⚙ Settings", DIM);
+    if foot.height == 2 {
+        fill(
+            buf,
+            Rect::new(0, bottom + 1, foot.width, 1),
+            mix(buf[(0, bottom)].bg, GROUND, 38),
+        );
+    }
+    center(buf, foot, "⚙ Settings", theme::home::ICON);
     app.home.hit(foot, Action::Settings)
 }
 
@@ -548,7 +573,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     let width = match m {
         Menu::Orders => 47,
         Menu::File | Menu::Preview => 64,
-        Menu::Harness => 31,
+        Menu::Harness => 29,
         _ => rail.width - 2,
     }
     .min(area.width - 2);
@@ -592,6 +617,9 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     .clamp(0, area.height - height);
     let panel = Rect::new(x, y, width, height);
     app.home.graphics.cover(panel);
+    if matches!(m, Menu::Harness | Menu::Orders) {
+        shade(buf, area, 27);
+    }
     app.home.hits.clear();
     app.home.hit(area, Action::Close);
     app.home.hit(panel, Action::Ignore);
@@ -707,13 +735,13 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 app.home.graphics.harness(
                     buf,
                     Rect {
-                        width: 4,
-                        x: cell.x + 2,
+                        width: 6,
+                        x: cell.x + 1,
                         ..cell
                     },
                     assets::Logo::for_harness(&app.agents[i].harness),
                 );
-                7
+                8
             } else {
                 2
             };
@@ -722,7 +750,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 Rect::new(
                     cell.x + offset,
                     cell.y + (step - 1) / 2,
-                    cell.width - offset - 1,
+                    cell.width - offset - if m == Menu::Harness { 3 } else { 1 },
                     1,
                 ),
                 &name,
@@ -734,6 +762,15 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             text(
                 buf,
                 Rect::new(cell.right() - 2, cell.y + (step - 1) / 2, 1, 1),
+                "✓",
+                tint,
+                true,
+            );
+        }
+        if grid && selected && step > 2 {
+            text(
+                buf,
+                Rect::new(cell.right() - 2, cell.y, 1, 1),
                 "✓",
                 tint,
                 true,

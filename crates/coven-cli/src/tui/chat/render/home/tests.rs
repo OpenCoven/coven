@@ -286,6 +286,10 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
             [at(1, 1), at(5, 1), at(1, 3), at(5, 3)],
             ["╭", "╮", "╰", "╯"]
         );
+        assert_eq!(buf[(0, h - 2)].bg, buf[(1, h - 2)].bg);
+        assert_ne!(buf[(0, h - 2)].bg, buf[(0, h - 1)].bg);
+        assert_ne!(buf[(1, 1)].bg, buf[(2, 2)].bg);
+        assert_ne!(buf[(8, 2)].bg, buf[(25, 2)].bg);
         let right = app.home.rail_width - 2;
         assert_eq!(
             [at(1, 5), at(right, 5), at(1, 7), at(right, 7)],

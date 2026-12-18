@@ -286,17 +286,33 @@ fn card(buf: &mut Buffer, r: Rect, bg: Color, edge: Color) {
         .render(r, buf)
 }
 fn rounded(buf: &mut Buffer, r: Rect, bg: Color) {
+    surface(buf, r, bg, SURFACE, mix(bg, INK, 5))
+}
+
+// A surface meets its surrounding matte at the center of the terminal's
+// rounded line glyphs. Fade the outer rows into it to avoid square halos.
+fn surface(buf: &mut Buffer, r: Rect, start: Color, end: Color, edge: Color) {
     if r.width < 3 || r.height < 3 {
-        fill(buf, r, bg);
+        fill(buf, r, start);
         return;
     }
     let matte = buf[(r.x, r.y)].bg;
-    card(buf, r, bg, mix(bg, INK, 7));
-    // The glyph describes the curve. Soften the rectangular backing on
-    // just its four corner cells against the underlying surface.
-    for x in [r.x, r.right() - 1] {
-        for y in [r.y, r.bottom() - 1] {
-            buf[(x, y)].set_bg(mix(matte, bg, 32));
+    card(buf, r, start, edge);
+    let dx = u32::from(r.width - 1);
+    let dy = u32::from(r.height - 1);
+    for x in r.left()..r.right() {
+        let horizontal = u32::from(x - r.x) * 70 / dx;
+        let side = x == r.left() || x + 1 == r.right();
+        for y in r.top()..r.bottom() {
+            let vertical = u32::from(y - r.y) * 30 / dy;
+            let bg = mix(start, end, (horizontal + vertical) as u16);
+            let cap = y == r.top() || y + 1 == r.bottom();
+            let coverage = match (side, cap) {
+                (true, true) => 12,
+                (true, false) | (false, true) => 55,
+                _ => 100,
+            };
+            buf[(x, y)].set_bg(mix(matte, bg, coverage));
         }
     }
 }
