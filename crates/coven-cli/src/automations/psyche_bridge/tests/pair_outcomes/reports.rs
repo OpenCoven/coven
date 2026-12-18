@@ -2,6 +2,8 @@
 use super::*;
 use crate::automations::contract::canonical_json::canonicalize;
 
+mod sample_tests;
+
 const PROFILE: &str = "coven.psyche.disposable-report.v1";
 const POLICY: &str = "disposable-report.v1";
 const EXPECTED: &str = r#"{"ready":true}"#;
@@ -614,5 +616,3 @@ fn canonical_outcomes_have_sixteen_levels_including_root_and_leaves() {
         assert_eq!(Report::parse(&bytes).is_ok(), edges <= 15, "{edges} edges");
     }
 }
-
-mod sample_tests;
