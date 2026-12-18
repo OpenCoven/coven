@@ -488,6 +488,11 @@ pub(crate) fn revision(conn: &Connection, revision_id: &str) -> Result<Option<Re
 /// The live root answering to `roster_id`, and its latest revision.
 pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<LedgerHead>> {
     ensure_familiar_ledger_schema(conn)?;
+    existing_live_head(conn, roster_id)
+}
+
+/// Inspect an existing ledger without initializing or repairing any schema.
+pub(crate) fn existing_live_head(conn: &Connection, roster_id: &str) -> Result<Option<LedgerHead>> {
     let Some(root) = live_root(conn, roster_id)? else {
         return Ok(None);
     };
