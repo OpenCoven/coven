@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Optional extended check. Supply the installed wrapper in a disposable prefix.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -168,11 +170,64 @@ async function recovery(wrapperBin, layout, runner, stage) {
   }
 }
 
+// Build outside the start command. The reader is independent of the installed
+// package and only emits the native test fixture's allowlisted timing records.
+function prepareStartupReader(parent, home) {
+  const source = fileURLToPath(new URL('../crates/coven-cli/tests/fixtures/packaged_startup.rs', import.meta.url));
+  const reader = join(parent, process.platform === 'win32' ? 'startup.exe' : 'startup');
+  const build = spawnSync('rustc', ['--edition=2021', source, '-o', reader], {
+    stdio: 'ignore', timeout: 30_000
+  });
+  if (build.status !== 0 || build.error) return null;
+  return () => {
+    const result = spawnSync(reader, [home], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, maxBuffer: 32 * 1024
+    });
+    if (result.status !== 0 || result.error || !result.stdout) return null;
+    return result.stdout.trimEnd().split(/\r?\n/);
+  };
+}
+
+// Observe just the first start in a fresh home, before journey cleanup or a
+// second launch. The snapshot can include work after the deadline. Reaching
+// the accept loop alone does not establish a successful health connection.
+export function observeFirstStart(runner, parent, home, prepare = prepareStartupReader) {
+  let read;
+  try {
+    read = prepare(parent, home);
+  } catch {
+    // Diagnostics are advisory, including on hosts without the compiler.
+  }
+  const observed = {
+    ...runner,
+    runDaemonStart(...args) {
+      if (observed.startup) return runner.runDaemonStart(...args);
+      const started = performance.now();
+      let status = 'failed';
+      try {
+        const result = runner.runDaemonStart(...args);
+        status = 'passed';
+        return result;
+      } finally {
+        observed.startup = { status, elapsedMs: Math.round(performance.now() - started), observations: null };
+        try {
+          if (read) observed.startup.observations = read();
+        } catch {
+          // Preserve the original result and never print reader errors.
+        }
+      }
+    }
+  };
+  return observed;
+}
+
 export async function runPackagedRecovery({ wrapperBin, dashboardExpected = false, keepScratchDir = false }) {
   let stage = 'first-session';
+  let first;
   const started = performance.now();
   const report = (status, reason) => console.log(JSON.stringify({
     platform: process.platform, arch: process.arch, stage, status, reason,
+    startup: stage === 'first-session' ? first?.startup : undefined,
     elapsedMs: Math.round(performance.now() - started)
   }));
   try {
@@ -180,10 +235,12 @@ export async function runPackagedRecovery({ wrapperBin, dashboardExpected = fals
     const runner = createCommandRunner({ logger: {} });
     const parent = mkdtempSync(join(tmpdir(), 'oc-'));
     const scratchRoot = join(parent, 'j');
+    const layout = createJourneyLayout(scratchRoot);
+    first = process.platform === 'win32' ? observeFirstStart(runner, parent, layout.covenHome) : runner;
     const result = runPackagedUserJourney({
-      wrapperBin, dashboardExpected, runner, scratchRoot, keepScratchDir: true
+      wrapperBin, dashboardExpected, runner: first, scratchRoot, keepScratchDir: true
     });
-    await recovery(wrapperBin, createJourneyLayout(scratchRoot), runner, next => {
+    await recovery(wrapperBin, layout, runner, next => {
       report('passed');
       stage = next;
     });
