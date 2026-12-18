@@ -90,6 +90,13 @@ def exercise(binary, env, project, captures, detached_only=False):
         raise AssertionError(f"Timed out waiting for {labels}, excluding {absent}")
 
     def resize(width, height):
+        # Consume queued graphics at the dimensions they were drawn for.
+        # A filter key can trigger more than one synchronized frame.
+        deadline = time.monotonic() + 2
+        while select.select([master], [], [], 0.04)[0]:
+            if time.monotonic() >= deadline:
+                raise AssertionError("PTY did not settle before resize")
+            pump()
         screen.resize(lines=height, columns=width)
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 

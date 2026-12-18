@@ -1,4 +1,4 @@
-//! Optional native image layer. Only bundled, fixed-size artwork can become
+//! Optional native image layer. Only bundled artwork and fixed theme borders become
 //! terminal graphics. Keep both user files and transcript text out of control sequences.
 use super::assets;
 use crate::tui::chat::browser::GraphicsProtocol as Protocol;
@@ -75,10 +75,64 @@ struct Placement {
     crop: Option<Rect>,
 }
 
+// A two-column tile is approximately square. Match the toggle's radius
+// while meeting the box-drawing strokes at the center of each edge cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Segment {
+    Arc,
+    Horizontal,
+    Vertical,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BorderTile {
+    segment: Segment,
+    right: bool,
+    bottom: bool,
+    matte: Color,
+    fill: Color,
+    edge: Color,
+}
+impl BorderTile {
+    fn png(self) -> Option<Vec<u8>> {
+        use crate::theme::home::mix;
+        use image::{codecs::png::PngEncoder, ImageEncoder};
+        let mut pixels = [0u8; 32 * 32 * 3];
+        for y in 0..32 {
+            for x in 0..32 {
+                let dx = (23.5 - x as f32).max(0.);
+                let dy = (31.5 - y as f32).max(0.);
+                let d = match self.segment {
+                    Segment::Arc => dx.hypot(dy) - 16.,
+                    Segment::Horizontal => 15.5 - y as f32,
+                    Segment::Vertical => (15.5 - x as f32) / 2.,
+                };
+                let coverage = |v: f32| (100. * v.clamp(0., 1.)) as u16;
+                let bg = mix(self.matte, self.fill, coverage(0.5 - d));
+                let pixel = crate::theme::home::pixel_channels(mix(
+                    bg,
+                    self.edge,
+                    coverage(1.5 - d.abs()),
+                ))?;
+                let row = if self.bottom { 31 - y } else { y };
+                let col = if self.right { 31 - x } else { x };
+                let idx = (row * 32 + col) * 3;
+                pixels[idx..idx + 3].copy_from_slice(&pixel);
+            }
+        }
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(&pixels, 32, 32, image::ExtendedColorType::Rgb8)
+            .ok()?;
+        Some(bytes)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::tui::chat) struct Graphics {
     protocol: Protocol,
     force: bool,
+    borders: Vec<(BorderTile, Vec<u8>)>,
+    frames: Vec<(Rect, Color)>,
     base: u32,
     loaded: std::collections::BTreeSet<usize>,
     front: Vec<Placement>,
@@ -86,6 +140,100 @@ pub(in crate::tui::chat) struct Graphics {
 }
 
 impl Graphics {
+    pub(in crate::tui::chat) fn frame(&mut self, r: Rect, matte: Color) {
+        if self.base != 0 && r.width >= 4 && r.height >= 3 {
+            self.frames.push((r, matte));
+        }
+    }
+    // Only replace untouched border cells. No text, selections, or images
+    // from an overlapping menu may be covered by a corner.
+    fn round_frame(&mut self, buf: &Buffer, r: Rect, matte: Color) {
+        if r.intersection(buf.area) != r {
+            return;
+        }
+        let inner = r.inner(ratatui::layout::Margin::new(1, 1));
+        let fill = buf[(inner.x + inner.width / 2, inner.y)].bg;
+        for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
+            let x = if right { r.right() - 2 } else { r.x };
+            let y = if bottom { r.bottom() - 1 } else { r.y };
+            let tip = &buf[(x + u16::from(right), y)];
+            let glyph = match (right, bottom) {
+                (false, false) => "╭",
+                (true, false) => "╮",
+                (false, true) => "╰",
+                (true, true) => "╯",
+            };
+            if tip.symbol() != glyph
+                || [matte, fill, tip.fg]
+                    .into_iter()
+                    .any(|c| crate::theme::home::pixel_channels(c).is_none())
+            {
+                continue;
+            }
+            let tile = BorderTile {
+                segment: Segment::Arc,
+                right,
+                bottom,
+                matte,
+                fill,
+                edge: tip.fg,
+            };
+            let line = &buf[(x + u16::from(!right), y)];
+            if line.symbol() == "─" && line.fg == tip.fg {
+                self.place_border(Rect::new(x, y, 2, 1), tile);
+            }
+            let (area, symbol, segment) = if right == bottom {
+                (
+                    Rect::new(r.x + 2, y, r.width - 4, 1),
+                    "─",
+                    Segment::Horizontal,
+                )
+            } else {
+                (
+                    Rect::new(
+                        if right { r.right() - 1 } else { r.x },
+                        inner.y,
+                        1,
+                        inner.height,
+                    ),
+                    "│",
+                    Segment::Vertical,
+                )
+            };
+            if !area.is_empty()
+                && area
+                    .positions()
+                    .all(|pos| buf[pos].symbol() == symbol && buf[pos].fg == tip.fg)
+            {
+                self.place_border(area, BorderTile { segment, ..tile });
+            }
+        }
+    }
+    fn place_border(&mut self, area: Rect, key: BorderTile) {
+        if self.next.iter().any(|p| p.area.intersects(area)) {
+            return;
+        }
+        let index = if let Some(i) = self.borders.iter().position(|(k, _)| *k == key) {
+            i
+        } else {
+            // Keep the atlas inside this invocation's 2048 reserved IDs.
+            if self.borders.len() >= 128 {
+                return;
+            }
+            let Some(bytes) = key.png() else {
+                return;
+            };
+            self.borders.push((key, bytes));
+            self.borders.len() - 1
+        };
+        self.next.push(Placement {
+            id: COUNT + index,
+            area,
+            background: key.matte,
+            z: 1,
+            crop: None,
+        });
+    }
     pub(super) fn detect(&mut self) {
         self.protocol = Protocol::detect();
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
@@ -95,6 +243,7 @@ impl Graphics {
     }
     pub(in crate::tui::chat) fn begin(&mut self) {
         self.next.clear();
+        self.frames.clear();
     }
     // Reserve only visible placements after overlays have been laid out.
     // Ratatui repaints skipped cells when the image moves or disappears.
@@ -102,6 +251,10 @@ impl Graphics {
         self.force = resized;
         self.next
             .retain(|p| p.area.intersection(buf.area) == p.area);
+        for i in 0..self.frames.len() {
+            let (area, matte) = self.frames[i];
+            self.round_frame(buf, area, matte);
+        }
         // Kitty draws separate layers. Only inline iTerm images own cells.
         if self.protocol != Protocol::Iterm {
             return;
@@ -115,6 +268,7 @@ impl Graphics {
         }
     }
     pub(super) fn cover(&mut self, r: Rect) {
+        self.frames.retain(|(area, _)| !r.intersects(*area));
         self.next.retain(|p| !r.intersects(p.area))
     }
     pub(super) fn inline_images(&self) -> bool {
@@ -260,6 +414,11 @@ impl Graphics {
             if !force && self.front.get(idx) == self.next.get(idx) {
                 continue;
             }
+            let bytes = if i < COUNT {
+                image(i)
+            } else {
+                self.borders[i - COUNT].1.as_slice()
+            };
             // Clear the former tile under transparent parts of the next one.
             if self.protocol == Protocol::Iterm {
                 crate::theme::write_cell_background(&mut updates, bg)?;
@@ -267,13 +426,13 @@ impl Graphics {
                     write!(updates, "\x1b[{};{}H", y + 1, r.x + 1)?;
                     updates.extend(std::iter::repeat_n(b' ', usize::from(r.width)));
                 }
-                write!(updates, "\x1b[{};{}H\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=1;doNotMoveCursor=1:{}\x07",
-                    r.y+1, r.x+1, image(i).len(), r.width, r.height, STANDARD.encode(image(i)))?;
+                write!(updates, "\x1b[{};{}H\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio={};doNotMoveCursor=1:{}\x07",
+                    r.y+1, r.x+1, bytes.len(), r.width, r.height, u8::from(i<COUNT), STANDARD.encode(bytes))?;
                 continue;
             }
             let id = self.base + i as u32;
             if !self.loaded.contains(&i) {
-                let encoded = STANDARD.encode(image(i));
+                let encoded = STANDARD.encode(bytes);
                 let mut chunks = encoded.as_bytes().chunks(4096).peekable();
                 let mut first = true;
                 while let Some(chunk) = chunks.next() {
@@ -463,6 +622,34 @@ mod tests {
         assert_eq!(s.matches("d=I,i=").count(), COUNT);
     }
 
+    #[test]
+    fn border_tiles_leave_text_intact_and_are_reused() {
+        use crate::theme::home::{BG, LAV, SURFACE};
+        let r = Rect::new(2, 1, 24, 4);
+        for protocol in [Protocol::Iterm, Protocol::Kitty] {
+            let mut g = Graphics {
+                protocol,
+                base: 1,
+                ..Default::default()
+            };
+            let mut buf = Buffer::empty(r);
+            super::super::card(&mut buf, r, SURFACE, LAV);
+            for _ in 0..2 {
+                g.begin();
+                g.frame(r, BG);
+                g.reserve(&mut buf, false);
+                assert_eq!(g.next.len(), 8);
+                assert_eq!(g.borders.len(), 8);
+                assert_eq!(g.next.iter().map(|p| p.area.area()).sum::<u32>(), 52);
+                assert!(g.next.iter().all(|p| !p.area.contains((4, 2).into())));
+            }
+            g.begin();
+            buf[(5, 1)].set_symbol("A");
+            g.frame(r, BG);
+            g.reserve(&mut buf, false);
+            assert!(!g.next.iter().any(|p| p.area.contains((5, 1).into())));
+        }
+    }
     #[test]
     fn iterm_uses_original_png_and_redraws_only_after_resize_or_change() {
         let mut g = Graphics {

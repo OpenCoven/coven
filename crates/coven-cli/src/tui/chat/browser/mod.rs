@@ -376,6 +376,13 @@ impl Browser {
             self.state.pos.index = ids[i.saturating_add_signed(d).min(ids.len() - 1)];
         }
     }
+    pub(super) fn collection_frames(&self) -> &[(Rect, ratatui::style::Color)] {
+        if self.in_collections() {
+            self.collections.frames()
+        } else {
+            &[]
+        }
+    }
     fn in_collections(&self) -> bool {
         self.tab() == Tab::Sessions
             && self.mode.is_none()
