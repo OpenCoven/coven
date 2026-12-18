@@ -28,6 +28,108 @@ pub(super) struct Attachment {
     preview: Option<Thumbnail>,
 }
 
+// One bounded file job at a time. An intervening edit cancels delivery
+// even if the user subsequently restores the exact same draft.
+pub(super) struct Job {
+    root: Option<PathBuf>,
+    session: Option<String>,
+    agent: Option<usize>,
+    draft: String,
+    pub(super) cancelled: bool,
+    worker: std::thread::JoinHandle<Result<Prepared, String>>,
+}
+
+enum Prepared {
+    Staged(Attachment),
+    Send(String),
+}
+
+impl Job {
+    pub(super) fn begin(app: &mut super::App, sending: bool) {
+        if app.home.attachment_job.is_some() {
+            app.home.hint("Finishing previous file check · try again");
+            return;
+        }
+        let root = app.project_root.clone();
+        let path = app.home.path.clone();
+        let draft = app.input.clone();
+        let file = sending.then(|| app.home.file.clone()).flatten();
+        let worker = std::thread::Builder::new()
+            .name("coven-attachment".into())
+            .spawn(move || {
+                if let Some(file) = file {
+                    file.prompt(root.as_deref(), &draft).map(Prepared::Send)
+                } else {
+                    stage(root.as_deref(), &path).map(Prepared::Staged)
+                }
+            });
+        let Ok(worker) = worker else {
+            app.home.hint("Unable to start file check");
+            return;
+        };
+        app.home.attachment_job = Some(Self {
+            root: app.project_root.clone(),
+            session: app.active_session_id().map(str::to_owned),
+            agent: app.active_agent,
+            draft: app.input.clone(),
+            cancelled: false,
+            worker,
+        });
+        app.home.hint("Checking project file…");
+    }
+
+    pub(super) fn poll(app: &mut super::App) -> bool {
+        if !app
+            .home
+            .attachment_job
+            .as_ref()
+            .is_some_and(|j| j.worker.is_finished())
+        {
+            return false;
+        }
+        let Some(job) = app.home.attachment_job.take() else {
+            return false;
+        };
+        if job.cancelled {
+            return false;
+        }
+        if !super::active(app)
+            || !app.can_pick_agent()
+            || app.home.drawer
+            || job.session.as_deref() != app.active_session_id()
+            || job.agent != app.active_agent
+            || job.root != app.project_root
+            || job.draft != app.input
+        {
+            app.home.hint("Chat changed · file check cancelled");
+            return true;
+        }
+        match job.worker.join() {
+            Ok(Ok(Prepared::Staged(file))) if app.home.menu == super::Menu::File => {
+                app.home.file = Some(file);
+                app.home.path.clear();
+                app.home.close();
+                app.home
+                    .hint("Staged project path · Alt+P preview · Esc remove")
+            }
+            Ok(Ok(Prepared::Send(prompt)))
+                if app.home.menu == super::Menu::Closed
+                    && app.home.file.is_some()
+                    && app.active_agent.is_some() =>
+            {
+                app.input = prompt;
+                app.cursor_pos = app.input.len();
+                app.home.file = None;
+                app.home.notice = None;
+                app.handle_input();
+            }
+            Ok(Err(reason)) => app.home.hint(reason),
+            _ => app.home.hint("File check cancelled"),
+        }
+        true
+    }
+}
+
 fn reparse(meta: &cap_std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {

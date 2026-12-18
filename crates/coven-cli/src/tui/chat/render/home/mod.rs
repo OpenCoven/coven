@@ -99,6 +99,7 @@ pub(in crate::tui::chat) struct State {
     last: Option<Instant>,
     path: String,
     file: Option<attachment::Attachment>,
+    attachment_job: Option<attachment::Job>,
     voice: Option<voice::Voice>,
     notice: Option<(Instant, String)>,
 }
@@ -132,6 +133,7 @@ impl State {
     }
     fn close(&mut self) {
         self.session_target = None;
+        self.rail_keys = false;
         self.menu = Menu::Closed;
         self.hover = None;
         self.index = 0
@@ -166,7 +168,9 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
     if !app.home.enabled {
         return None;
     }
-    let timeout = if app.home.voice.is_some() {
+    let timeout = if app.home.attachment_job.is_some() {
+        16
+    } else if app.home.voice.is_some() {
         80
     } else if !active(app) {
         return None;
@@ -182,6 +186,9 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
 pub(in crate::tui::chat) fn advance(app: &mut App) -> bool {
     if !app.home.enabled {
         return false;
+    }
+    if attachment::Job::poll(app) {
+        return true;
     }
     if let Some(result) = app.home.voice.as_mut().and_then(voice::Voice::poll) {
         app.home.voice = None;

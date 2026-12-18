@@ -141,15 +141,7 @@ fn choose(app: &mut App, i: usize, solo: bool) {
                     .hint("Attach requires an idle chat in this project")
             }
         }
-        Menu::File => match attachment::stage(app.project_root.as_deref(), &h.path) {
-            Ok(file) => {
-                h.file = Some(file);
-                h.path.clear();
-                h.close();
-                h.hint("Staged project path · Alt+P preview · Esc remove")
-            }
-            Err(reason) => h.hint(reason),
-        },
+        Menu::File => attachment::Job::begin(app, false),
         _ => close(app),
     }
 }
@@ -282,27 +274,31 @@ fn modal(app: &mut App, code: K, mods: Mods) {
     }
 }
 fn block_submission(app: &mut App) -> bool {
-    let Some(file) = &app.home.file else {
+    if app.home.file.is_none() {
+        app.home.notice = None;
         return false;
-    };
+    }
     if !app.can_pick_agent() || app.active_agent.is_none() {
         app.home.hint("Select an available harness before sending");
         return true;
     }
-    match file.prompt(app.project_root.as_deref(), &app.input) {
-        Ok(prompt) => {
-            app.input = prompt;
-            app.cursor_pos = app.input.len();
-            app.home.file = None;
-            false
-        }
-        Err(reason) => {
-            app.home.hint(reason);
-            true
-        }
-    }
+    attachment::Job::begin(app, true);
+    true
 }
 pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
+    if let Some(job) = app.home.attachment_job.as_mut().filter(|j| !j.cancelled) {
+        if matches!(event,Event::Key(k) if k.kind == KeyEventKind::Press && k.code == K::Enter && k.modifiers.is_empty())
+        {
+            return true;
+        }
+        if matches!(event, Event::Paste(_) | Event::FocusLost)
+            || matches!(event, Event::Key(k) if k.kind == KeyEventKind::Press)
+            || matches!(event, Event::Mouse(m) if matches!(m.kind, Mouse::Down(_)))
+        {
+            job.cancelled = true;
+            app.home.notice = None;
+        }
+    }
     if !active(app) {
         return false;
     }

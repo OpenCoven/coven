@@ -197,6 +197,40 @@ fn motion_stops_offscreen_and_normal_routes_are_untouched() {
     assert!(!press(&mut app, K::F(6)));
     assert!(delay(&app).is_none());
 }
+fn complete_check(app: &mut App) {
+    // A hang guard only. Wait for completion, never for an assumed duration.
+    let start = Instant::now();
+    while app.home.attachment_job.is_some() {
+        advance(app);
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "file check hung for {:?}",
+            start.elapsed()
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn changing_a_pending_attachment_draft_cancels_delivery_even_if_restored() {
+    let (mut app, client) = setup();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note.md"), "data").unwrap();
+    app.project_root = Some(root.path().into());
+    app.home.file = Some(attachment::stage(Some(root.path()), "note.md").unwrap());
+    app.insert_str("Read");
+    let calls = client.calls.borrow().len();
+    assert!(press(&mut app, K::Enter));
+    assert!(press(&mut app, K::Enter));
+    press(&mut app, K::Char('s'));
+    app.insert_str("s");
+    app.delete_char_before_cursor();
+    complete_check(&mut app);
+    assert_eq!(app.input, "Read");
+    assert!(app.home.file.is_some());
+    assert_eq!(client.calls.borrow().len(), calls);
+}
+
 #[test]
 fn modified_attachment_stays_local_and_draft_survives() {
     let (mut app, client) = setup();
@@ -208,10 +242,12 @@ fn modified_attachment_stays_local_and_draft_survives() {
     alt(&mut app, 'a');
     assert!(route(&mut app, &mut Event::Paste("note.md".into())));
     press(&mut app, K::Enter);
+    complete_check(&mut app);
     assert!(app.home.file.is_some());
     let calls = client.calls.borrow().len();
     std::fs::write(&file, "b").unwrap();
     assert!(press(&mut app, K::Enter));
+    complete_check(&mut app);
     assert_eq!(app.input, "Read");
     assert_eq!(client.calls.borrow().len(), calls);
     assert!(app.home.file.is_some());
