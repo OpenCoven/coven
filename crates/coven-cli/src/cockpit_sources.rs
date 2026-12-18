@@ -40,6 +40,12 @@ pub struct FamiliarDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     pub role: String,
+    /// The `order` key of this familiar's `familiars.toml` entry, trimmed
+    /// and passed through as written (for example `"builder"`). `coven
+    /// doctor` checks it against `orders.toml`; this listing does not.
+    /// Omitted from the wire when absent, empty or not a string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<String>,
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pronouns: Option<String>,
@@ -120,7 +126,12 @@ pub(crate) fn familiar_workspaces(coven_home: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub fn read_familiars(coven_home: &Path) -> Result<Vec<FamiliarDto>> {
-    let entries = read_familiar_entries(coven_home)?;
+    let Some(raw) = read_roster_text(coven_home)? else {
+        return Ok(Vec::new());
+    };
+    let entries = parse_roster_text(coven_home, &raw)?;
+    // Parsed from the same text, so the Orders line up entry for entry.
+    let mut orders = entry_orders(&raw).into_iter();
     let memory_root = coven_home.join(MEMORY_DIR);
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -147,6 +158,7 @@ pub fn read_familiars(coven_home: &Path) -> Result<Vec<FamiliarDto>> {
                 }
             }),
             role: entry.role.unwrap_or_default(),
+            order: orders.next().flatten(),
             description: entry.description.unwrap_or_default(),
             pronouns: entry.pronouns,
             status: "offline".to_string(),
@@ -215,15 +227,69 @@ pub(crate) fn roster_identity(coven_home: &Path, familiar_id: &str) -> Result<Ro
 }
 
 pub(crate) fn read_familiar_entries(coven_home: &Path) -> Result<Vec<FamiliarEntry>> {
+    match read_roster_text(coven_home)? {
+        Some(raw) => parse_roster_text(coven_home, &raw),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Reads `familiars.toml`, or `None` when it does not exist.
+fn read_roster_text(coven_home: &Path) -> Result<Option<String>> {
     let path = coven_home.join(FAMILIARS_CONFIG_FILE);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
     };
-    let raw = std::str::from_utf8(&bytes)
-        .with_context(|| format!("failed to decode {}", path.display()))?;
-    parse_familiar_entries(raw).with_context(|| format!("failed to parse {}", path.display()))
+    String::from_utf8(bytes)
+        .map(Some)
+        .with_context(|| format!("failed to decode {}", path.display()))
+}
+
+fn parse_roster_text(coven_home: &Path, raw: &str) -> Result<Vec<FamiliarEntry>> {
+    parse_familiar_entries(raw).with_context(|| {
+        format!(
+            "failed to parse {}",
+            coven_home.join(FAMILIARS_CONFIG_FILE).display()
+        )
+    })
+}
+
+/// The `order` key of each `[[familiar]]` entry. Read apart from
+/// [`FamiliarEntry`], which must not grow an `order` field: Ward's roster
+/// commitment serializes that struct.
+#[derive(Debug, Deserialize)]
+struct FamiliarOrdersFile {
+    #[serde(default)]
+    familiar: Vec<FamiliarOrder>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FamiliarOrder {
+    /// Any TOML value, so an `order` of the wrong type is left out of the
+    /// listing instead of failing it.
+    order: Option<toml::Value>,
+}
+
+/// Each entry's Order, trimmed, in roster order. An absent, empty or
+/// non-string `order` is `None`.
+fn entry_orders(raw: &str) -> Vec<Option<String>> {
+    toml::from_str::<FamiliarOrdersFile>(raw)
+        .map(|file| {
+            file.familiar
+                .into_iter()
+                .map(|entry| {
+                    entry
+                        .order
+                        .as_ref()
+                        .and_then(toml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|order| !order.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Parses roster text exactly as [`read_familiar_entries`] does, so a writer
@@ -1293,6 +1359,50 @@ description = "Reads."
         Ok(())
     }
 
+    // #2247: the Familiars app shows each familiar with its Order's portrait,
+    // read from this listing (OpenCoven/familiars#7).
+    #[test]
+    fn familiars_listing_carries_each_entry_order() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(
+            temp.path().join(FAMILIARS_CONFIG_FILE),
+            r#"
+[[familiar]]
+id = "cody"
+order = "builder"
+
+[[familiar]]
+id = "wren"
+
+[[familiar]]
+id = "moss"
+order = "  supreme  "
+
+[[familiar]]
+id = "blank"
+order = "   "
+
+[[familiar]]
+id = "numbered"
+order = 3
+"#,
+        )?;
+        let body = crate::api_response::json_response(200, &read_familiars(temp.path())?)?.body;
+        assert!(body.contains(r#""order":"builder""#), "{body}");
+        let listed: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(listed[2]["order"], "supreme", "{body}");
+        for absent in [1, 3, 4] {
+            assert!(listed[absent].get("order").is_none(), "{body}");
+        }
+        // The Order is read apart from `FamiliarEntry`, so Ward's roster
+        // commitment for an entry with an Order is unchanged.
+        let entries = parse_familiar_entries(&fs::read_to_string(
+            temp.path().join(FAMILIARS_CONFIG_FILE),
+        )?)?;
+        assert!(!serde_json::to_string(&entries[0])?.contains("order"));
+        Ok(())
+    }
+
     #[test]
     fn an_entry_without_id_still_fails_the_roster_with_its_path() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -1377,6 +1487,7 @@ description = "..."
             emoji: "🌿".to_string(),
             icon: None,
             role: "Research".to_string(),
+            order: None,
             description: "...".to_string(),
             pronouns: None,
             status: "offline".to_string(),
