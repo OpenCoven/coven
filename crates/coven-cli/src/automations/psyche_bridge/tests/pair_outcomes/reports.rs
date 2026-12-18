@@ -615,4 +615,4 @@ fn canonical_outcomes_have_sixteen_levels_including_root_and_leaves() {
     }
 }
 
-mod samples;
+mod sample_tests;
