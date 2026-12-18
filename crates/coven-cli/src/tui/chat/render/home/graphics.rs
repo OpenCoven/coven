@@ -31,12 +31,83 @@ const TILES: [&[u8]; 15] = tiles!(
     "agy"
 );
 
+// The bundle is ordered exactly like theme::home::FACES. No paths or
+// pixel data come from the active session or a remote harness.
+#[derive(Clone, Copy)]
+pub(super) enum Control {
+    Attach,
+    Attached,
+    Claude,
+    Codex,
+    ClaudeOpen,
+    CodexOpen,
+    Voice,
+    Listening,
+    Send,
+    Stop,
+    Avatar,
+}
+macro_rules! controls {
+    ($order:literal; $($path:literal),+ $(,)?) => {
+        [$(include_bytes!(concat!("assets/kitty/", $order, "/", $path, ".png")) as &[u8]),+]
+    }
+}
+macro_rules! profile {
+    ($order:literal) => {
+        controls!($order;
+            "attach/idle","attach/hover",
+            "attach-marked/idle","attach-marked/hover",
+            "engine-claude/idle","engine-claude/hover",
+            "engine-codex/idle","engine-codex/hover",
+            "engine-claude-open/idle","engine-claude-open/hover",
+            "engine-codex-open/idle","engine-codex-open/hover",
+            "voice/idle","voice/hover",
+            "listening/idle","listening/hover",
+            "send/idle","send/hover",
+            "stop/idle","stop/hover",
+            "avatar/idle","avatar/hover",
+            "avatar/busy-0","avatar/busy-1","avatar/busy-2","avatar/busy-3","avatar/busy-4",
+            "avatar/busy-5","avatar/busy-6","avatar/busy-7","avatar/busy-8",
+        )
+    }
+}
+const PULSE: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 6, 5, 4, 3, 2, 1];
+const BUSY: usize = (Control::Avatar as usize + 1) * 2;
+const PER_PROFILE: usize = BUSY + 9;
+static CONTROLS: [[&[u8]; PER_PROFILE]; super::FACES.len()] = [
+    profile!("builder"),
+    profile!("weaver"),
+    profile!("examiner"),
+    profile!("muse"),
+    profile!("sentinel"),
+    profile!("strategist"),
+    profile!("herald"),
+    profile!("supreme"),
+    profile!("keeper"),
+];
+const COUNT: usize = TILES.len() + super::FACES.len() * PER_PROFILE;
+fn image(i: usize) -> &'static [u8] {
+    if let Some(tile) = TILES.get(i) {
+        return tile;
+    }
+    let index = i - TILES.len();
+    CONTROLS[index / PER_PROFILE][index % PER_PROFILE]
+}
+impl Control {
+    fn index(self, order: usize, hot: bool) -> usize {
+        if order >= CONTROLS.len() {
+            return COUNT;
+        }
+        TILES.len() + order * PER_PROFILE + self as usize * 2 + usize::from(hot)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::tui::chat) struct Graphics {
     protocol: Protocol,
     force: bool,
     base: u32,
-    loaded: [bool; TILES.len()],
+    loaded: std::collections::BTreeSet<usize>,
     front: Vec<(usize, Rect, Color)>,
     next: Vec<(usize, Rect, Color)>,
 }
@@ -46,7 +117,7 @@ impl Graphics {
         self.protocol = Protocol::detect();
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
             // Reserve an unpredictable ID range for this invocation alone.
-            self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_fff0) + 1;
+            self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_fe00) + 1;
         }
     }
     pub(in crate::tui::chat) fn begin(&mut self) {
@@ -68,7 +139,7 @@ impl Graphics {
         self.next.retain(|(_, b, _)| !r.intersects(*b))
     }
     pub(super) fn push(&mut self, i: usize, r: Rect) -> bool {
-        if self.base == 0 || i >= TILES.len() || r.height == 0 || r.width < 2 {
+        if self.base == 0 || i >= COUNT || r.height == 0 || r.width < 2 {
             return false;
         }
         let h = r.height.min(r.width / 2);
@@ -79,6 +150,28 @@ impl Graphics {
             Color::Reset,
         ));
         true
+    }
+    pub(super) fn button(&mut self, r: Rect, order: usize, control: Control, hot: bool) -> bool {
+        self.push(control.index(order, hot), r)
+    }
+    pub(super) fn portrait(
+        &mut self,
+        buf: &mut Buffer,
+        r: Rect,
+        order: usize,
+        hot: bool,
+        phase: Option<f32>,
+    ) {
+        let id = if let Some(phase) = phase.filter(|_| order < CONTROLS.len()) {
+            // The Home clock advances three phase units per second while busy.
+            let frame = (phase / (3.0 * 0.1375)) as usize % PULSE.len();
+            TILES.len() + order * PER_PROFILE + BUSY + PULSE[frame]
+        } else {
+            Control::Avatar.index(order, hot)
+        };
+        if !self.push(id, r) {
+            assets::avatar(buf, r, order);
+        }
     }
     pub(super) fn avatar(&mut self, buf: &mut Buffer, r: Rect, i: usize) {
         if i >= 9 || !self.push(i, r) {
@@ -125,12 +218,12 @@ impl Graphics {
             }
             if self.protocol == Protocol::Iterm {
                 write!(updates, "\x1b[{};{}H\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio=1;doNotMoveCursor=1:{}\x07",
-                    r.y+1, r.x+1, TILES[i].len(), r.width, r.height, STANDARD.encode(TILES[i]))?;
+                    r.y+1, r.x+1, image(i).len(), r.width, r.height, STANDARD.encode(image(i)))?;
                 continue;
             }
             let id = self.base + i as u32;
-            if !self.loaded[i] {
-                let encoded = STANDARD.encode(TILES[i]);
+            if !self.loaded.contains(&i) {
+                let encoded = STANDARD.encode(image(i));
                 let mut chunks = encoded.as_bytes().chunks(4096).peekable();
                 let mut first = true;
                 while let Some(chunk) = chunks.next() {
@@ -143,7 +236,7 @@ impl Graphics {
                     updates.extend_from_slice(chunk);
                     updates.extend_from_slice(b"\x1b\\");
                 }
-                self.loaded[i] = true;
+                self.loaded.insert(i);
             }
             write!(
                 updates,
@@ -162,10 +255,8 @@ impl Graphics {
         Ok(())
     }
     pub(in crate::tui::chat) fn finish(&mut self, mut out: impl Write) -> io::Result<()> {
-        for (i, &loaded) in self.loaded.iter().enumerate() {
-            if loaded {
-                write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", self.base + i as u32)?;
-            }
+        for &i in &self.loaded {
+            write!(out, "\x1b_Ga=d,d=I,i={},q=2\x1b\\", self.base + i as u32)?;
         }
         out.flush()
     }
@@ -215,6 +306,56 @@ mod tests {
     }
 
     #[test]
+    fn every_order_keeps_its_own_controls_and_ping_pong_frames() {
+        let mut g = Graphics {
+            protocol: Protocol::Kitty,
+            base: 100,
+            ..Default::default()
+        };
+        let area = Rect::new(0, 0, 6, 3);
+        let mut buf = Buffer::empty(area);
+        for (i, (_, order, _)) in super::super::FACES.iter().enumerate() {
+            let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/tui/chat/render")
+                .join("home")
+                .join("assets/kitty")
+                .join(order.to_ascii_lowercase());
+            for (control, name) in [
+                (Control::Attach, "attach"),
+                (Control::Attached, "attach-marked"),
+                (Control::Claude, "engine-claude"),
+                (Control::ClaudeOpen, "engine-claude-open"),
+                (Control::Codex, "engine-codex"),
+                (Control::CodexOpen, "engine-codex-open"),
+                (Control::Send, "send"),
+                (Control::Stop, "stop"),
+                (Control::Listening, "listening"),
+                (Control::Voice, "voice"),
+                (Control::Avatar, "avatar"),
+            ] {
+                for (hot, state) in [(false, "idle"), (true, "hover")] {
+                    let file = folder.join(name).join(format!("{state}.png"));
+                    assert_eq!(image(control.index(i, hot)), std::fs::read(file).unwrap());
+                }
+            }
+            for (frame, n) in PULSE.iter().enumerate() {
+                g.begin();
+                g.portrait(
+                    &mut buf,
+                    area,
+                    i,
+                    false,
+                    Some((frame as f32 + 0.5) * 3.0 * 0.1375),
+                );
+                assert_eq!(
+                    image(g.next[0].0),
+                    std::fs::read(folder.join(format!("avatar/busy-{n}.png"))).unwrap()
+                );
+            }
+        }
+        assert!(!g.button(area, usize::MAX, Control::Stop, false));
+    }
+    #[test]
     fn only_bundled_tiles_are_uploaded_and_unchanged_frames_are_silent() {
         let mut g = Graphics {
             protocol: Protocol::Kitty,
@@ -222,9 +363,10 @@ mod tests {
             ..Default::default()
         };
         let r = Rect::new(3, 4, 6, 3);
-        assert!(!g.push(TILES.len(), r));
+        assert!(!g.push(COUNT, r));
         let mut bytes = Vec::new();
-        for (i, tile) in TILES.iter().enumerate() {
+        for i in 0..COUNT {
+            let tile = image(i);
             assert!(tile.starts_with(b"\x89PNG\r\n\x1a\n"));
             g.begin();
             assert!(g.push(i, r));
@@ -244,7 +386,7 @@ mod tests {
                 assert!(body.len() <= 4096);
                 data.push_str(body)
             }
-            assert_eq!(STANDARD.decode(data).unwrap(), *tile);
+            assert_eq!(STANDARD.decode(data).unwrap(), tile);
             bytes.clear();
             g.sync(&mut bytes).unwrap();
             assert!(bytes.is_empty());
@@ -253,8 +395,8 @@ mod tests {
         g.sync(&mut bytes).unwrap();
         g.finish(&mut bytes).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
-        assert!(s.contains(&format!("d=i,i={},p=1", 99 + TILES.len())));
-        assert_eq!(s.matches("d=I,i=").count(), TILES.len());
+        assert!(s.contains(&format!("d=i,i={},p=1", 99 + COUNT)));
+        assert_eq!(s.matches("d=I,i=").count(), COUNT);
     }
 
     #[test]

@@ -55,6 +55,18 @@ pub(super) fn avatar(buf: &mut Buffer, area: Rect, order: usize) {
 #[derive(Clone, Copy)]
 pub(super) struct Logo(usize, char);
 impl Logo {
+    const CLAUDE: usize = 9;
+    const CODEX: usize = 10;
+    pub(super) fn control(self, open: bool) -> Option<super::graphics::Control> {
+        use super::graphics::Control;
+        match (self.0, open) {
+            (Self::CLAUDE, true) => Some(Control::ClaudeOpen),
+            (Self::CLAUDE, false) => Some(Control::Claude),
+            (Self::CODEX, true) => Some(Control::CodexOpen),
+            (Self::CODEX, false) => Some(Control::Codex),
+            _ => None,
+        }
+    }
     pub(super) fn for_harness(name: &str) -> Self {
         // The controller supplies lowercase IDs on the hot path.
         let lower;
@@ -65,8 +77,8 @@ impl Logo {
             name
         };
         match key {
-            "claude" | "claude code" => Self(9, '✳'),
-            "codex" => Self(10, '⬡'),
+            "claude" | "claude code" => Self(Self::CLAUDE, '✳'),
+            "codex" => Self(Self::CODEX, '⬡'),
             "copilot" | "copilot-cli" | "github copilot cli" => Self(13, '◉'),
             "agy" | "antigravity cli" => Self(14, '✦'),
             _ => Self(usize::MAX, '›'),

@@ -1,5 +1,6 @@
 use super::super::Composer;
 use super::*;
+use graphics::Control;
 
 pub(super) fn dim(buf: &mut Buffer, area: Rect) {
     shade(buf, area, 68)
@@ -59,7 +60,10 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let tile_height = 1 + extra;
     let y = r.bottom() - 1 - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
-    app.home.graphics.avatar(buf, pic, app.home.order);
+    let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
+    app.home
+        .graphics
+        .portrait(buf, pic, app.home.order, app.home.hot(Action::Order), pulse);
     app.home.hit(pic, Action::Order);
     if let Some(file) = &app.home.file {
         let a = Rect::new(r.x + 2, box_r.y + 1, r.width - 7, preview);
@@ -120,6 +124,23 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         left += span;
         let tile = Rect::new(target.x, y, (span - 1).max(2), tile_height);
         let hot = app.home.hot(a);
+        let control = match a {
+            Action::File if app.home.file.is_some() => Some(Control::Attached),
+            Action::File => Some(Control::Attach),
+            Action::Harness => assets::Logo::for_harness(app.home_harness())
+                .control(app.home.menu == Menu::Harness),
+            Action::Stop if app.home.voice.is_some() => Some(Control::Listening),
+            Action::Stop => Some(Control::Stop),
+            Action::Voice => Some(Control::Voice),
+            Action::Send => Some(Control::Send),
+            _ => None,
+        };
+        if roomy
+            && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, hot))
+        {
+            app.home.hit(target, a);
+            continue;
+        }
         let tint = match a {
             Action::Stop | Action::Send => mix(theme::home::RIM, accent, if hot { 95 } else { 81 }),
             Action::Harness if app.home.menu == Menu::Harness => mix(SURFACE, INK, 10),

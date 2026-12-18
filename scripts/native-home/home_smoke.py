@@ -109,7 +109,7 @@ class GraphicsStream:
                 if opt["m"]=="0":
                     body=b"".join(self.pieces)
                     png=base64.b64decode(body,validate=True)
-                    assert png.startswith(b"\x89PNG") and struct.unpack(">II",png[16:24])==(64,64)
+                    assert png.startswith(b"\x89PNG") and struct.unpack(">II",png[16:24]) in {(64,64), (204,204), (256,256)}
                     self.images[self.image_id]=body.decode()
                     self.seen.add(png)
                     self.pieces.clear()
@@ -220,12 +220,32 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         assert screen.display[4][1] == "╭" and screen.display[6][1] == "╰"
         assert screen.display[5][2] == "⌄"
         assert "F3 Review" in screen.display[-1]
+        if graphics:
+            renderer = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render"
+            tiles = renderer / "home" / "assets" / "kitty"
+
+            def displayed(name):
+                png = (tiles / f"{name}.png").read_bytes()
+                until = time.monotonic() + 5
+                while time.monotonic() < until:
+                    if any(base64.b64decode(item[-1]) == png for item in screen.placements.values()):
+                        return
+                    pump(0.05)
+                raise AssertionError(f"Missing active control {name}")
+
+            for tile in ("avatar", "attach", "voice"):
+                displayed(f"builder/{tile}/idle")
+            # Move over the actual artwork and back to the header.
+            x, y, w, h, _ = next(item for item in screen.placements.values()
+                                 if base64.b64decode(item[-1]) == (tiles / "builder/voice/idle.png").read_bytes())
+            send(f"\x1b[<35;{x+w//2+1};{y+h//2+1}M".encode())
+            displayed("builder/voice/hover")
+            send(b"\x1b[<35;1;1M")
+            displayed("builder/voice/idle")
         if harnesses:
             send(b"\x1bh")
             expect("Harness", "Codex", "Claude", "Copilot")
             if graphics:
-                renderer = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render"
-                tiles = renderer / "home" / "assets" / "kitty"
                 for name in ("claude", "codex", "copilot"):
                     assert (tiles / f"{name}.png").read_bytes() in stream.seen, name
             snapshot(captures, "08-harness", screen)
@@ -263,6 +283,9 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         expect("Project path", "swatch.png")
         send(b"\r")
         expect("swatch.png", "2×1", draft, absent=("Project path",))
+        if graphics:
+            for tile in ("avatar", "attach-marked", "send"):
+                displayed(f"weaver/{tile}/idle")
         snapshot(captures, "04-attachment", screen)
         click("swatch.png")
         expect("Project reference", "Esc back")
