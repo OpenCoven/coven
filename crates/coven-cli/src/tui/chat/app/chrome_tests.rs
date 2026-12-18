@@ -202,3 +202,35 @@ fn project_drawer_preserves_the_composer_and_scopes_clicks() {
     assert!(!app.browser.open);
     assert!(client.launched.borrow().is_empty());
 }
+
+#[test]
+#[ignore = "manual streaming, cached typing, scroll and resize frame latency"]
+fn measure_native_stream_frames() {
+    use ratatui::{backend::TestBackend, layout::Rect, Terminal};
+    let (mut app, _) = app_with_client(RecordingChatClient::default());
+    app.prefer_live_chat();
+    app.push_user_message("Check the code");
+    app.is_responding = true;
+    app.partial_reply = format!("## Result\n\n```rust\n{}", "let value = compute(42); // check\n".repeat(1450));
+    let mut terminal = Terminal::new(TestBackend::new(132, 42)).unwrap();
+    for workload in ["stream", "type", "scroll", "resize"] {
+        let mut times = Vec::new();
+        for i in 0..105 {
+            let start = Instant::now();
+            match workload {
+                "stream" => app.partial_reply.push_str("let y = 1;\n"),
+                "type" => app.insert_char('x'),
+                "scroll" => app.scroll_offset = app.scroll_offset.saturating_sub(2),
+                _ => {
+                    let r = if i % 2 == 0 {Rect::new(0,0,80,24)} else {Rect::new(0,0,160,48)};
+                    terminal.backend_mut().resize(r.width,r.height);
+                    terminal.resize(r).unwrap();
+                }
+            }
+            terminal.draw(|f| crate::tui::chat::render::render_ui(f, &mut app)).unwrap();
+            if i>=5 {times.push(start.elapsed())}
+        }
+        times.sort();
+        println!("{workload} large code block median {:?} p95 {:?} p99 {:?} max {:?}",times[49],times[94],times[98],times[99]);
+    }
+}
