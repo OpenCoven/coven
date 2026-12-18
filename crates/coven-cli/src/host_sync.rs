@@ -109,9 +109,57 @@ fn identities(path: &Path) -> Result<(bool, Vec<(u64, u64)>)> {
     Ok((itself, chain))
 }
 
+#[cfg(windows)]
+type FolderIdentity = (u64, [u8; 16]);
+
+/// Volume serial number and 128-bit file ID of each existing directory from
+/// `path` upward, and whether `path` itself exists (then it is first). A UNC
+/// path, a mapped drive or a second mount point can name one folder by two
+/// paths that `canonicalize` leaves apart (#2003). Each directory is opened
+/// following reparse points, so the identity is the folder the path reaches.
+/// An identity that cannot be read refuses: there is no fallback to paths.
+#[cfg(windows)]
+fn identities(path: &Path) -> Result<(bool, Vec<FolderIdentity>)> {
+    folder_identities(path, crate::ward::windows_file_identity_from_open_file)
+}
+
+#[cfg(windows)]
+fn folder_identities(
+    path: &Path,
+    read_identity: impl Fn(&std::fs::File) -> Result<FolderIdentity>,
+) -> Result<(bool, Vec<FolderIdentity>)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let mut chain = Vec::new();
+    let mut itself = false;
+    for (depth, ancestor) in path.ancestors().enumerate() {
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(ancestor);
+        match opened {
+            Ok(file) => {
+                let identity = read_identity(&file).with_context(|| {
+                    format!("cannot read the folder identity of {}", ancestor.display())
+                })?;
+                itself |= depth == 0;
+                chain.push(identity);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot open {}", ancestor.display()))
+            }
+        }
+    }
+    Ok((itself, chain))
+}
+
 /// Whether `left` and `right` are the same directory, or one lies inside the
 /// other, by filesystem identity rather than by path.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn same_place(left: &Path, right: &Path) -> Result<bool> {
     let (left_exists, left_chain) = identities(left)?;
     let (right_exists, right_chain) = identities(right)?;
@@ -119,10 +167,9 @@ fn same_place(left: &Path, right: &Path) -> Result<bool> {
         || (left_exists && right_chain.contains(&left_chain[0])))
 }
 
-/// The standard library has no stable file identity on Windows, so there the
-/// path comparison stands alone. A mapped drive and its UNC path can still
-/// name one folder twice.
-#[cfg(not(unix))]
+/// No file identity is read on other platforms, so the path comparison
+/// stands alone there.
+#[cfg(not(any(unix, windows)))]
 fn same_place(_left: &Path, _right: &Path) -> Result<bool> {
     Ok(false)
 }
@@ -908,14 +955,17 @@ mod tests {
                 );
             }
         }
-        let home = profile.init(&workers, "/host/init", &alias(&profile.home).join("castle"));
-        assert_eq!(home.status, 409, "{}", home.body);
-        assert!(
-            home.body
-                .contains("keep the daemon home and Castle folder separate"),
-            "{}",
-            home.body
-        );
+        for route in ["/host/init", "/host/castles/research/init"] {
+            let home = profile.init(&workers, route, &alias(&profile.home).join("castle"));
+            assert_eq!(home.status, 409, "{}", home.body);
+            assert_eq!(code(&home), FAILED);
+            assert!(
+                home.body
+                    .contains("keep the daemon home and Castle folder separate"),
+                "{}",
+                home.body
+            );
+        }
         assert_eq!(
             tree(&profile.base),
             before,
@@ -923,6 +973,109 @@ mod tests {
         );
 
         // A separate folder reached through the firmlink still binds.
+        let root = alias(&profile.base.join("Coven"));
+        let response = profile.init(&workers, "/host/init", &root);
+        assert_eq!(response.status, 200, "{}", response.body);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_folder_identity_refuses_even_for_an_existing_ancestor() {
+        let profile = Profile::new();
+        for root in [profile.workspace.clone(), profile.workspace.join("missing")] {
+            let error = folder_identities(&root, |_| {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+            })
+            .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("cannot read the folder identity"));
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    /// The administrative share names a local folder by a UNC path that
+    /// `canonicalize` keeps apart from its drive-letter path, so only an
+    /// identity comparison sees the overlap (#2003).
+    #[cfg(windows)]
+    #[test]
+    fn init_refuses_a_root_that_reaches_a_workspace_or_the_home_through_a_unc_path() {
+        let profile = Profile::new();
+        profile.configure(&[&profile.workspace]);
+        let workers = profile.workers();
+        let alias = |path: &Path| {
+            let text = path.to_str().unwrap();
+            let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+            let (drive, rest) = text.split_once(r":\").unwrap();
+            PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"))
+        };
+        let workspace = alias(&profile.workspace);
+        assert!(
+            workspace.is_dir(),
+            "the administrative share does not reach {}",
+            workspace.display()
+        );
+        // Reading a unique marker independently confirms the share target
+        // before comparing the IDs reported through the two namespaces.
+        let marker = Uuid::new_v4().to_string();
+        std::fs::write(profile.workspace.join("marker"), marker.as_bytes()).unwrap();
+        assert_eq!(
+            std::fs::read(workspace.join("marker")).unwrap(),
+            marker.as_bytes()
+        );
+        let local = identities(&profile.workspace).unwrap();
+        let shared = identities(&workspace).unwrap();
+        assert!(local.0 && shared.0);
+        assert_eq!(
+            local.1[0], shared.1[0],
+            "SMB reports a different folder identity"
+        );
+        // Record what `canonicalize` does with the alias: if it resolved it to
+        // the drive-letter path, the path comparison alone would catch it.
+        assert_ne!(
+            workspace.canonicalize().unwrap(),
+            profile.workspace,
+            "canonicalize resolves the UNC alias"
+        );
+        let refused = [
+            ("equal", workspace.clone()),
+            ("inside", workspace.join("castle")),
+            ("containing", alias(&profile.base.join("familiars"))),
+        ];
+        let before = tree(&profile.base);
+        for (case, root) in &refused {
+            for route in ["/host/init", "/host/castles/research/init"] {
+                let response = profile.init(&workers, route, root);
+                assert_eq!(response.status, 409, "{case}: {}", response.body);
+                assert_eq!(
+                    code(&response),
+                    WORKSPACE_OVERLAP,
+                    "{case}: {}",
+                    response.body
+                );
+            }
+        }
+        for route in ["/host/init", "/host/castles/research/init"] {
+            let home = profile.init(&workers, route, &alias(&profile.home).join("castle"));
+            assert_eq!(home.status, 409, "{}", home.body);
+            assert_eq!(code(&home), FAILED);
+            assert!(
+                home.body
+                    .contains("keep the daemon home and Castle folder separate"),
+                "{}",
+                home.body
+            );
+        }
+        assert_eq!(
+            tree(&profile.base),
+            before,
+            "a refused init wrote something"
+        );
+
+        // A separate folder reached through the share still binds.
         let root = alias(&profile.base.join("Coven"));
         let response = profile.init(&workers, "/host/init", &root);
         assert_eq!(response.status, 200, "{}", response.body);
