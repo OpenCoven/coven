@@ -222,7 +222,8 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             send(b"\x1bh")
             expect("Harness", "Codex", "Claude", "Copilot")
             if graphics:
-                tiles = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render/home/assets/kitty"
+                renderer = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render"
+                tiles = renderer / "home" / "assets" / "kitty"
                 for name in ("claude", "codex", "copilot"):
                     assert (tiles / f"{name}.png").read_bytes() in stream.seen, name
             snapshot(captures, "08-harness", screen)
