@@ -2584,6 +2584,9 @@ fn check_owned_by_current_user(path: &Path, owner_uid: u32, euid: u32) -> Result
     Ok(())
 }
 
+const COVEN_HOME_RECOVERY: &str = "Check COVEN_HOME and access to its parent directory. Keep existing files in place. \
+    For a separate profile, set COVEN_HOME to a new private directory you own and retry `coven doctor`.";
+
 #[cfg(unix)]
 pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
     // Fail closed if the home already exists as a symlink: following it would
@@ -2593,7 +2596,7 @@ pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(coven_home) {
         if metadata.file_type().is_symlink() {
             anyhow::bail!(
-                "refusing to use Coven home {}: path is a symlink",
+                "refusing to use Coven home {}: path is a symlink. {COVEN_HOME_RECOVERY}",
                 coven_home.display()
             );
         }
@@ -2602,8 +2605,12 @@ pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
         check_owned_by_current_user(coven_home, metadata.uid(), unsafe { libc::geteuid() })?;
     }
     if !coven_home.is_dir() {
-        crate::durable_fs::create_dir_all(coven_home)
-            .with_context(|| format!("failed to create Coven home {}", coven_home.display()))?;
+        crate::durable_fs::create_dir_all(coven_home).with_context(|| {
+            format!(
+                "failed to create Coven home {}. {COVEN_HOME_RECOVERY}",
+                coven_home.display()
+            )
+        })?;
     }
     std::fs::set_permissions(coven_home, std::fs::Permissions::from_mode(0o700)).with_context(
         || {
@@ -2622,14 +2629,18 @@ pub(crate) fn ensure_private_coven_home(coven_home: &Path) -> Result<()> {
     if let Ok(metadata) = std::fs::symlink_metadata(coven_home) {
         if metadata.file_type().is_symlink() {
             anyhow::bail!(
-                "refusing to use Coven home {}: path is a symlink",
+                "refusing to use Coven home {}: path is a symlink. {COVEN_HOME_RECOVERY}",
                 coven_home.display()
             );
         }
     }
     if !coven_home.is_dir() {
-        crate::durable_fs::create_dir_all(coven_home)
-            .with_context(|| format!("failed to create Coven home {}", coven_home.display()))?;
+        crate::durable_fs::create_dir_all(coven_home).with_context(|| {
+            format!(
+                "failed to create Coven home {}. {COVEN_HOME_RECOVERY}",
+                coven_home.display()
+            )
+        })?;
     }
     #[cfg(windows)]
     set_windows_owner_only_directory_security(coven_home)?;
@@ -14569,6 +14580,10 @@ mod tests {
             error.to_string().contains("symlink"),
             "error should name the symlink cause, got: {error}"
         );
+        assert!(error.to_string().contains("COVEN_HOME"));
+        assert!(error.to_string().contains("coven doctor"));
+        assert_eq!(std::fs::read_link(link)?, target);
+        assert!(std::fs::read_dir(target)?.next().is_none());
         Ok(())
     }
 

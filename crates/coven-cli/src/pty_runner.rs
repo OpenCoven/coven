@@ -5758,6 +5758,17 @@ fn spawn_piped_with_protocol(
                 Err(poisoned) => poisoned.into_inner().finish(),
             }
         }
+        // On Darwin a descendant fork can finish after both Stop and
+        // the guardian signalled the group. Even one inherited pipe can
+        // block a drain forever. WNOWAIT now proves the leader has exited
+        // and reserves its PID until child.wait() below. Sweep once here,
+        // never on a failed wait or from a handle that may outlive reaping.
+        #[cfg(target_os = "macos")]
+        let containment_cleanup_failed = {
+            let sweep_failed =
+                !pre_reap_wait_failed && terminate_unix_process_group(process_group_pid).is_err();
+            containment_cleanup_failed || sweep_failed
+        };
         // Tree termination closes every inherited output pipe. Join both
         // drains before publishing quiescence so no observer callback can run
         // after `/kill` or shutdown reports completion.
@@ -7426,6 +7437,38 @@ mod tests {
             "successful root exit left closed-pipe descendant {descendant_pid} running"
         );
         drop(process_tree);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn piped_wait_contains_late_group_member_before_joining_drains() -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let pid_file = temp_dir.path().join("late.pid");
+        let command = HarnessCommand::fixture(
+            "/bin/sh",
+            vec![
+                "-c".to_string(),
+                r#"read -r go || exit 1; /bin/sleep 4 & echo $! > "$1"; exit 0"#.to_string(),
+                "late-descendant".to_string(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+            temp_dir.path().to_path_buf(),
+        );
+        let session = spawn_piped_with_observer(&command, None, false)?;
+        let (mut input, tree) = session.activate(|input, tree| Ok((input, tree)))?;
+
+        // Model a fork that becomes visible only after both cancellation
+        // signals have been spent. Do not depend on racing a real fork.
+        tree.process_tree.lock().unwrap().0.terminated = true;
+        tree.guardian.lock().unwrap().disarm();
+        input.write_all(b"go\n")?;
+        drop(input);
+        let descendant = await_piped_descendant_pid(&pid_file)?;
+        tree.terminate_and_wait(Duration::from_secs(1))?;
+        assert!(super::process_exit_test::macos_process_has_exited(
+            descendant
+        )?);
         Ok(())
     }
 

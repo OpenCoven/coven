@@ -365,8 +365,18 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_sessions_created_at
             ON sessions(created_at DESC);
 
+        CREATE INDEX IF NOT EXISTS idx_sessions_created_at_id
+            ON sessions(created_at DESC, id DESC);
+
         CREATE INDEX IF NOT EXISTS idx_events_session_created_at
             ON events(session_id, created_at);
+
+        -- Keyset event-tail queries filter `WHERE session_id = ? AND rowid > ?
+        -- ORDER BY rowid ASC LIMIT ?`. A rowid table index on `(session_id)`
+        -- stores keys in `(session_id, rowid)` order so tail polls seek
+        -- directly without scanning or temp-sorting the whole session.
+        CREATE INDEX IF NOT EXISTS idx_events_session_id
+            ON events(session_id);
 
         CREATE TABLE IF NOT EXISTS session_handoffs (
             id TEXT PRIMARY KEY NOT NULL,
@@ -1234,6 +1244,16 @@ fn ensure_archived_at_column(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE sessions ADD COLUMN archived_at TEXT", [])
             .context("failed to add sessions.archived_at column")?;
     }
+    // Idempotent — covers both fresh stores and legacy migrations. Active
+    // session pages and overview scans filter `WHERE archived_at IS NULL` in
+    // `(created_at DESC, id DESC)` order.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_active_created_at_id
+            ON sessions(created_at DESC, id DESC)
+            WHERE archived_at IS NULL",
+        [],
+    )
+    .context("failed to create active sessions keyset index")?;
 
     Ok(())
 }

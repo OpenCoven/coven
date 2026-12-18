@@ -4,6 +4,7 @@
 use super::*;
 use schema::Adjunct;
 
+pub(super) mod acceptance;
 mod registration;
 #[cfg(test)]
 mod tests;
@@ -66,8 +67,7 @@ fn prior(conn: &Connection, root: &str) -> Result<Option<(i64, String)>> {
     Ok(conn.query_row("SELECT revision,pin FROM automation_psyche_finite_v1 WHERE root=?1 AND kind='terms' ORDER BY revision DESC LIMIT 1",[root],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
 }
 
-// Deliberately internal until the trusted acceptance reader is connected.
-#[allow(dead_code)]
+// Production callers install only in the same transaction as signed acceptance.
 pub(crate) fn install(tx: &Transaction<'_>, t: &Terms) -> Result<()> {
     ensure!(
         !t.root.is_empty()

@@ -3069,8 +3069,8 @@ mod pair_outcomes {
         assert!(run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).is_err());
         assert!(packet(&home.conn, KEY).unwrap().is_none());
 
+        finite::acceptance::exercise(&home.conn, home.path(), &t).unwrap();
         let tx = home.conn.unchecked_transaction().unwrap();
-        finite::install(&tx, &t).unwrap();
         let mut other: finite::Terms = serde_json::from_value(json!(t)).unwrap();
         other.pin = sha("other agreement");
         other.root = "other-root".into();
