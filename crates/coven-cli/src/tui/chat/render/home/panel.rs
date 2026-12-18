@@ -123,13 +123,24 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         let icon = Rect::new(tile.x, tile.y + tile.height / 2, tile.width, 1);
         match a {
             Action::Harness => {
-                let harness = app.home_harness().to_owned();
-                app.home.graphics.harness(buf, icon, &harness);
+                let logo = assets::Logo::for_harness(app.home_harness());
+                app.home.graphics.harness(
+                    buf,
+                    Rect {
+                        width: tile.width.min(4),
+                        ..tile
+                    },
+                    logo,
+                );
                 if key > 4 {
                     text(
                         buf,
-                        Rect::new(target.right() - 1, y + tile_height / 2, 1, 1),
-                        "⌄",
+                        Rect::new(tile.right() - 1, icon.y, 1, 1),
+                        if app.home.menu == Menu::Harness {
+                            "⌃"
+                        } else {
+                            "⌄"
+                        },
                         DIM,
                         false,
                     )
@@ -547,6 +558,8 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     let available = area.height - 5;
     let step = if grid {
         (available / 3).clamp(1, 6)
+    } else if m == Menu::Harness && usize::from(available) >= count.saturating_mul(3) {
+        3
     } else if usize::from(available) >= count.saturating_mul(2) {
         2
     } else {
@@ -698,7 +711,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                         x: cell.x + 2,
                         ..cell
                     },
-                    &app.agents[i].harness,
+                    assets::Logo::for_harness(&app.agents[i].harness),
                 );
                 7
             } else {
@@ -706,14 +719,34 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             };
             text(
                 buf,
-                Rect::new(cell.x + offset, cell.y, cell.width - offset - 1, 1),
+                Rect::new(
+                    cell.x + offset,
+                    cell.y + (step - 1) / 2,
+                    cell.width - offset - 1,
+                    1,
+                ),
                 &name,
                 if selected || hover || focus { INK } else { DIM },
                 selected,
             )
         }
+        if m == Menu::Harness && selected {
+            text(
+                buf,
+                Rect::new(cell.right() - 2, cell.y + (step - 1) / 2, 1, 1),
+                "✓",
+                tint,
+                true,
+            );
+        }
         if focus || hover {
-            text(buf, Rect::new(cell.x, cell.y, 1, 1), "›", tint, true)
+            text(
+                buf,
+                Rect::new(cell.x, cell.y + if grid { 0 } else { (step - 1) / 2 }, 1, 1),
+                "›",
+                tint,
+                true,
+            )
         }
         app.home.hit(cell, Action::Item(i))
     }

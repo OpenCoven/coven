@@ -51,17 +51,34 @@ pub(super) fn avatar(buf: &mut Buffer, area: Rect, order: usize) {
     }
 }
 
-pub(super) fn harness(buf: &mut Buffer, area: Rect, name: &str) {
-    let glyph = match name.to_ascii_lowercase().as_str() {
-        "claude" | "claude code" => '✳',
-        "codex" => '⬡',
-        "copilot" | "copilot-cli" | "github copilot cli" => '◈',
-        "agy" => '△',
-        _ => '›',
-    };
-    mark(buf, area, glyph);
+// Use the actual harness identifier, independent of the account or visual profile.
+#[derive(Clone, Copy)]
+pub(super) struct Logo(usize, char);
+impl Logo {
+    pub(super) fn for_harness(name: &str) -> Self {
+        // The controller supplies lowercase IDs on the hot path.
+        let lower;
+        let key = if name.bytes().any(|c| c.is_ascii_uppercase()) {
+            lower = name.to_ascii_lowercase();
+            &lower
+        } else {
+            name
+        };
+        match key {
+            "claude" | "claude code" => Self(9, '✳'),
+            "codex" => Self(10, '⬡'),
+            "copilot" | "copilot-cli" | "github copilot cli" => Self(13, '◉'),
+            "agy" | "antigravity cli" => Self(14, '✦'),
+            _ => Self(usize::MAX, '›'),
+        }
+    }
+    pub(super) fn tile(self) -> usize {
+        self.0
+    }
+    pub(super) fn draw(self, buf: &mut Buffer, area: Rect) {
+        mark(buf, area, self.1);
+    }
 }
-
 fn mark(buf: &mut Buffer, area: Rect, glyph: char) {
     if !area.is_empty() {
         let x = area.left() + area.width / 2;
@@ -118,11 +135,11 @@ mod tests {
         avatar(&mut buf, Rect::default(), usize::MAX);
         avatar(&mut buf, Rect::new(0, 0, 1, 1), 4);
         assert_eq!(buf, Buffer::empty(area));
-        harness(&mut buf, area, "Claude Code");
+        Logo::for_harness("Claude Code").draw(&mut buf, area);
         let claude = buf.clone();
-        harness(&mut buf, area, "codex");
+        Logo::for_harness("codex").draw(&mut buf, area);
         assert_ne!(buf, claude);
-        harness(&mut buf, area, "unknown");
+        Logo::for_harness("unknown").draw(&mut buf, area);
         assert_eq!(buf[(2, 1)].symbol(), "›");
     }
 }

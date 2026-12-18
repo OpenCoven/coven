@@ -13,7 +13,7 @@ use std::io::{self, Write};
 macro_rules! tiles {
     ($($name:literal),*) => {[$(include_bytes!(concat!("assets/kitty/", $name, ".png")) as &[u8]),*]};
 }
-const TILES: [&[u8]; 13] = tiles!(
+const TILES: [&[u8]; 15] = tiles!(
     "builder",
     "weaver",
     "examiner",
@@ -26,7 +26,9 @@ const TILES: [&[u8]; 13] = tiles!(
     "claude",
     "codex",
     "clip",
-    "mic"
+    "mic",
+    "copilot",
+    "agy"
 );
 
 #[derive(Default)]
@@ -34,7 +36,7 @@ pub(in crate::tui::chat) struct Graphics {
     protocol: Protocol,
     force: bool,
     base: u32,
-    loaded: [bool; 13],
+    loaded: [bool; TILES.len()],
     front: Vec<(usize, Rect, Color)>,
     next: Vec<(usize, Rect, Color)>,
 }
@@ -83,14 +85,9 @@ impl Graphics {
             assets::avatar(buf, r, i)
         }
     }
-    pub(super) fn harness(&mut self, buf: &mut Buffer, r: Rect, label: &str) {
-        let i = match label.to_ascii_lowercase().as_str() {
-            "claude" | "claude code" => 9,
-            "codex" => 10,
-            _ => TILES.len(),
-        };
-        if !self.push(i, r) {
-            assets::harness(buf, r, label)
+    pub(super) fn harness(&mut self, buf: &mut Buffer, r: Rect, logo: assets::Logo) {
+        if !self.push(logo.tile(), r) {
+            logo.draw(buf, r)
         }
     }
     pub(in crate::tui::chat) fn sync(&mut self, mut out: impl Write) -> io::Result<()> {
@@ -177,6 +174,47 @@ impl Graphics {
 mod tests {
     use super::*;
     #[test]
+    fn picker_and_composer_use_the_supplied_logos_at_both_scales() {
+        let mut graphics = Graphics {
+            protocol: Protocol::Kitty,
+            base: 1,
+            ..Default::default()
+        };
+        let mut buf = Buffer::empty(Rect::new(0, 0, 8, 4));
+        for (name, png) in [
+            (
+                "claude",
+                include_bytes!("assets/kitty/claude.png").as_slice(),
+            ),
+            ("codex", include_bytes!("assets/kitty/codex.png").as_slice()),
+            (
+                "copilot",
+                include_bytes!("assets/kitty/copilot.png").as_slice(),
+            ),
+            ("agy", include_bytes!("assets/kitty/agy.png").as_slice()),
+        ] {
+            for h in [1, 2] {
+                graphics.begin();
+                let area = Rect::new(1, 1, 4, h);
+                graphics.harness(&mut buf, area, assets::Logo::for_harness(name));
+                let &[(id, placement, _)] = graphics.next.as_slice() else {
+                    panic!("missing {name}");
+                };
+                assert_eq!(TILES[id], png);
+                assert_eq!(placement.intersection(area), placement);
+                assert_eq!(placement.width, 2 * h);
+            }
+        }
+        graphics.begin();
+        graphics.harness(
+            &mut buf,
+            Rect::new(0, 0, 4, 1),
+            assets::Logo::for_harness("unknown"),
+        );
+        assert!(graphics.next.is_empty());
+    }
+
+    #[test]
     fn only_bundled_tiles_are_uploaded_and_unchanged_frames_are_silent() {
         let mut g = Graphics {
             protocol: Protocol::Kitty,
@@ -184,7 +222,7 @@ mod tests {
             ..Default::default()
         };
         let r = Rect::new(3, 4, 6, 3);
-        assert!(!g.push(13, r));
+        assert!(!g.push(TILES.len(), r));
         let mut bytes = Vec::new();
         for (i, tile) in TILES.iter().enumerate() {
             assert!(tile.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -215,8 +253,8 @@ mod tests {
         g.sync(&mut bytes).unwrap();
         g.finish(&mut bytes).unwrap();
         let s = std::str::from_utf8(&bytes).unwrap();
-        assert!(s.contains("d=i,i=112,p=1"));
-        assert_eq!(s.matches("d=I,i=").count(), 13);
+        assert!(s.contains(&format!("d=i,i={},p=1", 99 + TILES.len())));
+        assert_eq!(s.matches("d=I,i=").count(), TILES.len());
     }
 
     #[test]

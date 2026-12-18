@@ -143,7 +143,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         env[key] = str(path)
     if harnesses:
-        for name in ("claude","codex"):
+        for name in ("claude","codex","copilot"):
             tool = Path(env["PATH"])/name
             tool.write_text('#!/bin/sh\ncase "$1" in --version|-V) echo "fixture 1.0";; *) echo launched > called; exit 1;; esac\n')
             tool.chmod(0o700)
@@ -220,7 +220,11 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         assert screen.display[5][1] == "╭" and screen.display[7][1] == "╰"
         if harnesses:
             send(b"\x1bh")
-            expect("Harness", "Codex", "Claude")
+            expect("Harness", "Codex", "Claude", "Copilot")
+            if graphics:
+                tiles = Path(__file__).resolve().parents[2] / "crates/coven-cli/src/tui/chat/render/home/assets/kitty"
+                for name in ("claude", "codex", "copilot"):
+                    assert (tiles / f"{name}.png").read_bytes() in stream.seen, name
             snapshot(captures, "08-harness", screen)
             send(b"\x1b")
             expect(welcome, absent=("Harness",))
@@ -331,7 +335,7 @@ if __name__ == "__main__":
     parser.add_argument("--screenshots", type=Path, help="write terminal captures as HTML and text")
     parser.add_argument("--kitty", action="store_true", help="emulate Kitty graphics and verify cleanup")
     parser.add_argument("--voice", action="store_true", help="use a temporary offline dictation fixture")
-    parser.add_argument("--harnesses",action="store_true",help="provide two local non-networked harness fixtures")
+    parser.add_argument("--harnesses",action="store_true",help="provide local non-networked harness fixtures")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="coven-home-") as tmp:
         smoke(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots, args.kitty, args.voice, args.harnesses)
