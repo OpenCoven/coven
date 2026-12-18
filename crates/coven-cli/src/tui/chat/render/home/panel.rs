@@ -370,7 +370,8 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let order = app.home.order;
     let layered = app.home.graphics.layered();
     let head_h = if r.height >= 12 { 3 } else { 2 };
-    let toggle = Rect::new(1, 1, if layered { 6 } else { 5 }, head_h);
+    let icons = app.home.graphics.inline_images();
+    let toggle = Rect::new(1, 1, if icons { 6 } else { 5 }, head_h);
     let projects = Rect::new(toggle.right() + 1, 1, r.width - toggle.right() - 2, head_h);
     for (a, target) in [(Action::Rail, toggle), (Action::Projects, projects)] {
         let kind = if app.home.menu == Menu::Projects {
@@ -378,9 +379,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         } else {
             "selector"
         };
-        let drawn = if !layered {
-            false
-        } else if a == Action::Rail {
+        let drawn = if a == Action::Rail {
             app.home
                 .graphics
                 .push(tile(order, "toggle", app.home.visual(a), false), target)
@@ -507,7 +506,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 r.width - if local { 6 } else { 2 },
                 top + u16::from(layered && (count == 0 || spacer > 0)),
             );
-            if layered {
+            if icons {
                 if app.home.hot(a) {
                     app.home.graphics.skin(order, "menu", "hover", target);
                 }
@@ -547,11 +546,10 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             if local {
                 let add = Rect::new(r.width - 5, y, 4, target.height);
                 let icon = tile(order, "plus", app.home.visual(Action::New), false);
-                if !app.home.graphics.layered()
-                    || !app
-                        .home
-                        .graphics
-                        .push(icon, Rect::new(add.x + 1, y + 1, 2, 1))
+                if !app
+                    .home
+                    .graphics
+                    .push(icon, Rect::new(add.x + 1, y + 1, 2, 1))
                 {
                     center(
                         buf,
@@ -578,11 +576,22 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             let hot = app.home.hot(a);
             let row = Rect::new(2, y, r.width - 4, 2);
             if selected || hot {
-                let (start, end) = if selected { (15, 6) } else { (8, 3) };
-                for x in row.left()..row.right() {
-                    let amount = start - (start - end) * (x - row.x) / (row.width - 1);
-                    for y in row.top()..row.bottom() {
-                        buf[(x, y)].set_bg(mix(SURFACE, color, amount));
+                let state = if selected {
+                    "selected"
+                } else {
+                    app.home.visual(a)
+                };
+                if !app
+                    .home
+                    .graphics
+                    .skin(known.unwrap_or(order), "menu", state, row)
+                {
+                    let (start, end) = if selected { (15, 6) } else { (8, 3) };
+                    for x in row.left()..row.right() {
+                        let amount = start - (start - end) * (x - row.x) / (row.width - 1);
+                        for y in row.top()..row.bottom() {
+                            buf[(x, y)].set_bg(mix(SURFACE, color, amount));
+                        }
                     }
                 }
                 if selected {
@@ -596,14 +605,25 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
             }
             let portrait = Rect::new(2, y, 4, 2);
-            let id = known.unwrap_or(FACES.len());
-            if !app.home.graphics.layered()
-                || !app
+            if let Some(id) = known {
+                let state = if selected && !hot {
+                    "focus"
+                } else {
+                    app.home.visual(a)
+                };
+                if !app
                     .home
                     .graphics
-                    .push(tile(id, "session", app.home.visual(a), false), portrait)
-            {
-                app.home.graphics.avatar(buf, portrait, id);
+                    .push(tile(id, "session", state, false), portrait)
+                {
+                    assets::avatar(buf, portrait, id);
+                }
+            } else {
+                // The harness is recorded even when a session has no visual profile.
+                // Never infer a familiar identity from the current composer.
+                app.home
+                    .graphics
+                    .harness(buf, portrait, assets::Logo::for_harness(&s.harness));
             }
             let title = if s.title.is_empty() {
                 s.id.as_str()
@@ -656,7 +676,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     }
     let icon = tile(order, "settings", app.home.visual(Action::Settings), false);
     let settings = Rect::new(foot.x + (foot.width - 11) / 2, bottom, 2, 1);
-    if layered && app.home.graphics.push(icon, settings) {
+    if app.home.graphics.push(icon, settings) {
         text(
             buf,
             Rect::new(settings.x + 3, bottom, 8, 1),

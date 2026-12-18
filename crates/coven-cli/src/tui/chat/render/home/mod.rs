@@ -430,7 +430,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             app.home.visual(Action::Rail),
             false,
         );
-        if !app.home.graphics.layered() || !app.home.graphics.push(icon, toggle) {
+        if !app.home.graphics.push(icon, toggle) {
             rounded(buf, toggle, mix(SURFACE, accent, 8));
             center(buf, toggle, "◧", accent);
         }

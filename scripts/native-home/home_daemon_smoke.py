@@ -24,7 +24,7 @@ import termios
 import time
 
 sys.dont_write_bytecode = True
-from home_smoke import controlling_tty, snapshot
+from home_smoke import GraphicsStream, controlling_tty, snapshot
 
 SEED = "Review edge cases"
 PROMPT = "Check this session"
@@ -45,6 +45,9 @@ def exercise(binary, env, project, captures, detached_only=False):
     cols, lines = 126, 40
     screen = pyte.Screen(cols, lines)
     stream = pyte.ByteStream(screen)
+    graphics = env["TERM"] == "xterm-kitty"
+    if graphics:
+        stream = GraphicsStream(stream, screen)
     master, slave = pty.openpty()
     attrs = termios.tcgetattr(slave)
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, cols, 0, 0))
@@ -107,8 +110,19 @@ def exercise(binary, env, project, captures, detached_only=False):
         expect("What are we working on?", "Settings", "Message Jev")
         if not detached_only:
             expect(SEED)
-            assert screen.display[4][1] == "╭" and screen.display[9][1] == "╰"
-            assert SEED in screen.display[7]
+            if graphics:
+                rail = [p for p in screen.placements.values() if p[0] < 32]
+                paths = {p[-1] for p in rail}
+                for role in ("toggle", "selector", "plus", "unfold", "settings"):
+                    assert any(f"/{role}/idle.png" in path for path in paths), (role, paths)
+                cards = [p for p in rail if p[-1].endswith("/rail/card.png")]
+                assert len(cards) == 9
+                assert sum(p[2] * p[3] for p in cards) == 30 * 6
+                assert any(p[1] == 8 and p[-1] == "codex.png" for p in rail)
+                assert SEED in screen.display[8]
+            else:
+                assert screen.display[4][1] == "╭" and screen.display[9][1] == "╰"
+                assert SEED in screen.display[7]
             snapshot(captures, "07-daemon-session", screen)
             click(SEED)
             expect("Review in browser", "Attach for input")
@@ -204,7 +218,7 @@ def exercise(binary, env, project, captures, detached_only=False):
         os.close(slave)
 
 
-def run(binary, root, captures, detached_only):
+def run(binary, root, captures, detached_only, graphics):
     home, project, tools = root / "home", root / "coven", root / "bin"
     env = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8",
            "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0"}
@@ -216,6 +230,8 @@ def run(binary, root, captures, detached_only):
     }.items():
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
         env[key] = str(path)
+    if graphics:
+        env["TERM"] = "xterm-kitty"
     project.mkdir()
     git = shutil.which("git", path=os.defpath)
     if not git:
@@ -299,11 +315,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--kitty", action="store_true", help="check layered project and session artwork")
     parser.add_argument("--detached-only", action="store_true",
                         help="test CLI sessions and an unsent TUI draft without starting a daemon")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="cov-h-", dir="/tmp") as tmp:
-        run(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots, args.detached_only)
+        run(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots, args.detached_only, args.kitty)
     if args.detached_only:
         print("PASS  Detached CLI session, CLI fixture reply, Silk, unsent TUI draft, clean TTY exit")
     else:

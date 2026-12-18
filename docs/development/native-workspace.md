@@ -170,13 +170,14 @@ Home adapts the supplied Rust reference and bundles its portrait PNGs, icons and
 
 ## Native Home qualification
 
-Build the CLI and run the Unix PTY checks with Python 3.11 or newer and `pyte==0.8.2` in a disposable environment. Each check creates a private home and project. The first two runs exercise text and emulated graphics. The last starts a real local daemon with a deterministic offline Codex fixture. These tests do not establish live provider availability.
+Build the CLI and run the Unix PTY checks with Python 3.11 or newer and `pyte==0.8.2` in a disposable environment. Each check creates a private home and project. The first two runs exercise text and emulated graphics. The final two runs start a real local daemon with a deterministic offline Codex fixture. These tests do not establish live provider availability.
 
 ```sh
 cargo build --locked -p coven-cli --bin coven
 python3 scripts/native-home/home_smoke.py target/debug/coven --voice --harnesses
 python3 scripts/native-home/home_smoke.py target/debug/coven --voice --harnesses --kitty
 python3 scripts/native-home/home_daemon_smoke.py target/debug/coven
+python3 scripts/native-home/home_daemon_smoke.py target/debug/coven --kitty
 cargo test --locked -p coven-cli --bin coven measure_native_conversation_frames -- --ignored --nocapture
 ```
 

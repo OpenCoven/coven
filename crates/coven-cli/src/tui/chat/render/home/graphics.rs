@@ -117,6 +117,9 @@ impl Graphics {
     pub(super) fn cover(&mut self, r: Rect) {
         self.next.retain(|p| !r.intersects(p.area))
     }
+    pub(super) fn inline_images(&self) -> bool {
+        self.base != 0
+    }
     pub(super) fn layered(&self) -> bool {
         self.base != 0 && self.protocol == Protocol::Kitty
     }
@@ -140,18 +143,22 @@ impl Graphics {
             -2
         };
         let id = tile(order, kind, state, false);
-        if kind != "composer" || r.width < 5 || r.height < 3 {
-            return self.layer(id, r, z);
-        }
+        // Stretch only the center of tall project cards and multiline drafts.
+        // Keep the dotted upper corner and the bottom radius at their native scale.
+        let (sx, sy, left, right) = match kind {
+            "composer" if r.width >= 5 && r.height >= 3 => {
+                ([0, 34, 1310, 1344], [0, 34, 68, 102], 2, 2)
+            }
+            "rail" if r.width >= 21 && r.height > 3 => {
+                ([0, 32, 304, 456], [0, 52, 104, 156], 2, 10)
+            }
+            _ => return self.layer(id, r, z),
+        };
         if !self.layered() || id >= COUNT {
             return false;
         }
-        // Preserve the four corners and one-pixel rim when the draft wraps.
-        // The 2x composer is 1344 x 102. Only the middle spans stretch.
-        let xs = [r.x, r.x + 2, r.right() - 2, r.right()];
+        let xs = [r.x, r.x + left, r.right() - right, r.right()];
         let ys = [r.y, r.y + 1, r.bottom() - 1, r.bottom()];
-        let sx = [0, 34, 1310, 1344];
-        let sy = [0, 34, 68, 102];
         for j in 0..3 {
             for i in 0..3 {
                 let dst = Rect::new(xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]);
@@ -530,6 +537,31 @@ mod fit_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tall_project_cards_preserve_the_corner_art_across_chat_counts() {
+        let mut g = Graphics {
+            base: 1,
+            protocol: Protocol::Kitty,
+            ..Default::default()
+        };
+        for height in [6, 9, 12, 60] {
+            g.begin();
+            let rect = Rect::new(1, 5, 30, height);
+            assert!(g.skin(0, "rail", "card", rect));
+            assert_eq!(g.next.len(), 9);
+            assert_eq!(g.next[2].area, Rect::new(21, 5, 10, 1));
+            assert_eq!(g.next[2].crop, Some(Rect::new(304, 0, 152, 52)));
+            for (i, p) in g.next.iter().enumerate() {
+                assert_eq!(p.area.intersection(rect), p.area);
+                assert!(g.next[..i].iter().all(|old| !old.area.intersects(p.area)));
+            }
+            assert_eq!(
+                g.next.iter().map(|p| p.area.area()).sum::<u32>(),
+                rect.area()
+            );
         }
     }
 
