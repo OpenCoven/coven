@@ -288,9 +288,11 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
         );
         let right = app.home.rail_width - 2;
         assert_eq!(
-            [at(1, 5), at(right, 5), at(1, 7), at(right, 7)],
+            [at(1, 4), at(right, 4), at(1, 6), at(right, 6)],
             ["╭", "╮", "╰", "╯"]
         );
+        assert_eq!(at(2, 5), "⌄");
+        assert!(app.home.at(2, 5) == Some(Action::Fold(0)));
         let avatar = app
             .home
             .hits
@@ -298,6 +300,8 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
             .find(|(_, a)| *a == Action::Order)
             .unwrap()
             .0;
+        assert_eq!(avatar.bottom(), h - 2);
+        assert_eq!(at(w - 1, h - 1), "╯");
         for x in avatar.left()..avatar.right() {
             assert_eq!(at(x, avatar.top() - 1), "─");
             assert_eq!(at(x, avatar.bottom()), "─");

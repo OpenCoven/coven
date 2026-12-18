@@ -217,7 +217,9 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         snapshot(captures, "01-home", screen)
         assert all("▀" not in row for row in screen.display)
         assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
-        assert screen.display[5][1] == "╭" and screen.display[7][1] == "╰"
+        assert screen.display[4][1] == "╭" and screen.display[6][1] == "╰"
+        assert screen.display[5][2] == "⌄"
+        assert "F3 Review" in screen.display[-1]
         if harnesses:
             send(b"\x1bh")
             expect("Harness", "Codex", "Claude", "Copilot")

@@ -132,7 +132,15 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         }
         // Tool buttons share the composer's rim. Inset independent frames
         // would put a second set of corners behind the transparent PNGs.
-        fill(buf, tile, tint);
+        // A one-cell chamfer at each corner softens the tool edge. Leave
+        // the interior flat for transparent graphics and compact glyphs.
+        for pos in tile.positions() {
+            let corner = tile.height > 1
+                && (pos.x == tile.left() || pos.x + 1 == tile.right())
+                && (pos.y == tile.top() || pos.y + 1 == tile.bottom());
+            let cell = &mut buf[pos];
+            cell.set_bg(if corner { mix(cell.bg, tint, 44) } else { tint });
+        }
         let icon = Rect::new(tile.x, tile.y + tile.height / 2, tile.width, 1);
         match a {
             Action::Harness => {
@@ -337,12 +345,16 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     text(
         buf,
         Rect::new(r.width - 4, head_h - 1, 1, 1),
-        "⌄",
+        if app.home.menu == Menu::Projects {
+            "⌃"
+        } else {
+            "⌄"
+        },
         DIM,
         false,
     );
     let bottom = r.bottom() - if tall { 2 } else { 1 };
-    let mut y = head_h + 2;
+    let mut y = head_h + 1;
     // One pass over the snapshot, even with many visible projects.
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
     for &(i, _) in &app.session_overlay_entries {
@@ -380,7 +392,10 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         if has_header {
             rest = &rest[1..];
         }
-        let limit = usize::from((bottom - y - top) / 3);
+        // The reference leaves one row between the project and its chats.
+        // Recover that space in the compact drawer before dropping a row.
+        let gap = u16::from(tall && has_header && bottom - y - top >= 4);
+        let limit = usize::from((bottom - y - top - gap) / 3);
         let count = rest
             .iter()
             .take(limit)
@@ -389,7 +404,8 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         if !has_header && count == 0 {
             break;
         }
-        let height = top + (3 * count as u16).max(1);
+        let spacer = if count == 0 { 0 } else { gap };
+        let height = top + spacer + (3 * count as u16).max(1);
         let group = Rect::new(1, y, r.width - 2, height);
         let a = Action::Fold(idx);
         let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
@@ -435,7 +451,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 app.home.hit(add, Action::New);
             }
         }
-        y += top;
+        y += top + spacer;
         for &(_, id) in &rest[..count] {
             let Some(i) = id else { continue };
             let s = &app.sessions[i];
@@ -446,7 +462,22 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             let hot = app.home.hot(a);
             let row = Rect::new(2, y, r.width - 4, 2);
             if selected || hot {
-                fill(buf, row, mix(SURFACE, color, if selected { 12 } else { 7 }));
+                let (start, end) = if selected { (15, 6) } else { (8, 3) };
+                for x in row.left()..row.right() {
+                    let amount = start - (start - end) * (x - row.x) / (row.width - 1);
+                    for y in row.top()..row.bottom() {
+                        buf[(x, y)].set_bg(mix(SURFACE, color, amount));
+                    }
+                }
+                if selected {
+                    text(
+                        buf,
+                        Rect::new(row.right() - 1, row.y, 1, 1),
+                        "•",
+                        color,
+                        false,
+                    );
+                }
             }
             app.home
                 .graphics

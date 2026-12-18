@@ -308,8 +308,8 @@ fn surface(buf: &mut Buffer, r: Rect, start: Color, end: Color, edge: Color) {
             let bg = mix(start, end, (horizontal + vertical) as u16);
             let cap = y == r.top() || y + 1 == r.bottom();
             let coverage = match (side, cap) {
-                (true, true) => 7,
-                (true, false) | (false, true) => 24,
+                (true, true) => 12,
+                (true, false) | (false, true) => 52,
                 _ => 100,
             };
             buf[(x, y)].set_bg(mix(matte, bg, coverage));
@@ -415,7 +415,13 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         center(buf, toggle, "◧", accent);
         app.home.hit(toggle, Action::Rail)
     }
-    let footer = inner.bottom() - 1;
+    // Use the bottom frame as the status line on taller panes. This
+    // returns a row to the composer without hiding connection or approval state.
+    let footer = if area.height >= 24 {
+        inner.bottom()
+    } else {
+        inner.bottom() - 1
+    };
     let input_area = panel::composer(f, app, Rect::new(x, top + height, w, footer - top - height));
     let body = Rect::new(
         x,
@@ -461,7 +467,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         let gap = u16::from(body.height >= 15)
             + u16::from(body.height >= 25)
             + u16::from(body.height >= 28);
-        let art_height = body.height.saturating_sub(gap + count);
+        let art_height = body
+            .height
+            .saturating_sub(gap + count + u16::from(area.height >= 24));
         let art_width = w.saturating_sub(2).min(114) * 44 / 114;
         let cap = art_height.min(art_width).min(44);
         let background = app.browser.ambient.background;
@@ -498,7 +506,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
                 buf,
                 Rect::new(
                     x,
-                    body.bottom() - count - offset + u16::from(offset > 0),
+                    slot.bottom() - offset + u16::from(offset > 0 || area.height >= 24),
                     w,
                     1,
                 ),
@@ -509,7 +517,11 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     } else {
         transcript::draw(f, app, body)
     }
-    panel::status(f.buffer_mut(), app, Rect::new(x, footer, w, 1));
+    let status = Rect::new(x, footer, w, 1);
+    if footer == inner.bottom() {
+        fill(f.buffer_mut(), status, BG);
+    }
+    panel::status(f.buffer_mut(), app, status);
     if inset != 0 || app.home.drawer {
         app.rail.area = rail;
         if app.home.drawer {
