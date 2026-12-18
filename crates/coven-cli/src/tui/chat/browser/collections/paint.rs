@@ -112,6 +112,19 @@ impl Canvas<'_> {
         self.hit(x, y, n, 1, a);
         x + n
     }
+    pub fn selection(&mut self, yy: i32, w: i32, ht: i32, pad: i32) {
+        for i in 0..w {
+            let bg = mix(TINT, FADE, (i as f32 / w as f32).powf(1.65));
+            self.fill(i, yy, 1, ht, bg);
+            if pad == 1 {
+                self.pixel(i, yy, '▄', bg, BG);
+                self.pixel(i, yy + ht - 1, '▀', bg, BG);
+            }
+        }
+        for j in pad..ht - pad {
+            self.pixel(0, yy + j, '▎', LAV, TINT);
+        }
+    }
     pub fn dim(&mut self) {
         for c in &mut self.buf.content {
             c.fg = mix(SCRIM, c.fg, 0.24);
@@ -173,6 +186,11 @@ pub fn wave(c: &mut Canvas, x: i32, mid: i32, w: i32, phase: f32, busy: bool) {
 /// Supersample crossings before quantizing them to dot luminance and graphite fill.
 pub fn card(c: &mut Canvas, y: i32, h: i32) {
     let w = c.w;
+    if h < 15 || w < 47 {
+        c.fill(0, y, w, h, CARD);
+        c.border(0, y, w, h, EDGE);
+        return;
+    }
     for j in 0..h {
         if !c.visible(y + j) {
             continue;

@@ -356,6 +356,11 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     // A quiet wash behind the artwork, derived from this profile only.
     if app.focus_chat {
         fill(buf, stage, BG);
+        Block::default()
+            .borders(Borders::TOP | Borders::LEFT | Borders::RIGHT)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(mix(BG, accent, 12)))
+            .render(Rect::new(stage.x, stage.y, stage.width, 1), buf);
     } else {
         card(buf, stage, BG, mix(BG, accent, 12));
     }

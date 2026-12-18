@@ -80,7 +80,7 @@ pub(super) fn render(v: &Collections, phase: f32, r: Rect, b: &mut Buffer, targe
         top: i32::from(r.y),
         end: i32::from(r.bottom()),
     };
-    let y = header(&mut c, v, phase);
+    let y = header(&mut c, &TABS, v.page.tab, phase);
     let rows = v.rows();
     let f = footer(&mut c, v, rows.is_empty());
     let area = f - y;
@@ -113,7 +113,7 @@ pub(super) fn render(v: &Collections, phase: f32, r: Rect, b: &mut Buffer, targe
         sheet(&mut c, v);
     }
 }
-fn header(c: &mut Canvas, v: &Collections, phase: f32) -> i32 {
+pub(super) fn header(c: &mut Canvas, tabs: &[&str], tab: usize, phase: f32) -> i32 {
     let w = c.w;
     let tiny = c.h < 19;
     let roomy = c.h >= 33;
@@ -128,16 +128,15 @@ fn header(c: &mut Canvas, v: &Collections, phase: f32) -> i32 {
         c.hit(left, mid - 1, n, 3, Key(F(4)));
         mid + if roomy { 3 } else { 2 }
     };
-    let tab = v.page.tab;
     if !tiny {
         line(c, 0, tab_y + 1, w, EDGE);
     }
-    let tabs_width: i32 = TABS.iter().map(|s| width(s) + 4).sum();
-    let gaps = TABS.len() as i32 - 1;
+    let tabs_width: i32 = tabs.iter().map(|s| width(s) + 4).sum();
+    let gaps = tabs.len() as i32 - 1;
     if w >= tabs_width + gaps + 9 {
         let mut pos = 0;
         let gap = ((w - 9 - tabs_width) / gaps).clamp(1, 7);
-        for (idx, label) in TABS.iter().enumerate() {
+        for (idx, label) in tabs.iter().enumerate() {
             let active = tab == idx;
             let n = width(label) + 4;
             if active {
@@ -160,10 +159,10 @@ fn header(c: &mut Canvas, v: &Collections, phase: f32) -> i32 {
         }
     } else {
         command(c, 0, tab_y, &(tab + 1).to_string(), Action::View(tab));
-        c.put(4, tab_y, TABS[tab], FOCUS, true);
+        c.put(4, tab_y, tabs[tab], FOCUS, true);
         c.hit(3, tab_y, 11, 1, Action::OpenMenu);
         if !tiny {
-            line(c, 0, tab_y + 1, 4 + width(TABS[tab]), LAV);
+            line(c, 0, tab_y + 1, 4 + width(tabs[tab]), LAV);
         }
         if w >= 47 {
             c.button(w - 23, tab_y, "Tab", "Switch", Key(Tab));
@@ -254,17 +253,7 @@ fn listing(c: &mut Canvas, v: &Collections, rows: &[Row], y: i32, w: i32, h: i32
         let row_y = yy + pad;
         let ht = if step == 1 { 1 } else { 2 + 2 * pad };
         if on {
-            for i in 0..w {
-                let bg = mix(TINT, FADE, (i as f32 / w as f32).powf(1.65));
-                c.fill(i, yy, 1, ht, bg);
-                if pad == 1 {
-                    c.pixel(i, yy, '▄', bg, BG);
-                    c.pixel(i, yy + ht - 1, '▀', bg, BG);
-                }
-            }
-            for j in pad..ht - pad {
-                c.pixel(0, yy + j, '▎', LAV, TINT);
-            }
+            c.selection(yy, w, ht, pad);
         }
         let marker = match row.status.as_str() {
             "Completed" | "Idle" => "○",
@@ -532,7 +521,13 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
     let condensed = h < 13;
     let review = v.page.review;
     let tab = v.page.tab;
-    let x = if w >= 57 { 4 } else { 2 };
+    let x = if v.page.focus {
+        0
+    } else if w >= 57 {
+        4
+    } else {
+        2
+    };
     let avail = w - 2 * x;
     let related = v.related(row);
     if h < 8 {
@@ -552,11 +547,10 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
         print_lines(c, v, &lines, y + 1, h - 1, None);
         return;
     }
-    if h >= 15 && w >= 47 {
-        card(c, y, h);
-    } else {
+    if v.page.focus {
         c.fill(0, y, w, h, CARD);
-        c.border(0, y, w, h, EDGE);
+    } else {
+        card(c, y, h);
     }
     let iy = y + if roomy { 2 } else { 1 };
     let mark = if tab == 0 {
@@ -662,7 +656,7 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
         c.button(lx, bottom, "→", &link, Action::Related);
     }
     let mut lines = vec![];
-    if !review && h >= 19 {
+    if !review && !v.page.focus && h >= 19 {
         let quote_width = avail - 6;
         let quote_text = crop(row.quote.1.as_str(), quote_width * 2 - 4);
         let mut quote = textwrap::wrap(&quote_text, quote_width as usize);
@@ -704,8 +698,10 @@ fn inspector(c: &mut Canvas, v: &Collections, row: Row, y: i32, h: i32) {
     // Scroll the inset as part of the record. A short pane keeps the tint but
     // gives the two border rows back to the text.
     let space = end - next - lines.len() as i32;
-    let framed = (review || space >= 6) && avail >= 32;
-    let inset = if framed {
+    let framed = !v.page.focus && (review || space >= 6) && avail >= 32;
+    let inset = if v.page.focus {
+        0
+    } else if framed {
         if avail >= 40 {
             3
         } else {

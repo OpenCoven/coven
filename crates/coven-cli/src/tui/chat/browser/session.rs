@@ -1485,6 +1485,63 @@ mod activity_tests {
     }
 
     #[test]
+    fn review_tabs_share_the_catalog_and_focus_uses_every_column() {
+        use super::super::Hit;
+        use crate::theme::{self, collections as colors};
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut b = trial("codex", &["hello"]);
+        for (w, h) in [
+            (32, 9),
+            (40, 12),
+            (60, 18),
+            (80, 24),
+            (100, 30),
+            (120, 40),
+            (132, 42),
+            (160, 48),
+            (200, 60),
+            (256, 80),
+        ] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for tab in [Tab::Overview, Tab::Changes, Tab::Activity, Tab::Evidence] {
+                assert_eq!(b.tab(), tab);
+                t.draw(|f| b.render(f, false, false)).unwrap();
+                let buf = t.backend().buffer();
+                let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+                assert!(text.contains(tab.name()) && !text.contains("Session record"));
+                assert!(b
+                    .hits
+                    .iter()
+                    .all(|(r, _)| r.right() <= w && r.bottom() <= h));
+                assert!(b
+                    .hits
+                    .iter()
+                    .any(|(_, a)| matches!(a, Hit::Key(K::Char('.')))));
+                if h >= 24 {
+                    assert_eq!(
+                        buf[(w - 1, 0)].bg,
+                        colors::resolve(colors::BG, theme::mode(), theme::appearance())
+                    );
+                    assert!(text.contains("Session review") && text.contains("╭"));
+                }
+                if !b.session_rows().is_empty() {
+                    b.key(K::F(8));
+                    assert!(b.focus_detail);
+                    t.draw(|f| b.render(f, false, false)).unwrap();
+                    let detail = b.detail_area.unwrap();
+                    assert_eq!((detail.x, detail.right()), (0, w));
+                    b.key(K::Esc);
+                    assert!(!b.focus_detail);
+                }
+                b.key(K::Tab);
+            }
+        }
+        b.key(K::BackTab);
+        assert_eq!(b.tab(), Tab::Evidence);
+        assert!(b.draft.is_none());
+    }
+
+    #[test]
     fn agy_denial_survives_success_and_links_to_the_failed_step() {
         let mut b = trial("agy",&[
             "{\"type\":\"tool_result\",\"is_error\":true,\"content\":[{\"text\":\"TOOL_ERROR: permission check failed for write_file path\"}]}\n",

@@ -121,6 +121,24 @@ def exercise(binary, env, project, captures, detached_only=False):
             send(DRAFT.encode())
             expect(DRAFT, REPLY, SEED, "Silk")
             snapshot(captures, "08-daemon-reply", screen)
+            send(b"\x1b[20~")  # F9
+            expect("Exit focus", DRAFT, PROMPT, REPLY, absent=("Settings",))
+            for label in ("You", REPLY, DRAFT):
+                line = next(row for row in screen.display if label in row)
+                assert line.startswith("│") and line.endswith("│"), (label, line)
+            snapshot(captures, "09-focus", screen)
+            click("Exit focus")
+            expect("Settings", DRAFT, REPLY)
+            send(b"\x1bOR")  # F3
+            expect("Recent sessions", SEED)
+            send(b"\r")
+            expect("Session review", "Overview", "Changes", "Activity", "Evidence",
+                   absent=("Session record", "Reading session"))
+            snapshot(captures, "10-review", screen)
+            click("Changes")
+            expect("Changes", "Session review", absent=("Original request",))
+            send(b"\x1bOQ")  # F2
+            expect(DRAFT, REPLY, "Settings")
         send(b"\x04")
         until = time.monotonic() + 6
         while proc.poll() is None and time.monotonic() < until:

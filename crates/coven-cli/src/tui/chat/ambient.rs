@@ -94,7 +94,7 @@ impl Ambient {
     }
 
     pub fn collection_wave(&mut self, enabled: bool) -> f32 {
-        self.visible = enabled && !self.paused;
+        self.visible = enabled && !self.paused && self.background.motion != Motion::Off;
         self.phase as f32 * 0.08
     }
 
@@ -392,6 +392,18 @@ mod tests {
             assert!(theme::is_grayscale(c));
         }
         assert_eq!(Palette::Mono.toggle(), Palette::Duo);
+    }
+
+    #[test]
+    fn static_review_and_catalog_do_not_request_idle_frames() {
+        let mut ambient = Ambient::default();
+        ambient.collection_wave(true);
+        assert!(ambient.wait(Instant::now(), None).is_none());
+        ambient.background.motion = Motion::Silk;
+        ambient.collection_wave(true);
+        assert!(ambient.wait(Instant::now(), None).is_some());
+        ambient.collection_wave(false);
+        assert!(ambient.wait(Instant::now(), None).is_none());
     }
 
     #[test]

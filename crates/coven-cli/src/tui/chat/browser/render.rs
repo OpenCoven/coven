@@ -4,14 +4,14 @@ mod document;
 mod palette;
 mod project;
 pub(super) use project::short;
+mod record;
 mod review;
 mod shelf;
 mod source;
 use super::*;
 use crate::theme::{
-    ratatui_color as color, ratatui_style as ink, BORDER_DIM, DANGER, PRIMARY,
-    PRIMARY_STRONG as ACCENT, SCROLL_TRACK, SUCCESS, SURFACE, SURFACE_STRONG, TEXT,
-    TEXT_DIM as DIM,
+    ratatui_style as ink, BORDER_DIM, DANGER, PRIMARY, PRIMARY_STRONG as ACCENT, SCROLL_TRACK,
+    SUCCESS, SURFACE, SURFACE_STRONG, TEXT, TEXT_DIM as DIM,
 };
 use crate::tui::chat::ambient::Surface;
 pub(super) use components::ComponentLayout;
@@ -25,6 +25,16 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+fn color(rgb: crate::theme::Rgb) -> ratatui::style::Color {
+    use crate::theme::{self, collections as palette};
+    let shade = match rgb {
+        SURFACE => palette::BG,
+        SURFACE_STRONG => palette::CARD,
+        SCROLL_TRACK => palette::SELECT,
+        _ => return theme::ratatui_color(rgb),
+    };
+    palette::resolve(shade, theme::mode(), theme::appearance())
+}
 fn strong() -> Style {
     ink(ACCENT).add_modifier(Modifier::BOLD)
 }
@@ -130,8 +140,19 @@ impl Browser {
             self.picker(f, area, active);
             return;
         }
+        let record = self.live_tab()
+            && self.checkout.source.is_none()
+            && self.palette.is_none()
+            && self.review.is_none();
+        if record && area.width >= 32 && area.height >= 9 {
+            self.record(f, active, can_ask);
+            return;
+        }
         fill(f, area, SURFACE);
-        if area.width < 32 || area.height < 12 {
+        if area.width < 32
+            || area.height < 9
+            || (area.height < 12 && !self.in_collections() && self.palette.is_none())
+        {
             line(f, area, "Need 32×12 · Esc chat", strong());
             return;
         }
@@ -170,7 +191,6 @@ impl Browser {
         f.buffer_mut().set_style(actions, Style::default().bg(bar));
         f.buffer_mut().set_style(status, Style::default().bg(base));
         let title = match tab {
-            Tab::Overview if !self.state.pos.sample => "Session review",
             Tab::Page if self.shelf.cursor.is_some() => "Saved pages",
             Tab::Overview => "Release",
             Tab::Activity if self.state.pos.sample => "Checklist",
@@ -192,10 +212,6 @@ impl Browser {
         let provenance = match tab {
             Tab::GitHub if self.github.url().is_none() => "Public GitHub · read only",
             Tab::GitHub => "Public repository · read only",
-            _ if self.following() && self.panel.error.is_some() => "Reconnecting · R Retry",
-            _ if self.following() => "● Following this session",
-            _ if self.live_tab() && self.panel.newer => "New activity · R Refresh",
-            _ if self.live_tab() => "Session record",
             Tab::Overview | Tab::Changes | Tab::Evidence | Tab::Activity => "SAMPLE · run #482",
             Tab::Page if self.shelf.cursor.is_some() => "Saved on this device",
             Tab::Page if self.state.generated.is_none() => "LOCAL",
@@ -244,8 +260,6 @@ impl Browser {
         ));
         if let Some(i) = self.shelf.cursor {
             self.library_pages(f, body, i);
-        } else if self.live_tab() {
-            self.session_content(f, body);
         } else if tab == Tab::GitHub {
             self.project(f, body);
         } else if tab == Tab::Docs && !self.reader.items().is_empty() {
@@ -288,8 +302,6 @@ impl Browser {
             "Reply in progress · F2 Chat"
         } else if tab == Tab::GitHub && self.github.current().is_some() {
             "← Files   Backspace Parent   G Reader"
-        } else if self.live_tab() && tab != Tab::Overview {
-            "← Back"
         } else {
             ""
         };
@@ -382,33 +394,6 @@ impl Browser {
                 strong(),
             );
         }
-    }
-    fn session_content(&mut self, f: &mut Frame, area: Rect) {
-        let Some(data) = self.panel.data.as_ref() else {
-            line(f, row(area, 0), self.tab().name(), strong());
-            let msg = if self.panel.busy() {
-                "Reading session records…"
-            } else {
-                self.panel.error.unwrap_or("F3 Sessions · R retry")
-            };
-            line(f, row(area, 2), msg, ink(DIM));
-            return;
-        };
-        let section = self.tab().name();
-        let title = if self.following() && data.session.status == "running" {
-            format!("{}  ·  current conversation", data.session.harness)
-        } else {
-            format!("{}  ·  {}", data.summary, data.title)
-        };
-        line(
-            f,
-            row(area, 0),
-            project::short(&title, area.width as usize),
-            ink(TEXT).add_modifier(Modifier::BOLD),
-        );
-        let offset = if area.height >= 12 { 2 } else { 1 };
-        let body = Rect::new(area.x, area.y + offset, area.width, area.height - offset);
-        self.components(f, body, section);
     }
     fn content(&mut self, f: &mut Frame, body: Rect) {
         let tab = self.tab();

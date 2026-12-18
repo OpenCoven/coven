@@ -1011,6 +1011,19 @@ impl Browser {
             self.history(false);
             return;
         }
+        if self.live_tab() {
+            match key {
+                K::F(4) => return self.collections.key(key),
+                K::F(8) if !self.session_rows().is_empty() => {
+                    self.focus_detail = !self.focus_detail;
+                    self.scroll = 0;
+                    return;
+                }
+                K::Tab if self.tab() == Tab::Evidence => return self.go(Tab::Overview),
+                K::BackTab if self.tab() == Tab::Overview => return self.go(Tab::Evidence),
+                _ => {}
+            }
+        }
         if self.live_tab() && self.live_key(key) {
             return;
         }

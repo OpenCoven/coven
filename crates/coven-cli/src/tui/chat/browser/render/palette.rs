@@ -49,7 +49,9 @@ impl Browser {
             area.height.saturating_sub(13) / 2,
         ));
         fill(f, pane, SURFACE_STRONG);
-        let block = Block::bordered().border_style(ink(BORDER_DIM));
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(ink(BORDER_DIM));
         let inner = block.inner(pane);
         f.render_widget(block, pane);
         line(f, row(inner, 0), "  ✦  Go to", strong());

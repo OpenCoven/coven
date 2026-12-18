@@ -15,6 +15,55 @@ use records::CHATS;
 use unicode_segmentation::UnicodeSegmentation;
 type Row<'a> = &'a Record;
 
+// Session review shares the catalog's visual primitives. Its actions stay
+// in the browser so only the original session controller can dispatch them.
+fn paint_region(f: &mut Frame, r: Rect, draw: impl FnOnce(&mut paint::Canvas)) -> Targets {
+    let mut targets = Targets::default();
+    let buf = f.buffer_mut();
+    draw(&mut paint::Canvas {
+        buf,
+        targets: &mut targets,
+        left: r.x.into(),
+        w: r.width.into(),
+        h: r.height.into(),
+        top: r.y.into(),
+        end: r.bottom().into(),
+    });
+    targets
+}
+
+pub(super) fn review_header(
+    f: &mut Frame,
+    tabs: &[&str],
+    tab: usize,
+    phase: f32,
+    hits: &mut Vec<(Rect, super::Hit)>,
+) -> u16 {
+    let mut y = 0;
+    let area = f.area();
+    let targets = paint_region(f, area, |c| y = catalog::header(c, tabs, tab, 0.73 + phase));
+    for (r, action) in targets.hits {
+        let key = match action {
+            Action::Key(key) => key,
+            Action::View(i) => Char((b'1' + i as u8) as char),
+            Action::OpenMenu => Char('.'),
+            _ => continue,
+        };
+        hits.push((r, super::Hit::Key(key)));
+    }
+    y as u16
+}
+
+pub(super) fn review_card(f: &mut Frame, r: Rect) {
+    paint_region(f, r, |c| paint::card(c, c.top, c.h));
+}
+pub(super) fn review_selection(f: &mut Frame, r: Rect) {
+    paint_region(f, r, |c| c.selection(c.top, c.w, c.h, 0));
+}
+pub(super) fn finish_review(f: &mut Frame) {
+    paint::adapt(f.buffer_mut(), theme::mode(), theme::appearance())
+}
+
 pub(super) fn snapshot(
     home: &std::path::Path,
     sessions: Option<Vec<SessionRecord>>,

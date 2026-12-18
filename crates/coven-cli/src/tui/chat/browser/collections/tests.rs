@@ -122,6 +122,7 @@ fn compact_layouts_and_pointer_targets_stay_inside_the_terminal() {
     let mut v = Collections::default();
     v.install(Some(fixture(&["a", "b"])));
     for (w, h) in [
+        (32, 9),
         (32, 12),
         (39, 18),
         (48, 24),
@@ -206,6 +207,13 @@ fn large_sessions_use_both_edges_and_only_art_above_the_tabs() {
     }
     assert_eq!(v.targets.detail.unwrap().right(), 205);
     v.key(F(8));
-    draw(&mut v, 205, 73);
+    let focused = draw(&mut v, 205, 73);
     assert_eq!(v.targets.detail.unwrap().width, 205);
+    let root = focused
+        .content
+        .chunks(205)
+        .find(|r| r[0].symbol() == "H" && r[1].symbol() == "a")
+        .unwrap();
+    assert_eq!(root[0].bg, paint::METADATA);
+    assert_eq!(root[204].bg, paint::METADATA);
 }
