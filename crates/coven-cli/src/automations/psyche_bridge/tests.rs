@@ -3198,6 +3198,8 @@ mod pair_outcomes {
         }
     }
 
+    mod inspection;
+
     fn accepted_registration() -> (Home, tempfile::TempDir, finite::Terms, Value) {
         let reference = format!("registration:v1:{}", "b".repeat(64));
         let (home, project, mut t) = finite_definition("corrected", Some(&reference));
