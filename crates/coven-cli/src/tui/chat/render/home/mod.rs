@@ -74,6 +74,7 @@ pub(in crate::tui::chat) struct State {
     pub(in crate::tui::chat) enabled: bool,
     pub(in crate::tui::chat) too_small: bool,
     pub(in crate::tui::chat) graphics: graphics::Graphics,
+    crown: motion::Crown,
     rail_width: u16,
     session_target: Option<String>,
     pub(in crate::tui::chat) order: usize,
@@ -311,6 +312,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.home.hits.clear();
     if app.home.too_small {
+        fill(f.buffer_mut(), area, GROUND);
         center(f.buffer_mut(), area, "Resize to 28 × 9", DIM);
         return;
     }
@@ -334,9 +336,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         rail_width
     };
     let stage = Rect::new(area.x + inset, area.y, area.width - inset, area.height);
-    let ground = mix(GROUND, accent, 3);
     let buf = f.buffer_mut();
-    fill(buf, area, ground);
     // A quiet wash behind the artwork, derived from this profile only.
     card(buf, stage, BG, mix(BG, accent, 12));
     if matches!(theme::mode(), theme::TerminalMode::TrueColor) {
@@ -471,7 +471,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             } else {
                 accent
             };
-            motion::crown(buf, slot, app.home.phase, tint);
+            app.home.crown.draw(buf, slot, app.home.phase, tint);
         }
         if body.height >= count {
             center(

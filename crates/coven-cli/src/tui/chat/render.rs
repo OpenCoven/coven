@@ -89,16 +89,6 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         app.workspace.render(f, app.active_session_id.is_some());
         return;
     }
-    // Also paint blank rows and the last column of the chat viewport.
-    f.buffer_mut()
-        .set_style(area, Style::default().bg(Surface::Ground.color()));
-    if app.rail.history.is_some() && (area.width < 28 || area.height < 10) {
-        f.render_widget(
-            Paragraph::new("History · Esc back").style(theme::ratatui_style(PRIMARY)),
-            area,
-        );
-        return;
-    }
     if app.home.enabled && app.rail.history.is_none() {
         home::draw(f, app);
         if !app.home.too_small {
@@ -112,6 +102,16 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
             }
         }
         app.copy_map.managed = true;
+        return;
+    }
+    // Also paint blank rows and the last column of the chat viewport.
+    f.buffer_mut()
+        .set_style(area, Style::default().bg(Surface::Ground.color()));
+    if app.rail.history.is_some() && (area.width < 28 || area.height < 10) {
+        f.render_widget(
+            Paragraph::new("History · Esc back").style(theme::ratatui_style(PRIMARY)),
+            area,
+        );
         return;
     }
     if app.native_chat && area.width >= 28 && area.height >= 10 {

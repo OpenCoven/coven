@@ -143,64 +143,107 @@ pub(super) fn signal(
     }
 }
 
-/// Preserve the source's aspect ratio. Each of the 228 × 176 samples
-/// contributes to the corresponding destination dot, even on narrow screens.
-pub(super) fn crown(buf: &mut Buffer, area: Rect, phase: f32, tone: Color) {
-    let area = area.intersection(buf.area);
-    let h = area
-        .height
-        .min(44)
-        .min(area.width.saturating_sub(2).min(114) * 44 / 114);
-    if h < 8 {
-        return;
-    }
-    let w = ((h * 114 + 22) / 44).min(area.width - 2);
-    let x = area.x + (area.width - w) / 2;
-    let y = area.y + (area.height - h) / 2;
-    let width = usize::from(w) * 2;
-    let height = usize::from(h) * 4;
-    let mut field = vec![0u16; width * height];
-    for (i, &value) in CROWN.iter().enumerate() {
-        if value == 0 {
-            continue;
-        }
-        let u = ((i % 228) * 2 + 1) * width / 456;
-        let v = ((i / 228) * 2 + 1) * height / 352;
-        let dot = &mut field[v * width + u];
-        *dot = dot.saturating_add(u16::from(value));
-    }
-    let scale = ((width * height) as f32 / CROWN.len() as f32)
-        .sqrt()
-        .clamp(0.38, 1.);
-    let tone = rgb(tone, LAVENDER);
-    for j in 0..h {
-        let v = f32::from(j) / f32::from(h);
-        let tint = mix(mix(tone, INK, 0.44), mix(tone, CHARCOAL, 0.18), v);
-        for i in 0..w {
-            let mut mask = 0;
-            let mut strength = 0.;
-            for (k, bit) in DOTS.iter().enumerate() {
-                let offset = (usize::from(j) * 4 + k % 4) * width + usize::from(i) * 2 + k / 4;
-                let sample = field[offset];
-                if sample != 0 {
-                    mask |= bit;
-                    strength += f32::from(sample);
-                }
-            }
-            if mask == 0 {
+#[derive(Default)]
+pub(super) struct Crown {
+    height: u16,
+    dots: Vec<Dot>,
+}
+struct Dot {
+    i: u16,
+    j: u16,
+    glyph: char,
+    row: f32,
+    base: f32,
+    phase_offset: f32,
+    star: bool,
+}
+
+impl Crown {
+    // Height determines width. Keep one bounded lattice (at most 114 × 44)
+    // per view. Tint, placement, motion and the underlying wash stay live.
+    fn resample(&mut self, w: u16, h: u16) {
+        self.height = h;
+        self.dots.clear();
+        let width = usize::from(w) * 2;
+        let height = usize::from(h) * 4;
+        let mut field = vec![0u16; width * height];
+        for (i, &value) in CROWN.iter().enumerate() {
+            if value == 0 {
                 continue;
             }
-            let n = mask.count_ones();
-            let u = f32::from(i) / f32::from(w);
-            let base = strength / (n as f32 * 190.) * scale;
-            let light = (0.54 + 0.49 * base.min(1.2) - v * 0.22).min(1.);
-            let star = n < 4 && (!(0.14..=0.86).contains(&u) || v < 0.32);
-            let brightness = if star {
-                light * (0.71 + 0.27 * (phase * 1.7 + f32::from(i) * 0.21 + f32::from(j)).sin())
+            let u = ((i % 228) * 2 + 1) * width / 456;
+            let v = ((i / 228) * 2 + 1) * height / 352;
+            let dot = &mut field[v * width + u];
+            *dot = dot.saturating_add(u16::from(value));
+        }
+        let scale = ((width * height) as f32 / CROWN.len() as f32)
+            .sqrt()
+            .clamp(0.38, 1.);
+        for j in 0..h {
+            let v = f32::from(j) / f32::from(h);
+            for i in 0..w {
+                let mut mask = 0;
+                let mut strength = 0.;
+                for (k, bit) in DOTS.iter().enumerate() {
+                    let offset = (usize::from(j) * 4 + k % 4) * width + usize::from(i) * 2 + k / 4;
+                    let sample = field[offset];
+                    if sample != 0 {
+                        mask |= bit;
+                        strength += f32::from(sample);
+                    }
+                }
+                if mask == 0 {
+                    continue;
+                }
+                let n = mask.count_ones();
+                let u = f32::from(i) / f32::from(w);
+                let base = strength / (n as f32 * 190.) * scale;
+                let light = (0.54 + 0.49 * base.min(1.2) - v * 0.22).min(1.);
+                let star = n < 4 && (!(0.14..=0.86).contains(&u) || v < 0.32);
+                self.dots.push(Dot {
+                    i,
+                    j,
+                    glyph: braille(mask),
+                    row: v,
+                    base: light,
+                    star,
+                    phase_offset: if star {
+                        f32::from(i) * 0.21 + f32::from(j)
+                    } else {
+                        u * 6.3 + v * 4.
+                    },
+                });
+            }
+        }
+    }
+    /// Preserve the source's aspect ratio. Each of the 228 × 176 samples
+    /// contributes to the corresponding destination dot, even on narrow screens.
+    pub(super) fn draw(&mut self, buf: &mut Buffer, area: Rect, phase: f32, tone: Color) {
+        let area = area.intersection(buf.area);
+        let h = area
+            .height
+            .min(44)
+            .min(area.width.saturating_sub(2).min(114) * 44 / 114);
+        if h < 8 {
+            return;
+        }
+        let w = ((h * 114 + 22) / 44).min(area.width - 2);
+        let x = area.x + (area.width - w) / 2;
+        let y = area.y + (area.height - h) / 2;
+        if self.height != h {
+            self.resample(w, h);
+        }
+        let tone = rgb(tone, LAVENDER);
+        let bright = mix(tone, INK, 0.44);
+        let shade = mix(tone, CHARCOAL, 0.18);
+        for dot in &self.dots {
+            let tint = mix(bright, shade, dot.row);
+            let brightness = if dot.star {
+                dot.base * (0.71 + 0.27 * (phase * 1.7 + dot.phase_offset).sin())
             } else {
-                light * (0.94 + 0.055 * (phase * 1.1 + u * 6.3 + v * 4.).sin())
+                dot.base * (0.94 + 0.055 * (phase * 1.1 + dot.phase_offset).sin())
             };
-            pixel(buf, x + i, y + j, braille(mask), tint, brightness);
+            pixel(buf, x + dot.i, y + dot.j, dot.glyph, tint, brightness);
         }
     }
 }
@@ -233,9 +276,10 @@ mod tests {
         let outer = Rect::new(4, 5, 82, 40);
         let mut b = Buffer::empty(outer);
         let area = Rect::new(7, 10, 63, 27);
-        crown(&mut b, area, 0., LAVENDER);
+        let mut crown = Crown::default();
+        crown.draw(&mut b, area, 0., LAVENDER);
         let mut other = Buffer::empty(outer);
-        crown(&mut other, area, 0., super::super::tone(8));
+        crown.draw(&mut other, area, 0., super::super::tone(8));
         assert_ne!(b, other);
         signal(&mut b, area, 1., true, LAVENDER, 1);
         for y in outer.y..outer.bottom() {
@@ -247,8 +291,26 @@ mod tests {
         }
         let empty = Rect::new(84, 44, 120, 60);
         let before = b.clone();
-        crown(&mut b, empty, 0., LAVENDER);
+        crown.draw(&mut b, empty, 0., LAVENDER);
         signal(&mut b, empty, 1., true, LAVENDER, 0);
         assert_eq!(b, before);
+    }
+
+    #[test]
+    fn resampling_and_moving_a_cached_crown_matches_cold_paint() {
+        let mut crown = Crown::default();
+        for area in [
+            Rect::new(1, 2, 128, 54),
+            Rect::new(3, 1, 130, 54),
+            Rect::new(0, 0, 36, 12),
+            Rect::new(2, 3, 60, 28),
+            Rect::new(0, 1, 36, 12),
+        ] {
+            let mut b = Buffer::empty(Rect::new(0, 0, 140, 62));
+            let mut cold = b.clone();
+            crown.draw(&mut b, area, 0.1, LAVENDER);
+            Crown::default().draw(&mut cold, area, 0.1, LAVENDER);
+            assert_eq!(b, cold);
+        }
     }
 }
