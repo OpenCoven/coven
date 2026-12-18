@@ -56,6 +56,7 @@ shutil.copyfile(src, a[a.index('--output') + 1])
         curl.chmod(0o755)
         self.env = dict(os.environ)
         self.env.pop('COVEN_ENGINE_BIN', None)
+        self.env.pop('COVEN_ENGINE_INSTALL_TIMINGS', None)
         self.env.update(HOME=str(self.root), USERPROFILE=str(self.root), COVEN_HOME=str(self.root / 'state'),
                         XDG_CONFIG_HOME=str(self.root / 'config'), COVEN_UPDATE_FIXTURES=str(self.root),
                         PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
@@ -67,8 +68,8 @@ shutil.copyfile(src, a[a.index('--output') + 1])
         p.chmod(0o755)
         return p
 
-    def release(self, version, reported=None, corrupt=False):
-        data = f'#!/bin/sh\necho "coven-code {reported or version}"\n'.encode()
+    def release(self, version, reported=None, corrupt=False, after_version=b""):
+        data = f'#!/bin/sh\necho "coven-code {reported or version}"\n'.encode() + after_version
         with tarfile.open(self.root / self.artifact, 'w:gz') as archive:
             entry = tarfile.TarInfo('coven-code')
             entry.size, entry.mode = len(data), 0o755
@@ -80,6 +81,7 @@ shutil.copyfile(src, a[a.index('--output') + 1])
     def run_cli(self, *args, ok=True):
         result = subprocess.run([str(BINARY), *args], env=self.env, cwd=self.root,
                                 capture_output=True, text=True, timeout=30)
+        self.stdout, self.stderr = result.stdout, result.stderr
         self.output = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, ok, self.output)
         return self.output
@@ -87,6 +89,37 @@ shutil.copyfile(src, a[a.index('--output') + 1])
     def assert_old_active(self):
         self.assertEqual((self.engine_root / 'current').read_text().strip(), '0.8.0')
         self.assertEqual((self.engine_root / '0.8.0/coven-code').read_bytes(), self.original)
+
+    def test_download_timings_are_opt_in_and_numeric_only(self):
+        prefix = 'Coven engine install timings '
+        self.assertNotIn(prefix, self.run_cli('engine', 'update'))
+        self.env['COVEN_ENGINE_INSTALL_TIMINGS'] = '1'
+        self.run_cli('engine', 'update', '--force')
+        self.assertNotIn(prefix, self.stdout)
+        lines = [line for line in self.stderr.splitlines() if line.startswith(prefix)]
+        self.assertEqual(len(lines), 1)
+        timing = json.loads(lines[0][len(prefix):])
+        self.assertEqual(set(timing), {'download_us', 'checksum_us', 'extract_us',
+                                       'spawn_us', 'first_byte_us', 'stdout_eof_us', 'exit_us', 'probe_us'})
+        self.assertTrue(all(type(v) is int and v >= 0 for v in timing.values()))
+        self.assertLessEqual(timing['spawn_us'], timing['first_byte_us'])
+        self.assertLessEqual(timing['first_byte_us'], timing['stdout_eof_us'])
+        self.assertLessEqual(max(timing['stdout_eof_us'], timing['exit_us']), timing['probe_us'])
+
+    def test_probe_timeout_distinguishes_output_from_exit(self):
+        self.env['COVEN_ENGINE_INSTALL_TIMINGS'] = '1'
+        self.release('999.0.0', reported='private-sentinel 999.0.0', after_version=b'exec sleep 30\n')
+        output = self.run_cli('engine', 'update', ok=False)
+        self.assertIn('engine version probe deadline expired', output)
+        self.assertNotIn('private-sentinel', output)
+        prefix = 'Coven engine install timings '
+        line, = (line for line in self.stderr.splitlines() if line.startswith(prefix))
+        timing = json.loads(line[len(prefix):])
+        self.assertLessEqual(timing['spawn_us'], timing['first_byte_us'])
+        self.assertIsNone(timing['stdout_eof_us'])
+        self.assertIsNone(timing['exit_us'])
+        self.assert_old_active()
+        self.assertFalse((self.engine_root / '999.0.0').exists())
 
     def test_update_activates_latest_and_preserves_old_binary(self):
         output = self.run_cli('engine', 'update')
