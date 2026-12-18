@@ -4559,7 +4559,7 @@ A definition may opt into the experimental `coven.psyche.two-lane-digest.v1` req
 
 ### Two-lane terminal failure
 
-A definition may instead opt into the experimental `coven.psyche.two-lane-digest.v2` request by supplying `{"profile":"coven.psyche.two-lane-digest.v2","operation":"sha256-then-verify","text":"public input","expectedDigest":"sha256:<64 lowercase hex>"}`. `expectedDigest` is required under this profile and refused under every other. Coven signs it as opaque request content and never compares it with the text. The grant, the 4,096-byte bound and both worker grants are the same as in v1. The descriptor version is `sha256-then-verify.2`.
+A definition may instead opt into the experimental `coven.psyche.two-lane-digest.v2` request by supplying `{"profile":"coven.psyche.two-lane-digest.v2","operation":"sha256-then-verify","text":"public input","expectedDigest":"sha256:<64 lowercase hex>"}`. `expectedDigest` is required under this profile and refused under every other. For literal input Coven signs it as opaque request content and never compares it with the text. The grant, the 4,096-byte bound and both worker grants are the same as in v1. The descriptor version is `sha256-then-verify.2`.
 
 Dispatch, lookup, reconcile and settle take `"profile":"coven.psyche.two-lane-digest.v2"`. Each pair profile is selected only by its own definition and command. Before reserving an attempt, Coven asks the pinned host for this exact profile with `pair-host-count --profile coven.psyche.two-lane-digest.v2` and requires its two distinct worker enrollments. A host that does not advertise it returns `CAPABILITY_UNSUPPORTED` and creates no attempt. The v1 negotiation is unchanged, so an earlier host still serves v1.
 
@@ -4608,6 +4608,26 @@ Both actions require explicit capability discovery. They use the existing finite
 The first successful preparation creates `automation_psyche_acceptance_v1` before the owner confirms anything. Older daemons that do not recognize this schema can refuse startup for the entire store, even after withdrawal. Keep a compatible reader available before preparing a request. If you roll back the client, stop new preparations and keep the compatible daemon for existing work and historical receipts. Withdrawal records a terminal decision and leaves the schema in place.
 
 The private `automation_psyche_finite_v1` adjunct is installed only with trusted registration. Preserve its entire database and original receipts. An older reader may refuse this schema. To roll back, stop new admissions, reconcile issued attempts and retain the current reader for history. Never remove rows, strip the restriction or restore an earlier counter to retry a reservation.
+
+### Observe a disposable project report
+
+The owner can set `authority.psycheInputProjection` to `"disposable-report.v1"` on a new `coven.psyche.two-lane-digest.v2` definition. Keep `proposalSafe` false and use exactly the existing R0 `analysis.read` grant for `project/psyche-input.txt`. Choose a fresh `registration:v1:` reference. The installed reader must supply an `Observe` agreement with one to 16 checks and zero repairs, and the owner must approve this exact registration through Threads. Every changed definition or agreement needs fresh acceptance. Omitting the policy preserves the literal input rule.
+
+The owner supplies the expected outcome as canonical JSON in the definition’s `psycheRequest.text`. For this selection only, the definition must pin its SHA-256 as `expectedDigest`. The expected outcome must fit in a report. Use a canonical, owner-private directory under the local temporary directory or `/tmp` on a supported Unix host. Store one complete UTF-8 report in the authorized file. The report can contain at most 4096 bytes including the envelope. Use RFC 8785 canonical bytes without a trailing newline.
+
+```json
+{"dependencies":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","outcome":{"ready":true},"revision":1}
+```
+
+The three fields are required. `dependencies` is the reporter’s SHA-256 commitment to its dependency vector, with 64 lowercase hex digits. `outcome` is a nonempty JSON object with at most 16 levels including the object itself and each scalar leaf. All numbers must be safe integers and `revision` must be positive. Change the revision whenever any content changes. Within an agreement the same revision may be checked again only with identical content. Coven authenticates every charged sample before ordering revisions. A lower revision, changed content under the same revision or incomplete history blocks a fresh check. A delayed attempt cannot receive another permit after a newer report revision has been charged.
+
+Dispatch takes the ordinary v2 arguments. Coven reads the report under the writer lock and signs the canonical outcome as the request text with the original expectation. It records a separately signed observation in the same immutable check charge. The host must negotiate per-worker admission. Coven reopens the registration, authority and complete sample before releasing the host permit and each worker permit. If the sample changes, further entry stops and the charge remains spent. The digest and verifier check the supplied outcome bytes. A mismatch settles as a verifier failure. The check cannot prove the accuracy, freshness or provenance of external source data and cannot fund repairs.
+
+An owner can read the signed observation through the advertised `coven.automations.psyche.report.lookup.v1` action with `profile` set to `coven.psyche.disposable-report.v1`, the original `adoptionKey` and the agreement’s `expectedFingerprint`. The result contains exactly `packet`, nullable `receipt` and `reportEvidence`. The existing lookup still returns only `packet` and `receipt`.
+
+The original dispatch key signs `reportEvidence` in the `opencoven:coven-psyche-disposable-report:v1` domain with the usual NUL separator, JCS body, `integrity` and `authentication`. The covered fields are `profile`, `agreement` (accepted fingerprint), `agreementRevision`, `packetDigest`, `sourceDigest`, `dependencies` and `revision`. The two digests cover the complete canonical packet and complete report respectively. Reconstruct the report with the signed dependencies, report revision and parsed packet request text. Verify the original owner, project definition, agreement, enrolled workers and receipt before attributing an outcome. A missing receipt leaves the result unsettled.
+
+After a lost reply, use the original key. Historical reads and exact replay use retained evidence without resampling or replenishing the allowance. A fresh check requires a new key. To roll back, stop new admissions and retain a compatible daemon for outstanding work and history. Older readers can reject the definition or skip the report read. Preserve the existing database and signed records together.
 
 ### Role-catalog pin
 

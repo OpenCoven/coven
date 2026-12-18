@@ -146,6 +146,18 @@ impl Candidate {
         }
         let (def, definition) =
             definition_at_revision(conn, &self.automation_id, self.expected_revision)?;
+        if super::super::report::enabled(&def) {
+            ensure!(
+                v["response"] == "Observe"
+                    && v["repairs"] == 0
+                    && (1..=super::super::report::MAX_CHECKS).contains(&number(v, "checks")?),
+                "disposable reports are observation only"
+            );
+            super::super::report::project(
+                &authority_keys::store_home(conn).context("missing home")?,
+                &def,
+            )?;
+        }
         let familiar = def.familiar_id.context("missing familiar")?;
         let live =
             crate::familiar_ledger::live_head(conn, &familiar)?.context("missing identity")?;
@@ -506,7 +518,7 @@ pub(in crate::automations::psyche_bridge) fn exercise(
     let report = json!({"profile":"psyche.finite-readback.v1","status":"historical","fingerprint":t.pin,"terms":{
  "root":t.root,"previous":null,"revision":1,"principal":principal,"familiar":reg.subject,"criteria":digest(&json!("criteria"))?,
  "scope":digest(&json!("scope"))?,"triggers":digest(&json!("triggers"))?,"checker":t.checker,
- "checks":t.checks,"repairs":t.repairs,"freshness_seconds":t.freshness_seconds,"response":"Propose",
+ "checks":t.checks,"repairs":t.repairs,"freshness_seconds":t.freshness_seconds,"response":if t.repairs==0 {"Observe"} else {"Propose"},
  "start":UtcTime::from_timestamp_millis(t.start_ms).unwrap().millis_z(),"expiry":UtcTime::from_timestamp_millis(t.expiry_ms).unwrap().millis_z()}});
     // Change one field at a time in a valid owner snapshot. A missing
     // transaction must not accidentally make every negative case pass.
@@ -525,6 +537,19 @@ pub(in crate::automations::psyche_bridge) fn exercise(
         let mut invalid = report.clone();
         invalid["terms"][field] = value;
         assert!(c().bind(&tx, &invalid).is_err(), "accepted changed {field}");
+    }
+    if t.repairs == 0 {
+        let mut boundary = report.clone();
+        boundary["terms"]["checks"] = json!(16);
+        c().bind(&tx, &boundary)?;
+        boundary["terms"]["checks"] = json!(17);
+        assert!(c().bind(&tx, &boundary).is_err());
+        for (response, repairs) in [("Propose", 0), ("RequestAuthorization", 0), ("Observe", 1)] {
+            let mut denied = report.clone();
+            denied["terms"]["response"] = json!(response);
+            denied["terms"]["repairs"] = json!(repairs);
+            assert!(c().bind(&tx, &denied).is_err());
+        }
     }
     tx.commit()?;
     let p = prepare(conn, home, c(), report.clone())?;
