@@ -21,8 +21,7 @@ const UNIX_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       'cockpit_sources::tests::opened_memory_record_rechecks_logical_restore_state',
       '--locked',
       '--',
@@ -49,8 +48,7 @@ const UNIX_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       'pty_runner::tests::codex_json_runner_times_out_while_a_large_prompt_is_still_writing',
       '--locked',
       '--',
@@ -69,8 +67,7 @@ const UNIX_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       'mobile_memory::transport::storage::v2::tests::process_crash::',
       '--locked'
     ]
@@ -83,8 +80,7 @@ const UNIX_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       '--locked',
       '--',
       'unix_serve_loop_isolates_per_connection_errors',
@@ -100,8 +96,7 @@ const UNIX_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       'mobile_memory::gateway::transport_tests::migration_',
       '--locked'
     ]
@@ -115,8 +110,7 @@ const WINDOWS_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       'pty_runner::tests::windows_detached_pty_timeout_fails_and_kills_descendant',
       '--locked',
       '--',
@@ -127,7 +121,7 @@ const WINDOWS_COMMANDS = [
   // later creator's marker by name fails with access denied (coven#1653).
   {
     label: 'directory publication markers',
-    args: ['test', '-p', 'coven-cli', '--bin', 'coven', 'durable_fs::tests::', '--locked']
+    args: ['test', '-p', 'coven-cli', '--lib', 'durable_fs::tests::', '--locked']
   }
 ,
   // Relay hosts register before their clients connect and outlive their last
@@ -138,8 +132,7 @@ const WINDOWS_COMMANDS = [
       'test',
       '-p',
       'coven-cli',
-      '--bin',
-      'coven',
+      '--lib',
       'mobile_memory::gateway::transport_tests::migration_',
       '--locked'
     ]

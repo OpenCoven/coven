@@ -27,7 +27,7 @@ decomposition plan of the largest authority modules, see
 
 | Crate | Kind | Role | README |
 | --- | --- | --- | --- |
-| `crates/coven-cli` | Binary (`coven`) | Core CLI, local daemon, IPC API (`coven.daemon.v1`), SQLite store, harness adapters, Automations, mobile gateway, Ward/Threads gates, and TUI | [README](../../crates/coven-cli/README.md) |
+| `crates/coven-cli` | Library (`coven_cli`) + Binary (`coven`) | Core CLI, local daemon, IPC API (`coven.daemon.v1`), SQLite store, harness adapters, Automations, mobile gateway, Ward/Threads gates, and TUI | [README](../../crates/coven-cli/README.md) |
 | `crates/coven-client` | Library (`opencoven-coven-client` / `coven_client`) | Owner-adjacent Rust client: daemon discovery, same-user Unix socket / Windows named-pipe IPC, health probes, reply attribution helpers | [README](../../crates/coven-client/README.md) |
 | `crates/coven-afs` | Library | AgentFS SPEC v0.4-compatible SQLite virtual filesystem with copy-on-write overlay, audit log, KV store, and optional loopback NFSv3 validation export (`mount` feature) | [README](../../crates/coven-afs/README.md) |
 | `crates/coven-agents` | Library | Provider-neutral agent loop, invocation journal, bounded delegation, and durable runner primitives | [README](../../crates/coven-agents/README.md) |
@@ -55,13 +55,13 @@ decomposition plan of the largest authority modules, see
 
 ## Navigating `crates/coven-cli/src/`
 
-`coven-cli` is a binary crate with `src/main.rs` as its entry point. The table separates production code from inline tests and shows which submodules have moved into their own files under #806.
+`coven-cli` exposes a library target (`src/lib.rs`) paired with a thin binary wrapper (`src/main.rs` -> `coven_cli::run()`). Unit tests live under `cargo test -p coven-cli --lib`, while heavy standalone unit suites (`tests/harness_unit.rs`, `tests/automations_command_adoption_unit.rs`, `tests/automations_occurrences_unit.rs`, `tests/automations_contract_conformance.rs`) compile as separate integration test binaries against `coven_cli` so single-suite edits rebuild fast and macOS linkers stay well below Apple `ld`'s 16 MiB `__eh_frame` section limit. The table separates production code from inline tests and shows which submodules have moved into their own files under #806.
 
 ### Largest modules and where to look
 
 | Area | Primary files | Production vs. tests & extracted submodules |
 | --- | --- | --- |
-| **CLI entry & dispatch** | `src/main.rs`, `src/runtime_compatibility.rs`, `src/help.rs`, `src/observe.rs`, `src/setup/`, `src/missions_cli.rs`, `src/familiar_cli.rs`, `src/host_cli.rs`, `src/eval_loop_cli.rs` | `main.rs` holds Clap command definitions and top-level dispatch (`#[cfg(test)]` starts near the last third). Setup flows live in `src/setup/`. |
+| **CLI entry & dispatch** | `src/main.rs`, `src/lib.rs`, `src/runtime_compatibility.rs`, `src/help.rs`, `src/observe.rs`, `src/setup/`, `src/missions_cli.rs`, `src/familiar_cli.rs`, `src/host_cli.rs`, `src/eval_loop_cli.rs` | `main.rs` is a thin wrapper calling `coven_cli::run()`. `lib.rs` holds the module tree, Clap command definitions, and top-level dispatch (`#[cfg(test)]` starts near the last third). Setup flows live in `src/setup/`. |
 | **Local HTTP-over-IPC API** | `src/api.rs`, `src/api/`, `src/api_routes.rs`, `src/api_response.rs`, `src/api_health.rs`, `src/control_plane.rs`, `src/main_session_routes.rs`, `src/reply_attribution_routes.rs` | `api.rs` routes requests via `handle_request*` / `handle_daemon_request` (production handlers occupy the first ~17k lines; inline unit tests make up the remaining ~34k lines). Proposal preflight, documents, decision origins, revisions, apply intents, owner-outcome-unknown, and window recovery are extracted under `src/api/`. |
 | **Daemon lifecycle & transport** | `src/daemon.rs`, `src/daemon/startup_failure.rs`, `src/hub.rs`, `src/state_lock.rs`, `src/child_descriptors.rs` | `daemon.rs` owns `LiveSessionRuntime`, daemon status/socket/named-pipe paths, startup/stop/restart, orphan and stale-folder recovery, Unix socket and Windows named-pipe `serve_forever` loops (production occupies the first ~8k lines; inline tests occupy ~10k lines). |
 | **SQLite persistence** | `src/store.rs`, `src/store/`, `src/durable_fs.rs`, `src/proposal_store.rs`, `src/proposal_store/` | `store.rs` owns session/event/route/adoption persistence (production occupies the first ~5.3k lines; inline tests occupy ~7.6k lines). Schema initialization, durability helpers, and direct-owner checks are extracted under `src/store/`. |

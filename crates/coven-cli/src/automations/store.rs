@@ -388,7 +388,7 @@ pub fn insert_definition_at(
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn update_definition(
     conn: &Connection,
     definition: &RoutineDefinition,

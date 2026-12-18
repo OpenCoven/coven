@@ -214,7 +214,7 @@ def plan(tier, revision_range, changed, root, system):
     add('browser-readiness', ['node', 'scripts/browser-capability.mjs', '--check'], needs=['node-pin', browser_tools_setup, *package_installs])
 
     if tier == 'full':
-        add('threads-unit', ['cargo', 'test', '--locked', '-p', 'coven-cli', '--bin', 'coven', '--features', 'threads-test-clock', 'threads_'], needs=['rust-pins'])
+        add('threads-unit', ['cargo', 'test', '--locked', '-p', 'coven-cli', '--lib', '--features', 'threads-test-clock', 'threads_'], needs=['rust-pins'])
         add('threads-journeys', ['cargo', 'test', '--locked', '-p', 'coven-cli', '--test', 'threads_e2e', '--features', 'threads-test-clock', '--test', 'threads_identity_invariants', '--test', 'threads_protected_intake', '--test', 'threads_terminal_recovery', '--no-fail-fast'], needs=['rust-pins'])
         if system in ('Darwin', 'Linux'):
             add('afs-clippy', ['cargo', 'clippy', '-p', 'coven-afs', '--features', 'mount', '--all-targets', '--', '-D', 'warnings'], needs=['rust-pins'])
