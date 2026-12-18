@@ -53,11 +53,22 @@ def exercise(binary, env, project, captures, detached_only=False):
         if os.write(master, data) != len(data):
             raise RuntimeError("Short PTY write")
 
+    # A session label can precede its lower border by a PTY read.
+    # Match only frames the native loop has finished presenting.
+    pending = bytearray()
+    frame_end = b"\x1b[?2026l"
+
     def pump():
         if select.select([master], [], [], 0.05)[0]:
             data = os.read(master, 65536)
-            stream.feed(data)
-            if b"\x1b[6n" in data:
+            cursor_query = b"\x1b[6n" in pending[-3:] + data
+            pending.extend(data)
+            end = pending.rfind(frame_end)
+            if end >= 0:
+                boundary = end + len(frame_end)
+                stream.feed(bytes(pending[:boundary]))
+                del pending[:boundary]
+            if cursor_query:
                 send(f"\x1b[{screen.cursor.y + 1};{screen.cursor.x + 1}R".encode())
 
     def expect(*labels, absent=(), timeout=10):
@@ -87,6 +98,8 @@ def exercise(binary, env, project, captures, detached_only=False):
         expect("What are we working on?", "Settings", "Message Jev")
         if not detached_only:
             expect(SEED)
+            assert screen.display[4][1] == "╭" and screen.display[9][1] == "╰"
+            assert SEED in screen.display[7]
             snapshot(captures, "07-daemon-session", screen)
             click(SEED)
             expect("Review in browser", "Attach for input")
@@ -148,7 +161,9 @@ def run(binary, root, captures, detached_only):
 case "$1" in
   --version|-V) printf '%s\\n' 'codex-cli 0.0.1'; exit 0 ;;
 esac
-if [ "$1" = exec ]; then
+# Direct CLI runs supply the prompt as an argument and keep a PTY open.
+# Only drain stdin for the daemon's piped prompt.
+if [ "$1" = exec ] && [ ! -t 0 ]; then
  /bin/cat >> fixture-stdin.txt
 fi
 printf '%s\\n' "$@" >> fixture-args.txt
