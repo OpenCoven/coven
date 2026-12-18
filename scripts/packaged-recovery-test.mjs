@@ -51,3 +51,21 @@ test('rejects loss, duplication, reordering, foreign events and premature exit',
     [...rows.slice(0, 5), { ...rows[7], seq: 5 }, { ...rows[5], seq: 6 }]
   ]) assert.throws(() => verifyExchange(id, bad, 2, 'linux'));
 });
+
+test('history failures identify the invariant without reporting private data', () => {
+  const changed = (index, data) => rows.map((row, i) =>
+    i === index ? { ...row, payload_json: JSON.stringify({ data }) } : row);
+  const late = data => [
+    ...rows.slice(0, 7),
+    { ...rows[0], seq: 7, payload_json: JSON.stringify({ data }) },
+    { ...rows[7], seq: 8 }
+  ];
+  for (const [bad, reason] of [
+    [changed(1, 'private input'), 'input-mismatch'],
+    [changed(5, 'private output'), 'reply-mismatch'],
+    [late('private output'), 'output-after-kill'],
+    [late('\x1b[?25h'), 'cursor-show-after-kill'],
+    [late('\x1b[?25hprivate output'), 'output-after-kill'],
+    [rows.slice(0, -1), 'exit-count']
+  ]) assert.throws(() => verifyExchange(id, bad, 2, 'linux'), { message: reason });
+});
