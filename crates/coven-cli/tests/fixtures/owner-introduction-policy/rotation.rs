@@ -1,6 +1,7 @@
 //! Synthetic owner-root rotation; no daemon, relay, account or installed state.
 use super::*;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use rand::{rngs::OsRng, RngCore};
 
 const AUDIENCE: [u8; 32] = [7; 32];
 
@@ -39,11 +40,13 @@ impl Fixture {
         let now = UtcTime::from_timestamp(1_800_000_000, 0).unwrap();
         let old = SigningKey::from_slice(&[11; 32]).unwrap();
         let store = OwnerPolicyStore::open(home.path(), AUDIENCE).unwrap();
+        let mut nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut nonce);
         let proposal = PolicyProposal {
             revision: 1,
             previous_digest: None,
             policy: policy(),
-            nonce: [1; 32],
+            nonce,
             issued_at: now,
             expires_at: now + jiff::SignedDuration::from_secs(60),
         };
