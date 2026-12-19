@@ -84,6 +84,7 @@ struct Shared {
     output_capacity_bytes: usize,
     health: Mutex<EventWriterHealth>,
     settlements: Arc<SettlementCapacity>,
+    turns: store::registration::WriteTurns,
 }
 
 struct SettlementCapacity {
@@ -235,6 +236,10 @@ impl PendingEvent {
 }
 
 impl EventWriter {
+    pub(crate) fn write_turns(&self) -> store::registration::WriteTurns {
+        self.shared.turns.clone()
+    }
+
     pub fn start(coven_home: PathBuf) -> Result<Self> {
         Self::start_with_capacity(coven_home, DEFAULT_CAPACITY_BYTES)
     }
@@ -246,7 +251,7 @@ impl EventWriter {
     fn start_with_capacity_and_setup(
         coven_home: PathBuf,
         capacity_bytes: usize,
-        setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        setup: impl FnOnce(&mut Connection) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         Self::start_with_workers(coven_home, capacity_bytes, setup, |home, conn, session| {
             crate::coven_calls::settle_session_or_warn(home, conn, session, None);
@@ -256,7 +261,7 @@ impl EventWriter {
     fn start_with_workers(
         coven_home: PathBuf,
         capacity_bytes: usize,
-        setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        setup: impl FnOnce(&mut Connection) -> Result<()> + Send + 'static,
         settle: impl FnMut(&std::path::Path, &Connection, &str) + Send + 'static,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -290,6 +295,7 @@ impl EventWriter {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_shared = Arc::clone(&shared);
@@ -747,7 +753,7 @@ fn run_worker(
     shared: Arc<Shared>,
     coven_home: PathBuf,
     ready: mpsc::SyncSender<std::result::Result<(), String>>,
-    setup: impl FnOnce(&Connection) -> Result<()>,
+    setup: impl FnOnce(&mut Connection) -> Result<()>,
     settle: impl FnMut(&std::path::Path, &Connection, &str) + Send + 'static,
 ) {
     let path = coven_home.join(STORE_FILE_NAME);
@@ -760,7 +766,7 @@ fn run_worker(
             return;
         }
     };
-    if let Err(error) = setup(&conn) {
+    if let Err(error) = setup(&mut conn) {
         let message = format!("failed to configure daemon event writer: {error:#}");
         let _ = fail_writer(&shared, message.clone());
         let _ = ready.send(Err(message));
@@ -818,7 +824,7 @@ fn run_worker(
             break;
         };
         let result = retry_transient_sqlite_lock(
-            || commit_batch(&mut conn, &coven_home, &batch),
+            || commit_batch(&mut conn, &coven_home, &batch, &shared.turns),
             SQLITE_LOCK_COMMIT_ATTEMPTS,
             SQLITE_LOCK_RETRY_DELAY,
         );
@@ -948,9 +954,11 @@ fn commit_batch(
     conn: &mut Connection,
     coven_home: &std::path::Path,
     batch: &[QueuedEvent],
+    turns: &store::registration::WriteTurns,
 ) -> Result<usize> {
     let privacy = crate::privacy::load_compiled_config(coven_home)
         .unwrap_or_else(|_| crate::privacy::CompiledPrivacyConfig::default_shared());
+    let _turn = turns.for_connection(conn)?;
     let transaction = begin_event_writer_transaction(conn)?;
     let mut committed = 0;
     let mut output: Option<CoalescedOutput<'_>> = None;
@@ -1314,6 +1322,39 @@ mod tests {
     }
 
     #[test]
+    fn event_insert_owns_the_daemon_write_turn_until_commit() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let turns = Arc::new(std::sync::OnceLock::<store::registration::WriteTurns>::new());
+        let probe = Arc::clone(&turns);
+        let (tx, rx) = mpsc::channel();
+        let writer = EventWriter::start_with_capacity_and_setup(
+            home.path().to_path_buf(),
+            DEFAULT_CAPACITY_BYTES,
+            move |conn| {
+                conn.update_hook(Some(
+                    move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                        if table == "events" {
+                            let held = probe
+                                .get()
+                                .is_some_and(|gate| gate.try_enter(Duration::ZERO).is_none());
+                            let _ = tx.send(held);
+                        }
+                    },
+                ))?;
+                Ok(())
+            },
+        )?;
+        let gate = turns.get_or_init(|| writer.write_turns());
+        writer.record("s-1", "input", json!({"data": "hello"}))?;
+        assert!(rx.try_recv()?);
+        assert!(gate.try_enter(Duration::ZERO).is_some());
+        assert_eq!(store::list_events(&conn, "s-1")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn transient_sqlite_lock_is_retried() -> Result<()> {
         let home = tempfile::tempdir()?;
         let path = home.path().join("retry.sqlite");
@@ -1462,6 +1503,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
 
         release_capacity(&shared, 1, EVENT_OVERHEAD_BYTES);
@@ -1500,6 +1542,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let writer = EventWriter {
             shared: Arc::clone(&shared),
@@ -1575,6 +1618,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let writer = EventWriter {
             shared: Arc::clone(&shared),
@@ -2698,6 +2742,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let (completion, receiver) = mpsc::sync_channel(1);
         lock_queue(&shared).items.push_back(QueuedEvent {

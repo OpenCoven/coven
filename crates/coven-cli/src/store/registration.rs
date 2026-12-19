@@ -2,21 +2,79 @@
 //! take turns on one configured connection instead of racing SQLite's busy
 //! handler on a fresh connection each. No work survives a timed-out waiter.
 use anyhow::{ensure, Context, Result};
-use parking_lot::FairMutex;
+use parking_lot::{FairMutex, FairMutexGuard};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const WRITE_BUDGET: Duration = Duration::from_secs(5);
+const MAX_TURN_WAIT: Duration = Duration::from_millis(128);
+
 #[derive(Default)]
-pub(crate) struct RegistrationWriter(FairMutex<Option<(PathBuf, Connection)>>);
+pub(crate) struct RegistrationWriter {
+    connection: FairMutex<Option<(PathBuf, Connection)>>,
+    turns: WriteTurns,
+}
+
+/// One per live runtime. Registrations, direct input leases, Stop status and
+/// event batches race for the same WAL writer on separate connections. Take
+/// turns at transaction boundaries so SQLite's busy sleeps don't repeatedly
+/// miss short gaps. A stalled holder must not block independent attempts for
+/// the entire SQLite timeout. After the initial backoff window (128 ms, see
+/// retry_delay), fall back to SQLite with only the remaining budget.
+#[derive(Clone, Default)]
+pub(crate) struct WriteTurns(Arc<FairMutex<()>>);
+
+impl WriteTurns {
+    pub(crate) fn try_enter(&self, remaining: Duration) -> Option<FairMutexGuard<'_, ()>> {
+        self.0.try_lock_for(remaining.min(MAX_TURN_WAIT))
+    }
+
+    /// Only for the daemon's dedicated writable connections. The registration
+    /// connection has its own deadline-aware busy handler.
+    pub(crate) fn for_connection(
+        &self,
+        conn: &Connection,
+    ) -> Result<Option<FairMutexGuard<'_, ()>>> {
+        let started = Instant::now();
+        let turn = self.try_enter(WRITE_BUDGET);
+        conn.busy_timeout(WRITE_BUDGET.saturating_sub(started.elapsed()))?;
+        Ok(turn)
+    }
+
+    /// After a live action we must still delete the lease or record the kill
+    /// even if SQLite rejected the timeout configuration.
+    pub(crate) fn after_action(&self, conn: &Connection) -> Option<FairMutexGuard<'_, ()>> {
+        self.for_connection(conn).unwrap_or_else(|_| {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "could not configure SQLite wait after session action"
+            );
+            None
+        })
+    }
+}
 
 impl RegistrationWriter {
+    pub(crate) fn with_turns(turns: WriteTurns) -> Self {
+        Self {
+            connection: Default::default(),
+            turns,
+        }
+    }
+
+    pub(crate) fn turns(&self) -> &WriteTurns {
+        &self.turns
+    }
+
     pub(crate) fn with_connection<T>(
         &self,
         path: &Path,
         register: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        self.with_budget(path, Duration::from_secs(5), register)
+        self.with_budget(path, WRITE_BUDGET, register)
     }
 
     fn with_budget<T>(
@@ -27,7 +85,7 @@ impl RegistrationWriter {
     ) -> Result<T> {
         let started = Instant::now();
         let mut slot = self
-            .0
+            .connection
             .try_lock_for(budget)
             .context("timed out waiting for session registration")?;
         // Taking the connection also discards it on errors or unwind. Never
@@ -69,6 +127,13 @@ impl RegistrationWriter {
             std::thread::sleep(delay);
             started.elapsed() < budget
         }))?;
+        let _turn = self
+            .turns
+            .try_enter(budget.saturating_sub(started.elapsed()));
+        ensure!(
+            started.elapsed() < budget,
+            "timed out waiting for session registration"
+        );
         let result = register(&conn)?;
         ensure!(conn.is_autocommit(), "unfinished registration transaction");
         *slot = Some((path.to_owned(), conn));
@@ -92,6 +157,48 @@ fn retry_delay(attempt: i32, remaining: Duration) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_only_owns_the_shared_turn_during_the_write() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("store.sqlite3");
+        let turns = WriteTurns::default();
+        let writer = RegistrationWriter::with_turns(turns.clone());
+        let independent = WriteTurns::default();
+        let verify = |_: &Connection| -> Result<()> {
+            assert!(turns.try_enter(Duration::ZERO).is_none());
+            assert!(independent.try_enter(Duration::ZERO).is_some());
+            Ok(())
+        };
+        writer.with_connection(&path, verify)?;
+        assert!(turns.try_enter(Duration::ZERO).is_some());
+        let failed: Result<()> = writer.with_connection(&path, |conn| {
+            verify(conn)?;
+            anyhow::bail!("failed registration")
+        });
+        assert!(failed.is_err());
+        assert!(turns.try_enter(Duration::ZERO).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_busy_turn_still_allows_sqlite_to_attempt_cleanup() -> Result<()> {
+        let turns = WriteTurns::default();
+        let _held = turns.try_enter(Duration::ZERO).unwrap();
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("CREATE TABLE session_input_leases (id TEXT PRIMARY KEY); INSERT INTO session_input_leases VALUES ('active')")?;
+        let turn = turns.after_action(&conn);
+        assert!(turn.is_none());
+        let timeout: u32 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        assert!(u128::from(timeout) <= (WRITE_BUDGET - MAX_TURN_WAIT).as_millis());
+        super::super::release_session_input_lease(&conn, "active")?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM session_input_leases", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
 
     #[test]
     fn registration_samples_short_write_gaps_after_the_initial_backoff() {
@@ -148,7 +255,7 @@ mod tests {
             Some(rusqlite::ErrorCode::DatabaseBusy),
             "{error:#}"
         );
-        assert!(writer.0.lock().is_none());
+        assert!(writer.connection.lock().is_none());
         blocker.execute_batch("ROLLBACK")?;
         let count = || {
             blocker.query_row("SELECT count(*) FROM admitted", [], |row| {
@@ -164,7 +271,7 @@ mod tests {
     #[test]
     fn registration_wait_is_bounded_before_opening_a_store() {
         let writer = RegistrationWriter::default();
-        let _held = writer.0.lock();
+        let _held = writer.connection.lock();
         let result: Result<()> = writer.with_budget(Path::new("unused"), Duration::ZERO, |_| {
             panic!("a timed-out waiter must never execute")
         });
