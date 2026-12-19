@@ -307,6 +307,55 @@ fn fill(buf: &mut Buffer, r: Rect, bg: Color) {
         }
     }
 }
+// A six-column quarter circle sampled in half rows, with a two-sample
+// smoothstep across the rim. Mirror the same coverage at all four corners.
+fn soften_corners(buf: &mut Buffer, area: Rect) {
+    const MASK: [[u16; 6]; 6] = [
+        [0, 0, 15, 47, 72, 83],
+        [0, 24, 72, 98, 100, 100],
+        [15, 72, 100, 100, 100, 100],
+        [47, 98, 100, 100, 100, 100],
+        [72, 100, 100, 100, 100, 100],
+        [83, 100, 100, 100, 100, 100],
+    ];
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    let tint = |color, coverage| match color {
+        Color::Rgb(..) => mix(BG, color, coverage),
+        _ if coverage < 50 => BG,
+        _ => color,
+    };
+    for dy in 0..3u16 {
+        for dx in 0..6u16 {
+            let outer = MASK[usize::from(2 * dy)][usize::from(dx)];
+            let inner = MASK[usize::from(2 * dy + 1)][usize::from(dx)];
+            if outer == 100 {
+                continue;
+            }
+            for x in [area.x + dx, area.right() - 1 - dx] {
+                for (y, top, bottom) in [
+                    (area.y + dy, outer, inner),
+                    (area.bottom() - 1 - dy, inner, outer),
+                ] {
+                    let cell = &mut buf[(x, y)];
+                    let (upper, lower) = match cell.symbol() {
+                        " " => (cell.bg, cell.bg),
+                        "▀" => (cell.fg, cell.bg),
+                        "▄" => (cell.bg, cell.fg),
+                        _ => continue, // Keep artwork intact.
+                    };
+                    let upper = tint(upper, top);
+                    let lower = tint(lower, bottom);
+                    cell.set_fg(upper)
+                        .set_bg(lower)
+                        .set_char(if upper == lower { ' ' } else { '▀' });
+                }
+            }
+        }
+    }
+}
+
 fn card(buf: &mut Buffer, r: Rect, bg: Color, edge: Color) {
     fill(buf, r, bg);
     Block::default()
@@ -502,35 +551,8 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             &[],
             interactive,
         );
-        if background.motion != crate::tui::chat::ambient::Motion::Off
-            && body.width >= 14
-            && body.height >= 6
-        {
-            // Each terminal row is roughly two columns tall. Clip just the
-            // moving field, retaining individual half cells at the curve.
-            for (top, y) in [(true, body.y), (false, body.bottom() - 1)] {
-                for d in 0..5 {
-                    for x in [body.x + d, body.right() - 1 - d] {
-                        let cell = &mut buf[(x, y)];
-                        if matches!(cell.symbol(), " " | "▀" | "▄") {
-                            let tint = cell.bg;
-                            cell.set_bg(BG).set_fg(tint).set_symbol(if d < 2 {
-                                " "
-                            } else if top {
-                                "▄"
-                            } else {
-                                "▀"
-                            });
-                        }
-                        if d == 0 {
-                            let cell = &mut buf[(x, if top { y + 1 } else { y - 1 })];
-                            if matches!(cell.symbol(), " " | "▀" | "▄") {
-                                cell.set_symbol(" ").set_bg(BG);
-                            }
-                        }
-                    }
-                }
-            }
+        if background.motion != crate::tui::chat::ambient::Motion::Off {
+            soften_corners(buf, body);
         }
         if tiara && body.height >= 8 + count {
             let tint = if background.palette == crate::theme::BackdropPalette::Mono {

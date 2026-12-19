@@ -395,3 +395,24 @@ fn model_picker_rejects_options_and_applies_only_to_selected_harness() {
     assert!(!app.home.models.contains_key("codex"));
     assert_eq!(app.input, "unsent");
 }
+
+#[test]
+fn motion_corners_blend_both_samples_and_preserve_art() {
+    let area = Rect::new(3, 2, 80, 24);
+    let mut buf = Buffer::empty(area);
+    fill(&mut buf, area, INK);
+    buf[(4, 3)].set_char('✦');
+    buf[(81, 3)].set_char('▀').set_fg(DIM);
+    soften_corners(&mut buf, area);
+    assert_eq!(buf[(4, 3)].symbol(), "✦");
+    assert_ne!(buf[(81, 3)].fg, buf[(81, 3)].bg);
+    assert_eq!(buf[(3, 2)].bg, BG);
+    assert_eq!(buf[(9, 2)].bg, INK);
+    for x in 3..9 {
+        let upper = &buf[(x, 2)];
+        let lower = &buf[(85 - x, 25)];
+        assert_eq!((upper.fg, upper.bg), (lower.bg, lower.fg));
+    }
+    assert_ne!(buf[(7, 2)].fg, BG);
+    assert_ne!(buf[(7, 2)].fg, INK);
+}
