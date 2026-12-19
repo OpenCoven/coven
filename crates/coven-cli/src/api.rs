@@ -5303,8 +5303,14 @@ pub(crate) fn record_input(
         Some(Err(error)) => return Err(error.context("failed to preflight input event")),
     }
     let lease_id = Uuid::new_v4().to_string();
-    if !store::acquire_session_input_lease(&mut conn, &lease_id, session_id, &current_timestamp())?
-    {
+    // The lease fences handoff across the action. Only its two individual
+    // database writes take turns, never the send or event acknowledgement.
+    let turns = runtime.registration_writer().map(|writer| writer.turns());
+    let acquired = {
+        let _turn = turns.map(|gate| gate.for_connection(&conn)).transpose()?;
+        store::acquire_session_input_lease(&mut conn, &lease_id, session_id, &current_timestamp())?
+    };
+    if !acquired {
         return api_error(
             409,
             "session_handoff_active",
@@ -5359,7 +5365,10 @@ pub(crate) fn record_input(
         Err(SessionEventBoundaryError::Coordination(error))
         | Err(SessionEventBoundaryError::Persistence(error)) => Err(error),
     };
-    let release = store::release_session_input_lease(&conn, &lease_id);
+    let release = {
+        let _turn = turns.and_then(|gate| gate.after_action(&conn));
+        store::release_session_input_lease(&conn, &lease_id)
+    };
     match (result, release) {
         (Ok(response), Ok(())) => Ok(response),
         (Ok(_), Err(error)) => Err(error.context("failed to release session input lease")),
@@ -5438,6 +5447,11 @@ fn kill_session(
         runtime
             .kill_session(session_id)
             .map_err(SessionEventBoundaryError::Runtime)?;
+        // Signal immediately. Drop the turn before waiting for the kill
+        // event, since the event writer needs its own turn to commit.
+        let _turn = runtime
+            .registration_writer()
+            .and_then(|writer| writer.turns().after_action(&conn));
         let now = current_timestamp();
         store::update_session_status(&conn, session_id, "killed", None, &now)
             .map_err(SessionEventBoundaryError::Coordination)
