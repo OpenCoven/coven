@@ -333,7 +333,7 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
 }
 
 #[test]
-fn rail_gradient_precedes_terminal_palette_conversion() {
+fn rail_controls_use_sessions_tokens_before_palette_conversion() {
     let (mut app, _) = setup();
     // Test the renderer directly. A non-TTY test runner strips all RGB
     // values from the final frame, independently of how they were blended.
@@ -343,7 +343,33 @@ fn rail_gradient_precedes_terminal_palette_conversion() {
         panel::rail(&mut buf, &mut app, area);
         assert_eq!(buf[(0, h - 2)].bg, buf[(1, h - 2)].bg);
         assert_ne!(buf[(0, h - 2)].bg, buf[(0, h - 1)].bg);
-        assert_ne!(buf[(1, 1)].bg, buf[(2, 2)].bg);
+        assert_eq!(buf[(1, 1)].fg, theme::collections::EDGE);
+        assert_eq!(buf[(2, 2)].bg, theme::collections::TILE);
+        assert_eq!(buf[(8, 2)].bg, theme::collections::TILE);
         assert_ne!(buf[(8, 2)].bg, buf[(25, 2)].bg);
+    }
+}
+
+#[test]
+fn rail_toggle_uses_one_press_in_either_direction() {
+    let (mut app, _) = setup();
+    app.insert_str("draft");
+    for collapsed in [false, true, false] {
+        let grid = render(&mut app, 144, 40);
+        assert_eq!(app.rail.area.is_empty(), collapsed);
+        assert_eq!(grid.contains("Settings"), !collapsed);
+        assert_eq!(app.input, "draft");
+        let rect = app
+            .home
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::Rail)
+            .unwrap()
+            .0;
+        assert_eq!((rect.width, rect.height), (5, 3));
+        if !collapsed {
+            assert!(app.home.at(21, 3) == Some(Action::Projects));
+        }
+        assert!(press(&mut app, K::F(6)));
     }
 }

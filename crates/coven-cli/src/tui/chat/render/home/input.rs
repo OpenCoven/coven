@@ -476,7 +476,10 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                 }
             } else {
                 match code {
-                    K::F(6) if !drawer && !app.home.rail_keys => {
+                    K::F(6)
+                        if !drawer
+                            && (app.home.compact || app.home.collapsed || app.focus_chat) =>
+                    {
                         show_rail(app);
                         return true;
                     }

@@ -4,6 +4,7 @@
 
 mod chrome;
 pub(super) mod home;
+pub(super) mod rail_controls;
 pub(super) use chrome::{guide_key, Transcript};
 
 use super::ambient::{Background, Surface};

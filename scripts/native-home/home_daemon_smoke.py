@@ -116,25 +116,27 @@ def exercise(binary, env, project, captures, detached_only=False):
                                 preexec_fn=controlling_tty)
         expect("What are we working on?", "Settings", "Message Jev")
         if not detached_only:
-            expect(SEED)
+            rail_title = SEED[:12] + "…"
+            expect(rail_title, "◫")
             if graphics:
-                rail = [p for p in screen.placements.values() if p[0] < 32]
+                assert sum(p[-1]=="theme-border" and p[1] in (1,2,3) and p[0]<23 for p in screen.placements.values()) == 16
+                rail = [p for p in screen.placements.values() if p[0] < 23]
                 paths = {p[-1] for p in rail}
-                for role in ("toggle", "selector", "plus", "unfold", "settings"):
+                for role in ("plus", "unfold", "settings"):
                     assert any(f"/{role}/idle.png" in path for path in paths), (role, paths)
                 cards = [p for p in rail if p[-1].endswith("/rail/card.png")]
                 assert len(cards) == 9
-                assert sum(p[2] * p[3] for p in cards) == 30 * 6
+                assert sum(p[2] * p[3] for p in cards) == 21 * 6
                 assert any(p[1] == 8 and p[-1] == "codex.png" for p in rail)
-                assert SEED in screen.display[8]
+                assert rail_title in screen.display[8]
             else:
                 assert screen.display[4][1] == "╭" and screen.display[9][1] == "╰"
-                assert SEED in screen.display[7]
+                assert rail_title in screen.display[7]
             snapshot(captures, "07-daemon-session", screen)
-            click(SEED)
+            click(rail_title)
             expect("Review in browser", "Attach for input")
             send(b"\x1b")
-            expect(SEED, absent=("Review in browser",))
+            expect(rail_title, absent=("Review in browser",))
         send(b"\x1bf")
         expect("Familiar · visual profile", "Silk")
         send(b"\x1b[C\r")
@@ -145,11 +147,16 @@ def exercise(binary, env, project, captures, detached_only=False):
             snapshot(captures, "07-local-draft", screen)
         else:
             send(PROMPT.encode())
-            expect(PROMPT, SEED)
+            expect(PROMPT, rail_title)
             send(b"\r")
             expect("You", PROMPT, REPLY, "Message Silk", timeout=20)
             send(DRAFT.encode())
-            expect(DRAFT, REPLY, SEED, "Silk")
+            expect(DRAFT, REPLY, rail_title, "Silk")
+            send(b"\x1b[17~")
+            expect("◫", DRAFT, REPLY, absent=("Settings", rail_title))
+            snapshot(captures, "14-chat-collapsed", screen)
+            click("◫")
+            expect(DRAFT, REPLY, rail_title, "Settings")
             snapshot(captures, "08-daemon-reply", screen)
             send(b"\x1b[20~")  # F9
             expect("Exit focus", DRAFT, PROMPT, REPLY, absent=("Settings",))
@@ -193,6 +200,7 @@ def exercise(binary, env, project, captures, detached_only=False):
             assert base64.b64decode(payload, validate=True) == PROMPT.encode(), payload
             click("◫")
             expect("Recent sessions", SEED, absent=("Workspace",))
+            snapshot(captures, "15-sessions-collapsed", screen)
             send(b"\x1b[17~")  # F6
             expect("Workspace", "Connections")
             click("Connections")

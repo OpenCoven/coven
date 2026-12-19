@@ -11,6 +11,7 @@ mod panel;
 mod transcript;
 pub(in crate::tui::chat) use transcript::Transcript;
 mod voice;
+use super::rail_controls as controls;
 use crate::theme;
 use crate::tui::chat::app::{App, InputMode};
 pub(in crate::tui::chat) use input::{refresh, route};
@@ -355,11 +356,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         app.home.drawer = false;
         app.home.compact = compact;
     }
-    let rail_width = if compact {
-        35.min(area.width - 2)
-    } else {
-        (area.width / 5 + 2).clamp(32, 36)
-    };
+    let rail_width = controls::WIDTH;
     app.home.rail_width = rail_width;
     let accent = tone(app.home.order);
     let rail = Rect::new(area.x, area.y, rail_width, area.height);
@@ -423,18 +420,8 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         text(buf, Rect::new(x, top, w, 1), "F9  Exit focus", DIM, false);
         app.home.hit(Rect::new(x, top, 14, 1), Action::Focus);
     } else if inset == 0 {
-        let toggle = Rect::new(inner.x, top, if height == 3 { 6 } else { 4 }, height);
-        let icon = tile(
-            app.home.order,
-            "toggle",
-            app.home.visual(Action::Rail),
-            false,
-        );
-        if !app.home.graphics.push(icon, toggle) {
-            rounded(buf, toggle, mix(SURFACE, accent, 8));
-            center(buf, toggle, "◧", accent);
-        }
-        app.home.hit(toggle, Action::Rail)
+        let toggle = Rect::new(inner.x + 1, top, controls::TOGGLE, height);
+        panel::rail_control(buf, app, toggle, Action::Rail, BG);
     }
     // Use the bottom frame as the status line on taller panes. This
     // returns a row to the composer without hiding connection or approval state.

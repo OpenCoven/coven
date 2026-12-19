@@ -390,14 +390,9 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             assert all(screen.buffer[y][x].bg != "default"
                        for y in range(height) for x in (0, width - 1))
         resize(72, 22)
-        expect(welcome, "" if graphics else "◧", draft, "swatch.png", absent=("Settings",))
+        expect(welcome, "◫", draft, "swatch.png", absent=("Settings",))
         snapshot(captures, "05-compact", screen)
-        if graphics:
-            button=next(t for t in screen.placements.values() if "/toggle/" in t[-1])
-            code=f"\x1b[<0;{button[0]+2};{button[1]+1}".encode()
-            send(code+b"M"+code+b"m")
-        else:
-            click("◧")
+        click("◫")
         expect("Settings")
         snapshot(captures, "06-drawer", screen)
         send(b"\x1b")

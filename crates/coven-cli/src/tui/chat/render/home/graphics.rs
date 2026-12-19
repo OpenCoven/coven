@@ -86,7 +86,6 @@ enum Segment {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BorderTile {
     segment: Segment,
-    full_height: bool,
     right: bool,
     bottom: bool,
     matte: Color,
@@ -100,13 +99,7 @@ impl BorderTile {
         let mut pixels = [0u8; 32 * 32 * 3];
         for y in 0..32 {
             for x in 0..32 {
-                // A selector beside a full-cell image needs its outline at the
-                // outside edge. Ordinary frames meet text glyphs at mid-cell.
-                let (cx, cy) = if self.full_height {
-                    (23.5, 17.0)
-                } else {
-                    (23.5, 31.5)
-                };
+                let (cx, cy) = (23.5, 31.5);
                 let dx = (cx - x as f32).max(0.);
                 let dy = (cy - y as f32).max(0.);
                 let d = match self.segment {
@@ -140,7 +133,7 @@ pub(in crate::tui::chat) struct Graphics {
     protocol: Protocol,
     force: bool,
     borders: Vec<(BorderTile, Vec<u8>)>,
-    frames: Vec<(Rect, Color, bool)>,
+    frames: Vec<(Rect, Color)>,
     base: u32,
     loaded: std::collections::BTreeSet<usize>,
     front: Vec<Placement>,
@@ -149,16 +142,13 @@ pub(in crate::tui::chat) struct Graphics {
 
 impl Graphics {
     pub(in crate::tui::chat) fn frame(&mut self, r: Rect, matte: Color) {
-        self.register_frame(r, matte, false);
-    }
-    pub(super) fn register_frame(&mut self, r: Rect, matte: Color, full_height: bool) {
         if self.base != 0 && r.width >= 4 && r.height >= 3 {
-            self.frames.push((r, matte, full_height));
+            self.frames.push((r, matte));
         }
     }
     // Only replace untouched border cells. No text, selections, or images
     // from an overlapping menu may be covered by a corner.
-    fn round_frame(&mut self, buf: &Buffer, r: Rect, matte: Color, full_height: bool) {
+    fn round_frame(&mut self, buf: &Buffer, r: Rect, matte: Color) {
         if r.intersection(buf.area) != r {
             return;
         }
@@ -183,7 +173,6 @@ impl Graphics {
             }
             let tile = BorderTile {
                 segment: Segment::Arc,
-                full_height,
                 right,
                 bottom,
                 matte,
@@ -277,8 +266,8 @@ impl Graphics {
         self.next
             .retain(|p| p.area.intersection(buf.area) == p.area);
         for i in 0..self.frames.len() {
-            let (area, matte, full_height) = self.frames[i];
-            self.round_frame(buf, area, matte, full_height);
+            let (area, matte) = self.frames[i];
+            self.round_frame(buf, area, matte);
         }
         // Kitty draws separate layers. Only inline iTerm images own cells.
         if self.protocol != Protocol::Iterm {

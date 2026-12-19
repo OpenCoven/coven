@@ -363,6 +363,20 @@ pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
             .hit(Rect::new(r.right() - 12, r.y, 12, 1), Action::Review);
     }
 }
+pub(super) fn rail_control(
+    buf: &mut Buffer,
+    app: &mut App,
+    target: Rect,
+    action: Action,
+    matte: Color,
+) {
+    let active =
+        app.home.hot(action) || (action == Action::Projects && app.home.menu == Menu::Projects);
+    controls::paint(buf, target, active);
+    app.home.graphics.frame(target, matte);
+    app.home.hit(target, action);
+}
+
 pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let accent = tone(app.home.order);
     let ground = mix(GROUND, accent, 3);
@@ -372,38 +386,10 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let layered = app.home.graphics.layered();
     let head_h = if r.height >= 12 { 3 } else { 2 };
     let icons = app.home.graphics.inline_images();
-    let toggle = Rect::new(1, 1, if icons { 6 } else { 5 }, head_h);
-    let projects = Rect::new(toggle.right() + 1, 1, r.width - toggle.right() - 2, head_h);
-    for (a, target) in [(Action::Rail, toggle), (Action::Projects, projects)] {
-        let kind = if app.home.menu == Menu::Projects {
-            "selector-open"
-        } else {
-            "selector"
-        };
-        let drawn = if a == Action::Rail {
-            app.home
-                .graphics
-                .push(tile(order, "toggle", app.home.visual(a), false), target)
-        } else {
-            app.home
-                .graphics
-                .skin(order, kind, app.home.visual(a), target)
-        };
-        if !drawn {
-            app.home
-                .graphics
-                .register_frame(target, ground, a == Action::Projects && icons);
-            rounded(
-                buf,
-                target,
-                mix(SURFACE, accent, if app.home.hot(a) { 17 } else { 8 }),
-            );
-            if a == Action::Rail {
-                center(buf, toggle, "◧", accent);
-            }
-        }
-        app.home.hit(target, a);
-    }
+    let toggle = Rect::new(1, 1, controls::TOGGLE, head_h);
+    let projects = Rect::new(toggle.right() + 1, 1, controls::SELECTOR, head_h);
+    rail_control(buf, app, toggle, Action::Rail, ground);
+    rail_control(buf, app, projects, Action::Projects, ground);
     let current = app.home_root();
     let visible = app
         .home
@@ -424,19 +410,17 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
         INK,
         true,
     );
-    if !layered {
-        text(
-            buf,
-            Rect::new(r.width - 4, head_h - 1, 1, 1),
-            if app.home.menu == Menu::Projects {
-                "⌃"
-            } else {
-                "⌄"
-            },
-            DIM,
-            false,
-        );
-    }
+    text(
+        buf,
+        Rect::new(projects.right() - 3, head_h - 1, 1, 1),
+        if app.home.menu == Menu::Projects {
+            "⌃"
+        } else {
+            "⌄"
+        },
+        theme::collections::DIM,
+        false,
+    );
     let bottom = r.bottom() - if tall && !layered { 2 } else { 1 };
     let mut y = head_h + 1 + u16::from(layered && r.height >= 17);
     // One pass over the snapshot, even with many visible projects.
@@ -765,7 +749,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         Menu::Orders => 47,
         Menu::File | Menu::Preview => 64,
         Menu::Harness => 29,
-        _ => rail.width - 2,
+        _ => (rail.width - 2).max(30),
     }
     .min(area.width - 2);
     let count = count(app);
