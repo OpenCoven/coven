@@ -228,15 +228,28 @@ impl Graphics {
         let index = if let Some(i) = self.borders.iter().position(|(k, _)| *k == key) {
             i
         } else {
-            // Keep the atlas inside this invocation's 2048 reserved IDs.
-            if self.borders.len() >= 128 {
-                return;
-            }
             let Some(bytes) = key.png() else {
                 return;
             };
-            self.borders.push((key, bytes));
-            self.borders.len() - 1
+            // Recycle only tiles absent from both frames. Kitty replaces
+            // the image on upload, so a live placement must keep its ID.
+            if self.borders.len() < 128 {
+                self.borders.push((key, bytes));
+                self.borders.len() - 1
+            } else {
+                let Some(slot) = (0..self.borders.len()).find(|slot| {
+                    !self
+                        .front
+                        .iter()
+                        .chain(&self.next)
+                        .any(|p| p.id == COUNT + slot)
+                }) else {
+                    return;
+                };
+                self.loaded.remove(&(COUNT + slot));
+                self.borders[slot] = (key, bytes);
+                slot
+            }
         };
         self.next.push(Placement {
             id: COUNT + index,
