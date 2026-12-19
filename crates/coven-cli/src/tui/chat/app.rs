@@ -831,6 +831,11 @@ impl App {
             })
     }
 
+    pub(super) fn active_stream_connected(&self) -> bool {
+        self.harness_stream_session_ids
+            .contains_key(self.active_agent_harness())
+    }
+
     pub(super) fn active_agent_harness(&self) -> &str {
         self.active_agent
             .and_then(|idx| self.agents.get(idx))
@@ -1809,6 +1814,9 @@ impl App {
         };
         let result = LaunchRequest::for_current_dir(harness, prompt).map(|mut request| {
             request.launch_mode = launch_mode;
+            if self.home.enabled {
+                request.model = self.home.models.get(harness).cloned();
+            }
             request.work_root = work_root.map(ToOwned::to_owned);
             let request = match hint {
                 Some(hint) => request.with_conversation(hint),

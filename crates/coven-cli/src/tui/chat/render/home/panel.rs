@@ -682,8 +682,9 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
 pub(super) fn count(app: &App) -> usize {
     match app.home.menu {
         Menu::Orders => 9,
+        Menu::File => 1 + app.home.suggestions.len(),
         Menu::Settings => 5,
-        Menu::Harness => app.agents.len(),
+        Menu::Harness => app.agents.len() + 1,
         Menu::Projects => app.home.projects.len() + 1,
         Menu::New => 2,
         Menu::Session(i)
@@ -723,6 +724,15 @@ fn label(app: &App, i: usize) -> (String, bool) {
             ["Review in browser", "Attach for input", "Read chat"][i].into(),
             false,
         ),
+        Menu::Harness if i == app.agents.len() => (
+            format!(
+                "Model · {}",
+                h.models
+                    .get(app.active_agent_harness())
+                    .map_or("default", String::as_str)
+            ),
+            false,
+        ),
         Menu::Harness => (app.agents[i].label.clone(), app.active_agent == Some(i)),
         _ => (String::new(), false),
     }
@@ -741,13 +751,14 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         Menu::New => "New conversation?",
         Menu::Session(_) => "Session",
         Menu::Harness => "Harness",
-        Menu::File => "Project path · Enter to stage",
+        Menu::File => "Project path",
+        Menu::Model => "Model ID",
         Menu::Preview => "Project reference",
         _ => return,
     };
     let width = match m {
         Menu::Orders => 47,
-        Menu::File | Menu::Preview => 64,
+        Menu::File | Menu::Model | Menu::Preview => 64,
         Menu::Harness => 29,
         _ => (rail.width - 2).max(30),
     }
@@ -773,14 +784,15 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         count.min(usize::from(available / step)) as u16
     };
     let height = match m {
-        Menu::File => 6,
+        Menu::File => 12,
+        Menu::Model => 7,
         Menu::Preview => 10,
         _ => rows * step + 4,
     }
     .min(area.height - 1);
     let x = if left {
         rail.x + 1
-    } else if m == Menu::Harness {
+    } else if matches!(m, Menu::Harness | Menu::Model) {
         composer.right().saturating_sub(width)
     } else {
         composer.x
@@ -822,7 +834,31 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         center(buf, close, "×", DIM);
     }
     app.home.hit(close, Action::Close);
-    if m == Menu::File {
+    if matches!(m, Menu::File | Menu::Model) {
+        let model = m == Menu::Model;
+        let button = Rect::new(panel.right() - 11, panel.bottom() - 2, 9, 1);
+        fill(buf, button, mix(SURFACE, accent, 24));
+        center(buf, button, if model { "Apply" } else { "Attach" }, INK);
+        app.home.hit(button, Action::Item(0));
+        if !model {
+            let mut row = y + 5;
+            for i in 0..app.home.suggestions.len() {
+                if row >= button.y {
+                    break;
+                }
+                let file = &app.home.suggestions[i];
+                if !file.starts_with(&app.home.path) {
+                    continue;
+                }
+                let r = Rect::new(x + 2, row, width - 4, 1);
+                if app.home.hover == Some(Action::Item(i + 1)) {
+                    fill(buf, r, mix(SURFACE, accent, 14));
+                }
+                text(buf, r, file, INK, false);
+                app.home.hit(r, Action::Item(i + 1));
+                row += 1;
+            }
+        }
         let path = &app.home.path;
         let mut value = path.as_str();
         while value.width() > usize::from(width - 6) {
@@ -838,10 +874,14 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         text(
             buf,
             Rect::new(x + 2, y + 4, width - 4, 1),
-            app.home
-                .notice
-                .as_ref()
-                .map_or("Only the project path is sent", |n| n.1.as_str()),
+            app.home.notice.as_ref().map_or(
+                if model {
+                    "Blank uses the harness default"
+                } else {
+                    "Only the project path is sent"
+                },
+                |n| n.1.as_str(),
+            ),
             DIM,
             false,
         );
@@ -952,7 +992,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 )
             }
         } else {
-            let offset = if m == Menu::Harness {
+            let offset = if m == Menu::Harness && i < app.agents.len() {
                 app.home.graphics.harness(
                     buf,
                     Rect {

@@ -252,6 +252,12 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         assert "F3 Review" in screen.display[-2 if graphics else -1]
         if graphics:
             tiles=TILES
+            def press_control(index):
+                geometry()
+                a,b,w,h,*_=buttons[index]
+                event=f"\x1b[<0;{a+1+w//2};{b+1+h//2}".encode()
+                send(event+b"M"+event+b"m")
+            buttons=[]
             def geometry():
                 cells=list(screen.placements.values())
                 rim=[v for v in cells if "/composer/" in v[-1]]
@@ -267,6 +273,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
                     occupied.update(region)
                 assert len(occupied)==(right-x)*(bottom-y)
                 keys=[c for c in cells if c[5]==1 and c[1]==bottom-3 and c[0]>=x and c[0]<right]
+                buttons[:]=sorted(keys,key=lambda cell:cell[0])
                 assert len(keys)==4, [c[-1] for c in cells]
                 for a,b,w,h,_,z,_,key in keys:
                     assert x<a and a+w<right and b>=y and b+h==bottom
@@ -298,6 +305,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
                 while select.select([master],[],[],.04)[0]:pump(.01)
                 cw,ch=geometry()
                 assert ch==3 and cw<=w-2
+                if w==260: assert cw>220
                 assert any("/composer/" in v[-1] and v[1]+v[3]==h-2 for v in screen.placements.values())
                 if w in (32,51,54,96,260):
                     snapshot(captures, f"size-{w}x{h}",screen)
@@ -321,12 +329,20 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             send(b"\x1b[<35;1;1M")
             displayed("builder/voice/idle")
         if harnesses:
-            send(b"\x1bh")
+            press_control(2) if graphics else send(b"\x1bh")
             expect("Harness", "Codex", "Claude", "Copilot")
             if graphics:
                 for name in ("claude", "codex", "copilot"):
                     assert (tiles / f"{name}.png").read_bytes() in stream.seen, name
             snapshot(captures, "08-harness", screen)
+            click("Model · default")
+            expect("Model ID")
+            send(b"fixture-model")
+            expect("fixture-model")
+            click("Apply")
+            expect(welcome, absent=("Model ID",))
+            send(b"\x1bh")
+            expect("Model · fixture-model")
             send(b"\x1b")
             expect(welcome, absent=("Harness",))
             send(b"\x1b[18~")  # F7
@@ -343,14 +359,13 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         expect("Motion", "Commands & help")
         send(b"\x1b")
         expect("Settings", absent=("Commands & help",))
-        send(b"\x1bf")
+        press_control(0) if graphics else send(b"\x1bf")
         expect(menu, "Jev", "Silk", "Weaver")
         snapshot(captures, "03-familiars", screen)
         assert all("▀" not in row for row in screen.display)
         if graphics:
             assert len(screen.placements) >= 9
-        send(b"\x1b[C")
-        send(b"\r")
+        click("Silk")
         expect("Message Silk", absent=(menu,))
         if graphics:
             for who,order in zip(("Vesper","Lyra","Nyx","Ember","Corvus","Aurelia","Lumen","Jev","Silk"),
@@ -366,11 +381,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         draft = "Review edge cases"
         send(draft.encode())
         expect(draft)
-        send(b"\x1ba")
+        press_control(1) if graphics else send(b"\x1ba")
         expect("Project path", draft)
-        send(b"swatch.png")
         expect("Project path", "swatch.png")
-        send(b"\r")
+        click("swatch.png")
         expect("swatch.png", "2×1", draft, absent=("Project path",))
         if graphics:
             for tile in ("avatar", "attach-marked", "send"):
@@ -404,7 +418,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             expect(draft, absent=("swatch.png",))
             send(b"\x03")
             expect("Draft cleared")
-            send(b"\x1bd")
+            press_control(3) if graphics else send(b"\x1bd")
             expect("A draft from the helper")
             snapshot(captures, "07-dictation", screen)
         if graphics and voice:

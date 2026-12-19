@@ -373,3 +373,25 @@ fn rail_toggle_uses_one_press_in_either_direction() {
         assert!(press(&mut app, K::F(6)));
     }
 }
+
+#[test]
+fn model_picker_rejects_options_and_applies_only_to_selected_harness() {
+    let (mut app, _) = setup();
+    app.insert_str("unsent");
+    render(&mut app, 200, 60);
+    assert!(click(&mut app, Action::Harness));
+    assert!(render(&mut app, 200, 60).contains("Model · default"));
+    assert!(click(&mut app, Action::Item(2)));
+    assert!(route(
+        &mut app,
+        &mut Event::Paste("provider/--option".into())
+    ));
+    press(&mut app, K::Enter);
+    assert!(render(&mut app, 80, 24).contains("Invalid model ID"));
+    app.home.path.clear();
+    assert!(route(&mut app, &mut Event::Paste("sonnet".into())));
+    assert!(click(&mut app, Action::Item(0)));
+    assert_eq!(app.home.models["claude"], "sonnet");
+    assert!(!app.home.models.contains_key("codex"));
+    assert_eq!(app.input, "unsent");
+}

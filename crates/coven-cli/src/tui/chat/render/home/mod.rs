@@ -41,6 +41,7 @@ enum Menu {
     Closed,
     Orders,
     Harness,
+    Model,
     Settings,
     Projects,
     File,
@@ -104,7 +105,10 @@ pub(in crate::tui::chat) struct State {
     phase: f32,
     last: Option<Instant>,
     path: String,
+    pub(in crate::tui::chat) models: HashMap<String, String>,
     file: Option<attachment::Attachment>,
+    suggestions: Vec<String>,
+    listing: Option<std::thread::JoinHandle<Option<Vec<String>>>>,
     attachment_job: Option<attachment::Job>,
     voice: Option<voice::Voice>,
     notice: Option<(Instant, String)>,
@@ -187,7 +191,7 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
     if !app.home.enabled {
         return None;
     }
-    let timeout = if app.home.attachment_job.is_some() {
+    let timeout = if app.home.attachment_job.is_some() || app.home.listing.is_some() {
         16
     } else if app.home.voice.is_some() {
         80
@@ -205,6 +209,14 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
 pub(in crate::tui::chat) fn advance(app: &mut App) -> bool {
     if !app.home.enabled {
         return false;
+    }
+    if app.home.listing.as_ref().is_some_and(|t| t.is_finished()) {
+        if let Some(t) = app.home.listing.take() {
+            if app.home.menu == Menu::File {
+                app.home.suggestions = t.join().ok().flatten().unwrap_or_default();
+                return true;
+            }
+        }
     }
     if attachment::Job::poll(app) {
         return true;
@@ -379,21 +391,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         card(buf, stage, BG, mix(BG, accent, 12));
     }
     let inner = stage.inner(Margin::new(1, 1));
-    let margin = if inner.width >= 76 {
-        3
-    } else if inner.width >= 44 {
-        1
-    } else {
-        0
-    };
-    // Focus uses the same edge-to-edge bounds for wrapping, drawing,
-    // selection, the caret and pointer targets.
-    let (x, w) = if app.focus_chat {
-        (stage.x, stage.width)
-    } else {
-        let w = (inner.width - 2 * margin).min(112);
-        (inner.x + (inner.width - w) / 2, w)
-    };
+    // Share the available width across painting, wrapping and hit testing.
+    let content = if app.focus_chat { stage } else { inner };
+    let (x, w) = (content.x, content.width);
     let top = inner.y;
     let header = Rect::new(inner.x, top, inner.width, 3);
     let height = if area.height < 17 || app.focus_chat {
@@ -502,6 +502,36 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             &[],
             interactive,
         );
+        if background.motion != crate::tui::chat::ambient::Motion::Off
+            && body.width >= 14
+            && body.height >= 6
+        {
+            // Each terminal row is roughly two columns tall. Clip just the
+            // moving field, retaining individual half cells at the curve.
+            for (top, y) in [(true, body.y), (false, body.bottom() - 1)] {
+                for d in 0..5 {
+                    for x in [body.x + d, body.right() - 1 - d] {
+                        let cell = &mut buf[(x, y)];
+                        if matches!(cell.symbol(), " " | "▀" | "▄") {
+                            let tint = cell.bg;
+                            cell.set_bg(BG).set_fg(tint).set_symbol(if d < 2 {
+                                " "
+                            } else if top {
+                                "▄"
+                            } else {
+                                "▀"
+                            });
+                        }
+                        if d == 0 {
+                            let cell = &mut buf[(x, if top { y + 1 } else { y - 1 })];
+                            if matches!(cell.symbol(), " " | "▀" | "▄") {
+                                cell.set_symbol(" ").set_bg(BG);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if tiara && body.height >= 8 + count {
             let tint = if background.palette == crate::theme::BackdropPalette::Mono {
                 DIM

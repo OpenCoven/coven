@@ -201,15 +201,7 @@ pub(super) fn stage(root: Option<&Path>, value: &str) -> Result<Attachment, Stri
         .to_str()
         .ok_or(UNAVAILABLE)?
         .replace(std::path::MAIN_SEPARATOR, "/");
-    if path.len() > 512
-        || path.split('/').any(|n| {
-            n.is_empty()
-                || n.starts_with(['.', ' '])
-                || n.ends_with(['.', ' '])
-                || n.chars()
-                    .any(|c| !c.is_alphanumeric() && !"-_. ()@+".contains(c))
-        })
-    {
+    if !safe_path(&path) {
         return Err(UNAVAILABLE.into());
     }
     let data = snapshot(&root, &path).ok_or(UNAVAILABLE)?;
@@ -526,4 +518,34 @@ mod tests {
             .unwrap();
         assert!(stage(root, "huge").is_err());
     }
+}
+
+fn safe_path(path: &str) -> bool {
+    path.len() <= 512
+        && path.split('/').all(|n| {
+            !n.is_empty()
+                && !n.starts_with(['.', ' '])
+                && !n.ends_with(['.', ' '])
+                && n.chars()
+                    .all(|c| c.is_alphanumeric() || "-_. ()@+".contains(c))
+        })
+}
+
+// Suggestions are names only. Selection always goes through stage and snapshot.
+pub(super) fn suggestions(root: &Path) -> Option<Vec<String>> {
+    let root = root.canonicalize().ok()?;
+    root.parent()?;
+    let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
+    let mut files: Vec<_> = dir
+        .entries()
+        .ok()?
+        .take(256)
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (safe_path(&name) && entry.file_type().ok()?.is_file()).then_some(name)
+        })
+        .collect();
+    files.sort();
+    Some(files)
 }

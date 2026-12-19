@@ -45,15 +45,41 @@ fn choose(app: &mut App, i: usize, solo: bool) {
     if i >= panel::count(app) {
         return;
     }
-    let can_pick = app.can_pick_agent();
+    let key = app.active_agent_harness().to_owned();
     let menu = app.home.menu;
     let h = &mut app.home;
     h.index = i;
     match menu {
-        Menu::Orders if can_pick => {
+        Menu::Orders => {
             h.order = i;
             h.close();
             h.hint(format!("{} · {} · visual profile", name(i), FACES[i].1))
+        }
+        Menu::Harness if i == app.agents.len() => {
+            close(app);
+            if app.active_stream_connected() {
+                app.home
+                    .hint("Start a new chat to change the connected model");
+            } else if app.active_agent.is_none() {
+                app.home.hint("Select a harness first");
+            } else {
+                app.home.path = app.home.models.get(&key).cloned().unwrap_or_default();
+                app.home.open(Menu::Model, 0);
+            }
+        }
+        Menu::Model => {
+            let model = h.path.trim();
+            if model.is_empty() {
+                h.models.remove(&key);
+            } else if model.len() <= 128 && model.split('/').all(crate::harness::is_safe_model_arg)
+            {
+                h.models.insert(key, model.to_owned());
+            } else {
+                h.hint("Invalid model ID");
+                return;
+            }
+            h.close();
+            h.hint("Model preference updated for the next launch");
         }
         Menu::Harness => {
             close(app);
@@ -141,7 +167,12 @@ fn choose(app: &mut App, i: usize, solo: bool) {
                     .hint("Attach requires an idle chat in this project")
             }
         }
-        Menu::File => attachment::Job::begin(app, false),
+        Menu::File => {
+            if i > 0 {
+                h.path.clone_from(&h.suggestions[i - 1]);
+            }
+            attachment::Job::begin(app, false)
+        }
         _ => close(app),
     }
 }
@@ -186,7 +217,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
             }
         }
         Action::New if clean_switch(app) => app.home.open(Menu::New, 0),
-        Action::Order if app.can_pick_agent() => app.home.open(Menu::Orders, app.home.order),
+        Action::Order => app.home.open(Menu::Orders, app.home.order),
         Action::Harness if app.can_pick_agent() && !app.agents.is_empty() => {
             app.home.open(Menu::Harness, app.active_agent.unwrap_or(0))
         }
@@ -195,6 +226,17 @@ fn act(app: &mut App, a: Action, solo: bool) {
                 app.home.hint("Open a project to attach files")
             } else {
                 app.home.path.clear();
+                app.home.suggestions.clear();
+                if let Some(root) = app
+                    .project_root
+                    .clone()
+                    .filter(|_| app.home.listing.is_none())
+                {
+                    app.home.listing = std::thread::Builder::new()
+                        .name("coven-file-list".into())
+                        .spawn(move || attachment::suggestions(&root))
+                        .ok();
+                }
                 app.home.open(Menu::File, 0)
             }
         }
@@ -243,7 +285,7 @@ fn modal(app: &mut App, code: K, mods: Mods) {
         close(app);
         return;
     }
-    if app.home.menu == Menu::File {
+    if matches!(app.home.menu, Menu::File | Menu::Model) {
         match code {
             K::Enter => choose(app, 0, false),
             K::Backspace => {
@@ -361,7 +403,7 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
         }
         Event::Paste(value) => {
             app.home.voice = None;
-            if app.home.menu == Menu::File {
+            if matches!(app.home.menu, Menu::File | Menu::Model) {
                 stage_text(&mut app.home, value)
             }
             modal_open || drawer
