@@ -390,7 +390,9 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 .skin(order, kind, app.home.visual(a), target)
         };
         if !drawn {
-            app.home.graphics.frame(target, ground);
+            app.home
+                .graphics
+                .register_frame(target, ground, a == Action::Projects && icons);
             rounded(
                 buf,
                 target,

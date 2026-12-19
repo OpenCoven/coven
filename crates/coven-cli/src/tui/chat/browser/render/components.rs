@@ -166,6 +166,13 @@ impl Browser {
             .areas(area);
             (a, b)
         };
+        let list = if live && list.height >= 10 && list.width >= 28 && detail.height >= 6 {
+            collections::review_card(f, list);
+            self.windows.push((list, color(SURFACE)));
+            list.inner(Margin::new(1, if detail.height >= 12 { 2 } else { 1 }))
+        } else {
+            list
+        };
         let (rows, flags) = if let Some(d) = self
             .state
             .generated
@@ -215,7 +222,9 @@ impl Browser {
                     ink(ACCENT),
                 );
             }
-            let stride = if list.height as usize > rows.len() * 2 && list.height >= 13 {
+            let stride = if live && list.height as usize >= rows.len() * 3 + 2 {
+                3
+            } else if list.height as usize > rows.len() * 2 && list.height >= 13 {
                 2
             } else {
                 1
@@ -228,7 +237,15 @@ impl Browser {
             for (offset, (index, item)) in
                 rows.iter().enumerate().skip(start).take(room).enumerate()
             {
-                let r = row(list, (offset * stride) as u16 + start_y);
+                let mut r = row(list, (offset * stride) as u16 + start_y);
+                let mut hit = r;
+                if stride == 3 {
+                    hit.height = 3;
+                    r.y += 1;
+                    if i == index {
+                        Self::selection_card(&mut self.windows, f, hit);
+                    }
+                }
                 let mark = if live && i == index {
                     ""
                 } else if i == index {
@@ -246,7 +263,9 @@ impl Browser {
                             .any(|run| run.id() == item.id && run.needs_attention())
                     });
                 let style = if i == index && live {
-                    collections::review_selection(f, r);
+                    if stride != 3 {
+                        collections::review_selection(f, r);
+                    }
                     ink(TEXT).add_modifier(Modifier::BOLD)
                 } else if i == index {
                     selected()
@@ -272,7 +291,7 @@ impl Browser {
                     format!("{mark} {icon}  {}", item.label)
                 };
                 let r_text = if live && i == index {
-                    Rect::new(r.x + 1, r.y, r.width - 1, 1)
+                    Rect::new(r.x + 1, r.y, r.width - 1 - u16::from(stride == 3), 1)
                 } else {
                     r
                 };
@@ -282,13 +301,14 @@ impl Browser {
                     project::short(&label, r_text.width.saturating_sub(1) as usize),
                     style,
                 );
-                self.hits.push((r, Hit::Row(index)));
+                self.hits.push((hit, Hit::Row(index)));
             }
         }
         let pane = if self.focus_detail {
             detail
         } else if live && detail.height >= 6 {
             collections::review_card(f, detail);
+            self.windows.push((detail, color(SURFACE)));
             detail.inner(Margin::new(
                 if detail.width >= 60 { 3 } else { 2 },
                 if detail.height >= 12 { 2 } else { 1 },

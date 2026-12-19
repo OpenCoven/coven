@@ -217,6 +217,15 @@ def exercise(binary, env, project, captures, detached_only=False):
             expect("Session review", "Overview", "Changes", "Activity", "Evidence",
                    absent=("Session record", "Reading session"))
             snapshot(captures, "10-review", screen)
+            if graphics:
+                assert any(p[-1] == "theme-border" for p in screen.placements.values())
+            send(b".")
+            expect("Go to", "Saved pages")
+            if graphics:
+                assert sum(p[-1] == "theme-border" for p in screen.placements.values()) == 16
+            snapshot(captures, "13-menu", screen)
+            send(b"\x1b")
+            expect("Session review", "Overview", absent=("Go to",))
             click("Changes")
             expect("Changes", "Session review", absent=("Original request",))
             send(b"\x1bOQ")  # F2

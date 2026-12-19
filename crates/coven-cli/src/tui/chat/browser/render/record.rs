@@ -80,6 +80,7 @@ impl Browser {
         let framed = area.height >= 3;
         let pad = if framed { 2 } else { 0 };
         if framed {
+            self.windows.push((area, color(SURFACE)));
             f.render_widget(
                 Block::bordered()
                     .border_type(BorderType::Rounded)
@@ -87,7 +88,7 @@ impl Browser {
                 area,
             );
         }
-        let actions = row(area, 0).inner(Margin::new(pad, 0));
+        let actions = row(area, u16::from(area.height >= 5)).inner(Margin::new(pad, 0));
         let status = row(area, area.height / 2).inner(Margin::new(pad, 0));
         if let Some(mode) = self.mode {
             line(
