@@ -321,8 +321,8 @@ fn soften_corners(buf: &mut Buffer, area: Rect) {
     if area.width < 12 || area.height < 6 {
         return;
     }
-    let tint = |color, coverage| match color {
-        Color::Rgb(..) => mix(BG, color, coverage),
+    let tint = |color, coverage| match theme::home::pixel_channels(color) {
+        Some(_) => mix(BG, color, coverage),
         _ if coverage < 50 => BG,
         _ => color,
     };
