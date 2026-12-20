@@ -72,16 +72,11 @@ impl Browser {
         let mut y = 0;
         for i in top..items.len() {
             let current = i == focus;
-            let marked = self
-                .anchor
-                .is_some_and(|a| (a.min(focus)..=a.max(focus)).contains(&i));
             let skip = if current { self.scroll as usize } else { 0 };
             for (part, range) in wraps(text(i), width).into_iter().enumerate().skip(skip) {
                 let r = row(pane, y);
                 if current {
                     fill(f, r, SCROLL_TRACK);
-                } else if marked {
-                    fill(f, r, SURFACE_STRONG);
                 }
                 let gutter = if part == 0 {
                     format!("{:>5} │ ", i + 1)
@@ -90,11 +85,7 @@ impl Browser {
                 };
                 let mut spans = vec![Span::styled(
                     gutter,
-                    if current || marked {
-                        strong()
-                    } else {
-                        ink(DIM)
-                    },
+                    if current { strong() } else { ink(DIM) },
                 )];
                 spans.extend(content(text(i), range, self.github.highlights(i)));
                 f.render_widget(Line::from(spans), r);

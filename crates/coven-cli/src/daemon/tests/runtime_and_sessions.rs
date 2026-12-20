@@ -331,6 +331,75 @@ fn live_runtime_rejects_stream_launch_for_non_stream_capable_harness() {
 }
 
 #[test]
+fn registration_and_event_writes_take_turns_in_one_runtime() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let runtime = LiveSessionRuntime::try_with_coven_home(home.path().to_owned())?;
+    let turns = runtime.event_writer.as_ref().unwrap().write_turns();
+    let writer = runtime.registration_writer().unwrap();
+    let conn = crate::store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+    {
+        let _turn = writer.turns().for_connection(&conn)?.unwrap();
+        assert!(turns.try_enter(std::time::Duration::ZERO).is_none());
+    }
+    assert!(turns.try_enter(std::time::Duration::ZERO).is_some());
+    Ok(())
+}
+
+#[test]
+fn transport_actions_do_not_hold_the_database_turn() -> Result<()> {
+    struct Probe(crate::store::registration::WriteTurns);
+
+    impl Write for Probe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(self.0.try_enter(std::time::Duration::ZERO).is_some());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RuntimeKiller for Probe {
+        fn kill(&mut self) -> Result<()> {
+            assert!(self.0.try_enter(std::time::Duration::ZERO).is_some());
+            Ok(())
+        }
+    }
+
+    let home = tempfile::tempdir()?;
+    let conn = crate::store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+    crate::store::insert_session(&conn, &session_record("probe"))?;
+    let runtime = LiveSessionRuntime::try_with_coven_home(home.path().to_owned())?;
+    let turns = runtime.event_writer.as_ref().unwrap().write_turns();
+    runtime.register(
+        "probe".into(),
+        Box::new(Probe(turns.clone())),
+        Box::new(Probe(turns)),
+    )?;
+    for (path, body) in [
+        ("/sessions/probe/input", Some(r#"{"data":"hello"}"#)),
+        ("/sessions/probe/kill", None),
+    ] {
+        let response = crate::api::handle_request_with_runtime(
+            "POST",
+            path,
+            home.path(),
+            None,
+            body,
+            &runtime,
+        )?;
+        assert_eq!(response.status, 202);
+    }
+    let kinds: Vec<_> = crate::store::list_events(&conn, "probe")?
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert_eq!(kinds, ["input", "kill"]);
+    Ok(())
+}
+
+#[test]
 fn live_runtime_reaps_registered_session_on_observed_exit() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let conn = crate::store::open_store(&temp_dir.path().join("coven.sqlite3"))?;
@@ -831,6 +900,7 @@ fn main_session_turn_capability_uses_registered_process_kind() -> Result<()> {
     assert_eq!(runtime.live_session_accepts_turn("missing")?, None);
     for (id, kind, expected) in [
         ("stream", LiveSessionKind::Stream, true),
+        ("edit", LiveSessionKind::EditTurn, false),
         ("one-shot", LiveSessionKind::Pty, false),
     ] {
         runtime.register_kind(

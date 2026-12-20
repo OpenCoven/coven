@@ -51,6 +51,7 @@ pub(super) fn hunk_line(line: &str) -> Option<usize> {
 #[derive(Default)]
 pub(super) struct Reports {
     pub files: Vec<Edit>,
+    pub files_changed: bool,
     pub commands: super::runs::Journal,
     // A display excerpt and the event completing it, never a verified target.
     pub reported_reply: Option<(String, String)>,
@@ -79,6 +80,7 @@ pub(super) fn relative(s: &str) -> bool {
 
 impl Reports {
     pub fn observe(&mut self, harness: &str, root: &str, e: &EventRecord, data: &str) {
+        self.files_changed = false;
         if e.kind == "input" {
             self.reported_reply = None;
             self.last_denial = None;
@@ -151,6 +153,7 @@ impl Reports {
     }
 
     fn add(&mut self, edit: Edit) {
+        self.files_changed = true;
         if let Some(index) = self.files.iter().position(|f| f.path == edit.path) {
             self.files[index] = edit;
         } else {

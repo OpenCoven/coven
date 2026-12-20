@@ -298,6 +298,20 @@ impl DaemonChatClient {
             .expect("daemon client initialized"))
     }
 
+    /// Browse a single already-running endpoint. Unlike a launch request this
+    /// must not bootstrap a daemon on a disconnected host, even on a retry.
+    pub(super) fn session_snapshot(&mut self) -> Result<Vec<store::SessionRecord>> {
+        let client = self.daemon_client()?;
+        client.health()?;
+        collect_session_pages(|cursor| {
+            Ok(client.get_json(ReadEndpoint::Sessions {
+                limit: Some(SESSION_PAGE_LIMIT),
+                cursor,
+                include_archived: false,
+            })?)
+        })
+    }
+
     fn get_json<T: serde::de::DeserializeOwned>(&mut self, endpoint: ReadEndpoint) -> Result<T> {
         self.ensure_api_contract()?;
         match self.daemon_client()?.get_json(endpoint.clone()) {
@@ -508,10 +522,9 @@ impl ChatClient for DaemonChatClient {
         if request.harness == "agy" {
             anyhow::ensure!(
                 request.launch_mode == harness::HarnessLaunchMode::Stream
-                    && request.work_root.is_none()
                     && request.conversation.is_none()
                     && request.conversation_id.is_none(),
-                "Antigravity requires a live session without a saved conversation or write grant"
+                "Antigravity requires a live session without a saved conversation"
             );
             self.ensure_api_contract()?;
             let client = self.daemon_client()?;
@@ -519,7 +532,17 @@ impl ChatClient for DaemonChatClient {
                 client.health()?.capabilities.session_launch_policy,
                 "Update the daemon to enforce Antigravity chat restrictions."
             );
-            body["launchPolicy"] = json!({"sandbox":"read-only","approval":"never"});
+            body["launchPolicy"] = if let Some(root) = request.work_root.as_ref() {
+                anyhow::ensure!(
+                    root.to_str() == Some(request.project_root.as_str())
+                        && request.cwd == request.project_root
+                        && std::env::current_dir()? == *root,
+                    "Project changed after edit approval"
+                );
+                json!({"sandbox":"accept-edits","approval":"one-turn"})
+            } else {
+                json!({"sandbox":"read-only","approval":"never"})
+            };
             body["streamText"] = json!(true);
             return client
                 .post_json(WriteEndpoint::Sessions, &body)

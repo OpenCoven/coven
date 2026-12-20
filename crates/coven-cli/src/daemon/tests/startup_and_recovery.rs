@@ -422,6 +422,32 @@ fn live_runtime_stale_exit_observer_does_not_reap_replacement_registration() -> 
 }
 
 #[test]
+fn agy_edit_turn_accepts_only_the_initial_message() -> Result<()> {
+    let runtime = LiveSessionRuntime::default();
+    let writer = SharedBuffer::default();
+    let mut launch = stream_launch_fixture("edit", "write notes\nsecond line");
+    launch.harness = "agy".into();
+    launch.launch_policy = Some(crate::harness::LaunchPolicy::AntigravityEditTurn);
+    runtime.register_kind(
+        launch.id.clone(),
+        LiveSessionKind::EditTurn,
+        Box::new(writer.clone()),
+        Box::new(RecordingKiller::default()),
+    )?;
+    let extra = || runtime.send_input("edit", &json!({"data":"another task"}));
+    assert!(extra().is_err());
+    runtime.deliver_initial_stream_prompt(&launch)?;
+    assert!(extra().is_err());
+    assert_eq!(writer.text().lines().count(), 1);
+    assert_eq!(
+        Arc::strong_count(&writer.data),
+        1,
+        "stdin must close after delivery"
+    );
+    Ok(())
+}
+
+#[test]
 fn main_session_startup_cleanup_failure_returns_while_writer_remains_owned() -> Result<()> {
     struct HeldWriter {
         entered: std::sync::mpsc::Sender<()>,

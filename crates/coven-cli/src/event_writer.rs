@@ -84,6 +84,7 @@ struct Shared {
     output_capacity_bytes: usize,
     health: Mutex<EventWriterHealth>,
     settlements: Arc<SettlementCapacity>,
+    turns: store::registration::WriteTurns,
 }
 
 struct SettlementCapacity {
@@ -235,6 +236,10 @@ impl PendingEvent {
 }
 
 impl EventWriter {
+    pub(crate) fn write_turns(&self) -> store::registration::WriteTurns {
+        self.shared.turns.clone()
+    }
+
     pub fn start(coven_home: PathBuf) -> Result<Self> {
         Self::start_with_capacity(coven_home, DEFAULT_CAPACITY_BYTES)
     }
@@ -246,7 +251,7 @@ impl EventWriter {
     fn start_with_capacity_and_setup(
         coven_home: PathBuf,
         capacity_bytes: usize,
-        setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        setup: impl FnOnce(&mut Connection) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         Self::start_with_workers(coven_home, capacity_bytes, setup, |home, conn, session| {
             crate::coven_calls::settle_session_or_warn(home, conn, session, None);
@@ -256,7 +261,7 @@ impl EventWriter {
     fn start_with_workers(
         coven_home: PathBuf,
         capacity_bytes: usize,
-        setup: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        setup: impl FnOnce(&mut Connection) -> Result<()> + Send + 'static,
         settle: impl FnMut(&std::path::Path, &Connection, &str) + Send + 'static,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -290,6 +295,7 @@ impl EventWriter {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_shared = Arc::clone(&shared);
@@ -747,7 +753,7 @@ fn run_worker(
     shared: Arc<Shared>,
     coven_home: PathBuf,
     ready: mpsc::SyncSender<std::result::Result<(), String>>,
-    setup: impl FnOnce(&Connection) -> Result<()>,
+    setup: impl FnOnce(&mut Connection) -> Result<()>,
     settle: impl FnMut(&std::path::Path, &Connection, &str) + Send + 'static,
 ) {
     let path = coven_home.join(STORE_FILE_NAME);
@@ -760,7 +766,7 @@ fn run_worker(
             return;
         }
     };
-    if let Err(error) = setup(&conn) {
+    if let Err(error) = setup(&mut conn) {
         let message = format!("failed to configure daemon event writer: {error:#}");
         let _ = fail_writer(&shared, message.clone());
         let _ = ready.send(Err(message));
@@ -818,7 +824,7 @@ fn run_worker(
             break;
         };
         let result = retry_transient_sqlite_lock(
-            || commit_batch(&mut conn, &coven_home, &batch),
+            || commit_batch(&mut conn, &coven_home, &batch, &shared.turns),
             SQLITE_LOCK_COMMIT_ATTEMPTS,
             SQLITE_LOCK_RETRY_DELAY,
         );
@@ -938,14 +944,24 @@ fn take_batch(shared: &Arc<Shared>) -> Option<Vec<QueuedEvent>> {
     Some(batch)
 }
 
+struct CoalescedOutput<'a> {
+    session_id: &'a str,
+    data: String,
+    created_at: &'a str,
+}
+
 fn commit_batch(
     conn: &mut Connection,
     coven_home: &std::path::Path,
     batch: &[QueuedEvent],
+    turns: &store::registration::WriteTurns,
 ) -> Result<usize> {
+    let privacy = crate::privacy::load_compiled_config(coven_home)
+        .unwrap_or_else(|_| crate::privacy::CompiledPrivacyConfig::default_shared());
+    let _turn = turns.for_connection(conn)?;
     let transaction = begin_event_writer_transaction(conn)?;
     let mut committed = 0;
-    let mut output: Option<store::EventRecord> = None;
+    let mut output: Option<CoalescedOutput<'_>> = None;
     for item in batch {
         match &item.event {
             PendingEvent::Output {
@@ -955,33 +971,40 @@ fn commit_batch(
             } => {
                 if let Some(pending) = output
                     .as_mut()
-                    .filter(|pending| pending.session_id == *session_id)
+                    .filter(|pending| pending.session_id == session_id.as_str())
                 {
-                    let mut payload: serde_json::Value =
-                        serde_json::from_str(&pending.payload_json)
-                            .context("event writer output payload was not JSON")?;
-                    let existing = payload
-                        .get_mut("data")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    payload["data"] = serde_json::Value::String(format!("{existing}{data}"));
-                    pending.payload_json =
-                        serde_json::to_string(&payload).context("failed to coalesce raw output")?;
+                    pending.data.push_str(data);
                 } else {
-                    flush_output(&transaction, coven_home, &mut output, &mut committed)?;
-                    output = Some(output_record(session_id, data, created_at)?);
+                    flush_output(
+                        &transaction,
+                        coven_home,
+                        &privacy,
+                        &mut output,
+                        &mut committed,
+                    )?;
+                    output = Some(CoalescedOutput {
+                        session_id: session_id.as_str(),
+                        data: data.clone(),
+                        created_at: created_at.as_str(),
+                    });
                 }
             }
             PendingEvent::Record {
                 record,
                 request_adoption_id,
             } => {
-                flush_output(&transaction, coven_home, &mut output, &mut committed)?;
-                store::insert_event_with_privacy_and_adoption(
+                flush_output(
+                    &transaction,
+                    coven_home,
+                    &privacy,
+                    &mut output,
+                    &mut committed,
+                )?;
+                store::insert_event_with_compiled_privacy(
                     &transaction,
                     coven_home,
                     record,
+                    &privacy,
                     request_adoption_id.as_deref(),
                 )?;
                 committed += 1;
@@ -993,10 +1016,17 @@ fn commit_batch(
                 created_at,
                 ..
             } => {
-                flush_output(&transaction, coven_home, &mut output, &mut committed)?;
-                record_exit(
+                flush_output(
                     &transaction,
                     coven_home,
+                    &privacy,
+                    &mut output,
+                    &mut committed,
+                )?;
+                record_exit_with_privacy(
+                    &transaction,
+                    coven_home,
+                    &privacy,
                     session_id,
                     result,
                     error.as_deref(),
@@ -1006,7 +1036,13 @@ fn commit_batch(
             }
         }
     }
-    flush_output(&transaction, coven_home, &mut output, &mut committed)?;
+    flush_output(
+        &transaction,
+        coven_home,
+        &privacy,
+        &mut output,
+        &mut committed,
+    )?;
     transaction
         .commit()
         .context("failed to commit event writer transaction")?;
@@ -1016,18 +1052,6 @@ fn commit_batch(
 fn begin_event_writer_transaction(conn: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to begin event writer transaction")
-}
-
-fn output_record(session_id: &str, data: &str, created_at: &str) -> Result<store::EventRecord> {
-    Ok(store::EventRecord {
-        seq: 0,
-        id: Uuid::new_v4().to_string(),
-        session_id: session_id.to_string(),
-        kind: "output".to_string(),
-        payload_json: serde_json::to_string(&json!({ "data": data }))
-            .context("failed to serialize raw output")?,
-        created_at: created_at.to_string(),
-    })
 }
 
 fn record_output_drop(queue: &mut Queue, session_id: &str, dropped_bytes: usize, created_at: &str) {
@@ -1110,19 +1134,46 @@ fn restore_truncation(queue: &mut Queue, session_id: &str, detached: OutputTrunc
 fn flush_output(
     conn: &Connection,
     coven_home: &std::path::Path,
-    output: &mut Option<store::EventRecord>,
+    privacy: &crate::privacy::CompiledPrivacyConfig,
+    output: &mut Option<CoalescedOutput<'_>>,
     committed: &mut usize,
 ) -> Result<()> {
-    if let Some(record) = output.take() {
-        store::insert_event_with_privacy(conn, coven_home, &record)?;
+    if let Some(pending) = output.take() {
+        let id = Uuid::new_v4().to_string();
+        store::insert_output_event_with_compiled_privacy(
+            conn,
+            coven_home,
+            &id,
+            pending.session_id,
+            &pending.data,
+            pending.created_at,
+            privacy,
+        )?;
         *committed += 1;
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn record_exit(
     conn: &Connection,
     coven_home: &std::path::Path,
+    session_id: &str,
+    result: &PtyRunResult,
+    error: Option<&str>,
+    created_at: &str,
+) -> Result<()> {
+    let privacy = crate::privacy::load_compiled_config(coven_home)
+        .unwrap_or_else(|_| crate::privacy::CompiledPrivacyConfig::default_shared());
+    record_exit_with_privacy(
+        conn, coven_home, &privacy, session_id, result, error, created_at,
+    )
+}
+
+fn record_exit_with_privacy(
+    conn: &Connection,
+    coven_home: &std::path::Path,
+    privacy: &crate::privacy::CompiledPrivacyConfig,
     session_id: &str,
     result: &PtyRunResult,
     error: Option<&str>,
@@ -1159,7 +1210,7 @@ fn record_exit(
             );
         }
     }
-    store::insert_event_with_privacy(
+    store::insert_event_with_compiled_privacy(
         conn,
         coven_home,
         &store::EventRecord {
@@ -1171,6 +1222,8 @@ fn record_exit(
                 .context("failed to serialize exit event payload")?,
             created_at: created_at.to_string(),
         },
+        privacy,
+        None,
     )
 }
 
@@ -1265,6 +1318,39 @@ mod tests {
         }))?;
 
         assert_eq!(health.queued_events, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn event_insert_owns_the_daemon_write_turn_until_commit() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        store::insert_session(&conn, &session("s-1"))?;
+        let turns = Arc::new(std::sync::OnceLock::<store::registration::WriteTurns>::new());
+        let probe = Arc::clone(&turns);
+        let (tx, rx) = mpsc::channel();
+        let writer = EventWriter::start_with_capacity_and_setup(
+            home.path().to_path_buf(),
+            DEFAULT_CAPACITY_BYTES,
+            move |conn| {
+                conn.update_hook(Some(
+                    move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                        if table == "events" {
+                            let held = probe
+                                .get()
+                                .is_some_and(|gate| gate.try_enter(Duration::ZERO).is_none());
+                            let _ = tx.send(held);
+                        }
+                    },
+                ))?;
+                Ok(())
+            },
+        )?;
+        let gate = turns.get_or_init(|| writer.write_turns());
+        writer.record("s-1", "input", json!({"data": "hello"}))?;
+        assert!(rx.try_recv()?);
+        assert!(gate.try_enter(Duration::ZERO).is_some());
+        assert_eq!(store::list_events(&conn, "s-1")?.len(), 1);
         Ok(())
     }
 
@@ -1417,6 +1503,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
 
         release_capacity(&shared, 1, EVENT_OVERHEAD_BYTES);
@@ -1455,6 +1542,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let writer = EventWriter {
             shared: Arc::clone(&shared),
@@ -1530,6 +1618,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let writer = EventWriter {
             shared: Arc::clone(&shared),
@@ -2653,6 +2742,7 @@ mod tests {
                 last_error: None,
             }),
             settlements: settlement_capacity(),
+            turns: Default::default(),
         });
         let (completion, receiver) = mpsc::sync_channel(1);
         lock_queue(&shared).items.push_back(QueuedEvent {

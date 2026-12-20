@@ -436,6 +436,51 @@ pub(crate) fn recorded(
     decision_id: &str,
 ) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
     ensure_threads_decisions_schema(conn)?;
+    read_decision(conn, decision_id, |when| {
+        owner_grants::owner_principal_id(conn, &timestamp(when))
+    })
+}
+
+/// A historical observation must never run DDL or mint an owner. Check the
+/// retained append-only guards against SQLite's own normalized definitions.
+/// A missing or replaced trigger is damage, not an initialization request.
+pub(crate) fn recorded_existing(
+    conn: &Connection,
+    decision_id: &str,
+) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
+    fn definitions(conn: &Connection) -> Result<Vec<String>> {
+        let mut query = conn.prepare(
+            "SELECT sql FROM main.sqlite_schema
+             WHERE tbl_name IN ('automation_threads_decisions','automation_threads_store_events')
+               AND type IN ('table','trigger') ORDER BY name",
+        )?;
+        let rows = query.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    static CANONICAL: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let expected = match CANONICAL.get() {
+        Some(expected) => expected,
+        None => {
+            let reference = Connection::open_in_memory()?;
+            reference.execute_batch(AUTOMATION_THREADS_DECISIONS_SCHEMA_SQL)?;
+            let expected = definitions(&reference)?;
+            CANONICAL.get_or_init(|| expected)
+        }
+    };
+    anyhow::ensure!(
+        &definitions(conn)? == expected,
+        "incomplete Threads evidence"
+    );
+    read_decision(conn, decision_id, |_| {
+        owner_grants::read_owner_principal_id(conn)?.context("missing retained owner")
+    })
+}
+
+fn read_decision(
+    conn: &Connection,
+    decision_id: &str,
+    owner_at: impl FnOnce(UtcTime) -> Result<String>,
+) -> Result<std::result::Result<ThreadsDecision, DecisionRefusal>> {
     let row = conn
         .query_row(
             "SELECT request_json, decision_json, policy_json, decided_at
@@ -466,7 +511,7 @@ pub(crate) fn recorded(
             message: "the recorded decision has no RFC 3339 UTC issued_at".to_owned(),
         }));
     };
-    let owner = owner_grants::owner_principal_id(conn, &timestamp(decided_at))?;
+    let owner = owner_at(decided_at)?;
     let keyring = keyring_at(conn, &owner, decided_at)?;
     let outcome = match verify_decision_bundle(&request, &decision, &policy, &keyring, &Ed25519) {
         Ok(outcome) => outcome,
@@ -1158,6 +1203,39 @@ mod tests {
         assert_eq!(rows(&conn), 1);
         let decision_id = first.decision["decision_id"].as_str().unwrap();
         assert_eq!(recorded(&conn, decision_id).unwrap(), Ok(first));
+    }
+
+    #[test]
+    fn historical_decision_reads_never_repair_or_initialize_the_store() {
+        let (temp, conn) = store();
+        let signed = decided(&conn, temp.path(), "inspection", "R0");
+        let id = signed.decision["decision_id"].as_str().unwrap();
+        let before = conn.total_changes();
+        conn.execute_batch("PRAGMA query_only=ON").unwrap();
+        assert_eq!(recorded_existing(&conn, id).unwrap().unwrap(), signed);
+        conn.execute_batch(
+            "PRAGMA query_only=OFF; DROP TRIGGER automation_threads_store_events_retained",
+        )
+        .unwrap();
+        assert!(
+            recorded_existing(&conn, id).is_err(),
+            "incomplete evidence must be refused"
+        );
+        let guards: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='automation_threads_store_events_retained'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(guards, 0);
+        assert_eq!(conn.total_changes(), before);
+        let empty = Connection::open_in_memory().unwrap();
+        assert!(recorded_existing(&empty, id).is_err());
+        assert_eq!(
+            empty
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

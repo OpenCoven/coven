@@ -130,28 +130,31 @@ pub(crate) fn record_event_attribution(
     let Some(role) = EventRole::for_kind(kind) else {
         return Ok(());
     };
-    conn.execute(
-        "INSERT INTO event_attributions (
-            event_id, session_id, role, request_event_id, content_digest, recorded_at
-         ) VALUES (
-            ?1, ?2, ?3,
-            CASE WHEN ?3 = 'reply' THEN (
-                SELECT id FROM events
-                WHERE session_id = ?2 AND kind = 'input' AND id != ?1
-                ORDER BY rowid DESC
-                LIMIT 1
-            ) END,
-            ?4, ?5
-         )",
-        params![
+    let mut statement = conn
+        .prepare_cached(
+            "INSERT INTO event_attributions (
+                event_id, session_id, role, request_event_id, content_digest, recorded_at
+             ) VALUES (
+                ?1, ?2, ?3,
+                CASE WHEN ?3 = 'reply' THEN (
+                    SELECT id FROM events
+                    WHERE session_id = ?2 AND kind = 'input' AND id != ?1
+                    ORDER BY rowid DESC
+                    LIMIT 1
+                ) END,
+                ?4, ?5
+             )",
+        )
+        .context("failed to prepare event attribution insert")?;
+    statement
+        .execute(params![
             event_id,
             session_id,
             role.as_str(),
             content_digest(stored_payload_json),
             recorded_at,
-        ],
-    )
-    .with_context(|| format!("failed to record attribution for event {event_id}"))?;
+        ])
+        .with_context(|| format!("failed to record attribution for event {event_id}"))?;
     Ok(())
 }
 

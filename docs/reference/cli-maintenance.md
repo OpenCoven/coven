@@ -60,3 +60,15 @@ coven maintenance evidence --repository owner/repo --worktree /absolute/path/to/
 The version 1 response binds the producer identity and version to the requested repository, path, branch and heads. Runtime evidence includes session IDs, project roots and statuses for the candidate, branch claims, repository surface occupancy, and a count of observed process working directories. A missing store, an unresolved claim binding or an incomplete host observation is listed in `runtime.missingSources`. Surface and process occupancy omit owner names and unrelated paths.
 
 The producer uses authenticated GitHub REST through `gh` to collect per-commit PR associations and search across accessible base repositories for the branch and audited commits, including closed drafts. Check each association’s `complete` field and `headSearch.incomplete_results`. Missing credentials, failed requests, ambiguous PR records and incomplete pagination require the consumer to retain the worktree. A successful command can report incomplete evidence. The consumer checks every required source and current authorization before retirement.
+
+## Missing checkout and branch-only evidence
+
+Run from a surviving checkout of the same repository. Supply a canonical missing child of the primary checkout’s existing `.worktrees` directory. Supply the full former commit in both head arguments and a lowercase SHA-256 of the review scope during planning or of the approved manifest during execution.
+
+```sh
+coven maintenance evidence --repository owner/repo --worktree "$former" --branch feature/topic --head "$head" --absent-head "$head" --transaction "$digest" --json
+```
+
+The direct local branch must still point to the expected commit. Only for post-deletion verification, append `--branch-deleted` to require a missing ref instead. Both modes verify the commit object and recheck repository identity, registrations, path and ref state around collection. Neither mode reconstructs history or proves that a removal was authorized. Retain the original guard receipt, local recovery roots and operation journal independently.
+
+Check `absentWorktreeVersion: 1`, the canonical `commonDir` and every field of `scope.absence` (absentHead, transaction, branchDeleted). A registered request omits scope.absence. Missing-path queries disclose no session rows. An unresolved session at or below the former path makes session coverage incomplete. Require all runtime and pull evidence as above, fresh workflow checks, a maintenance lease and exact authorization before any mutation. An older producer, a mismatched response or unavailable coverage requires preservation.
