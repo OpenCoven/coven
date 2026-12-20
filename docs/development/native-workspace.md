@@ -12,7 +12,7 @@ At 128 columns and 32 rows or larger, Review puts those four views in a Workspac
 
 Open `/connections` to see each configured harness with its provider and account setup. Installed tools come first. Press / to filter by tool, provider or status, Enter to inspect, R to refresh and → to visit the latest listed session for that harness when available. Use ← to return. The older `/providers`, `/accounts` and `/harnesses` commands open the same view. Installation means the executable was found locally. The inspector never checks credentials, contacts a provider or runs a setup command. Use Alt+H in chat to choose a harness.
 
-The project rail starts with the working directory. F6 focuses the rail or opens it as a drawer on smaller screens. Select a project heading to fold it. Use F7 to filter projects and F8 for settings. Selecting another project changes what you see. It does not change the working directory, authorize an attachment there or switch a running harness. Review a session from its menu without interrupting the current turn. Use Shift+F7 to switch between mouse controls and terminal selection. Use Alt+N to start a new conversation when the draft is empty and the chat is idle.
+The chat rail lists conversations in the current working directory. The heading shows the folder name and the path below it shows the end of long paths. Click a conversation to load its history. Right-click for the session menu. F6 toggles the rail or opens a drawer on smaller screens. Use F3 to browse sessions across projects and F8 for settings. Use Shift+F7 to switch between mouse controls and terminal selection. Use Alt+N to start a new conversation when the draft is empty and the chat is idle.
 
 Alt+F selects a visual profile for future responses. This changes the portrait and accent, without changing the account, permissions or harness. Kitty and iTerm-compatible terminals can display the bundled portraits and CLI logos for Codex, Claude Code, Copilot CLI and Antigravity. Kitty graphics layer the supplied panel artwork behind live terminal text. The composer stretches its middle sections so corners keep their shape as the draft grows. Inline iTerm images sit inside a cell-drawn outline. Text-only panes and multiplexers get character portraits and compact symbols. Use `COVEN_TUI_GRAPHICS=cells` to force text. Alt+M changes the signal pattern. F9 toggles focus. Press F1 for shortcuts or Ctrl+K for the full list.
 
@@ -69,9 +69,9 @@ The selected review follows new daemon events while its tab is visible. The read
 | Key | View | What to look for |
 | --- | --- | --- |
 | 1 | Overview | The latest command needing attention, request, harness, project, reply and outstanding questions. Enter jumps from a summary to its records. |
-| 2 | Changes | N and P move between files. Brackets cycle through text hunks and the full excerpt. Enter expands the patch. A jumps to a reported edit’s event in recent activity. D looks up a Ward proposal by ID. |
-| 3 | Activity | The latest 128 events and retained event references, with up to 1,024 characters per input or output excerpt. Stay at the top to follow new events or select an older event to hold your place. |
-| 4 | Evidence | Command and test reports, handoff, signals, reply provenance, daemon exit code or kill event. A process exit alone cannot prove that a check passed or a file was written. |
+| 2 | Changes | Reported edits are sorted by path. The list shows filenames first and the patch header counts visible excerpt additions and deletions. N and P move between files. Brackets cycle through text hunks and the full excerpt. Enter expands the patch. A jumps to a reported edit’s event in recent activity. D looks up a Ward proposal by ID. |
+| 3 | Activity | Up to 128 recent entries plus retained references, newest first. Adjacent Claude and Antigravity text fragments can share an entry. Read the reply above its source IDs. Long excerpts are shortened. Stay at the top to follow new events or select an older event to hold your place. |
+| 4 | Evidence | Commands needing attention appear first. Inspect test reports, handoff, signals, reply provenance, daemon exit code or kill event. A process exit alone cannot prove that a check passed or a file was written. |
 
 ### Investigate a check
 
