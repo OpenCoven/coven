@@ -115,7 +115,19 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
                                 stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=controlling_tty)
         expect("What are we working on?", "Settings", "Message Jev")
-        if resume == "reopen":
+        if resume == "stream-review":
+            send(b"\x1bOR")
+            expect("Recent sessions", "Stream example")
+            send(b"/Stream example\r")
+            expect("1 / 1", "Stream example")
+            send(b"\r")
+            expect("Session review", "Stream example")
+            click("Activity")
+            expect("Timeline · newest first", "Reported reply")
+            click("Reported reply")
+            expect("A readable response.", absent=("text_delta",))
+            snapshot(captures, "23-stream-review", screen)
+        elif resume == "reopen":
             current = "Continue this discussion"[:12] + "…"
             expect(current)
             click(current)
@@ -282,7 +294,7 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
             expect("Changes", "File changes", absent=("Original request",))
             snapshot(captures, "20-changes", screen)
             click("Activity")
-            expect("Timeline · newest first")
+            expect("Timeline · newest first", "Process exited · code 0")
             snapshot(captures, "21-activity", screen)
             click("Evidence")
             expect("Evidence log", "Session details")
@@ -395,6 +407,16 @@ esac
             args = (project / "fixture-args.txt").read_text().splitlines()
             assert args.count("resume") == 1 and args.count("12345678-1234-4123-8123-123456789abc") == 1, args
             assert (project / "fixture-stdin.txt").read_text().count("Continue this discussion") == 1
+            claude = tools / "claude"
+            frames = [
+                {"type": "text_delta", "text": "A readable "},
+                {"type": "text_delta", "text": "response."},
+                {"type": "result", "subtype": "success", "is_error": False, "result": "A readable response."},
+            ]
+            claude.write_text("#!/bin/sh\n/bin/cat <<'END'\n" + "\n".join(map(json.dumps, frames)) + "\nEND\n")
+            claude.chmod(0o700)
+            cli("run", "claude", "--title", "Stream example", "--", "Test stream")
+            exercise(binary, env, project, captures, resume="stream-review")
             cli("daemon", "stop")
             daemon.wait(timeout=10)
             if json.loads(cli("daemon", "status", "--json"))["status"] != "stopped":

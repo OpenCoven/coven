@@ -505,7 +505,7 @@ fn assemble(
             ));
         }
         let row = item("missing", Kind::Card, "Evidence unavailable", reason);
-        changes.push(item("missing",Kind::Card,"No bound change evidence", &format!("{reason}\n\nReported edits, if present, are listed separately. Check Activity for file operations.")));
+        changes.push(item("missing",Kind::Card,"No verified file changes", &format!("{reason}\n\nReported edits, if present, are listed separately. Check Activity for file operations.")));
         evidence.push(row);
         unresolved.push(reason.to_owned());
     }
@@ -521,7 +521,7 @@ fn assemble(
         };
         let receipt = item(
             "terminal", Kind::Event, &label,
-            &format!("{kind} · exit code {code} · {}\n\nProcess evidence only. Individual commands and file edits require separate evidence.\n\nSession {}\nEvent #{seq} · {id}",session.status, session.id),
+            &format!("Process {} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.\n\nSession {}\nEvent #{seq} · {id}",session.status, session.id),
         );
         if kind == "kill" || session.exit_code != Some(0) {
             overview.push(receipt.clone());
@@ -635,7 +635,14 @@ fn assemble(
         "activity",
         Kind::Event,
         &format!("Activity · {} events", events.count),
-        &format!("{} events · {} timeline entries{}\n{} commands · {} files\n\nHarness reports · unverified\n{tools}",events.count,events.rows.len()+events.pinned.len(),if events.partial || events.evicted {" · partial"}else{""},runs.len(),files.len()),
+        &format!(
+            "{} events · {} timeline entries{}\n{} commands · {} files\n\nHarness reports · unverified\n{tools}",
+            events.count,
+            events.rows.len()+events.pinned.len(),
+            if events.partial || events.evicted {" · partial"}else{""},
+            runs.len(),
+            files.len()
+        ),
     ));
     evidence.push(context);
     overview.push(item(
@@ -657,6 +664,17 @@ fn assemble(
     ));
     let mut activity: Vec<_> = events.rows.iter().rev().cloned().collect();
     activity.extend(events.pinned.iter().rev().cloned());
+    if let Some((seq, kind, id)) = &events.terminal {
+        if let Some(row) = activity.iter_mut().find(|row| row.id == *id) {
+            let outcome = match (kind.as_str(), session.exit_code) {
+                ("kill", _) => "Process stopped".into(),
+                (_, Some(code)) => format!("Process exited · code {code}"),
+                _ => "Process exited · code unavailable".into(),
+            };
+            row.label = format!("{seq}  {outcome}");
+            row.detail=format!("Daemon recorded a process {}.\nCommand and file outcomes are listed separately in Evidence and Changes.\n\n{}",if kind=="kill" {"stop"}else{"exit"},row.detail);
+        }
+    }
     if events.partial || events.evicted {
         activity.push(item(
             "window",
