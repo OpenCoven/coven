@@ -478,18 +478,35 @@ pub(crate) mod tests {
         let mut entry = ptr::null_mut();
         assert_ne!(unsafe { GetAce(dacl, 0, &mut entry) }, 0);
         assert!(!entry.is_null());
-        let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
-        assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
-        assert_eq!(ace.Header.AceFlags, 0);
-        assert_eq!(ace.Mask, FILE_ALL_ACCESS);
-        // OWNER RIGHTS SID is S-1-3-4: revision 1, one subauthority,
+        // GetAce returns a variable-size entry. Check its header before reading
+        // the mask and the complete single-subauthority OWNER RIGHTS SID.
+        let header = unsafe {
+            entry
+                .cast::<windows_sys::Win32::Security::ACE_HEADER>()
+                .read_unaligned()
+        };
+        assert_eq!(header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+        assert_eq!(header.AceFlags, 0);
+        let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        assert!(usize::from(header.AceSize) >= sid_offset + 12);
+        let mask = unsafe {
+            entry
+                .cast::<u8>()
+                .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, Mask))
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        assert_eq!(mask, FILE_ALL_ACCESS);
         // SECURITY_CREATOR_SID_AUTHORITY, SECURITY_CREATOR_OWNER_RIGHTS_RID.
         let owner_rights: [u32; 3] = [0x00000101, 0x03000000, 4];
-        let ace_sid = (&ace.SidStart as *const u32).cast_mut().cast();
-        assert_ne!(
-            unsafe { EqualSid(ace_sid, owner_rights.as_ptr().cast_mut().cast()) },
-            0
-        );
+        let ace_sid = unsafe {
+            entry
+                .cast::<u8>()
+                .add(sid_offset)
+                .cast::<[u32; 3]>()
+                .read_unaligned()
+        };
+        assert_eq!(ace_sid, owner_rights);
     }
 
     #[test]
