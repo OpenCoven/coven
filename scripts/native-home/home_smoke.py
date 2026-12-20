@@ -299,6 +299,14 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
 
     def press_inline(path):
         x,y,w,h,*_ = inline_art(path)
+        if terminal_program.lower() in ("warpterminal", "warp", "castcodes", "cast-codes"):
+            # These hosts consume presses while an inline image owns the cell.
+            send(f"\x1b[<35;{x+1+w//2};{y+1+h//2}M".encode())
+            until = time.monotonic() + 5
+            while (x,y) in screen.placements and time.monotonic() < until:
+                pump(.02)
+            assert (x,y) not in screen.placements, path
+            assert not any("voice-fixture" in line or "A draft from the helper" in line for line in screen.display)
         code = f"\x1b[<0;{x+1+w//2};{y+1+h//2}".encode()
         send(code + b"M" + code + b"m")
 
@@ -444,6 +452,21 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
         expect("Motion", "Commands & help")
         send(b"\x1b")
         expect("Settings", absent=("Commands & help",))
+        send(b"\t")
+        expect("Alt+F")
+        send(b"\x1b[C")
+        expect("Alt+A")
+        send(b"\x1b[Z")
+        expect("Alt+F")
+        send(b"\r")
+        expect(menu)
+        send(b"\x1bf")
+        expect("Message Jev", absent=(menu,))
+        if harnesses:
+            send(b"\x1b[15~3")
+            expect("Harness")
+            send(b"\x1bh")
+            expect("Message Jev", absent=("Harness",))
         send(b"\x1b[15~")  # F5 without Alt or mouse reporting
         expect("Chat tools", "Attach file", "Dictate draft")
         send(b"\r")

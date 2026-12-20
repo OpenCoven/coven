@@ -479,3 +479,44 @@ fn tools_can_stage_a_filtered_file_without_mouse_or_alt() {
     assert!(app.home.file.is_some());
     assert_eq!(app.input, "draft");
 }
+
+#[test]
+fn keyboard_toolbar_cycles_visible_tools_and_never_submits_a_draft() {
+    let (mut app, client) = setup();
+    let calls = client.calls.borrow().len();
+    render(&mut app, 120, 40);
+    for (key, tool) in [
+        (K::Tab, Action::Order),
+        (K::Right, Action::File),
+        (K::Tab, Action::Harness),
+        (K::Right, Action::Voice),
+        (K::Tab, Action::Order),
+        (K::BackTab, Action::Voice),
+        (K::Left, Action::Harness),
+    ] {
+        assert!(press(&mut app, key));
+        assert!(app.home.tool_focus == Some(tool));
+    }
+    assert!(press(&mut app, K::Enter));
+    assert!(app.home.menu == Menu::Harness);
+    assert!(alt(&mut app, 'h'));
+    assert!(app.home.menu == Menu::Closed);
+    app.insert_str("preserved");
+    render(&mut app, 32, 9);
+    assert!(press(&mut app, K::BackTab));
+    assert!(app.home.tool_focus == Some(Action::Harness));
+    assert!(press(&mut app, K::Home));
+    assert!(press(&mut app, K::Char(' ')));
+    assert!(app.home.menu == Menu::Orders);
+    assert!(alt(&mut app, 'f'));
+    assert!(app.home.menu == Menu::Closed);
+    assert!(press(&mut app, K::Tab));
+    assert!(press(&mut app, K::Esc));
+    assert!(app.home.tool_focus.is_none());
+    assert!(press(&mut app, K::F(5)));
+    assert!(press(&mut app, K::Char('3')));
+    assert!(app.home.menu == Menu::Harness);
+    assert!(press(&mut app, K::Esc));
+    assert_eq!(app.input, "preserved");
+    assert_eq!(client.calls.borrow().len(), calls);
+}
