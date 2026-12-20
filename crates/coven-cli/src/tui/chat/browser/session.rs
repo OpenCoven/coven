@@ -1,6 +1,7 @@
 //! A review never attaches, resumes, or redirects the chat's active harness.
 //! The disposable request channel owns its result. A cancelled read can never
 //! replace another session's data.
+mod stream;
 use super::*;
 use crate::{
     store::{EventRecord, SessionRecord},
@@ -136,6 +137,8 @@ fn tool_name(data: &str, obj: &Value) -> Option<String> {
 struct Events {
     timeline: Timeline,
     rows: VecDeque<Row>,
+    burst: Option<stream::Burst>,
+    evicted: bool,
     pinned: Vec<Row>,
     requested: Option<Target>,
     input: Option<String>,
@@ -152,7 +155,9 @@ impl Events {
     fn observe(&mut self, e: &EventRecord, harness: &str, root: &str) {
         let payload: Value = serde_json::from_str(&e.payload_json).unwrap_or_default();
         let data = payload["data"].as_str().unwrap_or("");
-        self.reports.observe(harness, root, e, data);
+        let mut excerpt = stream::Excerpt::default();
+        self.reports
+            .observe_frames(harness, root, e, data, |v| excerpt.frame(v));
         self.timeline
             .observe(&e.session_id, &e.id, e.seq, &e.kind, Some(data));
         self.count += 1;
@@ -166,6 +171,9 @@ impl Events {
         }
         let label = if e.kind == "output" {
             let frame: Value = serde_json::from_str(data).unwrap_or_default();
+            if matches!(harness, "claude" | "agy") && !data.contains('\n') && !frame.is_null() {
+                excerpt.frame(&frame);
+            }
             if let Some(name) = tool_name(data, &frame) {
                 if self.tools.len() < 16 && !self.tools.contains(&name) {
                     self.tools.push(name.clone());
@@ -188,12 +196,48 @@ impl Events {
         } else {
             single(&e.kind)
         };
-        let excerpt = if matches!(e.kind.as_str(), "output" | "input") {
-            text(data, 1024)
+        let (label, detail) = if excerpt.fragments > 0
+            && !excerpt.mixed
+            && self.timeline.selected().is_none_or(|t| t.event != e.id)
+            && self.requested.as_ref().is_none_or(|t| t.event != e.id)
+        {
+            let (merge, label, detail) = stream::Burst::push(&mut self.burst, e, &excerpt);
+            if merge {
+                self.rows.pop_back();
+            }
+            (label, detail)
         } else {
-            String::new()
+            self.burst = None;
+            let body = if let Some((_, reply)) = self
+                .reports
+                .reported_reply
+                .as_ref()
+                .filter(|(id, _)| id == &e.id)
+            {
+                reply.clone()
+            } else if !excerpt.body.is_empty() {
+                excerpt.body
+            } else if matches!(e.kind.as_str(), "output" | "input") {
+                let mut raw = text(data, 1024);
+                if data.chars().nth(1024).is_some() {
+                    raw.push_str("\n… excerpt");
+                }
+                raw
+            } else {
+                String::new()
+            };
+            let source = format!("{}\nEvent #{} · {}", e.created_at, e.seq, e.id);
+            (
+                label,
+                if body.is_empty() {
+                    source
+                } else {
+                    format!("{body}\n\n{source}")
+                },
+            )
         };
         if self.rows.len() == 128 {
+            self.evicted = true;
             let old = self.rows.pop_front().unwrap();
             // Keep a bounded excerpt for referenced events even when they
             // leave the activity window. Release superseded references.
@@ -230,7 +274,7 @@ impl Events {
             &e.id,
             Kind::Event,
             &format!("{}  {label}", e.seq),
-            &format!("{}\nEvent {}\n\n{}", e.created_at, e.id, excerpt),
+            &detail,
         ));
     }
 }
@@ -461,7 +505,7 @@ fn assemble(
             ));
         }
         let row = item("missing", Kind::Card, "Evidence unavailable", reason);
-        changes.push(row.clone());
+        changes.push(item("missing",Kind::Card,"No bound change evidence", &format!("{reason}\n\nReported edits, if present, are listed separately. Check Activity for file operations.")));
         evidence.push(row);
         unresolved.push(reason.to_owned());
     }
@@ -477,7 +521,7 @@ fn assemble(
         };
         let receipt = item(
             "terminal", Kind::Event, &label,
-            &format!("Session {} · {}\nEvent #{seq} · {id}\n{kind} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.",session.id, session.status),
+            &format!("{kind} · exit code {code} · {}\n\nProcess evidence only. Individual commands and file edits require separate evidence.\n\nSession {}\nEvent #{seq} · {id}",session.status, session.id),
         );
         if kind == "kill" || session.exit_code != Some(0) {
             overview.push(receipt.clone());
@@ -503,6 +547,7 @@ fn assemble(
             links.insert(edit.key(), edit.event.clone());
             reported.push(edit.row());
         }
+        reported.sort_by(|a, b| a.label.cmp(&b.label));
         reported.append(&mut changes);
         changes = reported;
     }
@@ -512,16 +557,31 @@ fn assemble(
             "partial-edits", Kind::Card, "Partial edit reports",
             "Some reports were incomplete, oversized or unsupported. Inspect Activity for the recorded output."));
     }
-    if !files.is_empty() || reports.partial || changes.iter().any(|row| row.id != "missing") {
+    files.sort();
+    files.dedup();
+    if changes.is_empty() {
+        changes.push(item("no-changes",Kind::Card,"No changes recorded","No file changes in this review window. This does not establish that the checkout is unchanged."));
+    }
+    if !files.is_empty()
+        || reports.partial
+        || changes
+            .iter()
+            .any(|row| !matches!(row.id.as_str(), "missing" | "no-changes"))
+    {
         overview.push(item(
             "changes",
             Kind::Tree,
             &format!("Changes · {} files", files.len()),
-            &files.join("\n"),
+            &if files.is_empty() {
+                "Review incomplete change records".into()
+            } else {
+                files.join("\n")
+            },
         ));
     }
     let journal = &reports.commands;
-    let runs: Vec<_> = journal.entries.iter().rev().cloned().collect();
+    let mut runs: Vec<_> = journal.entries.iter().rev().cloned().collect();
+    runs.sort_by_key(|run| !run.needs_attention());
     if !runs.is_empty() {
         let attention = runs.iter().filter(|r| r.needs_attention()).count();
         let title = format!("Commands · {} · {} to review", runs.len(), attention);
@@ -535,10 +595,13 @@ fn assemble(
             }
             rows.push(row);
         }
-        let first = runs.iter().position(|r| r.needs_attention()).unwrap_or(0);
-        let mut action = rows[first].clone();
+        let mut action = rows[0].clone();
         action.detail = format!("{}\n\n{}", title, action.detail);
-        overview.insert(0, action);
+        if attention > 0 {
+            overview.insert(0, action);
+        } else {
+            overview.push(action);
+        }
         overview.push(item(
             "commands",
             Kind::Event,
@@ -572,27 +635,34 @@ fn assemble(
         "activity",
         Kind::Event,
         &format!("Activity · {} events", events.count),
-        &format!("Harness reports · unverified\n{tools}"),
+        &format!("{} events · {} timeline entries{}\n{} commands · {} files\n\nHarness reports · unverified\n{tools}",events.count,events.rows.len()+events.pinned.len(),if events.partial || events.evicted {" · partial"}else{""},runs.len(),files.len()),
     ));
     evidence.push(context);
     overview.push(item(
         "evidence",
         Kind::Card,
-        "Evidence",
+        &if unresolved.is_empty() {
+            format!("Evidence · {} records", evidence.len())
+        } else {
+            format!("Evidence · {} to review", unresolved.len())
+        },
         &if unresolved.is_empty() {
             "Inspect session records".into()
         } else {
-            format!("Unverified or missing records\n{}", unresolved.join("\n"))
+            format!(
+                "Unverified or missing records\n\n• {}",
+                unresolved.join("\n• ")
+            )
         },
     ));
     let mut activity: Vec<_> = events.rows.iter().rev().cloned().collect();
     activity.extend(events.pinned.iter().rev().cloned());
-    if events.partial || events.count > 128 {
+    if events.partial || events.evicted {
         activity.push(item(
             "window",
             Kind::Card,
             "Partial event history",
-            "Showing up to 128 recent entries and retained references. Output excerpts are limited to 1,024 characters.",
+            "Showing up to 128 recent entries and retained references. Long excerpts may be shortened.",
         ));
     }
     if activity.is_empty() {
@@ -1523,7 +1593,7 @@ mod activity_tests {
                         buf[(w - 1, 0)].bg,
                         colors::resolve(colors::BG, theme::mode(), theme::appearance())
                     );
-                    assert!(text.contains("Session review") && text.contains("╭"));
+                    assert!(text.contains(tab.review_heading()) && text.contains("╭"));
                 }
                 if !b.session_rows().is_empty() {
                     b.key(K::F(8));
@@ -1541,6 +1611,93 @@ mod activity_tests {
         b.key(K::BackTab);
         assert_eq!(b.tab(), Tab::Evidence);
         assert!(b.draft.is_none());
+    }
+
+    #[test]
+    fn timeline_joins_deltas_and_keeps_tool_and_result_anchors() {
+        let first = "{\"type\":\"text_delta\",\"text\":\"Hello \"}\n";
+        let next = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"世界\\n\"}}}\n";
+        let tool = "{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"denied\"}\n";
+        let result = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Final reply\"}\n";
+        for harness in ["agy", "claude"] {
+            let mut b = trial(
+                harness,
+                &[first, next, tool, &format!("{first}{next}{result}")],
+            );
+            let review = b.panel.data.as_ref().unwrap();
+            let rows = &review.pages[2];
+            assert_eq!(rows.len(), 4);
+            assert!(rows[3].detail.starts_with("Hello 世界\n"));
+            assert!(rows[3].detail.contains("Events #1–2"));
+            assert!(rows[2].detail.starts_with("Tool error\n\ndenied"));
+            assert!(rows[1].detail.starts_with("Final reply"));
+            assert!(!rows.iter().any(|r| r.detail.contains("text_delta")));
+            assert!(review.completed.is_none() && review.target.is_none());
+            b.state.pos.index = b
+                .session_rows()
+                .iter()
+                .position(|r| r.id == "reported-reply")
+                .unwrap();
+            b.key(K::Enter);
+            assert_eq!(b.tab(), Tab::Activity);
+            assert_eq!(b.session_rows()[b.state.pos.index].id, "event-4");
+        }
+    }
+
+    #[test]
+    fn grouped_output_is_bounded_and_does_not_hide_discontinuities() {
+        let mut events = Events::default();
+        for n in (1..=130).chain([132]) {
+            events.observe(
+                &output_event(n, "s", "{\"type\":\"text_delta\",\"text\":\"•\"}\n"),
+                "agy",
+                "/work",
+            );
+        }
+        assert_eq!(events.rows.len(), 4);
+        assert!(!events.evicted);
+        assert_eq!(events.rows.back().unwrap().id, "event-132");
+        assert_eq!(events.rows[0].detail.matches('•').count(), 64);
+        assert!(events.reports.reported_reply.is_none());
+    }
+
+    #[test]
+    fn changes_sort_by_path_and_keep_the_matching_activity_link() {
+        let mut events = Events::default();
+        let session = test_session("s", "codex", "Review", "completed");
+        for (seq, path) in [(1, "z/lib.rs"), (2, "a/lib.rs")] {
+            events.reports.files.push(edits::Edit {
+                path: path.into(),
+                event: format!("event-{seq}"),
+                seq,
+                patch: "@@ -1 +1 @@\n-old\n+new".into(),
+                after: None,
+            });
+            events.observe(&output_event(seq, "s", "sample"), "codex", "/work");
+        }
+        let mut b = Browser::default();
+        b.panel.data = Some(assemble(&session, &events, None));
+        b.go(Tab::Changes);
+        assert_eq!(b.current_edit().unwrap().path, "a/lib.rs");
+        b.key(K::Char('a'));
+        assert_eq!(b.tab(), Tab::Activity);
+        assert_eq!(b.session_rows()[b.state.pos.index].id, "event-2");
+    }
+
+    #[test]
+    fn older_failed_command_precedes_newer_success_without_reordering_events() {
+        let b = trial(
+            "codex",
+            &[
+                "exec\ncargo test in /work\n exited 1 in 3ms:\nfail\n",
+                "exec\nls in /work\n succeeded in 2ms:\n",
+            ],
+        );
+        let review = b.panel.data.as_ref().unwrap();
+        assert_eq!(review.runs.len(), 2);
+        assert!(review.runs[0].needs_attention() && !review.runs[1].needs_attention());
+        assert_eq!(review.pages[0][0].id, review.pages[3][0].id);
+        assert_eq!(review.pages[2][0].id, "event-3");
     }
 
     #[test]

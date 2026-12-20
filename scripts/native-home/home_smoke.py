@@ -247,8 +247,8 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         assert all("▀" not in row for row in screen.display)
         if not graphics:
             assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
-            assert screen.display[4][1] == "╭" and screen.display[6][1] == "╰"
-            assert screen.display[5][2] == "⌄"
+            assert "coven" in screen.display[2] and "+" in screen.display[2][:23]
+            assert "/coven" in screen.display[4] and "⌄" not in screen.display[2][:23]
         assert "F3 Review" in screen.display[-2 if graphics else -1]
         if graphics:
             tiles=TILES

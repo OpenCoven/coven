@@ -84,13 +84,29 @@ fn body_lines(item: &Row, expanded: bool, width: usize) -> Vec<Line<'static>> {
                 Line::styled(detail.clone(), ink(DIM)),
             ]
         }
-        Kind::Tree => detail
-            .lines()
-            .map(|s| Line::styled(format!("  ├  {s}"), ink(TEXT)))
-            .collect(),
+        Kind::Tree => {
+            let mut paths = detail.lines().peekable();
+            let mut lines = Vec::new();
+            while let Some(path) = paths.next() {
+                let branch = if paths.peek().is_some() { "├" } else { "╰" };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {branch}  "), ink(DIM)),
+                    Span::styled(path.to_owned(), ink(TEXT)),
+                ]));
+            }
+            lines
+        }
         Kind::Source | Kind::Event | Kind::Card => detail
             .lines()
-            .map(|s| Line::styled(s.to_string(), ink(TEXT)))
+            .map(|s| {
+                let metadata = item.kind == Kind::Event
+                    && (s.starts_with("Event #")
+                        || s.starts_with("Events #")
+                        || s.starts_with("Command #")
+                        || s.starts_with("Result #")
+                        || s.as_bytes().get(10) == Some(&b'T') && s.ends_with('Z'));
+                Line::styled(s.to_string(), ink(if metadata { DIM } else { TEXT }))
+            })
             .collect(),
         _ => detail
             .lines()
@@ -115,6 +131,33 @@ fn body_lines(item: &Row, expanded: bool, width: usize) -> Vec<Line<'static>> {
             })
             .collect(),
     }
+}
+
+fn review_label(tab: Tab, item: &Row) -> String {
+    let id = item.id.as_str();
+    if tab == Tab::Changes && item.kind == Kind::Diff {
+        if let Some((_, path)) = id.split_once("/diff/") {
+            let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+            let status = item.label.rsplit_once(" · ").map_or("", |(_, s)| s);
+            return [file, status, dir]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+    }
+    let glyph = match id {
+        "request" => "↑",
+        "reply" | "reported-reply" => "↓",
+        "reported-denial" | "missing" | "partial-edits" | "partial-runs" | "window" => "!",
+        "activity" => "≋",
+        "evidence" | "context" => "◇",
+        "terminal" => "■",
+        "changes" | "reports" => "±",
+        "commands" => "›",
+        _ => "·",
+    };
+    format!("{glyph}  {}", item.label)
 }
 
 fn prefix(kind: Kind, flag: bool) -> String {
@@ -286,7 +329,7 @@ impl Browser {
                     prefix(item.kind, flag(index))
                 };
                 let label = if live && !alert && !report {
-                    format!("{mark}  {}", item.label)
+                    format!("{mark} {}", review_label(self.tab(), item))
                 } else {
                     format!("{mark} {icon}  {}", item.label)
                 };
@@ -319,15 +362,20 @@ impl Browser {
         } else {
             detail.inner(Margin::new(if detail.width >= 60 { 3 } else { 1 }, 0))
         };
-        let count = if selected_row.kind == Kind::Diff {
-            selected_row
-                .detail
-                .lines()
-                .filter(|l| l.starts_with("@@"))
-                .count()
-        } else {
-            0
-        };
+        let mut count = 0;
+        let mut added = 0;
+        let mut removed = 0;
+        if selected_row.kind == Kind::Diff {
+            for line in selected_row.detail.lines() {
+                if line.starts_with("@@") {
+                    count += 1;
+                } else if count > 0 && line.starts_with('+') {
+                    added += 1;
+                } else if count > 0 && line.starts_with('-') {
+                    removed += 1;
+                }
+            }
+        }
         let suffix = if count > 0 && (pane.width >= 48 || self.hunk > 0) {
             if self.hunk > 0 {
                 format!("   ·   hunk {} / {count}", self.hunk)
@@ -345,8 +393,13 @@ impl Browser {
             0
         } else {
             let header = row(pane, 0);
+            let stats = if live && count > 0 {
+                format!("+{added} −{removed}  ")
+            } else {
+                String::new()
+            };
             let title = project::short(
-                &format!("{}{suffix}", selected_row.label),
+                &format!("{stats}{}{suffix}", selected_row.label),
                 pane.width as usize,
             );
             // Leave the dim engraving in its own palette. Styling the entire
