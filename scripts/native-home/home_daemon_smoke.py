@@ -40,7 +40,7 @@ def stop_process(proc):
         proc.wait(timeout=5)
 
 
-def exercise(binary, env, project, captures, detached_only=False):
+def exercise(binary, env, project, captures, detached_only=False, resume=False):
     import pyte
     cols, lines = 126, 40
     screen = pyte.Screen(cols, lines)
@@ -115,6 +115,29 @@ def exercise(binary, env, project, captures, detached_only=False):
                                 stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=controlling_tty)
         expect("What are we working on?", "Settings", "Message Jev")
+        if resume == "reopen":
+            current = "Continue this discussion"[:12] + "…"
+            expect(current)
+            click(current)
+            expect(PROMPT, REPLY, "Continue this discussion", "Second reply received.", "Message Jev", absent=("Read only",))
+            assert not any(PROMPT[:12] + "…" in row[:23] for row in screen.display)
+            snapshot(captures, "19-restored-thread", screen)
+        elif resume:
+            current = PROMPT[:12] + "…"
+            expect(current)
+            click(current)
+            expect("You", PROMPT, REPLY, "Message Jev", "•", absent=("Read only",))
+            snapshot(captures, "17-resumed-chat", screen)
+            send(b"Continue this discussion\r")
+            expect("Second reply received.", PROMPT, REPLY, timeout=20)
+            snapshot(captures, "18-follow-up", screen)
+        if resume:
+            send(b"\x04")
+            until = time.monotonic() + 6
+            while proc.poll() is None and time.monotonic() < until:
+                pump()
+            assert proc.returncode == 0 and termios.tcgetattr(master) == attrs
+            return
         if not detached_only:
             rail_title = SEED[:12] + "…"
             expect(rail_title, "◫")
@@ -307,7 +330,10 @@ if [ "$1" = exec ] && [ ! -t 0 ]; then
  /bin/cat >> fixture-stdin.txt
 fi
 printf '%s\\n' "$@" >> fixture-args.txt
-printf '%s\\n' 'Offline reply received.'
+case " $* " in
+  *" resume "*) printf '%s\\n' 'codex' 'Second reply received.' ;;
+  *) printf '%s\\n' 'OpenAI Codex v1' 'session id: 12345678-1234-4123-8123-123456789abc' '--------' 'codex' 'Offline reply received.' ;;
+esac
 """, encoding="utf-8")
     codex.chmod(0o700)
 
@@ -355,6 +381,11 @@ printf '%s\\n' 'Offline reply received.'
             sessions = cli("sessions", "--json")
             if SEED not in sessions or PROMPT not in sessions or DRAFT in sessions:
                 raise AssertionError(f"Unexpected session inventory: {sessions[:1600]}")
+            exercise(binary, env, project, captures, resume=True)
+            exercise(binary, env, project, captures, resume="reopen")
+            args = (project / "fixture-args.txt").read_text().splitlines()
+            assert args.count("resume") == 1 and args.count("12345678-1234-4123-8123-123456789abc") == 1, args
+            assert (project / "fixture-stdin.txt").read_text().count("Continue this discussion") == 1
             cli("daemon", "stop")
             daemon.wait(timeout=10)
             if json.loads(cli("daemon", "status", "--json"))["status"] != "stopped":

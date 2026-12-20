@@ -223,14 +223,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
                     app.home.drawer = false;
                     app.home.rail_keys = false;
                     app.home.hover = None;
-                    if app
-                        .rail
-                        .history
-                        .as_ref()
-                        .is_none_or(|view| view.session.id != id)
-                    {
-                        app.open_rail_row(row);
-                    }
+                    app.select_rail_chat(row);
                     return;
                 }
             }

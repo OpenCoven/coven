@@ -1074,6 +1074,39 @@ impl App {
             return Some(result);
         }
 
+        if let Some(session) = self
+            .rail
+            .bound
+            .as_ref()
+            .filter(|_| !raw.starts_with('/') && !self.chat_owns_active_session)
+            .cloned()
+        {
+            if self.active_session_id.as_ref() == Some(&session.id) {
+                let current = self.client.get_session(&session.id);
+                if !current.is_ok_and(|s| {
+                    super::browser::same_session(&session, &s)
+                        && s.status == "running"
+                        && s.exit_code.is_none()
+                }) {
+                    self.insert_str(&raw);
+                    self.push_system_message("Session changed or unavailable. Nothing sent.");
+                    return Some(SlashCommandResult::Handled);
+                }
+                self.record_history(&raw);
+                self.push_user_message(&raw);
+                self.forward_input_to_session(&session.id, &raw);
+            } else if matches!(session.status.as_str(), "completed" | "idle") {
+                self.send_follow_up(&session, &raw);
+            } else {
+                self.insert_str(&raw);
+                self.push_system_message(
+                    "Session ended. Select a chat or start a new one. Nothing sent.",
+                );
+            }
+            self.scroll_to_bottom();
+            return Some(SlashCommandResult::Handled);
+        }
+
         let raw = self.cast_slash_with_context(&raw);
 
         if raw.starts_with('/') && is_chat_local_slash(&raw) {
@@ -1128,6 +1161,8 @@ impl App {
         if self.pending_sacrifice_target().is_some() {
             self.pending_cast_confirmation = None;
         }
+        self.rail.bound = None;
+        self.rail.drafts.clear();
         self.messages.clear();
         self.transcript = Default::default();
         self.home.authors.clear();
@@ -1167,6 +1202,12 @@ impl App {
     /// the head of an in-flight line still streaming into that transcript
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
+        self.rail.bound = None;
+        if self.input.is_empty() {
+            if let Some(draft) = self.rail.drafts.remove(&None) {
+                (self.input, self.cursor_pos) = draft;
+            }
+        }
         self.workspace = Default::default();
         self.browser.save_positions();
         let ambient = std::mem::take(&mut self.browser.ambient);
@@ -1735,6 +1776,7 @@ impl App {
     }
 
     fn bind_chat_session(&mut self, session: &store::SessionRecord) {
+        self.rail.bound = None;
         self.workspace.bind(session);
         self.browser.bind_activity(session);
         self.refresh_rail();
@@ -2231,6 +2273,15 @@ impl App {
     fn rebuild_session_overlay_entries(&mut self) {
         self.session_overlay_entries = collapse_session_overlay_indices(&self.sessions);
         if self.home.enabled {
+            let prior: HashSet<_> = self
+                .session_overlay_entries
+                .iter()
+                .flat_map(|(i, _)| self.first_turns(&self.sessions[*i]))
+                .collect();
+            self.session_overlay_entries.retain(|(i, _)| {
+                let s = &self.sessions[*i];
+                s.conversation_id.is_some() || s.harness != "codex" || !prior.contains(&s.id)
+            });
             super::render::home::refresh(self);
         }
     }
@@ -3290,7 +3341,7 @@ impl App {
         let session_changed = self.poll_session_events();
         let page_changed = self.browser.poll();
         let rail_changed = self.poll_rail();
-        let replay_changed = self.rail.history.as_mut().is_some_and(rail::History::poll);
+        let replay_changed = self.poll_chat_history();
         self.workspace.poll(self.coven_home.as_deref())
             || replay_changed
             || rail_changed

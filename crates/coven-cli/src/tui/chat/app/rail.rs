@@ -25,6 +25,8 @@ pub(in crate::tui::chat) struct Rail {
     pub unavailable: bool,
     pending: Option<Receiver<Option<Snapshot>>>,
     reload: bool,
+    pub(super) drafts: std::collections::HashMap<Option<String>, (String, usize)>,
+    pub(super) bound: Option<SessionRecord>,
 }
 
 pub(in crate::tui::chat) fn scoped(mut sessions: Vec<SessionRecord>, root: &Path) -> Listing {
@@ -138,9 +140,147 @@ impl App {
         if let Some(i) = self.rail.rows.iter().position(|(row, _)| row.id == s.id) {
             self.rail.selected = i;
         }
-        let mut history = History::start(home, s, count);
+        let mut history = History::start(home, s, count, Vec::new());
         history.from_chats = true;
         self.rail.history = Some(history);
+    }
+
+    // Codex supplies its UUID after the first launch. Keep the original
+    // daemon record unchanged for identity checks and group for display only.
+    pub(super) fn first_turns(&self, s: &SessionRecord) -> Vec<String> {
+        let Some(thread) = s.conversation_id.as_ref() else {
+            return Vec::new();
+        };
+        if s.harness != "codex"
+            || self.project_root.as_deref() != Some(Path::new(&s.project_root))
+            || self.harness_conversation_ids.get("codex") != Some(thread)
+        {
+            return Vec::new();
+        }
+        self.origins
+            .iter()
+            .filter(|o| o.harness == "codex" && o.thread == *thread && o.session != s.id)
+            .map(|o| o.session.clone())
+            .collect()
+    }
+
+    pub(in crate::tui::chat) fn select_rail_chat(&mut self, index: usize) {
+        if index >= self.rail.rows.len() {
+            return;
+        }
+        self.open_rail_row(index);
+        if let Some(view) = self.rail.history.as_mut() {
+            view.attach = view.session.id == self.rail.rows[index].0.id;
+        }
+    }
+
+    pub(super) fn poll_chat_history(&mut self) -> bool {
+        let Some(view) = self.rail.history.as_mut() else {
+            return false;
+        };
+        if !view.poll() {
+            return false;
+        }
+        if view.attach {
+            self.connect_history();
+        }
+        true
+    }
+
+    // Replay is display data only. Bind using the daemon record verified by
+    // the background reader, never an ID or instruction in transcript text.
+    fn connect_history(&mut self) {
+        let Some(view) = self.rail.history.as_ref() else {
+            return;
+        };
+        let Some(snapshot) = view.messages.as_ref() else {
+            return;
+        };
+        let Some(s) = snapshot.verified.as_ref() else {
+            return;
+        };
+        if !crate::tui::chat::browser::same_session(&view.session, s)
+            || s.external
+            || s.execution_binding.is_some()
+            || self.project_root.as_deref() != Some(Path::new(&s.project_root))
+            || self.is_responding
+            || self.work_pending()
+            || self.has_pending_cast_confirmation()
+            || self.drafting_follow_up()
+            || self.browser.open
+            || self.workspace.open
+        {
+            return;
+        }
+        let live = s.status == "running" && s.exit_code.is_none();
+        let owned = self.harness_stream_session_ids.get(&s.harness) == Some(&s.id);
+        if live {
+            if snapshot.partial
+                || self
+                    .harness_stream_session_ids
+                    .get(&s.harness)
+                    .is_some_and(|id| id != &s.id)
+            {
+                return;
+            }
+        } else if !self.current_origin(s) {
+            return;
+        }
+        let session = s.clone();
+        let mut view = self.rail.history.take().unwrap();
+        let snapshot = view.messages.take().unwrap();
+        let previous = self
+            .active_session_id()
+            .or_else(|| self.workspace.timeline.session())
+            .map(str::to_owned);
+        if !self.input.is_empty() {
+            self.rail
+                .drafts
+                .insert(previous, (std::mem::take(&mut self.input), self.cursor_pos));
+        }
+        (self.input, self.cursor_pos) = self
+            .rail
+            .drafts
+            .remove(&Some(session.id.clone()))
+            .unwrap_or_default();
+        self.history_index = None;
+        self.reset_slash_popup_state_on_edit();
+        self.messages.clear();
+        self.home.authors.clear();
+        self.transcript = Default::default();
+        self.partial_reply.clear();
+        self.pending_agent_buffer = None;
+        self.codex_header = super::CodexHeader::Closed;
+        self.agent_output_mode = super::AgentOutputMode::Unknown;
+        self.pty_line_buffers.remove(&session.id);
+        self.last_chat_prompt = None;
+        self.auto_retry_consumed = true;
+        self.reset_event_poll_failures();
+        self.event_poll_paused_for_api_mismatch = false;
+        self.active_session_id = live.then(|| session.id.clone());
+        self.active_session_harness = live.then(|| session.harness.clone());
+        self.chat_owns_active_session = live && owned;
+        self.last_event_seq = snapshot.through;
+        self.select_chat_agent(&session.harness);
+        self.browser.reset_review();
+        self.bind_chat_session(&session);
+        if owned {
+            if let Some(seq) = snapshot.through {
+                self.stream_cursors.insert(session.id.clone(), seq);
+            }
+        }
+        self.rail.bound = Some(session.clone());
+        if snapshot.partial {
+            self.push_system_message("Showing recent messages only");
+        }
+        for (question, answer) in snapshot.turns {
+            self.push_user_message(&question);
+            if !answer.is_empty() {
+                self.push_agent_message(&session.harness, &answer);
+                self.home.authors.remove(&(self.messages.len() - 1));
+            }
+        }
+        self.scroll_to_bottom();
     }
 
     pub(in crate::tui::chat) fn open_rail_row(&mut self, index: usize) {
@@ -163,7 +303,8 @@ impl App {
         {
             if let Some(home) = self.coven_home.clone() {
                 self.browser.blur_activity();
-                self.rail.history = Some(History::start(home, s.clone(), *count));
+                let prior = self.first_turns(s);
+                self.rail.history = Some(History::start(home, s.clone(), *count, prior));
             }
         } else {
             self.rail.history = None;
