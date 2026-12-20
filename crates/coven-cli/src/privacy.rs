@@ -542,10 +542,7 @@ mod tests {
             "fakegatewaytoken123",
             &fake_private_key_body,
         ] {
-            assert!(
-                !redacted.contains(secret),
-                "fake secret survived redaction: {secret}"
-            );
+            assert!(!redacted.contains(secret), "fake secret survived redaction");
         }
         assert!(redacted.contains("[REDACTED]"));
     }
