@@ -370,9 +370,7 @@ pub(super) fn rail_control(
     action: Action,
     matte: Color,
 ) {
-    let active =
-        app.home.hot(action) || (action == Action::Projects && app.home.menu == Menu::Projects);
-    controls::paint(buf, target, active);
+    controls::paint(buf, target, app.home.hot(action));
     app.home.graphics.frame(target, matte);
     app.home.hit(target, action);
 }
@@ -385,98 +383,77 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let order = app.home.order;
     let layered = app.home.graphics.layered();
     let head_h = if r.height >= 12 { 3 } else { 2 };
-    let icons = app.home.graphics.inline_images();
     let toggle = Rect::new(1, 1, controls::TOGGLE, head_h);
-    let projects = Rect::new(toggle.right() + 1, 1, controls::SELECTOR, head_h);
     rail_control(buf, app, toggle, Action::Rail, ground);
-    rail_control(buf, app, projects, Action::Projects, ground);
-    let current = app.home_root();
-    let visible = app
+    let add = Rect::new(r.right() - 5, 1, 4, head_h);
+    let icon = tile(order, "plus", app.home.visual(Action::New), false);
+    if !app
         .home
-        .projects
-        .iter()
-        .filter(|p| !app.home.hidden.contains(*p))
-        .collect::<Vec<_>>();
-    let display = visible.first().map_or(current.as_str(), |s| s.as_str());
-    let label = if visible.len() > 1 {
-        format!("{} +{}", basename(display), visible.len() - 1)
+        .graphics
+        .push(icon, Rect::new(add.x + 1, head_h - 1, 2, 1))
+    {
+        center(
+            buf,
+            Rect::new(add.x, head_h - 1, 4, 1),
+            "+",
+            if app.home.hot(Action::New) {
+                INK
+            } else {
+                accent
+            },
+        );
+    }
+    app.home.hit(add, Action::New);
+    let root = app.home_root();
+    let title = Rect::new(
+        toggle.right() + 1,
+        head_h - 1,
+        add.x - toggle.right() - 1,
+        1,
+    );
+    text(buf, title, basename(&root), INK, true);
+    let path = clean(&root);
+    let width = (r.width - 4) as usize;
+    let caption = if path.width() > width {
+        let mut start = path.len();
+        let mut used = 1;
+        for (i, c) in path.char_indices().rev() {
+            used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if used > width {
+                break;
+            }
+            start = i;
+        }
+        format!("…{}", &path[start..])
     } else {
-        basename(display).to_string()
+        path
     };
     text(
         buf,
-        Rect::new(projects.x + 2, head_h - 1, projects.width - 6, 1),
-        &label,
-        INK,
-        true,
-    );
-    text(
-        buf,
-        Rect::new(projects.right() - 3, head_h - 1, 1, 1),
-        if app.home.menu == Menu::Projects {
-            "⌃"
-        } else {
-            "⌄"
-        },
-        theme::collections::DIM,
+        Rect::new(2, head_h + 1, r.width - 4, 1),
+        &caption,
+        DIM,
         false,
     );
     let bottom = r.bottom() - if tall && !layered { 2 } else { 1 };
-    let mut y = head_h + 1 + u16::from(layered && r.height >= 17);
-    // One pass over the snapshot, even with many visible projects.
-    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for &(i, _) in &app.session_overlay_entries {
-        if let Some(s) = app
-            .sessions
-            .get(i)
-            .filter(|s| !s.external && s.archived_at.is_none())
-        {
-            groups.entry(&s.project_root).or_default().push(i);
+    let mut y = head_h + 2 + u16::from(layered && r.height >= 17);
+    let limit = usize::from(bottom.saturating_sub(y + 1) / 3);
+    let count = app.home.local_sessions.len().min(limit);
+    app.home.offset = app.home.offset.min(app.home.local_sessions.len() - count);
+    if count == 0 {
+        if y + 1 < bottom {
+            let msg = if app.rail.unavailable {
+                "Chats unavailable"
+            } else if app.rail.loading() {
+                "Loading…"
+            } else {
+                "No chats here"
+            };
+            text(buf, Rect::new(2, y + 1, r.width - 4, 1), msg, DIM, false);
         }
-    }
-    let mut entries = vec![];
-    for (idx, path) in app.home.projects.iter().enumerate() {
-        if app.home.hidden.contains(path) {
-            continue;
-        }
-        let sessions = groups
-            .get(path.as_str())
-            .filter(|_| !app.home.folded.contains(path));
-        entries.push((idx, None));
-        if let Some(sessions) = sessions {
-            entries.extend(sessions.iter().map(|&i| (idx, Some(i))));
-        }
-    }
-    app.home.offset = app.home.offset.min(entries.len().saturating_sub(1));
-    let mut rest = &entries[app.home.offset..];
-    while let Some(&(idx, first)) = rest.first() {
-        let path = &app.home.projects[idx];
-        let local = path == &current;
-        let has_header = first.is_none();
-        let top = if has_header { 2 } else { 1 };
-        if y + top + 1 > bottom {
-            break;
-        }
-        if has_header {
-            rest = &rest[1..];
-        }
-        // The reference leaves one row between the project and its chats.
-        // Recover that space in the compact drawer before dropping a row.
-        let gap = u16::from(tall && has_header && bottom - y - top >= 4);
-        let limit = usize::from((bottom - y - top - gap) / 3);
-        let count = rest
-            .iter()
-            .take(limit)
-            .take_while(|(project, _)| *project == idx)
-            .count();
-        if !has_header && count == 0 {
-            break;
-        }
-        let spacer = if count == 0 { 0 } else { gap };
-        let height = top + spacer + (3 * count as u16).max(1);
-        let group = Rect::new(1, y, r.width - 2, height);
-        let a = Action::Fold(idx);
-        let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
+    } else {
+        let group = Rect::new(1, y, r.width - 2, 1 + count as u16 * 3);
+        let bg = mix(SURFACE, accent, 1);
         if !app.home.graphics.skin(order, "rail", "card", group) {
             app.home.graphics.frame(group, ground);
             surface(
@@ -487,76 +464,9 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 theme::home::PROJECT_EDGE,
             );
         }
-        if has_header {
-            let folded = app.home.folded.contains(path);
-            let target = Rect::new(
-                1,
-                y,
-                r.width - if local { 6 } else { 2 },
-                top + u16::from(layered && (count == 0 || spacer > 0)),
-            );
-            if icons {
-                if app.home.hot(a) {
-                    app.home.graphics.skin(order, "menu", "hover", target);
-                }
-                let arrow = tile(
-                    order,
-                    if folded { "fold" } else { "unfold" },
-                    app.home.visual(a),
-                    false,
-                );
-                app.home.graphics.push(arrow, Rect::new(2, y + 1, 2, 1));
-                text(
-                    buf,
-                    Rect::new(4, y + 1, target.width - 4, 1),
-                    basename(path),
-                    INK,
-                    true,
-                );
-            } else {
-                text(
-                    buf,
-                    Rect::new(2, y + 1, target.width - 2, 1),
-                    &format!("{} {}", if folded { "›" } else { "⌄" }, basename(path)),
-                    INK,
-                    true,
-                );
-                if tall && !folded {
-                    text(
-                        buf,
-                        Rect::new(r.width - 10, y, 8, 1),
-                        "⠉⠉⠒⠒⠤⢄⡀⢀",
-                        mix(bg, accent, 22),
-                        false,
-                    );
-                }
-            }
-            app.home.hit(target, a);
-            if local {
-                let add = Rect::new(r.width - 5, y, 4, target.height);
-                let icon = tile(order, "plus", app.home.visual(Action::New), false);
-                if !app
-                    .home
-                    .graphics
-                    .push(icon, Rect::new(add.x + 1, y + 1, 2, 1))
-                {
-                    center(
-                        buf,
-                        Rect::new(add.x, y + 1, 4, 1),
-                        "+",
-                        if app.home.hot(Action::New) {
-                            INK
-                        } else {
-                            accent
-                        },
-                    );
-                }
-                app.home.hit(add, Action::New);
-            }
-        }
-        y += top + spacer;
-        for &(_, id) in &rest[..count] {
-            let Some(i) = id else { continue };
+        y += 1;
+        for index in app.home.offset..app.home.offset + count {
+            let i = app.home.local_sessions[index];
             let s = &app.sessions[i];
             let a = Action::Session(i);
             let known = face(app, i);
@@ -647,8 +557,6 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             app.home.hit(row, a);
             y += 3;
         }
-        rest = &rest[count..];
-        y = group.bottom() + u16::from(tall);
     }
     let foot = Rect::new(0, bottom, r.width, r.bottom() - bottom);
     rounded(
@@ -693,7 +601,6 @@ pub(super) fn count(app: &App) -> usize {
         Menu::File => 1 + app.home.suggestions.len(),
         Menu::Settings => 5,
         Menu::Harness => app.agents.len() + 1,
-        Menu::Projects => app.home.projects.len() + 1,
         Menu::New => 2,
         Menu::Session(i)
             if app
@@ -709,11 +616,6 @@ pub(super) fn count(app: &App) -> usize {
 fn label(app: &App, i: usize) -> (String, bool) {
     let h = &app.home;
     match h.menu {
-        Menu::Projects if i == 0 => ("All projects".into(), h.hidden.is_empty()),
-        Menu::Projects => {
-            let p = &h.projects[i - 1];
-            (basename(p).to_owned(), !h.hidden.contains(p))
-        }
         Menu::Settings => match i {
             0 => (
                 format!("Motion          {}", if h.paused { "Off" } else { "On" }),
@@ -748,13 +650,9 @@ fn label(app: &App, i: usize) -> (String, bool) {
 pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, rail: Rect) {
     let m = app.home.menu;
     let accent = tone(app.home.order);
-    let left = matches!(
-        m,
-        Menu::Projects | Menu::Settings | Menu::Session(_) | Menu::New
-    );
+    let left = matches!(m, Menu::Settings | Menu::Session(_) | Menu::New);
     let title = match m {
         Menu::Orders => "Familiar · visual profile",
-        Menu::Projects => "Projects",
         Menu::Settings => "Settings",
         Menu::New => "New conversation?",
         Menu::Session(_) => "Session",
@@ -807,7 +705,6 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
     }
     .clamp(1, area.width - width - 1);
     let y = match m {
-        Menu::Projects => 4,
         Menu::Settings => rail.bottom().saturating_sub(height + 2),
         _ => composer.top().saturating_sub(height),
     }

@@ -6,31 +6,17 @@ use crossterm::event::{
 };
 
 pub(in crate::tui::chat) fn refresh(app: &mut App) {
-    let mut projects = vec![app.home_root()];
-    for &(i, _) in &app.session_overlay_entries {
-        if let Some(s) = app.sessions.get(i) {
-            if !s.external
-                && s.archived_at.is_none()
-                && !s.project_root.is_empty()
-                && !projects.contains(&s.project_root)
-            {
-                projects.push(s.project_root.clone());
-            }
-        }
-    }
-    let h = &mut app.home;
-    if !h.custom_filter {
-        h.hidden = projects.iter().skip(1).cloned().collect();
-    }
-    h.hidden.retain(|k| projects.contains(k));
-    if h.hidden.len() == projects.len() {
-        h.hidden.clear()
-    }
-    h.folded.retain(|k| projects.contains(k));
-    h.projects = projects;
-    if h.menu == Menu::Projects {
-        h.index = h.index.min(h.projects.len());
-    }
+    app.home.local_sessions = app
+        .session_overlay_entries
+        .iter()
+        .filter_map(|&(i, _)| {
+            let session = app.sessions.get(i)?;
+            (!session.external
+                && session.archived_at.is_none()
+                && app.project_root.as_deref() == Some(std::path::Path::new(&session.project_root)))
+            .then_some(i)
+        })
+        .collect();
 }
 fn close(app: &mut App) {
     if app.home.menu == Menu::Harness {
@@ -41,7 +27,7 @@ fn close(app: &mut App) {
 fn clean_switch(app: &App) -> bool {
     app.can_pick_agent() && app.input.is_empty() && app.home.file.is_none()
 }
-fn choose(app: &mut App, i: usize, solo: bool) {
+fn choose(app: &mut App, i: usize) {
     if i >= panel::count(app) {
         return;
     }
@@ -85,23 +71,6 @@ fn choose(app: &mut App, i: usize, solo: bool) {
             close(app);
             if app.can_pick_agent() && app.active_agent != Some(i) {
                 app.switch_agent_by_index(i)
-            }
-        }
-        Menu::Projects => {
-            h.custom_filter = true;
-            h.offset = 0;
-            if i == 0 {
-                h.hidden.clear()
-            } else if solo {
-                h.hidden = h
-                    .projects
-                    .iter()
-                    .filter(|p| **p != h.projects[i - 1])
-                    .cloned()
-                    .collect()
-            } else if !h.hidden.remove(&h.projects[i - 1]) && h.hidden.len() + 1 < h.projects.len()
-            {
-                h.hidden.insert(h.projects[i - 1].clone());
             }
         }
         Menu::Settings => match i {
@@ -180,7 +149,7 @@ fn choose(app: &mut App, i: usize, solo: bool) {
 }
 fn act(app: &mut App, a: Action, solo: bool) {
     match a {
-        Action::Item(i) => choose(app, i, solo),
+        Action::Item(i) => choose(app, i),
         Action::Close => {
             if app.home.menu == Menu::Closed {
                 app.home.drawer = false
@@ -199,10 +168,6 @@ fn act(app: &mut App, a: Action, solo: bool) {
             }
         }
         Action::Settings => app.home.open(Menu::Settings, 0),
-        Action::Projects => {
-            refresh(app);
-            app.home.open(Menu::Projects, 0)
-        }
         Action::Session(_) | Action::Browse | Action::Review if app.home.file.is_some() => app
             .home
             .hint("Remove the staged file with Esc before browsing"),
@@ -210,11 +175,12 @@ fn act(app: &mut App, a: Action, solo: bool) {
             let Some(id) = app.home.visible_sessions.get(&i).cloned() else {
                 return;
             };
-            let Some(index) = app
-                .sessions
-                .iter()
-                .position(|s| s.id == id && !s.external && s.archived_at.is_none())
-            else {
+            let Some(index) = app.sessions.iter().position(|s| {
+                s.id == id
+                    && app.project_root.as_deref() == Some(std::path::Path::new(&s.project_root))
+                    && !s.external
+                    && s.archived_at.is_none()
+            }) else {
                 app.home.hint("Session changed · select it again");
                 return;
             };
@@ -229,14 +195,6 @@ fn act(app: &mut App, a: Action, solo: bool) {
             }
             app.home.session_target = Some(id);
             app.home.open(Menu::Session(index), 0)
-        }
-        Action::Fold(i) => {
-            let h = &mut app.home;
-            if let Some(p) = h.projects.get(i) {
-                if !h.folded.remove(p) {
-                    h.folded.insert(p.clone());
-                }
-            }
         }
         Action::New if clean_switch(app) => app.home.open(Menu::New, 0),
         Action::Order => app.home.open(Menu::Orders, app.home.order),
@@ -309,7 +267,7 @@ fn modal(app: &mut App, code: K, mods: Mods) {
     }
     if matches!(app.home.menu, Menu::File | Menu::Model) {
         match code {
-            K::Enter => choose(app, 0, false),
+            K::Enter => choose(app, 0),
             K::Backspace => {
                 app.home.path.pop();
                 app.home.notice = None
@@ -329,11 +287,10 @@ fn modal(app: &mut App, code: K, mods: Mods) {
         K::Right | K::Tab => navigate(app, 1),
         K::Home => app.home.index = 0,
         K::End => app.home.index = panel::count(app).saturating_sub(1),
-        K::Char('o') if app.home.menu == Menu::Projects => choose(app, app.home.index, true),
         K::Delete | K::Backspace if app.home.menu == Menu::Preview => {
             act(app, Action::Remove, false)
         }
-        K::Enter | K::Char(' ') => choose(app, app.home.index, mods.contains(Mods::SHIFT)),
+        K::Enter | K::Char(' ') => choose(app, app.home.index),
         _ => {}
     }
 }
@@ -491,15 +448,8 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                         .hits
                         .iter()
                         .filter_map(|(_, a)| {
-                            matches!(
-                                a,
-                                Action::Projects
-                                    | Action::Fold(_)
-                                    | Action::Session(_)
-                                    | Action::Settings
-                                    | Action::New
-                            )
-                            .then_some(*a)
+                            matches!(a, Action::Session(_) | Action::Settings | Action::New)
+                                .then_some(*a)
                         })
                         .collect::<Vec<_>>();
                     let reverse = matches!(code, K::Up | K::BackTab);
@@ -558,7 +508,6 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                         return true;
                     }
                     K::F(6) => Action::Rail,
-                    K::F(7) => Action::Projects,
                     K::F(8) => Action::Settings,
                     K::Enter if !k.modifiers.contains(Mods::SHIFT) => return block_submission(app),
                     K::Esc if app.home.file.is_some() => Action::Remove,

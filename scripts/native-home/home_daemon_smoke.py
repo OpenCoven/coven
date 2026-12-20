@@ -140,21 +140,21 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
             return
         if not detached_only:
             rail_title = SEED[:12] + "…"
-            expect(rail_title, "◫")
+            expect(rail_title, "◫", "/coven", absent=("All projects",))
             if graphics:
-                assert sum(p[-1]=="theme-border" and p[1] in (1,2,3) and p[0]<23 for p in screen.placements.values()) == 16
+                assert sum(p[-1]=="theme-border" and p[1] in (1,2,3) and p[0]<23 for p in screen.placements.values()) == 8
                 rail = [p for p in screen.placements.values() if p[0] < 23]
                 paths = {p[-1] for p in rail}
-                for role in ("plus", "unfold", "settings"):
+                for role in ("plus", "settings"):
                     assert any(f"/{role}/idle.png" in path for path in paths), (role, paths)
                 cards = [p for p in rail if p[-1].endswith("/rail/card.png")]
                 assert len(cards) == 9
-                assert sum(p[2] * p[3] for p in cards) == 21 * 6
-                assert any(p[1] == 8 and p[-1] == "codex.png" for p in rail)
-                assert rail_title in screen.display[8]
-            else:
-                assert screen.display[4][1] == "╭" and screen.display[9][1] == "╰"
+                assert sum(p[2] * p[3] for p in cards) == 21 * 4
+                assert any(p[1] == 7 and p[-1] == "codex.png" for p in rail)
                 assert rail_title in screen.display[7]
+            else:
+                assert screen.display[5][1] == "╭" and screen.display[8][1] == "╰"
+                assert rail_title in screen.display[6]
             snapshot(captures, "07-daemon-session", screen)
             click(rail_title)
             expect("Read only", SEED, "No captured reply", "Settings", "•", absent=("Review in browser",))

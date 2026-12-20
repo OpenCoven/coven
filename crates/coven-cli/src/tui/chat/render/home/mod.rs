@@ -23,7 +23,7 @@ use ratatui::{
     Frame,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
@@ -43,7 +43,6 @@ enum Menu {
     Harness,
     Model,
     Settings,
-    Projects,
     File,
     New,
     Preview,
@@ -53,11 +52,9 @@ enum Menu {
 enum Action {
     Rail,
     Focus,
-    Projects,
     Settings,
     New,
     Session(usize),
-    Fold(usize),
     Signal,
     Order,
     Harness,
@@ -91,16 +88,13 @@ pub(in crate::tui::chat) struct State {
     hover: Option<Action>,
     pressed: Option<Action>,
     keyboard: bool,
-    hidden: BTreeSet<String>,
-    folded: BTreeSet<String>,
-    projects: Vec<String>,
+    local_sessions: Vec<usize>,
     offset: usize,
     collapsed: bool,
     drawer: bool,
     rail_keys: bool,
     compact: bool,
     paused: bool,
-    custom_filter: bool,
     suspended: bool,
     motif: usize,
     phase: f32,

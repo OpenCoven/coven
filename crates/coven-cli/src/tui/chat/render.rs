@@ -1643,7 +1643,7 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
                     ("Alt+F / Alt+H", "Visual profile / harness"),
                     ("Alt+M / Alt+D", "Change signal / dictate a draft"),
                     ("Alt+A / Alt+P", "Stage project path / preview"),
-                    ("F6 / F7 / F8", "Rail / projects / settings"),
+                    ("F6 / F8", "Rail / settings"),
                     ("Space / o", "Toggle project / show one"),
                     ("Alt+N", "Start a new conversation with confirmation"),
                 ],

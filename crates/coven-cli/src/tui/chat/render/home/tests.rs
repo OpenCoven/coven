@@ -119,7 +119,6 @@ fn renderer_handles_short_and_narrow_terminals_and_unicode() {
             Menu::Orders,
             Menu::Harness,
             Menu::Settings,
-            Menu::Projects,
             Menu::New,
             Menu::File,
             Menu::Preview,
@@ -174,28 +173,29 @@ fn rail_click_regions_do_not_leak_to_composer() {
     assert!(app.home.menu == Menu::Closed);
 }
 #[test]
-fn project_filters_do_not_rebind_drafts_or_allow_empty_selection() {
+fn only_cwd_chats_are_visible_and_the_directory_is_not_a_control() {
     let (mut app, client) = setup();
-    client
-        .sessions
-        .borrow_mut()
-        .push(test_session("foo", "codex", "Edge cases", "running"));
+    app.project_root = Some("/work/coven".into());
+    for (id, path, title) in [
+        ("other", "/other/coven", "Edge cases"),
+        ("here", "/work/coven", "My chat"),
+    ] {
+        let mut row = test_session(id, "codex", title, "completed");
+        row.project_root = path.into();
+        client.sessions.borrow_mut().push(row);
+    }
     app.refresh_sessions();
     let calls = client.calls.borrow().len();
     let before = app.project_root.clone();
     app.insert_str("Keep me");
     assert!(!render(&mut app, 134, 35).contains("Edge cases"));
-    assert!(click(&mut app, Action::Projects));
-    press(&mut app, K::End);
-    press(&mut app, K::Char('o'));
-    assert_eq!(app.home.hidden.len(), 1);
-    press(&mut app, K::Enter);
-    assert_eq!(app.home.hidden.len(), 1);
-    press(&mut app, K::Esc);
-    render(&mut app, 134, 35);
-    assert!(click(&mut app, Action::Session(0)));
-    press(&mut app, K::Down);
-    press(&mut app, K::Enter);
+    let screen = render(&mut app, 134, 35);
+    assert!(screen.contains("/work/coven") && screen.contains("My chat"));
+    assert_eq!(
+        app.home.visible_sessions.values().collect::<Vec<_>>(),
+        vec!["here"]
+    );
+    assert!(!press(&mut app, K::F(7)));
     assert_eq!(app.input, "Keep me");
     assert_eq!(app.project_root, before);
     assert!(app.active_session_id().is_none());
@@ -309,13 +309,7 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
             [at(1, 1), at(5, 1), at(1, 3), at(5, 3)],
             ["╭", "╮", "╰", "╯"]
         );
-        let right = app.home.rail_width - 2;
-        assert_eq!(
-            [at(1, 4), at(right, 4), at(1, 6), at(right, 6)],
-            ["╭", "╮", "╰", "╯"]
-        );
-        assert_eq!(at(2, 5), "⌄");
-        assert!(app.home.at(2, 5) == Some(Action::Fold(0)));
+        assert!(app.home.at(8, 1).is_none());
         let avatar = app
             .home
             .hits
@@ -345,8 +339,8 @@ fn rail_controls_use_sessions_tokens_before_palette_conversion() {
         assert_ne!(buf[(0, h - 2)].bg, buf[(0, h - 1)].bg);
         assert_eq!(buf[(1, 1)].fg, theme::collections::EDGE);
         assert_eq!(buf[(2, 2)].bg, theme::collections::TILE);
-        assert_eq!(buf[(8, 2)].bg, theme::collections::TILE);
-        assert_ne!(buf[(8, 2)].bg, buf[(25, 2)].bg);
+        assert_ne!(buf[(8, 2)].bg, theme::collections::TILE);
+        assert_eq!(buf[(8, 2)].bg, buf[(25, 2)].bg);
     }
 }
 
@@ -368,7 +362,7 @@ fn rail_toggle_uses_one_press_in_either_direction() {
             .0;
         assert_eq!((rect.width, rect.height), (5, 3));
         if !collapsed {
-            assert!(app.home.at(21, 3) == Some(Action::Projects));
+            assert!(app.home.at(21, 3) == Some(Action::New));
         }
         assert!(press(&mut app, K::F(6)));
     }

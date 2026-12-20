@@ -285,9 +285,6 @@ impl Graphics {
         self.frames.retain(|(area, ..)| !r.intersects(*area));
         self.next.retain(|p| !r.intersects(p.area))
     }
-    pub(super) fn inline_images(&self) -> bool {
-        self.base != 0
-    }
     pub(super) fn layered(&self) -> bool {
         self.base != 0 && self.protocol == Protocol::Kitty
     }

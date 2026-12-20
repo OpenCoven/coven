@@ -346,8 +346,6 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             send(b"\x1b")
             expect(welcome, absent=("Harness",))
             send(b"\x1b[18~")  # F7
-            expect("All projects")
-            send(b"\x1b")
             expect(welcome, absent=("All projects",))
             send(b"\x1bm")
         send(b"\x1b[19~")  # F8
@@ -440,7 +438,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             raise AssertionError("Original terminal attributes were not restored")
         if harnesses:
             assert not (project / "called").exists()
-            print("PASS  Harness and project menus with offline fixtures")
+            print("PASS  Harness menu and directory rail with offline fixtures")
         if graphics:
             assert len(stream.seen)>=11 and not stream.images and not screen.placements
             print("PASS  Kitty uploads, placements and cleanup")
