@@ -131,6 +131,7 @@ impl BorderTile {
 #[derive(Default)]
 pub(in crate::tui::chat) struct Graphics {
     protocol: Protocol,
+    captures_image_clicks: bool,
     force: bool,
     borders: Vec<(BorderTile, Vec<u8>)>,
     frames: Vec<(Rect, Color)>,
@@ -250,6 +251,16 @@ impl Graphics {
     }
     pub(super) fn detect(&mut self) {
         self.protocol = Protocol::detect();
+        // Warp-based panes forward motion over OSC 1337 images but intercept
+        // presses. Replace only the tile under the pointer with terminal cells.
+        self.captures_image_clicks = self.inline()
+            && matches!(
+                std::env::var("TERM_PROGRAM")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "warpterminal" | "warp" | "castcodes" | "cast-codes"
+            );
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
             // Reserve an unpredictable ID range for this invocation alone.
             self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_f800) + 1;
@@ -284,6 +295,9 @@ impl Graphics {
     pub(super) fn cover(&mut self, r: Rect) {
         self.frames.retain(|(area, ..)| !r.intersects(*area));
         self.next.retain(|p| !r.intersects(p.area))
+    }
+    pub(super) fn captures_image_clicks(&self) -> bool {
+        self.captures_image_clicks
     }
     pub(super) fn inline(&self) -> bool {
         self.protocol == Protocol::Iterm

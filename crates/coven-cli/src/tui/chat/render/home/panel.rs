@@ -91,13 +91,28 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let y = r.bottom() - u16::from(!layered) - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
-    app.home.graphics.portrait(
-        buf,
-        pic,
-        app.home.order,
-        app.home.visual(Action::Order),
-        pulse,
-    );
+    if app.home.pointer_tile(Action::Order) {
+        rounded(buf, pic, mix(SURFACE, accent, 18));
+        let who = name(app.home.order);
+        center(
+            buf,
+            pic,
+            if who.width() <= usize::from(pic.width) {
+                who
+            } else {
+                "Pick"
+            },
+            INK,
+        );
+    } else {
+        app.home.graphics.portrait(
+            buf,
+            pic,
+            app.home.order,
+            app.home.visual(Action::Order),
+            pulse,
+        );
+    }
     // Single-row glyphs also own the adjacent rim, never the file preview.
     let hitbox = |tile: Rect| {
         if tile.height == 1 {
@@ -193,13 +208,14 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         } else {
             app.home.visual(a)
         };
-        if (inline || layered)
+        let show_image = (inline || layered) && !app.home.pointer_tile(a);
+        if show_image
             && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, state))
         {
             app.home.hit(hitbox(target), a);
             continue;
         }
-        if (inline || layered) && a == Action::Harness {
+        if show_image && a == Action::Harness {
             let logo = assets::Logo::for_harness(app.home_harness());
             app.home.graphics.harness(buf, target, logo);
             app.home.hit(hitbox(target), a);
@@ -233,6 +249,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
                 match tile.width {
                     7.. => "Model ⌄",
                     5.. => "Model",
+                    4 => "Pick",
                     _ => "⌄",
                 },
                 INK,
@@ -254,6 +271,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     }
     if app.home.menu == Menu::Closed
         && !app.home.drawer
+        && app.home.tool_focus.is_none()
         && !app.key_guide
         && !app.show_help
         && !app.show_session_overlay
@@ -284,7 +302,7 @@ fn face(app: &App, i: usize) -> Option<usize> {
 pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
     let h = &app.home;
     let accent = tone(h.order);
-    let shown = match h.hover {
+    let shown = match h.tool_focus.or(h.hover) {
         Some(Action::Session(i)) => app.sessions.get(i).map(|s| {
             let title = if s.title.is_empty() { &s.id } else { &s.title };
             format!(
@@ -312,6 +330,16 @@ pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
             "Cast confirmation · type accept or reject"
         };
         text(buf, r, action, accent, true);
+        return;
+    }
+    if h.tool_focus.is_some() {
+        let label = shown.unwrap_or_default();
+        let help = if usize::from(r.width) >= label.width() + 33 {
+            "  ← → Move   ↵ Open   Esc Draft"
+        } else {
+            ""
+        };
+        text(buf, r, &format!("{label}{help}"), accent, true);
         return;
     }
     let important = app.home_external() || app.drafting_follow_up();
@@ -403,10 +431,11 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     rail_control(buf, app, toggle, Action::Rail, ground);
     let add = Rect::new(r.right() - 5, 1, 4, head_h);
     let icon = tile(order, "plus", app.home.visual(Action::New), false);
-    if !app
-        .home
-        .graphics
-        .push(icon, Rect::new(add.x + 1, head_h - 1, 2, 1))
+    if app.home.pointer_tile(Action::New)
+        || !app
+            .home
+            .graphics
+            .push(icon, Rect::new(add.x + 1, head_h - 1, 2, 1))
     {
         center(
             buf,
@@ -546,7 +575,9 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
             }
             let portrait = Rect::new(2, y, 4, 2);
-            if let Some(id) = known {
+            if app.home.pointer_tile(a) {
+                center(buf, portrait, "↵", color);
+            } else if let Some(id) = known {
                 let state = if selected && !hot {
                     "focus"
                 } else {
@@ -615,7 +646,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     }
     let icon = tile(order, "settings", app.home.visual(Action::Settings), false);
     let settings = Rect::new(foot.x + (foot.width - 11) / 2, bottom, 2, 1);
-    if app.home.graphics.push(icon, settings) {
+    if !app.home.pointer_tile(Action::Settings) && app.home.graphics.push(icon, settings) {
         text(
             buf,
             Rect::new(settings.x + 3, bottom, 8, 1),
@@ -657,7 +688,7 @@ pub(super) fn count(app: &App) -> usize {
 fn label(app: &App, i: usize) -> (String, bool) {
     let h = &app.home;
     match h.menu {
-        Menu::Tools => (TOOLS[i].0.into(), false),
+        Menu::Tools => (format!("{}  {}", i + 1, TOOLS[i].0), false),
         Menu::Settings => match i {
             0 => (
                 format!("Motion          {}", if h.paused { "Off" } else { "On" }),
@@ -926,7 +957,9 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 } else {
                     app.home.visual(Action::Item(i))
                 };
-                if !app
+                if app.home.pointer_tile(Action::Item(i)) {
+                    center(buf, bounds, "Select", tint);
+                } else if !app
                     .home
                     .graphics
                     .push(tile(i, "avatar", state, false), bounds)
@@ -959,15 +992,24 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             }
         } else {
             let offset = if m == Menu::Harness && i < app.agents.len() {
-                app.home.graphics.harness(
-                    buf,
-                    Rect {
-                        width: 6,
-                        x: cell.x + 1,
-                        ..cell
-                    },
-                    assets::Logo::for_harness(&app.agents[i].harness),
-                );
+                if app.home.pointer_tile(Action::Item(i)) {
+                    center(
+                        buf,
+                        Rect::new(cell.x + 1, cell.y, 6, cell.height),
+                        "↵",
+                        tint,
+                    );
+                } else {
+                    app.home.graphics.harness(
+                        buf,
+                        Rect {
+                            width: 6,
+                            x: cell.x + 1,
+                            ..cell
+                        },
+                        assets::Logo::for_harness(&app.agents[i].harness),
+                    );
+                }
                 8
             } else {
                 2

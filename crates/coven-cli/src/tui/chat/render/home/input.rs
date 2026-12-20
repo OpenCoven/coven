@@ -286,6 +286,12 @@ fn navigate(app: &mut App, step: isize) {
     app.home.hover = None;
 }
 fn modal(app: &mut App, code: K, mods: Mods) {
+    if app.home.menu == Menu::Tools {
+        if let K::Char(c @ '1'..='4') = code {
+            choose(app, (c as u8 - b'1') as usize);
+            return;
+        }
+    }
     if code == K::Esc {
         close(app);
         return;
@@ -320,6 +326,74 @@ fn modal(app: &mut App, code: K, mods: Mods) {
         }
         K::Enter | K::Char(' ') => choose(app, app.home.index),
         _ => {}
+    }
+}
+fn tool_shortcut(code: K, mods: Mods) -> Option<Action> {
+    if code == K::F(5) && mods.is_empty() {
+        return Some(Action::Tools);
+    }
+    if mods != Mods::ALT {
+        return None;
+    }
+    match code {
+        K::Char('f') => Some(Action::Order),
+        K::Char('a') => Some(Action::File),
+        K::Char('h') => Some(Action::Harness),
+        K::Char('d') => Some(Action::Voice),
+        _ => None,
+    }
+}
+
+fn toolbar(app: &mut App, code: K, mods: Mods) -> bool {
+    let current = app.home.tool_focus;
+    let backwards = code == K::BackTab || code == K::Tab && mods.contains(Mods::SHIFT);
+    if current.is_none() {
+        if !matches!(code, K::Tab | K::BackTab)
+            || app.slash_popup_is_open()
+            || app.browser.activity_focused()
+            || app.has_pending_cast_confirmation()
+            || app.work_pending()
+        {
+            return false;
+        }
+        if backwards && app.browser.activity_key(K::BackTab) {
+            return true;
+        }
+    }
+    let h = &mut app.home;
+    h.hover = None;
+    let tools = panel::TOOLS.map(|(_, action)| action);
+    // Voice becomes Send or Stop as the draft changes. Never transfer
+    // keyboard focus to a different action or submit through the toolbar.
+    let n = if h.hits.iter().any(|(_, action)| *action == Action::Voice) {
+        4
+    } else {
+        3
+    };
+    let choices = &tools[..n];
+    match code {
+        K::Tab | K::BackTab | K::Left | K::Right | K::Home | K::End => {
+            let index = choices.iter().position(|&a| Some(a) == current);
+            let next = match code {
+                K::Home => 0,
+                K::End => n - 1,
+                _ if backwards || code == K::Left => index.map_or(n - 1, |i| (i + n - 1) % n),
+                _ => index.map_or(0, |i| (i + 1) % n),
+            };
+            h.tool_focus = Some(choices[next]);
+            true
+        }
+        K::Enter | K::Char(' ') if mods.is_empty() => {
+            h.tool_focus = None;
+            if let Some(a) = current.filter(|a| choices.contains(a)) {
+                act(app, a, false)
+            }
+            true
+        }
+        _ => {
+            h.tool_focus = None;
+            code == K::Esc
+        }
     }
 }
 fn block_submission(app: &mut App) -> bool {
@@ -363,6 +437,7 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
     match event {
         Event::Mouse(m) => {
             let target = app.home.at(m.column, m.row);
+            app.home.tool_focus = None;
             let was_keyboard = std::mem::take(&mut app.home.keyboard);
             match m.kind {
                 Mouse::Up(MouseButton::Left) => app.home.pressed.take().is_some(),
@@ -415,7 +490,12 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                 _ => false,
             }
         }
+        Event::FocusLost => {
+            app.home.hover = None;
+            false
+        }
         Event::Paste(value) => {
+            app.home.tool_focus = None;
             app.home.voice = None;
             if matches!(app.home.menu, Menu::File | Menu::Model) {
                 stage_text(&mut app.home, value)
@@ -427,11 +507,41 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
             app.home.keyboard = true;
             let code = k.code;
             let ctrl = k.modifiers.contains(Mods::CONTROL);
+            let shortcut = tool_shortcut(code, k.modifiers);
             if app.home.voice.take().is_some()
-                && (code == K::Esc || ctrl && code == K::Char('c') || code == K::Enter)
+                && (code == K::Esc
+                    || ctrl && code == K::Char('c')
+                    || code == K::Enter
+                    || shortcut == Some(Action::Voice))
             {
                 app.home.hint("Dictation cancelled");
                 return true;
+            }
+            if !drawer && !app.home.rail_keys && app.rail.history.is_none() {
+                if let Some(action) = shortcut.filter(|_| {
+                    !modal_open
+                        || matches!(
+                            app.home.menu,
+                            Menu::Tools | Menu::Orders | Menu::Harness | Menu::Model | Menu::File
+                        )
+                }) {
+                    let toggle = matches!(
+                        (app.home.menu, action),
+                        (Menu::Tools, Action::Tools)
+                            | (Menu::Orders, Action::Order)
+                            | (Menu::File, Action::File)
+                            | (Menu::Harness | Menu::Model, Action::Harness)
+                    );
+                    app.home.tool_focus = None;
+                    close(app);
+                    if !toggle {
+                        act(app, action, false);
+                    }
+                    return true;
+                }
+                if !modal_open && toolbar(app, code, k.modifiers) {
+                    return true;
+                }
             }
             if modal_open {
                 if ctrl && code == K::Char('c') {
@@ -518,17 +628,12 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
             let a = if k.modifiers.contains(Mods::ALT) {
                 match code {
                     K::Char('m') => Action::Signal,
-                    K::Char('f') => Action::Order,
-                    K::Char('a') => Action::File,
-                    K::Char('d') => Action::Voice,
                     K::Char('p') => Action::Preview,
-                    K::Char('h') => Action::Harness,
                     K::Char('n') => Action::New,
                     _ => return false,
                 }
             } else {
                 match code {
-                    K::F(5) => Action::Tools,
                     K::F(6)
                         if !drawer
                             && (app.home.compact || app.home.collapsed || app.focus_chat) =>
@@ -549,7 +654,6 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                             .hint("Remove the staged file with Esc before browsing");
                         return true;
                     }
-                    K::Tab if !app.slash_popup_is_open() && app.input.is_empty() => Action::Harness,
                     _ => return false,
                 }
             };

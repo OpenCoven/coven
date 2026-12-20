@@ -6,7 +6,7 @@ source_adjacent_reason: "Describes the in-tree interaction model, its opt-in bui
 
 # Native reply inspection
 
-Start `coven tui --native` from your project directory. The status line shows the harness, connection or reply state and, when space permits, the project. Type a message and press Enter. Tab on an empty draft or Alt+H opens the harness picker. F2 opens GitHub. F3 and `/sessions` open the same four views. Use 1 for Sessions, 2 for Connections, 3 for Familiars and 4 for Chats.
+Start `coven tui --native` from your project directory. The status line shows the harness, connection or reply state and, when space permits, the project. Type a message and press Enter. Alt+H opens the harness picker. Tab focuses the composer controls unless it completes a slash suggestion. Cycle with Tab, Shift+Tab, or Left and Right. Enter or Space activates the focused tool. Esc returns to the draft. Shift+Tab from the draft still reaches visible activity. F2 opens GitHub. F3 and `/sessions` open the same four views. Use 1 for Sessions, 2 for Connections, 3 for Familiars and 4 for Chats.
 
 At 128 columns and 32 rows or larger, Review puts those four views in a Workspace sidebar. Click the sidebar icon or press F6 to hide or restore it. Smaller panes keep the numbered tabs. Press period for the view menu, slash to filter the current list, or F8 to focus on a record. F2 returns to chat without discarding the draft.
 
@@ -14,7 +14,7 @@ Open `/connections` to see each configured harness with its provider and account
 
 The chat rail lists conversations in the current working directory. The heading shows the folder name and the path below it shows the end of long paths. Click a conversation to load its history. Right-click for the session menu. F6 toggles the rail or opens a drawer on smaller screens. Use F3 to browse sessions across projects and F8 for settings. Use Shift+F7 to switch between mouse controls and terminal selection. Use Alt+N to start a new conversation when the draft is empty and the chat is idle.
 
-Press F5 to open Chat tools, then use the arrow keys and Enter to select a familiar, attach a project file, select a model and harness, or dictate into an empty draft. Warp and CastCodes use inline PNGs for familiar portraits and composer controls. Click the image or use F5 if a pane intercepts mouse input.
+Press F5 to open Chat tools, then use 1–4 or the arrow keys and Enter to select a familiar, attach a project file, select a model and harness, or dictate into an empty draft. Warp and CastCodes use inline PNGs for familiar portraits and composer controls. On these hosts the hovered image temporarily becomes a clickable label because the host intercepts clicks on images. Repeat Alt+F, Alt+A, Alt+H or F5 to dismiss its picker. Esc or Alt+D cancels dictation.
 
 Alt+F selects a visual profile for future responses. This changes the portrait and accent, without changing the account, permissions or harness. Kitty and iTerm-compatible terminals can display the bundled portraits and CLI logos for Codex, Claude Code, Copilot CLI and Antigravity. Kitty graphics layer the supplied panel artwork behind live terminal text. The composer stretches its middle sections so corners keep their shape as the draft grows. Inline iTerm images sit inside a cell-drawn outline. Text-only panes and multiplexers get character portraits and compact symbols. Use `COVEN_TUI_GRAPHICS=cells` to force text. Alt+M changes the signal pattern. F9 toggles focus. Press F1 for shortcuts or Ctrl+K for the full list.
 

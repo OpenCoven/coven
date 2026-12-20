@@ -90,6 +90,7 @@ pub(in crate::tui::chat) struct State {
     hover: Option<Action>,
     pressed: Option<Action>,
     keyboard: bool,
+    tool_focus: Option<Action>,
     local_sessions: Vec<usize>,
     offset: usize,
     collapsed: bool,
@@ -136,7 +137,10 @@ impl State {
             .map(|(_, a)| *a)
     }
     fn hot(&self, a: Action) -> bool {
-        self.hover == Some(a)
+        self.tool_focus.or(self.hover) == Some(a)
+    }
+    fn pointer_tile(&self, a: Action) -> bool {
+        self.graphics.captures_image_clicks() && !self.keyboard && self.hover == Some(a)
     }
     fn visual(&self, a: Action) -> &'static str {
         if self.pressed == Some(a) {
@@ -159,6 +163,7 @@ impl State {
     }
     fn open(&mut self, m: Menu, i: usize) {
         self.pressed = None;
+        self.tool_focus = None;
         self.menu = m;
         self.index = i;
         self.hover = None;
