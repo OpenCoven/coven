@@ -2310,7 +2310,7 @@ mod tests {
         for screen in 0..3 {
             app.preview_background = (screen == 1).then_some(Background {
                 scene: Scene::Grimoire,
-                motion: crate::tui::chat::ambient::Motion::Aurora,
+                motion: crate::tui::chat::ambient::Motion::Silk,
                 ..Default::default()
             });
             app.browser.open = screen == 2;
@@ -2355,7 +2355,7 @@ mod tests {
                 let text = buffer_to_plain_text(buf);
                 if screen == 1 {
                     assert!(text.contains("Grimoire"));
-                    assert!(text.contains("Aurora"), "{width}x{height}");
+                    assert!(text.contains("Silk"), "{width}x{height}");
                     assert!(text.contains("Esc"));
                 } else if screen == 2 && width >= 32 && height >= 12 {
                     assert!(text.contains("OpenCoven projects"));

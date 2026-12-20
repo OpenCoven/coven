@@ -174,7 +174,7 @@ mod tests {
         let settings = ChatSettings {
             streaming: StreamingMode::Batched,
             background: Scene::Psyche,
-            motion: Motion::Aurora,
+            motion: Motion::Silk,
             hide_art: true,
             palette: Palette::Mono,
         };
@@ -192,7 +192,7 @@ mod tests {
         let settings = ChatSettings {
             streaming: StreamingMode::Batched,
             background: Scene::Psyche,
-            motion: Motion::Aurora,
+            motion: Motion::Silk,
             hide_art: true,
             palette: Palette::Mono,
         };
@@ -234,6 +234,9 @@ mod tests {
         for data in [
             r#"{"streaming":"batched","background":"raven"}"#,
             r#"{"streaming":"batched","background":"raven","motion":"unknown"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"stars"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"ripple"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"aurora"}"#,
         ] {
             let settings: ChatSettings = serde_json::from_str(data).unwrap();
             assert_eq!(settings.streaming, StreamingMode::Batched);
