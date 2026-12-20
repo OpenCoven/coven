@@ -249,21 +249,7 @@ impl Graphics {
         });
     }
     pub(super) fn detect(&mut self) {
-        // Some embedded panes consume pointer events on inline images. Keep
-        // Home controls in the terminal grid unless graphics were requested.
-        let host = std::env::var("TERM_PROGRAM")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let mode = std::env::var("COVEN_TUI_GRAPHICS")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        self.protocol = if matches!(host.as_str(), "warpterminal" | "warp" | "castcodes")
-            && matches!(mode.as_str(), "" | "auto")
-        {
-            Protocol::Cells
-        } else {
-            Protocol::detect()
-        };
+        self.protocol = Protocol::detect();
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
             // Reserve an unpredictable ID range for this invocation alone.
             self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_f800) + 1;
@@ -298,6 +284,9 @@ impl Graphics {
     pub(super) fn cover(&mut self, r: Rect) {
         self.frames.retain(|(area, ..)| !r.intersects(*area));
         self.next.retain(|p| !r.intersects(p.area))
+    }
+    pub(super) fn inline(&self) -> bool {
+        self.protocol == Protocol::Iterm
     }
     pub(super) fn layered(&self) -> bool {
         self.base != 0 && self.protocol == Protocol::Kitty
@@ -366,9 +355,9 @@ impl Graphics {
         )
     }
     pub(super) fn button(&mut self, r: Rect, order: usize, control: Control, state: &str) -> bool {
-        let compact = r.width == 4 && r.height == 3 && self.layered();
+        let compact = r.width == 4 && r.height == 3;
         let id = tile(order, control.role(), state, compact);
-        if self.layered() {
+        if self.layered() || compact {
             self.layer(id, r, 1)
         } else {
             self.push(id, r)

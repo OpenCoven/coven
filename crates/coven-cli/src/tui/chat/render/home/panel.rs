@@ -18,7 +18,8 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let tight = r.width < 50;
     let accent = tone(app.home.order);
     let layered = app.home.graphics.layered();
-    let key = if layered && tight {
+    let inline = app.home.graphics.inline();
+    let key = if (layered || inline) && tight {
         4
     } else if r.width < 30 {
         2
@@ -29,9 +30,17 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     } else {
         6
     };
-    // A three-row logo needs six columns, plus its disclosure arrow.
-    let roomy = !layered && r.height >= 16 && !tight;
-    let extra = if roomy { 2 } else { 0 };
+    // The bundled model control includes its own disclosure arrow.
+    let extra = if !inline && !layered && r.height >= 16 && !tight {
+        2
+    } else {
+        0
+    };
+    let tile_height = if layered || (inline && r.height >= 10) {
+        3
+    } else {
+        1 + extra
+    };
     let avatar = if tight { 4 } else { 6 };
     let text_x = r.x + avatar + 2;
     let start = r.right() - key * 3 - extra - 1;
@@ -49,7 +58,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     };
     // Keep the portraits and buttons inside the outline, even with an
     // attachment or a wrapped draft above them.
-    let content = rows.max(1 + extra);
+    let content = if layered { rows } else { rows.max(tile_height) };
     let height = content + 2 + preview + u16::from(layered && preview > 0 && rows == 1);
     let box_r = Rect::new(r.x, r.bottom() - height, r.width, height);
     let buf = f.buffer_mut();
@@ -79,7 +88,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         app.home.graphics.frame(box_r, BG);
         surface(buf, box_r, mix(bg, accent, 6), SURFACE, edge);
     }
-    let tile_height = if layered { 3 } else { 1 + extra };
     let y = r.bottom() - u16::from(!layered) - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
@@ -185,16 +193,16 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         } else {
             app.home.visual(a)
         };
-        if (roomy || layered)
+        if (inline || layered)
             && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, state))
         {
-            app.home.hit(target, a);
+            app.home.hit(hitbox(target), a);
             continue;
         }
-        if layered && a == Action::Harness {
+        if (inline || layered) && a == Action::Harness {
             let logo = assets::Logo::for_harness(app.home_harness());
             app.home.graphics.harness(buf, target, logo);
-            app.home.hit(target, a);
+            app.home.hit(hitbox(target), a);
             continue;
         }
         let tint = match a {
@@ -218,7 +226,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
             let cell = &mut buf[pos];
             cell.set_bg(if corner { mix(cell.bg, tint, 44) } else { tint });
         }
-        let icon = Rect::new(tile.x, tile.y + tile.height / 2, tile.width, 1);
         match a {
             Action::Harness => center(
                 buf,
@@ -232,8 +239,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
             ),
             Action::Stop => center(buf, tile, "■", BG),
             Action::Send => center(buf, tile, "↑", BG),
-            Action::Voice if app.home.graphics.push(12, icon) => {}
-            Action::File if app.home.graphics.push(11, icon) => {}
             Action::Voice => center(buf, tile, if tile.width >= 3 { "Mic" } else { "♩" }, INK),
             Action::File if tile.width >= 4 && app.home.file.is_none() => {
                 center(buf, tile, "File", INK)
@@ -921,11 +926,10 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 } else {
                     app.home.visual(Action::Item(i))
                 };
-                if !app.home.graphics.layered()
-                    || !app
-                        .home
-                        .graphics
-                        .push(tile(i, "avatar", state, false), bounds)
+                if !app
+                    .home
+                    .graphics
+                    .push(tile(i, "avatar", state, false), bounds)
                 {
                     app.home.graphics.avatar(buf, bounds, i);
                 }
