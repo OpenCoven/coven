@@ -3618,7 +3618,7 @@ fn run_auth_command(args: &[OsString]) -> Result<()> {
     if auth_login_requested(args) && auth_help_requested(args) {
         // The pinned engine accepts raw auth args and would otherwise treat
         // `--help` as a login request, so answer this wrapper-level help here.
-        println!("{}", anthropic_oauth_login_help_message());
+        println!("{}", login_usage());
         return Ok(());
     }
 
@@ -3662,14 +3662,12 @@ COVEN_CODE_ANTHROPIC_OAUTH_CLIENT_ID and run `coven auth login` again."
     )
 }
 
-fn anthropic_oauth_login_help_message() -> String {
-    format!(
-        "Usage: coven auth login [--console] [--label <name>]\n\n\
+fn login_usage() -> &'static str {
+    "Usage: coven auth login [--console] [--label <name>]\n\n\
 Authenticate Coven Code through Anthropic OAuth. This requires a registered Coven Code OAuth \
-client ID in {COVEN_CODE_ANTHROPIC_OAUTH_CLIENT_ID}.\n\n\
+client ID in COVEN_CODE_ANTHROPIC_OAUTH_CLIENT_ID.\n\n\
   --console       Use the Anthropic Console OAuth flow.\n\
   --label <name>  Give the authenticated account profile a name."
-    )
 }
 
 /// Exec `coven-code` in place of the current process. Returns only on failure;
@@ -7676,9 +7674,9 @@ fn kill_session_command(session_id: &str) -> Result<()> {
     }
 
     post_session_kill(&home, session_id)?;
-    println!("killed session {session_id}");
+    println!("killed session");
     println!(
-        "Its event log is kept; archive it with `coven archive {session_id}` once you are done with it."
+        "Its event log is kept; archive it with `coven archive <session-id>` once you are done with it."
     );
     Ok(())
 }
@@ -9777,7 +9775,7 @@ mod tests {
         let intent = parse_spell("fix the failing tests").expect("parse");
         match intent {
             CastIntent::NaturalSpell { prompt } => assert_eq!(prompt, "fix the failing tests"),
-            other => panic!("expected natural spell, got {other:?}"),
+            _ => panic!("expected natural spell"),
         }
     }
 
@@ -9789,7 +9787,7 @@ mod tests {
                 assert_eq!(harness, CastHarness::Claude);
                 assert_eq!(prompt, "polish the README");
             }
-            other => panic!("expected harness spell, got {other:?}"),
+            _ => panic!("expected harness spell"),
         }
     }
 
@@ -11242,7 +11240,7 @@ mod tests {
             OsString::from("login"),
             OsString::from("-h"),
         ]));
-        let help = anthropic_oauth_login_help_message();
+        let help = login_usage();
         assert!(help.contains("Usage: coven auth login"));
         assert!(help.contains(COVEN_CODE_ANTHROPIC_OAUTH_CLIENT_ID));
         assert!(help.contains("--console"));
