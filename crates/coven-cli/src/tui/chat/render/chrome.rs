@@ -29,9 +29,8 @@ fn resolve(rgb: Rgb) -> Color {
 }
 pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let (rail, col) = rail::split(app, area);
-    let top = header(f, app, col);
     app.chat_hits.clear();
-    thread::history(f, app, col, top);
+    recorded_chat(f, app, col);
     if let Some(r) = rail {
         if r.intersects(col) {
             app.chat_hits.clear();
@@ -64,6 +63,11 @@ fn button(
     f.render_widget(line, r);
     app.chat_hits.push((r, action));
     x + w
+}
+
+pub(super) fn recorded_chat(f: &mut Frame, app: &mut App, col: Rect) {
+    let top = header(f, app, col);
+    thread::history(f, app, col, top);
 }
 
 fn header(f: &mut Frame, app: &mut App, r: Rect) -> u16 {

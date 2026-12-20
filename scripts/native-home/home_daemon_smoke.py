@@ -100,11 +100,11 @@ def exercise(binary, env, project, captures, detached_only=False):
         screen.resize(lines=height, columns=width)
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
-    def click(label):
+    def click(label, button=0):
         for y, line in enumerate(screen.display, 1):
             if label in line:
                 x = line.index(label) + len(label) // 2 + 1
-                event = f"\x1b[<0;{x};{y}".encode()
+                event = f"\x1b[<{button};{x};{y}".encode()
                 send(event + b"M" + event + b"m")
                 return
         raise AssertionError(f"Cannot click {label!r}")
@@ -134,6 +134,19 @@ def exercise(binary, env, project, captures, detached_only=False):
                 assert rail_title in screen.display[7]
             snapshot(captures, "07-daemon-session", screen)
             click(rail_title)
+            expect("Read only", SEED, "No captured reply", "Settings", "•", absent=("Review in browser",))
+            snapshot(captures, "16-selected-chat", screen)
+            resize(60, 18)
+            expect(SEED, "Read only", absent=("Settings",))
+            send(b"\x1b[17~")
+            expect("Settings", rail_title, "•")
+            click(rail_title)
+            expect(SEED, "Read only", absent=("Settings",))
+            resize(cols, lines)
+            expect("Settings", SEED, "Read only")
+            send(b"\x1b")
+            expect("Message Jev", absent=("Read only",))
+            click(rail_title, button=2)
             expect("Review in browser", "Attach for input")
             send(b"\x1b")
             expect(rail_title, absent=("Review in browser",))
@@ -158,6 +171,14 @@ def exercise(binary, env, project, captures, detached_only=False):
             click("◫")
             expect(DRAFT, REPLY, rail_title, "Settings")
             snapshot(captures, "08-daemon-reply", screen)
+            current = PROMPT[:12] + "…"
+            expect(current)
+            click(rail_title)
+            expect("Read only", SEED, absent=(DRAFT,))
+            assert any(rail_title in line and "•" in line for line in screen.display)
+            click(current)
+            expect(DRAFT, REPLY, absent=("Read only",))
+            assert any(current in line and "•" in line for line in screen.display)
             send(b"\x1b[20~")  # F9
             expect("Exit focus", DRAFT, PROMPT, REPLY, absent=("Settings",))
             for label in ("You", REPLY, DRAFT):

@@ -81,6 +81,7 @@ pub(in crate::tui::chat) struct State {
     crown: motion::Crown,
     rail_width: u16,
     session_target: Option<String>,
+    visible_sessions: HashMap<usize, String>,
     pub(in crate::tui::chat) order: usize,
     pub(in crate::tui::chat) authors: HashMap<usize, usize>,
     pub(in crate::tui::chat) session_faces: HashMap<String, usize>,
@@ -180,7 +181,6 @@ fn author(app: &App, i: usize) -> Option<usize> {
 fn active(app: &App) -> bool {
     app.home.enabled
         && !app.key_guide
-        && app.rail.history.is_none()
         && app.preview_background.is_none()
         && !app.browser.open
         && !app.workspace.open
@@ -406,6 +406,7 @@ pub(super) fn show_rail(app: &mut App) {
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.home.hits.clear();
+    app.home.visible_sessions.clear();
     if app.home.too_small {
         fill(f.buffer_mut(), area, GROUND);
         center(f.buffer_mut(), area, "Resize to 28 × 9", DIM);
@@ -472,6 +473,58 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         let toggle = Rect::new(inner.x + 1, top, controls::TOGGLE, height);
         panel::rail_control(buf, app, toggle, Action::Rail, BG);
     }
+    let reading = app.rail.history.is_some();
+    let interactive = !app.home.drawer && app.home.menu == Menu::Closed;
+    let (input_area, body) = if reading {
+        let col = Rect::new(x, top + height, w, inner.bottom() - top - height);
+        super::chrome::recorded_chat(f, app, col);
+        if !interactive {
+            app.chat_hits.clear();
+        }
+        (Rect::new(x, col.bottom(), w, 1), col)
+    } else {
+        draw_live(f, app, inner, content, height, accent)
+    };
+    if inset != 0 || app.home.drawer {
+        app.rail.area = rail;
+        if app.home.drawer {
+            app.home.graphics.begin();
+            panel::dim(f.buffer_mut(), area);
+            app.home.hits.clear();
+            app.home.visible_sessions.clear();
+            app.home.hit(area, Action::Close);
+        }
+        panel::rail(f.buffer_mut(), app, rail)
+    }
+    if !reading && app.slash_popup_is_open() && !app.home.drawer && app.home.menu == Menu::Closed {
+        app.home.graphics.begin();
+        super::chrome::palette(f, app, body)
+    }
+    if !reading && app.input_mode == InputMode::AgentSelect && app.home.menu == Menu::Closed {
+        app.home.open(Menu::Harness, app.agent_select_index)
+    }
+    if app.home.menu != Menu::Closed {
+        panel::menu(f.buffer_mut(), app, area, input_area, rail)
+    }
+    if app.key_guide || app.show_help || app.show_session_overlay {
+        app.home.graphics.begin();
+    }
+    if !interactive {
+        app.copy_map.clear();
+    }
+    adapt(f.buffer_mut());
+}
+
+fn draw_live(
+    f: &mut Frame,
+    app: &mut App,
+    inner: Rect,
+    content: Rect,
+    height: u16,
+    accent: Color,
+) -> (Rect, Rect) {
+    let area = f.area();
+    let (x, w, top) = (content.x, content.width, inner.y);
     // Use the bottom frame as the status line on taller panes. This
     // returns a row to the composer without hiding connection or approval state.
     let footer = if area.height >= 24 && (!app.home.graphics.layered() || app.focus_chat) {
@@ -584,33 +637,10 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         fill(f.buffer_mut(), status, BG);
     }
     panel::status(f.buffer_mut(), app, status);
-    if inset != 0 || app.home.drawer {
-        app.rail.area = rail;
-        if app.home.drawer {
-            app.home.graphics.begin();
-            panel::dim(f.buffer_mut(), area);
-            app.home.hits.clear();
-            app.home.hit(area, Action::Close);
-        }
-        panel::rail(f.buffer_mut(), app, rail)
-    }
-    if app.slash_popup_is_open() && !app.home.drawer && app.home.menu == Menu::Closed {
-        app.home.graphics.begin();
-        super::chrome::palette(f, app, body)
-    }
-    if app.input_mode == InputMode::AgentSelect && app.home.menu == Menu::Closed {
-        app.home.open(Menu::Harness, app.agent_select_index)
-    }
-    if app.home.menu != Menu::Closed {
-        panel::menu(f.buffer_mut(), app, area, input_area, rail)
-    }
-    if app.key_guide || app.show_help || app.show_session_overlay {
-        app.home.graphics.begin();
-    }
     if !interactive {
         app.copy_map.clear();
     }
-    adapt(f.buffer_mut());
+    (input_area, body)
 }
 
 #[cfg(test)]

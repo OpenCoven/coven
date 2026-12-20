@@ -155,7 +155,12 @@ impl App {
         }
         self.rail.selected = index;
         self.rail.focused = false;
-        if self.workspace.timeline.session() != Some(s.id.as_str()) || self.messages.is_empty() {
+        if self
+            .active_session_id()
+            .or_else(|| self.workspace.timeline.session())
+            != Some(s.id.as_str())
+            || self.messages.is_empty()
+        {
             if let Some(home) = self.coven_home.clone() {
                 self.browser.blur_activity();
                 self.rail.history = Some(History::start(home, s.clone(), *count));

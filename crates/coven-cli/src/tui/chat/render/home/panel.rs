@@ -278,7 +278,7 @@ pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
                 .as_deref()
                 .unwrap_or_else(|| face(app, i).map_or("Unbound", name));
             format!(
-                "{who} · {} · {} · {}",
+                "{who} · {} · {} · {} · Right-click for options",
                 face(app, i).map_or("No Order", |v| FACES[v].1),
                 s.harness,
                 s.status
@@ -561,7 +561,15 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
             let a = Action::Session(i);
             let known = face(app, i);
             let color = known.map_or(LAV, tone);
-            let selected = app.active_session_id() == Some(s.id.as_str());
+            let selected = app
+                .rail
+                .history
+                .as_ref()
+                .map(|v| v.session.id.as_str())
+                .or_else(|| app.active_session_id())
+                .or_else(|| app.workspace.timeline.session())
+                == Some(s.id.as_str());
+            app.home.visible_sessions.insert(i, s.id.clone());
             let hot = app.home.hot(a);
             let row = Rect::new(2, y, r.width - 4, 2);
             if selected || hot {
@@ -620,7 +628,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 &s.title
             };
             text(buf, Rect::new(7, y, r.width - 10, 1), title, INK, selected);
-            let detail = if hot {
+            let detail = if hot && !selected {
                 let who = s
                     .familiar_id
                     .as_deref()

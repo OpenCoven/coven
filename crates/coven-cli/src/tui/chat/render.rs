@@ -93,7 +93,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         app.workspace.render(f, app.active_session_id.is_some());
         return;
     }
-    if app.home.enabled && app.rail.history.is_none() {
+    if app.home.enabled {
         home::draw(f, app);
         if !app.home.too_small {
             if app.key_guide {

@@ -129,6 +129,7 @@ fn choose(app: &mut App, i: usize, solo: bool) {
             h.close();
             if i == 1 && clean_switch(app) {
                 app.home.drawer = false;
+                app.rail.history = None;
                 app.start_new_conversation()
             }
         }
@@ -161,6 +162,7 @@ fn choose(app: &mut App, i: usize, solo: bool) {
                 && app.sessions[s].archived_at.is_none()
             {
                 app.home.drawer = false;
+                app.rail.history = None;
                 app.attach_session(&id)
             } else {
                 app.home
@@ -205,8 +207,35 @@ fn act(app: &mut App, a: Action, solo: bool) {
             .home
             .hint("Remove the staged file with Esc before browsing"),
         Action::Session(i) => {
-            app.home.session_target = app.sessions.get(i).map(|s| s.id.clone());
-            app.home.open(Menu::Session(i), 0)
+            let Some(id) = app.home.visible_sessions.get(&i).cloned() else {
+                return;
+            };
+            let Some(index) = app
+                .sessions
+                .iter()
+                .position(|s| s.id == id && !s.external && s.archived_at.is_none())
+            else {
+                app.home.hint("Session changed · select it again");
+                return;
+            };
+            if !solo {
+                if let Some(row) = app.rail.rows.iter().position(|(s, _)| s.id == id) {
+                    app.home.drawer = false;
+                    app.home.rail_keys = false;
+                    app.home.hover = None;
+                    if app
+                        .rail
+                        .history
+                        .as_ref()
+                        .is_none_or(|view| view.session.id != id)
+                    {
+                        app.open_rail_row(row);
+                    }
+                    return;
+                }
+            }
+            app.home.session_target = Some(id);
+            app.home.open(Menu::Session(index), 0)
         }
         Action::Fold(i) => {
             let h = &mut app.home;
@@ -367,6 +396,13 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                     app.home.hover = target;
                     true
                 }
+                Mouse::Down(MouseButton::Right) => {
+                    if let Some(a @ Action::Session(_)) = target {
+                        act(app, a, true);
+                        return true;
+                    }
+                    modal_open || drawer
+                }
                 Mouse::Down(MouseButton::Left) => {
                     if app.home.voice.take().is_some() {
                         app.home.hint("Dictation cancelled");
@@ -500,10 +536,13 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                         .hover
                         .filter(|a| app.home.hits.iter().any(|(_, item)| item == a))
                     {
-                        act(app, a, false)
+                        act(app, a, k.modifiers.contains(Mods::SHIFT))
                     }
                 }
                 return true;
+            }
+            if app.rail.history.is_some() && !matches!(code, K::F(6..=8)) {
+                return false;
             }
             let a = if k.modifiers.contains(Mods::ALT) {
                 match code {
