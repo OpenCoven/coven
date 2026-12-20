@@ -954,6 +954,40 @@ fn agy_recipe_declares_stream_effort_and_model_listing() -> anyhow::Result<()> {
 }
 
 #[test]
+fn agy_edit_policy_only_permits_streamed_edits() -> anyhow::Result<()> {
+    let (_temp_dir, specs) = installed_agy_specs()?;
+    let build = |mode| {
+        command_parts_in_specs(
+            &specs,
+            "agy",
+            "not argv",
+            mode,
+            None,
+            None,
+            HarnessLaunchOptions {
+                launch_policy: Some(&LaunchPolicy::AntigravityEditTurn),
+                ..Default::default()
+            },
+        )
+    };
+    let (_, args) = build(HarnessLaunchMode::Stream)?;
+    assert_eq!(
+        args,
+        [
+            "--mode",
+            "accept-edits",
+            r#"--settings={"permissions":{"deny":["command(*)"]}}"#,
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json"
+        ]
+    );
+    assert!(build(HarnessLaunchMode::NonInteractive).is_err());
+    Ok(())
+}
+
+#[test]
 fn agy_chat_applies_the_enforced_read_only_recipe_to_streams() -> anyhow::Result<()> {
     let (_temp_dir, specs) = installed_agy_specs()?;
     let policy = LaunchPolicy::EnforcedPermission(Permission::ReadOnly);

@@ -10,6 +10,15 @@ use crate::automations::ed25519_trust::{
 };
 
 pub(super) fn verify(conn: &Connection, key: &str, packet: &Value) -> Result<()> {
+    verified_report(conn, key, packet).map(drop)
+}
+
+/// Literal checks have no report. Both paths authenticate the original registration.
+pub(super) fn verified_report(
+    conn: &Connection,
+    key: &str,
+    packet: &Value,
+) -> Result<Option<Value>> {
     authenticate(conn, key, packet).map_err(|_| {
         refused(
             ErrorCode::AuthorityRequired,
@@ -18,13 +27,13 @@ pub(super) fn verify(conn: &Connection, key: &str, packet: &Value) -> Result<()>
     })
 }
 
-fn authenticate(conn: &Connection, key: &str, packet: &Value) -> Result<()> {
+fn authenticate(conn: &Connection, key: &str, packet: &Value) -> Result<Option<Value>> {
     let invocation = &packet["invocation"];
     let request = &packet["request"];
     // The run pins the original definition independently of both the packet
     // and attempt. An incomplete restore cannot opt out by downgrading all
     // packet tags and the attempt descriptor together.
-    let (raw, definition): (String, String) = conn.query_row(
+    let (raw, stored): (String, String) = conn.query_row(
         "SELECT a.authority_extension_json,r.definition_json
          FROM automation_attempts a JOIN automation_runs r ON r.id=a.run_id
          WHERE a.adoption_key=?1",
@@ -34,19 +43,28 @@ fn authenticate(conn: &Connection, key: &str, packet: &Value) -> Result<()> {
     let extension: AutomationAuthorityExtension = serde_json::from_str(&raw)?;
     extension.validate_structure(AuthorityValidationPhase::PreDispatch)?;
     let original = &extension.execution_binding;
-    let definition: RoutineDefinition = serde_json::from_str(&definition)?;
+    let definition: RoutineDefinition = serde_json::from_str(&stored)?;
     if profile_request(&definition, OUTCOME_PAIR_PROFILE).is_err()
         && original.runtime.descriptor_version.as_str() != OUTCOME_PAIR_VERSION
         && invocation["profile"] != OUTCOME_PAIR_PROFILE
         && request["profile"] != OUTCOME_PAIR_PROFILE
     {
-        return Ok(());
+        return Ok(None);
     }
-    let accepted = profile_request(&definition, OUTCOME_PAIR_PROFILE)?;
+    // A restore cannot turn a projected check into a literal one by removing
+    // the opt-in from a run whose observation happened to match the target.
     ensure!(
-        serde_json::to_value(accepted)? == *request,
-        "checker request differs from its run"
+        packet["executionBinding"]["base"]["definitionDigest"]["value"]
+            == super::super::contract::migration::definition_digest(&stored)?,
+        "checker definition differs from its original binding"
     );
+    let accepted = profile_request(&definition, OUTCOME_PAIR_PROFILE)?;
+    if !report::enabled(&definition) {
+        ensure!(
+            serde_json::to_value(accepted)? == *request,
+            "checker request differs from its run"
+        );
+    }
     let binding = &packet["executionBinding"];
     let base = &binding["base"];
     let typed: PsycheRequest = serde_json::from_value(request.clone())?;
@@ -145,5 +163,9 @@ fn authenticate(conn: &Connection, key: &str, packet: &Value) -> Result<()> {
         &original.producer,
         &original.decision_timestamp,
     )?;
-    Ok(())
+    if report::enabled(&definition) {
+        let evidence = report::authenticate(conn, packet, &definition, &typed, original, &keys)?;
+        return Ok(Some(evidence));
+    }
+    Ok(None)
 }

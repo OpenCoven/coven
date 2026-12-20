@@ -1120,6 +1120,8 @@ jobs:
       - name: Build coven
         run: cargo build -p coven-cli --locked
       - name: Install the pinned engine
+        env:
+          COVEN_ENGINE_INSTALL_TIMINGS: '1'
         run: cargo run -p coven-cli --locked -- engine install
       - name: Run contract tests against the pinned engine
         run: |

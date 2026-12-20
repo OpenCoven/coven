@@ -222,6 +222,13 @@ pub struct RoutineAuthority {
     /// A restriction only. Terms and counters never come from the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psyche_finite_outcome: Option<String>,
+    /// A separate, versioned input policy. Absence means exact literal equality.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::contract::types::deserialize_non_null_option"
+    )]
+    pub psyche_input_projection: Option<super::contract::psyche::InputProjection>,
     /// The familiar restriction the owner declares for each role of a Psyche
     /// role-catalog request, keyed by role. Coven signs exactly these, and signs none
     /// for a role the owner leaves out. Only a role-catalog request may carry them.

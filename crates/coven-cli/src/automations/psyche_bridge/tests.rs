@@ -1900,6 +1900,8 @@ mod pair_outcomes {
     use super::*;
     use crate::automations::contract::canonical_json::sha256_hex;
 
+    mod reports;
+
     const ORIGINAL: &str = "coven.psyche.two-lane-digest.v1";
     const OUTCOME: &str = "coven.psyche.two-lane-digest.v2";
     const EXECUTION: &str = "psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8";
@@ -2999,6 +3001,181 @@ mod pair_outcomes {
     }
 
     #[test]
+    fn finite_subject_requires_owner_local_exact_request_and_installed_host() {
+        let reference = format!("registration:v1:{}", "d".repeat(64));
+        let (home, _project, _) = finite_definition("first-run", Some(&reference));
+        let action = "coven.automations.psyche.finite.subject.v1";
+        assert!(ACTIONS.contains(&action));
+        let body = json!({
+            "action": action, "automationId": "digest", "expectedRevision": 1,
+            "expectedReference": reference
+        });
+        let before = home.conn.total_changes();
+        assert!(execute(&body, &home.conn, CommandAuthority::Unauthenticated).is_err());
+        // No installed producer in this home. The bridge must not guess the workers.
+        assert!(execute(&body, &home.conn, CommandAuthority::OwnerLocal).is_err());
+        for (key, bad) in [
+            ("expectedRevision", json!(1.5)),
+            ("expectedReference", Value::Null),
+            ("subject", json!({})),
+            ("checker", json!(sha("substituted"))),
+            ("confirmRegistration", json!(true)),
+        ] {
+            let mut changed = body.clone();
+            changed[key] = bad;
+            assert!(execute(&changed, &home.conn, CommandAuthority::OwnerLocal).is_err());
+        }
+        assert_eq!(before, home.conn.total_changes());
+    }
+
+    fn subject_capabilities() -> Value {
+        json!({
+            "profile":OUTCOME, "workerAdmission":WORKER_ADMISSION,
+            "workerEnrollment":enrollment()
+        })
+    }
+
+    #[test]
+    fn finite_subject_returns_only_observed_pins_without_writing_or_issuing() {
+        let reference = format!("registration:v1:{}", "c".repeat(64));
+        let (home, _project, terms) = finite_definition("corrected", Some(&reference));
+        let before = home.conn.total_changes();
+        home.conn.pragma_update(None, "query_only", true).unwrap();
+        let read = || {
+            finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+                assert!(home.conn.is_autocommit());
+                Ok(subject_capabilities())
+            })
+            .unwrap()
+        };
+        let report = read();
+        assert_eq!(read(), report);
+        let subject = &report["subject"];
+        let d = &subject["dispatch"];
+        assert_eq!(d["automation"], "digest");
+        assert_eq!(d["revision"], 1);
+        assert_eq!(d["definition"], format!("sha256:{}", terms.definition));
+        assert_eq!(d["principal"], terms.principal);
+        assert_eq!(d["identity"], terms.familiar_revision);
+        assert_eq!(d["declaration"], format!("sha256:{}", terms.declaration));
+        let identity = json!({
+            "principalId":terms.principal, "authorizationProofRef":d["proof"],
+            "authenticationState":"authenticated"
+        });
+        assert_eq!(
+            report,
+            json!({
+                "profile": "psyche.finite-subject.v1", "status":"observed",
+                "reference":reference, "subject":subject,
+                "familiar":digest(&json!(["psyche.finite-subject.v1",subject])).unwrap(),
+                "principal":digest(&json!(["psyche.automation.v1",identity])).unwrap(),
+                "checker":terms.checker
+            })
+        );
+        assert!(serde_json::to_vec(&report).unwrap().len() <= 8192);
+        assert_eq!(home.conn.total_changes(), before);
+    }
+
+    #[test]
+    fn finite_subject_refuses_stale_or_unregistered_definitions_before_host() {
+        let reference = format!("registration:v1:{}", "e".repeat(64));
+        let (home, _project, terms) = finite_definition("corrected", Some(&reference));
+        let before = home.conn.total_changes();
+        let refuse = |id, revision, pin: &str| {
+            assert!(finite::subject::observe(&home.conn, id, revision, pin, || {
+                panic!("must not negotiate")
+            })
+            .is_err());
+        };
+        refuse("other", 1, &reference);
+        refuse("digest", 0, &reference);
+        refuse("digest", 2, &reference);
+        refuse("digest", u64::MAX, &reference);
+        refuse("digest", 1, &terms.pin);
+        refuse("digest", 1, &format!("registration:v1:{}", "f".repeat(64)));
+        assert_eq!(before, home.conn.total_changes());
+        let (legacy, _project, _) = finite_setup("corrected");
+        assert!(
+            finite::subject::observe(&legacy.conn, "digest", 1, &reference, || {
+                panic!("direct pins have no registration")
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn finite_subject_checks_the_current_pair_before_new_consent() {
+        let mut caps = subject_capabilities();
+        let checker = digest(&caps["workerEnrollment"]).unwrap();
+        let report = json!({"terms":{"checker":checker}});
+        finite::subject::check_readback(&report, &caps).unwrap();
+        assert!(finite::subject::check_readback(&Value::Null, &caps).is_err());
+        caps["workerEnrollment"]["verifier"]["id"] = json!("replacement:verifier");
+        Workers::parse(&caps["workerEnrollment"]).unwrap();
+        assert!(finite::subject::check_readback(&report, &caps).is_err());
+        let mut next = report;
+        next["terms"]["checker"] = json!(digest(&caps["workerEnrollment"]).unwrap());
+        finite::subject::check_readback(&next, &caps).unwrap();
+        caps["workerAdmission"] = Value::Null;
+        assert!(finite::subject::check_readback(&next, &caps).is_err());
+    }
+
+    #[test]
+    fn finite_subject_refuses_changed_familiar_and_invalid_enrollment() {
+        let reference = format!("registration:v1:{}", "e".repeat(64));
+        let (home, _project, _) = finite_definition("corrected", Some(&reference));
+        let before = home.conn.total_changes();
+        for (key, value) in [
+            ("workerAdmission", Value::Null),
+            ("workerAdmission", json!("other")),
+            ("profile", json!(ORIGINAL)),
+            ("workerEnrollment", Value::Null),
+            ("workerEnrollment", json!({})),
+        ] {
+            let mut caps = subject_capabilities();
+            caps[key] = value;
+            assert!(
+                finite::subject::observe(&home.conn, "digest", 1, &reference, || Ok(caps)).is_err()
+            );
+        }
+        let changed = finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+            home.write("sage", "IDENTITY.md", "different declaration");
+            Ok(subject_capabilities())
+        });
+        assert!(changed.is_err());
+        assert!(
+            finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+                panic!("changed files must fail before negotiation")
+            })
+            .is_err()
+        );
+        assert_eq!(before, home.conn.total_changes());
+    }
+
+    #[test]
+    fn finite_subject_refuses_owner_pause_while_negotiating() {
+        let reference = format!("registration:v1:{}", "d".repeat(64));
+        let (home, _project, _) = finite_definition("corrected", Some(&reference));
+        let observed = finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+            let (_, response) = route_action_with_authority(
+                json!({"action":"coven.automations.definition.pause.v1","id":"digest",
+                    "expectedRevision":1,"adoptionKey":"pause:draft:1"}),
+                &home.conn,
+                &NoopSessionRuntime,
+                CommandAuthority::OwnerLocal,
+            );
+            assert!(response.accepted);
+            Ok(subject_capabilities())
+        });
+        assert!(observed.is_err());
+        assert!(
+            crate::automations::owner_grants::current_and_active(&home.conn, "digest", 1)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn finite_registration_rejects_malformed_references_and_other_profiles() {
         let project = tempfile::tempdir().unwrap();
         let mut def = digest_definition(project.path(), "ACTIVE");
@@ -3022,6 +3199,8 @@ mod pair_outcomes {
             assert!(!valid(&def));
         }
     }
+
+    mod inspection;
 
     fn accepted_registration() -> (Home, tempfile::TempDir, finite::Terms, Value) {
         let reference = format!("registration:v1:{}", "b".repeat(64));

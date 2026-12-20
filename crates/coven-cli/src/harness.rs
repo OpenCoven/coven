@@ -80,6 +80,8 @@ pub enum LaunchPolicy {
     /// `COVEN_CLAUDE_BYPASS_PERMISSIONS` opt-in from adding a second,
     /// contradictory `--permission-mode`.
     EnforcedPermission(Permission),
+    /// Fresh Antigravity stream. The daemon closes stdin after the approved prompt.
+    AntigravityEditTurn,
 }
 
 impl LaunchPolicy {
@@ -2473,6 +2475,18 @@ pub fn command_parts_with_specs(
         !scoped_write || (spec.id == "claude" && spec.source == "bundled"),
         "writeScope requires the bundled Claude adapter"
     );
+    if matches!(
+        options.launch_policy,
+        Some(LaunchPolicy::AntigravityEditTurn)
+    ) {
+        anyhow::ensure!(
+            spec.id == "agy"
+                && spec.stream_protocol == StreamProtocol::AgyStreamJson
+                && hint.is_none()
+                && familiar.is_none(),
+            "An edit turn requires a fresh Antigravity stream"
+        );
+    }
     let enforced_permission = match options.launch_policy {
         Some(LaunchPolicy::EnforcedPermission(permission)) => Some(*permission),
         _ => None,
@@ -2711,6 +2725,20 @@ pub fn launch_policy_args(
     let Some(policy) = options.launch_policy else {
         return Ok(Vec::new());
     };
+    if let LaunchPolicy::AntigravityEditTurn = policy {
+        anyhow::ensure!(
+            harness_id == "agy"
+                && mode == HarnessLaunchMode::Stream
+                && options.permission.is_none()
+                && options.add_dirs.is_empty(),
+            "Antigravity edits require an isolated stream policy"
+        );
+        return Ok(vec![
+            "--mode".into(),
+            "accept-edits".into(),
+            r#"--settings={"permissions":{"deny":["command(*)"]}}"#.into(),
+        ]);
+    }
     if let LaunchPolicy::EnforcedPermission(_) = policy {
         // Its arguments are the harness's own sandbox arguments, built with
         // the adapter spec in `command_parts_with_specs`.

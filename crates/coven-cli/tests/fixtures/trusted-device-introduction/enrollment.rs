@@ -420,7 +420,7 @@ fn expiry_cancellation_and_policy_replacement_fail_closed() {
         revision: 2,
         previous_digest: Some(head.digest),
         policy: tighter,
-        nonce: [5; 32],
+        nonce: rand::random::<[u8; 32]>(),
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
