@@ -96,8 +96,6 @@ pub const AUTOMATION_TIMEZONE_MIGRATIONS_SCHEMA_SQL: &str = "
 
 pub struct RoutineRecord {
     pub id: String,
-    // Projected with the row; only the adoption tests read it today.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub name: String,
     pub status: String,
     pub definition_json: String,

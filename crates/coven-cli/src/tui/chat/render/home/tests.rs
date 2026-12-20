@@ -1,0 +1,349 @@
+use super::*;
+use crate::tui::chat::app::{
+    tests::{test_session, RecordingChatClient},
+    AgentInfo,
+};
+use crossterm::event::{
+    Event, KeyCode as K, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::{backend::TestBackend, Terminal};
+
+fn setup() -> (App, RecordingChatClient) {
+    let client = RecordingChatClient::default();
+    let agents = ["claude", "codex"]
+        .into_iter()
+        .map(|id| AgentInfo {
+            id: id.into(),
+            harness: id.into(),
+            label: id.into(),
+            available: true,
+            supports_chat_resume: true,
+        })
+        .collect();
+    let mut app = App::new_with_state(agents, Some(0), Box::new(client.clone()), None);
+    app.home.enable();
+    refresh(&mut app);
+    (app, client)
+}
+fn render(app: &mut App, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| super::super::render_ui(f, app)).unwrap();
+    super::super::buffer_to_plain_text(t.backend().buffer())
+}
+fn press(app: &mut App, k: K) -> bool {
+    route(app, &mut Event::Key(k.into()))
+}
+fn alt(app: &mut App, c: char) -> bool {
+    route(app, &mut Event::Key(KeyEvent::new(K::Char(c), Mods::ALT)))
+}
+fn click(app: &mut App, a: Action) -> bool {
+    let &(r, _) = app
+        .home
+        .hits
+        .iter()
+        .rev()
+        .find(|(_, x)| *x == a)
+        .expect("visible action");
+    route(
+        app,
+        &mut Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + r.width / 2,
+            row: r.y + r.height / 2,
+            modifiers: Mods::NONE,
+        }),
+    )
+}
+#[test]
+fn focus_tracks_both_terminal_edges_and_restores_the_docked_draft() {
+    let (mut app, _) = setup();
+    app.insert_str("draft");
+    app.is_responding = true;
+    app.partial_reply = "open response ".repeat(35);
+    app.focus_chat = true;
+    for (w, h) in [(132, 42), (256, 80), (32, 9), (80, 24), (200, 60), (96, 24)] {
+        let grid = render(&mut app, w, h);
+        assert!(app.rail.area.is_empty());
+        assert!(grid.contains("draft"));
+        assert!(app.home.at(0, 1) == Some(Action::Focus));
+        let edges = grid
+            .lines()
+            .filter(|l| l.starts_with('╭') && l.ends_with('╮') && l.width() == usize::from(w))
+            .count();
+        assert!(edges >= if h >= 24 { 2 } else { 1 }, "{w}x{h}: {grid}");
+    }
+    assert!(click(&mut app, Action::Focus));
+    assert!(render(&mut app, 132, 42).contains("draft"));
+    assert!(!app.rail.area.is_empty());
+}
+
+#[test]
+fn renderer_handles_short_and_narrow_terminals_and_unicode() {
+    let (mut app, _) = setup();
+    for (w, h) in [
+        (9, 4),
+        (27, 8),
+        (28, 9),
+        (31, 11),
+        (32, 9),
+        (40, 12),
+        (60, 18),
+        (80, 24),
+        (100, 30),
+        (120, 40),
+        (132, 42),
+        (160, 48),
+        (200, 60),
+        (256, 80),
+        (256, 9),
+        (32, 80),
+        (32, 12),
+        (33, 13),
+        (48, 17),
+        (52, 22),
+        (95, 30),
+        (96, 24),
+        (115, 40),
+        (260, 81),
+    ] {
+        app.home.close();
+        app.input.clear();
+        app.cursor_pos = 0;
+        render(&mut app, w, h);
+        if w < 28 || h < 9 {
+            assert!(press(&mut app, K::Enter));
+            continue;
+        }
+        app.insert_str("hello こんにちは ☕\nwith another line\n🔎");
+        for m in [
+            Menu::Orders,
+            Menu::Harness,
+            Menu::Settings,
+            Menu::Projects,
+            Menu::New,
+            Menu::File,
+            Menu::Preview,
+            Menu::Closed,
+        ] {
+            app.home.open(m, 0);
+            render(&mut app, w, h);
+            assert!(app
+                .home
+                .hits
+                .iter()
+                .all(|(r, _)| r.right() <= w && r.bottom() <= h));
+        }
+    }
+}
+#[test]
+fn selecting_a_profile_and_harness_preserves_draft_without_launching() {
+    let (mut app, client) = setup();
+    let calls = client.calls.borrow().len();
+    app.insert_str("a draft");
+    assert!(alt(&mut app, 'f'));
+    press(&mut app, K::Right);
+    press(&mut app, K::Enter);
+    assert_eq!(app.home.order, 1);
+    assert_eq!(app.active_agent_harness(), "claude");
+    assert!(alt(&mut app, 'h'));
+    press(&mut app, K::Down);
+    press(&mut app, K::Enter);
+    assert_eq!(app.active_agent_harness(), "codex");
+    assert_eq!(app.input, "a draft");
+    assert_eq!(client.calls.borrow().len(), calls);
+    assert!(app.active_session_id().is_none());
+    assert!(app.home.authors.is_empty());
+}
+#[test]
+fn rail_click_regions_do_not_leak_to_composer() {
+    let (mut app, _) = setup();
+    render(&mut app, 75, 26);
+    assert!(click(&mut app, Action::Rail));
+    let screen = render(&mut app, 75, 26);
+    assert!(screen.contains("Settings"));
+    assert!(app.home.drawer);
+    assert!(!app.home.hits.iter().any(|(_, a)| *a == Action::Voice));
+    assert!(click(&mut app, Action::Settings));
+    render(&mut app, 75, 26);
+    let paused = app.home.paused;
+    assert!(click(&mut app, Action::Item(0)));
+    assert_ne!(paused, app.home.paused);
+    assert!(press(&mut app, K::Esc));
+    assert!(press(&mut app, K::Esc));
+    assert!(!app.home.drawer);
+    assert!(app.home.menu == Menu::Closed);
+}
+#[test]
+fn project_filters_do_not_rebind_drafts_or_allow_empty_selection() {
+    let (mut app, client) = setup();
+    client
+        .sessions
+        .borrow_mut()
+        .push(test_session("foo", "codex", "Edge cases", "running"));
+    app.refresh_sessions();
+    let calls = client.calls.borrow().len();
+    let before = app.project_root.clone();
+    app.insert_str("Keep me");
+    assert!(!render(&mut app, 134, 35).contains("Edge cases"));
+    assert!(click(&mut app, Action::Projects));
+    press(&mut app, K::End);
+    press(&mut app, K::Char('o'));
+    assert_eq!(app.home.hidden.len(), 1);
+    press(&mut app, K::Enter);
+    assert_eq!(app.home.hidden.len(), 1);
+    press(&mut app, K::Esc);
+    render(&mut app, 134, 35);
+    assert!(click(&mut app, Action::Session(0)));
+    press(&mut app, K::Down);
+    press(&mut app, K::Enter);
+    assert_eq!(app.input, "Keep me");
+    assert_eq!(app.project_root, before);
+    assert!(app.active_session_id().is_none());
+    assert_eq!(client.calls.borrow().len(), calls);
+}
+#[test]
+fn motion_stops_offscreen_and_normal_routes_are_untouched() {
+    let (mut app, _) = setup();
+    app.home.paused = true;
+    assert!(delay(&app).is_none());
+    assert!(!advance(&mut app));
+    app.home.paused = false;
+    assert!(delay(&app).is_some());
+    assert!(alt(&mut app, 'm'));
+    assert_eq!(app.home.motif, 1);
+    assert!(!press(&mut app, K::F(3)));
+    app.browser.open = true;
+    assert!(delay(&app).is_none());
+    assert!(!alt(&mut app, 'm'));
+    app.browser.open = false;
+    app.home.enabled = false;
+    assert!(!press(&mut app, K::F(6)));
+    assert!(delay(&app).is_none());
+}
+fn complete_check(app: &mut App) {
+    // A hang guard only. Wait for completion, never for an assumed duration.
+    let start = Instant::now();
+    while app.home.attachment_job.is_some() {
+        advance(app);
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "file check hung for {:?}",
+            start.elapsed()
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn changing_a_pending_attachment_draft_cancels_delivery_even_if_restored() {
+    let (mut app, client) = setup();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note.md"), "data").unwrap();
+    app.project_root = Some(root.path().into());
+    app.home.file = Some(attachment::stage(Some(root.path()), "note.md").unwrap());
+    app.insert_str("Read");
+    let calls = client.calls.borrow().len();
+    assert!(press(&mut app, K::Enter));
+    assert!(press(&mut app, K::Enter));
+    press(&mut app, K::Char('s'));
+    app.insert_str("s");
+    app.delete_char_before_cursor();
+    complete_check(&mut app);
+    assert_eq!(app.input, "Read");
+    assert!(app.home.file.is_some());
+    assert_eq!(client.calls.borrow().len(), calls);
+}
+
+#[test]
+fn modified_attachment_stays_local_and_draft_survives() {
+    let (mut app, client) = setup();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("note.md");
+    std::fs::write(&file, "a").unwrap();
+    app.project_root = Some(root.path().into());
+    app.insert_str("Read");
+    alt(&mut app, 'a');
+    assert!(route(&mut app, &mut Event::Paste("note.md".into())));
+    press(&mut app, K::Enter);
+    complete_check(&mut app);
+    assert!(app.home.file.is_some());
+    let calls = client.calls.borrow().len();
+    std::fs::write(&file, "b").unwrap();
+    assert!(press(&mut app, K::Enter));
+    complete_check(&mut app);
+    assert_eq!(app.input, "Read");
+    assert_eq!(client.calls.borrow().len(), calls);
+    assert!(app.home.file.is_some());
+    press(&mut app, K::Esc);
+    assert!(app.home.file.is_none());
+}
+
+#[test]
+fn editing_and_wrapping_preserve_grapheme_clusters() {
+    let (mut app, _) = setup();
+    app.insert_str("a👩‍💻e\u{301}界");
+    app.move_cursor_left();
+    app.delete_char_before_cursor();
+    assert_eq!(app.input, "a👩‍💻界");
+    app.move_cursor_left();
+    assert_eq!(app.cursor_pos, 1);
+    app.delete_char_at_cursor();
+    assert_eq!(app.input, "a界");
+    let text = "猫👩‍💻e\u{301}";
+    let entry = super::super::Composer::new(text, text.len(), 4);
+    assert_eq!(entry.rows, ["猫👩‍💻", "e\u{301}"]);
+    assert_eq!(entry.caret, (1, 1));
+}
+
+#[test]
+fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
+    let (mut app, _) = setup();
+    for (w, h) in [(137, 69), (120, 40), (100, 30), (96, 24)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| super::super::render_ui(f, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let at = |x, y| buf[(x, y)].symbol();
+        assert_eq!(
+            [at(1, 1), at(5, 1), at(1, 3), at(5, 3)],
+            ["╭", "╮", "╰", "╯"]
+        );
+        let right = app.home.rail_width - 2;
+        assert_eq!(
+            [at(1, 4), at(right, 4), at(1, 6), at(right, 6)],
+            ["╭", "╮", "╰", "╯"]
+        );
+        assert_eq!(at(2, 5), "⌄");
+        assert!(app.home.at(2, 5) == Some(Action::Fold(0)));
+        let avatar = app
+            .home
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::Order)
+            .unwrap()
+            .0;
+        assert_eq!(avatar.bottom(), h - 2);
+        assert_eq!(at(w - 1, h - 1), "╯");
+        for x in avatar.left()..avatar.right() {
+            assert_eq!(at(x, avatar.top() - 1), "─");
+            assert_eq!(at(x, avatar.bottom()), "─");
+        }
+    }
+}
+
+#[test]
+fn rail_gradient_precedes_terminal_palette_conversion() {
+    let (mut app, _) = setup();
+    // Test the renderer directly. A non-TTY test runner strips all RGB
+    // values from the final frame, independently of how they were blended.
+    for (w, h) in [(32, 24), (35, 40), (36, 80)] {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        panel::rail(&mut buf, &mut app, area);
+        assert_eq!(buf[(0, h - 2)].bg, buf[(1, h - 2)].bg);
+        assert_ne!(buf[(0, h - 2)].bg, buf[(0, h - 1)].bg);
+        assert_ne!(buf[(1, 1)].bg, buf[(2, 2)].bg);
+        assert_ne!(buf[(8, 2)].bg, buf[(25, 2)].bg);
+    }
+}
