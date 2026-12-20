@@ -2280,6 +2280,8 @@ enum MaintenanceCommand {
         branch: String,
         #[arg(long = "head", required = true)]
         heads: Vec<String>,
+        #[command(flatten)]
+        absence: maintenance_evidence::Absence,
         #[arg(long, required = true)]
         json: bool,
     },
@@ -3112,9 +3114,12 @@ fn run_maintenance_command(command: MaintenanceCommand) -> Result<()> {
             worktree,
             branch,
             heads,
+            absence,
             json: _,
-        } => maintenance_evidence::Scope::verify(&cwd, repository, worktree, branch, heads)?
-            .print_report(),
+        } => {
+            maintenance_evidence::Scope::verify(&cwd, repository, worktree, branch, heads, absence)?
+                .print_report()
+        }
         MaintenanceCommand::Status { json } => {
             let status = gate.status()?;
             render_maintenance_status(&status, json)

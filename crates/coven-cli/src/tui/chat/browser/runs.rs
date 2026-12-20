@@ -56,7 +56,14 @@ impl Run {
     pub fn needs_attention(&self) -> bool {
         self.outcome != Outcome::Success || self.tests.as_ref().is_some_and(|(ok, _)| !*ok)
     }
-    fn label(&self) -> &'static str {
+    pub(super) fn command(&self) -> &str {
+        &self.command
+    }
+    pub(super) fn failed(&self) -> bool {
+        matches!(self.outcome, Outcome::Denied | Outcome::Failed)
+            || self.tests.as_ref().is_some_and(|(ok, _)| !*ok)
+    }
+    pub(super) fn label(&self) -> &'static str {
         match (self.outcome, self.tests.as_ref()) {
             (Outcome::Denied, _) => "Permission denied",
             (_, Some((false, _))) => "Tests failed",
@@ -286,7 +293,7 @@ pub(super) struct Journal {
     pending: String,
     start: Option<Anchor>,
     last: Option<String>,
-    next: usize,
+    within_event: usize,
 }
 
 impl Journal {
@@ -303,8 +310,18 @@ impl Journal {
             self.waiting.retain(|(_, key)| *key != old.key);
             self.partial = true;
         }
-        self.next += 1;
-        let key = format!("run-{}-{}", start.seq, self.next);
+        // Live chat can join mid-session. Give each command the same key
+        // when replaying the entire session, including batched tool calls.
+        if self
+            .entries
+            .back()
+            .is_some_and(|r| r.start.seq == start.seq)
+        {
+            self.within_event += 1;
+        } else {
+            self.within_event = 1;
+        }
+        let key = format!("run-{}-{}", start.seq, self.within_event);
         self.entries.push_back(Run {
             start,
             key: key.clone(),
@@ -558,6 +575,20 @@ mod tests {
 
     fn event(n: i64) -> EventRecord {
         output_event(n, "demo", "")
+    }
+
+    #[test]
+    fn command_keys_survive_late_attachment_and_distinguish_batched_calls() {
+        let mut replay = Journal::default();
+        let mut live = Journal::default();
+        replay.add((&event(1)).into(), "earlier");
+        for journal in [&mut replay, &mut live] {
+            journal.add((&event(2)).into(), "first");
+            journal.add((&event(2)).into(), "second");
+        }
+        assert_ne!(live.entries[0].id(), live.entries[1].id());
+        assert_eq!(replay.entries[1].id(), live.entries[0].id());
+        assert_eq!(replay.entries[2].id(), live.entries[1].id());
     }
 
     #[test]

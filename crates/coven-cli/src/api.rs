@@ -2685,6 +2685,14 @@ pub(crate) mod tests {
     #[test]
     fn agy_chat_policy_is_exact_and_stream_only() {
         use crate::harness::{HarnessLaunchMode as Mode, LaunchPolicy, Permission};
+        let mut edit = json!({"launchPolicy":{"approval":"one-turn","sandbox":"accept-edits"}});
+        assert_eq!(
+            launch_policy_from_payload(&edit, "agy", Mode::Stream).unwrap(),
+            Some(LaunchPolicy::AntigravityEditTurn)
+        );
+        assert!(launch_policy_from_payload(&edit, "agy", Mode::NonInteractive).is_err());
+        edit["launchPolicy"]["addDirs"] = json!([]);
+        assert!(launch_policy_from_payload(&edit, "agy", Mode::Stream).is_err());
         let request = json!({"launchPolicy":{"approval":"never","sandbox":"read-only"}});
         assert_eq!(
             launch_policy_from_payload(&request, "agy", Mode::Stream).unwrap(),

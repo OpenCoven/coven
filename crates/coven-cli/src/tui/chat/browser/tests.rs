@@ -40,31 +40,30 @@ fn sample_history_filters_and_undo_keep_evidence_separate() {
     assert_eq!(b.ids().len(), 8);
 }
 #[test]
-fn cancelled_and_failed_generations_leave_the_last_page_intact() {
+fn retired_creation_keys_cannot_replace_an_existing_page() {
     let mut b = Browser::default();
-    let (tx, rx) = std::sync::mpsc::channel();
-    b.job = Some(rx);
-    tx.send(Ok(Page {
-        title: "Packing".into(),
-        rows: vec![Row {
-            id: "tent".into(),
-            label: "Tent".into(),
-            detail: "Bring poles".into(),
-            kind: Kind::Task,
-        }],
-    }))
-    .unwrap();
-    assert!(b.poll());
+    b.accept(
+        Document::new(Page {
+            title: "Packing".into(),
+            rows: vec![Row {
+                id: "tent".into(),
+                label: "Tent".into(),
+                detail: "Bring poles".into(),
+                kind: Kind::Task,
+            }],
+        }),
+        false,
+        "",
+    );
     b.key(K::Enter);
     assert!(draw(&mut b, 80, 24).contains("[x]  Tent"));
-    let (tx, rx) = std::sync::mpsc::channel();
-    b.job = Some(rx);
+    for key in ['g', '+', 'e', 'x'] {
+        b.key(K::Char(key));
+        assert!(!b.busy() && b.mode.is_none() && b.review.is_none());
+    }
+    b.key(K::Char('.'));
+    assert!(!draw(&mut b, 80, 24).contains("Generate"));
     b.key(K::Esc);
-    assert!(tx.send(Err("late result")).is_err());
-    let (tx, rx) = std::sync::mpsc::channel();
-    b.job = Some(rx);
-    tx.send(Err("Unavailable")).unwrap();
-    assert!(b.poll());
     assert!(draw(&mut b, 120, 35).contains("[x]  Tent"));
     b.key(K::Char('u'));
     assert!(draw(&mut b, 80, 24).contains("[ ]  Tent"));
@@ -87,10 +86,18 @@ fn all_pages_survive_resize_and_empty_lists() {
         ] {
             let text = draw(&mut b, w, h);
             if w >= 32 {
-                assert!(
-                    text.contains("F2 Chat") && text.contains(". Menu"),
-                    "{text}"
-                )
+                if tab == Tab::Sessions {
+                    assert!(
+                        text.contains("Sessions") && text.contains(".  Menu"),
+                        "{text}"
+                    );
+                    assert!(!text.contains("F2  Chat"), "{text}");
+                } else {
+                    assert!(
+                        text.contains("F2 Chat") && text.contains(". Menu"),
+                        "{text}"
+                    );
+                }
             }
             if tab == Tab::Overview && w >= 80 {
                 assert!(text.contains("SAMPLE"));
@@ -110,7 +117,7 @@ fn sessions_and_reader_fail_closed() {
     assert_eq!(b.tab(), Tab::GitHub);
     b.go(Tab::Sessions);
     b.load_sessions(None);
-    assert!(b.sessions.is_empty());
+    assert!(b.collections.data.tabs[0].is_empty());
     assert!(b.notice.contains("unavailable"));
     b.start(Mode::Find);
     b.event(Event::Paste("a\x1b\r\n\u{202e}b".into()));
@@ -161,31 +168,102 @@ fn mouse_tab_and_keyboard_selection_agree() {
 
 #[test]
 fn browser_paints_the_canvas_and_chrome_using_theme_tokens() {
-    use crate::theme::{ratatui_color, PRIMARY, SURFACE, SURFACE_STRONG};
+    use crate::theme::{ratatui_color, PRIMARY_STRONG};
+    use crate::tui::chat::ambient::Surface;
     let mut b = Browser::default();
     let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
     terminal
         .draw(|frame| b.render(frame, false, false))
         .unwrap();
     let buffer = terminal.backend().buffer();
-    assert_eq!(buffer[(119, 12)].bg, ratatui_color(SURFACE));
-    assert_eq!(buffer[(119, 0)].bg, ratatui_color(SURFACE_STRONG));
-    assert_eq!(buffer[(1, 0)].fg, ratatui_color(PRIMARY));
-    assert!(buffer[(59, 0)]
+    for x in [0, 119] {
+        let edge = buffer[(x, 12)].bg;
+        assert_eq!(
+            edge == ratatui::style::Color::Reset,
+            crate::theme::mode() == crate::theme::TerminalMode::NoColor
+        );
+    }
+    assert_eq!(buffer[(119, 1)].bg, Surface::Ground.color());
+    assert_eq!(buffer[(119, 0)].bg, Surface::Card.color());
+    assert_eq!(buffer[(2, 0)].fg, ratatui_color(PRIMARY_STRONG));
+    assert!(buffer[(2, 0)]
         .modifier
         .contains(ratatui::style::Modifier::BOLD));
     let frame = draw(&mut b, 120, 35);
     assert!(!frame.contains("1 Overview") && !frame.contains("7 Sessions"));
-    assert!(frame.contains("O Open repo") && frame.contains("F2 Chat"));
+    assert!(frame.contains("/ Search") && frame.contains("F2 Chat"));
+}
+
+#[test]
+fn picker_tracks_chat_surfaces_and_hit_areas_across_widths() {
+    use crate::tui::chat::ambient::Surface;
+    let mut b = Browser::default();
+    b.ambient.background.hide_art = true;
+    for (w, h) in [
+        (12, 6),
+        (17, 8),
+        (31, 12),
+        (32, 12),
+        (40, 13),
+        (79, 24),
+        (180, 57),
+        (241, 64),
+    ] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| b.render(f, false, false)).unwrap();
+        let buf = t.backend().buffer();
+        let field_height = if h >= 12 { 3 } else { 1 };
+        for x in 0..w {
+            assert_eq!(buf[(x, 0)].bg, Surface::Card.color());
+            assert_eq!(buf[(x, 1)].bg, Surface::Ground.color());
+            assert_eq!(buf[(x, h - 1)].bg, Surface::Ground.color());
+            for y in h - 1 - field_height..h - 1 {
+                assert_eq!(buf[(x, y)].bg, Surface::Card.color());
+            }
+        }
+        let (selected, _) = b
+            .hits
+            .iter()
+            .find(|(_, hit)| matches!(hit, Hit::Row(0)))
+            .unwrap();
+        assert_eq!(selected.width, w);
+        for x in 0..w {
+            assert_eq!(buf[(x, selected.y)].bg, Surface::Selection.color());
+        }
+        assert!(b
+            .hits
+            .iter()
+            .any(|(r, hit)| matches!(hit, Hit::Key(K::Char('/')))
+                && r.width == w
+                && r.bottom() == h - 1));
+        assert!(b
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Key(K::F(2)))));
+        b.key(K::Char('/'));
+        b.event(Event::Paste("日".repeat(160)));
+        t.draw(|f| b.render(f, false, false)).unwrap();
+        let cursor = t.get_cursor_position().unwrap();
+        assert!(cursor.x < w && cursor.y == h - 1 - field_height + field_height / 2);
+        b.key(K::Esc);
+        b.notice.clear();
+    }
 }
 
 #[test]
 fn github_picker_is_idle_until_explicit_open() {
     let mut b = Browser::default();
     assert_eq!(b.tab(), Tab::GitHub);
-    assert!(draw(&mut b, 80, 24).contains("Organization/Repo"));
+    let frame = draw(&mut b, 80, 24);
+    assert!(frame.contains("owner/repo") && frame.contains("OpenCoven projects"));
+    assert!(!frame.contains("gpui") && !frame.contains("ratatui"));
+    assert!((0..b.project_view.choice_count()).all(|i| b
+        .project_view
+        .name(i)
+        .unwrap()
+        .starts_with("OpenCoven/")));
     b.key(K::Down);
-    assert_eq!(b.project_url(), "https://github.com/zed-industries/gpui");
+    assert_eq!(b.project_url(), "https://github.com/OpenCoven/coven-code");
     b.key(K::End);
     b.key(K::Home);
     assert_eq!(b.project_url(), "https://github.com/OpenCoven/coven");
@@ -202,6 +280,38 @@ fn github_picker_is_idle_until_explicit_open() {
 }
 
 #[test]
+fn current_repository_and_search_results_never_mix() {
+    let mut b = Browser::default();
+    b.project_view.origin = Some("example/widget".into());
+    for (width, height) in [(32, 12), (86, 45), (185, 62)] {
+        let frame = draw(&mut b, width, height);
+        assert!(frame.contains("Current repository") && frame.contains("› example/widget"));
+        assert!(!frame.contains("OpenCoven/"));
+        b.key(K::End);
+        assert_eq!(b.project_url(), "https://github.com/example/widget");
+    }
+    b.event(Event::Paste("rust-lang/rust".into()));
+    assert!(draw(&mut b, 86, 45).contains("/  rust-lang/rust"));
+    assert!(!b.busy());
+    b.key(K::Esc);
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.project_view.search = Some(rx);
+    tx.send(Ok((0..10).map(|i| format!("other/test{i}")).collect()))
+        .unwrap();
+    assert!(b.poll());
+    b.key(K::End);
+    let frame = draw(&mut b, 32, 12);
+    assert!(!frame.contains("example/widget") && frame.contains("› other/test9"));
+    b.key(K::Esc);
+    assert_eq!(b.project_url(), "https://github.com/example/widget");
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.project_view.search = Some(rx);
+    b.key(K::Esc);
+    assert!(tx.send(Ok(vec!["other/late".into()])).is_err());
+    assert!(!b.busy());
+}
+
+#[test]
 fn library_and_picker_survive_narrow_terminals_without_io() {
     let mut b = Browser::default();
     for (w, h) in [(32, 12), (80, 24), (110, 29), (228, 70)] {
@@ -210,7 +320,7 @@ fn library_and_picker_survive_narrow_terminals_without_io() {
         b.key(K::Enter);
         assert!(!b.busy());
         b.key(K::Esc);
-        assert!(draw(&mut b, w, h).contains("GitHub projects"));
+        assert!(draw(&mut b, w, h).contains("OpenCoven projects"));
     }
     b.key(K::Char('x'));
     assert!(b.review.is_none());
@@ -221,34 +331,38 @@ fn library_and_picker_survive_narrow_terminals_without_io() {
 #[ignore = "reads a public GitHub file over HTTPS and measures local rendering"]
 fn live_github_navigation_and_review() {
     use std::time::{Duration, Instant};
+    const URL: &str = "https://github.com/OpenCoven/coven/blob/main/crates/coven-cli/Cargo.toml#L2";
+    fn await_file(b: &mut Browser) {
+        let started = Instant::now();
+        assert!(b.busy());
+        while b.busy() && started.elapsed() < Duration::from_secs(40) {
+            if !b.poll() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            !b.needs_poll(),
+            "source still pending after {:?}",
+            started.elapsed()
+        );
+        assert_eq!(b.tab(), Tab::GitHub);
+        assert!(b.github.numbered(), "{}", b.notice);
+        assert_eq!(b.github.reader().index(), 1);
+        assert_eq!(b.project_url(), URL);
+    }
     let mut b = Browser::default();
-    b.project_input("https://github.com/OpenCoven/coven/blob/main/crates/coven-cli/Cargo.toml#L2");
-    let started = Instant::now();
-    while b.busy() && started.elapsed() < Duration::from_secs(40) {
-        if !b.poll() {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    b.project_input(URL);
+    await_file(&mut b);
+    let excerpt = coven_workspace::page::Excerpt::capture(&b.github, None).unwrap();
+    for key in ['x', 'g', '+'] {
+        b.key(K::Char(key));
+        assert!(b.review.is_none() && b.mode.is_none() && !b.busy());
     }
-    assert!(b.github.numbered(), "{}", b.notice);
-    assert_eq!(b.github.reader().index(), 1);
-    assert!(b.project_url().ends_with("Cargo.toml#L2"));
-    b.key(K::Char('a'));
-    b.key(K::Down);
-    b.key(K::Char('x'));
-    assert_eq!(b.review.as_ref().unwrap().excerpt.label, "Lines 2–3");
-    b.key(K::Char('2'));
-    b.key(K::Enter);
-    assert!(b.job.is_none());
-    for (w, h) in [(32, 12), (54, 18), (80, 24), (140, 40), (228, 70)] {
-        let screen = draw(&mut b, w, h);
-        assert!(screen.contains("C Plan") || screen.contains("C Offline plan"));
-        if cfg!(feature = "local-layout") {
-            assert!(screen.contains("Y Send"));
-        }
-    }
-    let reviewed = b.review.clone();
-    b.key(K::Esc);
-    assert!(b.review.is_none() && !b.busy());
+    // The root shortcut opens the repository reader and drops the HTML
+    // history. Returning to the excerpt now requires a fresh download.
+    assert!(b.reading_repo());
+    assert!(b.github.current().is_none());
+    assert!(!draw(&mut b, 140, 40).contains("Create page"));
     let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
     term.draw(|f| b.render(f, false, false)).unwrap();
     let start = Instant::now();
@@ -262,13 +376,14 @@ fn live_github_navigation_and_review() {
     );
     assert!(!b.busy());
 
-    // Simulate a successful reply without submitting anything to a model.
-    b.pending_source = reviewed;
-    let (tx, rx) = std::sync::mpsc::channel();
-    b.job = Some(rx);
-    tx.send(coven_workspace::page::from_reply("- one\n- two"))
-        .unwrap();
-    assert!(b.poll());
+    // Previously saved excerpts still support read-only navigation.
+    let mut doc = Document::new(coven_workspace::page::from_reply("- one\n- two").unwrap());
+    doc.source = Some(selection::Source {
+        excerpt,
+        purpose: coven_workspace::page::Purpose::Explain,
+        offline: false,
+    });
+    b.accept(doc, false, "");
     assert!(b.source().is_some());
     b.key(K::Char('o'));
     for ch in "example/sources".chars() {
@@ -280,8 +395,15 @@ fn live_github_navigation_and_review() {
     b.key(K::Char('x'));
     assert!(b.review.is_some());
     b.key(K::Char('s'));
+    assert!(b.review.is_none());
+    await_file(&mut b);
+
+    // Without leaving the reader, reopening this exact URL must still
+    // hit the cache and finish in a single poll.
+    b.project_input(URL);
     assert!(b.poll());
-    assert!(b.project_url().ends_with("Cargo.toml#L2"));
+    assert!(!b.needs_poll());
+    assert_eq!(b.project_url(), URL);
 }
 
 #[test]
@@ -357,7 +479,7 @@ fn reviewing_files_and_hunks_never_toggles_a_sample_or_submits_a_command() {
     assert_eq!(b.tab(), Tab::Overview);
     b.key(K::Char('t'));
     assert_eq!(b.tab(), Tab::Overview);
-    assert!(b.job.is_none() && b.mode.is_none());
+    assert!(!b.busy() && b.mode.is_none());
 }
 
 #[test]
@@ -487,4 +609,66 @@ fn measure_review_paint() {
         println!("slowest frame {frame} dispatch {dispatch:?} render {render:?} backend {backend:?} end_us {}", end.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros());
         assert!(!b.busy());
     }
+}
+
+#[test]
+fn collection_review_uses_the_selected_daemon_id_without_attaching() {
+    use crate::tui::chat::app::tests::test_session;
+    let mut b = Browser::default();
+    b.go(Tab::Sessions);
+    let home = tempfile::tempdir().unwrap();
+    b.load_sessions(Some(collections::snapshot(
+        home.path(),
+        Some(vec![
+            test_session("first", "codex", "hiya", "killed"),
+            test_session("second", "codex", "hiya", "running"),
+        ]),
+        None,
+    )));
+    b.key(K::Down);
+    let id = b.collections.data.tabs[0][1].id.clone();
+    assert!(draw(&mut b, 132, 42).contains("hiya"));
+    b.key(K::Enter);
+    assert_eq!(b.tab(), Tab::Overview);
+    assert_eq!(b.panel.selection.as_ref().unwrap().id, id);
+    assert!(b.draft.is_none() && b.panel.grant.is_none());
+    b.key(K::Esc);
+    assert_eq!(b.tab(), Tab::Sessions);
+    b.key(K::Char('0'));
+    assert_eq!(b.tab(), Tab::GitHub);
+}
+
+#[test]
+fn project_chats_group_turns_in_this_directory_and_open_read_only() {
+    use crate::tui::chat::app::tests::test_session;
+    let mut b = Browser::default();
+    b.go(Tab::Sessions);
+    let home = tempfile::tempdir().unwrap();
+    let mut first = test_session("one", "codex", "parent", "completed");
+    first.conversation_id = Some("thread".into());
+    let mut later = first.clone();
+    later.id = "two".into();
+    later.updated_at = "2026-06-01T00:00:00Z".into();
+    let mut foreign = test_session("other", "codex", "outside", "completed");
+    foreign.project_root = "/tmp/project/child".into();
+    b.load_sessions(Some(collections::snapshot(
+        home.path(),
+        Some(vec![first, later, foreign]),
+        Some(std::path::Path::new("/tmp/project")),
+    )));
+    b.key(K::Char('6'));
+    let frame = draw(&mut b, 132, 42);
+    assert!(
+        frame.contains("Project chats")
+            && frame.contains("2 sessions")
+            && !frame.contains("outside"),
+        "{frame}"
+    );
+    b.key(K::Enter);
+    let (record, n) = b.read_chat.take().unwrap();
+    assert_eq!(record.id, "two");
+    assert_eq!(n, 2);
+    assert!(b.draft.is_none() && b.panel.grant.is_none());
+    b.key(K::Tab);
+    assert!(draw(&mut b, 132, 42).contains("outside"));
 }

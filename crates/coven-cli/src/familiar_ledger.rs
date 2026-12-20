@@ -485,9 +485,44 @@ pub(crate) fn revision(conn: &Connection, revision_id: &str) -> Result<Option<Re
     .context("failed to read familiar ledger revision")
 }
 
+/// Display metadata only. This projection cannot establish a session binding.
+pub(crate) struct DisplayHead {
+    pub root_id: String,
+    pub revision_id: String,
+    pub position: i64,
+    pub status: String,
+}
+
+/// Read one consistent head without initializing a schema or loading identity bundles.
+pub(crate) fn display_head(conn: &Connection, roster_id: &str) -> Result<Option<DisplayHead>> {
+    conn.query_row(
+        "SELECT root.root_id, revision.revision_id, revision.lineage_position, revision.status
+         FROM familiar_ledger_roots AS root
+         LEFT JOIN familiar_ledger_revisions AS revision ON revision.root_id = root.root_id
+         WHERE root.roster_id = ?1 AND root.retired_at IS NULL
+         ORDER BY revision.lineage_position DESC LIMIT 1",
+        [roster_id],
+        |row| {
+            Ok(DisplayHead {
+                root_id: row.get(0)?,
+                revision_id: row.get(1)?,
+                position: row.get(2)?,
+                status: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .context("failed to read familiar display metadata")
+}
+
 /// The live root answering to `roster_id`, and its latest revision.
 pub(crate) fn live_head(conn: &Connection, roster_id: &str) -> Result<Option<LedgerHead>> {
     ensure_familiar_ledger_schema(conn)?;
+    existing_live_head(conn, roster_id)
+}
+
+/// Inspect an existing ledger without initializing or repairing any schema.
+pub(crate) fn existing_live_head(conn: &Connection, roster_id: &str) -> Result<Option<LedgerHead>> {
     let Some(root) = live_root(conn, roster_id)? else {
         return Ok(None);
     };

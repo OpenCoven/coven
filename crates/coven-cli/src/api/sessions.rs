@@ -1860,16 +1860,31 @@ pub(super) fn session_launch_from_payload(payload: &Value) -> Result<SessionLaun
                         || (harness == "agy"
                             && matches!(
                                 launch_policy,
-                                Some(LaunchPolicy::EnforcedPermission(
-                                    crate::harness::Permission::ReadOnly
-                                ))
+                                Some(
+                                    LaunchPolicy::EnforcedPermission(
+                                        crate::harness::Permission::ReadOnly
+                                    ) | LaunchPolicy::AntigravityEditTurn
+                                )
                             ))),
-                "streamText requires a Claude or read-only Antigravity stream"
+                "streamText requires a Claude or policy-enforced Antigravity stream"
             );
             true
         }
         _ => anyhow::bail!("streamText must be a boolean"),
     };
+    if matches!(launch_policy, Some(LaunchPolicy::AntigravityEditTurn)) {
+        anyhow::ensure!(
+            stream_text
+                && paths.cwd == paths.project_root
+                && paths.cwd.parent().is_some()
+                && !prompt.trim().is_empty()
+                && conversation.is_none()
+                && conversation_id.is_none()
+                && familiar_id.is_none()
+                && caller_familiar_id.is_none(),
+            "Antigravity edits require one fresh project prompt"
+        );
+    }
     Ok(SessionLaunch {
         stream_text,
         id: Uuid::new_v4().to_string(),
@@ -1908,10 +1923,15 @@ pub(super) fn launch_policy_from_payload(
     // Older daemons reject this policy rather than silently launching agy
     // with its broader defaults. Only local owner IPC accepts launchPolicy.
     if harness == "agy" {
+        if launch_mode == HarnessLaunchMode::Stream
+            && value == &json!({"sandbox":"accept-edits","approval":"one-turn"})
+        {
+            return Ok(Some(LaunchPolicy::AntigravityEditTurn));
+        }
         anyhow::ensure!(
             launch_mode == HarnessLaunchMode::Stream
                 && value == &json!({"sandbox":"read-only","approval":"never"}),
-            "Antigravity chat requires the exact read-only stream policy"
+            "Antigravity chat requires an exact read-only or one-turn edit policy"
         );
         return Ok(Some(LaunchPolicy::EnforcedPermission(
             crate::harness::Permission::ReadOnly,
@@ -2457,8 +2477,14 @@ pub(crate) fn record_input(
         Some(Err(error)) => return Err(error.context("failed to preflight input event")),
     }
     let lease_id = Uuid::new_v4().to_string();
-    if !store::acquire_session_input_lease(&mut conn, &lease_id, session_id, &current_timestamp())?
-    {
+    // The lease fences handoff across the action. Only its two individual
+    // database writes take turns, never the send or event acknowledgement.
+    let turns = runtime.registration_writer().map(|writer| writer.turns());
+    let acquired = {
+        let _turn = turns.map(|gate| gate.for_connection(&conn)).transpose()?;
+        store::acquire_session_input_lease(&mut conn, &lease_id, session_id, &current_timestamp())?
+    };
+    if !acquired {
         return api_error(
             409,
             "session_handoff_active",
@@ -2494,6 +2520,13 @@ pub(crate) fn record_input(
                 .is_some()
             {
                 session_not_live_response(session_id)
+            } else if error.is::<crate::daemon::EditTurnClosed>() {
+                api_error(
+                    409,
+                    "edit_turn_closed",
+                    &error.to_string(),
+                    Some(json!({"sessionId":session_id})),
+                )
             } else {
                 api_error(
                     500,
@@ -2506,7 +2539,10 @@ pub(crate) fn record_input(
         Err(SessionEventBoundaryError::Coordination(error))
         | Err(SessionEventBoundaryError::Persistence(error)) => Err(error),
     };
-    let release = store::release_session_input_lease(&conn, &lease_id);
+    let release = {
+        let _turn = turns.and_then(|gate| gate.after_action(&conn));
+        store::release_session_input_lease(&conn, &lease_id)
+    };
     match (result, release) {
         (Ok(response), Ok(())) => Ok(response),
         (Ok(_), Err(error)) => Err(error.context("failed to release session input lease")),
@@ -2585,6 +2621,11 @@ pub(super) fn kill_session(
         runtime
             .kill_session(session_id)
             .map_err(SessionEventBoundaryError::Runtime)?;
+        // Signal immediately. Drop the turn before waiting for the kill
+        // event, since the event writer needs its own turn to commit.
+        let _turn = runtime
+            .registration_writer()
+            .and_then(|writer| writer.turns().after_action(&conn));
         let now = current_timestamp();
         store::update_session_status(&conn, session_id, "killed", None, &now)
             .map_err(SessionEventBoundaryError::Coordination)

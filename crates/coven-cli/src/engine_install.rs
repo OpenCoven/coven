@@ -5,10 +5,12 @@
 //! Shelling out to curl+tar avoids adding archive/http Rust crates and
 //! matches the official install.sh. The pinned checksum is of the ARCHIVE.
 
+use crate::engine::ProbeTiming;
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Instant;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum InstallOutcome {
@@ -117,7 +119,7 @@ pub(crate) fn install_with(
     }
     let dest_dir = engine_root.join(version);
     let dest = dest_dir.join(crate::engine::ENGINE_BIN_NAME);
-    if !force && verify_candidate(&dest, version).is_ok() {
+    if !force && verify_candidate(&dest, version, None).is_ok() {
         activate(&engine_root, version)?;
         return Ok((dest, InstallOutcome::AlreadyPresent));
     }
@@ -138,7 +140,9 @@ pub(crate) fn install_with(
     // Downloads are silent so scripted callers keep clean output; name the
     // multi-megabyte transfer on stderr so an interactive wait is explained.
     eprintln!("Downloading Coven Code {version} ({artifact})...");
+    let started = Instant::now();
     crate::engine_update::download(&url, &archive, 512 * 1024 * 1024)?;
+    let downloaded = Instant::now();
 
     // 2. Verify the ARCHIVE checksum BEFORE extraction (fail closed).
     let bytes = std::fs::read(&archive)
@@ -149,6 +153,8 @@ pub(crate) fn install_with(
             "checksum mismatch for {artifact}: expected {expected_sha256}, got {digest}. Refusing to install."
         );
     }
+
+    let verified = Instant::now();
 
     // Extract only the expected root member, never unrelated archive paths.
     let stage_dir = scratch.path().join("extracted");
@@ -178,15 +184,43 @@ pub(crate) fn install_with(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755))?;
     }
-    publish_candidate(&engine_root, &extracted, version)
+    let extracted_at = Instant::now();
+    let mut timing = (std::env::var("COVEN_ENGINE_INSTALL_TIMINGS").as_deref() == Ok("1"))
+        .then(ProbeTiming::default);
+    let result = publish_candidate(&engine_root, &extracted, version, timing.as_mut());
+
+    // Report after cleanup, outside the deadline. Probe milestones are offsets
+    // from its start. An unobserved milestone is null, never zero.
+    if let Some(probe) = timing {
+        if let Some((start, elapsed)) = probe.interval {
+            use std::io::Write;
+            let offset = |at: Option<Instant>| at.map(|t| (t - start).as_micros());
+            let values = serde_json::json!({
+                "download_us": (downloaded - started).as_micros(),
+                "checksum_us": (verified - downloaded).as_micros(),
+                "extract_us": (extracted_at - verified).as_micros(),
+                "spawn_us": offset(probe.spawned),
+                "first_byte_us": offset(probe.first_byte),
+                "stdout_eof_us": offset(probe.stdout_eof),
+                "exit_us": offset(probe.exited),
+                "probe_us": elapsed.as_micros(),
+            });
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Coven engine install timings {values}"
+            );
+        }
+    }
+    result
 }
 
 fn publish_candidate(
     engine_root: &Path,
     extracted: &Path,
     version: &str,
+    timing: Option<&mut ProbeTiming>,
 ) -> Result<(PathBuf, InstallOutcome)> {
-    verify_candidate(extracted, version)
+    verify_candidate(extracted, version, timing)
         .context("downloaded engine failed validation; previous engine remains selected")?;
     let dest_dir = engine_root.join(version);
     let dest = dest_dir.join(crate::engine::ENGINE_BIN_NAME);
@@ -199,19 +233,29 @@ fn publish_candidate(
     Ok((dest, InstallOutcome::Installed))
 }
 
-fn verify_candidate(binary: &Path, version: &str) -> Result<()> {
+fn verify_candidate(
+    binary: &Path,
+    version: &str,
+    mut timing: Option<&mut ProbeTiming>,
+) -> Result<()> {
     if !std::fs::symlink_metadata(binary)?.file_type().is_file()
         || !crate::install_conflict::is_runnable(binary)
     {
         bail!("engine candidate is not a regular executable");
     }
-    let (status, stdout) = crate::engine::probe_stdout_diagnostic(
+    let start = Instant::now();
+    let result = crate::engine::probe_stdout_diagnostic(
         binary,
         &["--version"],
-        std::time::Instant::now() + crate::engine::PROBE_TIMEOUT,
+        start + crate::engine::PROBE_TIMEOUT,
         16 * 1024,
-    )
-    .map_err(|phase| anyhow::anyhow!("engine version probe {phase}"))?;
+        timing.as_deref_mut(),
+    );
+    if let Some(t) = timing {
+        t.interval = Some((start, start.elapsed()));
+    }
+    let (status, stdout) =
+        result.map_err(|phase| anyhow::anyhow!("engine version probe {phase}"))?;
     if !status.success() {
         bail!("engine version probe exited nonzero");
     }
@@ -260,6 +304,52 @@ fn is_sha256_hex(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn contract_version_output_without_exit_preserves_working_engine() {
+        use crate::engine::{engine_version, resolve_from, ENGINE_BIN_NAME};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = crate::paths::managed_engine_root(home.path());
+        let old = root.join("0.9.3").join(ENGINE_BIN_NAME);
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let candidate = root.join(ENGINE_BIN_NAME);
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/engine_install_probe.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(Command::new(rustc)
+            .current_dir(home.path())
+            .arg(source)
+            .arg("-o")
+            .arg(&candidate)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::copy(&candidate, &old).unwrap();
+        activate(&root, "0.9.3").unwrap();
+        let selected = || resolve_from(None, None, Some(home.path())).unwrap().path;
+        assert_eq!(engine_version(&selected()).unwrap(), (0, 9, 3));
+
+        // The staged engine flushes the exact requested version but never exits.
+        let marker = candidate.with_extension("stall");
+        std::fs::write(&marker, "").unwrap();
+        let mut timing = ProbeTiming::default();
+        let error = publish_candidate(&root, &candidate, "1.2.3", Some(&mut timing)).unwrap_err();
+        assert!(timing.spawned.is_some() && timing.first_byte.is_some());
+        assert!(timing.stdout_eof.is_none() && timing.exited.is_none());
+        assert_eq!(
+            error.root_cause().to_string(),
+            "engine version probe deadline expired"
+        );
+        assert!(!root.join("1.2.3").exists());
+        assert_eq!(selected(), old);
+        assert_eq!(engine_version(&selected()).unwrap(), (0, 9, 3));
+
+        std::fs::remove_file(marker).unwrap();
+        let (new, _) = publish_candidate(&root, &candidate, "1.2.3", None).unwrap();
+        assert_eq!(selected(), new);
+        assert_eq!(engine_version(&selected()).unwrap(), (1, 2, 3));
+    }
+
     #[cfg(unix)]
     #[test]
     fn candidate_probe_reports_only_the_failure_phase() {
@@ -279,13 +369,13 @@ mod tests {
         ] {
             std::fs::write(&candidate, script).unwrap();
             std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let error = publish_candidate(dir.path(), &candidate, "1.2.3").unwrap_err();
+            let error = publish_candidate(dir.path(), &candidate, "1.2.3", None).unwrap_err();
             assert_eq!(std::fs::read_to_string(&pointer).unwrap(), "0.9.3");
             assert!(!dir.path().join("1.2.3").exists());
             assert_eq!(format!("{error:#}"), format!("downloaded engine failed validation; previous engine remains selected: engine version probe {expected}"));
         }
         std::fs::write(&candidate, "#!/bin/sh\necho coven-code 1.2.3\n").unwrap();
-        publish_candidate(dir.path(), &candidate, "1.2.3").unwrap();
+        publish_candidate(dir.path(), &candidate, "1.2.3", None).unwrap();
         assert_eq!(std::fs::read_to_string(pointer).unwrap(), "1.2.3");
     }
 

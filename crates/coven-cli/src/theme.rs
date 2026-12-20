@@ -4,6 +4,123 @@
 //! Tokens mirror `brand/ui/color-tokens.css` and are enforced by the drift
 //! test in this module.
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BackdropPalette {
+    Mono,
+    #[default]
+    #[serde(other)]
+    Duo,
+}
+impl BackdropPalette {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mono => "Mono",
+            Self::Duo => "Duo",
+        }
+    }
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Mono => Self::Duo,
+            Self::Duo => Self::Mono,
+        }
+    }
+    pub fn tint(self, c: Rgb) -> Rgb {
+        if self == Self::Duo {
+            return c;
+        }
+        c.monochrome()
+    }
+}
+
+// OpenCoven v2 uses graphite for structure and lavender for presence.
+// Resolve paired light/dark tokens before quantizing for the terminal.
+#[derive(Clone, Copy)]
+pub(crate) enum Surface {
+    Ground,
+    Card,
+    Field,
+    Selection,
+    Accent,
+    Shadow,
+}
+
+impl Surface {
+    pub(crate) fn rgb(self, appearance: Appearance) -> Rgb {
+        let (dark, light): (u32, u32) = match self {
+            Self::Shadow => (0x262235, 0xe6e2ee),
+            Self::Ground => (0x131313, 0xf7f6f8),
+            Self::Card => (0x1b1b1b, 0xffffff),
+            Self::Field => (0x232323, 0xf0eef2),
+            Self::Selection => (0x2c2c2c, 0xe6e1ee),
+            Self::Accent => (0xb3a7e6, 0x5d4d9f),
+        };
+        let value = match appearance {
+            Appearance::Dark => dark,
+            Appearance::Light => light,
+        };
+        let [_, r, g, b] = value.to_be_bytes();
+        Rgb { r, g, b }
+    }
+
+    pub fn color(self) -> RatColor {
+        ratatui_color_for(self.rgb(appearance()), mode(), Appearance::Dark)
+    }
+}
+
+pub(crate) mod reader {
+    use crate::theme::{self, Appearance, RatColor as Color, Rgb};
+    // The reference's graphite surfaces match the welcome canvas. Keep the
+    // reader's syntax and change accents legible in light and indexed terminals.
+    fn tone(dark: u32, light: u32) -> Color {
+        let [_, r, g, b] = if theme::appearance() == Appearance::Dark {
+            dark
+        } else {
+            light
+        }
+        .to_be_bytes();
+        theme::ratatui_color_for(Rgb { r, g, b }, theme::mode(), Appearance::Dark)
+    }
+    pub(crate) fn addition() -> Color {
+        tone(0x232129, 0xebe8f1)
+    }
+    pub(crate) fn changed_word(added: bool) -> Color {
+        if added {
+            tone(0x453d59, 0xd9cdec)
+        } else {
+            tone(0x39383e, 0xdad8df)
+        }
+    }
+    pub(crate) fn table_heading() -> Color {
+        tone(0x302d38, 0xe4deee)
+    }
+    pub(crate) fn table_stripe() -> Color {
+        tone(0x1f1e22, 0xedeaf0)
+    }
+    pub(crate) fn lav() -> Color {
+        tone(0xb3aaca, 0x685a7d)
+    }
+    pub(crate) fn fg() -> Color {
+        tone(0xf1eff4, 0x231f2b)
+    }
+    pub(crate) fn dim() -> Color {
+        tone(0xc0bbc7, 0x504b56)
+    }
+    pub(crate) fn faint() -> Color {
+        tone(0x9c97a4, 0x6c6673)
+    }
+    pub(crate) fn ring() -> Color {
+        tone(0xc9c2d9, 0x594f6a)
+    }
+    pub(crate) fn edge() -> Color {
+        tone(0x333333, 0xcac5cf)
+    }
+}
+#[cfg(test)]
+pub(crate) fn is_grayscale(color: RatColor) -> bool {
+    matches!(color, RatColor::Rgb(r, g, b) if r == g && g == b)
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Rgb {
     pub r: u8,
@@ -12,6 +129,24 @@ pub struct Rgb {
 }
 
 impl Rgb {
+    fn monochrome(self) -> Self {
+        let y = ((54 * u16::from(self.r) + 183 * u16::from(self.g) + 19 * u16::from(self.b)) / 256)
+            as u8;
+        Rgb { r: y, g: y, b: y }
+    }
+
+    /// Composite a media pixel against this terminal surface.
+    pub(crate) fn composite(self, [r, g, b, a]: [u8; 4]) -> Self {
+        let blend = |c: u8, bg: u8| {
+            ((u16::from(c) * u16::from(a) + u16::from(bg) * u16::from(255 - a)) / 255) as u8
+        };
+        Rgb {
+            r: blend(r, self.r),
+            g: blend(g, self.g),
+            b: blend(b, self.b),
+        }
+    }
+
     /// Linear interpolation toward `other`. `t` is clamped to `0.0..=1.0`, so
     /// `lerp` at 0 is `self` and at 1 is `other`.
     ///
@@ -285,6 +420,90 @@ pub const BORDER_SUBTLE: Rgb = brand::BORDER_SUBTLE;
 /// Emphasized divider line (e.g. focused input area, active rule).
 /// Mirrors `--oc-border-strong`.
 pub const BORDER_STRONG: Rgb = brand::BORDER_STRONG;
+
+/// Graphite collection surfaces and their terminal-mode adapters. Only this
+/// surface uses the engraved inspector. Resolve the ramp after compositing so
+/// that dimmed sheets and the fine Braille strokes are quantized just once.
+pub(crate) mod collections {
+    use ratatui::style::Color;
+    const fn gray(n: u8) -> Color {
+        Color::Rgb(n, n, n)
+    }
+    pub const BG: Color = gray(19);
+    pub const CARD: Color = Color::Rgb(27, 27, 30);
+    pub const RAIL: Color = Color::Rgb(17, 17, 21);
+    pub const SHELL_EDGE: Color = Color::Rgb(45, 44, 49);
+    pub const TILE: Color = Color::Rgb(36, 35, 41);
+    pub const TILE_EDGE: Color = Color::Rgb(81, 74, 103);
+    pub const CURRENT: Color = Color::Rgb(44, 41, 54);
+    pub const SEARCH: Color = Color::Rgb(34, 33, 38);
+    pub const LILAC: Color = Color::Rgb(200, 186, 247);
+    pub const SELECT: Color = gray(44);
+    pub const EDGE: Color = gray(56);
+    pub const INK: Color = Color::Rgb(241, 239, 244);
+    pub const DIM: Color = Color::Rgb(192, 187, 199);
+    pub const HINT: Color = Color::Rgb(156, 151, 164);
+    pub const LAV: Color = Color::Rgb(179, 167, 230);
+    pub const DARK: Color = Color::Rgb(23, 20, 31);
+    pub const FOCUS: Color = Color::Rgb(201, 191, 242);
+    pub const GREEN: Color = Color::Rgb(147, 224, 176);
+    pub const AMBER: Color = Color::Rgb(232, 196, 144);
+    pub const ROSE: Color = Color::Rgb(226, 154, 164);
+    pub const TINT: Color = Color::Rgb(51, 46, 67);
+
+    pub const ROW_TEXT: Color = Color::Rgb(221, 218, 226);
+    pub const METADATA: Color = Color::Rgb(23, 23, 25);
+    pub const METADATA_BORDER: Color = Color::Rgb(62, 60, 67);
+    pub const RECESSED: Color = gray(22);
+    pub const FADE: Color = gray(29);
+    pub const TRACK: Color = gray(69);
+    pub const SHEET_EDGE: Color = gray(80);
+    pub const CARD_EDGE: Color = gray(62);
+    pub const ENGRAVING: Color = gray(168);
+    pub const SCRIM: Color = gray(9);
+    pub fn graphite(t: f32, light: f32) -> Color {
+        gray((32. - 5. * t + light * 17.).round() as u8)
+    }
+    pub fn mix(a: Color, b: Color, t: f32) -> Color {
+        let tint =
+            |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0., 1.)).round() as u8;
+        match (a, b) {
+            (Color::Rgb(r, g, b), Color::Rgb(u, v, w)) => {
+                Color::Rgb(tint(r, u), tint(g, v), tint(b, w))
+            }
+            _ => a,
+        }
+    }
+
+    pub(crate) fn resolve(
+        color: Color,
+        mode: super::TerminalMode,
+        appearance: super::Appearance,
+    ) -> Color {
+        use crate::theme::{self, Appearance, Rgb};
+        let Color::Rgb(r, g, b) = color else {
+            return color;
+        };
+        let value = if appearance == Appearance::Light {
+            match color {
+                LAV | LILAC | FOCUS => theme::PRIMARY_STRONG,
+                GREEN => theme::SUCCESS,
+                DARK => theme::SURFACE,
+                HINT | DIM => theme::DIM,
+                _ if r > 210 && b < 190 => theme::DANGER,
+                _ if r > 155 => theme::brand::TEXT,
+                _ if r > 54 => theme::brand::BORDER_STRONG,
+                _ if r > 30 => theme::brand::SURFACE_3,
+                _ if r >= 25 => theme::SURFACE_STRONG,
+                BG => theme::brand::SURFACE_0,
+                _ => theme::SURFACE,
+            }
+        } else {
+            Rgb { r, g, b }
+        };
+        theme::ratatui_color_for(value, mode, appearance)
+    }
+}
 
 // ── Syntax highlighting tokens (chat code-block rendering) ──
 
@@ -807,6 +1026,20 @@ impl fmt::Display for Fg {
     }
 }
 
+/// Restore an already resolved cell behind a transparent terminal graphic.
+/// Preserve the palette index or RGB channels without applying appearance twice.
+/// Reset the background for an unpainted cell so the preceding tile cannot bleed.
+pub(crate) fn write_cell_background(
+    out: &mut impl std::io::Write,
+    bg: RatColor,
+) -> std::io::Result<()> {
+    match bg {
+        RatColor::Rgb(r, g, b) => write!(out, "\x1b[48;2;{r};{g};{b}m"),
+        RatColor::Indexed(v) => write!(out, "\x1b[48;5;{v}m"),
+        _ => out.write_all(b"\x1b[49m"),
+    }
+}
+
 #[cfg(test)]
 impl fmt::Display for Bg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -928,6 +1161,89 @@ pub fn fit_chars(value: &str, limit: usize) -> String {
     fitted
 }
 
+/// Home surfaces, identity accents and true-colour art compositing.
+pub(crate) mod home {
+    use crate::theme;
+    use ratatui::{buffer::Buffer, style::Color};
+    pub const GROUND: Color = Color::Rgb(13, 14, 16);
+    pub const SCRIM: Color = Color::Rgb(5, 5, 7);
+    pub const ICON: Color = Color::Rgb(195, 191, 209);
+    pub const SUBTLE: Color = Color::Rgb(192, 187, 199);
+    pub const SENT: Color = Color::Rgb(33, 33, 37);
+    pub const EDITOR: Color = Color::Rgb(34, 33, 38);
+    pub const RIM: Color = Color::Rgb(49, 48, 53);
+    pub const PROJECT_EDGE: Color = Color::Rgb(57, 57, 60);
+
+    pub fn pixel(r: u8, g: u8, b: u8) -> Color {
+        Color::Rgb(r, g, b)
+    }
+    pub const BG: Color = Color::Rgb(19, 19, 19);
+    pub const SURFACE: Color = Color::Rgb(32, 32, 34);
+    pub const INK: Color = Color::Rgb(241, 239, 244);
+    pub const DIM: Color = Color::Rgb(181, 177, 189);
+    pub const LAV: Color = Color::Rgb(154, 142, 205);
+    pub const FACES: [(&str, &str, Color); 9] = [
+        ("Jev", "Builder", Color::Rgb(193, 169, 255)),
+        ("Silk", "Weaver", Color::Rgb(146, 200, 213)),
+        ("Vesper", "Examiner", Color::Rgb(241, 197, 138)),
+        ("Lyra", "Muse", Color::Rgb(242, 170, 202)),
+        ("Nyx", "Sentinel", Color::Rgb(152, 185, 250)),
+        ("Ember", "Strategist", Color::Rgb(231, 163, 126)),
+        ("Corvus", "Herald", Color::Rgb(167, 163, 237)),
+        ("Aurelia", "Supreme", Color::Rgb(228, 206, 142)),
+        ("Lumen", "Keeper", Color::Rgb(159, 212, 189)),
+    ];
+    pub fn mix(a: Color, b: Color, k: u16) -> Color {
+        let blend = |x: u8, y: u8| ((u16::from(x) * (100 - k) + u16::from(y) * k) / 100) as u8;
+        if let (Color::Rgb(r, g, b), Color::Rgb(u, v, w)) = (a, b) {
+            Color::Rgb(blend(r, u), blend(g, v), blend(b, w))
+        } else {
+            a
+        }
+    }
+    pub fn adapt(buf: &mut Buffer) {
+        let mode = theme::mode();
+        if matches!(mode, theme::TerminalMode::TrueColor) {
+            return;
+        }
+        let map = |c| {
+            if let Color::Rgb(r, g, b) = c {
+                theme::ratatui_color_with_mode(theme::Rgb { r, g, b }, mode)
+            } else {
+                c
+            }
+        };
+        for c in &mut buf.content {
+            c.fg = map(c.fg);
+            c.bg = map(c.bg)
+        }
+    }
+    /// Preserve terminal palette colors by leaving them to the cell renderer.
+    pub fn pixel_channels(color: Color) -> Option<[u8; 3]> {
+        match color {
+            Color::Rgb(r, g, b) => Some([r, g, b]),
+            _ => None,
+        }
+    }
+
+    pub fn rgb(color: Color, fallback: Color) -> Color {
+        match color {
+            Color::Rgb(..) => color,
+            _ => fallback,
+        }
+    }
+
+    pub fn interpolate(a: Color, b: Color, t: f32) -> Color {
+        let lerp =
+            |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0., 1.)).round() as u8;
+        match (a, b) {
+            (Color::Rgb(r, g, b), Color::Rgb(u, v, w)) => {
+                Color::Rgb(lerp(r, u), lerp(g, v), lerp(b, w))
+            }
+            _ => a,
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1681,6 +1997,19 @@ mod tests {
             "",
         );
     }
+    #[test]
+    fn graphic_background_preserves_resolved_cells_and_resets_between_tiles() {
+        let mut bytes = Vec::new();
+        for bg in [
+            RatColor::Rgb(26, 24, 37),
+            RatColor::Indexed(238),
+            RatColor::Reset,
+        ] {
+            write_cell_background(&mut bytes, bg).unwrap();
+        }
+        assert_eq!(bytes, b"\x1b[48;2;26;24;37m\x1b[48;5;238m\x1b[49m");
+    }
+
     #[test]
     fn bg_emits_truecolor_escape() {
         assert_eq!(
