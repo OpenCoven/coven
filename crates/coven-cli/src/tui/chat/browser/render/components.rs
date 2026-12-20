@@ -1,7 +1,7 @@
 //! The same list/detail renderer serves local drafts and session evidence.
 //! Only the surrounding view can dispatch an action.
 use super::*;
-use crate::tui::chat::highlight::{highlight_line, tokenizer_for, Lang, TokenizerState};
+use crate::tui::chat::highlight::{highlight_line, tokenizer_for, TokenizerState};
 
 pub(in crate::tui::chat::browser) struct ComponentLayout {
     row: Row,
@@ -10,6 +10,7 @@ pub(in crate::tui::chat::browser) struct ComponentLayout {
     hunk: usize,
     lines: usize,
     paragraph: Paragraph<'static>,
+    patch: Option<codiff::Excerpt>,
     scroll: u16,
 }
 
@@ -53,33 +54,21 @@ fn table(text: &str, width: usize) -> Vec<Line<'static>> {
     lines
 }
 
-fn body_lines(item: &Row, expanded: bool, width: usize, hunk: usize) -> Vec<Line<'static>> {
+fn body_lines(item: &Row, expanded: bool, width: usize) -> Vec<Line<'static>> {
     let detail = &item.detail;
     match item.kind {
         Kind::Table => table(detail, width),
         Kind::Group if !expanded => vec![Line::styled("Enter to expand", ink(DIM))],
         Kind::Link => vec![Line::styled("Enter to jump within this page", ink(DIM))],
-        Kind::Code | Kind::Diff => {
+        Kind::Diff => unreachable!("patches have a separate cell layout"),
+        Kind::Code => {
             let mut state = TokenizerState::default();
-            let lang = if item.kind == Kind::Diff {
-                Some(Lang::Diff)
-            } else {
-                tokenizer_for(item.label.rsplit('.').next().unwrap_or_default())
-            };
-            let mut at = 0;
+            let lang = tokenizer_for(item.label.rsplit('.').next().unwrap_or_default());
             detail
                 .lines()
-                .filter_map(|s| {
-                    if s.starts_with("@@") {
-                        at += 1;
-                    }
-                    if hunk != 0 && hunk != at {
-                        return None;
-                    }
-                    Some(match lang {
-                        Some(l) => Line::from(highlight_line(s, l, ink(TEXT), &mut state)),
-                        None => Line::styled(s.to_string(), ink(TEXT)),
-                    })
+                .map(|s| match lang {
+                    Some(l) => Line::from(highlight_line(s, l, ink(TEXT), &mut state)),
+                    None => Line::styled(s.to_string(), ink(TEXT)),
                 })
                 .collect()
         }
@@ -158,16 +147,17 @@ fn prefix(kind: Kind, flag: bool) -> String {
 
 impl Browser {
     pub(super) fn components(&mut self, f: &mut Frame, area: Rect, subtitle: &str) {
-        let area = area.inner(Margin::new(area.width.saturating_sub(174) / 2, 0));
+        let live = self.live_tab();
         let (list, detail) = if self.focus_detail {
             (Rect::default(), area)
         } else if area.width >= 84 {
             let [a, b] = Layout::horizontal([
-                Constraint::Length((area.width * 2 / 5).clamp(32, 58)),
+                Constraint::Length((area.width.saturating_mul(2) / 5).clamp(32, 58)),
                 Constraint::Min(1),
             ])
             .areas(area);
-            (a, b)
+            let gap = if live { 2 } else { 0 };
+            (Rect::new(a.x, a.y, a.width - gap, a.height), b)
         } else {
             let [a, b] = Layout::vertical([
                 Constraint::Length((area.height / 2).max(2)),
@@ -193,7 +183,7 @@ impl Browser {
                 &[][..],
             )
         } else {
-            (&self.sessions[..], &[][..])
+            return;
         };
         let i = self.state.pos.index;
         let Some(selected_row) = rows.get(i) else {
@@ -201,10 +191,21 @@ impl Browser {
         };
         let flag = |id: usize| flags.get(id).copied().unwrap_or(false);
         if !self.focus_detail {
-            fill(f, list, SURFACE_STRONG);
+            if !live {
+                fill(f, list, SURFACE_STRONG);
+            }
             let indicator = format!("{} / {} ", i + 1, rows.len());
             let heading = row(list, 0);
-            line(f, heading, format!(" {subtitle}"), ink(DIM));
+            line(
+                f,
+                heading,
+                format!(" {subtitle}"),
+                if live {
+                    ink(TEXT).add_modifier(Modifier::BOLD)
+                } else {
+                    ink(DIM)
+                },
+            );
             if subtitle.width() + indicator.len() + 2 < list.width as usize {
                 let n = indicator.len() as u16;
                 line(
@@ -219,15 +220,22 @@ impl Browser {
             } else {
                 1
             };
-            let room = (list.height.saturating_sub(1) as usize).div_ceil(stride);
+            let start_y = if live && list.height >= 9 { 2 } else { 1 };
+            let room = (list.height.saturating_sub(start_y) as usize).div_ceil(stride);
             let start = i
                 .saturating_sub(room / 2)
                 .min(rows.len().saturating_sub(room));
             for (offset, (index, item)) in
                 rows.iter().enumerate().skip(start).take(room).enumerate()
             {
-                let r = row(list, (offset * stride + 1) as u16);
-                let mark = if i == index { "›" } else { " " };
+                let r = row(list, (offset * stride) as u16 + start_y);
+                let mark = if live && i == index {
+                    ""
+                } else if i == index {
+                    "›"
+                } else {
+                    " "
+                };
                 let report = self.live_tab()
                     && matches!(self.tab(), Tab::Overview | Tab::Evidence)
                     && item.id.starts_with("run-");
@@ -237,7 +245,10 @@ impl Browser {
                             .iter()
                             .any(|run| run.id() == item.id && run.needs_attention())
                     });
-                let style = if i == index {
+                let style = if i == index && live {
+                    collections::review_selection(f, r);
+                    ink(TEXT).add_modifier(Modifier::BOLD)
+                } else if i == index {
                     selected()
                 } else if alert {
                     ink(DANGER)
@@ -255,21 +266,39 @@ impl Browser {
                 } else {
                     prefix(item.kind, flag(index))
                 };
-                let label = if self.live_tab() && !alert && !report {
+                let label = if live && !alert && !report {
                     format!("{mark}  {}", item.label)
                 } else {
                     format!("{mark} {icon}  {}", item.label)
                 };
+                let r_text = if live && i == index {
+                    Rect::new(r.x + 1, r.y, r.width - 1, 1)
+                } else {
+                    r
+                };
                 line(
                     f,
-                    r,
-                    project::short(&label, r.width.saturating_sub(1) as usize),
+                    r_text,
+                    project::short(&label, r_text.width.saturating_sub(1) as usize),
                     style,
                 );
                 self.hits.push((r, Hit::Row(index)));
             }
         }
-        let pane = detail.inner(Margin::new(if detail.width >= 60 { 3 } else { 1 }, 0));
+        let pane = if self.focus_detail {
+            detail
+        } else if live && detail.height >= 6 {
+            collections::review_card(f, detail);
+            detail.inner(Margin::new(
+                if detail.width >= 60 { 3 } else { 2 },
+                if detail.height >= 12 { 2 } else { 1 },
+            ))
+        } else if live {
+            fill(f, detail, SURFACE_STRONG);
+            detail.inner(Margin::new(1, 0))
+        } else {
+            detail.inner(Margin::new(if detail.width >= 60 { 3 } else { 1 }, 0))
+        };
         let count = if selected_row.kind == Kind::Diff {
             selected_row
                 .detail
@@ -279,7 +308,7 @@ impl Browser {
         } else {
             0
         };
-        let suffix = if count > 0 {
+        let suffix = if count > 0 && (pane.width >= 48 || self.hunk > 0) {
             if self.hunk > 0 {
                 format!("   ·   hunk {} / {count}", self.hunk)
             } else if count == 1 {
@@ -290,46 +319,84 @@ impl Browser {
         } else {
             String::new()
         };
-        let header = row(pane, 0);
-        line(
-            f,
-            header,
-            project::short(
+        // In a stacked layout the selected row already labels the detail.
+        let stacked = live && !self.focus_detail && area.width < 84 && count == 0;
+        let skip = if stacked {
+            0
+        } else {
+            let header = row(pane, 0);
+            let title = project::short(
                 &format!("{}{suffix}", selected_row.label),
                 pane.width as usize,
-            ),
-            strong(),
-        );
-        self.hits.push((header, Hit::Key(K::Enter)));
+            );
+            // Leave the dim engraving in its own palette. Styling the entire
+            // header would turn its dots into a bright stripe.
+            f.buffer_mut()
+                .set_stringn(header.x, header.y, title, header.width as usize, strong());
+            self.hits.push((header, Hit::Key(K::Enter)));
+            if live && pane.height >= 8 {
+                2
+            } else {
+                1
+            }
+        };
         let body = Rect::new(
             pane.x,
-            pane.y + 1,
+            pane.y + skip,
             pane.width,
-            pane.height.saturating_sub(1),
+            pane.height.saturating_sub(skip),
         );
+        if body.is_empty() {
+            return;
+        }
         self.detail_area = Some(body);
         let expanded = flag(i);
         // Keep a short history of small diffs. Highlighting and measuring
         // every hunk on every Up/Down key is expensive. Match actual content
         // too: an ID can survive a refresh or a revision. Keep large or
         // non-diff rows only as the current selection.
+        let split = live && codiff::split(body.width, self.patch_split);
         let history = &mut self.component_layout;
+        let opening_patch = live
+            && selected_row.kind == Kind::Diff
+            && history.front().is_none_or(|c| {
+                c.row != *selected_row
+                    || c.hunk != self.hunk
+                    || c.width != body.width
+                    || c.patch.as_ref().is_some_and(|p| p.split != split)
+            });
         let entry = if let Some(i) = history.iter().position(|c| {
             c.width == body.width
                 && c.hunk == self.hunk
+                && c.patch.as_ref().is_none_or(|p| p.split == split)
                 && c.expanded == expanded
                 && c.row == *selected_row
         }) {
             history.remove(i).unwrap()
         } else {
-            let lines = body_lines(selected_row, expanded, body.width as usize, self.hunk);
-            let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let (patch, paragraph, lines) = if selected_row.kind == Kind::Diff {
+                let patch = codiff::excerpt(
+                    &selected_row.label,
+                    &selected_row.detail,
+                    self.hunk,
+                    body.width,
+                    split,
+                );
+                let lines = patch.len();
+                (Some(patch), Paragraph::default(), lines)
+            } else {
+                let lines = body_lines(selected_row, expanded, body.width as usize);
+                let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+                let lines = paragraph.line_count(body.width);
+                (None, paragraph, lines)
+            };
             ComponentLayout {
                 row: selected_row.clone(),
                 width: body.width,
                 hunk: self.hunk,
                 expanded,
-                lines: paragraph.line_count(body.width),
+                lines,
+                patch,
                 paragraph,
                 scroll: 0,
             }
@@ -343,8 +410,20 @@ impl Browser {
         history.truncate(9);
         history.push_front(entry);
         let cache = history.front_mut().unwrap();
-        let max = cache.lines.saturating_sub(body.height as usize) as u16;
+        let max = cache
+            .lines
+            .saturating_sub(body.height as usize)
+            .min(u16::MAX as usize) as u16;
+        if opening_patch && self.scroll == 0 && body.height < 12 {
+            if let Some(patch) = &cache.patch {
+                self.scroll = patch.initial_scroll(body.height);
+            }
+        }
         self.scroll = self.scroll.min(max);
+        if let Some(patch) = &cache.patch {
+            patch.draw(f, body, self.scroll, &mut self.patch_map);
+            return;
+        }
         if self.scroll != cache.scroll {
             cache.paragraph = std::mem::take(&mut cache.paragraph).scroll((self.scroll, 0));
             cache.scroll = self.scroll;

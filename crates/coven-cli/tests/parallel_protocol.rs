@@ -1051,26 +1051,29 @@ printf 'p42\000\nfcwd\000n%s\000\n' "$FIXTURE_ROOT"
     )?;
     fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755))?;
     let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
-    let result = repo.coven_with_env(
-        [
-            "maintenance",
-            "evidence",
-            "--repository",
-            "example/actual",
-            "--worktree",
-            root.to_str().unwrap(),
-            "--branch",
-            "main",
-            "--head",
-            head.trim(),
-            "--json",
-        ],
-        [
-            ("PATH", path.as_str()),
-            ("FIXTURE_HEAD", head.trim()),
-            ("FIXTURE_ROOT", root.to_str().unwrap()),
-        ],
-    )?;
+    let probe = || {
+        repo.coven_with_env(
+            [
+                "maintenance",
+                "evidence",
+                "--repository",
+                "example/actual",
+                "--worktree",
+                root.to_str().unwrap(),
+                "--branch",
+                "main",
+                "--head",
+                head.trim(),
+                "--json",
+            ],
+            [
+                ("PATH", path.as_str()),
+                ("FIXTURE_HEAD", head.trim()),
+                ("FIXTURE_ROOT", root.to_str().unwrap()),
+            ],
+        )
+    };
+    let result = probe()?;
     assert_success("scoped maintenance evidence", &result);
     let json: serde_json::Value = serde_json::from_slice(&result.stdout)?;
     assert_eq!(json["headSearch"]["total_count"], 1);
@@ -1097,6 +1100,19 @@ printf 'p42\000\nfcwd\000n%s\000\n' "$FIXTURE_ROOT"
             && !stdout.contains("private-title")
             && !stdout.contains("private-surface")
     );
+    let db = rusqlite::Connection::open(&db_path)?;
+    db.execute(
+        "INSERT INTO sessions VALUES ('case-private', ?1, 'running', 'private-title')",
+        [root.to_str().unwrap().to_ascii_uppercase()],
+    )?;
+    let aliased = probe()?;
+    assert_success("case alias refusal", &aliased);
+    let report: serde_json::Value = serde_json::from_slice(&aliased.stdout)?;
+    assert!(report["runtime"]["missingSources"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("sessions")));
+    assert!(report["runtime"]["sessions"].as_array().unwrap().is_empty());
     Ok(())
 }
 
@@ -1150,5 +1166,127 @@ esac
         .contains("worktree changed during evidence collection"));
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn maintenance_absence_checks_ref_and_registration_around_collection() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    repo.git([
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/actual.git",
+    ])?;
+    let root = repo.path.canonicalize()?;
+    let target = root.join(".worktrees/unit");
+    let former = target.to_str().unwrap();
+    repo.git(["worktree", "add", "-b", "topic", former])?;
+    let head = repo.git(["rev-parse", "HEAD"])?;
+    let bin = root.join("bin");
+    fs::create_dir(&bin)?;
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+ *"GET user")
+ case "$CHANGE" in
+  path) mkdir "$FORMER";;
+  branch) git branch -m topic moved;;
+ esac
+ echo '{"id":1}';;
+ *search/issues*) echo '{"total_count":1,"items":[{"number":8,"pull_request":{},"repository_url":"https://api.github.com/repos/example/base"}],"incomplete_results":false}';;
+ *repos/example/base/pulls/8*) printf '{"number":8,"state":"open","draft":false,"head":{"sha":"%s","ref":"different","repo":{"full_name":"fork/source"}},"base":{"sha":"%s","ref":"main","repo":{"full_name":"example/base"}},"merged_at":null}' "$TIP" "$TIP";;
+ *) echo '[]';;
+esac
+"#,
+    )?;
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755))?;
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH")?);
+    let home = root.join(".coven-home");
+    fs::create_dir_all(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    let store = home.join("coven.sqlite3");
+    let db = rusqlite::Connection::open(&store)?;
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o600))?;
+    db.execute_batch("CREATE TABLE sessions(id TEXT,project_root TEXT,status TEXT)")?;
+    let probe = |change: &str, deleted: bool| {
+        let mut cmd = Command::new(coven_bin());
+        cmd.current_dir(&root)
+            .env("COVEN_HOME", &home)
+            .env("PATH", &path)
+            .env("FORMER", former)
+            .env("TIP", head.trim())
+            .env("CHANGE", change)
+            .args([
+                "maintenance",
+                "evidence",
+                "--repository",
+                "example/actual",
+                "--worktree",
+                former,
+                "--branch",
+                "topic",
+                "--head",
+                head.trim(),
+                "--transaction",
+                &"a".repeat(64),
+                "--absent-head",
+                head.trim(),
+                "--json",
+            ]);
+        if deleted {
+            cmd.arg("--branch-deleted");
+        }
+        cmd.output()
+    };
+    let refused = |out: Output| {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    };
+    refused(probe("", false)?);
+    fs::rename(&target, root.join("parked"))?;
+    refused(probe("", false)?);
+    fs::rename(root.join("parked"), &target)?;
+    repo.git(["worktree", "remove", former])?;
+    std::os::unix::fs::symlink("missing", &target)?;
+    refused(probe("", false)?);
+    fs::remove_file(&target)?;
+    let out = probe("", false)?;
+    assert_success("branch-only evidence", &out);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(
+        json["headSearch"]["pullRequests"][0]["head"]["repo"]["full_name"],
+        "fork/source"
+    );
+    assert_eq!(json["scope"]["absence"]["absentHead"], head.trim());
+    assert_eq!(json["scope"]["absence"]["transaction"], "a".repeat(64));
+    assert_eq!(json["scope"]["absence"]["branchDeleted"], false);
+    assert_eq!(json["runtime"]["sessions"], serde_json::json!([]));
+    assert!(!json["runtime"]["missingSources"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("sessions")));
+    db.execute(
+        "INSERT INTO sessions VALUES ('private',?1,'running')",
+        [former],
+    )?;
+    let busy = probe("", false)?;
+    assert_success("report incomplete session coverage", &busy);
+    let json: serde_json::Value = serde_json::from_slice(&busy.stdout)?;
+    assert!(json["runtime"]["missingSources"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("sessions")));
+    assert!(!String::from_utf8_lossy(&busy.stdout).contains("\"private\""));
+    refused(probe("", true)?);
+    refused(probe("path", false)?);
+    fs::remove_dir(&target)?;
+    refused(probe("branch", false)?);
+    refused(probe("", false)?);
+    assert_success("deleted ref evidence", &probe("", true)?);
+    repo.git(["symbolic-ref", "refs/heads/topic", "refs/heads/main"])?;
+    refused(probe("", false)?);
     Ok(())
 }

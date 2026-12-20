@@ -42,6 +42,8 @@ mod slots;
 mod startup_failure;
 #[cfg(any(windows, test))]
 mod windows;
+#[cfg(any(windows, test))]
+mod windows_pty_stop;
 #[cfg(all(unix, test))]
 pub use http::serve_next_connection;
 use http::*;
@@ -77,6 +79,8 @@ pub use recovery::{serve_next_tcp_connection, MAX_TCP_BODY_BYTES};
 pub use runtime::LiveSessionRuntime;
 #[cfg(test)]
 use runtime::*;
+#[cfg(all(windows, not(test)))]
+use runtime::{LiveSessionRegistration, RuntimeKiller};
 #[cfg(windows)]
 pub use windows::serve_forever;
 #[cfg(any(windows, test))]
@@ -256,6 +260,16 @@ impl std::fmt::Display for NotLiveError {
 }
 
 impl std::error::Error for NotLiveError {}
+
+/// Still running and cancellable, but permission covered only the initial prompt.
+#[derive(Debug)]
+pub(crate) struct EditTurnClosed;
+impl std::fmt::Display for EditTurnClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("An approved edit turn cannot accept follow-ups")
+    }
+}
+impl std::error::Error for EditTurnClosed {}
 
 /// Privacy-safe launch disposition: runtime ownership may still be registered
 /// after cleanup failed, so callers must preserve an active, killable state.
@@ -3686,6 +3700,75 @@ mod tests {
     }
 
     #[test]
+    fn registration_and_event_writes_take_turns_in_one_runtime() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let runtime = LiveSessionRuntime::try_with_coven_home(home.path().to_owned())?;
+        let turns = runtime.event_writer.as_ref().unwrap().write_turns();
+        let writer = runtime.registration_writer().unwrap();
+        let conn = crate::store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        {
+            let _turn = writer.turns().for_connection(&conn)?.unwrap();
+            assert!(turns.try_enter(std::time::Duration::ZERO).is_none());
+        }
+        assert!(turns.try_enter(std::time::Duration::ZERO).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn transport_actions_do_not_hold_the_database_turn() -> Result<()> {
+        struct Probe(crate::store::registration::WriteTurns);
+
+        impl Write for Probe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                assert!(self.0.try_enter(std::time::Duration::ZERO).is_some());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl RuntimeKiller for Probe {
+            fn kill(&mut self) -> Result<()> {
+                assert!(self.0.try_enter(std::time::Duration::ZERO).is_some());
+                Ok(())
+            }
+        }
+
+        let home = tempfile::tempdir()?;
+        let conn = crate::store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        crate::store::insert_session(&conn, &session_record("probe"))?;
+        let runtime = LiveSessionRuntime::try_with_coven_home(home.path().to_owned())?;
+        let turns = runtime.event_writer.as_ref().unwrap().write_turns();
+        runtime.register(
+            "probe".into(),
+            Box::new(Probe(turns.clone())),
+            Box::new(Probe(turns)),
+        )?;
+        for (path, body) in [
+            ("/sessions/probe/input", Some(r#"{"data":"hello"}"#)),
+            ("/sessions/probe/kill", None),
+        ] {
+            let response = crate::api::handle_request_with_runtime(
+                "POST",
+                path,
+                home.path(),
+                None,
+                body,
+                &runtime,
+            )?;
+            assert_eq!(response.status, 202);
+        }
+        let kinds: Vec<_> = crate::store::list_events(&conn, "probe")?
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, ["input", "kill"]);
+        Ok(())
+    }
+
+    #[test]
     fn live_runtime_reaps_registered_session_on_observed_exit() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let conn = crate::store::open_store(&temp_dir.path().join("coven.sqlite3"))?;
@@ -5056,6 +5139,32 @@ mod tests {
     }
 
     #[test]
+    fn agy_edit_turn_accepts_only_the_initial_message() -> Result<()> {
+        let runtime = LiveSessionRuntime::default();
+        let writer = SharedBuffer::default();
+        let mut launch = stream_launch_fixture("edit", "write notes\nsecond line");
+        launch.harness = "agy".into();
+        launch.launch_policy = Some(crate::harness::LaunchPolicy::AntigravityEditTurn);
+        runtime.register_kind(
+            launch.id.clone(),
+            LiveSessionKind::EditTurn,
+            Box::new(writer.clone()),
+            Box::new(RecordingKiller::default()),
+        )?;
+        let extra = || runtime.send_input("edit", &json!({"data":"another task"}));
+        assert!(extra().is_err());
+        runtime.deliver_initial_stream_prompt(&launch)?;
+        assert!(extra().is_err());
+        assert_eq!(writer.text().lines().count(), 1);
+        assert_eq!(
+            Arc::strong_count(&writer.data),
+            1,
+            "stdin must close after delivery"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn main_session_startup_cleanup_failure_returns_while_writer_remains_owned() -> Result<()> {
         struct HeldWriter {
             entered: std::sync::mpsc::Sender<()>,
@@ -5491,6 +5600,7 @@ mod tests {
         assert_eq!(runtime.live_session_accepts_turn("missing")?, None);
         for (id, kind, expected) in [
             ("stream", LiveSessionKind::Stream, true),
+            ("edit", LiveSessionKind::EditTurn, false),
             ("one-shot", LiveSessionKind::Pty, false),
         ] {
             runtime.register_kind(

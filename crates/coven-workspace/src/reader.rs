@@ -1,10 +1,11 @@
 //! Read-only sources. Documents never enter a chat input, command or model request.
 use crate::{clean, review::Record, Scope};
-use reqwest::{blocking::Client, redirect, Url};
+use reqwest::Url;
 mod document;
 pub mod github;
+mod transport;
 pub use document::BlockKind;
-use std::{io::Read, sync::mpsc, time::Duration};
+use std::{io::Read, sync::mpsc};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const LIMIT: u64 = 2_000_000;
@@ -106,50 +107,44 @@ impl Page {
         Self::parse(url, &html)
     }
     fn fetch_html(url: &Url) -> Result<String> {
-        let client = Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .referer(false)
-            .redirect(redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(4))
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| FAILED)?;
-        let response = client
-            .get(url.clone())
-            .header("Accept", "text/html")
-            .send()
-            .map_err(|_| FAILED)?;
-        if response.status().is_redirection() {
-            return Err("Redirect refused");
-        }
+        Self::fetch_text(url, "text/html")
+    }
+    fn fetch_text(url: &Url, mime: &str) -> Result<String> {
+        Self::fetch_bounded(url, mime, LIMIT)
+    }
+    fn fetch_bounded(url: &Url, mime: &str, limit: u64) -> Result<String> {
+        let response = Self::response(url, mime, &[mime])?;
+        Self::read_text(response, limit)
+    }
+    fn response(url: &Url, accept: &str, allowed: &[&str]) -> Result<reqwest::blocking::Response> {
+        let response = transport::get(url, accept)?;
         if response.status() != 200
             || !response
                 .headers()
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|s| {
-                    s.split(';')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .eq_ignore_ascii_case("text/html")
+                    let mime = s.split(';').next().unwrap_or("").trim();
+                    allowed.iter().any(|item| mime.eq_ignore_ascii_case(item))
                 })
         {
             return Err(FAILED);
         }
-        Self::read_html(response)
+        Ok(response)
     }
-    fn read_html(response: impl Read) -> Result<String> {
+    fn read_text(response: impl Read, limit: u64) -> Result<String> {
+        String::from_utf8(Self::read_bytes(response, limit)?).map_err(|_| "Expected UTF-8")
+    }
+    fn read_bytes(response: impl Read, limit: u64) -> Result<Vec<u8>> {
         let mut bytes = vec![];
         response
-            .take(LIMIT + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| FAILED)?;
-        if bytes.len() as u64 > LIMIT {
+        if bytes.len() as u64 > limit {
             return Err("Page too large");
         }
-        String::from_utf8(bytes).map_err(|_| "Expected UTF-8")
+        Ok(bytes)
     }
 }
 
@@ -376,13 +371,15 @@ mod tests {
     fn body_limit_is_enforced_before_parsing_and_despite_missing_length() {
         let data = vec![b'x'; LIMIT as usize + 8];
         let mut stream = data.as_slice();
-        assert_eq!(Page::read_html(&mut stream), Err("Page too large"));
+        assert_eq!(Page::read_text(&mut stream, LIMIT), Err("Page too large"));
         assert_eq!(stream.len(), 7);
         assert_eq!(
-            Page::read_html(&data[..LIMIT as usize]).unwrap().len(),
+            Page::read_text(&data[..LIMIT as usize], LIMIT)
+                .unwrap()
+                .len(),
             LIMIT as usize
         );
-        assert_eq!(Page::read_html(&[0xff][..]), Err("Expected UTF-8"));
+        assert_eq!(Page::read_text(&[0xff][..], LIMIT), Err("Expected UTF-8"));
     }
     #[test]
     fn reject_ambient_access_and_path_confusion() {

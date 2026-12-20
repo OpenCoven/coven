@@ -115,6 +115,18 @@ class ClassifyTest(unittest.TestCase):
                 self.assertTrue(result['npm_packaging'])
                 self.assertFalse(result['workflow'])
 
+    def test_packaged_recovery_keeps_rust_and_runs_native_packaging(self):
+        for path in (
+            'scripts/packaged-recovery.mjs',
+            'scripts/packaged-recovery-test.mjs',
+            'scripts/fixtures/fake-harness-windows.rs',
+        ):
+            with self.subTest(path=path):
+                result = self.classify(path)
+                self.assertTrue(result['npm_packaging'])
+                self.assertTrue(result['rust'])
+                self.assertFalse(result['workflow'])
+
     def test_engine_install(self):
         result = self.classify('crates/coven-cli/src/engine_install.rs')
         self.assertTrue(result['rust'])

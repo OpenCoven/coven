@@ -41,7 +41,10 @@ pub use events::{
     insert_event_with_privacy_and_adoption, insert_json_event, list_events,
     list_events_with_options,
 };
-pub(crate) use events::{get_event_by_seq, list_event_candidates, resolve_event_after_rowid};
+pub(crate) use events::{
+    get_event_by_seq, insert_event_with_compiled_privacy,
+    insert_output_event_with_compiled_privacy, list_event_candidates, resolve_event_after_rowid,
+};
 pub use handoffs::{
     acknowledge_handoff, acquire_session_input_lease, acquire_session_input_lease_and_adopt,
     acquire_session_input_lease_and_adopt_with_authority, claim_handoff, create_handoff,

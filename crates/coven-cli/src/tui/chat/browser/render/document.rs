@@ -145,10 +145,6 @@ impl Browser {
         let sidebar = body.width >= 103
             && body.height >= 14
             && (!headings.is_empty() || items.iter().any(|i| i.link.is_some()));
-        let body = body.inner(Margin::new(
-            body.width.saturating_sub(if sidebar { 142 } else { 96 }) / 2,
-            0,
-        ));
         let (main, aside) = if sidebar {
             let width = (body.width / 3).clamp(30, 40);
             (

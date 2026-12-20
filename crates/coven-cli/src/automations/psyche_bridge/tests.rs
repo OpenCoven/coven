@@ -1900,6 +1900,8 @@ mod pair_outcomes {
     use super::*;
     use crate::automations::contract::canonical_json::sha256_hex;
 
+    mod reports;
+
     const ORIGINAL: &str = "coven.psyche.two-lane-digest.v1";
     const OUTCOME: &str = "coven.psyche.two-lane-digest.v2";
     const EXECUTION: &str = "psyche-execution:01K6METTTA1HY0JWWPMAT8BPF8";
@@ -2999,6 +3001,181 @@ mod pair_outcomes {
     }
 
     #[test]
+    fn finite_subject_requires_owner_local_exact_request_and_installed_host() {
+        let reference = format!("registration:v1:{}", "d".repeat(64));
+        let (home, _project, _) = finite_definition("first-run", Some(&reference));
+        let action = "coven.automations.psyche.finite.subject.v1";
+        assert!(ACTIONS.contains(&action));
+        let body = json!({
+            "action": action, "automationId": "digest", "expectedRevision": 1,
+            "expectedReference": reference
+        });
+        let before = home.conn.total_changes();
+        assert!(execute(&body, &home.conn, CommandAuthority::Unauthenticated).is_err());
+        // No installed producer in this home. The bridge must not guess the workers.
+        assert!(execute(&body, &home.conn, CommandAuthority::OwnerLocal).is_err());
+        for (key, bad) in [
+            ("expectedRevision", json!(1.5)),
+            ("expectedReference", Value::Null),
+            ("subject", json!({})),
+            ("checker", json!(sha("substituted"))),
+            ("confirmRegistration", json!(true)),
+        ] {
+            let mut changed = body.clone();
+            changed[key] = bad;
+            assert!(execute(&changed, &home.conn, CommandAuthority::OwnerLocal).is_err());
+        }
+        assert_eq!(before, home.conn.total_changes());
+    }
+
+    fn subject_capabilities() -> Value {
+        json!({
+            "profile":OUTCOME, "workerAdmission":WORKER_ADMISSION,
+            "workerEnrollment":enrollment()
+        })
+    }
+
+    #[test]
+    fn finite_subject_returns_only_observed_pins_without_writing_or_issuing() {
+        let reference = format!("registration:v1:{}", "c".repeat(64));
+        let (home, _project, terms) = finite_definition("corrected", Some(&reference));
+        let before = home.conn.total_changes();
+        home.conn.pragma_update(None, "query_only", true).unwrap();
+        let read = || {
+            finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+                assert!(home.conn.is_autocommit());
+                Ok(subject_capabilities())
+            })
+            .unwrap()
+        };
+        let report = read();
+        assert_eq!(read(), report);
+        let subject = &report["subject"];
+        let d = &subject["dispatch"];
+        assert_eq!(d["automation"], "digest");
+        assert_eq!(d["revision"], 1);
+        assert_eq!(d["definition"], format!("sha256:{}", terms.definition));
+        assert_eq!(d["principal"], terms.principal);
+        assert_eq!(d["identity"], terms.familiar_revision);
+        assert_eq!(d["declaration"], format!("sha256:{}", terms.declaration));
+        let identity = json!({
+            "principalId":terms.principal, "authorizationProofRef":d["proof"],
+            "authenticationState":"authenticated"
+        });
+        assert_eq!(
+            report,
+            json!({
+                "profile": "psyche.finite-subject.v1", "status":"observed",
+                "reference":reference, "subject":subject,
+                "familiar":digest(&json!(["psyche.finite-subject.v1",subject])).unwrap(),
+                "principal":digest(&json!(["psyche.automation.v1",identity])).unwrap(),
+                "checker":terms.checker
+            })
+        );
+        assert!(serde_json::to_vec(&report).unwrap().len() <= 8192);
+        assert_eq!(home.conn.total_changes(), before);
+    }
+
+    #[test]
+    fn finite_subject_refuses_stale_or_unregistered_definitions_before_host() {
+        let reference = format!("registration:v1:{}", "e".repeat(64));
+        let (home, _project, terms) = finite_definition("corrected", Some(&reference));
+        let before = home.conn.total_changes();
+        let refuse = |id, revision, pin: &str| {
+            assert!(finite::subject::observe(&home.conn, id, revision, pin, || {
+                panic!("must not negotiate")
+            })
+            .is_err());
+        };
+        refuse("other", 1, &reference);
+        refuse("digest", 0, &reference);
+        refuse("digest", 2, &reference);
+        refuse("digest", u64::MAX, &reference);
+        refuse("digest", 1, &terms.pin);
+        refuse("digest", 1, &format!("registration:v1:{}", "f".repeat(64)));
+        assert_eq!(before, home.conn.total_changes());
+        let (legacy, _project, _) = finite_setup("corrected");
+        assert!(
+            finite::subject::observe(&legacy.conn, "digest", 1, &reference, || {
+                panic!("direct pins have no registration")
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn finite_subject_checks_the_current_pair_before_new_consent() {
+        let mut caps = subject_capabilities();
+        let checker = digest(&caps["workerEnrollment"]).unwrap();
+        let report = json!({"terms":{"checker":checker}});
+        finite::subject::check_readback(&report, &caps).unwrap();
+        assert!(finite::subject::check_readback(&Value::Null, &caps).is_err());
+        caps["workerEnrollment"]["verifier"]["id"] = json!("replacement:verifier");
+        Workers::parse(&caps["workerEnrollment"]).unwrap();
+        assert!(finite::subject::check_readback(&report, &caps).is_err());
+        let mut next = report;
+        next["terms"]["checker"] = json!(digest(&caps["workerEnrollment"]).unwrap());
+        finite::subject::check_readback(&next, &caps).unwrap();
+        caps["workerAdmission"] = Value::Null;
+        assert!(finite::subject::check_readback(&next, &caps).is_err());
+    }
+
+    #[test]
+    fn finite_subject_refuses_changed_familiar_and_invalid_enrollment() {
+        let reference = format!("registration:v1:{}", "e".repeat(64));
+        let (home, _project, _) = finite_definition("corrected", Some(&reference));
+        let before = home.conn.total_changes();
+        for (key, value) in [
+            ("workerAdmission", Value::Null),
+            ("workerAdmission", json!("other")),
+            ("profile", json!(ORIGINAL)),
+            ("workerEnrollment", Value::Null),
+            ("workerEnrollment", json!({})),
+        ] {
+            let mut caps = subject_capabilities();
+            caps[key] = value;
+            assert!(
+                finite::subject::observe(&home.conn, "digest", 1, &reference, || Ok(caps)).is_err()
+            );
+        }
+        let changed = finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+            home.write("sage", "IDENTITY.md", "different declaration");
+            Ok(subject_capabilities())
+        });
+        assert!(changed.is_err());
+        assert!(
+            finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+                panic!("changed files must fail before negotiation")
+            })
+            .is_err()
+        );
+        assert_eq!(before, home.conn.total_changes());
+    }
+
+    #[test]
+    fn finite_subject_refuses_owner_pause_while_negotiating() {
+        let reference = format!("registration:v1:{}", "d".repeat(64));
+        let (home, _project, _) = finite_definition("corrected", Some(&reference));
+        let observed = finite::subject::observe(&home.conn, "digest", 1, &reference, || {
+            let (_, response) = route_action_with_authority(
+                json!({"action":"coven.automations.definition.pause.v1","id":"digest",
+                    "expectedRevision":1,"adoptionKey":"pause:draft:1"}),
+                &home.conn,
+                &NoopSessionRuntime,
+                CommandAuthority::OwnerLocal,
+            );
+            assert!(response.accepted);
+            Ok(subject_capabilities())
+        });
+        assert!(observed.is_err());
+        assert!(
+            crate::automations::owner_grants::current_and_active(&home.conn, "digest", 1)
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn finite_registration_rejects_malformed_references_and_other_profiles() {
         let project = tempfile::tempdir().unwrap();
         let mut def = digest_definition(project.path(), "ACTIVE");
@@ -3023,10 +3200,11 @@ mod pair_outcomes {
         }
     }
 
-    #[test]
-    fn finite_registration_binds_the_owner_once_and_charges_only_the_accepted_pin() {
+    mod inspection;
+
+    fn accepted_registration() -> (Home, tempfile::TempDir, finite::Terms, Value) {
         let reference = format!("registration:v1:{}", "b".repeat(64));
-        let (mut home, _project, mut t) = finite_definition("corrected", Some(&reference));
+        let (home, project, mut t) = finite_definition("corrected", Some(&reference));
         assert!(run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).is_err());
         assert!(packet(&home.conn, KEY).unwrap().is_none());
 
@@ -3069,7 +3247,132 @@ mod pair_outcomes {
         assert!(run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).is_err());
         assert!(packet(&home.conn, KEY).unwrap().is_none());
 
-        finite::acceptance::exercise(&home.conn, home.path(), &t).unwrap();
+        let ticket = finite::acceptance::exercise(&home.conn, home.path(), &t).unwrap();
+        (home, project, t, ticket)
+    }
+
+    #[test]
+    fn finite_lifecycle_requires_exact_confirmation_and_preserves_unsettled_charges() {
+        let (home, _project, terms, ticket) = accepted_registration();
+        let status = json!({
+            "action":"coven.automations.psyche.finite.status.v1",
+            "ticket":ticket, "expectedFingerprint":terms.pin, "expectedPrincipalId":terms.principal
+        });
+        let call = |cmd: &Value| execute(cmd, &home.conn, CommandAuthority::OwnerLocal);
+        let mut revoke = status.clone();
+        revoke["action"] = json!("coven.automations.psyche.finite.revoke.v1");
+        let before = home.conn.total_changes();
+        assert!(call(&revoke).is_err());
+        revoke["confirmRevocation"] = json!(false);
+        assert!(call(&revoke).is_err());
+        revoke["confirmRevocation"] = json!(true);
+        for cmd in [&status, &revoke] {
+            assert!(execute(cmd, &home.conn, CommandAuthority::Unauthenticated).is_err());
+            for key in ["expectedPrincipalId", "expectedFingerprint", "remaining"] {
+                let mut different = cmd.clone();
+                different[key] = json!("changed");
+                assert!(call(&different).is_err());
+            }
+            let mut swapped = cmd.clone();
+            swapped["ticket"]["actionDigest"] = json!(sha("another request"));
+            assert!(call(&swapped).is_err());
+        }
+        let original = call(&status).unwrap();
+        assert_eq!(original["status"], "registered");
+        assert_eq!(
+            original["checks"],
+            json!({"limit":1,"spent":0,"remaining":1})
+        );
+        assert_eq!(
+            original["repairs"],
+            json!({"limit":1,"spent":0,"remaining":1})
+        );
+        assert_eq!(original["checksWithoutSettlement"], 0);
+        assert_eq!(home.conn.total_changes(), before);
+
+        let accepted = run(dispatch(OUTCOME), &home.conn, home.path(), pair_host).unwrap();
+        let reserved = call(&status).unwrap();
+        assert_eq!(
+            reserved["checks"],
+            json!({"limit":1,"spent":1,"remaining":0})
+        );
+        assert_eq!(reserved["checksWithoutSettlement"], 1);
+        assert_eq!(reserved["status"], "check_budget_exhausted");
+        let stopped = execute(&revoke, &reopen(&home), CommandAuthority::OwnerLocal).unwrap();
+        assert_eq!(stopped["status"], "revoked");
+        assert_eq!(stopped["ticket"], ticket);
+        assert_eq!(stopped["fingerprint"], terms.pin);
+        assert_eq!(call(&revoke).unwrap(), stopped);
+        let tx = home.conn.unchecked_transaction().unwrap();
+        assert!(finite::entry(&tx, &accepted["packet"]).is_err());
+        tx.rollback().unwrap();
+        let after = call(&status).unwrap();
+        assert_eq!(after["status"], "revoked");
+        assert_eq!(after["checksWithoutSettlement"], 1);
+        assert_eq!(after["checks"], reserved["checks"]);
+        assert_eq!(after["repairs"], original["repairs"]);
+        let lookup = json!({"action":"coven.automations.psyche.finite.lookup.v1","operation":ticket["operation"]});
+        assert_eq!(call(&lookup).unwrap()["status"], "registered");
+        assert_eq!(
+            home.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_psyche_finite_v1 WHERE kind='revoked'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn finite_lifecycle_stop_wins_before_reservation_and_survives_restart() {
+        let (home, _project, terms, ticket) = accepted_registration();
+        let revoke = json!({
+            "action":"coven.automations.psyche.finite.revoke.v1","ticket":ticket,
+            "expectedFingerprint":terms.pin,"expectedPrincipalId":terms.principal,
+            "confirmRevocation":true
+        });
+        home.conn.execute_batch("CREATE TEMP TRIGGER refuse_stop BEFORE INSERT ON automation_psyche_finite_v1 WHEN NEW.kind='revoked' BEGIN SELECT RAISE(ABORT,'stop fault'); END;").unwrap();
+        assert!(execute(&revoke, &home.conn, CommandAuthority::OwnerLocal).is_err());
+        assert_eq!(
+            home.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM automation_psyche_finite_v1 WHERE kind='revoked'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        home.conn
+            .execute_batch("DROP TRIGGER temp.refuse_stop")
+            .unwrap();
+        let stopped = execute(&revoke, &home.conn, CommandAuthority::OwnerLocal).unwrap();
+        let conn = reopen(&home);
+        assert_eq!(
+            execute(&revoke, &conn, CommandAuthority::OwnerLocal).unwrap(),
+            stopped
+        );
+        assert!(run(dispatch(OUTCOME), &conn, home.path(), pair_host).is_err());
+        assert!(packet(&conn, KEY).unwrap().is_none());
+        assert!(!home.path().join("observed").exists());
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM automation_psyche_finite_v1 WHERE kind='check'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn finite_registration_binds_the_owner_once_and_charges_only_the_accepted_pin() {
+        let (mut home, _project, t, ticket) = accepted_registration();
+        let reference = t.registration.as_ref().unwrap().reference.clone();
+        let status = json!({"action":"coven.automations.psyche.finite.status.v1","ticket":ticket,"expectedFingerprint":t.pin,"expectedPrincipalId":t.principal});
         let tx = home.conn.unchecked_transaction().unwrap();
         let mut other: finite::Terms = serde_json::from_value(json!(t)).unwrap();
         other.pin = sha("other agreement");
@@ -3106,6 +3409,11 @@ mod pair_outcomes {
         finite::revoke(&tx, &t.pin).unwrap();
         assert!(finite::entry(&tx, &accepted["packet"]).is_err());
         tx.rollback().unwrap();
+        let rolled_back = execute(&status, &home.conn, CommandAuthority::OwnerLocal).unwrap();
+        assert_eq!(rolled_back["repairs"]["spent"], 0);
+        let tx = home.conn.unchecked_transaction().unwrap();
+        assert!(finite::reserve_repair(&tx, home.path(), &t.pin, KEY).unwrap());
+        tx.commit().unwrap();
         let (_, paused) = route_action_with_authority(
             json!({"action":"coven.automations.definition.pause.v1","id":"digest","expectedRevision":1,"adoptionKey":"pause:registered"}),
             &home.conn,
@@ -3113,10 +3421,26 @@ mod pair_outcomes {
             CommandAuthority::OwnerLocal,
         );
         assert!(paused.accepted);
+        let snapshot = execute(&status, &home.conn, CommandAuthority::OwnerLocal).unwrap();
+        assert_eq!(snapshot["status"], "paused");
+        assert_eq!(snapshot["checksWithoutSettlement"], 0);
+        assert_eq!(snapshot["checks"]["spent"], 1);
+        assert_eq!(
+            snapshot["repairs"],
+            json!({"limit":1,"spent":1,"remaining":0})
+        );
         let tx = home.conn.unchecked_transaction().unwrap();
         assert!(finite::entry(&tx, &accepted["packet"]).is_err());
         assert!(finite::reserve_repair(&tx, home.path(), &t.pin, KEY).is_err());
         tx.rollback().unwrap();
+        let mut revoke = status.clone();
+        revoke["action"] = json!("coven.automations.psyche.finite.revoke.v1");
+        revoke["confirmRevocation"] = json!(true);
+        execute(&revoke, &home.conn, CommandAuthority::OwnerLocal).unwrap();
+        let stopped = execute(&status, &reopen(&home), CommandAuthority::OwnerLocal).unwrap();
+        assert_eq!(stopped["status"], "revoked");
+        assert_eq!(stopped["checks"], snapshot["checks"]);
+        assert_eq!(stopped["repairs"], snapshot["repairs"]);
     }
 
     #[test]

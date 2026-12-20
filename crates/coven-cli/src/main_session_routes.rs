@@ -172,7 +172,11 @@ fn canonical_root(value: Option<&str>) -> Result<Option<String>> {
 
 /// File references only: clients stage uploads inside the project before a turn.
 /// Canonicalization rejects traversal and symlinks escaping the project root.
-fn prompt_with_attachments(prompt: &str, payload: &Value, root: Option<&str>) -> Result<String> {
+pub(crate) fn prompt_with_attachments(
+    prompt: &str,
+    payload: &Value,
+    root: Option<&str>,
+) -> Result<String> {
     let Some(value) = payload.get("attachments").filter(|value| !value.is_null()) else {
         return Ok(prompt.to_owned());
     };

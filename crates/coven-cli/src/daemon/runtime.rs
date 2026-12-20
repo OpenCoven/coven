@@ -285,6 +285,7 @@ impl Drop for LiveLaunchAdmission {
 pub(super) enum LiveSessionKind {
     Pty,
     Stream,
+    EditTurn,
 }
 
 /// Registered live session. `input` and `killer` each sit behind their own
@@ -306,6 +307,8 @@ pub(super) struct LiveSessionRegistration {
     pub(super) stream_turns: Mutex<crate::stream_turn_state::StreamTurnState>,
     pub(super) writer: Mutex<Option<crate::maintenance_gate::WriterLease>>,
     pub(super) event_order: Mutex<()>,
+    #[cfg(any(windows, test))]
+    pub(super) pty_drained: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
     /// A scoped read launch's admitted launch: the attempt's channel and its
     /// launch folder. The registry owns it for the session's life, and it is
     /// finished when the session exits, is killed or is stopped by shutdown.
@@ -320,6 +323,8 @@ impl LiveSessionRegistration {
             stream_turns: Mutex::new(crate::stream_turn_state::StreamTurnState::default()),
             writer: Mutex::new(writer),
             event_order: Mutex::new(()),
+            #[cfg(any(windows, test))]
+            pty_drained: std::sync::OnceLock::new(),
             #[cfg(unix)]
             scoped: Mutex::new(None),
         }
@@ -438,7 +443,9 @@ impl LiveSessionRuntime {
         // snapshot; each request still checks durable continuity itself.
         let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
-            registration: Default::default(),
+            registration: crate::store::registration::RegistrationWriter::with_turns(
+                event_writer.write_turns(),
+            ),
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
@@ -1624,6 +1631,21 @@ impl LiveSessionRuntime {
                 );
             }
             let stream_protocol = crate::harness::declared_stream_protocol(&launch.harness);
+            let edit_turn = matches!(
+                launch.launch_policy,
+                Some(crate::harness::LaunchPolicy::AntigravityEditTurn)
+            );
+            if edit_turn {
+                anyhow::ensure!(
+                    launch.harness == "agy"
+                        && launch.stream_text
+                        && !strict_containment
+                        && !launch.prompt.trim().is_empty()
+                        && launch.cwd == launch.project_root
+                        && stream_protocol == crate::harness::StreamProtocol::AgyStreamJson,
+                    "Expected one Antigravity project edit"
+                );
+            }
             let (piped, _provisional_killer) = launch_admission.spawn_owned(|publish| {
                 let piped = pty_runner::spawn_piped_stream_session(
                     &command,
@@ -1641,7 +1663,11 @@ impl LiveSessionRuntime {
             let activation = piped.activate(|input, process_tree| {
                 self.register_kind_with_registration(
                     launch.id.clone(),
-                    LiveSessionKind::Stream,
+                    if edit_turn {
+                        LiveSessionKind::EditTurn
+                    } else {
+                        LiveSessionKind::Stream
+                    },
                     input,
                     Box::new(process_tree),
                     registration,
@@ -1716,11 +1742,16 @@ impl LiveSessionRuntime {
         }
 
         let (input, provisional_killer) = launch_admission.spawn_owned(|publish| {
+            // Arm before spawn, even when the child exits immediately.
+            #[cfg(windows)]
+            let drained = super::windows_pty_stop::arm(&registration)?;
             let detached = pty_runner::spawn_detached_with_observer(&command, observer)?;
             let killer: Box<dyn RuntimeKiller> = Box::new(DetachedPtyKiller {
                 killer: detached.killer,
                 process_id: detached.process_id,
             });
+            #[cfg(windows)]
+            let killer = super::windows_pty_stop::wrap(killer, drained);
             publish(killer)?;
             Ok(detached.input)
         })?;
@@ -1775,7 +1806,7 @@ impl LiveSessionRuntime {
         launch: &SessionLaunch,
         budget: Duration,
     ) -> Result<()> {
-        let input = {
+        let (input, edit_turn) = {
             let sessions = self
                 .sessions
                 .lock()
@@ -1786,7 +1817,10 @@ impl LiveSessionRuntime {
                 })
             })?;
             anyhow::ensure!(
-                session.kind == LiveSessionKind::Stream,
+                matches!(
+                    session.kind,
+                    LiveSessionKind::Stream | LiveSessionKind::EditTurn
+                ),
                 "initial stream prompt requires a stream process"
             );
             session
@@ -1795,7 +1829,10 @@ impl LiveSessionRuntime {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("stream turn state lock poisoned"))?
                 .begin();
-            Arc::clone(&session.input)
+            (
+                Arc::clone(&session.input),
+                session.kind == LiveSessionKind::EditTurn,
+            )
         };
         let prompt = launch.prompt.clone();
         let (completed_tx, completed_rx) = std::sync::mpsc::sync_channel(1);
@@ -1805,7 +1842,16 @@ impl LiveSessionRuntime {
                 let result = input
                     .lock()
                     .map_err(|_| anyhow::anyhow!("live session input lock poisoned"))
-                    .and_then(|mut input| write_stream_message(input.as_mut(), &prompt));
+                    .and_then(|mut input| {
+                        if edit_turn {
+                            // EOF after the approved message, even if the write fails.
+                            let mut once =
+                                std::mem::replace(&mut *input, Box::new(std::io::sink()));
+                            write_stream_message(once.as_mut(), &prompt)
+                        } else {
+                            write_stream_message(input.as_mut(), &prompt)
+                        }
+                    });
                 let _ = completed_tx.send(result);
             })
             .context("failed to start bounded main-session prompt delivery")?;
@@ -1843,6 +1889,13 @@ impl LiveSessionRuntime {
             .cloned();
         let delivery = match startup {
             Some(monitor) => self.write_initial_stream_prompt_bounded(launch, monitor.remaining()),
+            None if matches!(
+                launch.launch_policy,
+                Some(crate::harness::LaunchPolicy::AntigravityEditTurn)
+            ) =>
+            {
+                self.write_initial_stream_prompt_bounded(launch, Duration::from_secs(30))
+            }
             None => SessionRuntime::send_input(
                 self,
                 &launch.id,
@@ -1932,6 +1985,7 @@ impl LiveSessionRuntime {
                     .flush()
                     .context("failed to flush live session input")?;
             }
+            LiveSessionKind::EditTurn => return Err(EditTurnClosed.into()),
             LiveSessionKind::Stream => {
                 // Reserve before writing: the child may return a result before
                 // the write call returns. Failed writes leave idleness unknown.
@@ -2164,6 +2218,12 @@ pub(super) fn output_observer_with_cleanup(
             let registration = cleanup
                 .as_ref()
                 .map(|cleanup| Arc::clone(&cleanup.registration));
+            // Output is closed under the observer lock. Signal before taking
+            // event_order because Stop holds it until the kill record commits.
+            #[cfg(any(windows, test))]
+            if let Some(tx) = registration.as_ref().and_then(|r| r.pty_drained.get()) {
+                let _ = tx.send(());
+            }
             let _event_order = registration.as_ref().map(|registration| {
                 registration
                     .event_order
