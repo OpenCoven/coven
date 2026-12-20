@@ -249,7 +249,21 @@ impl Graphics {
         });
     }
     pub(super) fn detect(&mut self) {
-        self.protocol = Protocol::detect();
+        // Some embedded panes consume pointer events on inline images. Keep
+        // Home controls in the terminal grid unless graphics were requested.
+        let host = std::env::var("TERM_PROGRAM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mode = std::env::var("COVEN_TUI_GRAPHICS")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        self.protocol = if matches!(host.as_str(), "warpterminal" | "warp" | "castcodes")
+            && matches!(mode.as_str(), "" | "auto")
+        {
+            Protocol::Cells
+        } else {
+            Protocol::detect()
+        };
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
             // Reserve an unpredictable ID range for this invocation alone.
             self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_f800) + 1;

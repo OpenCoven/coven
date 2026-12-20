@@ -36,6 +36,11 @@ fn choose(app: &mut App, i: usize) {
     let h = &mut app.home;
     h.index = i;
     match menu {
+        Menu::Tools => {
+            let action = panel::TOOLS[i].1;
+            close(app);
+            act(app, action, false);
+        }
         Menu::Orders => {
             h.order = i;
             h.close();
@@ -197,6 +202,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
             app.home.open(Menu::Session(index), 0)
         }
         Action::New if clean_switch(app) => app.home.open(Menu::New, 0),
+        Action::Tools => app.home.open(Menu::Tools, 0),
         Action::Order => app.home.open(Menu::Orders, app.home.order),
         Action::Harness if app.can_pick_agent() && !app.agents.is_empty() => {
             app.home.open(Menu::Harness, app.active_agent.unwrap_or(0))
@@ -220,9 +226,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
                 app.home.open(Menu::File, 0)
             }
         }
-        Action::Voice
-            if app.can_pick_agent() && app.input.is_empty() && app.home.file.is_none() =>
-        {
+        Action::Voice if app.can_pick_agent() && app.input.is_empty() => {
             match voice::Voice::start() {
                 Ok(v) => app.home.voice = Some(v),
                 Err(reason) => app.home.hint(reason),
@@ -247,6 +251,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
 }
 fn stage_text(h: &mut State, s: &str) {
     if h.path.len() + s.len() <= 4096 && !s.chars().any(char::is_control) {
+        h.index = 0;
         h.path.push_str(s);
         h.notice = None
     } else {
@@ -254,6 +259,26 @@ fn stage_text(h: &mut State, s: &str) {
     }
 }
 fn navigate(app: &mut App, step: isize) {
+    if app.home.menu == Menu::Model {
+        return;
+    }
+    if app.home.menu == Menu::File {
+        let h = &mut app.home;
+        let mut matches = h
+            .suggestions
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.starts_with(&h.path))
+            .map(|(i, _)| i + 1);
+        h.index = if step > 0 {
+            matches.find(|&i| i > h.index)
+        } else {
+            matches.rfind(|&i| h.index == 0 || i < h.index)
+        }
+        .unwrap_or(0);
+        h.hover = None;
+        return;
+    }
     let n = panel::count(app);
     if n > 0 {
         app.home.index = (app.home.index as isize + step).rem_euclid(n as isize) as usize;
@@ -267,8 +292,11 @@ fn modal(app: &mut App, code: K, mods: Mods) {
     }
     if matches!(app.home.menu, Menu::File | Menu::Model) {
         match code {
-            K::Enter => choose(app, 0),
+            K::Up | K::BackTab if app.home.menu == Menu::File => navigate(app, -1),
+            K::Down | K::Tab if app.home.menu == Menu::File => navigate(app, 1),
+            K::Enter => choose(app, app.home.index),
             K::Backspace => {
+                app.home.index = 0;
                 app.home.path.pop();
                 app.home.notice = None
             }
@@ -500,6 +528,7 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                 }
             } else {
                 match code {
+                    K::F(5) => Action::Tools,
                     K::F(6)
                         if !drawer
                             && (app.home.compact || app.home.collapsed || app.focus_chat) =>

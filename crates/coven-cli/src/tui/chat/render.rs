@@ -1640,6 +1640,7 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             (
                 "Coven Home",
                 vec![
+                    ("F5", "Chat tools"),
                     ("Alt+F / Alt+H", "Visual profile / harness"),
                     ("Alt+M / Alt+D", "Change signal / dictate a draft"),
                     ("Alt+A / Alt+P", "Stage project path / preview"),

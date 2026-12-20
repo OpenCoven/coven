@@ -43,6 +43,11 @@ def stop_process(proc):
 def exercise(binary, env, project, captures, detached_only=False, resume=False):
     import pyte
     cols, lines = 126, 40
+    rail_width = cols // 4
+
+    def rail_label(title, width=rail_width):
+        return title if len(title) <= width - 10 else title[:width - 11] + "…"
+
     screen = pyte.Screen(cols, lines)
     stream = pyte.ByteStream(screen)
     graphics = env["TERM"] == "xterm-kitty"
@@ -128,14 +133,14 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
             expect("A readable response.", absent=("text_delta",))
             snapshot(captures, "23-stream-review", screen)
         elif resume == "reopen":
-            current = "Continue this discussion"[:12] + "…"
+            current = rail_label("Continue this discussion")
             expect(current)
             click(current)
             expect(PROMPT, REPLY, "Continue this discussion", "Second reply received.", "Message Jev", absent=("Read only",))
-            assert not any(PROMPT[:12] + "…" in row[:23] for row in screen.display)
+            assert not any(rail_label(PROMPT) in row[:rail_width] for row in screen.display)
             snapshot(captures, "19-restored-thread", screen)
         elif resume:
-            current = PROMPT[:12] + "…"
+            current = rail_label(PROMPT)
             expect(current)
             click(current)
             expect("You", PROMPT, REPLY, "Message Jev", "•", absent=("Read only",))
@@ -151,17 +156,17 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
             assert proc.returncode == 0 and termios.tcgetattr(master) == attrs
             return
         if not detached_only:
-            rail_title = SEED[:12] + "…"
+            rail_title = rail_label(SEED)
             expect(rail_title, "◫", "/coven", absent=("All projects",))
             if graphics:
-                assert sum(p[-1]=="theme-border" and p[1] in (1,2,3) and p[0]<23 for p in screen.placements.values()) == 8
-                rail = [p for p in screen.placements.values() if p[0] < 23]
+                assert sum(p[-1]=="theme-border" and p[1] in (1,2,3) and p[0] < rail_width for p in screen.placements.values()) == 8
+                rail = [p for p in screen.placements.values() if p[0] < rail_width]
                 paths = {p[-1] for p in rail}
                 for role in ("plus", "settings"):
                     assert any(f"/{role}/idle.png" in path for path in paths), (role, paths)
                 cards = [p for p in rail if p[-1].endswith("/rail/card.png")]
                 assert len(cards) == 9
-                assert sum(p[2] * p[3] for p in cards) == 21 * 4
+                assert sum(p[2] * p[3] for p in cards) == (rail_width - 2) * 4
                 assert any(p[1] == 7 and p[-1] == "codex.png" for p in rail)
                 assert rail_title in screen.display[7]
             else:
@@ -174,8 +179,8 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
             resize(60, 18)
             expect(SEED, "Read only", absent=("Settings",))
             send(b"\x1b[17~")
-            expect("Settings", rail_title, "•")
-            click(rail_title)
+            expect("Settings", rail_label(SEED, 26), "•")
+            click(rail_label(SEED, 26))
             expect(SEED, "Read only", absent=("Settings",))
             resize(cols, lines)
             expect("Settings", SEED, "Read only")
@@ -206,7 +211,7 @@ def exercise(binary, env, project, captures, detached_only=False, resume=False):
             click("◫")
             expect(DRAFT, REPLY, rail_title, "Settings")
             snapshot(captures, "08-daemon-reply", screen)
-            current = PROMPT[:12] + "…"
+            current = rail_label(PROMPT)
             expect(current)
             click(rail_title)
             expect("Read only", SEED, absent=(DRAFT,))

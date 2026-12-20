@@ -362,7 +362,7 @@ fn rail_toggle_uses_one_press_in_either_direction() {
             .0;
         assert_eq!((rect.width, rect.height), (5, 3));
         if !collapsed {
-            assert!(app.home.at(21, 3) == Some(Action::New));
+            assert!(app.home.at(app.home.rail_width - 3, 3) == Some(Action::New));
         }
         assert!(press(&mut app, K::F(6)));
     }
@@ -409,4 +409,73 @@ fn motion_corners_blend_both_samples_and_preserve_art() {
     }
     assert_ne!(buf[(7, 2)].fg, BG);
     assert_ne!(buf[(7, 2)].fg, INK);
+}
+
+#[test]
+fn composer_targets_survive_resize_and_match_the_visible_picker() {
+    let (mut app, _) = setup();
+    for (w, h) in [
+        (28, 9),
+        (32, 12),
+        (80, 24),
+        (96, 24),
+        (132, 42),
+        (256, 80),
+        (40, 12),
+    ] {
+        render(&mut app, w, h);
+        for action in [Action::File, Action::Order, Action::Harness, Action::Voice] {
+            let bounds = app.home.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+            assert_eq!(bounds.height, 3);
+            assert!(bounds
+                .positions()
+                .all(|p| app.home.at(p.x, p.y) == Some(action)));
+        }
+        assert!(click(&mut app, Action::Order));
+        render(&mut app, w, h);
+        for i in 0..9 {
+            let tile = app
+                .home
+                .hits
+                .iter()
+                .find(|(_, a)| *a == Action::Item(i))
+                .unwrap()
+                .0;
+            assert!(tile
+                .positions()
+                .all(|p| app.home.at(p.x, p.y) == Some(Action::Item(i))));
+        }
+        assert!(click(&mut app, Action::Item(8)));
+        assert_eq!(app.home.order, 8);
+        render(&mut app, w, h);
+        assert!(click(&mut app, Action::Harness));
+        assert!(render(&mut app, w, h).contains("Model"));
+        assert!(click(&mut app, Action::Item(2)));
+        assert!(render(&mut app, w, h).contains("Model ID"));
+        assert!(press(&mut app, K::Esc));
+    }
+}
+
+#[test]
+fn tools_can_stage_a_filtered_file_without_mouse_or_alt() {
+    let (mut app, _) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.md"), "local").unwrap();
+    app.project_root = Some(dir.path().into());
+    app.insert_str("draft");
+    render(&mut app, 32, 9);
+    for k in [K::F(5), K::Down, K::Enter] {
+        assert!(press(&mut app, k));
+    }
+    assert!(app.home.menu == Menu::File);
+    app.home.listing.take().unwrap().join().unwrap();
+    app.home.suggestions = vec!["abc".into(), "note.md".into()];
+    assert!(press(&mut app, K::Char('n')));
+    assert!(press(&mut app, K::Down));
+    assert_eq!(app.home.index, 2);
+    assert!(render(&mut app, 32, 9).contains("note.md"));
+    assert!(press(&mut app, K::Enter));
+    complete_check(&mut app);
+    assert!(app.home.file.is_some());
+    assert_eq!(app.input, "draft");
 }

@@ -39,6 +39,7 @@ fn tone(i: usize) -> Color {
 enum Menu {
     #[default]
     Closed,
+    Tools,
     Orders,
     Harness,
     Model,
@@ -56,6 +57,7 @@ enum Action {
     New,
     Session(usize),
     Signal,
+    Tools,
     Order,
     Harness,
     File,
@@ -412,7 +414,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         app.home.drawer = false;
         app.home.compact = compact;
     }
-    let rail_width = controls::WIDTH;
+    let rail_width = (area.width / 4).clamp(26, 34);
     app.home.rail_width = rail_width;
     let accent = tone(app.home.order);
     let rail = Rect::new(area.x, area.y, rail_width, area.height);

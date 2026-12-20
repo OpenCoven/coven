@@ -155,10 +155,10 @@ class GraphicsStream:
             else:
                 raise AssertionError("Unexpected APC")
 
-def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
+def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, terminal_program=""):
     import pyte
     home, project = root / "home", root / "coven"
-    env = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
+    env = {"TERM_PROGRAM": terminal_program, "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8"}
     for key, path in {
         "HOME": home, "COVEN_HOME": home / ".coven", "PATH": root / "empty-bin",
         "TMPDIR": root / "tmp", "XDG_RUNTIME_DIR": root / "run",
@@ -247,8 +247,8 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         assert all("▀" not in row for row in screen.display)
         if not graphics:
             assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
-            assert "coven" in screen.display[2] and "+" in screen.display[2][:23]
-            assert "/coven" in screen.display[4] and "⌄" not in screen.display[2][:23]
+            assert "coven" in screen.display[2] and "+" in screen.display[2][:30]
+            assert "/coven" in screen.display[4] and "⌄" not in screen.display[2][:30]
         assert "F3 Review" in screen.display[-2 if graphics else -1]
         if graphics:
             tiles=TILES
@@ -329,7 +329,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             send(b"\x1b[<35;1;1M")
             displayed("builder/voice/idle")
         if harnesses:
-            press_control(2) if graphics else send(b"\x1bh")
+            press_control(2) if graphics else click("Model")
             expect("Harness", "Codex", "Claude", "Copilot")
             if graphics:
                 for name in ("claude", "codex", "copilot"):
@@ -357,7 +357,19 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         expect("Motion", "Commands & help")
         send(b"\x1b")
         expect("Settings", absent=("Commands & help",))
-        press_control(0) if graphics else send(b"\x1bf")
+        send(b"\x1b[15~")  # F5 without Alt or mouse reporting
+        expect("Chat tools", "Attach file", "Dictate draft")
+        send(b"\r")
+        expect(menu, "Silk")
+        send(b"\x1b")
+        expect("Message Jev", absent=(menu,))
+        if graphics:
+            press_control(0)
+        else:
+            # Click the portrait itself, four cells before the placeholder.
+            y, line = next((y, line) for y, line in enumerate(screen.display, 1) if "Message Jev" in line)
+            code = f"\x1b[<0;{line.index('Message Jev') - 3};{y}".encode()
+            send(code + b"M" + code + b"m")
         expect(menu, "Jev", "Silk", "Weaver")
         snapshot(captures, "03-familiars", screen)
         assert all("▀" not in row for row in screen.display)
@@ -379,7 +391,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
         draft = "Review edge cases"
         send(draft.encode())
         expect(draft)
-        press_control(1) if graphics else send(b"\x1ba")
+        press_control(1) if graphics else click("File")
         expect("Project path", draft)
         expect("Project path", "swatch.png")
         click("swatch.png")
@@ -416,7 +428,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False):
             expect(draft, absent=("swatch.png",))
             send(b"\x03")
             expect("Draft cleared")
-            press_control(3) if graphics else send(b"\x1bd")
+            press_control(3) if graphics else click("Mic")
             expect("A draft from the helper")
             snapshot(captures, "07-dictation", screen)
         if graphics and voice:
@@ -468,6 +480,7 @@ if __name__ == "__main__":
     parser.add_argument("--kitty", action="store_true", help="emulate Kitty graphics and verify cleanup")
     parser.add_argument("--voice", action="store_true", help="use a temporary offline dictation fixture")
     parser.add_argument("--harnesses",action="store_true",help="provide local non-networked harness fixtures")
+    parser.add_argument("--terminal-program", default="", help="emulate a TERM_PROGRAM value")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="coven-home-") as tmp:
-        smoke(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots, args.kitty, args.voice, args.harnesses)
+        smoke(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots, args.kitty, args.voice, args.harnesses, args.terminal_program)
