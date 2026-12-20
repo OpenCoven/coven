@@ -48270,6 +48270,7 @@ tier = 0
                 None,
             )?;
             assert_eq!(detail.status, 200, "detail");
+            let detail: serde_json::Value = serde_json::from_str(&detail.body)?;
             assert_eq!(detail["id"], session_id);
 
             let input = handle_request_with_body(
