@@ -155,6 +155,50 @@ class GraphicsStream:
             else:
                 raise AssertionError("Unexpected APC")
 
+class InlineStream:
+    """Read Home OSC 1337 uploads at the terminal cursor, including split packets."""
+    prefix = b"\x1b]1337;File="
+
+    def __init__(self, stream, screen):
+        self.stream, self.screen = stream, screen
+        self.pending = b""
+        self.art = {p.read_bytes(): p.relative_to(TILES).as_posix() for p in TILES.rglob("*.png")}
+        self.seen = set()
+        screen.placements = {}
+
+    def feed(self, data):
+        self.pending += data
+        while self.pending:
+            pre, start, rest = self.pending.partition(self.prefix)
+            if not start:
+                keep = next((n for n in range(len(self.prefix)-1, 0, -1) if pre.endswith(self.prefix[:n])), 0)
+                self.stream.feed(pre[:len(pre)-keep])
+                self.pending = pre[len(pre)-keep:]
+                return
+            self.stream.feed(pre)
+            body, end, tail = rest.partition(b"\x07")
+            if not end:
+                self.pending = start + rest
+                return
+            self.pending = tail
+            header, _, payload = body.partition(b":")
+            opts = dict(kv.split("=", 1) for kv in header.decode().split(";"))
+            png = base64.b64decode(payload, validate=True)
+            assert opts["inline"] == opts["doNotMoveCursor"] == "1"
+            assert len(png) == int(opts["size"])
+            iw, ih = struct.unpack(">II", png[16:24])
+            x, y = self.screen.cursor.x, self.screen.cursor.y
+            w, h = int(opts["width"]), int(opts["height"])
+            assert 0 <= x <= self.screen.columns-w and 0 <= y <= self.screen.lines-h
+            if opts["preserveAspectRatio"] == "0":
+                assert (iw, ih) == (32, 32) and (w == 1 or h == 1)
+                key = "theme-border"
+            else:
+                key = self.art[png]
+                self.seen.add(png)
+            self.screen.placements[x,y] = (x,y,w,h,payload.decode(),1,(0,0,iw,ih,iw,ih),key)
+
+
 def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, terminal_program=""):
     import pyte
     home, project = root / "home", root / "coven"
@@ -182,16 +226,36 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
     project.mkdir()
     (project / "swatch.png").write_bytes(fixture())
 
-    screen = pyte.Screen(120, 40)
+    inline = not graphics and terminal_program.lower() in ("warpterminal", "warp", "castcodes", "cast-codes", "iterm.app", "iterm2", "wezterm")
+
+    class InlineScreen(pyte.Screen):
+        # In contrast to Kitty layers, OSC 1337 tiles are replaced by cell writes.
+        def draw(self, text):
+            left, row = self.cursor.x, self.cursor.y
+            super().draw(text)
+            for key, (x, y, w, h, *_) in list(self.placements.items()):
+                if y <= row < y+h and left < x+w and self.cursor.x > x:
+                    del self.placements[key]
+
+        def erase_in_display(self, how=0, *args, **kwargs):
+            if how in (2, 3):
+                self.placements.clear()
+            super().erase_in_display(how, *args, **kwargs)
+
+    screen = InlineScreen(120, 40) if inline else pyte.Screen(120, 40)
     stream = pyte.ByteStream(screen)
     if graphics:
         stream=GraphicsStream(stream,screen)
+    if inline:
+        stream = InlineStream(stream, screen)
     master, slave = pty.openpty()
     saved = termios.tcgetattr(slave)
     tail = bytearray()
     proc = None
 
     def resize(w, h):
+        if inline:
+            screen.placements.clear()
         screen.resize(lines=h, columns=w)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", h, w, 0, 0))
 
@@ -223,6 +287,21 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
                 return
         raise AssertionError(f"Timed out waiting for {labels}, excluding {absent}")
 
+    def inline_art(path):
+        png = (TILES / path).read_bytes()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            for item in screen.placements.values():
+                if base64.b64decode(item[4]) == png:
+                    return item
+            pump(.02)
+        raise AssertionError(f"Missing inline PNG {path}")
+
+    def press_inline(path):
+        x,y,w,h,*_ = inline_art(path)
+        code = f"\x1b[<0;{x+1+w//2};{y+1+h//2}".encode()
+        send(code + b"M" + code + b"m")
+
     def click(label):
         for y, line in enumerate(screen.display, 1):
             if label in line:
@@ -239,13 +318,18 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
                                 preexec_fn=controlling_tty)
         welcome, menu = "What are we working on?", "Familiar · visual profile"
         expect(welcome, "Settings", "Message Jev", timeout=15)
+        if inline:
+            model = ("engine-claude",) if harnesses else ()
+            icons = [inline_art(f"builder/{role}/idle.png") for role in ("avatar", "attach", *model, "voice")]
+            assert all(item[2:4] == (6,3) for item in icons)
+            assert all(left[0]+left[2] <= right[0] and left[1] == right[1] for left,right in zip(icons,icons[1:]))
         snapshot(captures, "01-home", screen)
         # Static truecolor art and its empty margins share one canvas, including
         # under the signal. A low-step radial tint leaves bands on wide panes.
         canvas = {screen.buffer[y][x].bg for y in range(1, 30) for x in range(33, 119)}
         assert len(canvas) == 1 and "default" not in canvas, canvas
         assert all("▀" not in row for row in screen.display)
-        if not graphics:
+        if not graphics and not inline:
             assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
             assert "coven" in screen.display[2] and "+" in screen.display[2][:30]
             assert "/coven" in screen.display[4] and "⌄" not in screen.display[2][:30]
@@ -329,7 +413,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             send(b"\x1b[<35;1;1M")
             displayed("builder/voice/idle")
         if harnesses:
-            press_control(2) if graphics else click("Model")
+            if inline:
+                press_inline("builder/engine-claude/idle.png")
+            else:
+                press_control(2) if graphics else click("Model")
             expect("Harness", "Codex", "Claude", "Copilot")
             if graphics:
                 for name in ("claude", "codex", "copilot"):
@@ -365,18 +452,34 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
         expect("Message Jev", absent=(menu,))
         if graphics:
             press_control(0)
+        elif inline:
+            press_inline("builder/avatar/idle.png")
         else:
             # Click the portrait itself, four cells before the placeholder.
             y, line = next((y, line) for y, line in enumerate(screen.display, 1) if "Message Jev" in line)
             code = f"\x1b[<0;{line.index('Message Jev') - 3};{y}".encode()
             send(code + b"M" + code + b"m")
         expect(menu, "Jev", "Silk", "Weaver")
+        if inline:
+            for order in ("builder", "weaver", "examiner", "muse", "sentinel", "strategist", "herald", "supreme", "keeper"):
+                state = "focus" if order == "builder" else "idle"
+                inline_art(f"{order}/avatar/{state}.png")
+            portraits = [item for item in screen.placements.values() if "/avatar/" in item[-1] and item[1] < screen.lines - 5]
+            assert len(portraits) == 9
+            assert not any(item[-1] in ("codex.png", "claude.png", "copilot.png") for item in screen.placements.values())
         snapshot(captures, "03-familiars", screen)
         assert all("▀" not in row for row in screen.display)
         if graphics:
             assert len(screen.placements) >= 9
-        click("Silk")
+        if inline:
+            press_inline("weaver/avatar/idle.png")
+        else:
+            click("Silk")
         expect("Message Silk", absent=(menu,))
+        if inline:
+            assert inline_art("weaver/avatar/idle.png")[1] >= screen.lines - 5
+            assert not any("/avatar/" in item[-1] and item[1] < screen.lines - 5 for item in screen.placements.values())
+            print("PASS  Nine original inline portraits and click-through selection")
         if graphics:
             for who,order in zip(("Vesper","Lyra","Nyx","Ember","Corvus","Aurelia","Lumen","Jev","Silk"),
                                  ("examiner","muse","sentinel","strategist","herald","supreme","keeper","builder","weaver")):
@@ -391,7 +494,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
         draft = "Review edge cases"
         send(draft.encode())
         expect(draft)
-        press_control(1) if graphics else click("File")
+        if inline:
+            press_inline("weaver/attach/idle.png")
+        else:
+            press_control(1) if graphics else click("File")
         expect("Project path", draft)
         expect("Project path", "swatch.png")
         click("swatch.png")
@@ -413,6 +519,11 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             assert screen.cursor.x < width and screen.cursor.y < height
             assert all(screen.buffer[y][x].bg != "default"
                        for y in range(height) for x in (0, width - 1))
+        if inline:
+            resize(40, 18)
+            expect("swatch.png", "cases")
+            for role in ("avatar", "attach-marked", *model, "send"):
+                assert inline_art(f"weaver/compact/{role}/idle.png")[2:4] == (4, 3)
         resize(72, 22)
         expect(welcome, "◫", draft, "swatch.png", absent=("Settings",))
         snapshot(captures, "05-compact", screen)
@@ -428,7 +539,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             expect(draft, absent=("swatch.png",))
             send(b"\x03")
             expect("Draft cleared")
-            press_control(3) if graphics else click("Mic")
+            if inline:
+                press_inline("weaver/voice/idle.png")
+            else:
+                press_control(3) if graphics else click("Mic")
             expect("A draft from the helper")
             snapshot(captures, "07-dictation", screen)
         if graphics and voice:
