@@ -45,6 +45,19 @@ impl Slots {
         Duration::from_millis(1800).saturating_sub(waited)
     }
 
+    /// True when at least three-quarters of all in-flight slots are occupied
+    /// (48 of 64), signaling keep-alive responses to send `Connection: close`
+    /// and idle keep-alive sockets to release on their next idle tick so fresh
+    /// requests (including daemon shutdown) never starve behind idle sockets.
+    #[cfg(unix)]
+    pub(super) fn is_under_pressure(&self) -> bool {
+        self.capacity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            >= (MAX_INFLIGHT * 3) / 4
+    }
+
     pub(super) fn acquire(self: &Arc<Self>) -> Option<Permit> {
         self.acquire_for(HANDOFF, super::daemon_termination_requested)
     }
