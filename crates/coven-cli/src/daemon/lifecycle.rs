@@ -295,7 +295,7 @@ impl WindowsTokenBuffer {
 }
 
 #[cfg(windows)]
-pub(super) const _: () = assert!(
+const _: () = assert!(
     std::mem::align_of::<usize>()
         >= std::mem::align_of::<windows_sys::Win32::Security::TOKEN_USER>()
 );
@@ -394,7 +394,7 @@ impl Drop for WindowsHandle {
 }
 
 #[cfg(windows)]
-pub(super) struct WindowsLocalAllocation(*mut std::ffi::c_void);
+pub(super) struct WindowsLocalAllocation(pub(super) *mut std::ffi::c_void);
 
 #[cfg(windows)]
 impl Drop for WindowsLocalAllocation {

@@ -47,6 +47,8 @@ mod windows_pty_stop;
 #[cfg(all(unix, test))]
 pub use http::serve_next_connection;
 use http::*;
+#[cfg(any(unix, test))]
+pub use lifecycle::daemon_socket_path;
 #[cfg(unix)]
 pub(crate) use lifecycle::finish_daemon_request;
 #[cfg(test)]
@@ -55,9 +57,9 @@ use lifecycle::*;
 #[cfg(test)]
 pub use lifecycle::{background_server_spec, clear_status};
 pub use lifecycle::{
-    background_server_status, daemon_socket_path, daemon_status_path, ensure_background_server,
-    read_status, recover_orphaned_sessions, recover_stale_created_sessions,
-    restart_background_server, stop_background_server, write_status, STALE_CREATED_TTL_SECS,
+    background_server_status, daemon_status_path, ensure_background_server, read_status,
+    recover_orphaned_sessions, recover_stale_created_sessions, restart_background_server,
+    stop_background_server, write_status, STALE_CREATED_TTL_SECS,
 };
 pub(crate) use lifecycle::{
     daemon_lifecycle_lock_path, ensure_private_coven_home,
@@ -76,11 +78,11 @@ pub use recovery::{
 pub use recovery::{bind_api_socket, bind_tcp_listener};
 #[cfg(all(unix, test))]
 pub use recovery::{serve_next_tcp_connection, MAX_TCP_BODY_BYTES};
+#[cfg(all(windows, not(test)))]
+use runtime::LiveSessionRegistration;
 pub use runtime::LiveSessionRuntime;
 #[cfg(test)]
 use runtime::*;
-#[cfg(all(windows, not(test)))]
-use runtime::{LiveSessionRegistration, RuntimeKiller};
 #[cfg(windows)]
 pub use windows::serve_forever;
 #[cfg(any(windows, test))]
