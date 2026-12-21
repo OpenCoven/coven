@@ -345,6 +345,100 @@ fn sessions_get_carries_an_etag_and_answers_a_matching_tag_with_304() {
         stale.ends_with("[]"),
         "a stale tag gets the full body: {stale}"
     );
+
+    // Mutating SQLite directly (simulating another process or write route)
+    // must immediately invalidate the cached store revision so the old tag
+    // returns 200 OK with the updated payload instead of a stale 304.
+    let conn = crate::store::open_store(&crate::api::store_path(temp.path())).expect("store");
+    conn.execute(
+        "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![
+            "sess-304-invalidated",
+            "/tmp",
+            "codex",
+            "invalidation check",
+            "running",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+        ],
+    )
+    .expect("insert session");
+
+    let after_write = send(format!(
+        "GET /api/v1/sessions HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        after_write.starts_with("HTTP/1.1 200 OK"),
+        "post-write poll must not return a stale 304: {after_write}"
+    );
+    assert!(
+        after_write.contains("sess-304-invalidated"),
+        "post-write response must include the new session: {after_write}"
+    );
+    let new_etag = after_write
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .expect("post-write response carries refreshed ETag")
+        .to_string();
+    assert_ne!(new_etag, etag);
+    let refreshed_304 = send(format!(
+        "GET /api/v1/sessions HTTP/1.1\r\nHost: x\r\nIf-None-Match: {new_etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        refreshed_304.starts_with("HTTP/1.1 304 Not Modified"),
+        "matching refreshed ETag should short-circuit to 304: {refreshed_304}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn http_keep_alive_serves_multiple_requests_and_honors_connection_close() {
+    use crate::api::NoopSessionRuntime;
+    use std::io::Cursor;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    ensure_private_coven_home(temp.path()).expect("ensure home");
+    let runtime = NoopSessionRuntime;
+
+    let pipelined = concat!(
+        "GET /api/v1/health HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+        "GET /api/v1/sessions HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+        "GET /api/v1/sessions HTTP/1.1\r\nHost: coven\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        "GET /api/v1/health HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+    );
+    let mut input = Cursor::new(pipelined.as_bytes().to_vec());
+    let mut output = Vec::new();
+    handle_http_stream(
+        &mut input,
+        &mut output,
+        temp.path(),
+        None,
+        &runtime,
+        None,
+        HostGuard::Disabled,
+    )
+    .expect("keep-alive stream ok");
+    let text = String::from_utf8(output).expect("utf8");
+    assert_eq!(
+        text.matches("HTTP/1.1 200 OK").count(),
+        3,
+        "should serve the 2 keep-alive requests plus the closing request, then stop: {text}"
+    );
+    assert!(
+        text.contains("X-Coven-Keep-Alive: 1\r\n"),
+        "health response should advertise keep-alive support: {text}"
+    );
+    assert_eq!(
+        text.matches("Connection: keep-alive\r\n").count(),
+        2,
+        "first two responses should stay open: {text}"
+    );
+    assert_eq!(
+        text.matches("Connection: close\r\n").count(),
+        1,
+        "third response must honor Connection: close: {text}"
+    );
 }
 
 #[cfg(unix)]

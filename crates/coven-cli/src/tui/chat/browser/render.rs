@@ -69,6 +69,17 @@ fn selected() -> Style {
 }
 
 impl Browser {
+    fn selection_card(windows: &mut Vec<(Rect, ratatui::style::Color)>, f: &mut Frame, r: Rect) {
+        windows.push((r, color(SURFACE_STRONG)));
+        fill(f, r, SCROLL_TRACK);
+        f.render_widget(
+            Block::bordered()
+                .border_type(ratatui::widgets::BorderType::Rounded)
+                .border_style(ink(BORDER_DIM)),
+            r,
+        );
+    }
+
     fn buttons(&mut self, f: &mut Frame, area: Rect, items: &[(char, &str)], active: Option<char>) {
         let mut x = area.x;
         for &(key, text) in items {
@@ -116,6 +127,7 @@ impl Browser {
 
     pub(in crate::tui::chat) fn render(&mut self, f: &mut Frame, active: bool, can_ask: bool) {
         self.hits.clear();
+        self.windows.clear();
         self.patch_map.clear();
         self.detail_area = None;
         if self.reading_repo() {

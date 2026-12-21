@@ -1233,6 +1233,7 @@ fn chat_context_admission_cannot_ride_an_early_internal_dispatch() {
                     host_guard: HostGuard::Disabled,
                     lifecycle: LifecycleControl::OwnerLocal,
                     configure_stream: None,
+                    keep_alive: None,
                 },
             )
             .expect("handle ok");

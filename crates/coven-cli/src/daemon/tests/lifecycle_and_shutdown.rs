@@ -231,6 +231,7 @@ fn owner_local_lifecycle_shutdown_requires_the_exact_serving_identity() -> Resul
             host_guard: HostGuard::Disabled,
             lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: None,
+            keep_alive: None,
         },
     )?;
 
@@ -279,6 +280,7 @@ fn owner_local_lifecycle_shutdown_holds_its_authenticated_connection() -> Result
             host_guard: HostGuard::Disabled,
             lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: None,
+            keep_alive: None,
         },
     )?;
 

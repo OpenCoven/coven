@@ -6155,6 +6155,83 @@ fn unbound_kill_ignores_execution_binding_shaped_body() -> anyhow::Result<()> {
 }
 
 #[test]
+fn unbound_input_rechecks_a_handoff_after_successful_delivery() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let runtime = RecordingRuntime {
+        registration: Some(Default::default()),
+        ..Default::default()
+    };
+    insert_test_session(home.path(), "live")?;
+    let send = || record_input(home.path(), "live", Some(r#"{"data":"hello"}"#), &runtime);
+    assert_eq!(send()?.status, 202);
+
+    let mut conn = store::open_store(&store_path(home.path()))?;
+    let offer =
+        store::create_handoff(&mut conn, "offer", "live", "{}", "{}", &current_timestamp())?;
+    store::claim_handoff(
+        &mut conn,
+        &offer.id,
+        offer.generation,
+        "destination",
+        "claim-key",
+        &current_timestamp(),
+    )?;
+    let denied = send()?;
+    assert_eq!(denied.status, 409);
+    assert!(denied.body.contains("session_handoff_active"));
+    assert_eq!(*runtime.inputs.borrow(), ["live:hello"]);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM session_input_leases", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unbound_input_revalidates_the_store_before_reusing_a_connection() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = store_path(home.path());
+    let runtime = RecordingRuntime {
+        registration: Some(Default::default()),
+        ..Default::default()
+    };
+    insert_test_session(home.path(), "live")?;
+    let send = |data: &str| {
+        record_input(
+            home.path(),
+            "live",
+            Some(&json!({"data":data}).to_string()),
+            &runtime,
+        )
+    };
+    assert_eq!(send("first")?.status, 202);
+    assert_eq!(send("second")?.status, 202);
+    let conn = store::open_store(&path)?;
+    assert_eq!(store::list_events(&conn, "live")?.len(), 2);
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM session_input_leases", [], |r| r
+            .get::<_, i64>(0))?,
+        0
+    );
+    store::update_session_status(&conn, "live", "completed", Some(0), &current_timestamp())?;
+    assert_eq!(send("stale")?.status, 409);
+    store::update_session_status(&conn, "live", "running", None, &current_timestamp())?;
+    assert_eq!(send("third")?.status, 202);
+    drop(conn);
+    std::fs::rename(&path, home.path().join("moved"))?;
+    std::fs::write(&path, [])?;
+    let error = send("replaced").expect_err("refuse replaced store");
+    assert!(error.to_string().contains("replaced"), "{error:#}");
+    assert_eq!(
+        *runtime.inputs.borrow(),
+        ["live:first", "live:second", "live:third"]
+    );
+    Ok(())
+}
+
+#[test]
 fn unbound_input_strips_reserved_execution_binding_field() -> anyhow::Result<()> {
     // Regression (issue #728 Task 6, finding 4): `executionBinding` is
     // reserved metadata even on an unbound session. It must never reach

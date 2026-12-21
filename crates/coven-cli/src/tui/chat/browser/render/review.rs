@@ -9,6 +9,19 @@ impl Browser {
             area.width.saturating_sub(106) / 2,
             u16::from(area.height >= 24),
         ));
+        let pane = if pane.height >= 12 {
+            self.windows.push((pane, color(SURFACE)));
+            fill(f, pane, SURFACE_STRONG);
+            f.render_widget(
+                Block::bordered()
+                    .border_type(ratatui::widgets::BorderType::Rounded)
+                    .border_style(ink(BORDER_DIM)),
+                pane,
+            );
+            pane.inner(Margin::new(1, 1))
+        } else {
+            pane
+        };
         let [title, url, meta, choices, body, prompt, status] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),

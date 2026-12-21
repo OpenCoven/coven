@@ -34,8 +34,7 @@ test('unix stress plan covers every release reliability surface ten times', () =
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         'cockpit_sources::tests::opened_memory_record_rechecks_logical_restore_state',
         '--locked',
         '--',
@@ -56,8 +55,7 @@ test('unix stress plan covers every release reliability surface ten times', () =
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         'pty_runner::tests::codex_json_runner_times_out_while_a_large_prompt_is_still_writing',
         '--locked',
         '--',
@@ -68,8 +66,7 @@ test('unix stress plan covers every release reliability surface ten times', () =
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         'mobile_memory::transport::storage::v2::tests::process_crash::',
         '--locked'
       ],
@@ -77,8 +74,7 @@ test('unix stress plan covers every release reliability surface ten times', () =
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         '--locked',
         '--',
         'unix_serve_loop_isolates_per_connection_errors',
@@ -88,8 +84,7 @@ test('unix stress plan covers every release reliability surface ten times', () =
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         'mobile_memory::gateway::transport_tests::migration_',
         '--locked'
       ]
@@ -113,8 +108,7 @@ test('windows stress plan repeats PTY timeout and directory publication ten time
     'test',
     '-p',
     'coven-cli',
-    '--bin',
-    'coven',
+    '--lib',
     'durable_fs::tests::',
     '--locked'
   ]);
@@ -122,8 +116,7 @@ test('windows stress plan repeats PTY timeout and directory publication ten time
     'test',
     '-p',
     'coven-cli',
-    '--bin',
-    'coven',
+    '--lib',
     'pty_runner::tests::windows_detached_pty_timeout_fails_and_kills_descendant',
     '--locked',
     '--',
@@ -140,8 +133,7 @@ test('warm plan compiles each distinct selection once without running it', () =>
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         'pty_runner::tests::windows_detached_pty_timeout_fails_and_kills_descendant',
         '--locked',
         '--no-run'
@@ -151,7 +143,7 @@ test('warm plan compiles each distinct selection once without running it', () =>
     },
     {
       label: 'directory publication markers',
-      args: ['test', '-p', 'coven-cli', '--bin', 'coven', 'durable_fs::tests::', '--locked', '--no-run'],
+      args: ['test', '-p', 'coven-cli', '--lib', 'durable_fs::tests::', '--locked', '--no-run'],
       iteration: 0,
       timeoutMs: 1_800_000
     },
@@ -161,8 +153,7 @@ test('warm plan compiles each distinct selection once without running it', () =>
         'test',
         '-p',
         'coven-cli',
-        '--bin',
-        'coven',
+        '--lib',
         'mobile_memory::gateway::transport_tests::migration_',
         '--locked',
         '--no-run'

@@ -79,7 +79,8 @@ pub fn preflight_definition(definition: &Value) -> Option<UnsupportedVariant> {
     preflight_definition_with_profile(definition, capability_profile())
 }
 
-pub(super) fn preflight_definition_with_profile(
+#[doc(hidden)]
+pub fn preflight_definition_with_profile(
     definition: &Value,
     profile: &CapabilityProfile,
 ) -> Option<UnsupportedVariant> {

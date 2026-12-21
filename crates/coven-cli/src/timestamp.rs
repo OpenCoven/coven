@@ -18,10 +18,9 @@
 //! stored values and digests.
 
 mod instant;
-use instant::InvalidTimestamp;
-pub use instant::UtcTime;
+pub use instant::{InvalidTimestamp, UtcTime};
 
-pub(crate) fn parse_rfc3339(value: &str) -> Result<UtcTime, InvalidTimestamp> {
+pub fn parse_rfc3339(value: &str) -> Result<UtcTime, InvalidTimestamp> {
     UtcTime::parse_wire(value)
 }
 
@@ -82,7 +81,7 @@ pub(crate) fn is_canonical_utc(value: &str) -> bool {
 }
 
 /// Byte-stable RFC 3339 printers for every stored timestamp shape.
-pub(crate) trait Rfc3339 {
+pub trait Rfc3339 {
     fn parts(&self) -> (UtcTime, i32);
 
     /// Milliseconds, `Z` for UTC.
