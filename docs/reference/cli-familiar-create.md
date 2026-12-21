@@ -26,6 +26,7 @@ coven familiar create Astra --json
 | --- | --- | --- |
 | `<DISPLAY_NAME>` | required | Quote a name that contains spaces. |
 | `--id <ID>` | derived from the display name | See [Ids](#ids). |
+| `--order <KEY>` | required with an installed registry | Lowercase Order key. Use `supreme` for the first member of a new Coven. |
 | `--role <ROLE>` | `Familiar` | A blank value uses the default. |
 | `--description <TEXT>` | empty | |
 | `--emoji <EMOJI>` | none | A blank value is left out. |
@@ -33,6 +34,19 @@ coven familiar create Astra --json
 
 Every value is trimmed and must be a single line: control characters,
 including newlines, are refused.
+
+## Assigning Orders
+
+In native chat, press **F10** or choose **Settings → Familiar Orders**. In an empty Coven, name the first familiar. This creates the single Supreme and its workspace on save. In an existing Coven, use ↑ and ↓ to select a familiar and ← and → to choose an Order. Press Enter to review, then Enter again to save. Esc returns to editing or closes setup. Reload discards unsaved edits.
+
+Setup uses the installed registry when present. Otherwise it offers nine starter Orders. The [Doctor checks](cli-doctor.md#orders) run against the proposed roster before saving. If a role or identity conflicts, inspect `coven doctor` and correct the conflict before retrying. Setup leaves existing roles, identities and permissions alone. A chat portrait is a visual preference.
+
+```sh
+coven familiar create Astra --order supreme
+coven familiar create "Night Owl" --order examiner
+```
+
+Creating without `--order` continues to work for a Coven without a registry. Use F10 to assign existing familiars together. Once enrolled, each new member needs an explicit Order key.
 
 ## Ids
 

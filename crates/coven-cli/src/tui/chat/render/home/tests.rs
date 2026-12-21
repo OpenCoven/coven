@@ -317,7 +317,8 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
             .find(|(_, a)| *a == Action::Order)
             .unwrap()
             .0;
-        assert_eq!(avatar.bottom(), h - 2);
+        assert_eq!(avatar.bottom(), h - 3);
+        assert_eq!(at(app.home.rail_width, h - 1), "╰");
         assert_eq!(at(w - 1, h - 1), "╯");
         for x in avatar.left()..avatar.right() {
             assert_eq!(at(x, avatar.top() - 1), "─");
@@ -519,4 +520,49 @@ fn keyboard_toolbar_cycles_visible_tools_and_never_submits_a_draft() {
     assert!(press(&mut app, K::Esc));
     assert_eq!(app.input, "preserved");
     assert_eq!(client.calls.borrow().len(), calls);
+}
+
+#[test]
+fn order_setup_review_cancels_without_writes_or_switching_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let roster = home.join("familiars.toml");
+    let original = "[[familiar]]\nid='other'\n[[familiar]]\nid='jev'\n";
+    std::fs::write(&roster, original).unwrap();
+    let (mut app, client) = setup();
+    let before = client.calls.borrow().len();
+    app.insert_str("draft");
+    app.home.setup.start(Some(home.into()));
+    assert!(press(&mut app, K::F(10)));
+    let start = std::time::Instant::now();
+    while app.home.setup.busy() {
+        advance(&mut app);
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "setup hung for {:?}",
+            start.elapsed()
+        );
+        std::thread::yield_now();
+    }
+    for (w, h) in [(28, 9), (32, 9), (40, 12), (80, 24), (96, 26), (256, 80)] {
+        let screen = render(&mut app, w, h);
+        assert!(screen.contains("Familiar Orders") && screen.contains("Choose"));
+        assert!(app
+            .home
+            .hits
+            .iter()
+            .all(|(r, _)| r.right() <= w && r.bottom() <= h));
+    }
+    assert!(click(&mut app, Action::Assignment(0, 1)));
+    press(&mut app, K::Down);
+    press(&mut app, K::Left);
+    press(&mut app, K::Enter);
+    assert!(render(&mut app, 32, 9).contains("Review Orders"));
+    press(&mut app, K::Esc);
+    press(&mut app, K::Esc);
+    assert_eq!(std::fs::read_to_string(roster).unwrap(), original);
+    assert!(!home.join("orders.toml").exists());
+    assert_eq!(app.input, "draft");
+    assert_eq!(app.home.order, 0);
+    assert_eq!(client.calls.borrow().len(), before);
 }

@@ -10,6 +10,8 @@
 //!   parse, and replaced atomically by its old bytes plus the new entry;
 //! - workspace files are created only when absent.
 
+pub(crate) mod orders;
+
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
@@ -53,6 +55,12 @@ pub(crate) enum FamiliarsCommand {
         id: Option<String>,
         #[arg(long, value_name = "EMOJI", help = "Emoji shown next to the familiar")]
         emoji: Option<String>,
+        #[arg(
+            long,
+            value_name = "KEY",
+            help = "Order key for an installed registry, or supreme to start a new one"
+        )]
+        order: Option<String>,
         #[arg(long, value_name = "ROLE", help = "Role [default: Familiar]")]
         role: Option<String>,
         #[arg(long, value_name = "TEXT", help = "One-line description")]
@@ -70,6 +78,7 @@ pub(crate) struct CreateRequest {
     pub(crate) id: Option<String>,
     pub(crate) emoji: Option<String>,
     pub(crate) role: Option<String>,
+    pub(crate) order: Option<String>,
     pub(crate) description: Option<String>,
 }
 
@@ -152,6 +161,7 @@ pub(crate) fn run(command: FamiliarsCommand) -> anyhow::Result<()> {
         display_name,
         id,
         emoji,
+        order,
         role,
         description,
         json,
@@ -160,6 +170,7 @@ pub(crate) fn run(command: FamiliarsCommand) -> anyhow::Result<()> {
         display_name,
         id,
         emoji,
+        order,
         role,
         description,
     };
@@ -189,6 +200,14 @@ pub(crate) fn run(command: FamiliarsCommand) -> anyhow::Result<()> {
 
 /// Adds one familiar to `coven_home`'s roster and creates its workspace.
 pub(crate) fn create(coven_home: &Path, request: &CreateRequest) -> Result<Created, CreateError> {
+    create_checked(coven_home, request, None)
+}
+
+fn create_checked(
+    coven_home: &Path,
+    request: &CreateRequest,
+    expected: Option<&orders::Plan>,
+) -> Result<Created, CreateError> {
     let display_name = single_line("the display name", &request.display_name)?;
     if display_name.is_empty() {
         return Err(CreateError::InvalidArgument(
@@ -277,7 +296,33 @@ pub(crate) fn create(coven_home: &Path, request: &CreateRequest) -> Result<Creat
         emoji: emoji.as_deref(),
         workspace: &workspace_text,
     };
-    let after_text = append_entry(before_text, &entry);
+    let registry = orders::registry(&home)?;
+    if let Some(plan) = expected {
+        plan.ensure_current(&target, before.as_deref(), registry.as_deref())?;
+    }
+    let mut after_text = append_entry(before_text, &entry);
+    if let Some(order) = &request.order {
+        if !crate::familiar_orders::is_key(order) {
+            return Err(CreateError::InvalidArgument(
+                "Use a lowercase Order key".into(),
+            ));
+        }
+        if registry.is_none() && (!entries.is_empty() || order != "supreme") {
+            return Err(CreateError::InvalidArgument("Start an empty Coven with --order supreme or assign existing familiars in chat with F10".into()));
+        }
+        let newline = if before_text.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        after_text.push_str(&format!("order = {}{newline}", toml_string(order)));
+        orders::validate(&home, registry.as_deref(), &after_text)?;
+    } else if registry.is_some() {
+        return Err(CreateError::InvalidArgument(
+            "This Coven has Orders. Pass --order KEY or review the registry in chat with F10."
+                .into(),
+        ));
+    }
     let after = cockpit_sources::parse_familiar_entries(&after_text).map_err(|error| {
         CreateError::RosterInvalid(format!(
             "{} cannot take another [[familiar]] entry, so no familiar was added; fix it, then retry. Nothing was changed.\n{error}",
@@ -295,7 +340,14 @@ pub(crate) fn create(coven_home: &Path, request: &CreateRequest) -> Result<Creat
     }
 
     let kept = seed_workspace(&workspace, &entry)?;
-    commit_roster(&roster, &target, before.as_deref(), after_text.as_bytes())?;
+    orders::commit(
+        &home,
+        &target,
+        before.as_deref(),
+        registry.as_deref(),
+        &after_text,
+        request.order.is_some(),
+    )?;
 
     Ok(Created {
         id,
@@ -693,6 +745,7 @@ mod tests {
                 id: Some("owl".to_owned()),
                 emoji: Some("🦉".to_owned()),
                 role: Some("Research".to_owned()),
+                order: None,
                 description: Some("Reads late into the night.".to_owned()),
             },
         )
@@ -969,6 +1022,7 @@ mod tests {
             home,
             &CreateRequest {
                 role: Some("Research".to_owned()),
+                order: None,
                 ..request("Astra")
             },
         )

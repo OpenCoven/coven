@@ -30,16 +30,18 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     } else {
         6
     };
-    // The bundled model control includes its own disclosure arrow.
-    let extra = if !inline && !layered && r.height >= 16 && !tight {
+    // Reserve the disclosure separately from the shared harness logo.
+    let extra = if (inline || layered) && !tight {
+        1
+    } else if !inline && !layered && r.height >= 16 && !tight {
         2
     } else {
         0
     };
-    let tile_height = if layered || (inline && r.height >= 10) {
+    let tile_height = if layered || (inline && r.height >= 10) || extra == 2 {
         3
     } else {
-        1 + extra
+        1
     };
     let avatar = if tight { 4 } else { 6 };
     let text_x = r.x + avatar + 2;
@@ -91,27 +93,21 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let y = r.bottom() - u16::from(!layered) - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
-    if app.home.pointer_tile(Action::Order) {
-        rounded(buf, pic, mix(SURFACE, accent, 18));
-        let who = name(app.home.order);
-        center(
-            buf,
-            pic,
-            if who.width() <= usize::from(pic.width) {
-                who
-            } else {
-                "Pick"
-            },
-            INK,
-        );
-    } else {
-        app.home.graphics.portrait(
-            buf,
-            pic,
+    let state = app.home.visual(Action::Order);
+    if !app.home.hover_portrait(
+        buf,
+        pic,
+        Action::Order,
+        tile(
             app.home.order,
-            app.home.visual(Action::Order),
-            pulse,
-        );
+            "avatar",
+            state,
+            pic.width == 4 && pic.height == 3,
+        ),
+    ) {
+        app.home
+            .graphics
+            .portrait(buf, pic, app.home.order, state, pulse);
     }
     // Single-row glyphs also own the adjacent rim, never the file preview.
     let hitbox = |tile: Rect| {
@@ -195,8 +191,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         let control = match a {
             Action::File if app.home.file.is_some() => Some(Control::Attached),
             Action::File => Some(Control::Attach),
-            Action::Harness => assets::Logo::for_harness(app.home_harness())
-                .control(app.home.menu == Menu::Harness),
             Action::Stop if app.home.voice.is_some() => Some(Control::Listening),
             Action::Stop => Some(Control::Stop),
             Action::Voice => Some(Control::Voice),
@@ -212,12 +206,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         if show_image
             && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, state))
         {
-            app.home.hit(hitbox(target), a);
-            continue;
-        }
-        if show_image && a == Action::Harness {
-            let logo = assets::Logo::for_harness(app.home_harness());
-            app.home.graphics.harness(buf, target, logo);
             app.home.hit(hitbox(target), a);
             continue;
         }
@@ -243,17 +231,48 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
             cell.set_bg(if corner { mix(cell.bg, tint, 44) } else { tint });
         }
         match a {
-            Action::Harness => center(
-                buf,
-                tile,
-                match tile.width {
-                    7.. => "Model ⌄",
-                    5.. => "Model",
-                    4 => "Pick",
-                    _ => "⌄",
-                },
-                INK,
-            ),
+            Action::Harness if inline || layered => {
+                let logo = assets::Logo::for_harness(app.home_harness());
+                app.home.harness_logo(
+                    buf,
+                    Rect {
+                        width: key,
+                        ..target
+                    },
+                    a,
+                    logo,
+                );
+                if extra > 0 {
+                    center(
+                        buf,
+                        Rect::new(target.right() - 1, y, 1, tile_height),
+                        if app.home.menu == Menu::Harness {
+                            "⌃"
+                        } else {
+                            "⌄"
+                        },
+                        DIM,
+                    );
+                }
+            }
+            Action::Harness => {
+                let logo = assets::Logo::for_harness(app.home_harness());
+                if tile.width >= 7 {
+                    logo.draw(buf, Rect { width: 1, ..tile });
+                    center(
+                        buf,
+                        Rect {
+                            x: tile.x + 1,
+                            width: tile.width - 1,
+                            ..tile
+                        },
+                        "Model ⌄",
+                        INK,
+                    );
+                } else {
+                    logo.draw(buf, tile);
+                }
+            }
             Action::Stop => center(buf, tile, "■", BG),
             Action::Send => center(buf, tile, "↑", BG),
             Action::Voice => center(buf, tile, if tile.width >= 3 { "Mic" } else { "♩" }, INK),
@@ -293,9 +312,7 @@ fn basename(path: &str) -> &str {
 fn face(app: &App, i: usize) -> Option<usize> {
     let s = &app.sessions[i];
     if let Some(id) = &s.familiar_id {
-        return FACES
-            .iter()
-            .position(|(n, _, _)| n.eq_ignore_ascii_case(id));
+        return app.home.setup.face(id);
     }
     app.home.session_faces.get(&s.id).copied()
 }
@@ -575,27 +592,22 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
             }
             let portrait = Rect::new(2, y, 4, 2);
-            if app.home.pointer_tile(a) {
-                center(buf, portrait, "↵", color);
-            } else if let Some(id) = known {
+            if let Some(id) = known {
                 let state = if selected && !hot {
                     "focus"
                 } else {
                     app.home.visual(a)
                 };
-                if !app
-                    .home
-                    .graphics
-                    .push(tile(id, "session", state, false), portrait)
+                let icon = tile(id, "session", state, false);
+                if !app.home.hover_portrait(buf, portrait, a, icon)
+                    && !app.home.graphics.push(icon, portrait)
                 {
                     assets::avatar(buf, portrait, id);
                 }
             } else {
-                // The harness is recorded even when a session has no visual profile.
-                // Never infer a familiar identity from the current composer.
+                // A session without an explicit profile keeps its recorded harness.
                 app.home
-                    .graphics
-                    .harness(buf, portrait, assets::Logo::for_harness(&s.harness));
+                    .harness_logo(buf, portrait, a, assets::Logo::for_harness(&s.harness));
             }
             let title = if s.title.is_empty() {
                 s.id.as_str()
@@ -671,7 +683,7 @@ pub(super) fn count(app: &App) -> usize {
         Menu::Tools => TOOLS.len(),
         Menu::Orders => 9,
         Menu::File => 1 + app.home.suggestions.len(),
-        Menu::Settings => 5,
+        Menu::Settings => 6,
         Menu::Harness => app.agents.len() + 1,
         Menu::New => 2,
         Menu::Session(i)
@@ -700,7 +712,8 @@ fn label(app: &App, i: usize) -> (String, bool) {
             ),
             2 => ("Background      F4".into(), false),
             3 => ("Refresh sessions".into(), false),
-            _ => ("Commands & help".into(), false),
+            4 => ("Commands & help".into(), false),
+            _ => ("Familiar Orders F10".into(), false),
         },
         Menu::New => (["Cancel", "End threads · start new"][i].into(), false),
         Menu::Session(_) => (
@@ -722,6 +735,10 @@ fn label(app: &App, i: usize) -> (String, bool) {
 }
 pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, rail: Rect) {
     let m = app.home.menu;
+    if m == Menu::Setup {
+        orders::draw(buf, app, area);
+        return;
+    }
     let accent = tone(app.home.order);
     let left = matches!(m, Menu::Settings | Menu::Session(_) | Menu::New);
     let title = match m {
@@ -802,6 +819,11 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         card(buf, panel, SURFACE, mix(SURFACE, accent, 24));
     }
     text(buf, Rect::new(x + 2, y + 1, width - 5, 1), title, INK, true);
+    if grid && width >= 44 {
+        let setup = Rect::new(panel.right() - 15, y + 1, 10, 1);
+        center(buf, setup, "F10 Orders", accent);
+        app.home.hit(setup, Action::Setup);
+    }
     let close = Rect::new(panel.right() - 4, y + 1, 3, 1);
     let icon = tile(
         app.home.order,
@@ -957,12 +979,9 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 } else {
                     app.home.visual(Action::Item(i))
                 };
-                if app.home.pointer_tile(Action::Item(i)) {
-                    center(buf, bounds, "Select", tint);
-                } else if !app
-                    .home
-                    .graphics
-                    .push(tile(i, "avatar", state, false), bounds)
+                let icon = tile(i, "avatar", state, false);
+                if !app.home.hover_portrait(buf, bounds, Action::Item(i), icon)
+                    && !app.home.graphics.push(icon, bounds)
                 {
                     app.home.graphics.avatar(buf, bounds, i);
                 }
@@ -992,24 +1011,16 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             }
         } else {
             let offset = if m == Menu::Harness && i < app.agents.len() {
-                if app.home.pointer_tile(Action::Item(i)) {
-                    center(
-                        buf,
-                        Rect::new(cell.x + 1, cell.y, 6, cell.height),
-                        "↵",
-                        tint,
-                    );
-                } else {
-                    app.home.graphics.harness(
-                        buf,
-                        Rect {
-                            width: 6,
-                            x: cell.x + 1,
-                            ..cell
-                        },
-                        assets::Logo::for_harness(&app.agents[i].harness),
-                    );
-                }
+                app.home.harness_logo(
+                    buf,
+                    Rect {
+                        width: 6,
+                        x: cell.x + 1,
+                        ..cell
+                    },
+                    Action::Item(i),
+                    assets::Logo::for_harness(&app.agents[i].harness),
+                );
                 8
             } else {
                 2
@@ -1055,5 +1066,34 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             )
         }
         app.home.hit(cell, Action::Item(i))
+    }
+}
+
+impl State {
+    fn harness_logo(&mut self, buf: &mut Buffer, bounds: Rect, action: Action, logo: assets::Logo) {
+        if !self.hover_portrait(buf, bounds, action, logo.tile()) {
+            self.graphics.harness(buf, bounds, logo);
+        }
+    }
+
+    fn hover_portrait(&mut self, buf: &mut Buffer, r: Rect, action: Action, icon: usize) -> bool {
+        if !self.pointer_tile(action) {
+            return false;
+        }
+        let Some(pos) = self.pointer else {
+            return false;
+        };
+        let bounds = if r.width == 4 && r.height == 3 && action == Action::Order {
+            r
+        } else {
+            let h = r.height.min(r.width / 2);
+            Rect::new(
+                r.x + (r.width - 2 * h) / 2,
+                r.y + (r.height - h) / 2,
+                2 * h,
+                h,
+            )
+        };
+        bounds.contains(pos.into()) && self.graphics.clickable_portrait(buf, bounds, icon, pos)
     }
 }

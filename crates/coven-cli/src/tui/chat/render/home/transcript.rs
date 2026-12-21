@@ -15,7 +15,7 @@ use ratatui::{
 };
 use std::borrow::Cow;
 
-use crate::theme::home::{mix as blend, INK, SENT, SUBTLE as DIM, SURFACE as REPLY};
+use crate::theme::home::{mix as blend, BG, INK, SENT, SUBTLE as DIM, SURFACE as REPLY};
 enum Kind {
     Sent,
     Reply {
@@ -177,6 +177,9 @@ impl Card {
             }
             _ => false,
         };
+        if !painted && !matches!(self.kind, Kind::Notice) {
+            graphics.frame(Rect::new(x, area.y, self.width, area.height), BG);
+        }
         for y in area.top()..area.bottom() {
             let row = skip + usize::from(y - area.y);
             let (pad, top) = match self.kind {
@@ -257,7 +260,13 @@ fn face(
             None => SENT,
         };
         let cell = &mut buf[(x, y)];
-        cell.set_bg(fill);
+        let side = x == left || x == right;
+        let coverage = match (side, row == 0 || last) {
+            (true, true) => 10,
+            (true, false) | (false, true) => 50,
+            _ => 100,
+        };
+        cell.set_bg(blend(BG, fill, coverage));
         if row == 0 || last {
             let symbol = match (x == left, x == right, last) {
                 (true, _, false) => "╭",
@@ -266,11 +275,17 @@ fn face(
                 (_, true, true) => "╯",
                 _ => "─",
             };
-            cell.set_symbol(symbol)
-                .set_fg(blend(fill, accent.unwrap_or(DIM), 16));
+            cell.set_symbol(symbol).set_fg(blend(
+                if accent.is_some() { REPLY } else { SENT },
+                accent.unwrap_or(DIM),
+                16,
+            ));
         } else if x == left || x == right {
-            cell.set_symbol("│")
-                .set_fg(blend(fill, accent.unwrap_or(DIM), 16));
+            cell.set_symbol("│").set_fg(blend(
+                if accent.is_some() { REPLY } else { SENT },
+                accent.unwrap_or(DIM),
+                16,
+            ));
         } else if (1..=2).contains(&row) && d < reach && x - left >= 24 {
             if let Some(color) = accent {
                 let path = ["⢀", "⣀", "⡤", "⠊", "⠉", "⠑", "⢄", "⣀"];
