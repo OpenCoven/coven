@@ -1,8 +1,11 @@
 //! Filesystem permission hardening for local archival memory state.
 //!
 //! Unix uses `0700` directories and `0600` files. Windows applies the
-//! protected owner-only DACL that `coven-cli` sets on the Coven home, so a
-//! store outside that home (`--db` / `--index`) is private too.
+//! protected owner-only DACL that `coven-cli` sets on the Coven home to the
+//! folders it creates and to folders inside a Coven home, so a store outside
+//! that home (`--db` / `--index`) is private too. An existing folder elsewhere
+//! is never rewritten on Windows: it must already be private (see
+//! `windows.rs`).
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -18,8 +21,9 @@ pub fn ensure_private_parent(path: &Path) -> Result<()> {
     ensure_private_dir(parent)
 }
 
-/// Ensure an existing sensitive file is not a symlink and, on Unix, is owned
-/// by the current user. On Windows, junctions count as symlinks.
+/// Ensure an existing sensitive file is not a symlink and is owned by the
+/// current user. On Windows, junctions count as symlinks, and SYSTEM,
+/// Administrators and the token's default owner also count as the user.
 pub fn validate_existing_private_file(path: &Path) -> Result<()> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -35,11 +39,7 @@ pub fn validate_existing_private_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        check_owned_by_current_user(path, metadata.uid())?;
-    }
+    check_existing_owner(path, &metadata)?;
     Ok(())
 }
 
@@ -67,7 +67,7 @@ pub fn set_private_file(path: &Path) -> Result<()> {
 fn ensure_private_dir(path: &Path) -> Result<()> {
     validate_requested_private_dirs(path)?;
 
-    create_private_dir_all(path)
+    let created = create_private_dir_all(path)
         .with_context(|| format!("creating private memory directory {}", path.display()))?;
 
     for dir in private_dir_chain(path)? {
@@ -85,31 +85,60 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
                 dir.display()
             );
         }
-        restrict_dir(&dir, &metadata)?;
+        restrict_dir(&dir, &metadata, created.contains(&dir))?;
     }
 
     Ok(())
 }
 
+/// Create `path` and any missing parents, returning the canonical paths of
+/// the folders this call created. Unix applies the same mode to every folder
+/// in the chain either way, so it does not track them.
 #[cfg(unix)]
-fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+fn create_private_dir_all(path: &Path) -> Result<Vec<PathBuf>> {
     use std::os::unix::fs::DirBuilderExt;
 
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(path)
+        .create(path)?;
+    Ok(Vec::new())
 }
 
 #[cfg(windows)]
-fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
-    // New folders inherit from their parent; `restrict_dir` then replaces
-    // that with the owner-only DACL.
-    std::fs::create_dir_all(path)
+fn create_private_dir_all(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    let mut existing = Path::new(".");
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                existing = ancestor;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing.push(ancestor),
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", ancestor.display()))
+            }
+        }
+    }
+    windows::ensure_volume_supports_acls(&existing.canonicalize()?)?;
+
+    // Each folder is owner-only from the moment it exists, so nothing created
+    // in it ever inherits the parent's access.
+    let mut created = Vec::new();
+    for dir in missing.into_iter().rev() {
+        if windows::create_private_dir(dir)? {
+            created.push(dir.canonicalize()?);
+        }
+    }
+    Ok(created)
 }
 
 #[cfg(unix)]
-fn restrict_dir(dir: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+fn restrict_dir(dir: &Path, metadata: &std::fs::Metadata, _created: bool) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     check_owned_by_current_user(dir, metadata.uid())?;
@@ -117,9 +146,36 @@ fn restrict_dir(dir: &Path, metadata: &std::fs::Metadata) -> Result<()> {
         .with_context(|| format!("setting private permissions on {}", dir.display()))
 }
 
+/// Folders this call created are already owner-only. A folder inside a
+/// Coven home is Coven's own, so its DACL is replaced the way `coven-cli`
+/// does for the home itself. Any other existing folder is the user's: its
+/// DACL would pass down to everything inside it, so it is only checked.
 #[cfg(windows)]
-fn restrict_dir(dir: &Path, _metadata: &std::fs::Metadata) -> Result<()> {
-    windows::set_owner_only(dir, windows::OWNER_ONLY_DIRECTORY_SDDL)
+fn restrict_dir(dir: &Path, _metadata: &std::fs::Metadata, created: bool) -> Result<()> {
+    if created {
+        return Ok(());
+    }
+    windows::check_trusted_owner(dir)?;
+    if inside_coven_home(dir) {
+        windows::set_owner_only(dir, windows::OWNER_ONLY_DIRECTORY_SDDL)
+    } else {
+        windows::ensure_dir_is_private(dir)
+    }
+}
+
+/// Whether the canonical `dir` is a `.coven` folder, the Coven home, or
+/// inside either, matching the folders `private_dir_chain` hardens.
+#[cfg(windows)]
+fn inside_coven_home(dir: &Path) -> bool {
+    let coven_home = dirs_next::home_dir()
+        .and_then(|home| home.canonicalize().ok())
+        .map(|home| home.join(".coven"));
+    dir.ancestors().any(|ancestor| {
+        ancestor.file_name().is_some_and(|name| name == ".coven")
+            || coven_home
+                .as_ref()
+                .is_some_and(|coven_home| ancestor == coven_home)
+    })
 }
 
 #[cfg(unix)]
@@ -168,12 +224,19 @@ fn validate_existing_private_dir(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        check_owned_by_current_user(path, metadata.uid())?;
-    }
+    check_existing_owner(path, &metadata)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn check_existing_owner(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    check_owned_by_current_user(path, metadata.uid())
+}
+
+#[cfg(windows)]
+fn check_existing_owner(path: &Path, _metadata: &std::fs::Metadata) -> Result<()> {
+    windows::check_trusted_owner(path)
 }
 
 fn private_dir_chain(path: &Path) -> Result<Vec<PathBuf>> {
