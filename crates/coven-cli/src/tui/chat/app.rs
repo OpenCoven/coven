@@ -898,6 +898,7 @@ impl App {
             self.browser.ambient.background.scene = super::scenes::Scene::Tiara;
         }
         self.home.enable();
+        self.home.setup.start(self.coven_home.clone());
         super::render::home::refresh(self);
         let previous = self.active_agent_harness().to_owned();
         // Keep a single-turn fallback only on machines with no chat harness.

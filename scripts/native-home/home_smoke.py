@@ -608,6 +608,50 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             expect("and flag open questions")
             assert geometry()[1]>=5
             snapshot(captures,"09-multiline",screen)
+        # Never use the developer's roster or launch an agent during setup.
+        if harnesses:
+            roster = home / ".coven" / "familiars.toml"
+            registry = home / ".coven" / "orders.toml"
+            send(b"\x1b[21~")  # F10
+            expect("Name your first supreme")
+            send(b"Atlas")
+            expect("Atlas")
+            snapshot(captures, "orders-start", screen)
+            send(b"\r")
+            expect("Review Orders", "supreme", "Save")
+            send(b"\x1b")
+            expect("Name your first supreme")
+            assert not roster.exists() and not registry.exists()
+            send(b"\r")
+            expect("Review Orders")
+            click("Save")
+            expect("Orders verified", "atlas", "1/1")
+            assert 'order = "supreme"' in roster.read_text()
+            catalog = registry.read_bytes()
+            send(b"\r")
+            expect("Settings", absent=("Orders verified",))
+            with roster.open("a") as f:
+                f.write('\n[[familiar]]\nid = "test-owl" # preserve\n')
+            send(b"\x1b[19~")
+            expect("Familiar Orders")
+            click("Familiar Orders")
+            expect("test-owl", "Choose")
+            send(b"\x1b[C\r")
+            expect("Choose exactly one supreme")
+            send(b"\x1b[C")
+            expect("builder")
+            snapshot(captures, "orders-existing", screen)
+            click("Review")
+            expect("Review Orders", "builder")
+            snapshot(captures, "orders-review", screen)
+            send(b"\r")
+            expect("Orders verified", "2/2")
+            snapshot(captures, "orders-complete", screen)
+            assert '# preserve' in roster.read_text() and 'order = "builder"' in roster.read_text()
+            assert registry.read_bytes() == catalog
+            send(b"\r")
+            expect("Settings", absent=("Orders verified",))
+            print("PASS  New and existing Orders, cancel, validation and verified save")
         if harnesses and (graphics or inline):
             send(b"\x1bh")
             expect("Harness", "Claude Code", "Codex")

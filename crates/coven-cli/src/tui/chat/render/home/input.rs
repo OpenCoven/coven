@@ -89,6 +89,7 @@ fn choose(app: &mut App, i: usize) {
                     app.home.hint("Finish the turn to edit backgrounds");
                 }
             }
+            5 => act(app, Action::Setup, false),
             3 => {
                 h.close();
                 app.refresh_rail();
@@ -173,6 +174,15 @@ fn act(app: &mut App, a: Action, solo: bool) {
             }
         }
         Action::Settings => app.home.open(Menu::Settings, 0),
+        Action::Setup => {
+            app.home.drawer = false;
+            app.home.rail_keys = false;
+            app.home.open(Menu::Setup, 0);
+            app.home.setup.reload();
+        }
+        Action::Assignment(i, step) => app.home.setup.assign(i, step),
+        Action::Continue => orders::proceed(&mut app.home),
+        Action::Reload => app.home.setup.reload(),
         Action::Session(_) | Action::Browse | Action::Review if app.home.file.is_some() => app
             .home
             .hint("Remove the staged file with Esc before browsing"),
@@ -259,6 +269,10 @@ fn stage_text(h: &mut State, s: &str) {
     }
 }
 fn navigate(app: &mut App, step: isize) {
+    if app.home.menu == Menu::Setup {
+        app.home.setup.move_by(step);
+        return;
+    }
     if app.home.menu == Menu::Model {
         return;
     }
@@ -286,6 +300,14 @@ fn navigate(app: &mut App, step: isize) {
     app.home.hover = None;
 }
 fn modal(app: &mut App, code: K, mods: Mods) {
+    if app.home.menu == Menu::Setup {
+        orders::key(&mut app.home, code, mods);
+        return;
+    }
+    if code == K::F(10) && matches!(app.home.menu, Menu::Orders | Menu::Settings) {
+        act(app, Action::Setup, false);
+        return;
+    }
     if app.home.menu == Menu::Tools {
         if let K::Char(c @ '1'..='4') = code {
             choose(app, (c as u8 - b'1') as usize);
@@ -508,6 +530,10 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
         Event::Paste(value) => {
             app.home.tool_focus = None;
             app.home.voice = None;
+            if app.home.menu == Menu::Setup {
+                app.home.setup.insert(value);
+                return true;
+            }
             if matches!(app.home.menu, Menu::File | Menu::Model) {
                 stage_text(&mut app.home, value)
             }
@@ -654,6 +680,7 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                     }
                     K::F(6) => Action::Rail,
                     K::F(8) => Action::Settings,
+                    K::F(10) => Action::Setup,
                     K::Enter if !k.modifiers.contains(Mods::SHIFT) => return block_submission(app),
                     K::Esc if app.home.file.is_some() => Action::Remove,
                     K::Char('c' | 'l') if ctrl => {

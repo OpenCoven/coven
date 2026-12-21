@@ -10114,6 +10114,7 @@ mod tests {
                     emoji: Some("🦉".into()),
                     role: Some("Research".into()),
                     description: Some("Reads late.".into()),
+                    order: None,
                     json: true,
                 }
             );

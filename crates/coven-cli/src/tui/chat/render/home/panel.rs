@@ -312,9 +312,7 @@ fn basename(path: &str) -> &str {
 fn face(app: &App, i: usize) -> Option<usize> {
     let s = &app.sessions[i];
     if let Some(id) = &s.familiar_id {
-        return FACES
-            .iter()
-            .position(|(n, _, _)| n.eq_ignore_ascii_case(id));
+        return app.home.setup.face(id);
     }
     app.home.session_faces.get(&s.id).copied()
 }
@@ -685,7 +683,7 @@ pub(super) fn count(app: &App) -> usize {
         Menu::Tools => TOOLS.len(),
         Menu::Orders => 9,
         Menu::File => 1 + app.home.suggestions.len(),
-        Menu::Settings => 5,
+        Menu::Settings => 6,
         Menu::Harness => app.agents.len() + 1,
         Menu::New => 2,
         Menu::Session(i)
@@ -714,7 +712,8 @@ fn label(app: &App, i: usize) -> (String, bool) {
             ),
             2 => ("Background      F4".into(), false),
             3 => ("Refresh sessions".into(), false),
-            _ => ("Commands & help".into(), false),
+            4 => ("Commands & help".into(), false),
+            _ => ("Familiar Orders F10".into(), false),
         },
         Menu::New => (["Cancel", "End threads · start new"][i].into(), false),
         Menu::Session(_) => (
@@ -736,6 +735,10 @@ fn label(app: &App, i: usize) -> (String, bool) {
 }
 pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, rail: Rect) {
     let m = app.home.menu;
+    if m == Menu::Setup {
+        orders::draw(buf, app, area);
+        return;
+    }
     let accent = tone(app.home.order);
     let left = matches!(m, Menu::Settings | Menu::Session(_) | Menu::New);
     let title = match m {
@@ -816,6 +819,11 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         card(buf, panel, SURFACE, mix(SURFACE, accent, 24));
     }
     text(buf, Rect::new(x + 2, y + 1, width - 5, 1), title, INK, true);
+    if grid && width >= 44 {
+        let setup = Rect::new(panel.right() - 15, y + 1, 10, 1);
+        center(buf, setup, "F10 Orders", accent);
+        app.home.hit(setup, Action::Setup);
+    }
     let close = Rect::new(panel.right() - 4, y + 1, 3, 1);
     let icon = tile(
         app.home.order,

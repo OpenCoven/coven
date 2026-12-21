@@ -67,7 +67,7 @@ struct Order {
 }
 
 /// Lowercase snake key: `^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$`.
-fn is_key(value: &str) -> bool {
+pub(crate) fn is_key(value: &str) -> bool {
     let mut chars = value.chars();
     matches!(chars.next(), Some('a'..='z'))
         && value
@@ -163,6 +163,15 @@ pub(crate) fn check(coven_home: &Path) -> OrdersStatus {
             return OrdersStatus::Invalid(vec![format!("could not read {REGISTRY_FILE}: {error}")]);
         }
     };
+    check_candidate(coven_home, &text, None)
+}
+
+/// Run all Doctor rules against staged text before the roster is published.
+pub(crate) fn check_candidate(
+    coven_home: &Path,
+    text: &str,
+    proposed: Option<&str>,
+) -> OrdersStatus {
     let mut errors = Vec::new();
 
     // 1. Registry.
@@ -253,7 +262,11 @@ pub(crate) fn check(coven_home: &Path) -> OrdersStatus {
 
     // 2. Roster. Parsed here, not through `FamiliarEntry`, which must not grow
     // an `order` field (Ward's roster commitment serializes it).
-    let roster: toml::Table = match std::fs::read_to_string(coven_home.join("familiars.toml"))
+    let roster: toml::Table = match proposed
+        .map_or_else(
+            || std::fs::read_to_string(coven_home.join("familiars.toml")),
+            |text| Ok(text.to_owned()),
+        )
         .map_err(|error| error.to_string())
         .and_then(|text| {
             text.parse::<toml::Table>()

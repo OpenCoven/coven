@@ -7,6 +7,7 @@ mod attachment;
 mod graphics;
 mod input;
 pub(super) mod motion;
+mod orders;
 mod panel;
 mod transcript;
 pub(in crate::tui::chat) use transcript::Transcript;
@@ -41,6 +42,7 @@ enum Menu {
     Closed,
     Tools,
     Orders,
+    Setup,
     Harness,
     Model,
     Settings,
@@ -59,6 +61,10 @@ enum Action {
     Signal,
     Tools,
     Order,
+    Setup,
+    Assignment(usize, isize),
+    Continue,
+    Reload,
     Harness,
     File,
     Send,
@@ -82,6 +88,7 @@ pub(in crate::tui::chat) struct State {
     session_target: Option<String>,
     visible_sessions: HashMap<usize, String>,
     pub(in crate::tui::chat) order: usize,
+    pub(in crate::tui::chat) setup: orders::Setup,
     pub(in crate::tui::chat) authors: HashMap<usize, usize>,
     pub(in crate::tui::chat) session_faces: HashMap<String, usize>,
     menu: Menu,
@@ -193,24 +200,29 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
     if !app.home.enabled {
         return None;
     }
-    let timeout = if app.home.attachment_job.is_some() || app.home.listing.is_some() {
-        16
-    } else if app.home.voice.is_some() {
-        80
-    } else if !active(app) {
-        return None;
-    } else if app.home.running() {
-        60
-    } else if app.home.notice.is_some() {
-        240
-    } else {
-        return None;
-    };
+    let timeout =
+        if app.home.setup.busy() || app.home.attachment_job.is_some() || app.home.listing.is_some()
+        {
+            16
+        } else if app.home.voice.is_some() {
+            80
+        } else if !active(app) {
+            return None;
+        } else if app.home.running() {
+            60
+        } else if app.home.notice.is_some() {
+            240
+        } else {
+            return None;
+        };
     Some(Duration::from_millis(timeout))
 }
 pub(in crate::tui::chat) fn advance(app: &mut App) -> bool {
     if !app.home.enabled {
         return false;
+    }
+    if app.home.setup.poll() {
+        return true;
     }
     if app.home.listing.as_ref().is_some_and(|t| t.is_finished()) {
         if let Some(t) = app.home.listing.take() {
@@ -636,7 +648,13 @@ fn draw_live(
                 ),
                 "What are we working on?",
                 INK,
-            )
+            );
+            if app.home.setup.needed() && body.height >= 8 && !app.focus_chat {
+                let r = Rect::new(x, body.bottom() - 1, w, 1);
+                center(buf, r, "F10  Set up Orders", accent);
+                app.home
+                    .hit(Rect::new(x + (w - 18) / 2, r.y, 18, 1), Action::Setup);
+            }
         }
     } else {
         transcript::draw(f, app, body)
