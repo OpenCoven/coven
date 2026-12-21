@@ -182,6 +182,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
         }
         Action::Assignment(i, step) => app.home.setup.assign(i, step),
         Action::Continue => orders::proceed(&mut app.home),
+        Action::EditOrders => orders::key(&mut app.home, K::Esc, Mods::NONE),
         Action::Reload => app.home.setup.reload(),
         Action::Session(_) | Action::Browse | Action::Review if app.home.file.is_some() => app
             .home

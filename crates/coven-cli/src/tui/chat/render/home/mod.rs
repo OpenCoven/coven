@@ -63,6 +63,7 @@ enum Action {
     Order,
     Setup,
     Assignment(usize, isize),
+    EditOrders,
     Continue,
     Reload,
     Harness,
@@ -595,7 +596,8 @@ fn draw_live(
         // Layered panels put the outline behind the controls, freeing a row
         // above the prompt. Text panels reserve the rim on its own row.
         let layered = app.home.graphics.layered();
-        let count = 2 + u16::from(layered && body.height >= 17);
+        let setup_hint = app.home.setup.needed() && body.height >= 8 && !app.focus_chat;
+        let count = 2 + u16::from(layered && body.height >= 17) + u16::from(setup_hint);
         let gap = u16::from(body.height >= 15)
             + u16::from(body.height >= 25)
             + u16::from(!layered && body.height >= 28);
@@ -649,7 +651,7 @@ fn draw_live(
                 "What are we working on?",
                 INK,
             );
-            if app.home.setup.needed() && body.height >= 8 && !app.focus_chat {
+            if setup_hint {
                 let r = Rect::new(x, body.bottom() - 1, w, 1);
                 center(buf, r, "F10  Set up Orders", accent);
                 app.home

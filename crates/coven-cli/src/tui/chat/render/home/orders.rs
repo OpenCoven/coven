@@ -217,7 +217,12 @@ pub(super) fn key(h: &mut State, code: K, mods: Mods) {
 pub(super) fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
     let h = &mut app.home;
     let width = area.width.min(62);
-    let height = area.height.min(17);
+    let members = h
+        .setup
+        .plan
+        .as_ref()
+        .map_or(0, |p| p.members.len().min(9) as u16);
+    let height = area.height.min((members + 10).max(13));
     let r = Rect::new(
         (area.width - width) / 2,
         (area.height - height) / 2,
@@ -262,7 +267,7 @@ pub(super) fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
     let new = plan.members.is_empty();
     let done = s.step == Step::Done;
     let prompt = if done {
-        "Saved · No permissions changed"
+        "Saved · Permissions unchanged"
     } else if review {
         if plan.installing() {
             "Install 9 Orders + save roster"
@@ -272,18 +277,22 @@ pub(super) fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
     } else if new {
         "Name your first supreme"
     } else if plan.valid {
-        "One Order each · One supreme"
+        "Each familiar belongs to one Order."
     } else {
-        "Assign one supreme · ← → Order"
+        "Assign one supreme · ← →"
     };
     text(buf, line(2), prompt, DIM, false);
     if height >= 12 {
-        let note = if new {
-            "Creates a familiar and workspace for this Coven."
+        let note = if done {
+            "Add more with coven familiar create NAME --order KEY"
+        } else if new && review {
+            "Save to create this familiar and its workspace."
+        } else if new {
+            "Every Coven has one supreme to coordinate the others."
         } else if review {
             "Check each assignment. Esc returns to editing."
         } else {
-            "↑ ↓  Familiar     ← →  Order     R  Reload"
+            "↑ ↓  Familiar     ← →  Order"
         };
         text(buf, line(3), note, DIM, false);
         text(
@@ -297,7 +306,7 @@ pub(super) fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
     let start = if height >= 12 { 5 } else { 3 };
     let end = height - if height >= 12 { 5 } else { 4 };
     let visible = usize::from((end - start).max(1));
-    let mut actions = Vec::new();
+    let mut actions = Vec::with_capacity(3 * visible + 1);
     if new {
         let row = line(start);
         fill(buf, row, mix(SURFACE, LAV, 12));
@@ -307,8 +316,18 @@ pub(super) fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
             format!("› {}▏", s.name)
         };
         text(buf, row, &label, INK, true);
-        if height >= 13 && review {
-            text(buf, line(start + 1), s.name.trim(), DIM, false);
+        if height >= 13 {
+            if review {
+                text(buf, line(start + 1), s.name.trim(), DIM, false);
+            } else {
+                text(
+                    buf,
+                    line(start + 1),
+                    "Save creates a local workspace.",
+                    DIM,
+                    false,
+                );
+            }
         }
     } else {
         let offset = s.index.saturating_add(1).saturating_sub(visible);
@@ -380,6 +399,7 @@ pub(super) fn draw(buf: &mut Buffer, app: &mut App, area: Rect) {
     if !done {
         if review {
             text(buf, footer, "Esc Edit", DIM, false);
+            actions.push((reload, Action::EditOrders));
         } else {
             center(buf, reload, if new { "^R Reload" } else { "R Reload" }, DIM);
             actions.push((reload, Action::Reload));

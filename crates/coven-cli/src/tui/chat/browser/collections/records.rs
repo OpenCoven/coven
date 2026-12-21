@@ -3,7 +3,7 @@
 use std::{cmp::Reverse, collections::HashMap, path::Path, time::Duration};
 
 use crate::{
-    cockpit_sources::read_familiar_entries,
+    cockpit_sources::read_familiars,
     familiar_ledger,
     harness::{self, HarnessSummary},
     setup::ProviderId,
@@ -188,7 +188,7 @@ impl Snapshot {
     // The session list only identifies a roster alias. Aggregate recent work
     // by that exact alias and never give historical sessions the current head.
     fn roster(&mut self, home: &Path, sessions: &[SessionRecord]) {
-        let Ok(entries) = read_familiar_entries(home) else {
+        let Ok(entries) = read_familiars(home) else {
             self.errors[FAMILIARS] = Some("Roster unavailable");
             return;
         };
@@ -220,12 +220,7 @@ impl Snapshot {
             .filter(|db| db.busy_timeout(Duration::ZERO).is_ok());
         let offline = self.errors[SESSIONS].is_some();
         for f in roster.into_iter().take(LIMIT) {
-            let title = display(
-                f.display_name
-                    .as_deref()
-                    .or(f.name.as_deref())
-                    .unwrap_or(&f.id),
-            );
+            let title = display(&f.display_name);
             let indices = activity.get(f.id.as_str()).map_or(&[][..], Vec::as_slice);
             let last = indices.first().map(|&i| &sessions[i]);
             let fallback = if offline {
@@ -235,7 +230,16 @@ impl Snapshot {
             };
             let harness = last.map_or_else(|| fallback.into(), |s| self.harness_label(&s.harness));
             let work = last.map_or_else(|| fallback.into(), |s| display(&s.title));
-            let mut body = vec![("Roster ID", display(&f.id))];
+            let mut body = vec![
+                ("Roster ID", display(&f.id)),
+                (
+                    "Roster Order",
+                    f.order
+                        .as_deref()
+                        .map(display)
+                        .unwrap_or_else(|| "Unassigned · F10 in chat".into()),
+                ),
+            ];
             let (root, revision) = match store
                 .as_ref()
                 .and_then(|c| familiar_ledger::display_head(c, &f.id).ok())
@@ -445,6 +449,9 @@ mod tests {
         assert_eq!(result.errors[SESSIONS], Some("Daemon unavailable"));
         assert!(result.tabs[SESSIONS].is_empty());
         assert_eq!(result.tabs[FAMILIARS][0].status, "Unknown");
+        assert!(result.tabs[FAMILIARS][0]
+            .body
+            .contains(&("Roster Order", "Unassigned · F10 in chat".into())));
         assert_eq!(result.tabs[FAMILIARS][0].meta[2].1, "Unavailable");
         assert!(result.lookup(CONNECTIONS, "codex").is_some());
         assert!(!crate::api::store_path(home.path()).exists());
