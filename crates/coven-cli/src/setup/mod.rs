@@ -355,6 +355,7 @@ pub struct SetupRuntime<'a> {
 pub enum SetupError {
     Exists,
     RequiresVerification,
+    Incomplete(Outcome),
     Rejected,
     PublicationFailed,
     ReportRequiresSingleProvider,
@@ -366,6 +367,13 @@ impl fmt::Display for SetupError {
         formatter.write_str(match self {
             Self::Exists => "setup report destination already exists",
             Self::RequiresVerification => "setup reports are available only for verification modes",
+            Self::Incomplete(outcome) => {
+                return write!(
+                    formatter,
+                    "setup did not complete ({}). No report was written.",
+                    outcome_name(*outcome)
+                );
+            }
             Self::Rejected => "setup report failed privacy validation",
             Self::PublicationFailed => "setup report could not be published",
             Self::ReportRequiresSingleProvider => {
@@ -673,7 +681,7 @@ fn run_action(
     if requires_version
         && version
             .as_deref()
-            .is_none_or(|value| !process::valid_version(value) || !safe_report_value(value))
+            .is_none_or(|value| !valid_report_version(value))
     {
         return ActionResult {
             outcome: failure_outcome(action),
@@ -840,7 +848,17 @@ fn publish_report(
         .filter(|_| summary.results.len() == 1)
         .ok_or(SetupError::ReportRequiresSingleProvider)?;
     if result.outcome != Outcome::Completed {
-        return Err(SetupError::Rejected);
+        // An unusable version can stop verification before a provider turn.
+        // Only render the fixed outcome name, never provider text or metadata.
+        if result.outcome == Outcome::VerificationFailed
+            && result
+                .version
+                .as_deref()
+                .is_none_or(|version| !valid_report_version(version))
+        {
+            return Err(SetupError::Rejected);
+        }
+        return Err(SetupError::Incomplete(result.outcome));
     }
     let report = SetupReport {
         harness: result.provider,
@@ -896,8 +914,7 @@ fn publish_report(
 }
 
 fn validate_report(report: &SetupReport) -> Result<(), SetupError> {
-    if !process::valid_version(&report.cli_version)
-        || !safe_report_value(&report.cli_version)
+    if !valid_report_version(&report.cli_version)
         || !safe_report_value(&report.platform)
         || !valid_commit(&report.candidate_commit)
         || report.completed != (report.exit_class == Outcome::Completed)
@@ -905,6 +922,10 @@ fn validate_report(report: &SetupReport) -> Result<(), SetupError> {
         return Err(SetupError::Rejected);
     }
     Ok(())
+}
+
+fn valid_report_version(value: &str) -> bool {
+    process::valid_version(value) && safe_report_value(value)
 }
 
 fn safe_report_value(value: &str) -> bool {

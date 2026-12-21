@@ -4,6 +4,7 @@
 
 mod chrome;
 pub(super) mod home;
+pub(super) mod rail_controls;
 pub(super) use chrome::{guide_key, Transcript};
 
 use super::ambient::{Background, Surface};
@@ -77,6 +78,9 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
                 .reviewed_session()
                 .is_some_and(|s| app.current_origin(s));
         app.browser.render(f, app.is_responding, can_ask);
+        for &(r, matte) in app.browser.window_frames() {
+            app.home.graphics.frame(r, matte);
+        }
         app.browser.take_copy_map(&mut app.copy_map);
         return;
     }
@@ -89,7 +93,7 @@ pub(super) fn render_ui(f: &mut Frame, app: &mut App) {
         app.workspace.render(f, app.active_session_id.is_some());
         return;
     }
-    if app.home.enabled && app.rail.history.is_none() {
+    if app.home.enabled {
         home::draw(f, app);
         if !app.home.too_small {
             if app.key_guide {
@@ -1636,10 +1640,15 @@ fn render_help_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             (
                 "Coven Home",
                 vec![
+                    (
+                        "Tab / Shift+Tab",
+                        "Focus chat controls, then arrows and Enter",
+                    ),
+                    ("F5 then 1–4", "Familiar, file, harness or dictation"),
                     ("Alt+F / Alt+H", "Visual profile / harness"),
                     ("Alt+M / Alt+D", "Change signal / dictate a draft"),
                     ("Alt+A / Alt+P", "Stage project path / preview"),
-                    ("F6 / F7 / F8", "Rail / projects / settings"),
+                    ("F6 / F8", "Rail / settings"),
                     ("Space / o", "Toggle project / show one"),
                     ("Alt+N", "Start a new conversation with confirmation"),
                 ],
@@ -2301,7 +2310,7 @@ mod tests {
         for screen in 0..3 {
             app.preview_background = (screen == 1).then_some(Background {
                 scene: Scene::Grimoire,
-                motion: crate::tui::chat::ambient::Motion::Aurora,
+                motion: crate::tui::chat::ambient::Motion::Silk,
                 ..Default::default()
             });
             app.browser.open = screen == 2;
@@ -2346,7 +2355,7 @@ mod tests {
                 let text = buffer_to_plain_text(buf);
                 if screen == 1 {
                     assert!(text.contains("Grimoire"));
-                    assert!(text.contains("Aurora"), "{width}x{height}");
+                    assert!(text.contains("Silk"), "{width}x{height}");
                     assert!(text.contains("Esc"));
                 } else if screen == 2 && width >= 32 && height >= 12 {
                     assert!(text.contains("OpenCoven projects"));

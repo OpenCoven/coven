@@ -6,7 +6,7 @@ use anyhow::{ensure, Context};
 use std::path::Path;
 
 #[cfg(unix)]
-pub(super) fn observe(target: &Path) -> Result<(usize, bool)> {
+pub(super) fn observe(target: &Path, absent: bool) -> Result<(usize, bool)> {
     let output = std::process::Command::new("lsof")
         .args(["-nP", "-d", "cwd", "-F0pfn"])
         .current_dir("/")
@@ -16,7 +16,11 @@ pub(super) fn observe(target: &Path) -> Result<(usize, bool)> {
         output.status.success() && output.stderr.is_empty(),
         "process inspection incomplete"
     );
-    parse(&target.canonicalize()?, &output.stdout)
+    if absent {
+        parse(target, &output.stdout)
+    } else {
+        parse(&target.canonicalize()?, &output.stdout)
+    }
 }
 
 #[cfg(unix)]
@@ -62,7 +66,18 @@ fn inside(target: &Path, cwd: &Path) -> Result<bool> {
             Ok(base) => {
                 let suffix = cwd.strip_prefix(ancestor)?;
                 let resolved = base.join(suffix);
-                let inside = resolved.starts_with(target);
+                let inside = resolved.starts_with(target)
+                    || resolved
+                        .strip_prefix(target.parent().context("no parent")?)
+                        .is_ok_and(|suffix| {
+                            suffix.components().next().is_some_and(|leaf| {
+                                let name = leaf.as_os_str().to_string_lossy();
+                                let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+                                target
+                                    .file_name()
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(name))
+                            })
+                        });
                 ensure!(
                     !inside || ancestor == cwd,
                     "unresolved process cwd inside target"
@@ -77,7 +92,7 @@ fn inside(target: &Path, cwd: &Path) -> Result<bool> {
 }
 
 #[cfg(not(unix))]
-pub(super) fn observe(_: &Path) -> Result<(usize, bool)> {
+pub(super) fn observe(_: &Path, _: bool) -> Result<(usize, bool)> {
     anyhow::bail!("host process coverage unavailable")
 }
 

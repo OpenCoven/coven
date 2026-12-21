@@ -40,9 +40,14 @@ def stop_process(proc):
         proc.wait(timeout=5)
 
 
-def exercise(binary, env, project, captures, detached_only=False):
+def exercise(binary, env, project, captures, detached_only=False, resume=False):
     import pyte
     cols, lines = 126, 40
+    rail_width = cols // 4
+
+    def rail_label(title, width=rail_width):
+        return title if len(title) <= width - 10 else title[:width - 11] + "…"
+
     screen = pyte.Screen(cols, lines)
     stream = pyte.ByteStream(screen)
     graphics = env["TERM"] == "xterm-kitty"
@@ -90,14 +95,21 @@ def exercise(binary, env, project, captures, detached_only=False):
         raise AssertionError(f"Timed out waiting for {labels}, excluding {absent}")
 
     def resize(width, height):
+        # Consume queued graphics at the dimensions they were drawn for.
+        # A filter key can trigger more than one synchronized frame.
+        deadline = time.monotonic() + 2
+        while select.select([master], [], [], 0.04)[0]:
+            if time.monotonic() >= deadline:
+                raise AssertionError("PTY did not settle before resize")
+            pump()
         screen.resize(lines=height, columns=width)
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
-    def click(label):
+    def click(label, button=0):
         for y, line in enumerate(screen.display, 1):
             if label in line:
                 x = line.index(label) + len(label) // 2 + 1
-                event = f"\x1b[<0;{x};{y}".encode()
+                event = f"\x1b[<{button};{x};{y}".encode()
                 send(event + b"M" + event + b"m")
                 return
         raise AssertionError(f"Cannot click {label!r}")
@@ -108,26 +120,76 @@ def exercise(binary, env, project, captures, detached_only=False):
                                 stdin=slave, stdout=slave, stderr=slave,
                                 preexec_fn=controlling_tty)
         expect("What are we working on?", "Settings", "Message Jev")
+        if resume == "stream-review":
+            send(b"\x1bOR")
+            expect("Recent sessions", "Stream example")
+            send(b"/Stream example\r")
+            expect("1 / 1", "Stream example")
+            send(b"\r")
+            expect("Session review", "Stream example")
+            click("Activity")
+            expect("Timeline · newest first", "Reported reply")
+            click("Reported reply")
+            expect("A readable response.", absent=("text_delta",))
+            snapshot(captures, "23-stream-review", screen)
+        elif resume == "reopen":
+            current = rail_label("Continue this discussion")
+            expect(current)
+            click(current)
+            expect(PROMPT, REPLY, "Continue this discussion", "Second reply received.", "Message Jev", absent=("Read only",))
+            assert not any(rail_label(PROMPT) in row[:rail_width] for row in screen.display)
+            snapshot(captures, "19-restored-thread", screen)
+        elif resume:
+            current = rail_label(PROMPT)
+            expect(current)
+            click(current)
+            expect("You", PROMPT, REPLY, "Message Jev", "•", absent=("Read only",))
+            snapshot(captures, "17-resumed-chat", screen)
+            send(b"Continue this discussion\r")
+            expect("Second reply received.", PROMPT, REPLY, timeout=20)
+            snapshot(captures, "18-follow-up", screen)
+        if resume:
+            send(b"\x04")
+            until = time.monotonic() + 6
+            while proc.poll() is None and time.monotonic() < until:
+                pump()
+            assert proc.returncode == 0 and termios.tcgetattr(master) == attrs
+            return
         if not detached_only:
-            expect(SEED)
+            rail_title = rail_label(SEED)
+            expect(rail_title, "◫", "/coven", absent=("All projects",))
             if graphics:
-                rail = [p for p in screen.placements.values() if p[0] < 32]
+                assert sum(p[-1]=="theme-border" and p[1] in (1,2,3) and p[0] < rail_width for p in screen.placements.values()) == 8
+                rail = [p for p in screen.placements.values() if p[0] < rail_width]
                 paths = {p[-1] for p in rail}
-                for role in ("toggle", "selector", "plus", "unfold", "settings"):
+                for role in ("plus", "settings"):
                     assert any(f"/{role}/idle.png" in path for path in paths), (role, paths)
                 cards = [p for p in rail if p[-1].endswith("/rail/card.png")]
                 assert len(cards) == 9
-                assert sum(p[2] * p[3] for p in cards) == 30 * 6
-                assert any(p[1] == 8 and p[-1] == "codex.png" for p in rail)
-                assert SEED in screen.display[8]
+                assert sum(p[2] * p[3] for p in cards) == (rail_width - 2) * 4
+                assert any(p[1] == 7 and p[-1] == "codex.png" for p in rail)
+                assert rail_title in screen.display[7]
             else:
-                assert screen.display[4][1] == "╭" and screen.display[9][1] == "╰"
-                assert SEED in screen.display[7]
+                assert screen.display[5][1] == "╭" and screen.display[8][1] == "╰"
+                assert rail_title in screen.display[6]
             snapshot(captures, "07-daemon-session", screen)
-            click(SEED)
+            click(rail_title)
+            expect("Read only", SEED, "No captured reply", "Settings", "•", absent=("Review in browser",))
+            snapshot(captures, "16-selected-chat", screen)
+            resize(60, 18)
+            expect(SEED, "Read only", absent=("Settings",))
+            send(b"\x1b[17~")
+            expect("Settings", rail_label(SEED, 26), "•")
+            click(rail_label(SEED, 26))
+            expect(SEED, "Read only", absent=("Settings",))
+            resize(cols, lines)
+            expect("Settings", SEED, "Read only")
+            send(b"\x1b")
+            expect("Message Jev", absent=("Read only",))
+            click(rail_title, button=2)
             expect("Review in browser", "Attach for input")
             send(b"\x1b")
-            expect(SEED, absent=("Review in browser",))
+            expect(rail_title, absent=("Review in browser",))
         send(b"\x1bf")
         expect("Familiar · visual profile", "Silk")
         send(b"\x1b[C\r")
@@ -138,12 +200,25 @@ def exercise(binary, env, project, captures, detached_only=False):
             snapshot(captures, "07-local-draft", screen)
         else:
             send(PROMPT.encode())
-            expect(PROMPT, SEED)
+            expect(PROMPT, rail_title)
             send(b"\r")
             expect("You", PROMPT, REPLY, "Message Silk", timeout=20)
             send(DRAFT.encode())
-            expect(DRAFT, REPLY, SEED, "Silk")
+            expect(DRAFT, REPLY, rail_title, "Silk")
+            send(b"\x1b[17~")
+            expect("◫", DRAFT, REPLY, absent=("Settings", rail_title))
+            snapshot(captures, "14-chat-collapsed", screen)
+            click("◫")
+            expect(DRAFT, REPLY, rail_title, "Settings")
             snapshot(captures, "08-daemon-reply", screen)
+            current = rail_label(PROMPT)
+            expect(current)
+            click(rail_title)
+            expect("Read only", SEED, absent=(DRAFT,))
+            assert any(rail_title in line and "•" in line for line in screen.display)
+            click(current)
+            expect(DRAFT, REPLY, absent=("Read only",))
+            assert any(current in line and "•" in line for line in screen.display)
             send(b"\x1b[20~")  # F9
             expect("Exit focus", DRAFT, PROMPT, REPLY, absent=("Settings",))
             for label in ("You", REPLY, DRAFT):
@@ -186,6 +261,7 @@ def exercise(binary, env, project, captures, detached_only=False):
             assert base64.b64decode(payload, validate=True) == PROMPT.encode(), payload
             click("◫")
             expect("Recent sessions", SEED, absent=("Workspace",))
+            snapshot(captures, "15-sessions-collapsed", screen)
             send(b"\x1b[17~")  # F6
             expect("Workspace", "Connections")
             click("Connections")
@@ -210,8 +286,26 @@ def exercise(binary, env, project, captures, detached_only=False):
             expect("Session review", "Overview", "Changes", "Activity", "Evidence",
                    absent=("Session record", "Reading session"))
             snapshot(captures, "10-review", screen)
+            if graphics:
+                assert any(p[-1] == "theme-border" for p in screen.placements.values())
+            send(b".")
+            expect("Go to", "Saved pages")
+            if graphics:
+                assert sum(p[-1] == "theme-border" for p in screen.placements.values()) == 16
+            snapshot(captures, "13-menu", screen)
+            send(b"\x1b")
+            expect("Session review", "Overview", absent=("Go to",))
             click("Changes")
-            expect("Changes", "Session review", absent=("Original request",))
+            expect("Changes", "File changes", absent=("Original request",))
+            snapshot(captures, "20-changes", screen)
+            click("Activity")
+            expect("Timeline · newest first", "Process exited · code 0")
+            snapshot(captures, "21-activity", screen)
+            click("Evidence")
+            expect("Evidence log", "Session details")
+            snapshot(captures, "22-evidence", screen)
+            click("Overview")
+            expect("Session review", "Activity")
             send(b"\x1bOQ")  # F2
             expect(DRAFT, REPLY, "Settings")
         send(b"\x04")
@@ -262,7 +356,10 @@ if [ "$1" = exec ] && [ ! -t 0 ]; then
  /bin/cat >> fixture-stdin.txt
 fi
 printf '%s\\n' "$@" >> fixture-args.txt
-printf '%s\\n' 'Offline reply received.'
+case " $* " in
+  *" resume "*) printf '%s\\n' 'codex' 'Second reply received.' ;;
+  *) printf '%s\\n' 'OpenAI Codex v1' 'session id: 12345678-1234-4123-8123-123456789abc' '--------' 'codex' 'Offline reply received.' ;;
+esac
 """, encoding="utf-8")
     codex.chmod(0o700)
 
@@ -310,6 +407,21 @@ printf '%s\\n' 'Offline reply received.'
             sessions = cli("sessions", "--json")
             if SEED not in sessions or PROMPT not in sessions or DRAFT in sessions:
                 raise AssertionError(f"Unexpected session inventory: {sessions[:1600]}")
+            exercise(binary, env, project, captures, resume=True)
+            exercise(binary, env, project, captures, resume="reopen")
+            args = (project / "fixture-args.txt").read_text().splitlines()
+            assert args.count("resume") == 1 and args.count("12345678-1234-4123-8123-123456789abc") == 1, args
+            assert (project / "fixture-stdin.txt").read_text().count("Continue this discussion") == 1
+            claude = tools / "claude"
+            frames = [
+                {"type": "text_delta", "text": "A readable "},
+                {"type": "text_delta", "text": "response."},
+                {"type": "result", "subtype": "success", "is_error": False, "result": "A readable response."},
+            ]
+            claude.write_text("#!/bin/sh\n/bin/cat <<'END'\n" + "\n".join(map(json.dumps, frames)) + "\nEND\n")
+            claude.chmod(0o700)
+            cli("run", "claude", "--title", "Stream example", "--", "Test stream")
+            exercise(binary, env, project, captures, resume="stream-review")
             cli("daemon", "stop")
             daemon.wait(timeout=10)
             if json.loads(cli("daemon", "status", "--json"))["status"] != "stopped":

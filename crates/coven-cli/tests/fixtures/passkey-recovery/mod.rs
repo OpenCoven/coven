@@ -85,7 +85,7 @@ fn install(fixture: &Threshold) -> SigningKey {
         revision: 1,
         previous_digest: None,
         policy: fixture.policy.clone(),
-        nonce: [4; 32],
+        nonce: rand::random(),
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };
@@ -817,7 +817,7 @@ fn rotating_the_owner_root_retires_passkey_registrations() {
         revision: head.revision + 1,
         previous_digest: Some(head.digest),
         policy: head.policy,
-        nonce: [34; 32],
+        nonce: rand::random(),
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };

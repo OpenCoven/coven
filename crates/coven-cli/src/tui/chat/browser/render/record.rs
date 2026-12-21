@@ -3,6 +3,17 @@ use super::*;
 use crate::theme::collections as palette;
 use ratatui::widgets::BorderType;
 
+impl Tab {
+    pub(in crate::tui::chat::browser) fn review_heading(self) -> &'static str {
+        match self {
+            Tab::Changes => "File changes",
+            Tab::Activity => "Timeline · newest first",
+            Tab::Evidence => "Evidence log",
+            _ => "Session review",
+        }
+    }
+}
+
 impl Browser {
     pub(super) fn record(&mut self, f: &mut Frame, active: bool, can_ask: bool) {
         let area = f.area();
@@ -65,9 +76,9 @@ impl Browser {
             footer.y - y - u16::from(area.height >= 30),
         );
         if !self.session_rows().is_empty() {
-            self.components(f, body, "Session review");
+            self.components(f, body, self.tab().review_heading());
         } else {
-            line(f, row(body, 0), "Session review", strong());
+            line(f, row(body, 0), self.tab().review_heading(), strong());
             if self.panel.data.is_some() {
                 line(f, row(body, 1), "No entries in this section", ink(DIM));
             }
@@ -80,6 +91,7 @@ impl Browser {
         let framed = area.height >= 3;
         let pad = if framed { 2 } else { 0 };
         if framed {
+            self.windows.push((area, color(SURFACE)));
             f.render_widget(
                 Block::bordered()
                     .border_type(BorderType::Rounded)
@@ -87,7 +99,7 @@ impl Browser {
                 area,
             );
         }
-        let actions = row(area, 0).inner(Margin::new(pad, 0));
+        let actions = row(area, u16::from(area.height >= 5)).inner(Margin::new(pad, 0));
         let status = row(area, area.height / 2).inner(Margin::new(pad, 0));
         if let Some(mode) = self.mode {
             line(

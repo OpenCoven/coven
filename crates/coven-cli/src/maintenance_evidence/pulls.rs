@@ -207,7 +207,11 @@ fn exact_heads(scope: &Scope) -> Result<Vec<Pull>> {
                 .as_ref()
                 .context("matching PR head repository unavailable")?
                 .full_name;
-            if head_repo.eq_ignore_ascii_case(&scope.repository) {
+            // A fork can still hold the exact audited commit. Only branch
+            // name matches require the same source repository.
+            if scope.heads.contains(&pr.head.sha)
+                || head_repo.eq_ignore_ascii_case(&scope.repository)
+            {
                 records.insert(key, pr);
             }
         }

@@ -31,11 +31,13 @@ use crate::{
     pty_runner,
 };
 
+mod etag_cache;
 #[cfg(all(test, unix))]
 #[path = "daemon_scoped_launch_tests.rs"]
 mod scoped_launch_tests;
 mod slots;
 mod startup_failure;
+mod worker_pool;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -273,6 +275,7 @@ fn recover_startup_after_launch_error(
 #[derive(Default)]
 pub struct LiveSessionRuntime {
     registration: crate::store::registration::RegistrationWriter,
+    store_pool: crate::store::pool::StorePool,
     host_worker: Option<crate::host_sync::Workers>,
     coven_home: Option<PathBuf>,
     event_writer: Option<crate::event_writer::EventWriter>,
@@ -658,8 +661,7 @@ impl LiveSessionExitCleanup {
     fn mark_exited(&self) {
         self.mark_exited_with_poison_reporter(|| {
             eprintln!(
-                "coven daemon: live session registry lock poisoned while reaping `{}`; recovering cleanup",
-                self.session_id
+                "coven daemon: live session registry lock poisoned while reaping a session; recovering cleanup"
             );
         });
     }
@@ -709,7 +711,10 @@ impl LiveSessionRuntime {
         // snapshot; each request still checks durable continuity itself.
         let adoption_resolution = crate::adoption_resolution::store::readiness(&coven_home).ok();
         Ok(Self {
-            registration: Default::default(),
+            registration: crate::store::registration::RegistrationWriter::with_turns(
+                event_writer.write_turns(),
+            ),
+            store_pool: Default::default(),
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
@@ -1276,6 +1281,10 @@ static CLAUDE_JSON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 impl SessionRuntime for LiveSessionRuntime {
     fn registration_writer(&self) -> Option<&crate::store::registration::RegistrationWriter> {
         Some(&self.registration)
+    }
+
+    fn store_pool(&self) -> Option<&crate::store::pool::StorePool> {
+        Some(&self.store_pool)
     }
 
     fn host_worker(&self) -> Option<&crate::host_sync::Workers> {
@@ -5542,13 +5551,32 @@ pub fn serve_next_tcp_connection(
     serve_accepted_tcp_connection(stream, coven_home, status, runtime, allowed_hosts)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn serve_accepted_tcp_connection(
     stream: TcpStream,
     coven_home: &Path,
     status: Option<DaemonStatus>,
     runtime: &dyn SessionRuntime,
     allowed_hosts: &[String],
+) -> Result<()> {
+    serve_accepted_tcp_connection_with_keep_alive(
+        stream,
+        coven_home,
+        status,
+        runtime,
+        allowed_hosts,
+        &|| !daemon_termination_requested(),
+    )
+}
+
+#[cfg(unix)]
+fn serve_accepted_tcp_connection_with_keep_alive(
+    stream: TcpStream,
+    coven_home: &Path,
+    status: Option<DaemonStatus>,
+    runtime: &dyn SessionRuntime,
+    allowed_hosts: &[String],
+    can_keep_alive: &dyn Fn() -> bool,
 ) -> Result<()> {
     // Production may place the listener in nonblocking mode so its auxiliary
     // accept thread can observe daemon shutdown. Accepted sockets must retain
@@ -5568,6 +5596,9 @@ fn serve_accepted_tcp_connection(
             .set_write_timeout(Some(crate::main_session_events::WRITE_TIMEOUT))
             .context("failed to bound SSE writes")
     };
+    let set_read_timeout = |timeout: Option<Duration>| {
+        let _ = stream.set_read_timeout(Some(timeout.unwrap_or(TCP_IO_TIMEOUT)));
+    };
     handle_http_stream_with_lifecycle(
         read,
         &stream,
@@ -5579,6 +5610,10 @@ fn serve_accepted_tcp_connection(
             host_guard: HostGuard::Loopback { allowed_hosts },
             lifecycle: LifecycleControl::Disabled,
             configure_stream: Some(&configure_stream),
+            keep_alive: Some(KeepAliveControl {
+                can_keep_alive,
+                set_read_timeout: Some(&set_read_timeout),
+            }),
         },
     )
     .map(|_| ())
@@ -6749,6 +6784,11 @@ pub fn serve_forever(
             std::thread::Builder::new()
                 .name("coven-tcp-api".into())
                 .spawn(move || {
+                    let tcp_workers = worker_pool::WorkerPool::new(
+                        "coven-tcp-request",
+                        worker_pool::DEFAULT_MAX_WORKERS,
+                        worker_pool::DEFAULT_IDLE_TIMEOUT,
+                    );
                     let mut connection_id = 0_u64;
                     while !daemon_termination_requested() {
                         let stream = match tcp_listener.accept() {
@@ -6794,23 +6834,31 @@ pub fn serve_forever(
                         let runtime = Arc::clone(&tcp_runtime);
                         let hosts = tcp_allowed_hosts.clone();
                         let active = Arc::clone(&active_tcp_for_thread);
-                        let spawned = std::thread::Builder::new()
-                            .name("coven-tcp-request".into())
-                            .spawn(move || {
-                                let result = serve_accepted_tcp_connection(
-                                    stream,
-                                    &home,
-                                    Some(status),
-                                    runtime.as_ref(),
-                                    &hosts,
-                                );
-                                active.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                                if let Err(error) = result {
-                                    if !is_client_disconnect(&error) {
-                                        eprintln!("coven daemon: TCP connection error: {error:#}");
-                                    }
+                        let spawned = tcp_workers.execute(move || {
+                            let active_for_keep_alive = Arc::clone(&active);
+                            let can_keep_alive = || {
+                                !daemon_termination_requested()
+                                    && active_for_keep_alive
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .len()
+                                        < TCP_KEEP_ALIVE_PRESSURE_THRESHOLD
+                            };
+                            let result = serve_accepted_tcp_connection_with_keep_alive(
+                                stream,
+                                &home,
+                                Some(status),
+                                runtime.as_ref(),
+                                &hosts,
+                                &can_keep_alive,
+                            );
+                            active.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+                            if let Err(error) = result {
+                                if !is_client_disconnect(&error) {
+                                    eprintln!("coven daemon: TCP connection error: {error:#}");
                                 }
-                            });
+                            }
+                        });
                         if let Err(error) = spawned {
                             active_tcp_for_thread
                                 .lock()
@@ -6842,6 +6890,11 @@ pub fn serve_forever(
     // errors stay isolated (logged, loop continues) so one malformed request
     // can't bring the daemon down or orphan the socket.
     let slots = Arc::new(slots::Slots::default());
+    let unix_workers = worker_pool::WorkerPool::new(
+        "coven-unix-api",
+        worker_pool::DEFAULT_MAX_WORKERS,
+        worker_pool::DEFAULT_IDLE_TIMEOUT,
+    );
     let shutdown_connections = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
     // Entry alone does not prove authenticated health or readiness.
     startup.append(coven_home, StartupCheckpoint::ApiAcceptLoopEnter);
@@ -6882,31 +6935,33 @@ pub fn serve_forever(
         let conn_home = coven_home.to_path_buf();
         let conn_runtime = Arc::clone(&runtime);
         let conn_shutdown_connections = Arc::clone(&shutdown_connections);
-        let spawn_result = std::thread::Builder::new()
-            .name("coven-unix-api".into())
-            .spawn(move || {
-                match serve_accepted_connection(
-                    stream,
-                    &conn_home,
-                    conn_status,
-                    conn_runtime.as_ref(),
-                ) {
-                    Ok(Some(stream)) => {
-                        permit.charge_shutdown();
-                        retain_shutdown_connection(&conn_shutdown_connections, stream);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        if !is_client_disconnect(&error) {
-                            eprintln!("coven daemon: unix connection error: {error:#}");
-                            append_daemon_recovery_log(
-                                &conn_home,
-                                &format!("unix connection error: {error:#}"),
-                            );
-                        }
+        let conn_slots = Arc::clone(&slots);
+        let spawn_result = unix_workers.execute(move || {
+            let can_keep_alive =
+                || !daemon_termination_requested() && !conn_slots.is_under_pressure();
+            match serve_accepted_connection_with_keep_alive(
+                stream,
+                &conn_home,
+                conn_status,
+                conn_runtime.as_ref(),
+                &can_keep_alive,
+            ) {
+                Ok(Some(stream)) => {
+                    permit.charge_shutdown();
+                    retain_shutdown_connection(&conn_shutdown_connections, stream);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if !is_client_disconnect(&error) {
+                        eprintln!("coven daemon: unix connection error: {error:#}");
+                        append_daemon_recovery_log(
+                            &conn_home,
+                            &format!("unix connection error: {error:#}"),
+                        );
                     }
                 }
-            });
+            }
+        });
         if let Err(error) = spawn_result {
             eprintln!("coven daemon: failed to spawn unix handler thread: {error:#}");
             append_daemon_recovery_log(
@@ -7080,11 +7135,24 @@ enum EarlyDispatch {
     MainSessionEvents,
 }
 
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_POLL_SLICE: Duration = Duration::from_millis(200);
+const MAX_KEEP_ALIVE_REQUESTS: usize = 256;
+#[cfg(unix)]
+const TCP_KEEP_ALIVE_PRESSURE_THRESHOLD: usize = 48;
+
+#[derive(Clone, Copy)]
+struct KeepAliveControl<'a> {
+    can_keep_alive: &'a dyn Fn() -> bool,
+    set_read_timeout: Option<&'a dyn Fn(Option<Duration>)>,
+}
+
 #[derive(Clone, Copy)]
 struct HttpStreamPolicy<'a> {
     host_guard: HostGuard<'a>,
     lifecycle: LifecycleControl,
     configure_stream: Option<&'a dyn Fn() -> Result<()>>,
+    keep_alive: Option<KeepAliveControl<'a>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7118,6 +7186,10 @@ where
             host_guard: guard,
             lifecycle: LifecycleControl::Disabled,
             configure_stream: None,
+            keep_alive: Some(KeepAliveControl {
+                can_keep_alive: &|| true,
+                set_read_timeout: None,
+            }),
         },
     )
     .map(|_| ())
@@ -7141,203 +7213,265 @@ where
         host_guard: guard,
         lifecycle,
         configure_stream,
+        keep_alive,
     } = policy;
     let mut reader = BufReader::new(read);
-    let request_line = read_http_request_line(&mut reader)?;
-    let (method, path) = parse_request_line(&request_line)?;
-    let headers = read_http_headers(&mut reader)?;
-    // On the TCP transport (loopback-only), defend against browser-driven CSRF
-    // and DNS-rebinding: a real CLI/proxy client never sends a cross-origin
-    // Origin, and a rebinding attack arrives with a non-loopback Host. The Unix
-    // socket is filesystem-gated and skips this.
-    //
-    // `allowed_hosts` (from `--allow-host`) widens the guard by an exact-match
-    // allowlist so a trusted reverse proxy — e.g. `tailscale serve`, which
-    // forwards a fixed tailnet FQDN it cannot rewrite — can reach the API. The
-    // bind stays loopback and the API stays unauthenticated; the operator is
-    // asserting an authenticated transport (Tailscale/SSH) fronts that host.
-    if let HostGuard::Loopback { allowed_hosts } = guard {
-        let host = headers.host.as_deref();
-        if !host_is_loopback(host) && !host_in_allowlist(host, allowed_hosts) {
-            write_forbidden(
-                &mut write,
-                "Host header must be a loopback or allowed address.",
-            )?;
+    let mut request_count = 0usize;
+    loop {
+        let request_line = if request_count == 0 {
+            read_http_request_line(&mut reader)?
+        } else {
+            let Some(line) = read_next_keep_alive_request_line(&mut reader, keep_alive)? else {
+                return Ok(HttpStreamOutcome::Complete);
+            };
+            line
+        };
+        request_count += 1;
+        let is_http_1_1 = request_line_is_http_1_1(&request_line);
+        let (method, path) = parse_request_line(&request_line)?;
+        let headers = read_http_headers(&mut reader)?;
+        let keep_alive_active = is_http_1_1
+            && headers.keep_alive_requested
+            && !headers.connection_close
+            && request_count < MAX_KEEP_ALIVE_REQUESTS
+            && keep_alive.is_some_and(|control| (control.can_keep_alive)());
+        // On the TCP transport (loopback-only), defend against browser-driven CSRF
+        // and DNS-rebinding: a real CLI/proxy client never sends a cross-origin
+        // Origin, and a rebinding attack arrives with a non-loopback Host. The Unix
+        // socket is filesystem-gated and skips this.
+        //
+        // `allowed_hosts` (from `--allow-host`) widens the guard by an exact-match
+        // allowlist so a trusted reverse proxy — e.g. `tailscale serve`, which
+        // forwards a fixed tailnet FQDN it cannot rewrite — can reach the API. The
+        // bind stays loopback and the API stays unauthenticated; the operator is
+        // asserting an authenticated transport (Tailscale/SSH) fronts that host.
+        if let HostGuard::Loopback { allowed_hosts } = guard {
+            let host = headers.host.as_deref();
+            if !host_is_loopback(host) && !host_in_allowlist(host, allowed_hosts) {
+                write_forbidden(
+                    &mut write,
+                    "Host header must be a loopback or allowed address.",
+                )?;
+                return Ok(HttpStreamOutcome::Complete);
+            }
+            if let Some(origin) = headers.origin.as_deref() {
+                if !origin_is_loopback(origin) && !origin_in_allowlist(origin, allowed_hosts) {
+                    write_forbidden(&mut write, "Cross-origin requests are not allowed.")?;
+                    return Ok(HttpStreamOutcome::Complete);
+                }
+            }
+        }
+        if crate::session_policy::is_restricted_route(method, path) {
+            let authority = match guard {
+                HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
+                HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
+            };
+            let response = if let Some(response) =
+                crate::session_policy::preflight(authority, headers.content_length)?
+            {
+                response
+            } else {
+                match read_http_body(&mut reader, headers.content_length) {
+                    Ok(body) => crate::session_policy::restricted_response(
+                        body.as_deref().map(str::as_bytes),
+                        authority,
+                        UtcTime::now().timestamp_millis(),
+                    )?,
+                    Err(error) if error.downcast_ref::<std::string::FromUtf8Error>().is_some() => {
+                        crate::session_policy::invalid_request(
+                            "Restricted session request must be valid UTF-8 JSON.",
+                        )?
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            write_api_response(&mut write, &response)?;
             return Ok(HttpStreamOutcome::Complete);
         }
-        if let Some(origin) = headers.origin.as_deref() {
-            if !origin_is_loopback(origin) && !origin_in_allowlist(origin, allowed_hosts) {
-                write_forbidden(&mut write, "Cross-origin requests are not allowed.")?;
+        if crate::dispatch::is_route(method, path) {
+            // Refuse a dispatch the transport cannot carry before reading its
+            // body, as for a restricted session.
+            let authority = match guard {
+                HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
+                HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
+            };
+            if let Some(response) = crate::dispatch::preflight(authority, headers.content_length)? {
+                write_api_response(&mut write, &response)?;
                 return Ok(HttpStreamOutcome::Complete);
             }
         }
-    }
-    if crate::session_policy::is_restricted_route(method, path) {
+        if let Some(max) = max_body_bytes {
+            if headers.content_length > max {
+                write_payload_too_large(&mut write, max)?;
+                return Ok(HttpStreamOutcome::Complete);
+            }
+        }
+        const MAX_LIFECYCLE_REQUEST_BODY_BYTES: usize = 16 * 1024;
+        if lifecycle == LifecycleControl::OwnerLocal
+            && method == "POST"
+            && path == "/api/v1/internal/lifecycle/shutdown"
+            && headers.content_length > MAX_LIFECYCLE_REQUEST_BODY_BYTES
+        {
+            write_payload_too_large(&mut write, MAX_LIFECYCLE_REQUEST_BODY_BYTES)?;
+            return Ok(HttpStreamOutcome::Complete);
+        }
+        let _request_trace = request_diagnostics::begin(coven_home, method, path);
+        let body = read_http_body(&mut reader, headers.content_length)?;
+        request_diagnostics::checkpoint(Phase::BodyRead);
         let authority = match guard {
             HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
             HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
         };
-        let response = if let Some(response) =
-            crate::session_policy::preflight(authority, headers.content_length)?
+        // Which pre-API dispatch, if any, owns this request.
+        //
+        // Deciding this once is what keeps the chat-context gate honest. The gate
+        // runs exactly when a request would answer without reaching
+        // `api::handle_request_with_runtime_and_authority` -- which applies the
+        // same gate itself -- and every bypassing request is dispatched from this
+        // same decision, so the two cannot drift apart the way a path-prefix test
+        // would. Requests that do reach the handler are gated there, and are not
+        // re-parsed here.
+        let early_dispatch = if lifecycle == LifecycleControl::OwnerLocal
+            && method == "POST"
+            && path == "/api/v1/internal/lifecycle/shutdown"
         {
-            response
+            Some(EarlyDispatch::LifecycleShutdown)
+        } else if matches!(guard, HostGuard::Disabled)
+            && crate::mobile_memory::gateway::claims_local_control(path)
+        {
+            Some(EarlyDispatch::LocalControl)
+        } else if crate::main_session_events::claims(method, path) {
+            Some(EarlyDispatch::MainSessionEvents)
         } else {
-            match read_http_body(&mut reader, headers.content_length) {
-                Ok(body) => crate::session_policy::restricted_response(
-                    body.as_deref().map(str::as_bytes),
-                    authority,
-                    UtcTime::now().timestamp_millis(),
-                )?,
-                Err(error) if error.downcast_ref::<std::string::FromUtf8Error>().is_some() => {
-                    crate::session_policy::invalid_request(
-                        "Restricted session request must be valid UTF-8 JSON.",
+            None
+        };
+        // Classify the path exactly as the API handler does, so a route it would
+        // have admitted is not refused here as some other route. An unsupported or
+        // malformed version prefix cannot reach an early dispatch, and the handler
+        // owns its 404.
+        let intent_rejection = match early_dispatch {
+            Some(_) => match crate::api_routes::normalize_api_route(
+                crate::api_routes::split_path_query(path).0,
+            ) {
+                crate::api_routes::ApiRoute::Route(route) => {
+                    crate::chat_context_admission::reject_api_intent(
+                        method,
+                        route.as_ref(),
+                        body.as_deref(),
+                        authority,
                     )?
                 }
-                Err(error) => return Err(error),
-            }
+                crate::api_routes::ApiRoute::Unsupported(_)
+                | crate::api_routes::ApiRoute::Malformed => None,
+            },
+            None => None,
         };
-        write_api_response(&mut write, &response)?;
-        return Ok(HttpStreamOutcome::Complete);
-    }
-    if crate::dispatch::is_route(method, path) {
-        // Refuse a dispatch the transport cannot carry before reading its
-        // body, as for a restricted session.
-        let authority = match guard {
-            HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
-            HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
+        let etag_key = if early_dispatch.is_none() && intent_rejection.is_none() {
+            etag_cache::sessions_etag_cache_key(coven_home, method, path)
+        } else {
+            None
         };
-        if let Some(response) = crate::dispatch::preflight(authority, headers.content_length)? {
-            write_api_response(&mut write, &response)?;
-            return Ok(HttpStreamOutcome::Complete);
-        }
-    }
-    if let Some(max) = max_body_bytes {
-        if headers.content_length > max {
-            write_payload_too_large(&mut write, max)?;
-            return Ok(HttpStreamOutcome::Complete);
-        }
-    }
-    const MAX_LIFECYCLE_REQUEST_BODY_BYTES: usize = 16 * 1024;
-    if lifecycle == LifecycleControl::OwnerLocal
-        && method == "POST"
-        && path == "/api/v1/internal/lifecycle/shutdown"
-        && headers.content_length > MAX_LIFECYCLE_REQUEST_BODY_BYTES
-    {
-        write_payload_too_large(&mut write, MAX_LIFECYCLE_REQUEST_BODY_BYTES)?;
-        return Ok(HttpStreamOutcome::Complete);
-    }
-    let _request_trace = request_diagnostics::begin(coven_home, method, path);
-    let body = read_http_body(&mut reader, headers.content_length)?;
-    request_diagnostics::checkpoint(Phase::BodyRead);
-    let authority = match guard {
-        HostGuard::Disabled => crate::api::RequestAuthority::OwnerLocalIpc,
-        HostGuard::Loopback { .. } => crate::api::RequestAuthority::Tcp,
-    };
-    // Which pre-API dispatch, if any, owns this request.
-    //
-    // Deciding this once is what keeps the chat-context gate honest. The gate
-    // runs exactly when a request would answer without reaching
-    // `api::handle_request_with_runtime_and_authority` -- which applies the
-    // same gate itself -- and every bypassing request is dispatched from this
-    // same decision, so the two cannot drift apart the way a path-prefix test
-    // would. Requests that do reach the handler are gated there, and are not
-    // re-parsed here.
-    let early_dispatch = if lifecycle == LifecycleControl::OwnerLocal
-        && method == "POST"
-        && path == "/api/v1/internal/lifecycle/shutdown"
-    {
-        Some(EarlyDispatch::LifecycleShutdown)
-    } else if matches!(guard, HostGuard::Disabled)
-        && crate::mobile_memory::gateway::claims_local_control(path)
-    {
-        Some(EarlyDispatch::LocalControl)
-    } else if crate::main_session_events::claims(method, path) {
-        Some(EarlyDispatch::MainSessionEvents)
-    } else {
-        None
-    };
-    // Classify the path exactly as the API handler does, so a route it would
-    // have admitted is not refused here as some other route. An unsupported or
-    // malformed version prefix cannot reach an early dispatch, and the handler
-    // owns its 404.
-    let intent_rejection = match early_dispatch {
-        Some(_) => match crate::api_routes::normalize_api_route(
-            crate::api_routes::split_path_query(path).0,
+        let rev_before = etag_key
+            .as_ref()
+            .and_then(|_| etag_cache::capture_store_revision(coven_home));
+        if let (Some(if_none_match), Some(key), Some(rev)) = (
+            headers.if_none_match.as_deref(),
+            etag_key.as_ref(),
+            rev_before.as_ref(),
         ) {
-            crate::api_routes::ApiRoute::Route(route) => {
-                crate::chat_context_admission::reject_api_intent(
-                    method,
-                    route.as_ref(),
-                    body.as_deref(),
-                    authority,
-                )?
+            if let Some(cached_etag) = etag_cache::lookup_cached_etag(key, rev) {
+                if if_none_match_names(if_none_match, &cached_etag) {
+                    request_diagnostics::checkpoint(Phase::HandlerReturned);
+                    request_diagnostics::checkpoint(Phase::ResponseBegin);
+                    write_not_modified_response(&mut write, &cached_etag, keep_alive_active)?;
+                    request_diagnostics::checkpoint(Phase::ResponseReady);
+                    if keep_alive_active {
+                        let _ = write.flush();
+                        continue;
+                    }
+                    return Ok(HttpStreamOutcome::Complete);
+                }
             }
-            crate::api_routes::ApiRoute::Unsupported(_)
-            | crate::api_routes::ApiRoute::Malformed => None,
-        },
-        None => None,
-    };
-    let (response, hold_for_shutdown) = if let Some(rejection) = intent_rejection {
-        (rejection, false)
-    } else if matches!(early_dispatch, Some(EarlyDispatch::MainSessionEvents)) {
-        let response = crate::main_session_events::handle(
-            coven_home,
-            crate::api_routes::split_path_query(path).1,
-            headers.last_event_id.as_deref(),
+        }
+        let (response, hold_for_shutdown) = if let Some(rejection) = intent_rejection {
+            (rejection, false)
+        } else if matches!(early_dispatch, Some(EarlyDispatch::MainSessionEvents)) {
+            let response = crate::main_session_events::handle(
+                coven_home,
+                crate::api_routes::split_path_query(path).1,
+                headers.last_event_id.as_deref(),
+                &mut write,
+                configure_stream,
+            )?;
+            if let Some(response) = response {
+                write_api_response(&mut write, &response)?;
+            }
+            return Ok(HttpStreamOutcome::Complete);
+        } else if matches!(early_dispatch, Some(EarlyDispatch::LifecycleShutdown)) {
+            lifecycle_shutdown_response(status.as_ref(), body.as_deref())?
+        } else {
+            let local_control = match early_dispatch {
+                Some(EarlyDispatch::LocalControl) => {
+                    crate::mobile_memory::gateway::handle_local_control(
+                        method,
+                        path,
+                        body.as_deref(),
+                    )
+                }
+                _ => None,
+            };
+            let owner_ipc = OwnerIpcConnection::accepted(guard);
+            let response = match local_control.unwrap_or_else(|| {
+                crate::api::handle_daemon_request(
+                    method,
+                    path,
+                    coven_home,
+                    status.clone(),
+                    body.as_deref(),
+                    runtime,
+                    authority,
+                    owner_ipc.as_ref(),
+                )
+            }) {
+                Ok(response) => response,
+                Err(error) => {
+                    append_daemon_recovery_log(
+                        coven_home,
+                        &format!("API handler error for {method} {path}: {error:#}"),
+                    );
+                    write_internal_server_error(&mut write, &format!("{error:#}"))?;
+                    return Ok(HttpStreamOutcome::Complete);
+                }
+            };
+            (response, false)
+        };
+        let keep_alive_response = keep_alive_active && !hold_for_shutdown && response.status < 500;
+        let advertise_keep_alive =
+            keep_alive.is_some() && method == "GET" && matches!(path, "/api/v1/health" | "/health");
+        request_diagnostics::checkpoint(Phase::HandlerReturned);
+        request_diagnostics::checkpoint(Phase::ResponseBegin);
+        let computed_etag = write_api_response_conditional_with_options(
             &mut write,
-            configure_stream,
+            &response,
+            method,
+            headers.if_none_match.as_deref(),
+            keep_alive_response,
+            advertise_keep_alive,
         )?;
-        if let Some(response) = response {
-            write_api_response(&mut write, &response)?;
+        if let (Some(key), Some(before), Some(etag)) = (etag_key, rev_before, computed_etag) {
+            if etag_cache::capture_store_revision(coven_home).as_ref() == Some(&before) {
+                etag_cache::store_cached_etag(key, before, etag);
+            }
+        }
+        request_diagnostics::checkpoint(Phase::ResponseReady);
+        if hold_for_shutdown {
+            return Ok(HttpStreamOutcome::HoldForShutdown);
+        }
+        if keep_alive_response {
+            let _ = write.flush();
+            continue;
         }
         return Ok(HttpStreamOutcome::Complete);
-    } else if matches!(early_dispatch, Some(EarlyDispatch::LifecycleShutdown)) {
-        lifecycle_shutdown_response(status.as_ref(), body.as_deref())?
-    } else {
-        let local_control = match early_dispatch {
-            Some(EarlyDispatch::LocalControl) => {
-                crate::mobile_memory::gateway::handle_local_control(method, path, body.as_deref())
-            }
-            _ => None,
-        };
-        let owner_ipc = OwnerIpcConnection::accepted(guard);
-        let response = match local_control.unwrap_or_else(|| {
-            crate::api::handle_daemon_request(
-                method,
-                path,
-                coven_home,
-                status,
-                body.as_deref(),
-                runtime,
-                authority,
-                owner_ipc.as_ref(),
-            )
-        }) {
-            Ok(response) => response,
-            Err(error) => {
-                append_daemon_recovery_log(
-                    coven_home,
-                    &format!("API handler error for {method} {path}: {error:#}"),
-                );
-                write_internal_server_error(&mut write, &format!("{error:#}"))?;
-                return Ok(HttpStreamOutcome::Complete);
-            }
-        };
-        (response, false)
-    };
-    request_diagnostics::checkpoint(Phase::HandlerReturned);
-    request_diagnostics::checkpoint(Phase::ResponseBegin);
-    write_api_response_conditional(
-        &mut write,
-        &response,
-        method,
-        headers.if_none_match.as_deref(),
-    )?;
-    request_diagnostics::checkpoint(Phase::ResponseReady);
-    if hold_for_shutdown {
-        Ok(HttpStreamOutcome::HoldForShutdown)
-    } else {
-        Ok(HttpStreamOutcome::Complete)
     }
 }
 
@@ -7356,46 +7490,103 @@ fn if_none_match_names(header: &str, etag: &str) -> bool {
         .any(|candidate| candidate == "*" || candidate.trim_start_matches("W/") == bare)
 }
 
-/// Conditional GET (#1153). A successful JSON `GET` carries a content `ETag`,
-/// and a request whose `If-None-Match` already names it gets a bodiless `304`.
-/// Pollers such as Coven Cave's chat list then skip re-downloading and
-/// re-parsing an unchanged payload (the session list is ~1.4 MB on a real
-/// profile). Every other response is written exactly as before.
-fn write_api_response_conditional<W: Write>(
-    write: &mut W,
-    response: &crate::api::ApiResponse,
-    method: &str,
-    if_none_match: Option<&str>,
-) -> Result<()> {
-    if method != "GET"
-        || response.status != 200
-        || !response.content_type.starts_with("application/json")
-    {
-        return write_api_response(write, response);
-    }
-    let etag = json_body_etag(&response.body);
-    // No Content-Length on a 304: there it would describe the selected
-    // representation (RFC 9110 §8.6), and the connection closes anyway.
-    let http = if if_none_match.is_some_and(|header| if_none_match_names(header, &etag)) {
-        format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n")
+fn connection_headers(keep_alive: bool) -> &'static str {
+    if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=256"
     } else {
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n{}",
-            response.content_type,
-            response.body.len(),
-            response.body
-        )
-    };
+        "Connection: close"
+    }
+}
+
+fn write_not_modified_response<W: Write>(
+    write: &mut W,
+    etag: &str,
+    keep_alive: bool,
+) -> Result<()> {
+    // No Content-Length on a 304: there it would describe the selected
+    // representation (RFC 9110 §8.6).
+    let conn = connection_headers(keep_alive);
+    let http = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{conn}\r\n\r\n");
     write
         .write_all(http.as_bytes())
         .context("failed to write API response")?;
     Ok(())
 }
 
-fn write_api_response<W: Write>(write: &mut W, response: &crate::api::ApiResponse) -> Result<()> {
-    let reason = http_reason_phrase(response.status);
+/// Conditional GET (#1153). A successful JSON `GET` carries a content `ETag`,
+/// and a request whose `If-None-Match` already names it gets a bodiless `304`.
+/// Pollers such as Coven Cave's chat list then skip re-downloading and
+/// re-parsing an unchanged payload (the session list is ~1.4 MB on a real
+/// profile). Every other response is written exactly as before.
+#[cfg(test)]
+fn write_api_response_conditional<W: Write>(
+    write: &mut W,
+    response: &crate::api::ApiResponse,
+    method: &str,
+    if_none_match: Option<&str>,
+) -> Result<()> {
+    write_api_response_conditional_with_options(
+        write,
+        response,
+        method,
+        if_none_match,
+        false,
+        false,
+    )
+    .map(|_| ())
+}
+
+fn write_api_response_conditional_with_options<W: Write>(
+    write: &mut W,
+    response: &crate::api::ApiResponse,
+    method: &str,
+    if_none_match: Option<&str>,
+    keep_alive: bool,
+    advertise_keep_alive: bool,
+) -> Result<Option<String>> {
+    if method != "GET"
+        || response.status != 200
+        || !response.content_type.starts_with("application/json")
+    {
+        write_api_response_with_keep_alive(write, response, keep_alive)?;
+        return Ok(None);
+    }
+    let etag = json_body_etag(&response.body);
+    if if_none_match.is_some_and(|header| if_none_match_names(header, &etag)) {
+        write_not_modified_response(write, &etag, keep_alive)?;
+        return Ok(Some(etag));
+    }
+    let conn = connection_headers(keep_alive);
+    let advertise = if advertise_keep_alive {
+        "X-Coven-Keep-Alive: 1\r\n"
+    } else {
+        ""
+    };
     let http = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {etag}\r\n{advertise}{conn}\r\n\r\n{}",
+        response.content_type,
+        response.body.len(),
+        response.body
+    );
+    write
+        .write_all(http.as_bytes())
+        .context("failed to write API response")?;
+    Ok(Some(etag))
+}
+
+fn write_api_response<W: Write>(write: &mut W, response: &crate::api::ApiResponse) -> Result<()> {
+    write_api_response_with_keep_alive(write, response, false)
+}
+
+fn write_api_response_with_keep_alive<W: Write>(
+    write: &mut W,
+    response: &crate::api::ApiResponse,
+    keep_alive: bool,
+) -> Result<()> {
+    let reason = http_reason_phrase(response.status);
+    let conn = connection_headers(keep_alive);
+    let http = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{conn}\r\n\r\n{}",
         response.status,
         reason,
         response.content_type,
@@ -7642,12 +7833,25 @@ pub fn serve_next_connection(
 /// `serve_next_connection` so the accept loop can hand each connection to its
 /// own thread (see `serve_forever`) — accept stays serial and cheap, while the
 /// blocking request handling runs off the accept thread.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn serve_accepted_connection(
     stream: UnixStream,
     coven_home: &Path,
     status: Option<DaemonStatus>,
     runtime: &dyn SessionRuntime,
+) -> Result<Option<UnixStream>> {
+    serve_accepted_connection_with_keep_alive(stream, coven_home, status, runtime, &|| {
+        !daemon_termination_requested()
+    })
+}
+
+#[cfg(unix)]
+fn serve_accepted_connection_with_keep_alive(
+    stream: UnixStream,
+    coven_home: &Path,
+    status: Option<DaemonStatus>,
+    runtime: &dyn SessionRuntime,
+    can_keep_alive: &dyn Fn() -> bool,
 ) -> Result<Option<UnixStream>> {
     stream
         .set_nonblocking(false)
@@ -7671,6 +7875,9 @@ fn serve_accepted_connection(
             .set_write_timeout(Some(crate::main_session_events::WRITE_TIMEOUT))
             .context("failed to bound SSE writes")
     };
+    let set_read_timeout = |timeout: Option<Duration>| {
+        let _ = stream.set_read_timeout(Some(timeout.unwrap_or(SOCKET_IO_TIMEOUT)));
+    };
     let outcome = handle_http_stream_with_lifecycle(
         read,
         &stream,
@@ -7682,6 +7889,10 @@ fn serve_accepted_connection(
             host_guard: HostGuard::Disabled,
             lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: Some(&configure_stream),
+            keep_alive: Some(KeepAliveControl {
+                can_keep_alive,
+                set_read_timeout: Some(&set_read_timeout),
+            }),
         },
     )?;
     Ok((outcome == HttpStreamOutcome::HoldForShutdown).then_some(stream))
@@ -7716,12 +7927,67 @@ fn read_http_request_line<R: BufRead>(reader: &mut R) -> Result<String> {
     Ok(line)
 }
 
+fn read_next_keep_alive_request_line<R: BufRead>(
+    reader: &mut R,
+    keep_alive: Option<KeepAliveControl<'_>>,
+) -> Result<Option<String>> {
+    let Some(control) = keep_alive else {
+        return Ok(None);
+    };
+    let idle_deadline = Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT;
+    if let Some(set_timeout) = control.set_read_timeout {
+        set_timeout(Some(KEEP_ALIVE_POLL_SLICE));
+    }
+    let mut line = String::new();
+    let result = loop {
+        if daemon_termination_requested() {
+            break Ok(None);
+        }
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if line.is_empty() {
+                    break Ok(None);
+                }
+                break Err(anyhow::anyhow!(
+                    "truncated API request line on keep-alive connection"
+                ));
+            }
+            Ok(_) => break Ok(Some(line)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                // Only shed a keep-alive socket under slot pressure once it has
+                // actually gone idle for a poll slice, never immediately after
+                // promising `Connection: keep-alive` to a pipelined/active peer.
+                if !line.is_empty()
+                    || Instant::now() >= idle_deadline
+                    || !(control.can_keep_alive)()
+                {
+                    break Ok(None);
+                }
+            }
+            Err(error) => break Err(error).context("failed to read API request line"),
+        }
+    };
+    if let Some(set_timeout) = control.set_read_timeout {
+        set_timeout(None);
+    }
+    result
+}
+
 struct ParsedHeaders {
     content_length: usize,
     host: Option<String>,
     origin: Option<String>,
     if_none_match: Option<String>,
     last_event_id: Option<String>,
+    keep_alive_requested: bool,
+    connection_close: bool,
 }
 
 fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders> {
@@ -7731,6 +7997,8 @@ fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders> {
         origin: None,
         if_none_match: None,
         last_event_id: None,
+        keep_alive_requested: false,
+        connection_close: false,
     };
     let mut header = String::new();
     loop {
@@ -7750,6 +8018,14 @@ fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders> {
                 headers.host = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("origin") {
                 headers.origin = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("connection") {
+                for token in value.split(',').map(str::trim) {
+                    if token.eq_ignore_ascii_case("keep-alive") {
+                        headers.keep_alive_requested = true;
+                    } else if token.eq_ignore_ascii_case("close") {
+                        headers.connection_close = true;
+                    }
+                }
             } else if name.eq_ignore_ascii_case("last-event-id") {
                 // Repeated cursors are ambiguous; retain a bounded invalid
                 // sentinel so the SSE route returns a structured 400.
@@ -7769,6 +8045,10 @@ fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders> {
         }
     }
     Ok(headers)
+}
+
+fn request_line_is_http_1_1(line: &str) -> bool {
+    line.split_whitespace().nth(2) == Some("HTTP/1.1")
 }
 
 fn read_http_body<R: Read>(reader: &mut R, content_length: usize) -> Result<Option<String>> {
@@ -8012,6 +8292,11 @@ fn serve_forever_with_lifetime_job_installer(
     startup.append(coven_home, StartupCheckpoint::MobileGatewayEnd);
 
     let slots = Arc::new(slots::Slots::default());
+    let windows_workers = worker_pool::WorkerPool::new(
+        "coven-windows-api",
+        worker_pool::DEFAULT_MAX_WORKERS,
+        worker_pool::DEFAULT_IDLE_TIMEOUT,
+    );
     startup.append(coven_home, StartupCheckpoint::ApiAcceptLoopEnter);
     startup_store.close_after_readiness();
     let shutdown_connections =
@@ -8047,27 +8332,25 @@ fn serve_forever_with_lifetime_job_installer(
             break;
         }
         let conn_shutdown_connections = Arc::clone(&shutdown_connections);
-        let spawn_result = std::thread::Builder::new()
-            .name("coven-windows-api".into())
-            .spawn(move || {
-                match serve_named_pipe_connection(
-                    &stream,
-                    &conn_home,
-                    Some(conn_status),
-                    conn_runtime.as_ref(),
-                ) {
-                    Ok(HttpStreamOutcome::HoldForShutdown) => {
-                        permit.charge_shutdown();
-                        retain_windows_shutdown_connection(&conn_shutdown_connections, stream);
-                    }
-                    Ok(HttpStreamOutcome::Complete) => {}
-                    Err(error) => {
-                        if !is_client_disconnect(&error) {
-                            eprintln!("coven daemon: pipe connection error: {error:#}");
-                        }
+        let spawn_result = windows_workers.execute(move || {
+            match serve_named_pipe_connection(
+                &stream,
+                &conn_home,
+                Some(conn_status),
+                conn_runtime.as_ref(),
+            ) {
+                Ok(HttpStreamOutcome::HoldForShutdown) => {
+                    permit.charge_shutdown();
+                    retain_windows_shutdown_connection(&conn_shutdown_connections, stream);
+                }
+                Ok(HttpStreamOutcome::Complete) => {}
+                Err(error) => {
+                    if !is_client_disconnect(&error) {
+                        eprintln!("coven daemon: pipe connection error: {error:#}");
                     }
                 }
-            });
+            }
+        });
         if let Err(error) = spawn_result {
             eprintln!("coven daemon: failed to spawn pipe handler: {error:#}");
         }
@@ -8152,6 +8435,7 @@ fn serve_named_pipe_connection(
             host_guard: HostGuard::Disabled,
             lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: Some(&configure),
+            keep_alive: None,
         },
     );
     if streaming.get()
@@ -9500,6 +9784,7 @@ mod tests {
                 host_guard: HostGuard::Disabled,
                 lifecycle: LifecycleControl::OwnerLocal,
                 configure_stream: None,
+                keep_alive: None,
             },
         )?;
 
@@ -9548,6 +9833,7 @@ mod tests {
                 host_guard: HostGuard::Disabled,
                 lifecycle: LifecycleControl::OwnerLocal,
                 configure_stream: None,
+                keep_alive: None,
             },
         )?;
 
@@ -10151,6 +10437,75 @@ mod tests {
             error.to_string().contains("does not support stream-mode"),
             "rejection message should name the constraint, got: {error}"
         );
+    }
+
+    #[test]
+    fn registration_and_event_writes_take_turns_in_one_runtime() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let runtime = LiveSessionRuntime::try_with_coven_home(home.path().to_owned())?;
+        let turns = runtime.event_writer.as_ref().unwrap().write_turns();
+        let writer = runtime.registration_writer().unwrap();
+        let conn = crate::store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        {
+            let _turn = writer.turns().for_connection(&conn)?.unwrap();
+            assert!(turns.try_enter(std::time::Duration::ZERO).is_none());
+        }
+        assert!(turns.try_enter(std::time::Duration::ZERO).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn transport_actions_do_not_hold_the_database_turn() -> Result<()> {
+        struct Probe(crate::store::registration::WriteTurns);
+
+        impl Write for Probe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                assert!(self.0.try_enter(std::time::Duration::ZERO).is_some());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl RuntimeKiller for Probe {
+            fn kill(&mut self) -> Result<()> {
+                assert!(self.0.try_enter(std::time::Duration::ZERO).is_some());
+                Ok(())
+            }
+        }
+
+        let home = tempfile::tempdir()?;
+        let conn = crate::store::open_store(&home.path().join(crate::STORE_FILE_NAME))?;
+        crate::store::insert_session(&conn, &session_record("probe"))?;
+        let runtime = LiveSessionRuntime::try_with_coven_home(home.path().to_owned())?;
+        let turns = runtime.event_writer.as_ref().unwrap().write_turns();
+        runtime.register(
+            "probe".into(),
+            Box::new(Probe(turns.clone())),
+            Box::new(Probe(turns)),
+        )?;
+        for (path, body) in [
+            ("/sessions/probe/input", Some(r#"{"data":"hello"}"#)),
+            ("/sessions/probe/kill", None),
+        ] {
+            let response = crate::api::handle_request_with_runtime(
+                "POST",
+                path,
+                home.path(),
+                None,
+                body,
+                &runtime,
+            )?;
+            assert_eq!(response.status, 202);
+        }
+        let kinds: Vec<_> = crate::store::list_events(&conn, "probe")?
+            .into_iter()
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(kinds, ["input", "kill"]);
+        Ok(())
     }
 
     #[test]
@@ -12744,6 +13099,100 @@ mod tests {
             stale.ends_with("[]"),
             "a stale tag gets the full body: {stale}"
         );
+
+        // Mutating SQLite directly (simulating another process or write route)
+        // must immediately invalidate the cached store revision so the old tag
+        // returns 200 OK with the updated payload instead of a stale 304.
+        let conn = crate::store::open_store(&crate::api::store_path(temp.path())).expect("store");
+        conn.execute(
+            "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "sess-304-invalidated",
+                "/tmp",
+                "codex",
+                "invalidation check",
+                "running",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            ],
+        )
+        .expect("insert session");
+
+        let after_write = send(format!(
+            "GET /api/v1/sessions HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(
+            after_write.starts_with("HTTP/1.1 200 OK"),
+            "post-write poll must not return a stale 304: {after_write}"
+        );
+        assert!(
+            after_write.contains("sess-304-invalidated"),
+            "post-write response must include the new session: {after_write}"
+        );
+        let new_etag = after_write
+            .lines()
+            .find_map(|line| line.strip_prefix("ETag: "))
+            .expect("post-write response carries refreshed ETag")
+            .to_string();
+        assert_ne!(new_etag, etag);
+        let refreshed_304 = send(format!(
+            "GET /api/v1/sessions HTTP/1.1\r\nHost: x\r\nIf-None-Match: {new_etag}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(
+            refreshed_304.starts_with("HTTP/1.1 304 Not Modified"),
+            "matching refreshed ETag should short-circuit to 304: {refreshed_304}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_keep_alive_serves_multiple_requests_and_honors_connection_close() {
+        use crate::api::NoopSessionRuntime;
+        use std::io::Cursor;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        ensure_private_coven_home(temp.path()).expect("ensure home");
+        let runtime = NoopSessionRuntime;
+
+        let pipelined = concat!(
+            "GET /api/v1/health HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+            "GET /api/v1/sessions HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+            "GET /api/v1/sessions HTTP/1.1\r\nHost: coven\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "GET /api/v1/health HTTP/1.1\r\nHost: coven\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
+        );
+        let mut input = Cursor::new(pipelined.as_bytes().to_vec());
+        let mut output = Vec::new();
+        handle_http_stream(
+            &mut input,
+            &mut output,
+            temp.path(),
+            None,
+            &runtime,
+            None,
+            HostGuard::Disabled,
+        )
+        .expect("keep-alive stream ok");
+        let text = String::from_utf8(output).expect("utf8");
+        assert_eq!(
+            text.matches("HTTP/1.1 200 OK").count(),
+            3,
+            "should serve the 2 keep-alive requests plus the closing request, then stop: {text}"
+        );
+        assert!(
+            text.contains("X-Coven-Keep-Alive: 1\r\n"),
+            "health response should advertise keep-alive support: {text}"
+        );
+        assert_eq!(
+            text.matches("Connection: keep-alive\r\n").count(),
+            2,
+            "first two responses should stay open: {text}"
+        );
+        assert_eq!(
+            text.matches("Connection: close\r\n").count(),
+            1,
+            "third response must honor Connection: close: {text}"
+        );
     }
 
     #[cfg(unix)]
@@ -13026,6 +13475,7 @@ mod tests {
                         host_guard: HostGuard::Disabled,
                         lifecycle: LifecycleControl::OwnerLocal,
                         configure_stream: None,
+                        keep_alive: None,
                     },
                 )
                 .expect("handle ok");

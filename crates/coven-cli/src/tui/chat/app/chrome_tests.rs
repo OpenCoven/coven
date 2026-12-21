@@ -181,6 +181,11 @@ fn project_drawer_preserves_the_composer_and_scopes_clicks() {
         (230, 54),
     ] {
         render_app_plain(&mut app, width, height);
+        let docked = width >= 96 && height >= 24;
+        if docked && !app.rail.area.is_empty() {
+            assert!(key(&mut app, K::F(6)));
+            assert!(!render_app_plain(&mut app, width, height).contains("Settings"));
+        }
         assert!(key(&mut app, K::F(6)));
         assert!(key(&mut app, K::End));
         let frame = render_app_plain(&mut app, width, height);
@@ -192,6 +197,12 @@ fn project_drawer_preserves_the_composer_and_scopes_clicks() {
         let frame = render_app_plain(&mut app, width, height);
         assert_eq!(frame.contains("Record 39"), width >= 96 && height >= 24);
         assert!(frame.contains("unsubmitted"), "{frame}");
+        if docked {
+            // F6 now collapses an already visible rail immediately.
+            assert!(key(&mut app, K::F(6)));
+            let collapsed = render_app_plain(&mut app, width, height);
+            assert!(!collapsed.contains("Record 39") && collapsed.contains("unsubmitted"));
+        }
         assert!(key(&mut app, K::F(6)) && key(&mut app, K::Left));
         let frame = render_app_plain(&mut app, width, height);
         assert!(!frame.contains("Record 39"));

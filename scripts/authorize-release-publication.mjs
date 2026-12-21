@@ -339,7 +339,8 @@ export async function authorizeReleasePublication({
   await check('artifacts.reported-version', 'the runnable native binary reports the release version', async () => {
     const line = deps.runBinaryVersion(NATIVE_ARTIFACTS[RUNNABLE_TARGET]);
     evidence.reportedVersion = line;
-    if (!new RegExp(`^coven v${npmVersion.replaceAll('.', '\\.')}(\\s|$)`).test(line)) {
+    const expected = `coven v${npmVersion}`;
+    if (!line.startsWith(expected) || !/^\s|^$/.test(line.slice(expected.length))) {
       throw new Error(`${NATIVE_ARTIFACTS[RUNNABLE_TARGET]} --version printed ${JSON.stringify(line)}, expected coven v${npmVersion}.`);
     }
     return line;

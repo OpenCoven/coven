@@ -79,6 +79,23 @@ impl Canvas<'_> {
         }
     }
     pub fn border(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
+        if w >= 4
+            && h >= 3
+            && x >= 0
+            && x + w <= self.w
+            && self.visible(y)
+            && self.visible(y + h - 1)
+        {
+            let matte = if x > 0 || self.left > 0 {
+                self.buf[((self.left + x - 1) as u16, (y + 1) as u16)].bg
+            } else {
+                BG
+            };
+            self.targets.frames.push((
+                Rect::new((self.left + x) as u16, y as u16, w as u16, h as u16),
+                matte,
+            ));
+        }
         for dy in [0, h - 1] {
             self.put(
                 x,

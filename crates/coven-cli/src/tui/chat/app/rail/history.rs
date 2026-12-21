@@ -22,10 +22,13 @@ use std::{
 pub(in crate::tui::chat) struct Messages {
     pub turns: Vec<(String, String)>,
     pub partial: bool,
+    pub(super) through: Option<i64>,
+    pub(super) verified: Option<SessionRecord>,
 }
 pub(in crate::tui::chat) struct History {
     pub session: SessionRecord,
     pub from_chats: bool,
+    pub(super) attach: bool,
     pub messages: Option<Messages>,
     pub offset: usize,
     pub bottom: usize,
@@ -39,7 +42,12 @@ impl Drop for History {
     }
 }
 impl History {
-    pub(super) fn start(home: PathBuf, session: SessionRecord, count: usize) -> Self {
+    pub(super) fn start(
+        home: PathBuf,
+        session: SessionRecord,
+        count: usize,
+        prior: Vec<String>,
+    ) -> Self {
         let (tx, rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
@@ -48,12 +56,13 @@ impl History {
             std::thread::spawn(move || {
                 let _slot = slot;
                 let mut client = DaemonChatClient::with_coven_home(home);
-                let _ = tx.send(conversation(&mut client, &selected, count, &flag));
+                let _ = tx.send(conversation(&mut client, &selected, count, &flag, &prior));
             });
         }
         Self {
             session,
             from_chats: false,
+            attach: false,
             messages: None,
             offset: 0,
             bottom: 0,
@@ -128,8 +137,9 @@ fn conversation(
     s: &SessionRecord,
     count: usize,
     stop: &AtomicBool,
+    prior: &[String],
 ) -> Option<Messages> {
-    if count <= 1 || s.conversation_id.as_ref().is_none_or(String::is_empty) {
+    if (count <= 1 && prior.is_empty()) || s.conversation_id.as_ref().is_none_or(String::is_empty) {
         return load(client, s, stop);
     }
     let mut group = client.list_sessions().ok()?;
@@ -138,14 +148,16 @@ fn conversation(
             && other.archived_at.is_none()
             && other.harness == s.harness
             && other.project_root == s.project_root
-            && other.conversation_id == s.conversation_id
+            && (other.conversation_id == s.conversation_id
+                || (other.conversation_id.is_none() && prior.contains(&other.id)))
     });
     group.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     if !same_session(s, group.first()?) {
         return None;
     }
     let mut all = Messages {
-        partial: group.len() != count || group.len() > 8,
+        partial: group.iter().filter(|r| r.conversation_id.is_some()).count() != count
+            || group.len() > 8,
         ..Default::default()
     };
     let mut size = 0;
@@ -160,6 +172,10 @@ fn conversation(
         {
             all.partial = true;
             break;
+        }
+        if record.id == s.id {
+            all.through = page.through;
+            all.verified = page.verified;
         }
         all.partial |= page.partial;
         page.turns.append(&mut all.turns);
@@ -199,6 +215,7 @@ fn load(client: &mut dyn ChatClient, s: &SessionRecord, stop: &AtomicBool) -> Op
                 snapshot.partial = true;
                 break 'pages;
             }
+            snapshot.through = Some(event.seq);
             remaining -= event.payload_json.len();
             let Ok(data) = serde_json::from_str::<serde_json::Value>(&event.payload_json) else {
                 continue;
@@ -229,9 +246,11 @@ fn load(client: &mut dyn ChatClient, s: &SessionRecord, stop: &AtomicBool) -> Op
         }
     }
     snapshot.turns.push((prompt, reply(&s.harness, &output)));
-    if stop.load(Ordering::Relaxed) || !same_session(s, &client.get_session(&s.id).ok()?) {
+    let verified = client.get_session(&s.id).ok()?;
+    if stop.load(Ordering::Relaxed) || !same_session(s, &verified) {
         return None;
     }
+    snapshot.verified = Some(verified);
     snapshot.partial |= snapshot
         .turns
         .iter()
@@ -243,6 +262,136 @@ fn load(client: &mut dyn ChatClient, s: &SessionRecord, stop: &AtomicBool) -> Op
 mod tests {
     use super::super::super::tests::{output_event, test_session, RecordingChatClient};
     use super::*;
+    fn select(
+        app: &mut super::super::App,
+        session: &SessionRecord,
+        client: &mut RecordingChatClient,
+    ) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(load(client, session, &flag)).unwrap();
+        app.rail.history = Some(History {
+            session: session.clone(),
+            from_chats: false,
+            attach: true,
+            messages: None,
+            offset: 0,
+            bottom: 0,
+            layout: Default::default(),
+            pending: Some(rx),
+            stop: flag,
+        });
+        assert!(app.poll_chat_history());
+    }
+
+    #[test]
+    fn selecting_live_chat_restores_history_and_forwards_only_new_input() {
+        let mut first = test_session("first", "codex", "original", "running");
+        first.exit_code = None;
+        let second = SessionRecord {
+            id: "second".into(),
+            title: "another".into(),
+            ..first.clone()
+        };
+        let mut client = RecordingChatClient::with_session(first.clone());
+        client.sessions.borrow_mut().push(second.clone());
+        client
+            .events
+            .borrow_mut()
+            .push(output_event(1, "first", "codex\nanswer"));
+        let mut app = super::super::App::new_with_state_and_project_root(
+            vec![],
+            None,
+            Box::new(client.clone()),
+            None,
+            Some(first.project_root.clone().into()),
+        );
+        select(&mut app, &first, &mut client);
+        assert_eq!(app.active_session_id(), Some("first"));
+        assert_eq!(app.last_event_seq, Some(1));
+        assert_eq!(app.messages[0].content, "original");
+        assert_eq!(app.messages[1].content, "answer");
+        app.insert_str("unsent");
+        select(&mut app, &second, &mut client);
+        assert!(app.input.is_empty());
+        assert_eq!(app.messages[0].content, "another");
+        select(&mut app, &first, &mut client);
+        assert_eq!(app.input, "unsent");
+        assert!(!client
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c.starts_with("input:")));
+        app.handle_input();
+        assert!(client
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c == "input:first:unsent\n"));
+        client.sessions.borrow_mut()[0].archived_at = Some("now".into());
+        app.insert_str("keep this");
+        app.handle_input();
+        assert_eq!(app.input, "keep this");
+        assert_eq!(
+            client
+                .calls
+                .borrow()
+                .iter()
+                .filter(|c| c.starts_with("input:"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|m| m.content == "answer")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn completed_chat_requires_verified_origin_before_resuming() {
+        use super::super::super::AgentInfo;
+        let root = std::env::current_dir().unwrap();
+        let mut session = test_session("saved", "codex", "original", "completed");
+        session.project_root = root.display().to_string();
+        let mut client = RecordingChatClient::with_session(session.clone());
+        let agent = AgentInfo {
+            id: "codex".into(),
+            label: "Codex".into(),
+            harness: "codex".into(),
+            available: true,
+            supports_chat_resume: true,
+        };
+        let mut app = super::super::App::new_with_state_and_project_root(
+            vec![agent],
+            Some(0),
+            Box::new(client.clone()),
+            None,
+            Some(root),
+        );
+        select(&mut app, &session, &mut client);
+        assert!(app.rail.history.is_some());
+        app.harness_conversation_ids
+            .insert("codex".into(), uuid::Uuid::new_v4().to_string());
+        app.remember_origin("codex", "saved");
+        select(&mut app, &session, &mut client);
+        assert!(app.rail.history.is_none());
+        assert_eq!(app.messages[0].content, "original");
+        app.insert_str("continue");
+        app.handle_input();
+        assert_eq!(
+            client
+                .calls
+                .borrow()
+                .iter()
+                .filter(|c| c.as_str() == "launch")
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn grouped_history_excludes_sibling_directories() {
         let mut s = test_session("s", "codex", "New", "completed");
@@ -264,7 +413,7 @@ mod tests {
             output_event(1, "s", "codex\nanswer"),
             output_event(1, "prior", "codex\nfirst"),
         ]);
-        let view = conversation(&mut client, &s, 2, &AtomicBool::new(false)).unwrap();
+        let view = conversation(&mut client, &s, 2, &AtomicBool::new(false), &[]).unwrap();
         assert_eq!(
             view.turns,
             [

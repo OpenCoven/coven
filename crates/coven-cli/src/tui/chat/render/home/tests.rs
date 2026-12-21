@@ -119,7 +119,6 @@ fn renderer_handles_short_and_narrow_terminals_and_unicode() {
             Menu::Orders,
             Menu::Harness,
             Menu::Settings,
-            Menu::Projects,
             Menu::New,
             Menu::File,
             Menu::Preview,
@@ -174,28 +173,29 @@ fn rail_click_regions_do_not_leak_to_composer() {
     assert!(app.home.menu == Menu::Closed);
 }
 #[test]
-fn project_filters_do_not_rebind_drafts_or_allow_empty_selection() {
+fn only_cwd_chats_are_visible_and_the_directory_is_not_a_control() {
     let (mut app, client) = setup();
-    client
-        .sessions
-        .borrow_mut()
-        .push(test_session("foo", "codex", "Edge cases", "running"));
+    app.project_root = Some("/work/coven".into());
+    for (id, path, title) in [
+        ("other", "/other/coven", "Edge cases"),
+        ("here", "/work/coven", "My chat"),
+    ] {
+        let mut row = test_session(id, "codex", title, "completed");
+        row.project_root = path.into();
+        client.sessions.borrow_mut().push(row);
+    }
     app.refresh_sessions();
     let calls = client.calls.borrow().len();
     let before = app.project_root.clone();
     app.insert_str("Keep me");
     assert!(!render(&mut app, 134, 35).contains("Edge cases"));
-    assert!(click(&mut app, Action::Projects));
-    press(&mut app, K::End);
-    press(&mut app, K::Char('o'));
-    assert_eq!(app.home.hidden.len(), 1);
-    press(&mut app, K::Enter);
-    assert_eq!(app.home.hidden.len(), 1);
-    press(&mut app, K::Esc);
-    render(&mut app, 134, 35);
-    assert!(click(&mut app, Action::Session(0)));
-    press(&mut app, K::Down);
-    press(&mut app, K::Enter);
+    let screen = render(&mut app, 134, 35);
+    assert!(screen.contains("/work/coven") && screen.contains("My chat"));
+    assert_eq!(
+        app.home.visible_sessions.values().collect::<Vec<_>>(),
+        vec!["here"]
+    );
+    assert!(!press(&mut app, K::F(7)));
     assert_eq!(app.input, "Keep me");
     assert_eq!(app.project_root, before);
     assert!(app.active_session_id().is_none());
@@ -309,13 +309,7 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
             [at(1, 1), at(5, 1), at(1, 3), at(5, 3)],
             ["╭", "╮", "╰", "╯"]
         );
-        let right = app.home.rail_width - 2;
-        assert_eq!(
-            [at(1, 4), at(right, 4), at(1, 6), at(right, 6)],
-            ["╭", "╮", "╰", "╯"]
-        );
-        assert_eq!(at(2, 5), "⌄");
-        assert!(app.home.at(2, 5) == Some(Action::Fold(0)));
+        assert!(app.home.at(8, 1).is_none());
         let avatar = app
             .home
             .hits
@@ -333,7 +327,7 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
 }
 
 #[test]
-fn rail_gradient_precedes_terminal_palette_conversion() {
+fn rail_controls_use_sessions_tokens_before_palette_conversion() {
     let (mut app, _) = setup();
     // Test the renderer directly. A non-TTY test runner strips all RGB
     // values from the final frame, independently of how they were blended.
@@ -343,7 +337,186 @@ fn rail_gradient_precedes_terminal_palette_conversion() {
         panel::rail(&mut buf, &mut app, area);
         assert_eq!(buf[(0, h - 2)].bg, buf[(1, h - 2)].bg);
         assert_ne!(buf[(0, h - 2)].bg, buf[(0, h - 1)].bg);
-        assert_ne!(buf[(1, 1)].bg, buf[(2, 2)].bg);
-        assert_ne!(buf[(8, 2)].bg, buf[(25, 2)].bg);
+        assert_eq!(buf[(1, 1)].fg, theme::collections::EDGE);
+        assert_eq!(buf[(2, 2)].bg, theme::collections::TILE);
+        assert_ne!(buf[(8, 2)].bg, theme::collections::TILE);
+        assert_eq!(buf[(8, 2)].bg, buf[(25, 2)].bg);
     }
+}
+
+#[test]
+fn rail_toggle_uses_one_press_in_either_direction() {
+    let (mut app, _) = setup();
+    app.insert_str("draft");
+    for collapsed in [false, true, false] {
+        let grid = render(&mut app, 144, 40);
+        assert_eq!(app.rail.area.is_empty(), collapsed);
+        assert_eq!(grid.contains("Settings"), !collapsed);
+        assert_eq!(app.input, "draft");
+        let rect = app
+            .home
+            .hits
+            .iter()
+            .find(|(_, a)| *a == Action::Rail)
+            .unwrap()
+            .0;
+        assert_eq!((rect.width, rect.height), (5, 3));
+        if !collapsed {
+            assert!(app.home.at(app.home.rail_width - 3, 3) == Some(Action::New));
+        }
+        assert!(press(&mut app, K::F(6)));
+    }
+}
+
+#[test]
+fn model_picker_rejects_options_and_applies_only_to_selected_harness() {
+    let (mut app, _) = setup();
+    app.insert_str("unsent");
+    render(&mut app, 200, 60);
+    assert!(click(&mut app, Action::Harness));
+    assert!(render(&mut app, 200, 60).contains("Model · default"));
+    assert!(click(&mut app, Action::Item(2)));
+    assert!(route(
+        &mut app,
+        &mut Event::Paste("provider/--option".into())
+    ));
+    press(&mut app, K::Enter);
+    assert!(render(&mut app, 80, 24).contains("Invalid model ID"));
+    app.home.path.clear();
+    assert!(route(&mut app, &mut Event::Paste("sonnet".into())));
+    assert!(click(&mut app, Action::Item(0)));
+    assert_eq!(app.home.models["claude"], "sonnet");
+    assert!(!app.home.models.contains_key("codex"));
+    assert_eq!(app.input, "unsent");
+}
+
+#[test]
+fn motion_corners_blend_both_samples_and_preserve_art() {
+    let area = Rect::new(3, 2, 80, 24);
+    let mut buf = Buffer::empty(area);
+    fill(&mut buf, area, INK);
+    buf[(4, 3)].set_char('✦');
+    buf[(81, 3)].set_char('▀').set_fg(DIM);
+    soften_corners(&mut buf, area);
+    assert_eq!(buf[(4, 3)].symbol(), "✦");
+    assert_ne!(buf[(81, 3)].fg, buf[(81, 3)].bg);
+    assert_eq!(buf[(3, 2)].bg, BG);
+    assert_eq!(buf[(9, 2)].bg, INK);
+    for x in 3..9 {
+        let upper = &buf[(x, 2)];
+        let lower = &buf[(85 - x, 25)];
+        assert_eq!((upper.fg, upper.bg), (lower.bg, lower.fg));
+    }
+    assert_ne!(buf[(7, 2)].fg, BG);
+    assert_ne!(buf[(7, 2)].fg, INK);
+}
+
+#[test]
+fn composer_targets_survive_resize_and_match_the_visible_picker() {
+    let (mut app, _) = setup();
+    for (w, h) in [
+        (28, 9),
+        (32, 12),
+        (80, 24),
+        (96, 24),
+        (132, 42),
+        (256, 80),
+        (40, 12),
+    ] {
+        render(&mut app, w, h);
+        for action in [Action::File, Action::Order, Action::Harness, Action::Voice] {
+            let bounds = app.home.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+            assert_eq!(bounds.height, 3);
+            assert!(bounds
+                .positions()
+                .all(|p| app.home.at(p.x, p.y) == Some(action)));
+        }
+        assert!(click(&mut app, Action::Order));
+        render(&mut app, w, h);
+        for i in 0..9 {
+            let tile = app
+                .home
+                .hits
+                .iter()
+                .find(|(_, a)| *a == Action::Item(i))
+                .unwrap()
+                .0;
+            assert!(tile
+                .positions()
+                .all(|p| app.home.at(p.x, p.y) == Some(Action::Item(i))));
+        }
+        assert!(click(&mut app, Action::Item(8)));
+        assert_eq!(app.home.order, 8);
+        render(&mut app, w, h);
+        assert!(click(&mut app, Action::Harness));
+        assert!(render(&mut app, w, h).contains("Model"));
+        assert!(click(&mut app, Action::Item(2)));
+        assert!(render(&mut app, w, h).contains("Model ID"));
+        assert!(press(&mut app, K::Esc));
+    }
+}
+
+#[test]
+fn tools_can_stage_a_filtered_file_without_mouse_or_alt() {
+    let (mut app, _) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.md"), "local").unwrap();
+    app.project_root = Some(dir.path().into());
+    app.insert_str("draft");
+    render(&mut app, 32, 9);
+    for k in [K::F(5), K::Down, K::Enter] {
+        assert!(press(&mut app, k));
+    }
+    assert!(app.home.menu == Menu::File);
+    app.home.listing.take().unwrap().join().unwrap();
+    app.home.suggestions = vec!["abc".into(), "note.md".into()];
+    assert!(press(&mut app, K::Char('n')));
+    assert!(press(&mut app, K::Down));
+    assert_eq!(app.home.index, 2);
+    assert!(render(&mut app, 32, 9).contains("note.md"));
+    assert!(press(&mut app, K::Enter));
+    complete_check(&mut app);
+    assert!(app.home.file.is_some());
+    assert_eq!(app.input, "draft");
+}
+
+#[test]
+fn keyboard_toolbar_cycles_visible_tools_and_never_submits_a_draft() {
+    let (mut app, client) = setup();
+    let calls = client.calls.borrow().len();
+    render(&mut app, 120, 40);
+    for (key, tool) in [
+        (K::Tab, Action::Order),
+        (K::Right, Action::File),
+        (K::Tab, Action::Harness),
+        (K::Right, Action::Voice),
+        (K::Tab, Action::Order),
+        (K::BackTab, Action::Voice),
+        (K::Left, Action::Harness),
+    ] {
+        assert!(press(&mut app, key));
+        assert!(app.home.tool_focus == Some(tool));
+    }
+    assert!(press(&mut app, K::Enter));
+    assert!(app.home.menu == Menu::Harness);
+    assert!(alt(&mut app, 'h'));
+    assert!(app.home.menu == Menu::Closed);
+    app.insert_str("preserved");
+    render(&mut app, 32, 9);
+    assert!(press(&mut app, K::BackTab));
+    assert!(app.home.tool_focus == Some(Action::Harness));
+    assert!(press(&mut app, K::Home));
+    assert!(press(&mut app, K::Char(' ')));
+    assert!(app.home.menu == Menu::Orders);
+    assert!(alt(&mut app, 'f'));
+    assert!(app.home.menu == Menu::Closed);
+    assert!(press(&mut app, K::Tab));
+    assert!(press(&mut app, K::Esc));
+    assert!(app.home.tool_focus.is_none());
+    assert!(press(&mut app, K::F(5)));
+    assert!(press(&mut app, K::Char('3')));
+    assert!(app.home.menu == Menu::Harness);
+    assert!(press(&mut app, K::Esc));
+    assert_eq!(app.input, "preserved");
+    assert_eq!(client.calls.borrow().len(), calls);
 }

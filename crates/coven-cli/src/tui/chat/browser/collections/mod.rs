@@ -92,6 +92,7 @@ enum Action {
 }
 #[derive(Default)]
 struct Targets {
+    frames: Vec<(Rect, ratatui::style::Color)>,
     copy_map: crate::tui::chat::selection::TextMap,
     detail_limit: usize,
     detail: Option<Rect>,
@@ -167,6 +168,9 @@ pub(super) struct Collections {
     history: Vec<Page>,
 }
 impl Collections {
+    pub(super) fn frames(&self) -> &[(Rect, ratatui::style::Color)] {
+        &self.targets.frames
+    }
     fn related(&self, row: &Record) -> Option<(usize, usize)> {
         let (tab, id) = row.link.as_ref()?;
         self.data

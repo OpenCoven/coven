@@ -13,33 +13,20 @@ const FRAME: Duration = Duration::from_millis(125);
 #[serde(rename_all = "lowercase")]
 pub(super) enum Motion {
     Magma,
-    Aurora,
-    Ripple,
     Silk,
-    Stars,
     #[default]
     #[serde(other)]
     Off,
 }
 
 impl Motion {
-    const ALL: [Self; 6] = [
-        Self::Off,
-        Self::Magma,
-        Self::Aurora,
-        Self::Ripple,
-        Self::Silk,
-        Self::Stars,
-    ];
+    const ALL: [Self; 3] = [Self::Off, Self::Magma, Self::Silk];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Magma => "Magma",
-            Self::Aurora => "Aurora",
-            Self::Ripple => "Ripple",
             Self::Silk => "Silk",
-            Self::Stars => "Stars",
         }
     }
 
@@ -176,43 +163,10 @@ fn fold(x: f32, y: f32, t: f32) -> f32 {
     0.49 * glow + 0.46 * gleam + 0.15 / (1.0 + 145.0 * echo * echo)
 }
 
-// Each field repeats over the same two-minute clock as Magma. Coordinates
-// use the half-cell grid so that waves and points keep their aspect ratio.
-fn aurora(x: f32, y: f32, t: f32) -> f32 {
-    let bend = (2.8 * x + t).sin();
-    let edge = y + 0.14 - 0.32 * bend - 0.15 * (5.1 * x - 2.0 * t).sin();
-    let curtain = (19.0 * x + 2.0 * bend + 1.8 * y - 2.0 * t).sin();
-    let veil = if edge < 0.0 { 3.0 } else { 48.0 };
-    (0.51 + 0.21 * curtain) / (1.0 + veil * edge * edge) + 0.32 / (1.0 + 230.0 * edge * edge)
-}
-
-fn ripple(x: f32, y: f32, t: f32) -> f32 {
-    let radius = ((x + 0.45).powi(2) + (y - 0.22).powi(2)).sqrt();
-    let wave = 1.0 - (15.0 * radius - 6.0 * t).cos();
-    (0.20 + 0.78 / (1.0 + 3.8 * wave)) / (1.0 + 0.20 * radius * radius)
-}
-
 fn silk(x: f32, y: f32, t: f32) -> f32 {
     let u = y + 0.49 * x + 0.21 * (2.3 * x + t).sin();
     let wave = 0.5 + 0.5 * (6.0 * u - 2.0 * t).cos();
     0.16 * wave + 0.74 * wave.powi(6)
-}
-
-// One seeded glint per tile. Fixed positions prevent noise when repainting
-// and a smooth pulse gives each star its own rhythm without any stored pixels.
-fn stars(x: f32, y: f32, t: f32) -> f32 {
-    let u = (x + 3.0) * 5.0;
-    let v = (y + 2.0) * 5.0;
-    let mut seed = (u as u32).wrapping_mul(0x9e3779b9) ^ (v as u32).wrapping_mul(0x85ebca6b);
-    seed = (seed ^ (seed >> 16)).wrapping_mul(0x7feb352d);
-    let dx = u.fract() - 0.16 - 0.68 * (seed & 255) as f32 / 255.0;
-    let dy = v.fract() - 0.16 - 0.68 * ((seed >> 8) & 255) as f32 / 255.0;
-    let r2 = dx * dx + dy * dy;
-    if r2 > 0.10 {
-        return 0.0;
-    }
-    let pulse = (t * (4 + (seed >> 29)) as f32 + (seed >> 16) as f32 * 0.01).cos();
-    (0.60 + 0.40 * pulse) / (1.0 + 115.0 * r2)
 }
 
 const STEPS: usize = 32;
@@ -256,10 +210,7 @@ fn paint(
     let field: fn(f32, f32, f32) -> f32 = match background.motion {
         Motion::Off => return,
         Motion::Magma => fold,
-        Motion::Aurora => aurora,
-        Motion::Ripple => ripple,
         Motion::Silk => silk,
-        Motion::Stars => stars,
     };
     let colors = ramp(mode, appearance, background.palette);
     let t = (phase % 960) as f32 * std::f32::consts::TAU / 960.0;
@@ -354,7 +305,8 @@ mod tests {
         assert_eq!(ambient.wait(now, None), None);
         assert!(before.content.iter().all(|c| c.symbol() != "▀"));
         let mut preview = ambient.background;
-        for expected in Motion::ALL[1..].iter().copied() {
+        assert_eq!(Motion::Off.step(false), Motion::Silk);
+        for expected in [Motion::Magma, Motion::Silk] {
             let prior = preview.motion;
             preview.motion = prior.step(true);
             assert_eq!(preview.motion, expected);
