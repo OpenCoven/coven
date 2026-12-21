@@ -311,7 +311,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
                 return {(i,j) for a,b,c,d,*_ in screen.placements.values()
                         for i in range(max(a,x),min(a+c,x+w)) for j in range(max(b,y),min(b+d,y+h))}
             hole = (x+w//2,y+h//2)
-            expected = w*h-1 if "/avatar/" in path else 0
+            expected = w*h-1 if "/avatar/" in path or "/" not in path else 0
             while time.monotonic() < until and (hole in covered() or len(covered()) != expected):
                 pump(.02)
             assert hole not in covered() and len(covered()) == expected, (path, covered())
@@ -323,11 +323,11 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
                     for other in ("examiner","muse","sentinel","strategist","herald","supreme","keeper"):
                         inline_art(f"{other}/avatar/idle.png")
                     inline_art("builder/avatar/focus.png")
-                else:
+                elif "/avatar/" in path:
                     inline_art("builder/attach/idle.png")
                     inline_art("builder/voice/idle.png")
                     if harnesses:
-                        inline_art("builder/engine-claude/idle.png")
+                        inline_art("claude.png")
                 snapshot(captures, "hover-"+path.split("/")[0], screen)
             assert not any("voice-fixture" in line or "A draft from the helper" in line for line in screen.display)
         code = f"\x1b[<0;{x+1+w//2};{y+1+h//2}".encode()
@@ -350,8 +350,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
         welcome, menu = "What are we working on?", "Familiar · visual profile"
         expect(welcome, "Settings", "Message Jev", timeout=15)
         if inline:
-            model = ("engine-claude",) if harnesses else ()
-            icons = [inline_art(f"builder/{role}/idle.png") for role in ("avatar", "attach", *model, "voice")]
+            icons = [inline_art("builder/avatar/idle.png"), inline_art("builder/attach/idle.png")]
+            if harnesses:
+                icons.append(inline_art("claude.png"))
+            icons.append(inline_art("builder/voice/idle.png"))
             assert all(item[2:4] == (6,3) for item in icons)
             assert all(left[0]+left[2] <= right[0] and left[1] == right[1] for left,right in zip(icons,icons[1:]))
         snapshot(captures, "01-home", screen)
@@ -391,6 +393,10 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
                 buttons[:]=sorted(keys,key=lambda cell:cell[0])
                 assert len(keys)==4, [c[-1] for c in cells]
                 for a,b,w,h,_,z,_,key in keys:
+                    if key in ("claude.png", "codex.png", "copilot.png", "agy.png"):
+                        assert (w,h)==((4,2) if right-x<50 else (6,3))
+                        assert x<a and a+w<right and y<=b and b+h<=bottom
+                        continue
                     assert x<a and a+w<right and b>=y and b+h==bottom
                     assert not set("╭╮╰╯─│").intersection("".join(s[a:a+w] for s in screen.display[b:b+h]))
                     assert (w,h)==((4,3) if "/compact/" in key else (6,3))
@@ -445,7 +451,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             displayed("builder/voice/idle")
         if harnesses:
             if inline:
-                press_inline("builder/engine-claude/idle.png")
+                press_inline("claude.png")
             else:
                 press_control(2) if graphics else click("Model")
             expect("Harness", "Codex", "Claude", "Copilot")
@@ -512,7 +518,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
                 inline_art(f"{order}/avatar/{state}.png")
             portraits = [item for item in screen.placements.values() if "/avatar/" in item[-1] and item[1] < icons[0][1]]
             assert len(portraits) == 9, [(a,b,k) for a,b,*_,k in portraits]
-            assert not any(item[-1] in ("codex.png", "claude.png", "copilot.png") for item in screen.placements.values())
+            assert [v[-1] for v in screen.placements.values() if v[-1] in ("codex.png", "claude.png", "copilot.png")] == (["claude.png"] if harnesses else [])
         snapshot(captures, "03-familiars", screen)
         assert all("▀" not in row for row in screen.display)
         if graphics:
@@ -572,7 +578,9 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
         if inline:
             resize(40, 18)
             expect("swatch.png", "cases")
-            for role in ("avatar", "attach-marked", *model, "send"):
+            if harnesses:
+                assert inline_art("claude.png")[2:4] == (4, 2)
+            for role in ("avatar", "attach-marked", "send"):
                 assert inline_art(f"weaver/compact/{role}/idle.png")[2:4] == (4, 3)
         resize(72, 22)
         expect(welcome, "◫", draft, "swatch.png", absent=("Settings",))
@@ -600,6 +608,25 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             expect("and flag open questions")
             assert geometry()[1]>=5
             snapshot(captures,"09-multiline",screen)
+        if harnesses and (graphics or inline):
+            send(b"\x1bh")
+            expect("Harness", "Claude Code", "Codex")
+            for label in ("Codex", "Claude"):
+                path = label.lower()+".png"
+                click(label)
+                expect("Switched to "+label, absent=("Harness",))
+                selected = inline_art(path) if inline else wait_art(path)
+                assert selected[1] >= screen.lines-6
+                send(b"\x1bh")
+                expect("Harness", "Model ·")
+                until=time.monotonic()+5
+                while sum(v[-1]==path for v in screen.placements.values())!=2 and time.monotonic()<until:
+                    pump(.02)
+                assert sum(v[-1]==path for v in screen.placements.values())==2
+                snapshot(captures, "selected-"+label.lower(), screen)
+            print("PASS  Selected and menu logos use identical original PNGs")
+            send(b"\x1b")
+            expect("Switched to Claude", absent=("Harness",))
         send(b"\x04")
         until = time.monotonic() + 6
         while proc.poll() is None and time.monotonic() < until:

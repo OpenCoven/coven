@@ -30,16 +30,18 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     } else {
         6
     };
-    // The bundled model control includes its own disclosure arrow.
-    let extra = if !inline && !layered && r.height >= 16 && !tight {
+    // Reserve the disclosure separately from the shared harness logo.
+    let extra = if (inline || layered) && !tight {
+        1
+    } else if !inline && !layered && r.height >= 16 && !tight {
         2
     } else {
         0
     };
-    let tile_height = if layered || (inline && r.height >= 10) {
+    let tile_height = if layered || (inline && r.height >= 10) || extra == 2 {
         3
     } else {
-        1 + extra
+        1
     };
     let avatar = if tight { 4 } else { 6 };
     let text_x = r.x + avatar + 2;
@@ -189,8 +191,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         let control = match a {
             Action::File if app.home.file.is_some() => Some(Control::Attached),
             Action::File => Some(Control::Attach),
-            Action::Harness => assets::Logo::for_harness(app.home_harness())
-                .control(app.home.menu == Menu::Harness),
             Action::Stop if app.home.voice.is_some() => Some(Control::Listening),
             Action::Stop => Some(Control::Stop),
             Action::Voice => Some(Control::Voice),
@@ -206,12 +206,6 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         if show_image
             && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, state))
         {
-            app.home.hit(hitbox(target), a);
-            continue;
-        }
-        if show_image && a == Action::Harness {
-            let logo = assets::Logo::for_harness(app.home_harness());
-            app.home.graphics.harness(buf, target, logo);
             app.home.hit(hitbox(target), a);
             continue;
         }
@@ -237,17 +231,48 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
             cell.set_bg(if corner { mix(cell.bg, tint, 44) } else { tint });
         }
         match a {
-            Action::Harness => center(
-                buf,
-                tile,
-                match tile.width {
-                    7.. => "Model ⌄",
-                    5.. => "Model",
-                    4 => "Pick",
-                    _ => "⌄",
-                },
-                INK,
-            ),
+            Action::Harness if inline || layered => {
+                let logo = assets::Logo::for_harness(app.home_harness());
+                app.home.harness_logo(
+                    buf,
+                    Rect {
+                        width: key,
+                        ..target
+                    },
+                    a,
+                    logo,
+                );
+                if extra > 0 {
+                    center(
+                        buf,
+                        Rect::new(target.right() - 1, y, 1, tile_height),
+                        if app.home.menu == Menu::Harness {
+                            "⌃"
+                        } else {
+                            "⌄"
+                        },
+                        DIM,
+                    );
+                }
+            }
+            Action::Harness => {
+                let logo = assets::Logo::for_harness(app.home_harness());
+                if tile.width >= 7 {
+                    logo.draw(buf, Rect { width: 1, ..tile });
+                    center(
+                        buf,
+                        Rect {
+                            x: tile.x + 1,
+                            width: tile.width - 1,
+                            ..tile
+                        },
+                        "Model ⌄",
+                        INK,
+                    );
+                } else {
+                    logo.draw(buf, tile);
+                }
+            }
             Action::Stop => center(buf, tile, "■", BG),
             Action::Send => center(buf, tile, "↑", BG),
             Action::Voice => center(buf, tile, if tile.width >= 3 { "Mic" } else { "♩" }, INK),
@@ -582,15 +607,9 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                     assets::avatar(buf, portrait, id);
                 }
             } else {
-                if app.home.pointer_tile(a) {
-                    center(buf, portrait, "↵", color);
-                } else {
-                    // The harness is recorded even when a session has no visual profile.
-                    // Never infer a familiar identity from the current composer.
-                    app.home
-                        .graphics
-                        .harness(buf, portrait, assets::Logo::for_harness(&s.harness));
-                }
+                // A session without an explicit profile keeps its recorded harness.
+                app.home
+                    .harness_logo(buf, portrait, a, assets::Logo::for_harness(&s.harness));
             }
             let title = if s.title.is_empty() {
                 s.id.as_str()
@@ -984,24 +1003,16 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             }
         } else {
             let offset = if m == Menu::Harness && i < app.agents.len() {
-                if app.home.pointer_tile(Action::Item(i)) {
-                    center(
-                        buf,
-                        Rect::new(cell.x + 1, cell.y, 6, cell.height),
-                        "↵",
-                        tint,
-                    );
-                } else {
-                    app.home.graphics.harness(
-                        buf,
-                        Rect {
-                            width: 6,
-                            x: cell.x + 1,
-                            ..cell
-                        },
-                        assets::Logo::for_harness(&app.agents[i].harness),
-                    );
-                }
+                app.home.harness_logo(
+                    buf,
+                    Rect {
+                        width: 6,
+                        x: cell.x + 1,
+                        ..cell
+                    },
+                    Action::Item(i),
+                    assets::Logo::for_harness(&app.agents[i].harness),
+                );
                 8
             } else {
                 2
@@ -1051,6 +1062,12 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
 }
 
 impl State {
+    fn harness_logo(&mut self, buf: &mut Buffer, bounds: Rect, action: Action, logo: assets::Logo) {
+        if !self.hover_portrait(buf, bounds, action, logo.tile()) {
+            self.graphics.harness(buf, bounds, logo);
+        }
+    }
+
     fn hover_portrait(&mut self, buf: &mut Buffer, r: Rect, action: Action, icon: usize) -> bool {
         if !self.pointer_tile(action) {
             return false;

@@ -37,10 +37,6 @@ pub(super) static TILES: [&[u8]; 15] = tiles!(
 pub(super) enum Control {
     Attach,
     Attached,
-    Claude,
-    Codex,
-    ClaudeOpen,
-    CodexOpen,
     Voice,
     Listening,
     Send,
@@ -52,10 +48,6 @@ impl Control {
         match self {
             Self::Attach => "attach",
             Self::Attached => "attach-marked",
-            Self::Claude => "engine-claude",
-            Self::ClaudeOpen => "engine-claude-open",
-            Self::Codex => "engine-codex",
-            Self::CodexOpen => "engine-codex-open",
             Self::Voice => "voice",
             Self::Listening => "listening",
             Self::Send => "send",
@@ -675,10 +667,6 @@ mod tests {
             for (control, name) in [
                 (Control::Attach, "attach"),
                 (Control::Attached, "attach-marked"),
-                (Control::Claude, "engine-claude"),
-                (Control::ClaudeOpen, "engine-claude-open"),
-                (Control::Codex, "engine-codex"),
-                (Control::CodexOpen, "engine-codex-open"),
                 (Control::Send, "send"),
                 (Control::Stop, "stop"),
                 (Control::Listening, "listening"),
@@ -977,10 +965,6 @@ mod fit_tests {
                     "listening",
                     "attach",
                     "attach-marked",
-                    "engine-claude",
-                    "engine-codex",
-                    "engine-claude-open",
-                    "engine-codex-open",
                     "stop",
                 ] {
                     for state in ["idle", "hover", "focus", "pressed"] {

@@ -57,16 +57,6 @@ pub(super) struct Logo(usize, char);
 impl Logo {
     const CLAUDE: usize = 9;
     const CODEX: usize = 10;
-    pub(super) fn control(self, open: bool) -> Option<super::graphics::Control> {
-        use super::graphics::Control;
-        match (self.0, open) {
-            (Self::CLAUDE, true) => Some(Control::ClaudeOpen),
-            (Self::CLAUDE, false) => Some(Control::Claude),
-            (Self::CODEX, true) => Some(Control::CodexOpen),
-            (Self::CODEX, false) => Some(Control::Codex),
-            _ => None,
-        }
-    }
     pub(super) fn for_harness(name: &str) -> Self {
         // The controller supplies lowercase IDs on the hot path.
         let lower;

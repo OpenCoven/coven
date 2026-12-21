@@ -445,8 +445,11 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                     let released = app.home.pressed.take().is_some();
                     let moved =
                         app.home.pointer.replace((m.column, m.row)) != Some((m.column, m.row));
-                    let portrait = matches!(target, Some(Action::Order | Action::Session(_)))
-                        || app.home.menu == Menu::Orders && matches!(target, Some(Action::Item(_)));
+                    let portrait = matches!(
+                        target,
+                        Some(Action::Order | Action::Harness | Action::Session(_))
+                    ) || matches!(app.home.menu, Menu::Orders | Menu::Harness)
+                        && matches!(target, Some(Action::Item(_)));
                     if !was_keyboard
                         && !released
                         && app.home.hover == target
