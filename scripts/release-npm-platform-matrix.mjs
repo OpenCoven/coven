@@ -19,7 +19,8 @@ const TARGETS = {
   'linux-x64': {
     'npm-target': 'linux-x64',
     'rust-target': 'x86_64-unknown-linux-gnu',
-    runner: 'ubuntu-latest',
+    // Newer build hosts can link libm symbols unavailable on Ubuntu 24.04.
+    runner: 'ubuntu-24.04',
     binary: 'coven'
   },
   windows: {
