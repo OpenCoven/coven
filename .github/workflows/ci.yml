@@ -914,7 +914,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             npm-target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
     steps:
@@ -934,9 +934,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-npm-
+            ${{ matrix.os }}-rust-npm-
       - name: Install native link dependencies
         run: bash scripts/install-native-link-dependencies.sh
       - run: cargo build --release --package coven-cli --target ${{ matrix.rust-target }}
@@ -959,7 +959,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             npm-target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
             job-timeout: 20
@@ -990,9 +990,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-npm-
+            ${{ matrix.os }}-rust-npm-
       - name: Install native link dependencies (Linux only)
         if: runner.os == 'Linux'
         run: bash scripts/install-native-link-dependencies.sh
@@ -1035,7 +1035,7 @@ jobs:
             npm-target: macos-x64
             rust-target: x86_64-apple-darwin
             job-timeout: 45
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             npm-target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
             job-timeout: 20
@@ -1058,9 +1058,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-npm-
+            ${{ matrix.os }}-rust-npm-
       - name: Install native link dependencies (Linux only)
         if: runner.os == 'Linux'
         run: bash scripts/install-native-link-dependencies.sh
