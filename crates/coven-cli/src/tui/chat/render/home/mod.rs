@@ -11,6 +11,7 @@ mod panel;
 mod transcript;
 pub(in crate::tui::chat) use transcript::Transcript;
 mod voice;
+use super::rail_controls as controls;
 use crate::theme;
 use crate::tui::chat::app::{App, InputMode};
 pub(in crate::tui::chat) use input::{refresh, route};
@@ -22,7 +23,7 @@ use ratatui::{
     Frame,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
@@ -38,10 +39,11 @@ fn tone(i: usize) -> Color {
 enum Menu {
     #[default]
     Closed,
+    Tools,
     Orders,
     Harness,
+    Model,
     Settings,
-    Projects,
     File,
     New,
     Preview,
@@ -51,12 +53,11 @@ enum Menu {
 enum Action {
     Rail,
     Focus,
-    Projects,
     Settings,
     New,
     Session(usize),
-    Fold(usize),
     Signal,
+    Tools,
     Order,
     Harness,
     File,
@@ -79,6 +80,7 @@ pub(in crate::tui::chat) struct State {
     crown: motion::Crown,
     rail_width: u16,
     session_target: Option<String>,
+    visible_sessions: HashMap<usize, String>,
     pub(in crate::tui::chat) order: usize,
     pub(in crate::tui::chat) authors: HashMap<usize, usize>,
     pub(in crate::tui::chat) session_faces: HashMap<String, usize>,
@@ -88,22 +90,23 @@ pub(in crate::tui::chat) struct State {
     hover: Option<Action>,
     pressed: Option<Action>,
     keyboard: bool,
-    hidden: BTreeSet<String>,
-    folded: BTreeSet<String>,
-    projects: Vec<String>,
+    tool_focus: Option<Action>,
+    local_sessions: Vec<usize>,
     offset: usize,
     collapsed: bool,
     drawer: bool,
     rail_keys: bool,
     compact: bool,
     paused: bool,
-    custom_filter: bool,
     suspended: bool,
     motif: usize,
     phase: f32,
     last: Option<Instant>,
     path: String,
+    pub(in crate::tui::chat) models: HashMap<String, String>,
     file: Option<attachment::Attachment>,
+    suggestions: Vec<String>,
+    listing: Option<std::thread::JoinHandle<Option<Vec<String>>>>,
     attachment_job: Option<attachment::Job>,
     voice: Option<voice::Voice>,
     notice: Option<(Instant, String)>,
@@ -134,7 +137,10 @@ impl State {
             .map(|(_, a)| *a)
     }
     fn hot(&self, a: Action) -> bool {
-        self.hover == Some(a)
+        self.tool_focus.or(self.hover) == Some(a)
+    }
+    fn pointer_tile(&self, a: Action) -> bool {
+        self.graphics.captures_image_clicks() && !self.keyboard && self.hover == Some(a)
     }
     fn visual(&self, a: Action) -> &'static str {
         if self.pressed == Some(a) {
@@ -157,6 +163,7 @@ impl State {
     }
     fn open(&mut self, m: Menu, i: usize) {
         self.pressed = None;
+        self.tool_focus = None;
         self.menu = m;
         self.index = i;
         self.hover = None;
@@ -175,7 +182,6 @@ fn author(app: &App, i: usize) -> Option<usize> {
 fn active(app: &App) -> bool {
     app.home.enabled
         && !app.key_guide
-        && app.rail.history.is_none()
         && app.preview_background.is_none()
         && !app.browser.open
         && !app.workspace.open
@@ -186,7 +192,7 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
     if !app.home.enabled {
         return None;
     }
-    let timeout = if app.home.attachment_job.is_some() {
+    let timeout = if app.home.attachment_job.is_some() || app.home.listing.is_some() {
         16
     } else if app.home.voice.is_some() {
         80
@@ -204,6 +210,14 @@ pub(in crate::tui::chat) fn delay(app: &App) -> Option<Duration> {
 pub(in crate::tui::chat) fn advance(app: &mut App) -> bool {
     if !app.home.enabled {
         return false;
+    }
+    if app.home.listing.as_ref().is_some_and(|t| t.is_finished()) {
+        if let Some(t) = app.home.listing.take() {
+            if app.home.menu == Menu::File {
+                app.home.suggestions = t.join().ok().flatten().unwrap_or_default();
+                return true;
+            }
+        }
     }
     if attachment::Job::poll(app) {
         return true;
@@ -294,6 +308,55 @@ fn fill(buf: &mut Buffer, r: Rect, bg: Color) {
         }
     }
 }
+// A six-column quarter circle sampled in half rows, with a two-sample
+// smoothstep across the rim. Mirror the same coverage at all four corners.
+fn soften_corners(buf: &mut Buffer, area: Rect) {
+    const MASK: [[u16; 6]; 6] = [
+        [0, 0, 15, 47, 72, 83],
+        [0, 24, 72, 98, 100, 100],
+        [15, 72, 100, 100, 100, 100],
+        [47, 98, 100, 100, 100, 100],
+        [72, 100, 100, 100, 100, 100],
+        [83, 100, 100, 100, 100, 100],
+    ];
+    if area.width < 12 || area.height < 6 {
+        return;
+    }
+    let tint = |color, coverage| match theme::home::pixel_channels(color) {
+        Some(_) => mix(BG, color, coverage),
+        _ if coverage < 50 => BG,
+        _ => color,
+    };
+    for dy in 0..3u16 {
+        for dx in 0..6u16 {
+            let outer = MASK[usize::from(2 * dy)][usize::from(dx)];
+            let inner = MASK[usize::from(2 * dy + 1)][usize::from(dx)];
+            if outer == 100 {
+                continue;
+            }
+            for x in [area.x + dx, area.right() - 1 - dx] {
+                for (y, top, bottom) in [
+                    (area.y + dy, outer, inner),
+                    (area.bottom() - 1 - dy, inner, outer),
+                ] {
+                    let cell = &mut buf[(x, y)];
+                    let (upper, lower) = match cell.symbol() {
+                        " " => (cell.bg, cell.bg),
+                        "▀" => (cell.fg, cell.bg),
+                        "▄" => (cell.bg, cell.fg),
+                        _ => continue, // Keep artwork intact.
+                    };
+                    let upper = tint(upper, top);
+                    let lower = tint(lower, bottom);
+                    cell.set_fg(upper)
+                        .set_bg(lower)
+                        .set_char(if upper == lower { ' ' } else { '▀' });
+                }
+            }
+        }
+    }
+}
+
 fn card(buf: &mut Buffer, r: Rect, bg: Color, edge: Color) {
     fill(buf, r, bg);
     Block::default()
@@ -344,6 +407,7 @@ pub(super) fn show_rail(app: &mut App) {
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     app.home.hits.clear();
+    app.home.visible_sessions.clear();
     if app.home.too_small {
         fill(f.buffer_mut(), area, GROUND);
         center(f.buffer_mut(), area, "Resize to 28 × 9", DIM);
@@ -355,11 +419,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         app.home.drawer = false;
         app.home.compact = compact;
     }
-    let rail_width = if compact {
-        35.min(area.width - 2)
-    } else {
-        (area.width / 5 + 2).clamp(32, 36)
-    };
+    let rail_width = (area.width / 4).clamp(26, 34);
     app.home.rail_width = rail_width;
     let accent = tone(app.home.order);
     let rail = Rect::new(area.x, area.y, rail_width, area.height);
@@ -382,21 +442,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         card(buf, stage, BG, mix(BG, accent, 12));
     }
     let inner = stage.inner(Margin::new(1, 1));
-    let margin = if inner.width >= 76 {
-        3
-    } else if inner.width >= 44 {
-        1
-    } else {
-        0
-    };
-    // Focus uses the same edge-to-edge bounds for wrapping, drawing,
-    // selection, the caret and pointer targets.
-    let (x, w) = if app.focus_chat {
-        (stage.x, stage.width)
-    } else {
-        let w = (inner.width - 2 * margin).min(112);
-        (inner.x + (inner.width - w) / 2, w)
-    };
+    // Share the available width across painting, wrapping and hit testing.
+    let content = if app.focus_chat { stage } else { inner };
+    let (x, w) = (content.x, content.width);
     let top = inner.y;
     let header = Rect::new(inner.x, top, inner.width, 3);
     let height = if area.height < 17 || app.focus_chat {
@@ -423,19 +471,61 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         text(buf, Rect::new(x, top, w, 1), "F9  Exit focus", DIM, false);
         app.home.hit(Rect::new(x, top, 14, 1), Action::Focus);
     } else if inset == 0 {
-        let toggle = Rect::new(inner.x, top, if height == 3 { 6 } else { 4 }, height);
-        let icon = tile(
-            app.home.order,
-            "toggle",
-            app.home.visual(Action::Rail),
-            false,
-        );
-        if !app.home.graphics.push(icon, toggle) {
-            rounded(buf, toggle, mix(SURFACE, accent, 8));
-            center(buf, toggle, "◧", accent);
-        }
-        app.home.hit(toggle, Action::Rail)
+        let toggle = Rect::new(inner.x + 1, top, controls::TOGGLE, height);
+        panel::rail_control(buf, app, toggle, Action::Rail, BG);
     }
+    let reading = app.rail.history.is_some();
+    let interactive = !app.home.drawer && app.home.menu == Menu::Closed;
+    let (input_area, body) = if reading {
+        let col = Rect::new(x, top + height, w, inner.bottom() - top - height);
+        super::chrome::recorded_chat(f, app, col);
+        if !interactive {
+            app.chat_hits.clear();
+        }
+        (Rect::new(x, col.bottom(), w, 1), col)
+    } else {
+        draw_live(f, app, inner, content, height, accent)
+    };
+    if inset != 0 || app.home.drawer {
+        app.rail.area = rail;
+        if app.home.drawer {
+            app.home.graphics.begin();
+            panel::dim(f.buffer_mut(), area);
+            app.home.hits.clear();
+            app.home.visible_sessions.clear();
+            app.home.hit(area, Action::Close);
+        }
+        panel::rail(f.buffer_mut(), app, rail)
+    }
+    if !reading && app.slash_popup_is_open() && !app.home.drawer && app.home.menu == Menu::Closed {
+        app.home.graphics.begin();
+        super::chrome::palette(f, app, body)
+    }
+    if !reading && app.input_mode == InputMode::AgentSelect && app.home.menu == Menu::Closed {
+        app.home.open(Menu::Harness, app.agent_select_index)
+    }
+    if app.home.menu != Menu::Closed {
+        panel::menu(f.buffer_mut(), app, area, input_area, rail)
+    }
+    if app.key_guide || app.show_help || app.show_session_overlay {
+        app.home.graphics.begin();
+    }
+    if !interactive {
+        app.copy_map.clear();
+    }
+    adapt(f.buffer_mut());
+}
+
+fn draw_live(
+    f: &mut Frame,
+    app: &mut App,
+    inner: Rect,
+    content: Rect,
+    height: u16,
+    accent: Color,
+) -> (Rect, Rect) {
+    let area = f.area();
+    let (x, w, top) = (content.x, content.width, inner.y);
     // Use the bottom frame as the status line on taller panes. This
     // returns a row to the composer without hiding connection or approval state.
     let footer = if area.height >= 24 && (!app.home.graphics.layered() || app.focus_chat) {
@@ -515,6 +605,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             &[],
             interactive,
         );
+        if background.motion != crate::tui::chat::ambient::Motion::Off {
+            soften_corners(buf, body);
+        }
         if tiara && body.height >= 8 + count {
             let tint = if background.palette == crate::theme::BackdropPalette::Mono {
                 DIM
@@ -545,33 +638,10 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         fill(f.buffer_mut(), status, BG);
     }
     panel::status(f.buffer_mut(), app, status);
-    if inset != 0 || app.home.drawer {
-        app.rail.area = rail;
-        if app.home.drawer {
-            app.home.graphics.begin();
-            panel::dim(f.buffer_mut(), area);
-            app.home.hits.clear();
-            app.home.hit(area, Action::Close);
-        }
-        panel::rail(f.buffer_mut(), app, rail)
-    }
-    if app.slash_popup_is_open() && !app.home.drawer && app.home.menu == Menu::Closed {
-        app.home.graphics.begin();
-        super::chrome::palette(f, app, body)
-    }
-    if app.input_mode == InputMode::AgentSelect && app.home.menu == Menu::Closed {
-        app.home.open(Menu::Harness, app.agent_select_index)
-    }
-    if app.home.menu != Menu::Closed {
-        panel::menu(f.buffer_mut(), app, area, input_area, rail)
-    }
-    if app.key_guide || app.show_help || app.show_session_overlay {
-        app.home.graphics.begin();
-    }
     if !interactive {
         app.copy_map.clear();
     }
-    adapt(f.buffer_mut());
+    (input_area, body)
 }
 
 #[cfg(test)]

@@ -609,7 +609,7 @@ pub fn normalize_model_id(model: &str) -> &str {
 /// flag-shaped value as another option even when it follows `--model`.
 /// Validate after the adapter transform so `provider/--flag` cannot bypass
 /// this boundary by becoming `--flag` only after prefix stripping.
-fn is_safe_model_arg(model: &str) -> bool {
+pub(crate) fn is_safe_model_arg(model: &str) -> bool {
     let mut chars = model.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_alphanumeric())
         && !model.contains("..")
