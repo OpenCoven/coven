@@ -707,7 +707,7 @@ mod tests {
                     ClientError::InvalidRouteParameter(message)
                         if message == RESERVED_SESSION_DETAIL_ROUTE_ERROR
                 ),
-                "unexpected error for {session_id:?}: {error}"
+                "unexpected error"
             );
         }
     }
@@ -748,7 +748,7 @@ mod tests {
                 })
                 .expect("near-miss remains a reachable BASE detail route"),
                 format!("/api/v1/sessions/{session_id}"),
-                "unexpected path for {session_id:?}"
+                "unexpected path"
             );
         }
     }

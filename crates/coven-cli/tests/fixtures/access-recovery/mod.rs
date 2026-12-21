@@ -294,7 +294,7 @@ fn a_policy_change_retires_an_unused_root_signature() {
         revision: 2,
         previous_digest: Some(head.digest),
         policy: tighter,
-        nonce: [5; 32],
+        nonce: rand::random(),
         issued_at: fixture.now,
         expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
     };

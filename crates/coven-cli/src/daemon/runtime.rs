@@ -392,8 +392,7 @@ impl LiveSessionExitCleanup {
     pub(super) fn mark_exited(&self) {
         self.mark_exited_with_poison_reporter(|| {
             eprintln!(
-                "coven daemon: live session registry lock poisoned while reaping `{}`; recovering cleanup",
-                self.session_id
+                "coven daemon: live session registry lock poisoned while reaping a session; recovering cleanup"
             );
         });
     }
