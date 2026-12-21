@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import {
   buildLocalInstallArgs,
+  stageDryRun,
   DEFAULT_COMMAND_TIMEOUT_MS,
   synthesizeDryRunVersion,
   TEMP_PROJECT_CLEANUP_OPTIONS,
@@ -135,4 +136,20 @@ test('prepublish failures preserve finally cleanup', () => {
   const script = readFileSync(new URL('./test-cli-prepublish.mjs', import.meta.url), 'utf8');
   assert.match(script, /process\.exitCode = 1/);
   assert.doesNotMatch(script, /process\.exit\(1\)/);
+});
+
+test('only a staging command that compiles native packages gets the Cargo deadline', () => {
+  for (const skipBuild of [false, true]) {
+    const calls = [];
+    stageDryRun('macos', '1.2.3', skipBuild, (...args) => calls.push(args));
+    assert.equal(calls.length, 1);
+    const [command, args, options] = calls[0];
+    assert.equal(command, 'node');
+    assert.deepEqual(args, [
+      'scripts/publish-npm.mjs', '--target=macos', '--dry-run',
+      ...(skipBuild ? ['--skip-build'] : [])
+    ]);
+    assert.equal(options.env.COVEN_NPM_VERSION, '1.2.3');
+    assert.equal(options.timeoutMs, skipBuild ? DEFAULT_COMMAND_TIMEOUT_MS : 20 * 60_000);
+  }
 });
