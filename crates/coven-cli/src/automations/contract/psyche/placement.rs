@@ -126,6 +126,7 @@ fn selection(inv: &Value, index: usize, c: &Choice, s: &Snapshot) -> Result<Valu
 impl Policy {
     // A legacy two-lane enrollment is an object keyed by lane. A catalog
     // uses a worker array. Check both even when the definition ID differs.
+    #[cfg(any(unix, test))]
     fn check_generic(&self, enrollment: &Value) -> Result<()> {
         if enrollment.is_null() {
             return Ok(());
