@@ -2003,11 +2003,7 @@ fn raw_external_session_ids_round_trip_through_nested_session_routes() -> anyhow
             None,
             Some(&registration),
         )?;
-        assert_eq!(
-            registered.status, 201,
-            "registration failed for {session_id:?}: {}",
-            registered.body
-        );
+        assert_eq!(registered.status, 201, "registration failed");
 
         let mut packet = handoff_packet();
         packet["meta"]["sessionId"] = Value::String(session_id.to_owned());
@@ -2018,11 +2014,7 @@ fn raw_external_session_ids_round_trip_through_nested_session_routes() -> anyhow
             None,
             Some(&packet.to_string()),
         )?;
-        assert_eq!(
-            offered.status, 201,
-            "handoff creation failed for {session_id:?}: {}",
-            offered.body
-        );
+        assert_eq!(offered.status, 201, "handoff creation failed");
         let offered: Value = serde_json::from_str(&offered.body)?;
         let handoff_id = offered["handoff"]["id"].as_str().unwrap();
         let generation = offered["handoff"]["generation"].as_i64().unwrap();
@@ -2039,11 +2031,7 @@ fn raw_external_session_ids_round_trip_through_nested_session_routes() -> anyhow
             None,
             Some(&claim.to_string()),
         )?;
-        assert_eq!(
-            claimed.status, 200,
-            "handoff claim failed for {session_id:?}: {}",
-            claimed.body
-        );
+        assert_eq!(claimed.status, 200, "handoff claim failed");
         let acknowledged = handle_request_with_body(
             "POST",
             &format!("/api/v1/sessions/{session_id}/handoffs/{handoff_id}/ack"),
@@ -2051,11 +2039,7 @@ fn raw_external_session_ids_round_trip_through_nested_session_routes() -> anyhow
             None,
             Some(&json!({ "claimant": format!("device:{index}") }).to_string()),
         )?;
-        assert_eq!(
-            acknowledged.status, 200,
-            "handoff acknowledgement failed for {session_id:?}: {}",
-            acknowledged.body
-        );
+        assert_eq!(acknowledged.status, 200, "handoff acknowledgement failed");
         let continued = handle_request_with_body(
             "POST",
             &format!("/api/v1/sessions/{session_id}/handoffs/{handoff_id}/continuations"),
@@ -2063,11 +2047,7 @@ fn raw_external_session_ids_round_trip_through_nested_session_routes() -> anyhow
             None,
             Some(&json!({ "destination": format!("device:{index}") }).to_string()),
         )?;
-        assert_eq!(
-            continued.status, 201,
-            "handoff continuation failed for {session_id:?}: {}",
-            continued.body
-        );
+        assert_eq!(continued.status, 201, "handoff continuation failed");
         let continued: Value = serde_json::from_str(&continued.body)?;
         assert_eq!(continued["provenance"]["sourceSessionId"], session_id);
 
@@ -2113,11 +2093,7 @@ fn raw_external_session_ids_round_trip_through_nested_session_routes() -> anyhow
             temp.path(),
             None,
         )?;
-        assert_eq!(
-            artifact.status, 200,
-            "artifact access failed for {session_id:?}: {}",
-            artifact.body
-        );
+        assert_eq!(artifact.status, 200, "artifact access failed");
         let artifact: Value = serde_json::from_str(&artifact.body)?;
         assert_eq!(artifact["sessionId"], session_id);
         assert_eq!(artifact["artifactId"], artifact_id);
@@ -2163,8 +2139,7 @@ fn percent_sequences_in_nested_session_routes_remain_literal_v1_bytes() -> anyho
                 handle_request_with_body("POST", &route, temp.path(), None, Some(&body))?;
             assert_eq!(
                 response.status, 404,
-                "literal v1 handoff route changed meaning for {session_id:?}: {route}: {}",
-                response.body
+                "literal v1 handoff route changed meaning"
             );
             let body: Value = serde_json::from_str(&response.body)?;
             assert_eq!(body["error"]["code"], "handoff_not_found");
@@ -2178,8 +2153,7 @@ fn percent_sequences_in_nested_session_routes_remain_literal_v1_bytes() -> anyho
         )?;
         assert_eq!(
             artifact.status, 403,
-            "literal v1 artifact route changed meaning for {session_id:?}: {}",
-            artifact.body
+            "literal v1 artifact route changed meaning"
         );
         let body: Value = serde_json::from_str(&artifact.body)?;
         assert_eq!(body["error"]["code"], "raw_artifacts_disabled");
@@ -2415,7 +2389,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             None,
             Some(&registration),
         )?;
-        assert_eq!(registered.status, 201, "register {session_id:?}");
+        assert_eq!(registered.status, 201, "register");
 
         let detail = handle_request(
             "GET",
@@ -2423,7 +2397,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             temp.path(),
             None,
         )?;
-        assert_eq!(detail.status, 200, "detail {session_id:?}: {}", detail.body);
+        assert_eq!(detail.status, 200, "detail");
         let detail: serde_json::Value = serde_json::from_str(&detail.body)?;
         assert_eq!(detail["id"], session_id);
 
@@ -2434,7 +2408,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             None,
             Some(r#"{"data":"hello"}"#),
         )?;
-        assert_eq!(input.status, 202, "input {session_id:?}: {}", input.body);
+        assert_eq!(input.status, 202, "input");
 
         let nested_events = handle_request(
             "GET",
@@ -2442,11 +2416,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             temp.path(),
             None,
         )?;
-        assert_eq!(
-            nested_events.status, 200,
-            "nested events {session_id:?}: {}",
-            nested_events.body
-        );
+        assert_eq!(nested_events.status, 200, "nested events");
 
         let events = handle_request(
             "GET",
@@ -2454,7 +2424,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             temp.path(),
             None,
         )?;
-        assert_eq!(events.status, 200, "events {session_id:?}: {}", events.body);
+        assert_eq!(events.status, 200, "events");
 
         let kill = handle_request(
             "POST",
@@ -2462,7 +2432,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             temp.path(),
             None,
         )?;
-        assert_eq!(kill.status, 422, "kill {session_id:?}: {}", kill.body);
+        assert_eq!(kill.status, 422, "kill");
 
         let completed = handle_request_with_body(
             "POST",
@@ -2471,11 +2441,7 @@ fn v1_session_routes_keep_raw_remainders_and_percent_bytes_distinct() -> anyhow:
             None,
             Some(r#"{"exitCode":0}"#),
         )?;
-        assert_eq!(
-            completed.status, 200,
-            "complete {session_id:?}: {}",
-            completed.body
-        );
+        assert_eq!(completed.status, 200, "complete");
     }
     Ok(())
 }
@@ -2500,7 +2466,7 @@ fn external_session_registration_rejects_empty_ids() -> anyhow::Result<()> {
         )?;
         assert_eq!(
             response.status, 400,
-            "unsafe external session id was registered: {session_id:?}"
+            "unsafe external session id was registered"
         );
     }
     Ok(())

@@ -1112,8 +1112,8 @@ def main() -> int:
     history = history_blob_hits()
     if current or history:
         print("Secret guard found possible sensitive values. Values are intentionally redacted.", file=sys.stderr)
-        for path, line, rule in current:
-            print(f"current:{path}:{line}:{rule}", file=sys.stderr)
+        if current:
+            print(f"current findings: {len(current)} entries (details redacted)", file=sys.stderr)
         if history:
             print(f"history findings: {len(history)} entries (details redacted)", file=sys.stderr)
         return 1

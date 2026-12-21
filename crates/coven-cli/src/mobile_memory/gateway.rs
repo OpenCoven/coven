@@ -2970,7 +2970,7 @@ mod tests {
         let now = UtcTime::now();
         let invitation = state
             .pairing
-            .begin_pairing([9; 32], now + PAIRING_LIFETIME)
+            .begin_pairing(rand::random(), now + PAIRING_LIFETIME)
             .unwrap();
         let enrolled = state
             .pairing

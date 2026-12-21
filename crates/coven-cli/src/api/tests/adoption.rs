@@ -3295,7 +3295,7 @@ fn adopted_launch_runtime_failure_is_redacted_persisted_and_not_relaunched() -> 
         json!({"adopted": true, "delivery": "not_asserted"})
     );
     for secret in [key, secret_digest.as_str()] {
-        assert!(!failed.body.contains(secret), "leaked {secret}");
+        assert!(!failed.body.contains(secret), "leaked a sensitive value");
     }
     let conn = store::open_store(&store_path(temp.path()))?;
     let sessions = store::list_sessions(&conn)?;
@@ -3511,7 +3511,7 @@ fn adopted_launch_conflict_matrix_and_new_attempt() -> anyhow::Result<()> {
         retained_id.as_str(),
         digest('c').as_str(),
     ] {
-        assert!(!response.body.contains(secret), "leaked {secret}");
+        assert!(!response.body.contains(secret), "leaked a sensitive value");
     }
 
     let mut new_attempt = body.clone();
@@ -6630,7 +6630,10 @@ fn adopted_input_global_key_conflicts_are_static_and_redacted() -> anyhow::Resul
             digest('e').as_str(),
             second_binding.attempt_id.as_str(),
         ] {
-            assert!(!response.body.contains(secret), "conflict leaked {secret}");
+            assert!(
+                !response.body.contains(secret),
+                "conflict leaked a sensitive value"
+            );
         }
     }
 
@@ -6667,7 +6670,10 @@ fn adopted_input_global_key_conflicts_are_static_and_redacted() -> anyhow::Resul
         "retained-hidden-session",
         second_binding.request_digest.as_str(),
     ] {
-        assert!(!response.body.contains(secret), "conflict leaked {secret}");
+        assert!(
+            !response.body.contains(secret),
+            "conflict leaked a sensitive value"
+        );
     }
     assert_eq!(runtime.input_count(), 1);
     Ok(())

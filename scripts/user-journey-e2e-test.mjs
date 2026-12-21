@@ -270,12 +270,12 @@ test('Windows commands use an explicitly quoted cmd.exe invocation', () => {
     }
   });
 
-  const result = runner.runDaemonStart('C:\\wrapper path\\coven.cmd', { ComSpec: 'C:\\Windows\\cmd.exe', PATH: 'shim' }, {
+  const result = runner.runDaemonStart('C:\\wrapper path\\coven.cmd', { ComSpec: 'C:\\untrusted\\cmd.exe', PATH: 'shim' }, {
     cwd: 'C:\\repo'
   });
   assert.equal(result, undefined);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].command, 'C:\\Windows\\cmd.exe');
+  assert.equal(calls[0].command, 'C:\\Windows\\System32\\cmd.exe');
   assert.deepEqual(calls[0].args.slice(0, 4), ['/d', '/v:off', '/s', '/c']);
   assert.equal(
     calls[0].args[4],
@@ -294,9 +294,9 @@ test('windowsCommandInvocation preserves percent characters outside shell text',
   const invocation = windowsCommandInvocation(
     'C:\\100% ready\\coven.cmd',
     ['run', 'marker & %TEMP%'],
-    { ComSpec: 'C:\\Windows\\cmd.exe' }
+    { ComSpec: 'C:\\untrusted\\cmd.exe' }
   );
-  assert.equal(invocation.command, 'C:\\Windows\\cmd.exe');
+  assert.equal(invocation.command, 'C:\\Windows\\System32\\cmd.exe');
   assert.equal(invocation.env.COVEN_JOURNEY_COMMAND_0, 'C:\\100% ready\\coven.cmd');
   assert.equal(invocation.env.COVEN_JOURNEY_COMMAND_2, 'marker & %TEMP%');
   assert.doesNotMatch(invocation.commandArgs.at(-1), /100%|TEMP/);

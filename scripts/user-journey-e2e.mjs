@@ -117,7 +117,7 @@ export function windowsCommandInvocation(command, commandArgs, baseEnv = {}) {
     return `"%${name}%"`;
   });
   return {
-    command: env.ComSpec ?? env.COMSPEC ?? 'cmd.exe',
+    command: 'C:\\Windows\\System32\\cmd.exe',
     commandArgs: ['/d', '/v:off', '/s', '/c', `"${references.join(' ')}"`],
     env
   };
