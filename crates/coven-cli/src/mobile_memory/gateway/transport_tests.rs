@@ -2738,10 +2738,63 @@ mod v2_migration;
 
 mod v2_journeys;
 
+// A registry operation on another test's home can occupy a process mutex
+// for the entire startup budget before we even reach the selected file lock.
+// Run the real startup path, including its process locks, in a fresh process.
+fn isolated_startup_test(name: &str, check: fn()) {
+    use std::io::{Read, Seek};
+    use std::process::Command;
+
+    const CHILD: &str = "COVEN_TEST_RELAY_STARTUP";
+    let test = format!("mobile_memory::gateway::transport_tests::{name}");
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&test)) {
+        check();
+        println!("completed {test}");
+        return;
+    }
+
+    let mut log = tempfile::tempfile().unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(CHILD, &test)
+        .stdout(log.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    // Hang guard for the whole subprocess, including all three 30 s
+    // observation guards. Each admission still has its own strict bound.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            other => {
+                let _ = child.kill();
+                let status = child.wait();
+                panic!("failed to observe {test} exit: {other:?}, reap: {status:?}");
+            }
+        }
+    };
+    log.rewind().unwrap();
+    let mut stdout = String::new();
+    log.read_to_string(&mut stdout).unwrap();
+    // A stale --exact filter exits successfully with zero tests.
+    assert!(
+        status.success() && stdout.contains(&format!("completed {test}")),
+        "{test} did not complete ({status}): {stdout}"
+    );
+}
+
 /// Initial store loading has no runtime handle to drop yet. Bound admission
 /// while the competing store lock remains held, and retain exact authority.
 #[test]
 fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
+    isolated_startup_test(
+        "relay_startup_bounds_initial_store_contention_without_mutating_authority",
+        check_initial_store_contention,
+    );
+}
+
+fn check_initial_store_contention() {
     use fs2::FileExt;
     let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
@@ -2773,24 +2826,28 @@ fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
         let lock_path = home.join("mobile").join(lock_name);
         let held = crate::state_lock::open_lock_file(&lock_path).unwrap();
         held.lock_exclusive().unwrap();
-        let (_observation, waiting) = super::super::store_lock::observe(&lock_path);
+        let (observation, waiting) = super::super::store_lock::observe(&lock_path);
         let (finished, result) = std::sync::mpsc::sync_channel(1);
         let worker_home = home.clone();
         let worker = std::thread::spawn(move || {
             // Do not send a live runtime to another thread: cleanup remains
             // owned by this producer even if the old implementation succeeds.
             let outcome = start_mobile_gateway_native_for_daemon(&worker_home).map(drop);
+            // Disconnect the observer on early exit, even if startup never
+            // reached this file. A queued notification remains receivable.
             let _ = finished.send(outcome);
+            drop(observation);
         });
         // A 30-second hang guard permits loaded scheduling. The actual failed
         // file-lock attempt, rather than a sleep, selects the contended path.
         let observed = waiting.recv_timeout(Duration::from_secs(30));
         let started = Instant::now();
-        let bounded = if observed.is_ok() {
-            result.recv_timeout(Duration::from_secs(2))
+        let budget = if observed.is_ok() {
+            Duration::from_secs(2)
         } else {
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            Duration::ZERO
         };
+        let bounded = result.recv_timeout(budget);
         let elapsed = started.elapsed();
         // Cleanup precedes assertions so a red regression never leaves a
         // blocked producer or competing store lock behind.
@@ -2798,7 +2855,7 @@ fn relay_startup_bounds_initial_store_contention_without_mutating_authority() {
         worker.join().unwrap();
         assert!(
             observed.is_ok(),
-            "no failed acquisition observed for {lock_name}: {observed:?}"
+            "no failed acquisition observed for {lock_name}: {observed:?}, startup: {bounded:?}"
         );
         match bounded {
             Ok(Err(error)) => assert!(
@@ -2965,6 +3022,13 @@ fn relay_shutdown_cancels_contended_authority_stores_without_mutating_bytes() {
 /// durable registry migration. The original registry bytes are the oracle.
 #[test]
 fn relay_startup_contention_preserves_legacy_registry_until_all_stores_admit() {
+    isolated_startup_test(
+        "relay_startup_contention_preserves_legacy_registry_until_all_stores_admit",
+        check_legacy_registry_contention,
+    );
+}
+
+fn check_legacy_registry_contention() {
     use fs2::FileExt;
     let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
     let mut failures = Vec::new();
@@ -3007,22 +3071,30 @@ fn relay_startup_contention_preserves_legacy_registry_until_all_stores_admit() {
         let path = home.join("mobile").join(lock_name);
         let held = crate::state_lock::open_lock_file(&path).unwrap();
         held.lock_exclusive().unwrap();
-        let (_observation, waiting) = super::super::store_lock::observe(&path);
+        let (observation, waiting) = super::super::store_lock::observe(&path);
         let worker_home = home.clone();
         let (finished, result) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             let outcome = start_mobile_gateway_native_for_daemon(&worker_home).map(drop);
+            // Disconnect the observer on early exit, even if startup never
+            // reached this file. A queued notification remains receivable.
             let _ = finished.send(outcome);
+            drop(observation);
         });
         let observed = waiting.recv_timeout(Duration::from_secs(30));
         let started = Instant::now();
-        let outcome = result.recv_timeout(Duration::from_secs(2));
+        let budget = if observed.is_ok() {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        let outcome = result.recv_timeout(budget);
         let elapsed = started.elapsed();
         FileExt::unlock(&held).unwrap();
         worker.join().unwrap();
         assert!(
             observed.is_ok(),
-            "no failed lock attempt at {lock_name}: {observed:?}"
+            "no failed lock attempt at {lock_name}: {observed:?}, startup: {outcome:?}"
         );
         assert!(
             matches!(outcome, Ok(Err(_))),
