@@ -68,9 +68,9 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "openclaw": "2026.12.8",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2",
+    "openclaw": "2026.12.15",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
 }
