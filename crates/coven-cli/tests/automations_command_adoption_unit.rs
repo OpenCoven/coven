@@ -1,6 +1,7 @@
 use coven_cli::internal::automations_store::{get_definition, list_definitions};
 use coven_cli::internal::capability_negotiation::capability_profile;
 use coven_cli::internal::command_adoption::*;
+#[cfg(unix)]
 use coven_cli::internal::contract::canonical_json::{canonicalize, sha256_hex};
 use coven_cli::internal::contract::error::{
     AdoptionConflictOutcome, ErrorAdoption, ErrorCode, ErrorEnvelope,
