@@ -191,8 +191,12 @@ class InlineStream:
             w, h = int(opts["width"]), int(opts["height"])
             assert 0 <= x <= self.screen.columns-w and 0 <= y <= self.screen.lines-h
             if opts["preserveAspectRatio"] == "0":
-                assert (iw, ih) == (32, 32) and (w == 1 or h == 1)
-                key = "theme-border"
+                if (iw, ih) == (32, 32) and png[25] == 2:
+                    assert w == 1 or h == 1
+                    key = "theme-border"
+                else:
+                    assert png[25] == 6 and iw <= 256 and ih <= 256
+                    key = "portrait-crop"
             else:
                 key = self.art[png]
                 self.seen.add(png)
@@ -303,9 +307,28 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             # These hosts consume presses while an inline image owns the cell.
             send(f"\x1b[<35;{x+1+w//2};{y+1+h//2}M".encode())
             until = time.monotonic() + 5
-            while (x,y) in screen.placements and time.monotonic() < until:
+            def covered():
+                return {(i,j) for a,b,c,d,*_ in screen.placements.values()
+                        for i in range(max(a,x),min(a+c,x+w)) for j in range(max(b,y),min(b+d,y+h))}
+            hole = (x+w//2,y+h//2)
+            expected = w*h-1 if "/avatar/" in path else 0
+            while time.monotonic() < until and (hole in covered() or len(covered()) != expected):
                 pump(.02)
-            assert (x,y) not in screen.placements, path
+            assert hole not in covered() and len(covered()) == expected, (path, covered())
+            if expected:
+                assert screen.display[hole[1]][hole[0]] == "▀"
+                # A full portrait can become several tiles. Wait for other
+                # placements in the same frame before checking their pixels.
+                if path.startswith("weaver/"):
+                    for other in ("examiner","muse","sentinel","strategist","herald","supreme","keeper"):
+                        inline_art(f"{other}/avatar/idle.png")
+                    inline_art("builder/avatar/focus.png")
+                else:
+                    inline_art("builder/attach/idle.png")
+                    inline_art("builder/voice/idle.png")
+                    if harnesses:
+                        inline_art("builder/engine-claude/idle.png")
+                snapshot(captures, "hover-"+path.split("/")[0], screen)
             assert not any("voice-fixture" in line or "A draft from the helper" in line for line in screen.display)
         code = f"\x1b[<0;{x+1+w//2};{y+1+h//2}".encode()
         send(code + b"M" + code + b"m")
@@ -341,7 +364,7 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             assert screen.display[1][1] == "╭" and screen.display[3][5] == "╯"
             assert "coven" in screen.display[2] and "+" in screen.display[2][:30]
             assert "/coven" in screen.display[4] and "⌄" not in screen.display[2][:30]
-        assert "F3 Review" in screen.display[-2 if graphics else -1]
+        assert "F3 Review" in screen.display[-2]
         if graphics:
             tiles=TILES
             def press_control(index):
@@ -487,8 +510,8 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             for order in ("builder", "weaver", "examiner", "muse", "sentinel", "strategist", "herald", "supreme", "keeper"):
                 state = "focus" if order == "builder" else "idle"
                 inline_art(f"{order}/avatar/{state}.png")
-            portraits = [item for item in screen.placements.values() if "/avatar/" in item[-1] and item[1] < screen.lines - 5]
-            assert len(portraits) == 9
+            portraits = [item for item in screen.placements.values() if "/avatar/" in item[-1] and item[1] < icons[0][1]]
+            assert len(portraits) == 9, [(a,b,k) for a,b,*_,k in portraits]
             assert not any(item[-1] in ("codex.png", "claude.png", "copilot.png") for item in screen.placements.values())
         snapshot(captures, "03-familiars", screen)
         assert all("▀" not in row for row in screen.display)
@@ -500,8 +523,8 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             click("Silk")
         expect("Message Silk", absent=(menu,))
         if inline:
-            assert inline_art("weaver/avatar/idle.png")[1] >= screen.lines - 5
-            assert not any("/avatar/" in item[-1] and item[1] < screen.lines - 5 for item in screen.placements.values())
+            assert inline_art("weaver/avatar/idle.png")[1] >= icons[0][1]
+            assert not any("/avatar/" in item[-1] and item[1] < icons[0][1] for item in screen.placements.values())
             print("PASS  Nine original inline portraits and click-through selection")
         if graphics:
             for who,order in zip(("Vesper","Lyra","Nyx","Ember","Corvus","Aurelia","Lumen","Jev","Silk"),
@@ -538,7 +561,11 @@ def smoke(binary, root, captures, graphics=False, voice=False, harnesses=False, 
             resize(width, height)
             # Compact single-row composers show the caret end of a wrapped draft.
             expect("swatch.png", "cases" if width <= 40 else draft)
-            assert screen.display[-1].endswith("╯")
+            if inline:
+                assert any(x+w==width and y+h==height and key=="theme-border"
+                           for x,y,w,h,_,_,_,key in screen.placements.values())
+            else:
+                assert screen.display[-1].endswith("╯")
             assert screen.cursor.x < width and screen.cursor.y < height
             assert all(screen.buffer[y][x].bg != "default"
                        for y in range(height) for x in (0, width - 1))

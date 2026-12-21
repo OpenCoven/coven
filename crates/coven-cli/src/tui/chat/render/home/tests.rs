@@ -317,7 +317,8 @@ fn rail_edges_follow_project_groups_and_leave_composer_outline_intact() {
             .find(|(_, a)| *a == Action::Order)
             .unwrap()
             .0;
-        assert_eq!(avatar.bottom(), h - 2);
+        assert_eq!(avatar.bottom(), h - 3);
+        assert_eq!(at(app.home.rail_width, h - 1), "╰");
         assert_eq!(at(w - 1, h - 1), "╯");
         for x in avatar.left()..avatar.right() {
             assert_eq!(at(x, avatar.top() - 1), "─");

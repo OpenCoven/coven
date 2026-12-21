@@ -134,6 +134,9 @@ pub(in crate::tui::chat) struct Graphics {
     captures_image_clicks: bool,
     force: bool,
     borders: Vec<(BorderTile, Vec<u8>)>,
+    // Only the current bundled hover asset is decoded, never user data.
+    hover_source: Option<(usize, image::RgbaImage)>,
+    fragments: std::collections::HashMap<(usize, Rect), Vec<u8>>,
     frames: Vec<(Rect, Color)>,
     base: u32,
     loaded: std::collections::BTreeSet<usize>,
@@ -268,6 +271,9 @@ impl Graphics {
     }
     pub(in crate::tui::chat) fn begin(&mut self) {
         self.next.clear();
+        if self.fragments.len() > 64 {
+            self.fragments.clear();
+        }
         self.frames.clear();
     }
     // Reserve only visible placements after overlays have been laid out.
@@ -368,6 +374,100 @@ impl Graphics {
             1,
         )
     }
+    // Warp intercepts clicks on inline PNGs. Keep the supplied portrait
+    // everywhere except the single terminal cell directly beneath the mouse.
+    // Approximate that cell with two samples from the same image so the
+    // button remains visible and receives an ordinary terminal click.
+    pub(super) fn clickable_portrait(
+        &mut self,
+        buf: &mut Buffer,
+        r: Rect,
+        id: usize,
+        (x, y): (u16, u16),
+    ) -> bool {
+        use crate::theme::home::{mix, pixel};
+        use image::{codecs::png::PngEncoder, GenericImageView, ImageEncoder};
+        if !self.captures_image_clicks || id >= COUNT || !r.contains((x, y).into()) {
+            return false;
+        }
+        if self
+            .hover_source
+            .as_ref()
+            .is_none_or(|(last, _)| *last != id)
+        {
+            let Ok(png) = image::load_from_memory(image(id)) else {
+                return false;
+            };
+            self.hover_source = Some((id, png.into_rgba8()));
+        }
+        let Some((_, source)) = &self.hover_source else {
+            return false;
+        };
+        let sx = |col: u16| u32::from(col - r.x) * source.width() / u32::from(r.width);
+        let sy = |row: u16| u32::from(row - r.y) * source.height() / u32::from(r.height);
+        let parts = [
+            Rect::new(r.x, r.y, r.width, y - r.y),
+            Rect::new(r.x, y, x - r.x, 1),
+            Rect::new(x + 1, y, r.right() - x - 1, 1),
+            Rect::new(r.x, y + 1, r.width, r.bottom() - y - 1),
+        ];
+        let start = self.next.len();
+        for area in parts.into_iter().filter(|a| !a.is_empty()) {
+            let crop = Rect::new(
+                sx(area.x) as u16,
+                sy(area.y) as u16,
+                (sx(area.right()) - sx(area.x)) as u16,
+                (sy(area.bottom()) - sy(area.y)) as u16,
+            );
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.fragments.entry((id, crop))
+            {
+                let view = source
+                    .view(
+                        crop.x.into(),
+                        crop.y.into(),
+                        crop.width.into(),
+                        crop.height.into(),
+                    )
+                    .to_image();
+                let mut bytes = Vec::new();
+                if PngEncoder::new_with_quality(
+                    &mut bytes,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::NoFilter,
+                )
+                .write_image(
+                    &view,
+                    view.width(),
+                    view.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .is_err()
+                {
+                    self.next.truncate(start);
+                    return false;
+                }
+                entry.insert(bytes);
+            }
+            self.next.push(Placement {
+                id,
+                area,
+                background: Color::Reset,
+                z: 1,
+                crop: Some(crop),
+            });
+        }
+        let cell = &mut buf[(x, y)];
+        let sample = |v| {
+            let [r, g, b, a] = source.get_pixel(u32::midpoint(sx(x), sx(x + 1)), v).0;
+            mix(cell.bg, pixel(r, g, b), u16::from(a) * 100 / 255)
+        };
+        let top = sy(y);
+        let step = sy(y + 1) - top;
+        let (upper, lower) = (sample(top + step / 4), sample(top + step * 3 / 4));
+        cell.set_char('▀').set_fg(upper).set_bg(lower);
+        true
+    }
     pub(super) fn button(&mut self, r: Rect, order: usize, control: Control, state: &str) -> bool {
         let compact = r.width == 4 && r.height == 3;
         let id = tile(order, control.role(), state, compact);
@@ -439,10 +539,17 @@ impl Graphics {
             },
         ) in self.next.iter().enumerate()
         {
+            let fragment = if self.inline() {
+                crop.and_then(|rect| self.fragments.get(&(i, rect)))
+            } else {
+                None
+            };
             if !force && self.front.get(idx) == self.next.get(idx) {
                 continue;
             }
-            let bytes = if i < COUNT {
+            let bytes = if let Some(bytes) = fragment {
+                bytes.as_slice()
+            } else if i < COUNT {
                 image(i)
             } else {
                 self.borders[i - COUNT].1.as_slice()
@@ -455,7 +562,7 @@ impl Graphics {
                     updates.extend(std::iter::repeat_n(b' ', usize::from(r.width)));
                 }
                 write!(updates, "\x1b[{};{}H\x1b]1337;File=inline=1;size={};width={};height={};preserveAspectRatio={};doNotMoveCursor=1:{}\x07",
-                    r.y+1, r.x+1, bytes.len(), r.width, r.height, u8::from(i<COUNT), STANDARD.encode(bytes))?;
+                    r.y+1, r.x+1, bytes.len(), r.width, r.height, u8::from(i<COUNT && fragment.is_none()), STANDARD.encode(bytes))?;
                 continue;
             }
             let id = self.base + i as u32;
@@ -650,6 +757,51 @@ mod tests {
         assert_eq!(s.matches("d=I,i=").count(), COUNT);
     }
 
+    #[test]
+    fn inline_hover_leaves_only_the_pointer_cell_clear_and_keeps_original_pixels() {
+        use crate::theme::home::BG;
+        let mut g = Graphics {
+            protocol: Protocol::Iterm,
+            captures_image_clicks: true,
+            base: 1,
+            ..Default::default()
+        };
+        for (w, h) in [(6, 3), (4, 3), (8, 4), (4, 2), (2, 1)] {
+            let r = Rect::new(2, 2, w, h);
+            let id = tile(0, "avatar", "hover", w == 4 && h == 3);
+            let source = image::load_from_memory(image(id)).unwrap().into_rgba8();
+            for pos in r.positions() {
+                g.begin();
+                let mut buf = Buffer::empty(r);
+                super::super::fill(&mut buf, r, BG);
+                assert!(g.clickable_portrait(&mut buf, r, id, (pos.x, pos.y)));
+                g.reserve(&mut buf, false);
+                assert_eq!(buf[pos].symbol(), "▀");
+                for cell in r.positions() {
+                    assert_eq!(
+                        g.next.iter().filter(|p| p.area.contains(cell)).count(),
+                        usize::from(cell != pos)
+                    );
+                }
+                for p in &g.next {
+                    let crop = p.crop.unwrap();
+                    let png = &g.fragments[&(id, crop)];
+                    let actual = image::load_from_memory(png).unwrap().into_rgba8();
+                    assert_eq!(
+                        actual,
+                        image::imageops::crop_imm(
+                            &source,
+                            crop.x.into(),
+                            crop.y.into(),
+                            crop.width.into(),
+                            crop.height.into()
+                        )
+                        .to_image()
+                    );
+                }
+            }
+        }
+    }
     #[test]
     fn border_tiles_leave_text_intact_and_are_reused() {
         use crate::theme::home::{BG, LAV, SURFACE};

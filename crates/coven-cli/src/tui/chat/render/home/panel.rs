@@ -91,27 +91,21 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let y = r.bottom() - u16::from(!layered) - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
-    if app.home.pointer_tile(Action::Order) {
-        rounded(buf, pic, mix(SURFACE, accent, 18));
-        let who = name(app.home.order);
-        center(
-            buf,
-            pic,
-            if who.width() <= usize::from(pic.width) {
-                who
-            } else {
-                "Pick"
-            },
-            INK,
-        );
-    } else {
-        app.home.graphics.portrait(
-            buf,
-            pic,
+    let state = app.home.visual(Action::Order);
+    if !app.home.hover_portrait(
+        buf,
+        pic,
+        Action::Order,
+        tile(
             app.home.order,
-            app.home.visual(Action::Order),
-            pulse,
-        );
+            "avatar",
+            state,
+            pic.width == 4 && pic.height == 3,
+        ),
+    ) {
+        app.home
+            .graphics
+            .portrait(buf, pic, app.home.order, state, pulse);
     }
     // Single-row glyphs also own the adjacent rim, never the file preview.
     let hitbox = |tile: Rect| {
@@ -575,27 +569,28 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
             }
             let portrait = Rect::new(2, y, 4, 2);
-            if app.home.pointer_tile(a) {
-                center(buf, portrait, "↵", color);
-            } else if let Some(id) = known {
+            if let Some(id) = known {
                 let state = if selected && !hot {
                     "focus"
                 } else {
                     app.home.visual(a)
                 };
-                if !app
-                    .home
-                    .graphics
-                    .push(tile(id, "session", state, false), portrait)
+                let icon = tile(id, "session", state, false);
+                if !app.home.hover_portrait(buf, portrait, a, icon)
+                    && !app.home.graphics.push(icon, portrait)
                 {
                     assets::avatar(buf, portrait, id);
                 }
             } else {
-                // The harness is recorded even when a session has no visual profile.
-                // Never infer a familiar identity from the current composer.
-                app.home
-                    .graphics
-                    .harness(buf, portrait, assets::Logo::for_harness(&s.harness));
+                if app.home.pointer_tile(a) {
+                    center(buf, portrait, "↵", color);
+                } else {
+                    // The harness is recorded even when a session has no visual profile.
+                    // Never infer a familiar identity from the current composer.
+                    app.home
+                        .graphics
+                        .harness(buf, portrait, assets::Logo::for_harness(&s.harness));
+                }
             }
             let title = if s.title.is_empty() {
                 s.id.as_str()
@@ -957,12 +952,9 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 } else {
                     app.home.visual(Action::Item(i))
                 };
-                if app.home.pointer_tile(Action::Item(i)) {
-                    center(buf, bounds, "Select", tint);
-                } else if !app
-                    .home
-                    .graphics
-                    .push(tile(i, "avatar", state, false), bounds)
+                let icon = tile(i, "avatar", state, false);
+                if !app.home.hover_portrait(buf, bounds, Action::Item(i), icon)
+                    && !app.home.graphics.push(icon, bounds)
                 {
                     app.home.graphics.avatar(buf, bounds, i);
                 }
@@ -1055,5 +1047,28 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
             )
         }
         app.home.hit(cell, Action::Item(i))
+    }
+}
+
+impl State {
+    fn hover_portrait(&mut self, buf: &mut Buffer, r: Rect, action: Action, icon: usize) -> bool {
+        if !self.pointer_tile(action) {
+            return false;
+        }
+        let Some(pos) = self.pointer else {
+            return false;
+        };
+        let bounds = if r.width == 4 && r.height == 3 && action == Action::Order {
+            r
+        } else {
+            let h = r.height.min(r.width / 2);
+            Rect::new(
+                r.x + (r.width - 2 * h) / 2,
+                r.y + (r.height - h) / 2,
+                2 * h,
+                h,
+            )
+        };
+        bounds.contains(pos.into()) && self.graphics.clickable_portrait(buf, bounds, icon, pos)
     }
 }

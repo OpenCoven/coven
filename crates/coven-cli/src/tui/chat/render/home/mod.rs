@@ -88,6 +88,7 @@ pub(in crate::tui::chat) struct State {
     index: usize,
     hits: Vec<(Rect, Action)>,
     hover: Option<Action>,
+    pointer: Option<(u16, u16)>,
     pressed: Option<Action>,
     keyboard: bool,
     tool_focus: Option<Action>,
@@ -439,7 +440,14 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             .border_style(Style::default().fg(mix(BG, accent, 12)))
             .render(Rect::new(stage.x, stage.y, stage.width, 1), buf);
     } else {
-        card(buf, stage, BG, mix(BG, accent, 12));
+        let matte = if inset > 0 {
+            mix(GROUND, accent, 3)
+        } else {
+            GROUND
+        };
+        fill(buf, stage, matte);
+        surface(buf, stage, BG, BG, mix(BG, accent, 8));
+        app.home.graphics.frame(stage, matte);
     }
     let inner = stage.inner(Margin::new(1, 1));
     // Share the available width across painting, wrapping and hit testing.
@@ -528,7 +536,7 @@ fn draw_live(
     let (x, w, top) = (content.x, content.width, inner.y);
     // Use the bottom frame as the status line on taller panes. This
     // returns a row to the composer without hiding connection or approval state.
-    let footer = if area.height >= 24 && (!app.home.graphics.layered() || app.focus_chat) {
+    let footer = if area.height >= 24 && app.focus_chat {
         inner.bottom()
     } else {
         inner.bottom() - 1
