@@ -270,6 +270,23 @@ fn setup_cli_refuses_non_tty_without_waiting_or_launching() -> Result<()> {
 }
 
 #[test]
+fn redirected_verification_reports_non_tty_without_writing_a_certificate() -> Result<()> {
+    let temp = test_tempdir()?;
+    let report = temp.path().join("report.json");
+    let output = Command::new(coven_bin())
+        .args(["setup", "codex", "--verify-only", "--report-json"])
+        .arg(&report)
+        .env("COVEN_HOME", temp.path().join("home"))
+        .stdin(Stdio::null())
+        .output_serialized()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("setup did not complete (non_tty). No report was written."));
+    assert!(!report.exists());
+    Ok(())
+}
+
+#[test]
 fn redirected_setup_preserves_status_and_explains_how_to_resume() -> Result<()> {
     let temp = test_tempdir()?;
     for selector in ["codex", "claude", "copilot", "all"] {
@@ -2113,7 +2130,11 @@ fn failed_verification_cannot_publish_a_preflight_version_report() -> Result<()>
     let error = run_setup(&setup_options, &providers, &mut runtime)
         .expect_err("a version preflight cannot certify a failed verification turn");
 
-    assert!(matches!(error, SetupError::Rejected));
+    assert_eq!(error, SetupError::Incomplete(Outcome::VerificationFailed));
+    assert_eq!(
+        error.to_string(),
+        "setup did not complete (verification_failed). No report was written."
+    );
     assert_eq!(launcher.launches.len(), 1);
     assert!(!report_path.exists());
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
