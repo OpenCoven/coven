@@ -5218,8 +5218,10 @@ pub(crate) fn record_input(
     body: Option<&str>,
     runtime: &dyn SessionRuntime,
 ) -> Result<ApiResponse> {
-    let mut conn = store::open_store(&store_path(coven_home))?;
-    let Some(session) = store::get_session(&conn, session_id)? else {
+    let writer = runtime.registration_writer();
+    let mut input = store::registration::InputConnection::open(&store_path(coven_home), writer)?;
+    let conn = &mut input.conn;
+    let Some(session) = store::get_session(conn, session_id)? else {
         return api_error(
             404,
             "session_not_found",
@@ -5305,10 +5307,10 @@ pub(crate) fn record_input(
     let lease_id = Uuid::new_v4().to_string();
     // The lease fences handoff across the action. Only its two individual
     // database writes take turns, never the send or event acknowledgement.
-    let turns = runtime.registration_writer().map(|writer| writer.turns());
+    let turns = writer.map(|writer| writer.turns());
     let acquired = {
-        let _turn = turns.map(|gate| gate.for_connection(&conn)).transpose()?;
-        store::acquire_session_input_lease(&mut conn, &lease_id, session_id, &current_timestamp())?
+        let _turn = turns.map(|gate| gate.for_connection(conn)).transpose()?;
+        store::acquire_session_input_lease(conn, &lease_id, session_id, &current_timestamp())?
     };
     if !acquired {
         return api_error(
@@ -5325,7 +5327,7 @@ pub(crate) fn record_input(
     };
     let result = match perform_direct_session_event(
         runtime,
-        &conn,
+        conn,
         coven_home,
         DirectSessionEvent {
             session_id,
@@ -5366,11 +5368,17 @@ pub(crate) fn record_input(
         | Err(SessionEventBoundaryError::Persistence(error)) => Err(error),
     };
     let release = {
-        let _turn = turns.and_then(|gate| gate.after_action(&conn));
-        store::release_session_input_lease(&conn, &lease_id)
+        let _turn = turns.and_then(|gate| gate.after_action(conn));
+        store::release_session_input_lease(conn, &lease_id)
     };
     match (result, release) {
-        (Ok(response), Ok(())) => Ok(response),
+        (Ok(response), Ok(())) => {
+            #[cfg(unix)]
+            if let Some(writer) = writer.filter(|_| response.status == 202) {
+                input.recycle(writer);
+            }
+            Ok(response)
+        }
         (Ok(_), Err(error)) => Err(error.context("failed to release session input lease")),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(release_error)) => Err(error.context(format!(
@@ -49645,6 +49653,83 @@ tier = 0
             .expect("kill event should be persisted");
         let payload: Value = serde_json::from_str(&kill_event.payload_json)?;
         assert_eq!(payload, json!({ "status": "killed" }));
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_input_rechecks_a_handoff_after_successful_delivery() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
+        insert_test_session(home.path(), "live")?;
+        let send = || record_input(home.path(), "live", Some(r#"{"data":"hello"}"#), &runtime);
+        assert_eq!(send()?.status, 202);
+
+        let mut conn = store::open_store(&store_path(home.path()))?;
+        let offer =
+            store::create_handoff(&mut conn, "offer", "live", "{}", "{}", &current_timestamp())?;
+        store::claim_handoff(
+            &mut conn,
+            &offer.id,
+            offer.generation,
+            "destination",
+            "claim-key",
+            &current_timestamp(),
+        )?;
+        let denied = send()?;
+        assert_eq!(denied.status, 409);
+        assert!(denied.body.contains("session_handoff_active"));
+        assert_eq!(*runtime.inputs.borrow(), ["live:hello"]);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM session_input_leases", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unbound_input_revalidates_the_store_before_reusing_a_connection() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = store_path(home.path());
+        let runtime = RecordingRuntime {
+            registration: Some(Default::default()),
+            ..Default::default()
+        };
+        insert_test_session(home.path(), "live")?;
+        let send = |data: &str| {
+            record_input(
+                home.path(),
+                "live",
+                Some(&json!({"data":data}).to_string()),
+                &runtime,
+            )
+        };
+        assert_eq!(send("first")?.status, 202);
+        assert_eq!(send("second")?.status, 202);
+        let conn = store::open_store(&path)?;
+        assert_eq!(store::list_events(&conn, "live")?.len(), 2);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM session_input_leases", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        store::update_session_status(&conn, "live", "completed", Some(0), &current_timestamp())?;
+        assert_eq!(send("stale")?.status, 409);
+        store::update_session_status(&conn, "live", "running", None, &current_timestamp())?;
+        assert_eq!(send("third")?.status, 202);
+        drop(conn);
+        std::fs::rename(&path, home.path().join("moved"))?;
+        std::fs::write(&path, [])?;
+        let error = send("replaced").expect_err("refuse replaced store");
+        assert!(error.to_string().contains("replaced"), "{error:#}");
+        assert_eq!(
+            *runtime.inputs.borrow(),
+            ["live:first", "live:second", "live:third"]
+        );
         Ok(())
     }
 

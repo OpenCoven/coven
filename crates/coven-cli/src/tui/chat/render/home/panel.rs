@@ -18,7 +18,8 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     let tight = r.width < 50;
     let accent = tone(app.home.order);
     let layered = app.home.graphics.layered();
-    let key = if layered && tight {
+    let inline = app.home.graphics.inline();
+    let key = if (layered || inline) && tight {
         4
     } else if r.width < 30 {
         2
@@ -29,9 +30,17 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     } else {
         6
     };
-    // A three-row logo needs six columns, plus its disclosure arrow.
-    let roomy = !layered && r.height >= 16 && !tight;
-    let extra = if roomy { 2 } else { 0 };
+    // The bundled model control includes its own disclosure arrow.
+    let extra = if !inline && !layered && r.height >= 16 && !tight {
+        2
+    } else {
+        0
+    };
+    let tile_height = if layered || (inline && r.height >= 10) {
+        3
+    } else {
+        1 + extra
+    };
     let avatar = if tight { 4 } else { 6 };
     let text_x = r.x + avatar + 2;
     let start = r.right() - key * 3 - extra - 1;
@@ -49,7 +58,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
     };
     // Keep the portraits and buttons inside the outline, even with an
     // attachment or a wrapped draft above them.
-    let content = rows.max(1 + extra);
+    let content = if layered { rows } else { rows.max(tile_height) };
     let height = content + 2 + preview + u16::from(layered && preview > 0 && rows == 1);
     let box_r = Rect::new(r.x, r.bottom() - height, r.width, height);
     let buf = f.buffer_mut();
@@ -79,18 +88,44 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         app.home.graphics.frame(box_r, BG);
         surface(buf, box_r, mix(bg, accent, 6), SURFACE, edge);
     }
-    let tile_height = if layered { 3 } else { 1 + extra };
     let y = r.bottom() - u16::from(!layered) - tile_height;
     let pic = Rect::new(r.x + 1, y, avatar, tile_height);
     let pulse = (app.is_responding && app.home.running()).then_some(app.home.phase);
-    app.home.graphics.portrait(
-        buf,
-        pic,
-        app.home.order,
-        app.home.visual(Action::Order),
-        pulse,
-    );
-    app.home.hit(pic, Action::Order);
+    if app.home.pointer_tile(Action::Order) {
+        rounded(buf, pic, mix(SURFACE, accent, 18));
+        let who = name(app.home.order);
+        center(
+            buf,
+            pic,
+            if who.width() <= usize::from(pic.width) {
+                who
+            } else {
+                "Pick"
+            },
+            INK,
+        );
+    } else {
+        app.home.graphics.portrait(
+            buf,
+            pic,
+            app.home.order,
+            app.home.visual(Action::Order),
+            pulse,
+        );
+    }
+    // Single-row glyphs also own the adjacent rim, never the file preview.
+    let hitbox = |tile: Rect| {
+        if tile.height == 1 {
+            let top = tile
+                .y
+                .saturating_sub(1)
+                .max(box_r.y + preview + u16::from(preview > 0));
+            Rect::new(tile.x, top, tile.width, box_r.bottom() - top)
+        } else {
+            tile
+        }
+    };
+    app.home.hit(hitbox(pic), Action::Order);
     if let Some(file) = &app.home.file {
         let a = Rect::new(r.x + 2, box_r.y + 1, r.width - 7, preview);
         file.draw(buf, a);
@@ -107,7 +142,14 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         } else if app.home_external() {
             "Session input…".to_owned()
         } else {
-            format!("Message {}…", name(app.home.order))
+            let who = name(app.home.order);
+            if width as usize > who.width() + 9 {
+                app.home.hit(
+                    Rect::new(text_x + 9, first_y, who.width() as u16, 1),
+                    Action::Order,
+                );
+            }
+            format!("Message {who}…")
         };
         text(
             buf,
@@ -148,7 +190,7 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         let span = key + if a == Action::Harness { extra } else { 0 };
         let target = Rect::new(left, y, span, tile_height);
         left += span;
-        let tile = Rect::new(target.x, y, (span - 1).max(2), tile_height);
+        let tile = target;
         let hot = app.home.hot(a);
         let control = match a {
             Action::File if app.home.file.is_some() => Some(Control::Attached),
@@ -166,16 +208,17 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
         } else {
             app.home.visual(a)
         };
-        if (roomy || layered)
+        let show_image = (inline || layered) && !app.home.pointer_tile(a);
+        if show_image
             && control.is_some_and(|c| app.home.graphics.button(target, app.home.order, c, state))
         {
-            app.home.hit(target, a);
+            app.home.hit(hitbox(target), a);
             continue;
         }
-        if layered && a == Action::Harness {
+        if show_image && a == Action::Harness {
             let logo = assets::Logo::for_harness(app.home_harness());
             app.home.graphics.harness(buf, target, logo);
-            app.home.hit(target, a);
+            app.home.hit(hitbox(target), a);
             continue;
         }
         let tint = match a {
@@ -199,37 +242,24 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
             let cell = &mut buf[pos];
             cell.set_bg(if corner { mix(cell.bg, tint, 44) } else { tint });
         }
-        let icon = Rect::new(tile.x, tile.y + tile.height / 2, tile.width, 1);
         match a {
-            Action::Harness => {
-                let logo = assets::Logo::for_harness(app.home_harness());
-                app.home.graphics.harness(
-                    buf,
-                    Rect {
-                        width: tile.width - u16::from(key > 4),
-                        ..tile
-                    },
-                    logo,
-                );
-                if key > 4 {
-                    text(
-                        buf,
-                        Rect::new(tile.right() - 1, icon.y, 1, 1),
-                        if app.home.menu == Menu::Harness {
-                            "⌃"
-                        } else {
-                            "⌄"
-                        },
-                        DIM,
-                        false,
-                    )
-                }
-            }
+            Action::Harness => center(
+                buf,
+                tile,
+                match tile.width {
+                    7.. => "Model ⌄",
+                    5.. => "Model",
+                    4 => "Pick",
+                    _ => "⌄",
+                },
+                INK,
+            ),
             Action::Stop => center(buf, tile, "■", BG),
             Action::Send => center(buf, tile, "↑", BG),
-            Action::Voice if app.home.graphics.push(12, icon) => {}
-            Action::File if app.home.graphics.push(11, icon) => {}
-            Action::Voice => center(buf, tile, "♩", INK),
+            Action::Voice => center(buf, tile, if tile.width >= 3 { "Mic" } else { "♩" }, INK),
+            Action::File if tile.width >= 4 && app.home.file.is_none() => {
+                center(buf, tile, "File", INK)
+            }
             _ => center(
                 buf,
                 tile,
@@ -237,10 +267,11 @@ pub(super) fn composer(f: &mut Frame, app: &mut App, r: Rect) -> Rect {
                 INK,
             ),
         }
-        app.home.hit(target, a);
+        app.home.hit(hitbox(target), a);
     }
     if app.home.menu == Menu::Closed
         && !app.home.drawer
+        && app.home.tool_focus.is_none()
         && !app.key_guide
         && !app.show_help
         && !app.show_session_overlay
@@ -271,17 +302,12 @@ fn face(app: &App, i: usize) -> Option<usize> {
 pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
     let h = &app.home;
     let accent = tone(h.order);
-    let shown = match h.hover {
+    let shown = match h.tool_focus.or(h.hover) {
         Some(Action::Session(i)) => app.sessions.get(i).map(|s| {
-            let who = s
-                .familiar_id
-                .as_deref()
-                .unwrap_or_else(|| face(app, i).map_or("Unbound", name));
+            let title = if s.title.is_empty() { &s.id } else { &s.title };
             format!(
-                "{who} · {} · {} · {}",
-                face(app, i).map_or("No Order", |v| FACES[v].1),
-                s.harness,
-                s.status
+                "{title} · {} · {} · Right-click for options",
+                s.harness, s.status
             )
         }),
         Some(Action::Signal) => Some(format!(
@@ -306,6 +332,16 @@ pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
         text(buf, r, action, accent, true);
         return;
     }
+    if h.tool_focus.is_some() {
+        let label = shown.unwrap_or_default();
+        let help = if usize::from(r.width) >= label.width() + 33 {
+            "  ← → Move   ↵ Open   Esc Draft"
+        } else {
+            ""
+        };
+        text(buf, r, &format!("{label}{help}"), accent, true);
+        return;
+    }
     let important = app.home_external() || app.drafting_follow_up();
     let info = if important {
         None
@@ -318,7 +354,13 @@ pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
         text(buf, r, &label, accent, false);
         return;
     }
-    let keys = if r.width >= 67 { 24 } else { 0 };
+    let keys = if r.width >= 79 {
+        36
+    } else if r.width >= 67 {
+        24
+    } else {
+        0
+    };
     let mut status = if app.active_agent.is_none() && !important {
         format!("{} · No agents · coven doctor", app.chat_status())
     } else if app.home_harness() == "agy" {
@@ -350,19 +392,33 @@ pub(super) fn status(buf: &mut Buffer, app: &mut App, r: Rect) {
         false,
     );
     if keys != 0 {
-        for (i, (s, a)) in [("F2 Browse", Action::Browse), ("F3 Review", Action::Review)]
-            .into_iter()
-            .enumerate()
+        for (i, (s, a)) in [
+            ("F3 Review", Action::Review),
+            ("F2 Browse", Action::Browse),
+            ("F5 Tools", Action::Tools),
+        ]
+        .into_iter()
+        .take(usize::from(keys / 12))
+        .enumerate()
         {
-            let b = Rect::new(r.right() - keys + i as u16 * 12, r.y, 12, 1);
-            center(buf, b, s, if h.hot(a) { accent } else { DIM })
+            let b = Rect::new(r.right() - (i as u16 + 1) * 12, r.y, 12, 1);
+            center(buf, b, s, if app.home.hot(a) { accent } else { DIM });
+            app.home.hit(b, a);
         }
-        app.home
-            .hit(Rect::new(r.right() - 24, r.y, 12, 1), Action::Browse);
-        app.home
-            .hit(Rect::new(r.right() - 12, r.y, 12, 1), Action::Review);
     }
 }
+pub(super) fn rail_control(
+    buf: &mut Buffer,
+    app: &mut App,
+    target: Rect,
+    action: Action,
+    matte: Color,
+) {
+    controls::paint(buf, target, app.home.hot(action));
+    app.home.graphics.frame(target, matte);
+    app.home.hit(target, action);
+}
+
 pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let accent = tone(app.home.order);
     let ground = mix(GROUND, accent, 3);
@@ -371,126 +427,96 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     let order = app.home.order;
     let layered = app.home.graphics.layered();
     let head_h = if r.height >= 12 { 3 } else { 2 };
-    let icons = app.home.graphics.inline_images();
-    let toggle = Rect::new(1, 1, if icons { 6 } else { 5 }, head_h);
-    let projects = Rect::new(toggle.right() + 1, 1, r.width - toggle.right() - 2, head_h);
-    for (a, target) in [(Action::Rail, toggle), (Action::Projects, projects)] {
-        let kind = if app.home.menu == Menu::Projects {
-            "selector-open"
-        } else {
-            "selector"
-        };
-        let drawn = if a == Action::Rail {
-            app.home
-                .graphics
-                .push(tile(order, "toggle", app.home.visual(a), false), target)
-        } else {
-            app.home
-                .graphics
-                .skin(order, kind, app.home.visual(a), target)
-        };
-        if !drawn {
-            app.home.graphics.frame(target, ground);
-            rounded(
-                buf,
-                target,
-                mix(SURFACE, accent, if app.home.hot(a) { 17 } else { 8 }),
-            );
-            if a == Action::Rail {
-                center(buf, toggle, "◧", accent);
-            }
-        }
-        app.home.hit(target, a);
+    let toggle = Rect::new(1, 1, controls::TOGGLE, head_h);
+    rail_control(buf, app, toggle, Action::Rail, ground);
+    let add = Rect::new(r.right() - 5, 1, 4, head_h);
+    let icon = tile(order, "plus", app.home.visual(Action::New), false);
+    if app.home.pointer_tile(Action::New)
+        || !app
+            .home
+            .graphics
+            .push(icon, Rect::new(add.x + 1, head_h - 1, 2, 1))
+    {
+        center(
+            buf,
+            Rect::new(add.x, head_h - 1, 4, 1),
+            "+",
+            if app.home.hot(Action::New) {
+                INK
+            } else {
+                accent
+            },
+        );
     }
-    let current = app.home_root();
-    let visible = app
-        .home
-        .projects
-        .iter()
-        .filter(|p| !app.home.hidden.contains(*p))
-        .collect::<Vec<_>>();
-    let display = visible.first().map_or(current.as_str(), |s| s.as_str());
-    let label = if visible.len() > 1 {
-        format!("{} +{}", basename(display), visible.len() - 1)
+    app.home.hit(add, Action::New);
+    let root = app.home_root();
+    let title = Rect::new(
+        toggle.right() + 1,
+        head_h - 1,
+        add.x - toggle.right() - 1,
+        1,
+    );
+    text(buf, title, basename(&root), INK, true);
+    let total = app.home.local_sessions.len();
+    if total > 0 {
+        let count = total.to_string();
+        if basename(&root).width() + count.len() + 2 <= title.width as usize {
+            text(
+                buf,
+                Rect::new(
+                    title.right() - count.len() as u16 - 1,
+                    title.y,
+                    count.len() as u16,
+                    1,
+                ),
+                &count,
+                DIM,
+                false,
+            );
+        }
+    }
+    let path = clean(&root);
+    let width = (r.width - 4) as usize;
+    let caption = if path.width() > width {
+        let mut start = path.len();
+        let mut used = 1;
+        for (i, c) in path.char_indices().rev() {
+            used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if used > width {
+                break;
+            }
+            start = i;
+        }
+        format!("…{}", &path[start..])
     } else {
-        basename(display).to_string()
+        path
     };
     text(
         buf,
-        Rect::new(projects.x + 2, head_h - 1, projects.width - 6, 1),
-        &label,
-        INK,
-        true,
+        Rect::new(2, head_h + 1, r.width - 4, 1),
+        &caption,
+        DIM,
+        false,
     );
-    if !layered {
-        text(
-            buf,
-            Rect::new(r.width - 4, head_h - 1, 1, 1),
-            if app.home.menu == Menu::Projects {
-                "⌃"
-            } else {
-                "⌄"
-            },
-            DIM,
-            false,
-        );
-    }
     let bottom = r.bottom() - if tall && !layered { 2 } else { 1 };
-    let mut y = head_h + 1 + u16::from(layered && r.height >= 17);
-    // One pass over the snapshot, even with many visible projects.
-    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for &(i, _) in &app.session_overlay_entries {
-        if let Some(s) = app
-            .sessions
-            .get(i)
-            .filter(|s| !s.external && s.archived_at.is_none())
-        {
-            groups.entry(&s.project_root).or_default().push(i);
+    let mut y = head_h + 2 + u16::from(layered && r.height >= 17);
+    let limit = usize::from(bottom.saturating_sub(y + 1) / 3);
+    let count = app.home.local_sessions.len().min(limit);
+    app.home.offset = app.home.offset.min(app.home.local_sessions.len() - count);
+    if count == 0 {
+        if y + 1 < bottom {
+            let msg = if app.rail.unavailable {
+                "Chats unavailable"
+            } else if app.rail.loading() {
+                "Loading…"
+            } else {
+                "No chats here"
+            };
+            text(buf, Rect::new(2, y + 1, r.width - 4, 1), msg, DIM, false);
         }
-    }
-    let mut entries = vec![];
-    for (idx, path) in app.home.projects.iter().enumerate() {
-        if app.home.hidden.contains(path) {
-            continue;
-        }
-        let sessions = groups
-            .get(path.as_str())
-            .filter(|_| !app.home.folded.contains(path));
-        entries.push((idx, None));
-        if let Some(sessions) = sessions {
-            entries.extend(sessions.iter().map(|&i| (idx, Some(i))));
-        }
-    }
-    app.home.offset = app.home.offset.min(entries.len().saturating_sub(1));
-    let mut rest = &entries[app.home.offset..];
-    while let Some(&(idx, first)) = rest.first() {
-        let path = &app.home.projects[idx];
-        let local = path == &current;
-        let has_header = first.is_none();
-        let top = if has_header { 2 } else { 1 };
-        if y + top + 1 > bottom {
-            break;
-        }
-        if has_header {
-            rest = &rest[1..];
-        }
-        // The reference leaves one row between the project and its chats.
-        // Recover that space in the compact drawer before dropping a row.
-        let gap = u16::from(tall && has_header && bottom - y - top >= 4);
-        let limit = usize::from((bottom - y - top - gap) / 3);
-        let count = rest
-            .iter()
-            .take(limit)
-            .take_while(|(project, _)| *project == idx)
-            .count();
-        if !has_header && count == 0 {
-            break;
-        }
-        let spacer = if count == 0 { 0 } else { gap };
-        let height = top + spacer + (3 * count as u16).max(1);
-        let group = Rect::new(1, y, r.width - 2, height);
-        let a = Action::Fold(idx);
-        let bg = mix(SURFACE, accent, if app.home.hot(a) { 9 } else { 1 });
+    } else {
+        let group = Rect::new(1, y, r.width - 2, 1 + count as u16 * 3);
+        let bg = mix(SURFACE, accent, 1);
         if !app.home.graphics.skin(order, "rail", "card", group) {
             app.home.graphics.frame(group, ground);
             surface(
@@ -501,81 +527,22 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 theme::home::PROJECT_EDGE,
             );
         }
-        if has_header {
-            let folded = app.home.folded.contains(path);
-            let target = Rect::new(
-                1,
-                y,
-                r.width - if local { 6 } else { 2 },
-                top + u16::from(layered && (count == 0 || spacer > 0)),
-            );
-            if icons {
-                if app.home.hot(a) {
-                    app.home.graphics.skin(order, "menu", "hover", target);
-                }
-                let arrow = tile(
-                    order,
-                    if folded { "fold" } else { "unfold" },
-                    app.home.visual(a),
-                    false,
-                );
-                app.home.graphics.push(arrow, Rect::new(2, y + 1, 2, 1));
-                text(
-                    buf,
-                    Rect::new(4, y + 1, target.width - 4, 1),
-                    basename(path),
-                    INK,
-                    true,
-                );
-            } else {
-                text(
-                    buf,
-                    Rect::new(2, y + 1, target.width - 2, 1),
-                    &format!("{} {}", if folded { "›" } else { "⌄" }, basename(path)),
-                    INK,
-                    true,
-                );
-                if tall && !folded {
-                    text(
-                        buf,
-                        Rect::new(r.width - 10, y, 8, 1),
-                        "⠉⠉⠒⠒⠤⢄⡀⢀",
-                        mix(bg, accent, 22),
-                        false,
-                    );
-                }
-            }
-            app.home.hit(target, a);
-            if local {
-                let add = Rect::new(r.width - 5, y, 4, target.height);
-                let icon = tile(order, "plus", app.home.visual(Action::New), false);
-                if !app
-                    .home
-                    .graphics
-                    .push(icon, Rect::new(add.x + 1, y + 1, 2, 1))
-                {
-                    center(
-                        buf,
-                        Rect::new(add.x, y + 1, 4, 1),
-                        "+",
-                        if app.home.hot(Action::New) {
-                            INK
-                        } else {
-                            accent
-                        },
-                    );
-                }
-                app.home.hit(add, Action::New);
-            }
-        }
-        y += top + spacer;
-        for &(_, id) in &rest[..count] {
-            let Some(i) = id else { continue };
+        y += 1;
+        for index in app.home.offset..app.home.offset + count {
+            let i = app.home.local_sessions[index];
             let s = &app.sessions[i];
             let a = Action::Session(i);
             let known = face(app, i);
             let color = known.map_or(LAV, tone);
-            let selected = app.active_session_id() == Some(s.id.as_str());
+            let selected = app
+                .rail
+                .history
+                .as_ref()
+                .map(|v| v.session.id.as_str())
+                .or_else(|| app.active_session_id())
+                .or_else(|| app.workspace.timeline.session())
+                == Some(s.id.as_str());
+            app.home.visible_sessions.insert(i, s.id.clone());
             let hot = app.home.hot(a);
             let row = Rect::new(2, y, r.width - 4, 2);
             if selected || hot {
@@ -608,7 +575,9 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 }
             }
             let portrait = Rect::new(2, y, 4, 2);
-            if let Some(id) = known {
+            if app.home.pointer_tile(a) {
+                center(buf, portrait, "↵", color);
+            } else if let Some(id) = known {
                 let state = if selected && !hot {
                     "focus"
                 } else {
@@ -634,27 +603,25 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
                 &s.title
             };
             text(buf, Rect::new(7, y, r.width - 10, 1), title, INK, selected);
-            let detail = if hot {
-                let who = s
-                    .familiar_id
-                    .as_deref()
-                    .unwrap_or_else(|| known.map_or("Unbound", name));
-                format!("{who} · {}", known.map_or("No Order", |k| FACES[k].1))
-            } else {
-                format!("{} · {}", s.harness, s.status)
-            };
+            let available = r.width - 9;
+            let status = s.status.width().min(usize::from(available - 5)) as u16;
             text(
                 buf,
-                Rect::new(7, y + 1, r.width - 10, 1),
-                &detail,
+                Rect::new(7, y + 1, available - status - 1, 1),
+                &s.harness,
+                DIM,
+                false,
+            );
+            text(
+                buf,
+                Rect::new(row.right() - status, y + 1, status, 1),
+                &s.status,
                 if selected || hot { color } else { DIM },
                 false,
             );
             app.home.hit(row, a);
             y += 3;
         }
-        rest = &rest[count..];
-        y = group.bottom() + u16::from(tall);
     }
     let foot = Rect::new(0, bottom, r.width, r.bottom() - bottom);
     rounded(
@@ -679,7 +646,7 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     }
     let icon = tile(order, "settings", app.home.visual(Action::Settings), false);
     let settings = Rect::new(foot.x + (foot.width - 11) / 2, bottom, 2, 1);
-    if app.home.graphics.push(icon, settings) {
+    if !app.home.pointer_tile(Action::Settings) && app.home.graphics.push(icon, settings) {
         text(
             buf,
             Rect::new(settings.x + 3, bottom, 8, 1),
@@ -693,12 +660,19 @@ pub(super) fn rail(buf: &mut Buffer, app: &mut App, r: Rect) {
     app.home.hit(foot, Action::Settings)
 }
 
+pub(super) const TOOLS: [(&str, Action); 4] = [
+    ("Familiar", Action::Order),
+    ("Attach file", Action::File),
+    ("Model & harness", Action::Harness),
+    ("Dictate draft", Action::Voice),
+];
 pub(super) fn count(app: &App) -> usize {
     match app.home.menu {
+        Menu::Tools => TOOLS.len(),
         Menu::Orders => 9,
+        Menu::File => 1 + app.home.suggestions.len(),
         Menu::Settings => 5,
-        Menu::Harness => app.agents.len(),
-        Menu::Projects => app.home.projects.len() + 1,
+        Menu::Harness => app.agents.len() + 1,
         Menu::New => 2,
         Menu::Session(i)
             if app
@@ -714,11 +688,7 @@ pub(super) fn count(app: &App) -> usize {
 fn label(app: &App, i: usize) -> (String, bool) {
     let h = &app.home;
     match h.menu {
-        Menu::Projects if i == 0 => ("All projects".into(), h.hidden.is_empty()),
-        Menu::Projects => {
-            let p = &h.projects[i - 1];
-            (basename(p).to_owned(), !h.hidden.contains(p))
-        }
+        Menu::Tools => (format!("{}  {}", i + 1, TOOLS[i].0), false),
         Menu::Settings => match i {
             0 => (
                 format!("Motion          {}", if h.paused { "Off" } else { "On" }),
@@ -737,6 +707,15 @@ fn label(app: &App, i: usize) -> (String, bool) {
             ["Review in browser", "Attach for input", "Read chat"][i].into(),
             false,
         ),
+        Menu::Harness if i == app.agents.len() => (
+            format!(
+                "Model · {}",
+                h.models
+                    .get(app.active_agent_harness())
+                    .map_or("default", String::as_str)
+            ),
+            false,
+        ),
         Menu::Harness => (app.agents[i].label.clone(), app.active_agent == Some(i)),
         _ => (String::new(), false),
     }
@@ -744,26 +723,24 @@ fn label(app: &App, i: usize) -> (String, bool) {
 pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, rail: Rect) {
     let m = app.home.menu;
     let accent = tone(app.home.order);
-    let left = matches!(
-        m,
-        Menu::Projects | Menu::Settings | Menu::Session(_) | Menu::New
-    );
+    let left = matches!(m, Menu::Settings | Menu::Session(_) | Menu::New);
     let title = match m {
+        Menu::Tools => "Chat tools",
         Menu::Orders => "Familiar · visual profile",
-        Menu::Projects => "Projects",
         Menu::Settings => "Settings",
         Menu::New => "New conversation?",
         Menu::Session(_) => "Session",
         Menu::Harness => "Harness",
-        Menu::File => "Project path · Enter to stage",
+        Menu::File => "Project path",
+        Menu::Model => "Model ID",
         Menu::Preview => "Project reference",
         _ => return,
     };
     let width = match m {
         Menu::Orders => 47,
-        Menu::File | Menu::Preview => 64,
+        Menu::File | Menu::Model | Menu::Preview => 64,
         Menu::Harness => 29,
-        _ => rail.width - 2,
+        _ => (rail.width - 2).max(30),
     }
     .min(area.width - 2);
     let count = count(app);
@@ -787,21 +764,21 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         count.min(usize::from(available / step)) as u16
     };
     let height = match m {
-        Menu::File => 6,
+        Menu::File => 12,
+        Menu::Model => 7,
         Menu::Preview => 10,
         _ => rows * step + 4,
     }
     .min(area.height - 1);
     let x = if left {
         rail.x + 1
-    } else if m == Menu::Harness {
+    } else if matches!(m, Menu::Harness | Menu::Model) {
         composer.right().saturating_sub(width)
     } else {
         composer.x
     }
     .clamp(1, area.width - width - 1);
     let y = match m {
-        Menu::Projects => 4,
         Menu::Settings => rail.bottom().saturating_sub(height + 2),
         _ => composer.top().saturating_sub(height),
     }
@@ -836,7 +813,41 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         center(buf, close, "×", DIM);
     }
     app.home.hit(close, Action::Close);
-    if m == Menu::File {
+    if matches!(m, Menu::File | Menu::Model) {
+        let model = m == Menu::Model;
+        let button = Rect::new(panel.right() - 11, panel.bottom() - 2, 9, 1);
+        fill(buf, button, mix(SURFACE, accent, 24));
+        center(buf, button, if model { "Apply" } else { "Attach" }, INK);
+        app.home.hit(
+            Rect {
+                height: 2,
+                ..button
+            },
+            Action::Item(0),
+        );
+        if !model {
+            let row = y + 5;
+            let limit = usize::from(button.y - row);
+            let files = app
+                .home
+                .suggestions
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| file.starts_with(&app.home.path));
+            let skip = files
+                .clone()
+                .take_while(|(i, _)| *i < app.home.index)
+                .count()
+                .saturating_sub(limit);
+            for (row, (i, file)) in (row..button.y).zip(files.skip(skip)) {
+                let r = Rect::new(x + 2, row, width - 4, 1);
+                if app.home.index == i + 1 || app.home.hover == Some(Action::Item(i + 1)) {
+                    fill(buf, r, mix(SURFACE, accent, 14));
+                }
+                text(buf, r, file, INK, false);
+                app.home.hits.push((r, Action::Item(i + 1)));
+            }
+        }
         let path = &app.home.path;
         let mut value = path.as_str();
         while value.width() > usize::from(width - 6) {
@@ -852,10 +863,14 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         text(
             buf,
             Rect::new(x + 2, y + 4, width - 4, 1),
-            app.home
-                .notice
-                .as_ref()
-                .map_or("Only the project path is sent", |n| n.1.as_str()),
+            app.home.notice.as_ref().map_or(
+                if model {
+                    "Blank uses the harness default"
+                } else {
+                    "Only the project path is sent"
+                },
+                |n| n.1.as_str(),
+            ),
             DIM,
             false,
         );
@@ -874,13 +889,22 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         );
         return;
     }
+    // Keep model selection reachable by pointer even at nine rows.
+    let pinned = m == Menu::Harness && count > usize::from(rows);
+    let page = usize::from(rows) - usize::from(pinned);
     let i0 = if grid {
         0
     } else {
-        (app.home.index + 1).saturating_sub(usize::from(rows))
+        (app.home.index + 1)
+            .min(count - usize::from(pinned))
+            .saturating_sub(page)
     };
     for j in 0..rows * cols {
-        let i = i0 + usize::from(j);
+        let i = if pinned && j == rows - 1 {
+            count - 1
+        } else {
+            i0 + usize::from(j)
+        };
         if i >= count {
             break;
         }
@@ -933,11 +957,12 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 } else {
                     app.home.visual(Action::Item(i))
                 };
-                if !app.home.graphics.layered()
-                    || !app
-                        .home
-                        .graphics
-                        .push(tile(i, "avatar", state, false), bounds)
+                if app.home.pointer_tile(Action::Item(i)) {
+                    center(buf, bounds, "Select", tint);
+                } else if !app
+                    .home
+                    .graphics
+                    .push(tile(i, "avatar", state, false), bounds)
                 {
                     app.home.graphics.avatar(buf, bounds, i);
                 }
@@ -966,16 +991,25 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 )
             }
         } else {
-            let offset = if m == Menu::Harness {
-                app.home.graphics.harness(
-                    buf,
-                    Rect {
-                        width: 6,
-                        x: cell.x + 1,
-                        ..cell
-                    },
-                    assets::Logo::for_harness(&app.agents[i].harness),
-                );
+            let offset = if m == Menu::Harness && i < app.agents.len() {
+                if app.home.pointer_tile(Action::Item(i)) {
+                    center(
+                        buf,
+                        Rect::new(cell.x + 1, cell.y, 6, cell.height),
+                        "↵",
+                        tint,
+                    );
+                } else {
+                    app.home.graphics.harness(
+                        buf,
+                        Rect {
+                            width: 6,
+                            x: cell.x + 1,
+                            ..cell
+                        },
+                        assets::Logo::for_harness(&app.agents[i].harness),
+                    );
+                }
                 8
             } else {
                 2
@@ -984,7 +1018,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
                 buf,
                 Rect::new(
                     cell.x + offset,
-                    cell.y + (step - 1) / 2,
+                    cell.y + step / 2,
                     cell.width - offset - if m == Menu::Harness { 3 } else { 1 },
                     1,
                 ),
@@ -996,7 +1030,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         if m == Menu::Harness && selected {
             text(
                 buf,
-                Rect::new(cell.right() - 2, cell.y + (step - 1) / 2, 1, 1),
+                Rect::new(cell.right() - 2, cell.y + step / 2, 1, 1),
                 "✓",
                 tint,
                 true,
@@ -1014,7 +1048,7 @@ pub(super) fn menu(buf: &mut Buffer, app: &mut App, area: Rect, composer: Rect, 
         if focus || hover {
             text(
                 buf,
-                Rect::new(cell.x, cell.y + if grid { 0 } else { (step - 1) / 2 }, 1, 1),
+                Rect::new(cell.x, cell.y + if grid { 0 } else { step / 2 }, 1, 1),
                 "›",
                 tint,
                 true,

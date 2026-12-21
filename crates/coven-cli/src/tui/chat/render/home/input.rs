@@ -6,31 +6,17 @@ use crossterm::event::{
 };
 
 pub(in crate::tui::chat) fn refresh(app: &mut App) {
-    let mut projects = vec![app.home_root()];
-    for &(i, _) in &app.session_overlay_entries {
-        if let Some(s) = app.sessions.get(i) {
-            if !s.external
-                && s.archived_at.is_none()
-                && !s.project_root.is_empty()
-                && !projects.contains(&s.project_root)
-            {
-                projects.push(s.project_root.clone());
-            }
-        }
-    }
-    let h = &mut app.home;
-    if !h.custom_filter {
-        h.hidden = projects.iter().skip(1).cloned().collect();
-    }
-    h.hidden.retain(|k| projects.contains(k));
-    if h.hidden.len() == projects.len() {
-        h.hidden.clear()
-    }
-    h.folded.retain(|k| projects.contains(k));
-    h.projects = projects;
-    if h.menu == Menu::Projects {
-        h.index = h.index.min(h.projects.len());
-    }
+    app.home.local_sessions = app
+        .session_overlay_entries
+        .iter()
+        .filter_map(|&(i, _)| {
+            let session = app.sessions.get(i)?;
+            (!session.external
+                && session.archived_at.is_none()
+                && app.project_root.as_deref() == Some(std::path::Path::new(&session.project_root)))
+            .then_some(i)
+        })
+        .collect();
 }
 fn close(app: &mut App) {
     if app.home.menu == Menu::Harness {
@@ -41,41 +27,55 @@ fn close(app: &mut App) {
 fn clean_switch(app: &App) -> bool {
     app.can_pick_agent() && app.input.is_empty() && app.home.file.is_none()
 }
-fn choose(app: &mut App, i: usize, solo: bool) {
+fn choose(app: &mut App, i: usize) {
     if i >= panel::count(app) {
         return;
     }
-    let can_pick = app.can_pick_agent();
+    let key = app.active_agent_harness().to_owned();
     let menu = app.home.menu;
     let h = &mut app.home;
     h.index = i;
     match menu {
-        Menu::Orders if can_pick => {
+        Menu::Tools => {
+            let action = panel::TOOLS[i].1;
+            close(app);
+            act(app, action, false);
+        }
+        Menu::Orders => {
             h.order = i;
             h.close();
             h.hint(format!("{} · {} · visual profile", name(i), FACES[i].1))
+        }
+        Menu::Harness if i == app.agents.len() => {
+            close(app);
+            if app.active_stream_connected() {
+                app.home
+                    .hint("Start a new chat to change the connected model");
+            } else if app.active_agent.is_none() {
+                app.home.hint("Select a harness first");
+            } else {
+                app.home.path = app.home.models.get(&key).cloned().unwrap_or_default();
+                app.home.open(Menu::Model, 0);
+            }
+        }
+        Menu::Model => {
+            let model = h.path.trim();
+            if model.is_empty() {
+                h.models.remove(&key);
+            } else if model.len() <= 128 && model.split('/').all(crate::harness::is_safe_model_arg)
+            {
+                h.models.insert(key, model.to_owned());
+            } else {
+                h.hint("Invalid model ID");
+                return;
+            }
+            h.close();
+            h.hint("Model preference updated for the next launch");
         }
         Menu::Harness => {
             close(app);
             if app.can_pick_agent() && app.active_agent != Some(i) {
                 app.switch_agent_by_index(i)
-            }
-        }
-        Menu::Projects => {
-            h.custom_filter = true;
-            h.offset = 0;
-            if i == 0 {
-                h.hidden.clear()
-            } else if solo {
-                h.hidden = h
-                    .projects
-                    .iter()
-                    .filter(|p| **p != h.projects[i - 1])
-                    .cloned()
-                    .collect()
-            } else if !h.hidden.remove(&h.projects[i - 1]) && h.hidden.len() + 1 < h.projects.len()
-            {
-                h.hidden.insert(h.projects[i - 1].clone());
             }
         }
         Menu::Settings => match i {
@@ -103,6 +103,7 @@ fn choose(app: &mut App, i: usize, solo: bool) {
             h.close();
             if i == 1 && clean_switch(app) {
                 app.home.drawer = false;
+                app.rail.history = None;
                 app.start_new_conversation()
             }
         }
@@ -135,19 +136,25 @@ fn choose(app: &mut App, i: usize, solo: bool) {
                 && app.sessions[s].archived_at.is_none()
             {
                 app.home.drawer = false;
+                app.rail.history = None;
                 app.attach_session(&id)
             } else {
                 app.home
                     .hint("Attach requires an idle chat in this project")
             }
         }
-        Menu::File => attachment::Job::begin(app, false),
+        Menu::File => {
+            if i > 0 {
+                h.path.clone_from(&h.suggestions[i - 1]);
+            }
+            attachment::Job::begin(app, false)
+        }
         _ => close(app),
     }
 }
 fn act(app: &mut App, a: Action, solo: bool) {
     match a {
-        Action::Item(i) => choose(app, i, solo),
+        Action::Item(i) => choose(app, i),
         Action::Close => {
             if app.home.menu == Menu::Closed {
                 app.home.drawer = false
@@ -166,27 +173,37 @@ fn act(app: &mut App, a: Action, solo: bool) {
             }
         }
         Action::Settings => app.home.open(Menu::Settings, 0),
-        Action::Projects => {
-            refresh(app);
-            app.home.open(Menu::Projects, 0)
-        }
         Action::Session(_) | Action::Browse | Action::Review if app.home.file.is_some() => app
             .home
             .hint("Remove the staged file with Esc before browsing"),
         Action::Session(i) => {
-            app.home.session_target = app.sessions.get(i).map(|s| s.id.clone());
-            app.home.open(Menu::Session(i), 0)
-        }
-        Action::Fold(i) => {
-            let h = &mut app.home;
-            if let Some(p) = h.projects.get(i) {
-                if !h.folded.remove(p) {
-                    h.folded.insert(p.clone());
+            let Some(id) = app.home.visible_sessions.get(&i).cloned() else {
+                return;
+            };
+            let Some(index) = app.sessions.iter().position(|s| {
+                s.id == id
+                    && app.project_root.as_deref() == Some(std::path::Path::new(&s.project_root))
+                    && !s.external
+                    && s.archived_at.is_none()
+            }) else {
+                app.home.hint("Session changed · select it again");
+                return;
+            };
+            if !solo {
+                if let Some(row) = app.rail.rows.iter().position(|(s, _)| s.id == id) {
+                    app.home.drawer = false;
+                    app.home.rail_keys = false;
+                    app.home.hover = None;
+                    app.select_rail_chat(row);
+                    return;
                 }
             }
+            app.home.session_target = Some(id);
+            app.home.open(Menu::Session(index), 0)
         }
         Action::New if clean_switch(app) => app.home.open(Menu::New, 0),
-        Action::Order if app.can_pick_agent() => app.home.open(Menu::Orders, app.home.order),
+        Action::Tools => app.home.open(Menu::Tools, 0),
+        Action::Order => app.home.open(Menu::Orders, app.home.order),
         Action::Harness if app.can_pick_agent() && !app.agents.is_empty() => {
             app.home.open(Menu::Harness, app.active_agent.unwrap_or(0))
         }
@@ -195,12 +212,21 @@ fn act(app: &mut App, a: Action, solo: bool) {
                 app.home.hint("Open a project to attach files")
             } else {
                 app.home.path.clear();
+                app.home.suggestions.clear();
+                if let Some(root) = app
+                    .project_root
+                    .clone()
+                    .filter(|_| app.home.listing.is_none())
+                {
+                    app.home.listing = std::thread::Builder::new()
+                        .name("coven-file-list".into())
+                        .spawn(move || attachment::suggestions(&root))
+                        .ok();
+                }
                 app.home.open(Menu::File, 0)
             }
         }
-        Action::Voice
-            if app.can_pick_agent() && app.input.is_empty() && app.home.file.is_none() =>
-        {
+        Action::Voice if app.can_pick_agent() && app.input.is_empty() => {
             match voice::Voice::start() {
                 Ok(v) => app.home.voice = Some(v),
                 Err(reason) => app.home.hint(reason),
@@ -225,6 +251,7 @@ fn act(app: &mut App, a: Action, solo: bool) {
 }
 fn stage_text(h: &mut State, s: &str) {
     if h.path.len() + s.len() <= 4096 && !s.chars().any(char::is_control) {
+        h.index = 0;
         h.path.push_str(s);
         h.notice = None
     } else {
@@ -232,6 +259,26 @@ fn stage_text(h: &mut State, s: &str) {
     }
 }
 fn navigate(app: &mut App, step: isize) {
+    if app.home.menu == Menu::Model {
+        return;
+    }
+    if app.home.menu == Menu::File {
+        let h = &mut app.home;
+        let mut matches = h
+            .suggestions
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.starts_with(&h.path))
+            .map(|(i, _)| i + 1);
+        h.index = if step > 0 {
+            matches.find(|&i| i > h.index)
+        } else {
+            matches.rfind(|&i| h.index == 0 || i < h.index)
+        }
+        .unwrap_or(0);
+        h.hover = None;
+        return;
+    }
     let n = panel::count(app);
     if n > 0 {
         app.home.index = (app.home.index as isize + step).rem_euclid(n as isize) as usize;
@@ -239,14 +286,23 @@ fn navigate(app: &mut App, step: isize) {
     app.home.hover = None;
 }
 fn modal(app: &mut App, code: K, mods: Mods) {
+    if app.home.menu == Menu::Tools {
+        if let K::Char(c @ '1'..='4') = code {
+            choose(app, (c as u8 - b'1') as usize);
+            return;
+        }
+    }
     if code == K::Esc {
         close(app);
         return;
     }
-    if app.home.menu == Menu::File {
+    if matches!(app.home.menu, Menu::File | Menu::Model) {
         match code {
-            K::Enter => choose(app, 0, false),
+            K::Up | K::BackTab if app.home.menu == Menu::File => navigate(app, -1),
+            K::Down | K::Tab if app.home.menu == Menu::File => navigate(app, 1),
+            K::Enter => choose(app, app.home.index),
             K::Backspace => {
+                app.home.index = 0;
                 app.home.path.pop();
                 app.home.notice = None
             }
@@ -265,12 +321,79 @@ fn modal(app: &mut App, code: K, mods: Mods) {
         K::Right | K::Tab => navigate(app, 1),
         K::Home => app.home.index = 0,
         K::End => app.home.index = panel::count(app).saturating_sub(1),
-        K::Char('o') if app.home.menu == Menu::Projects => choose(app, app.home.index, true),
         K::Delete | K::Backspace if app.home.menu == Menu::Preview => {
             act(app, Action::Remove, false)
         }
-        K::Enter | K::Char(' ') => choose(app, app.home.index, mods.contains(Mods::SHIFT)),
+        K::Enter | K::Char(' ') => choose(app, app.home.index),
         _ => {}
+    }
+}
+fn tool_shortcut(code: K, mods: Mods) -> Option<Action> {
+    if code == K::F(5) && mods.is_empty() {
+        return Some(Action::Tools);
+    }
+    if mods != Mods::ALT {
+        return None;
+    }
+    match code {
+        K::Char('f') => Some(Action::Order),
+        K::Char('a') => Some(Action::File),
+        K::Char('h') => Some(Action::Harness),
+        K::Char('d') => Some(Action::Voice),
+        _ => None,
+    }
+}
+
+fn toolbar(app: &mut App, code: K, mods: Mods) -> bool {
+    let current = app.home.tool_focus;
+    let backwards = code == K::BackTab || code == K::Tab && mods.contains(Mods::SHIFT);
+    if current.is_none() {
+        if !matches!(code, K::Tab | K::BackTab)
+            || app.slash_popup_is_open()
+            || app.browser.activity_focused()
+            || app.has_pending_cast_confirmation()
+            || app.work_pending()
+        {
+            return false;
+        }
+        if backwards && app.browser.activity_key(K::BackTab) {
+            return true;
+        }
+    }
+    let h = &mut app.home;
+    h.hover = None;
+    let tools = panel::TOOLS.map(|(_, action)| action);
+    // Voice becomes Send or Stop as the draft changes. Never transfer
+    // keyboard focus to a different action or submit through the toolbar.
+    let n = if h.hits.iter().any(|(_, action)| *action == Action::Voice) {
+        4
+    } else {
+        3
+    };
+    let choices = &tools[..n];
+    match code {
+        K::Tab | K::BackTab | K::Left | K::Right | K::Home | K::End => {
+            let index = choices.iter().position(|&a| Some(a) == current);
+            let next = match code {
+                K::Home => 0,
+                K::End => n - 1,
+                _ if backwards || code == K::Left => index.map_or(n - 1, |i| (i + n - 1) % n),
+                _ => index.map_or(0, |i| (i + 1) % n),
+            };
+            h.tool_focus = Some(choices[next]);
+            true
+        }
+        K::Enter | K::Char(' ') if mods.is_empty() => {
+            h.tool_focus = None;
+            if let Some(a) = current.filter(|a| choices.contains(a)) {
+                act(app, a, false)
+            }
+            true
+        }
+        _ => {
+            h.tool_focus = None;
+            code == K::Esc
+        }
     }
 }
 fn block_submission(app: &mut App) -> bool {
@@ -314,6 +437,7 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
     match event {
         Event::Mouse(m) => {
             let target = app.home.at(m.column, m.row);
+            app.home.tool_focus = None;
             let was_keyboard = std::mem::take(&mut app.home.keyboard);
             match m.kind {
                 Mouse::Up(MouseButton::Left) => app.home.pressed.take().is_some(),
@@ -324,6 +448,13 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                     }
                     app.home.hover = target;
                     true
+                }
+                Mouse::Down(MouseButton::Right) => {
+                    if let Some(a @ Action::Session(_)) = target {
+                        act(app, a, true);
+                        return true;
+                    }
+                    modal_open || drawer
                 }
                 Mouse::Down(MouseButton::Left) => {
                     if app.home.voice.take().is_some() {
@@ -359,9 +490,14 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                 _ => false,
             }
         }
+        Event::FocusLost => {
+            app.home.hover = None;
+            false
+        }
         Event::Paste(value) => {
+            app.home.tool_focus = None;
             app.home.voice = None;
-            if app.home.menu == Menu::File {
+            if matches!(app.home.menu, Menu::File | Menu::Model) {
                 stage_text(&mut app.home, value)
             }
             modal_open || drawer
@@ -371,11 +507,41 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
             app.home.keyboard = true;
             let code = k.code;
             let ctrl = k.modifiers.contains(Mods::CONTROL);
+            let shortcut = tool_shortcut(code, k.modifiers);
             if app.home.voice.take().is_some()
-                && (code == K::Esc || ctrl && code == K::Char('c') || code == K::Enter)
+                && (code == K::Esc
+                    || ctrl && code == K::Char('c')
+                    || code == K::Enter
+                    || shortcut == Some(Action::Voice))
             {
                 app.home.hint("Dictation cancelled");
                 return true;
+            }
+            if !drawer && !app.home.rail_keys && app.rail.history.is_none() {
+                if let Some(action) = shortcut.filter(|_| {
+                    !modal_open
+                        || matches!(
+                            app.home.menu,
+                            Menu::Tools | Menu::Orders | Menu::Harness | Menu::Model | Menu::File
+                        )
+                }) {
+                    let toggle = matches!(
+                        (app.home.menu, action),
+                        (Menu::Tools, Action::Tools)
+                            | (Menu::Orders, Action::Order)
+                            | (Menu::File, Action::File)
+                            | (Menu::Harness | Menu::Model, Action::Harness)
+                    );
+                    app.home.tool_focus = None;
+                    close(app);
+                    if !toggle {
+                        act(app, action, false);
+                    }
+                    return true;
+                }
+                if !modal_open && toolbar(app, code, k.modifiers) {
+                    return true;
+                }
             }
             if modal_open {
                 if ctrl && code == K::Char('c') {
@@ -420,15 +586,8 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                         .hits
                         .iter()
                         .filter_map(|(_, a)| {
-                            matches!(
-                                a,
-                                Action::Projects
-                                    | Action::Fold(_)
-                                    | Action::Session(_)
-                                    | Action::Settings
-                                    | Action::New
-                            )
-                            .then_some(*a)
+                            matches!(a, Action::Session(_) | Action::Settings | Action::New)
+                                .then_some(*a)
                         })
                         .collect::<Vec<_>>();
                     let reverse = matches!(code, K::Up | K::BackTab);
@@ -458,30 +617,31 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                         .hover
                         .filter(|a| app.home.hits.iter().any(|(_, item)| item == a))
                     {
-                        act(app, a, false)
+                        act(app, a, k.modifiers.contains(Mods::SHIFT))
                     }
                 }
                 return true;
             }
+            if app.rail.history.is_some() && !matches!(code, K::F(6..=8)) {
+                return false;
+            }
             let a = if k.modifiers.contains(Mods::ALT) {
                 match code {
                     K::Char('m') => Action::Signal,
-                    K::Char('f') => Action::Order,
-                    K::Char('a') => Action::File,
-                    K::Char('d') => Action::Voice,
                     K::Char('p') => Action::Preview,
-                    K::Char('h') => Action::Harness,
                     K::Char('n') => Action::New,
                     _ => return false,
                 }
             } else {
                 match code {
-                    K::F(6) if !drawer && !app.home.rail_keys => {
+                    K::F(6)
+                        if !drawer
+                            && (app.home.compact || app.home.collapsed || app.focus_chat) =>
+                    {
                         show_rail(app);
                         return true;
                     }
                     K::F(6) => Action::Rail,
-                    K::F(7) => Action::Projects,
                     K::F(8) => Action::Settings,
                     K::Enter if !k.modifiers.contains(Mods::SHIFT) => return block_submission(app),
                     K::Esc if app.home.file.is_some() => Action::Remove,
@@ -494,7 +654,6 @@ pub(in crate::tui::chat) fn route(app: &mut App, event: &mut Event) -> bool {
                             .hint("Remove the staged file with Esc before browsing");
                         return true;
                     }
-                    K::Tab if !app.slash_popup_is_open() && app.input.is_empty() => Action::Harness,
                     _ => return false,
                 }
             };

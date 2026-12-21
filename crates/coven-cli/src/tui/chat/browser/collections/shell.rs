@@ -5,21 +5,26 @@ use crossterm::event::KeyCode::{Esc, F};
 use Action::Key;
 
 const ICONS: [&str; 4] = ["◷", "◇", "✧", "◌"];
-const RAIL_WIDTH: i32 = 23;
+use crate::tui::chat::render::rail_controls as controls;
+use ratatui::layout::Rect;
+const RAIL_WIDTH: i32 = controls::WIDTH as i32;
+
+fn control(c: &mut Canvas, x: i32, y: i32, width: u16, action: Action) {
+    let r = Rect::new((c.left + x) as u16, y as u16, width, 3);
+    controls::paint(c.buf, r, false);
+    c.targets.frames.push((r, c.buf[(r.x - 1, r.y + 1)].bg));
+    c.hit(x, y, width.into(), 3, action);
+}
 
 fn rail(c: &mut Canvas, tab: usize) {
     let y = c.top;
     let w = RAIL_WIDTH - 2;
     c.fill(0, y, RAIL_WIDTH, c.h, RAIL);
-    for (x, n) in [(1, 5), (7, w - 6)] {
-        c.fill(x, y + 1, n, 3, TILE);
-        c.border(x, y + 1, n, 3, EDGE);
-    }
-    c.put(3, y + 2, "◫", LILAC, true);
-    c.hit(1, y + 1, 5, 3, Key(F(6)));
+    control(c, 1, y + 1, controls::TOGGLE, Key(F(6)));
+    control(c, 7, y + 1, controls::SELECTOR, Action::OpenMenu);
     c.put(9, y + 2, "coven", INK, true);
     c.put(w - 2, y + 2, "⌄", DIM, false);
-    c.hit(7, y + 1, w - 6, 3, Action::OpenMenu);
+
     c.put(3, y + 5, "Workspace", HINT, false);
     for (i, title) in TABS.iter().enumerate() {
         let row = y + 7 + i as i32 * 3;
@@ -63,11 +68,10 @@ pub(super) fn layout(c: &mut Canvas, v: &Collections, phase: f32) -> i32 {
         c.h -= 2;
         let y = c.top + 1;
         if v.collapsed {
-            c.button(0, y, "◫", "", Key(F(6)));
+            control(c, 0, y - 1, controls::TOGGLE, Key(F(6)));
         }
-        let x = if v.collapsed { 5 } else { 1 };
-        c.put(x, y, ICONS[tab], LILAC, false);
-        c.put(x + 3, y, TABS[tab], INK, true);
+        let x = if v.collapsed { 7 } else { 1 };
+        c.put(x, y, TABS[tab], INK, true);
         c.button(c.w - 8, y, ".", "Menu", Action::OpenMenu);
         let n = (c.w * 32 / 100).clamp(30, 48);
         let left = (c.w - n) / 2;
