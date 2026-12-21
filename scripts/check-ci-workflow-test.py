@@ -934,7 +934,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertNotIn("cargo test --workspace", threads)
         self.assertIn(THREADS_FEATURE_COMMAND, threads)
         self.assertIn(
-            "cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_",
+            "cargo test --locked -p coven-cli --lib --features threads-test-clock threads_",
             threads,
         )
         for name, job in (("native-audit-linux", audit), ("rust-test-linux", workspace),

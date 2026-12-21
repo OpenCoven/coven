@@ -21,14 +21,15 @@ pub(crate) const AUTOMATION_SCHEDULER_AUTHORITY_SCHEMA_SQL: &str = "
 
 const SCHEDULER_LOCK_FILE: &str = "automations-scheduler.lock";
 
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SchedulerFence {
+pub struct SchedulerFence {
     owner_id: String,
     generation: i64,
 }
 
 impl SchedulerFence {
-    pub(crate) fn generation(&self) -> i64 {
+    pub fn generation(&self) -> i64 {
         self.generation
     }
 
@@ -48,7 +49,8 @@ impl SchedulerFence {
     }
 }
 
-pub(crate) struct SchedulerLeadership {
+#[doc(hidden)]
+pub struct SchedulerLeadership {
     _lock: std::fs::File,
     fence: SchedulerFence,
 }

@@ -30,9 +30,6 @@ pub use types::{AutomationDefinition, AutomationReceipt, EventEnvelope};
 mod authority_tests;
 
 #[cfg(test)]
-mod conformance_tests;
-
-#[cfg(test)]
 mod tests {
     use serde::de::DeserializeOwned;
     use serde::Serialize;

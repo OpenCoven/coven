@@ -1,4 +1,4 @@
-use crate::timestamp::UtcTime;
+use coven_cli::timestamp::UtcTime;
 use std::fs;
 use std::path::Path;
 
@@ -8,8 +8,8 @@ use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
 
-use super::canonical_json::{canonicalize, sha256_hex, MAX_SAFE_INTEGER};
-use super::conformance::{
+use coven_cli::internal::contract::canonical_json::{canonicalize, sha256_hex, MAX_SAFE_INTEGER};
+use coven_cli::internal::contract::conformance::{
     verify_conformance_result, ConformanceDecisionScope, ConformanceEnvironment,
     ConformanceProfile, ConformanceProfileRequirement, ConformanceResult, ConformanceResultError,
     ConformanceTrustPolicy, ConformanceVerificationClass, ExpectedArtifactBinding,
@@ -38,7 +38,7 @@ const KEY_ID: &str = "fixture-release-key";
 type MutationCase = (&'static str, fn(&mut Value), ConformanceResultError);
 
 fn now() -> UtcTime {
-    crate::timestamp::parse_rfc3339("2026-09-10T13:00:00.000Z").expect("fixed test timestamp")
+    coven_cli::timestamp::parse_rfc3339("2026-09-10T13:00:00.000Z").expect("fixed test timestamp")
 }
 
 fn digest(seed: char) -> String {
@@ -289,7 +289,10 @@ fn release_trust_policy(
 fn verify(
     result: &Value,
     trust_policy: &ConformanceTrustPolicy,
-) -> Result<super::conformance::VerifiedConformanceResult, ConformanceResultError> {
+) -> Result<
+    coven_cli::internal::contract::conformance::VerifiedConformanceResult,
+    ConformanceResultError,
+> {
     verify_conformance_result(
         &serde_json::to_vec(result).expect("serialize fixture"),
         &expected_binding(),
