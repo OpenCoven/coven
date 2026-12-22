@@ -1,9 +1,19 @@
 use super::*;
 
+#[cfg(test)]
 pub(super) fn list_session_events(
     coven_home: &Path,
     session_id: &str,
     query: &str,
+) -> Result<ApiResponse> {
+    list_session_events_with_pool(coven_home, session_id, query, None)
+}
+
+pub(super) fn list_session_events_with_pool(
+    coven_home: &Path,
+    session_id: &str,
+    query: &str,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     let after_seq = match query_param(query, "afterSeq") {
         Some(v) => match v.parse::<i64>() {
@@ -34,25 +44,6 @@ pub(super) fn list_session_events(
         },
         None => None,
     };
-
-    // SQLite loads the schema on the first lookup. When many launches poll
-    // together, competing cold readers can delay both that lookup and the
-    // event writer. Take turns only through the first query, never across
-    // the page transaction. If an opener stalls, fall back to independent
-    // reads after a bounded wait. Each request still owns a fresh connection.
-    static READER_START: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
-    let turn = READER_START.try_lock_for(std::time::Duration::from_millis(500));
-    let mut conn = store::open_event_page(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
-        return api_error(
-            404,
-            "session_not_found",
-            "Session was not found.",
-            Some(json!({ "sessionId": session_id })),
-        );
-    }
-
-    drop(turn);
     let requested_limit = limit
         .map(|limit| usize::try_from(limit).context("validated events limit was not representable"))
         .transpose()?;
@@ -61,22 +52,51 @@ pub(super) fn list_session_events(
         after_event_id,
         limit: None,
     };
-    let transaction = conn
-        .transaction()
-        .context("failed to start bounded event page read")?;
-    let initial_after_rowid = store::resolve_event_after_rowid(&transaction, session_id, &opts)?;
-    let (response, _) = bounded_events_response_from_source(
-        requested_limit,
-        initial_after_rowid,
-        |after_rowid, candidate_limit| {
-            store::list_event_candidates(&transaction, session_id, after_rowid, candidate_limit)
-        },
-        |seq| store::get_event_by_seq(&transaction, session_id, seq),
-    )?;
-    transaction
-        .commit()
-        .context("failed to finish bounded event page read")?;
-    Ok(response)
+
+    let execute_page = |conn: &mut rusqlite::Connection,
+                        turn: Option<parking_lot::FairMutexGuard<'static, ()>>|
+     -> Result<ApiResponse> {
+        if store::get_session(conn, session_id)?.is_none() {
+            return api_error(
+                404,
+                "session_not_found",
+                "Session was not found.",
+                Some(json!({ "sessionId": session_id })),
+            );
+        }
+        drop(turn);
+        let transaction = conn
+            .transaction()
+            .context("failed to start bounded event page read")?;
+        let initial_after_rowid =
+            store::resolve_event_after_rowid(&transaction, session_id, &opts)?;
+        let (response, _) = bounded_events_response_from_source(
+            requested_limit,
+            initial_after_rowid,
+            |after_rowid, candidate_limit| {
+                store::list_event_candidates(&transaction, session_id, after_rowid, candidate_limit)
+            },
+            |seq| store::get_event_by_seq(&transaction, session_id, seq),
+        )?;
+        transaction
+            .commit()
+            .context("failed to finish bounded event page read")?;
+        Ok(response)
+    };
+
+    if let Some(pool) = pool {
+        return pool.with_read_connection(&store_path(coven_home), |conn| execute_page(conn, None));
+    }
+
+    // SQLite loads the schema on the first lookup. When many launches poll
+    // together without a warm daemon pool, competing cold readers can delay
+    // both that lookup and the event writer. Take turns only through the first
+    // query, never across the page transaction. If an opener stalls, fall back
+    // to independent reads after a bounded wait.
+    static READER_START: parking_lot::FairMutex<()> = parking_lot::FairMutex::new(());
+    let turn = READER_START.try_lock_for(std::time::Duration::from_millis(500));
+    let mut conn = store::open_event_page(&store_path(coven_home))?;
+    execute_page(&mut conn, turn)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -293,18 +313,28 @@ pub(super) struct LogLineDto {
     pub(super) message: String,
 }
 
-pub(super) fn list_session_log(coven_home: &Path, session_id: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
+pub(super) fn list_session_log(
+    coven_home: &Path,
+    session_id: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let events = with_read_store(pool, coven_home, |conn| {
+        if store::get_session(conn, session_id)?.is_none() {
+            return Ok(None);
+        }
+        let opts = store::EventsQueryOptions::default();
+        Ok(Some(store::list_events_with_options(
+            conn, session_id, &opts,
+        )?))
+    })?;
+    let Some(events) = events else {
         return api_error(
             404,
             "session_not_found",
             "Session was not found.",
             Some(json!({ "sessionId": session_id })),
         );
-    }
-    let opts = store::EventsQueryOptions::default();
-    let events = store::list_events_with_options(&conn, session_id, &opts)?;
+    };
     let lines: Vec<LogLineDto> = events.into_iter().map(event_to_log_line).collect();
     json_response(200, &lines)
 }
@@ -313,6 +343,7 @@ pub(super) fn get_session_artifact(
     coven_home: &Path,
     path: &str,
     query: &str,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     let Some(rest) = path.strip_prefix("/sessions/") else {
         return api_error(404, "not_found", "Route not found.", None);
@@ -338,16 +369,25 @@ pub(super) fn get_session_artifact(
         );
     }
 
-    let conn = store::open_store(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
+    let lookup = with_read_store(pool, coven_home, |conn| {
+        if store::get_session(conn, session_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(store::get_sensitive_artifact(
+            conn,
+            session_id,
+            artifact_id,
+        )?))
+    })?;
+    let Some(maybe_artifact) = lookup else {
         return api_error(
             404,
             "session_not_found",
             "Session was not found.",
             Some(json!({ "sessionId": session_id })),
         );
-    }
-    let Some(artifact) = store::get_sensitive_artifact(&conn, session_id, artifact_id)? else {
+    };
+    let Some(artifact) = maybe_artifact else {
         return api_error(
             404,
             "artifact_not_found",

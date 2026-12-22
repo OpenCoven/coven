@@ -1,6 +1,12 @@
 use super::*;
 
-pub(super) fn vacuum_store(coven_home: &Path) -> Result<ApiResponse> {
+pub(super) fn vacuum_store(
+    coven_home: &Path,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    if let Some(pool) = pool {
+        pool.clear();
+    }
     let store_path = store_path(coven_home);
     match store::vacuum_store_path(&store_path) {
         Ok(report) => json_response(
@@ -356,7 +362,11 @@ pub(super) fn upload_travel_delta(
     )
 }
 
-pub(super) fn travel_state(coven_home: &Path, query: &str) -> Result<ApiResponse> {
+pub(super) fn travel_state(
+    coven_home: &Path,
+    query: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
     let Some(client_id) = query_param(query, "clientId") else {
         return api_error(
             400,
@@ -365,95 +375,96 @@ pub(super) fn travel_state(coven_home: &Path, query: &str) -> Result<ApiResponse
             None,
         );
     };
-    let conn = store::open_store(&store_path(coven_home))?;
-    let latest = store::latest_travel_delta_for_client(&conn, client_id)?;
-    let requested_profile = match query_param(query, "profileId") {
-        Some(profile_id) => match store::get_travel_profile(&conn, profile_id)? {
-            Some(profile) => Some(profile),
-            None => {
-                return api_error(
-                    404,
-                    "travel_profile_not_found",
-                    "Travel profile was not found.",
-                    Some(json!({ "profileId": profile_id })),
-                );
-            }
-        },
-        None => None,
-    };
-    let valid_states = [
-        "hub_active",
-        "travel_local",
-        "travel_stale",
-        "handoff_pending",
-        "syncing_delta",
-        "hub_resumed",
-    ];
-    match latest {
-        Some(delta) => {
-            let profile = match store::get_travel_profile(&conn, &delta.profile_id)? {
+    with_read_store(pool, coven_home, |conn| {
+        let latest = store::latest_travel_delta_for_client(conn, client_id)?;
+        let requested_profile = match query_param(query, "profileId") {
+            Some(profile_id) => match store::get_travel_profile(conn, profile_id)? {
                 Some(profile) => Some(profile),
-                None => requested_profile,
-            };
-            let freshness = profile.as_ref().map(profile_freshness).unwrap_or("unknown");
-            let pending_delta_bytes =
-                if delta.state == "handoff_pending" || delta.state == "syncing_delta" {
-                    delta.raw_delta_json.len()
-                } else {
-                    0
+                None => {
+                    return api_error(
+                        404,
+                        "travel_profile_not_found",
+                        "Travel profile was not found.",
+                        Some(json!({ "profileId": profile_id })),
+                    );
+                }
+            },
+            None => None,
+        };
+        let valid_states = [
+            "hub_active",
+            "travel_local",
+            "travel_stale",
+            "handoff_pending",
+            "syncing_delta",
+            "hub_resumed",
+        ];
+        match latest {
+            Some(delta) => {
+                let profile = match store::get_travel_profile(conn, &delta.profile_id)? {
+                    Some(profile) => Some(profile),
+                    None => requested_profile,
                 };
-            json_response(
-                200,
-                &json!({
-                    "state": delta.state,
-                    "profileId": delta.profile_id,
-                    "pendingDeltaBytes": pending_delta_bytes,
-                    "lastSyncError": null,
-                    "hubReachable": true,
-                    "profileFreshness": freshness,
-                    "travelExecutionAllowed": freshness != "expired",
-                    "validStates": valid_states,
-                }),
-            )
-        }
-        None => {
-            if let Some(profile) = requested_profile {
-                let freshness = profile_freshness(&profile);
-                let state = match freshness {
-                    "fresh" => "travel_local",
-                    "stale" | "expired" => "travel_stale",
-                    _ => "travel_local",
-                };
+                let freshness = profile.as_ref().map(profile_freshness).unwrap_or("unknown");
+                let pending_delta_bytes =
+                    if delta.state == "handoff_pending" || delta.state == "syncing_delta" {
+                        delta.raw_delta_json.len()
+                    } else {
+                        0
+                    };
                 json_response(
                     200,
                     &json!({
-                        "state": state,
-                        "profileId": profile.id,
-                        "pendingDeltaBytes": 0,
+                        "state": delta.state,
+                        "profileId": delta.profile_id,
+                        "pendingDeltaBytes": pending_delta_bytes,
                         "lastSyncError": null,
-                        "hubReachable": false,
+                        "hubReachable": true,
                         "profileFreshness": freshness,
                         "travelExecutionAllowed": freshness != "expired",
                         "validStates": valid_states,
                     }),
                 )
-            } else {
-                json_response(
-                    200,
-                    &json!({
-                        "state": "hub_active",
-                        "profileId": null,
-                        "pendingDeltaBytes": 0,
-                        "lastSyncError": null,
-                        "hubReachable": true,
-                        "profileFreshness": "none",
-                        "travelExecutionAllowed": true,
-                        "validStates": valid_states,
-                    }),
-                )
+            }
+            None => {
+                if let Some(profile) = requested_profile {
+                    let freshness = profile_freshness(&profile);
+                    let state = match freshness {
+                        "fresh" => "travel_local",
+                        "stale" | "expired" => "travel_stale",
+                        _ => "travel_local",
+                    };
+                    json_response(
+                        200,
+                        &json!({
+                            "state": state,
+                            "profileId": profile.id,
+                            "pendingDeltaBytes": 0,
+                            "lastSyncError": null,
+                            "hubReachable": false,
+                            "profileFreshness": freshness,
+                            "travelExecutionAllowed": freshness != "expired",
+                            "validStates": valid_states,
+                        }),
+                    )
+                } else {
+                    json_response(
+                        200,
+                        &json!({
+                            "state": "hub_active",
+                            "profileId": null,
+                            "pendingDeltaBytes": 0,
+                            "lastSyncError": null,
+                            "hubReachable": true,
+                            "profileFreshness": "none",
+                            "travelExecutionAllowed": true,
+                            "validStates": valid_states,
+                        }),
+                    )
+                }
             }
         }
-    }
+    })
 }
 
 pub(super) fn profile_freshness(profile: &store::TravelProfileRecord) -> &'static str {
@@ -667,17 +678,24 @@ pub(super) fn scheduler_decision(coven_home: &Path, body: Option<&str>) -> Resul
     json_response(201, &response)
 }
 
-pub(super) fn get_scheduler_decision(coven_home: &Path, decision_id: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    match store::get_scheduler_decision(&conn, decision_id)? {
-        Some(record) => json_response(200, &scheduler_decision_response(&record)?),
-        None => api_error(
-            404,
-            "scheduler_decision_not_found",
-            "Scheduler decision was not found.",
-            Some(json!({ "decisionId": decision_id })),
-        ),
-    }
+pub(super) fn get_scheduler_decision(
+    coven_home: &Path,
+    decision_id: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    with_read_store(
+        pool,
+        coven_home,
+        |conn| match store::get_scheduler_decision(conn, decision_id)? {
+            Some(record) => json_response(200, &scheduler_decision_response(&record)?),
+            None => api_error(
+                404,
+                "scheduler_decision_not_found",
+                "Scheduler decision was not found.",
+                Some(json!({ "decisionId": decision_id })),
+            ),
+        },
+    )
 }
 
 pub(super) fn scheduler_redispatch(coven_home: &Path, body: Option<&str>) -> Result<ApiResponse> {
@@ -861,9 +879,19 @@ pub(super) fn scheduler_redispatch(coven_home: &Path, body: Option<&str>) -> Res
     )
 }
 
-pub(super) fn get_scheduler_loop_state(coven_home: &Path, loop_id: &str) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    let Some(record) = store::get_scheduler_loop_state(&conn, loop_id)? else {
+pub(super) fn get_scheduler_loop_state(
+    coven_home: &Path,
+    loop_id: &str,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let (record, queue) = with_read_store(pool, coven_home, |conn| {
+        let Some(record) = store::get_scheduler_loop_state(conn, loop_id)? else {
+            return Ok((None, None));
+        };
+        let queue = store::get_executor_queue(conn, &record.preserved_subqueue_node_id)?;
+        Ok((Some(record), queue))
+    })?;
+    let Some(record) = record else {
         return api_error(
             404,
             "scheduler_loop_not_found",
@@ -875,7 +903,6 @@ pub(super) fn get_scheduler_loop_state(coven_home: &Path, loop_id: &str) -> Resu
         serde_json::from_str(&record.target_json).context("failed to parse scheduler target")?;
     let node_availability: Value = serde_json::from_str(&record.node_availability_json)
         .context("failed to parse scheduler node availability")?;
-    let queue = store::get_executor_queue(&conn, &record.preserved_subqueue_node_id)?;
     let job_ids: Value = match queue {
         Some(queue) => serde_json::from_str(&queue.job_ids_json)
             .context("failed to parse executor queue job ids")?,

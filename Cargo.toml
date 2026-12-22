@@ -7,3 +7,10 @@ edition = "2021"
 license = "MIT"
 authors = ["Valentina Alexander"]
 repository = "https://github.com/OpenCoven/coven"
+
+# Keep workspace crates unoptimized for fast incremental debug/test rebuilds
+# while lightly optimizing third-party dependencies. This reduces generated
+# unwind metadata (`__eh_frame`) on macOS below Apple ld's 16 MiB section limit
+# and speeds up debug test execution without slowing down incremental edits.
+[profile.dev.package."*"]
+opt-level = 1

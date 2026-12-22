@@ -29,9 +29,8 @@ fn resolve(rgb: Rgb) -> Color {
 }
 pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let (rail, col) = rail::split(app, area);
-    let top = header(f, app, col);
     app.chat_hits.clear();
-    thread::history(f, app, col, top);
+    recorded_chat(f, app, col);
     if let Some(r) = rail {
         if r.intersects(col) {
             app.chat_hits.clear();
@@ -64,6 +63,11 @@ fn button(
     f.render_widget(line, r);
     app.chat_hits.push((r, action));
     x + w
+}
+
+pub(super) fn recorded_chat(f: &mut Frame, app: &mut App, col: Rect) {
+    let top = header(f, app, col);
+    thread::history(f, app, col, top);
 }
 
 fn header(f: &mut Frame, app: &mut App, r: Rect) -> u16 {
@@ -176,7 +180,7 @@ fn panel(f: &mut Frame, r: Rect) {
 
 const GUIDE: &[(char, &str, &str)] = &[
     ('C', "Commands", "/"),
-    ('H', "Harness", "Tab"),
+    ('H', "Harness", "Alt H"),
     ('G', "GitHub", "F2"),
     ('R', "Sessions", "F3"),
     ('A', "Artwork & motion", "F4"),
@@ -257,7 +261,11 @@ pub(super) fn guide(f: &mut Frame, app: &mut App, area: Rect) {
         f.buffer_mut().set_stringn(
             r.x + 2,
             r.y + 2,
-            "Hover to copy   Drag + Ctrl C   Shift F7 Terminal",
+            if app.home.enabled {
+                "Tab  Tools   ← →  Move   Enter  Open   Esc  Back   F5  Menu"
+            } else {
+                "Hover to copy   Drag + Ctrl C   Shift F7 Terminal"
+            },
             (w - 4) as usize,
             dim(),
         );

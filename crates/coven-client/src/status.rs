@@ -439,11 +439,13 @@ pub(crate) mod tests {
         use std::os::windows::io::AsRawHandle;
         use std::ptr;
         use windows_sys::Win32::Security::{
-            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            EqualSid, GetAce, GetSecurityDescriptorControl, ACCESS_ALLOWED_ACE,
-            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+            Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo,
+                SE_FILE_OBJECT,
+            },
+            EqualSid, GetSecurityDescriptorControl, DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
         };
-        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
 
         let expected_owner = CurrentWindowsUser::read().unwrap();
         let mut owner = ptr::null_mut();
@@ -474,21 +476,31 @@ pub(crate) mod tests {
         );
         assert_ne!(control & SE_DACL_PROTECTED, 0);
         assert!(!dacl.is_null());
-        assert_eq!(unsafe { (*dacl).AceCount }, 1);
-        let mut entry = ptr::null_mut();
-        assert_ne!(unsafe { GetAce(dacl, 0, &mut entry) }, 0);
-        assert!(!entry.is_null());
-        let ace = unsafe { &*entry.cast::<ACCESS_ALLOWED_ACE>() };
-        assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
-        assert_eq!(ace.Header.AceFlags, 0);
-        assert_eq!(ace.Mask, FILE_ALL_ACCESS);
-        // OWNER RIGHTS SID is S-1-3-4: revision 1, one subauthority,
-        // SECURITY_CREATOR_SID_AUTHORITY, SECURITY_CREATOR_OWNER_RIGHTS_RID.
-        let owner_rights: [u32; 3] = [0x00000101, 0x03000000, 4];
-        let ace_sid = (&ace.SidStart as *const u32).cast_mut().cast();
+        // Let Windows decode the variable-length ACEs. The persisted grant
+        // must be a single, flag-free full file access entry for OWNER RIGHTS.
+        let mut text = ptr::null_mut();
+        let mut length = 0;
         assert_ne!(
-            unsafe { EqualSid(ace_sid, owner_rights.as_ptr().cast_mut().cast()) },
+            unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut text,
+                    &mut length,
+                )
+            },
             0
+        );
+        let _text = LocalAllocation(text.cast());
+        assert!(!text.is_null() && length > 0);
+        // The successful conversion owns this many UTF-16 units until LocalFree.
+        let units = unsafe { std::slice::from_raw_parts(text, length as usize) };
+        let sddl = String::from_utf16(units.strip_suffix(&[0]).unwrap_or(units)).unwrap();
+        let (_, entries) = sddl.split_once('(').expect("missing DACL entry");
+        assert!(
+            matches!(entries, "A;;FA;;;OW)" | "A;;FA;;;S-1-3-4)"),
+            "expected only the OWNER RIGHTS full file access grant"
         );
     }
 

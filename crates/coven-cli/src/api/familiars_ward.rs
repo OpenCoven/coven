@@ -1376,6 +1376,7 @@ pub(super) fn familiar_audit_response(
     coven_home: &Path,
     familiar_id: &str,
     query: Option<&str>,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     if familiar_id.is_empty() || familiar_id.contains('/') {
         return api_error(
@@ -1423,85 +1424,87 @@ pub(super) fn familiar_audit_response(
         None => None,
     };
 
-    let conn = store::open_store(&store_path(coven_home))?;
-    let mut sql = String::from(
-        "SELECT id, event_type, proposal_id, ward_version, ward_hash,
-                CAST(tier AS TEXT),
-                decision, approver, diff_hash, detail, files_touched, channel,
-                thread_id, submitted_at, decided_at, recorded_at
-         FROM ward_audit WHERE familiar_id = ?1",
-    );
-    if event.is_some() {
-        sql.push_str(" AND event_type = ?3");
-    }
-    sql.push_str(" ORDER BY id DESC LIMIT ?2");
-    let mut statement = conn.prepare(&sql)?;
-    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
-        let ward_hash: Vec<u8> = row.get(4)?;
-        let tier = normalize_ward_audit_tier(row.get(5)?);
-        let diff_hash: Option<Vec<u8>> = row.get(8)?;
-        let detail: Option<String> = row.get(9)?;
-        let files_touched: String = row.get(10)?;
-        let files_touched = serde_json::from_str::<Value>(&files_touched)
-            .ok()
-            .filter(Value::is_array)
-            .unwrap_or_else(|| json!([]));
-        let (detail, detail_raw) = match detail {
-            Some(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(parsed) => (parsed, None),
-                Err(_) => (Value::Null, Some(raw)),
-            },
-            None => (Value::Null, None),
-        };
-        let mut record = serde_json::Map::from_iter([
-            ("id".to_string(), json!(row.get::<_, i64>(0)?)),
-            ("eventType".to_string(), json!(row.get::<_, String>(1)?)),
-            (
-                "proposalId".to_string(),
-                json!(row.get::<_, Option<String>>(2)?),
-            ),
-            (
-                "wardVersion".to_string(),
-                json!(row.get::<_, Option<String>>(3)?),
-            ),
-            ("wardHash".to_string(), json!(hex_string(&ward_hash))),
-            ("tier".to_string(), json!(tier)),
-            ("decision".to_string(), json!(row.get::<_, String>(6)?)),
-            (
-                "approver".to_string(),
-                json!(row.get::<_, Option<String>>(7)?),
-            ),
-            (
-                "diffSha256".to_string(),
-                json!(diff_hash.as_deref().map(hex_string)),
-            ),
-            ("detail".to_string(), detail),
-            ("filesTouched".to_string(), files_touched),
-            (
-                "channel".to_string(),
-                json!(row.get::<_, Option<String>>(11)?),
-            ),
-            (
-                "threadId".to_string(),
-                json!(row.get::<_, Option<String>>(12)?),
-            ),
-            ("submittedAt".to_string(), json!(row.get::<_, String>(13)?)),
-            ("decidedAt".to_string(), json!(row.get::<_, String>(14)?)),
-            ("recordedAt".to_string(), json!(row.get::<_, String>(15)?)),
-        ]);
-        if let Some(raw) = detail_raw {
-            record.insert("detailRaw".to_string(), Value::String(raw));
+    let records: Vec<Value> = with_read_store(pool, coven_home, |conn| {
+        let mut sql = String::from(
+            "SELECT id, event_type, proposal_id, ward_version, ward_hash,
+                    CAST(tier AS TEXT),
+                    decision, approver, diff_hash, detail, files_touched, channel,
+                    thread_id, submitted_at, decided_at, recorded_at
+             FROM ward_audit WHERE familiar_id = ?1",
+        );
+        if event.is_some() {
+            sql.push_str(" AND event_type = ?3");
         }
-        Ok(Value::Object(record))
-    };
-    let records: Vec<Value> = match event {
-        Some(event) => statement
-            .query_map(rusqlite::params![familiar_id, limit, event], map_row)?
-            .collect::<rusqlite::Result<_>>()?,
-        None => statement
-            .query_map(rusqlite::params![familiar_id, limit], map_row)?
-            .collect::<rusqlite::Result<_>>()?,
-    };
+        sql.push_str(" ORDER BY id DESC LIMIT ?2");
+        let mut statement = conn.prepare_cached(&sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+            let ward_hash: Vec<u8> = row.get(4)?;
+            let tier = normalize_ward_audit_tier(row.get(5)?);
+            let diff_hash: Option<Vec<u8>> = row.get(8)?;
+            let detail: Option<String> = row.get(9)?;
+            let files_touched: String = row.get(10)?;
+            let files_touched = serde_json::from_str::<Value>(&files_touched)
+                .ok()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([]));
+            let (detail, detail_raw) = match detail {
+                Some(raw) => match serde_json::from_str::<Value>(&raw) {
+                    Ok(parsed) => (parsed, None),
+                    Err(_) => (Value::Null, Some(raw)),
+                },
+                None => (Value::Null, None),
+            };
+            let mut record = serde_json::Map::from_iter([
+                ("id".to_string(), json!(row.get::<_, i64>(0)?)),
+                ("eventType".to_string(), json!(row.get::<_, String>(1)?)),
+                (
+                    "proposalId".to_string(),
+                    json!(row.get::<_, Option<String>>(2)?),
+                ),
+                (
+                    "wardVersion".to_string(),
+                    json!(row.get::<_, Option<String>>(3)?),
+                ),
+                ("wardHash".to_string(), json!(hex_string(&ward_hash))),
+                ("tier".to_string(), json!(tier)),
+                ("decision".to_string(), json!(row.get::<_, String>(6)?)),
+                (
+                    "approver".to_string(),
+                    json!(row.get::<_, Option<String>>(7)?),
+                ),
+                (
+                    "diffSha256".to_string(),
+                    json!(diff_hash.as_deref().map(hex_string)),
+                ),
+                ("detail".to_string(), detail),
+                ("filesTouched".to_string(), files_touched),
+                (
+                    "channel".to_string(),
+                    json!(row.get::<_, Option<String>>(11)?),
+                ),
+                (
+                    "threadId".to_string(),
+                    json!(row.get::<_, Option<String>>(12)?),
+                ),
+                ("submittedAt".to_string(), json!(row.get::<_, String>(13)?)),
+                ("decidedAt".to_string(), json!(row.get::<_, String>(14)?)),
+                ("recordedAt".to_string(), json!(row.get::<_, String>(15)?)),
+            ]);
+            if let Some(raw) = detail_raw {
+                record.insert("detailRaw".to_string(), Value::String(raw));
+            }
+            Ok(Value::Object(record))
+        };
+        let rows = match event {
+            Some(event) => statement
+                .query_map(rusqlite::params![familiar_id, limit, event], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => statement
+                .query_map(rusqlite::params![familiar_id, limit], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        Ok(rows)
+    })?;
     json_response(
         200,
         &json!({

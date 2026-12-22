@@ -382,47 +382,52 @@ pub(super) fn threads_proposals_response(
     }
 }
 
-pub(super) fn threads_weaves_response(coven_home: &Path) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    let mut entries = Vec::new();
-    for familiar in crate::cockpit_sources::read_familiars(coven_home)? {
-        let workspace = crate::cockpit_sources::familiar_workspace(coven_home, &familiar.id);
-        let config = match ward::WardConfig::load(&workspace) {
-            Ok(Some(config)) => config,
-            Ok(None) => continue,
-            Err(error) => {
-                let message = format!(
-                    "threads/weaves: skipping familiar {} because ward config failed to load: {error:#}",
-                    familiar.id
-                );
-                eprintln!("coven daemon: {message}");
-                crate::daemon::append_daemon_recovery_log(coven_home, &message);
-                entries.push(json!({
-                    "degraded": {
-                        "familiarId": familiar.id,
-                        "reason": DEGRADED_WARD_CONFIG_UNPARSEABLE,
-                        "error": sanitize_ward_config_error(&error, &workspace),
-                    }
-                }));
-                continue;
+pub(super) fn threads_weaves_response(
+    coven_home: &Path,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let entries = with_read_store(pool, coven_home, |conn| {
+        let mut entries = Vec::new();
+        for familiar in crate::cockpit_sources::read_familiars(coven_home)? {
+            let workspace = crate::cockpit_sources::familiar_workspace(coven_home, &familiar.id);
+            let config = match ward::WardConfig::load(&workspace) {
+                Ok(Some(config)) => config,
+                Ok(None) => continue,
+                Err(error) => {
+                    let message = format!(
+                        "threads/weaves: skipping familiar {} because ward config failed to load: {error:#}",
+                        familiar.id
+                    );
+                    eprintln!("coven daemon: {message}");
+                    crate::daemon::append_daemon_recovery_log(coven_home, &message);
+                    entries.push(json!({
+                        "degraded": {
+                            "familiarId": familiar.id,
+                            "reason": DEGRADED_WARD_CONFIG_UNPARSEABLE,
+                            "error": sanitize_ward_config_error(&error, &workspace),
+                        }
+                    }));
+                    continue;
+                }
+            };
+            let state = crate::threads_gate::build_weave_state(
+                conn,
+                &familiar.id,
+                &workspace,
+                &config,
+                &[],
+                false,
+            )?;
+            let coherence = state.weave.coherence();
+            let mut weave = serde_json::to_value(state.weave.to_record())
+                .context("serializing weave record for Cave threads response")?;
+            if let Some(obj) = weave.as_object_mut() {
+                obj.insert("familiar_id".to_string(), json!(familiar.id));
             }
-        };
-        let state = crate::threads_gate::build_weave_state(
-            &conn,
-            &familiar.id,
-            &workspace,
-            &config,
-            &[],
-            false,
-        )?;
-        let coherence = state.weave.coherence();
-        let mut weave = serde_json::to_value(state.weave.to_record())
-            .context("serializing weave record for Cave threads response")?;
-        if let Some(obj) = weave.as_object_mut() {
-            obj.insert("familiar_id".to_string(), json!(familiar.id));
+            entries.push(json!({ "weave": weave, "coherence": coherence }));
         }
-        entries.push(json!({ "weave": weave, "coherence": coherence }));
-    }
+        Ok(entries)
+    })?;
     json_response(200, &entries)
 }
 

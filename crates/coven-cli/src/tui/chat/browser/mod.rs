@@ -187,6 +187,7 @@ pub(super) struct Browser {
     collections: collections::Collections,
     pub(super) read_chat: Option<(crate::store::SessionRecord, usize)>,
     review: Option<selection::Source>,
+    windows: Vec<(Rect, ratatui::style::Color)>,
     hits: Vec<(Rect, Hit)>,
     scroll: u16,
     palette: Option<usize>,
@@ -376,11 +377,11 @@ impl Browser {
             self.state.pos.index = ids[i.saturating_add_signed(d).min(ids.len() - 1)];
         }
     }
-    pub(super) fn collection_frames(&self) -> &[(Rect, ratatui::style::Color)] {
+    pub(super) fn window_frames(&self) -> &[(Rect, ratatui::style::Color)] {
         if self.in_collections() {
             self.collections.frames()
         } else {
-            &[]
+            &self.windows
         }
     }
     fn in_collections(&self) -> bool {

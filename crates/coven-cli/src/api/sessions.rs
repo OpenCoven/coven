@@ -1406,6 +1406,7 @@ pub(super) fn complete_external_session(
     coven_home: &Path,
     session_id: &str,
     body: Option<&str>,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     let payload: Value = body
         .and_then(|b| serde_json::from_str(b).ok())
@@ -1418,33 +1419,34 @@ pub(super) fn complete_external_session(
         Some(code) if code != 0 => "failed",
         _ => "completed",
     };
-    let conn = store::open_store(&store_path(coven_home))?;
-    match store::get_session(&conn, session_id)? {
-        None => api_error(
-            404,
-            "session_not_found",
-            "Session was not found.",
-            Some(json!({ "sessionId": session_id })),
-        ),
-        Some(session) if !session.external => api_error(
-            422,
-            "not_external_session",
-            "POST /sessions/<id>/complete is only valid for externally-registered sessions. Use POST /sessions/<id>/kill for daemon-managed sessions.",
-            Some(json!({ "sessionId": session_id })),
-        ),
-        Some(_) => {
-            store::update_session_status(
-                &conn,
-                session_id,
-                status,
-                exit_code,
-                &current_timestamp(),
-            )?;
-            crate::coven_calls::settle_session_or_warn(coven_home, &conn, session_id, None);
-            let updated = store::get_session(&conn, session_id)?.expect("session vanished");
-            json_response(200, &updated)
+    with_write_store(pool, coven_home, |conn| {
+        match store::get_session(conn, session_id)? {
+            None => api_error(
+                404,
+                "session_not_found",
+                "Session was not found.",
+                Some(json!({ "sessionId": session_id })),
+            ),
+            Some(session) if !session.external => api_error(
+                422,
+                "not_external_session",
+                "POST /sessions/<id>/complete is only valid for externally-registered sessions. Use POST /sessions/<id>/kill for daemon-managed sessions.",
+                Some(json!({ "sessionId": session_id })),
+            ),
+            Some(_) => {
+                store::update_session_status(
+                    conn,
+                    session_id,
+                    status,
+                    exit_code,
+                    &current_timestamp(),
+                )?;
+                crate::coven_calls::settle_session_or_warn(coven_home, conn, session_id, None);
+                let updated = store::get_session(conn, session_id)?.expect("session vanished");
+                json_response(200, &updated)
+            }
         }
-    }
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1525,17 +1527,22 @@ pub(super) fn list_session_handoffs(
     coven_home: &Path,
     session_id: &str,
     query: &str,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    if store::get_session(&conn, session_id)?.is_none() {
+    let handoffs = with_read_store(pool, coven_home, |conn| {
+        if store::get_session(conn, session_id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(store::list_handoffs(conn, session_id)?))
+    })?;
+    let Some(mut handoffs) = handoffs else {
         return api_error(
             404,
             "session_not_found",
             "Session was not found.",
             Some(json!({ "sessionId": session_id })),
         );
-    }
-    let mut handoffs = store::list_handoffs(&conn, session_id)?;
+    };
     if query_param(query, "latest") == Some("true") {
         handoffs = handoffs.into_iter().rev().take(1).collect();
     }
@@ -2392,8 +2399,10 @@ pub(crate) fn record_input(
     body: Option<&str>,
     runtime: &dyn SessionRuntime,
 ) -> Result<ApiResponse> {
-    let mut conn = store::open_store(&store_path(coven_home))?;
-    let Some(session) = store::get_session(&conn, session_id)? else {
+    let writer = runtime.registration_writer();
+    let mut input = store::registration::InputConnection::open(&store_path(coven_home), writer)?;
+    let conn = &mut input.conn;
+    let Some(session) = store::get_session(conn, session_id)? else {
         return api_error(
             404,
             "session_not_found",
@@ -2479,10 +2488,10 @@ pub(crate) fn record_input(
     let lease_id = Uuid::new_v4().to_string();
     // The lease fences handoff across the action. Only its two individual
     // database writes take turns, never the send or event acknowledgement.
-    let turns = runtime.registration_writer().map(|writer| writer.turns());
+    let turns = writer.map(|writer| writer.turns());
     let acquired = {
-        let _turn = turns.map(|gate| gate.for_connection(&conn)).transpose()?;
-        store::acquire_session_input_lease(&mut conn, &lease_id, session_id, &current_timestamp())?
+        let _turn = turns.map(|gate| gate.for_connection(conn)).transpose()?;
+        store::acquire_session_input_lease(conn, &lease_id, session_id, &current_timestamp())?
     };
     if !acquired {
         return api_error(
@@ -2499,7 +2508,7 @@ pub(crate) fn record_input(
     };
     let result = match perform_direct_session_event(
         runtime,
-        &conn,
+        conn,
         coven_home,
         DirectSessionEvent {
             session_id,
@@ -2540,11 +2549,17 @@ pub(crate) fn record_input(
         | Err(SessionEventBoundaryError::Persistence(error)) => Err(error),
     };
     let release = {
-        let _turn = turns.and_then(|gate| gate.after_action(&conn));
-        store::release_session_input_lease(&conn, &lease_id)
+        let _turn = turns.and_then(|gate| gate.after_action(conn));
+        store::release_session_input_lease(conn, &lease_id)
     };
     match (result, release) {
-        (Ok(response), Ok(())) => Ok(response),
+        (Ok(response), Ok(())) => {
+            #[cfg(unix)]
+            if let Some(writer) = writer.filter(|_| response.status == 202) {
+                input.recycle(writer);
+            }
+            Ok(response)
+        }
         (Ok(_), Err(error)) => Err(error.context("failed to release session input lease")),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(release_error)) => Err(error.context(format!(
@@ -2705,15 +2720,16 @@ pub(super) fn report_coven_calls(
 pub(super) fn list_sessions_response(
     coven_home: &Path,
     query: Option<&str>,
+    pool: Option<&store::pool::StorePool>,
 ) -> Result<ApiResponse> {
     let query = query.unwrap_or_default();
     let limit = query_param(query, "limit");
     let cursor = query_param(query, "cursor");
     let include_archived = query_param(query, "includeArchived");
     if limit.is_none() && cursor.is_none() && include_archived.is_none() {
-        let conn = store::open_store(&store_path(coven_home))?;
-        reap_stale_created_sessions_throttled(&conn);
-        return json_response(200, &store::list_sessions(&conn)?);
+        reap_stale_created_sessions_if_due(coven_home, pool);
+        let sessions = with_read_store(pool, coven_home, |conn| store::list_sessions(conn))?;
+        return json_response(200, &sessions);
     }
 
     let limit = match limit {
@@ -2752,16 +2768,17 @@ pub(super) fn list_sessions_response(
             );
         }
     }
-    let conn = store::open_store(&store_path(coven_home))?;
-    reap_stale_created_sessions_throttled(&conn);
-    let page = store::list_session_page(
-        &conn,
-        store::SessionListQuery {
-            limit,
-            cursor,
-            include_archived,
-        },
-    )?;
+    reap_stale_created_sessions_if_due(coven_home, pool);
+    let page = with_read_store(pool, coven_home, |conn| {
+        store::list_session_page(
+            conn,
+            store::SessionListQuery {
+                limit,
+                cursor,
+                include_archived,
+            },
+        )
+    })?;
     json_response(
         200,
         &SessionPageResponse {
@@ -2771,9 +2788,17 @@ pub(super) fn list_sessions_response(
     )
 }
 
+#[cfg(test)]
 pub(super) fn overview_response(coven_home: &Path) -> Result<ApiResponse> {
-    let conn = store::open_store(&store_path(coven_home))?;
-    let (open_sessions, open_familiars) = store::open_session_summary(&conn)?;
+    overview_response_with_pool(coven_home, None)
+}
+
+pub(super) fn overview_response_with_pool(
+    coven_home: &Path,
+    pool: Option<&store::pool::StorePool>,
+) -> Result<ApiResponse> {
+    let (open_sessions, open_familiars) =
+        with_read_store(pool, coven_home, |conn| store::open_session_summary(conn))?;
 
     // Dashboard semantics: a partial overview beats a 500, so unreadable
     // side sources degrade to empty. The leaf routes (/familiars, /skills,
@@ -2889,35 +2914,39 @@ pub(super) fn submit_cast(
         None => code.clone(),
     };
 
-    let conn = store::open_store(&store_path(coven_home))?;
     let session_id = target.as_deref().unwrap_or("__cockpit__");
-    if session_id == "__cockpit__" {
-        ensure_cockpit_session(&conn)?;
-    } else if store::get_session(&conn, session_id)?.is_none() {
-        return api_error(
-            404,
-            "session_not_found",
-            "Target session was not found.",
-            Some(json!({ "sessionId": session_id })),
-        );
-    }
     let cast_event = json!({ "cast_id": cast_id, "code": code, "target": target });
-    if target.is_some() {
-        match runtime.can_record_session_event(session_id, "cast", &cast_event) {
-            Some(Ok(true)) | None => {}
-            Some(Ok(false)) => {
-                return api_error(
-                    413,
-                    "cast_too_large",
-                    "Cast payload exceeds the daemon event writer capacity.",
-                    Some(json!({ "sessionId": session_id })),
-                );
-            }
-            Some(Err(error)) => return Err(error.context("failed to preflight cast event")),
+    if let Some(response) = with_write_store(runtime.store_pool(), coven_home, |conn| {
+        if session_id == "__cockpit__" {
+            ensure_cockpit_session(conn)?;
+        } else if store::get_session(conn, session_id)?.is_none() {
+            return Ok(Some(api_error(
+                404,
+                "session_not_found",
+                "Target session was not found.",
+                Some(json!({ "sessionId": session_id })),
+            )?));
         }
-        record_direct_session_event(runtime, &conn, coven_home, session_id, "cast", cast_event)?;
-    } else {
-        insert_event(&conn, coven_home, session_id, "cast", cast_event)?;
+        if target.is_some() {
+            match runtime.can_record_session_event(session_id, "cast", &cast_event) {
+                Some(Ok(true)) | None => {}
+                Some(Ok(false)) => {
+                    return Ok(Some(api_error(
+                        413,
+                        "cast_too_large",
+                        "Cast payload exceeds the daemon event writer capacity.",
+                        Some(json!({ "sessionId": session_id })),
+                    )?));
+                }
+                Some(Err(error)) => return Err(error.context("failed to preflight cast event")),
+            }
+            record_direct_session_event(runtime, conn, coven_home, session_id, "cast", cast_event)?;
+        } else {
+            insert_event(conn, coven_home, session_id, "cast", cast_event)?;
+        }
+        Ok(None)
+    })? {
+        return Ok(response);
     }
     json_response(
         202,

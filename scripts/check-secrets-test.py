@@ -17,6 +17,18 @@ assert spec.loader is not None
 spec.loader.exec_module(check_secrets)
 
 
+class SecretGuardOutputTests(unittest.TestCase):
+    def test_current_hits_fail_without_echoing_input(self) -> None:
+        with (
+            mock.patch.object(check_secrets, "tracked_file_hits", return_value=[("private-path", 7, "private-rule")]),
+            mock.patch.object(check_secrets, "history_blob_hits", return_value=[]),
+            mock.patch("sys.stderr", new_callable=io.StringIO) as output,
+        ):
+            self.assertEqual(check_secrets.main(), 1)
+        self.assertIn("current findings: 1", output.getvalue())
+        self.assertNotIn("private-", output.getvalue())
+
+
 class SecretGuardLockfileTests(unittest.TestCase):
     def test_lockfile_package_keys_do_not_trigger_high_entropy(self) -> None:
         text = "\n".join(
