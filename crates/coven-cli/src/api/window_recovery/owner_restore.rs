@@ -24,6 +24,11 @@ struct Publication {
 
 enum Decision {
     Refused(&'static str),
+    /// The window's receipt has another rationale, which a retry must repeat.
+    RationaleConflict {
+        audit: i64,
+        committed: String,
+    },
     Publish(Publication),
 }
 
@@ -112,6 +117,13 @@ pub(in crate::api) fn restore(
     let decision = store::durable_transaction(&conn, || validate(home, &conn, id, &request))?;
     match decision {
         Decision::Refused(why) => refused(409, why),
+        // Only the owner's own socket reaches this route, and the receipt was
+        // checked in full, so the owner is shown their own words.
+        Decision::RationaleConflict { audit, committed } => json_response(
+            409,
+            &json!({"blocked":true, "why":"restore-conflict", "writeApplied":false,
+                    "auditId":audit, "committedRationale":committed}),
+        ),
         Decision::Publish(item) => {
             #[cfg(feature = "threads-test-clock")]
             pause_threads_final_commit_fixture(home)?;
@@ -185,11 +197,13 @@ fn validate(
         return Ok(Refused("restore-artifacts-ambiguous"));
     }
     let audit = match committed_receipt(conn, &id, &window)? {
-        CommittedReceipt::Matching { row, rationale }
-            if rationale == request.rationale && visibility_interrupted(conn, &id)? =>
-        {
-            row
+        CommittedReceipt::Matching { row, rationale } if rationale != request.rationale => {
+            return Ok(Decision::RationaleConflict {
+                audit: row,
+                committed: rationale,
+            });
         }
+        CommittedReceipt::Matching { row, .. } if visibility_interrupted(conn, &id)? => row,
         CommittedReceipt::Matching { .. } | CommittedReceipt::Mismatched => {
             return Ok(Refused("restore-conflict"));
         }

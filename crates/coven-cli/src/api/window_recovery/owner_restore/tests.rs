@@ -166,6 +166,7 @@ impl DamagedWindow {
     fn retry(&self) -> Result<Option<&'static str>> {
         match self.decide_restore()? {
             Decision::Refused(why) => Ok(Some(why)),
+            Decision::RationaleConflict { .. } => Ok(Some("restore-conflict")),
             Decision::Publish(item) => {
                 item.lock.publish(&self.home, &item.path, &item.bytes)?;
                 Ok(None)

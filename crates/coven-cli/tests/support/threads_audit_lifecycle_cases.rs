@@ -2075,6 +2075,28 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
                             == usize::from(phase == "after")
                     );
                     anyhow::ensure!(!pending.exists());
+                    if phase == "after" {
+                        // The retry must repeat the committed rationale, so
+                        // the conflict says what it was (#2169).
+                        let audit = all_audit_columns(fixture)?;
+                        let conflict = fixture.request(
+                            "POST",
+                            &format!("/api/v1/threads/proposals/{id}/restore"),
+                            Some(&json!({"rationale":"Another reason"})),
+                        )?;
+                        anyhow::ensure!(
+                            conflict.status == 409
+                                && conflict.body["why"] == "restore-conflict"
+                                && conflict.body["writeApplied"] == json!(false)
+                                && conflict.body["auditId"] == held["restoreRows"][0]
+                                && conflict.body["committedRationale"]
+                                    == "Review the verified original",
+                            "{conflict:?}"
+                        );
+                        anyhow::ensure!(
+                            !pending.exists() && all_audit_columns(fixture)? == audit
+                        );
+                    }
                     let resumed = request_restore(fixture, &id)?;
                     anyhow::ensure!(resumed.status == 200, "{resumed:?}");
                 }
