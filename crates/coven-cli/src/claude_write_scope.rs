@@ -2,7 +2,8 @@
 //!
 //! Cave's grants are the only permission source: native settings files are not
 //! loaded. File tools are bounded by native rules, and Claude's OS sandbox
-//! bounds every shell command, so Bash needs no per-command allowlist. Native
+//! bounds what every shell command writes and what it reads under the home
+//! folder, so Bash needs no per-command allowlist. Native
 //! MCP servers run outside that sandbox, so only owner-listed servers start.
 use std::collections::BTreeSet;
 use std::fs;
@@ -150,6 +151,22 @@ impl ClaudeWriteScope {
         scope.audit_denied_objects()?;
         let owner_grants =
             crate::claude_owner_grants::for_launch(&scope.writable_roots, &scope.protected_roots)?;
+        let granted: Vec<String> = [
+            &scope.writable_roots,
+            &scope.read_only_roots,
+            &scope.protected_roots,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        // A folder the owner lets a shell write must be readable to be useful.
+        let owner_readable: Vec<String> = owner_grants
+            .iter()
+            .flat_map(|grants| grants.allow_read.iter().chain(&grants.allow_write))
+            .cloned()
+            .collect();
+        let reads = crate::claude_read_scope::for_launch(&granted, &owner_readable)?;
         let mut allow: Vec<String> = ["Bash", "WebFetch", "WebSearch"].map(String::from).to_vec();
         allow.extend(
             scope
@@ -191,7 +208,11 @@ impl ClaudeWriteScope {
                 "autoAllowBashIfSandboxed": true,
                 "allowUnsandboxedCommands": false,
                 "enableWeakerNetworkIsolation": true,
-                "filesystem": {"allowWrite": scope.writable_roots, "denyWrite": denied},
+                "filesystem": {
+                    "allowWrite": scope.writable_roots, "denyWrite": denied,
+                    // Inside a denied folder, allowRead wins.
+                    "denyRead": reads.deny, "allowRead": reads.allow,
+                },
                 "network": {"allowedDomains": ["*"], "allowLocalBinding": true},
             },
         });
@@ -849,5 +870,59 @@ mod tests {
         TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = Some(forged_home));
         assert!(scope.native_args().is_err());
         TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    /// #2311: every root the launch names is shell-readable, and nothing else
+    /// under the home folder is reopened by the scope itself.
+    #[cfg(unix)]
+    #[test]
+    fn shell_reads_are_limited_to_the_scope_and_owner_paths() {
+        use crate::claude_owner_grants::{OWNER_GRANTS_FILE, TEST_COVEN_HOME};
+        let (temp, value) = fixture();
+        let root = temp.path().canonicalize().unwrap();
+        let cwd = PathBuf::from(value["primaryRoot"].as_str().unwrap());
+        let scope = ClaudeWriteScope::from_value(value, &cwd).unwrap();
+        for name in ["owner-home", "owner-read", "owner-write"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        fs::write(
+            root.join("owner-home").join(OWNER_GRANTS_FILE),
+            serde_json::to_vec(&json!({"version":1,
+                "allowRead":[root.join("owner-read")],
+                "allowWrite":[root.join("owner-write")]}))
+            .unwrap(),
+        )
+        .unwrap();
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = Some(root.join("owner-home")));
+        let args = scope.native_args();
+        TEST_COVEN_HOME.with(|slot| *slot.borrow_mut() = None);
+        let args = args.unwrap();
+        let settings: Value = serde_json::from_str(
+            &args[args.iter().position(|arg| arg == "--settings").unwrap() + 1],
+        )
+        .unwrap();
+        let filesystem = &settings["sandbox"]["filesystem"];
+        let home = dirs_next::home_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(filesystem["denyRead"], json!([home]));
+        let allow = filesystem["allowRead"].as_array().expect("allowRead");
+        for name in [
+            "primary",
+            "read",
+            "read/write",
+            "primary/skills",
+            "owner-read",
+            "owner-write",
+        ] {
+            assert!(allow.contains(&json!(root.join(name))), "{name}");
+        }
+        assert!(!allow.contains(&json!(root.join("ungranted"))));
+        assert!(!allow.contains(&json!(home)));
+        assert!(
+            !filesystem["allowWrite"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(root.join("owner-read"))),
+            "a read grant is not a write grant"
+        );
     }
 }

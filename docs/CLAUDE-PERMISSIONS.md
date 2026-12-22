@@ -130,13 +130,15 @@ session on the machine, the owner can create
 {
   "version": 1,
   "allowWrite": ["/path/to/your-home/Library/Developer/Xcode/DerivedData"],
+  "allowRead": ["/path/to/your-home/.npmrc"],
   "allowMachLookup": ["com.apple.CoreSimulator.CoreSimulatorService"],
   "excludedCommands": ["git worktree remove -- /path/to/repo/.worktrees/*"]
 }
 ```
 
 Every key is optional except `version`. Coven merges them into that launch's
-`--settings`: `allowWrite` paths join `sandbox.filesystem.allowWrite`,
+`--settings`: `allowWrite` paths join `sandbox.filesystem.allowWrite` and
+`allowRead`, `allowRead` paths join `sandbox.filesystem.allowRead` only,
 `allowMachLookup` becomes `sandbox.network.allowMachLookup`, and
 `excludedCommands` becomes `sandbox.excludedCommands`. It never changes
 `sandbox.enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed` or
@@ -155,6 +157,27 @@ one. It refuses when the file:
   excluded command whose first word is a wildcard, a shell or an interpreter.
 
 An absent file changes nothing.
+
+### What a scoped shell can read
+
+Shell commands cannot read your home folder, except the folders granted to the
+launch, Claude's shell snapshots and common tool folders such as `~/.cargo/bin`
+and `~/.nvm` (#2311). Credentials beside those tools stay closed. If a command
+reports `Operation not permitted` for a file it needs, grant the project in Cave
+or add the exact file or folder to `allowRead`.
+
+`allowRead` accepts a file or a folder. It must exist and be its real location,
+not a link, and it cannot cover the whole home folder. These are left closed
+because they hold secrets, so opening one gives it to every scoped familiar:
+
+| Need | Path |
+|---|---|
+| npm registry sign-in | `~/.npmrc` |
+| `gh` settings, and its token if it is stored in a file | `~/.config/gh` |
+| Tokens kept in the macOS login keychain, which `gh` and git often use | `~/Library/Keychains` |
+
+A dotfile that is a link, such as a `~/.gitconfig` managed by a dotfiles
+repository, is not opened automatically.
 
 Choose excluded commands with care. A matching command runs with no
 filesystem or network limits, and matching is on the command text, so a

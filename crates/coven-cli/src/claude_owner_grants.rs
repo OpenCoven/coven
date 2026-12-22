@@ -4,8 +4,8 @@
 //! file, so the machine owner has no way to widen one familiar capability
 //! without the administrator `managed-settings.json`, which reaches every
 //! Claude session on the machine. This file is that narrower lever:
-//! `$COVEN_HOME/claude-owner-grants.json` adds sandbox write paths, macOS
-//! service lookups and excluded commands to the scoped `--settings` payload.
+//! `$COVEN_HOME/claude-owner-grants.json` adds sandbox write and read paths,
+//! macOS service lookups and excluded commands to the scoped `--settings` payload.
 //!
 //! It never relaxes `sandbox.enabled`, `failIfUnavailable` or
 //! `allowUnsandboxedCommands`. Admission fails closed: a file a familiar could
@@ -66,6 +66,9 @@ pub struct OwnerGrants {
     pub version: u32,
     #[serde(default)]
     pub allow_write: Vec<String>,
+    /// Files or folders a sandboxed command may read but not change (#2311).
+    #[serde(default)]
+    pub allow_read: Vec<String>,
     #[serde(default)]
     pub allow_mach_lookup: Vec<String>,
     #[serde(default)]
@@ -75,6 +78,7 @@ pub struct OwnerGrants {
 impl OwnerGrants {
     /// Merge into a scoped-write `--settings` payload built by
     /// `ClaudeWriteScope::native_args`. Only additive keys are touched.
+    /// `allow_read` is merged earlier, by `claude_read_scope`.
     pub fn apply(&self, settings: &mut Value) {
         let sandbox = &mut settings["sandbox"];
         if !self.allow_write.is_empty() {
@@ -170,6 +174,7 @@ fn validate(
     );
     ensure!(
         requested.allow_write.len() <= MAX_ENTRIES
+            && requested.allow_read.len() <= MAX_ENTRIES
             && requested.allow_mach_lookup.len() <= MAX_ENTRIES
             && requested.excluded_commands.len() <= MAX_ENTRIES,
         "Claude owner grants lists are limited to {MAX_ENTRIES} entries each"
@@ -193,6 +198,12 @@ fn validate(
         allow_write.insert(canonical);
     }
 
+    let allow_read = requested
+        .allow_read
+        .iter()
+        .map(|path| read_path(path))
+        .collect::<Result<BTreeSet<_>>>()?;
+
     let mut allow_mach_lookup = BTreeSet::new();
     for service in &requested.allow_mach_lookup {
         ensure!(
@@ -210,6 +221,7 @@ fn validate(
 
     Ok(OwnerGrants {
         version: 1,
+        allow_read: allow_read.into_iter().collect(),
         allow_write: allow_write.into_iter().collect(),
         allow_mach_lookup: allow_mach_lookup.into_iter().collect(),
         excluded_commands: excluded_commands.into_iter().collect(),
@@ -226,6 +238,33 @@ fn grant_path(path: &str) -> Result<String> {
     ensure!(
         canonical.is_dir() && canonical.parent().is_some(),
         "Claude owner grants paths must be directories narrower than the filesystem root"
+    );
+    let value = canonical
+        .to_str()
+        .context("a Claude owner grants path is not UTF-8")?;
+    ensure!(
+        crate::claude_write_scope::native_rule_path_is_supported(value, cfg!(windows)),
+        "a Claude owner grants path contains unsupported native rule syntax"
+    );
+    Ok(value.to_owned())
+}
+
+/// Unlike a write path, this may be a single file such as `~/.npmrc`, and it
+/// must already be its real location: a familiar that can write a link on the
+/// way could otherwise re-point it at any file.
+fn read_path(path: &str) -> Result<String> {
+    ensure!(
+        !path.is_empty() && path.trim() == path && Path::new(path).is_absolute(),
+        "Claude owner grants paths must be nonempty absolute paths"
+    );
+    let canonical = fs::canonicalize(path).context("a Claude owner grants path is unavailable")?;
+    ensure!(
+        canonical.parent().is_some(),
+        "Claude owner grants paths must be narrower than the filesystem root"
+    );
+    ensure!(
+        canonical == Path::new(path),
+        "Claude owner grants allowRead paths must name the real location, not a link"
     );
     let value = canonical
         .to_str()
@@ -449,6 +488,39 @@ mod tests {
         for (value, needle) in cases {
             let message = refused(&f, value.clone());
             assert!(message.contains(needle), "{value}: {message}");
+        }
+    }
+
+    /// A path that goes through a link could be re-pointed by a familiar that
+    /// can write the link, so read grants must name the real location.
+    #[cfg(unix)]
+    #[test]
+    fn read_grants_name_real_files_or_folders() {
+        let f = fixture();
+        let (write, protected) = roots(&f);
+        let file = f.root.join("derived/npmrc");
+        fs::write(&file, "").unwrap();
+        write_grants(
+            &f.home,
+            json!({"version":1,"allowRead":[file, f.root.join("derived"), file]}),
+        );
+        let grants = load(&f.home, &write, &protected).unwrap().unwrap();
+        assert_eq!(
+            grants.allow_read,
+            [f.root.join("derived"), file].map(|p| p.to_str().unwrap().to_owned())
+        );
+
+        let link = f.root.join("work/link");
+        std::os::unix::fs::symlink(f.root.join("derived"), &link).unwrap();
+        for (path, needle) in [
+            (link.clone(), "real location"),
+            (link.join("npmrc"), "real location"),
+            (f.root.join("missing"), "unavailable"),
+            (PathBuf::from("relative/path"), "absolute"),
+            (PathBuf::from("/"), "narrower"),
+        ] {
+            let message = refused(&f, json!({"version":1,"allowRead":[path]}));
+            assert!(message.contains(needle), "{}: {message}", path.display());
         }
     }
 

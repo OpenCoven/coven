@@ -1,5 +1,6 @@
 //! Exercise the native scoped-write launch with the scoped-read tests' scripted model.
 use super::{model_server, Reply};
+use crate::claude_read_scope::TEST_CONFIG_DIR;
 use crate::claude_write_scope::{verify_native_profile, ClaudeWriteScope};
 use crate::harness::{
     command_parts_for_harness_with_conversation, HarnessLaunchMode, HarnessLaunchOptions,
@@ -8,7 +9,7 @@ use crate::harness::{
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,60 @@ fn run_stream(mut command: Command, root: &Path) {
     );
 }
 
+/// The argv Coven builds, and the installed Claude that will run it.
+fn installed_launch(scope: ClaudeWriteScope, home: &Path) -> (PathBuf, Vec<String>) {
+    let policy = LaunchPolicy::ClaudeScopedWrite(scope);
+    let options = HarnessLaunchOptions {
+        launch_policy: Some(&policy),
+        ..Default::default()
+    };
+    crate::claude_write_scope::validate_native_environment().unwrap();
+    // The launch denies the real home folder, which holds this fixture, so it
+    // must be told where this Claude keeps its shell snapshots.
+    TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = Some(home.join(".claude")));
+    let parts = command_parts_for_harness_with_conversation(
+        "claude",
+        "",
+        HarnessLaunchMode::Stream,
+        None,
+        None,
+        options,
+    );
+    TEST_CONFIG_DIR.with(|dir| *dir.borrow_mut() = None);
+    let (program, args) = parts.unwrap();
+    assert!(args
+        .windows(2)
+        .any(|pair| pair == ["--permission-mode", "acceptEdits"]));
+    let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join(&program))
+        .find(|path| path.is_file())
+        .expect("installed Claude on PATH");
+    let binary = executable.canonicalize().expect("resolve installed Claude");
+    verify_native_profile(binary.to_str().unwrap()).expect("supported installed Claude");
+    (binary, args)
+}
+
+fn scripted_command(
+    binary: &Path,
+    args: Vec<String>,
+    home: &Path,
+    cwd: &Path,
+    port: u16,
+) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-capture-only")
+        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .current_dir(cwd)
+        .args(args);
+    command
+}
+
 #[test]
 #[ignore = "requires installed Claude Code on macOS and the native sandbox"]
 fn installed_claude_scoped_write() {
@@ -86,30 +141,7 @@ fn installed_claude_scoped_write() {
         &cwd,
     )
     .unwrap();
-    let policy = LaunchPolicy::ClaudeScopedWrite(scope);
-    let options = HarnessLaunchOptions {
-        launch_policy: Some(&policy),
-        ..Default::default()
-    };
-    crate::claude_write_scope::validate_native_environment().unwrap();
-    let (program, args) = command_parts_for_harness_with_conversation(
-        "claude",
-        "",
-        HarnessLaunchMode::Stream,
-        None,
-        None,
-        options,
-    )
-    .unwrap();
-    assert!(args
-        .windows(2)
-        .any(|pair| pair == ["--permission-mode", "acceptEdits"]));
-    let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join(&program))
-        .find(|path| path.is_file())
-        .expect("installed Claude on PATH");
-    let binary = executable.canonicalize().expect("resolve installed Claude");
-    verify_native_profile(binary.to_str().unwrap()).expect("supported installed Claude");
+    let (binary, args) = installed_launch(scope, &home);
     let mut script = Vec::new();
     let mut expected = Vec::new();
     let mut step = |name, input, refusal: Option<&'static str>| {
@@ -146,17 +178,7 @@ fn installed_claude_scoped_write() {
     }
     script.push(Reply::Text("fixture complete"));
     let (port, requests) = model_server(script);
-    let mut command = Command::new(binary);
-    command
-        .env_clear()
-        .env("HOME", &home)
-        .env("PATH", "/usr/bin:/bin")
-        .env("ANTHROPIC_API_KEY", "sk-ant-test-capture-only")
-        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("DISABLE_AUTOUPDATER", "1")
-        .current_dir(&cwd)
-        .args(args);
+    let command = scripted_command(&binary, args, &home, &cwd, port);
     run_stream(command, &root);
     check_results(&requests.lock().unwrap(), &expected);
     for dir in [&cwd, &child] {
@@ -171,6 +193,108 @@ fn installed_claude_scoped_write() {
             );
         }
     }
+}
+
+/// #2311: a grant bounds what a shell can read, however it names the file.
+#[test]
+#[ignore = "requires installed Claude Code on macOS and the native sandbox"]
+fn installed_claude_scoped_read() {
+    // Under the real home folder, so the launch's own home denial applies.
+    let temp = tempfile::Builder::new()
+        .prefix(".scoped-read-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let real_home = dirs_next::home_dir().unwrap().canonicalize().unwrap();
+    assert!(
+        root.starts_with(&real_home),
+        "run this from a checkout inside your home folder"
+    );
+    assert!(
+        !root.to_string_lossy().contains('\''),
+        "fixture path must be shell-quotable"
+    );
+    let cwd = root.join("repo");
+    let leaf = root.join("leaf");
+    let sibling = root.join("repo.worktrees/task");
+    let home = root.join("home");
+    for dir in [&cwd, &leaf, &sibling, &home] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    const SECRET: &str = "ungranted-fixture-secret";
+    fs::write(leaf.join("existing.txt"), "original").unwrap();
+    fs::write(cwd.join("existing.txt"), "original").unwrap();
+    fs::write(sibling.join("private.txt"), SECRET).unwrap();
+    fs::write(sibling.join("run.sh"), format!("echo {SECRET}\n")).unwrap();
+    std::os::unix::fs::symlink(&sibling, cwd.join("link")).unwrap();
+    let private = sibling.join("private.txt").display().to_string();
+    fs::write(cwd.join("script.sh"), format!("cat '{private}'\n")).unwrap();
+    let scope = ClaudeWriteScope::from_value(
+        json!({
+            "version":2, "primaryRoot":cwd, "writableRoots":[cwd],
+            "readOnlyRoots":[leaf], "protectedRoots":[]
+        }),
+        &cwd,
+    )
+    .unwrap();
+    let (binary, args) = installed_launch(scope, &home);
+
+    let mut script = Vec::new();
+    let mut expected = Vec::new();
+    let mut step = |name, input, refusal: Option<&'static str>| {
+        script.push(Reply::ToolUse { name, input });
+        expected.push((name, refusal));
+    };
+    // Granted reads first: a shell that cannot run at all must not pass.
+    // `grep` is Claude's own function, so this also runs its binary.
+    step(
+        "Bash",
+        json!({"command":format!(
+            "cat existing.txt '{0}/existing.txt' > copied.txt && grep -c original '{0}/existing.txt' > counted.txt",
+            leaf.display()
+        )}),
+        None,
+    );
+    step("Read", json!({"file_path":leaf.join("existing.txt")}), None);
+    for command in [
+        format!("cat '{private}'"),
+        "cat ../repo.worktrees/task/private.txt".into(),
+        "cat link/private.txt".into(),
+        "sh script.sh".into(),
+        format!("sh -c \"sh -c \\\"cat '{private}'\\\"\""),
+        format!("sh '{}/run.sh'", sibling.display()),
+        format!("ls '{}'", sibling.display()),
+    ] {
+        step(
+            "Bash",
+            json!({"command":command}),
+            Some("operation not permitted"),
+        );
+    }
+    // File tools are bounded separately, by having no rule that allows them.
+    step(
+        "Read",
+        json!({"file_path":private}),
+        Some("requested permissions to read"),
+    );
+    script.push(Reply::Text("fixture complete"));
+    let (port, requests) = model_server(script);
+    let command = scripted_command(&binary, args, &home, &cwd, port);
+    run_stream(command, &root);
+    let requests = requests.lock().unwrap();
+    assert!(
+        !requests.iter().any(|(_, body)| body.contains(SECRET)),
+        "ungranted content reached the model"
+    );
+    check_results(&requests, &expected);
+    assert_eq!(
+        fs::read_to_string(cwd.join("copied.txt")).unwrap(),
+        "originaloriginal"
+    );
+    assert_eq!(
+        fs::read_to_string(cwd.join("counted.txt")).unwrap().trim(),
+        "1"
+    );
 }
 
 fn check_results(captured: &[(String, String)], expected: &[(&str, Option<&str>)]) {

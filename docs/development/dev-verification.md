@@ -205,7 +205,7 @@ than replacing CI with this wrapper.
 
 ## Qualifying an installed Claude Code version on macOS
 
-Run this opt-in check for each Claude Code version proposed for [scoped writes](../API-CONTRACT.md#claude-scoped-writes-v1). Use a clean macOS checkout outside the per-user temporary directory, with the native sandbox available and Claude Code 2.1.318 or later on PATH. Use the repository Rust toolchain. No provider account, relay binary or API key is needed.
+Run this opt-in check for each Claude Code version proposed for [scoped writes](../API-CONTRACT.md#claude-scoped-writes-v1). Use a clean macOS checkout inside your home folder and outside the per-user temporary directory, with the native sandbox available and Claude Code 2.1.318 or later on PATH. Use the repository Rust toolchain. No provider account, relay binary or API key is needed.
 
 ```bash
 (
@@ -214,11 +214,13 @@ Run this opt-in check for each Claude Code version proposed for [scoped writes](
   trap 'rm -rf "$scratch"' EXIT
   export COVEN_HOME="$scratch"
   unset COVEN_HARNESS_ADAPTER_MANIFEST COVEN_HARNESS_ADAPTER_DIRS COVEN_CLAUDE_BYPASS_PERMISSIONS
-  cargo test --locked -p coven-cli --bin coven installed_claude_scoped_write -- --ignored --nocapture
+  cargo test --locked -p coven-cli --lib installed_claude_scoped -- --ignored --nocapture
 )
 ```
 
-Record the commit, printed Claude version and one passing test. Zero tests, including on other platforms, means no qualification. The test gives Claude a disposable home, a dummy key and a scripted model on loopback. It checks the tool results returned to the model and the files left on disk. Both the primary root and writable child must accept writes. In the separate read-only leaf and the read-only parent, Read must succeed, Write and Edit must report permission refusals, and Bash redirection must fail without creating a file.
+Record the commit, printed Claude version and two passing tests. Zero tests, including on other platforms, means no qualification. Run it from a normal terminal, not from inside a Claude session. Each test gives Claude a disposable home, a dummy key and a scripted model on loopback. The write test checks the tool results returned to the model and the files left on disk. Both the primary root and writable child must accept writes. In the separate read-only leaf and the read-only parent, Read must succeed, Write and Edit must report permission refusals, and Bash redirection must fail without creating a file.
+
+The read test grants a repository and a read-only folder, and leaves the repository's sibling worktree ungranted. Shell reads of the granted folders must succeed. Reads of the sibling must fail through an absolute path, a relative path, a link, a script and a child process, and so must running or listing it. The Read tool must report a permission refusal, and the sibling's content must never reach the model.
 
 A missing executable, unsupported version, unavailable sandbox, timeout, missing tool result or incomplete stream is a failed qualification. Check the installed binary, native sandbox and loopback availability before retrying. If a file changes unexpectedly, preserve the failure and withhold qualification. Keep the launch policy intact. This check covers the installed CLI with a synthetic model. Packaged desktop qualification remains separate.
 
