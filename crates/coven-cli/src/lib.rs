@@ -148,17 +148,50 @@ pub(crate) use paths::coven_home_dir;
 /// public CLI crate API.
 #[doc(hidden)]
 pub mod internal {
+    pub use crate::api::ApiResponse;
     pub use crate::automations::capability_negotiation;
     pub use crate::automations::command_adoption;
     pub use crate::automations::contract;
     pub use crate::automations::definition;
     pub use crate::automations::leadership::{SchedulerFence, SchedulerLeadership};
     pub use crate::automations::occurrences;
+    pub use crate::automations::schedule;
     pub use crate::automations::store as automations_store;
+    pub use crate::automations::transition_events;
+    pub mod rich_definition {
+        pub fn current_view(
+            conn: &rusqlite::Connection,
+            automation_id: &str,
+        ) -> anyhow::Result<Option<serde_json::Value>> {
+            crate::automations::rich_definition::current_view(conn, automation_id)
+        }
+    }
+    pub mod control_plane {
+        pub use crate::control_plane::{capabilities, ControlActionResponse};
+
+        pub fn route_action_no_effects(
+            payload: serde_json::Value,
+            conn: &rusqlite::Connection,
+        ) -> (u16, ControlActionResponse) {
+            crate::control_plane::route_action_with_authority(
+                payload,
+                conn,
+                &super::NoEffectsRuntime,
+                crate::automations::command_adoption::CommandAuthority::OwnerLocal,
+            )
+        }
+    }
+    pub use crate::daemon::DaemonStatus;
     pub use crate::engine::{
         resolve_from as engine_resolve_from, ENGINE_BIN_NAME, ENGINE_HARNESS_ID,
     };
-    pub use crate::store::open_store;
+    pub use crate::request_authority::RequestAuthority;
+    pub use crate::store::{open_initialized_store, open_store};
+    pub use crate::timestamp::parse_rfc3339;
+
+    pub fn initialize_store(path: &std::path::Path) -> anyhow::Result<()> {
+        crate::store::open_store_with_initialization_observer(path, |_| {}).map(drop)
+    }
 
     pub fn claude_r0_read_args() -> &'static [&'static str] {
         crate::automations::runtime_envelope::CLAUDE_R0_READ.args
@@ -174,6 +207,41 @@ pub mod internal {
 
     pub fn scheduler_leadership_fence(leadership: &SchedulerLeadership) -> SchedulerFence {
         leadership.fence()
+    }
+
+    struct NoEffectsRuntime;
+
+    impl crate::api::SessionRuntime for NoEffectsRuntime {
+        fn launch_session(&self, _: &crate::api::SessionLaunch) -> anyhow::Result<()> {
+            panic!("request must not launch a runtime")
+        }
+
+        fn send_input(&self, _: &str, _: &serde_json::Value) -> anyhow::Result<()> {
+            panic!("request must not send runtime input")
+        }
+
+        fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+            panic!("request must not cancel a runtime")
+        }
+    }
+
+    pub fn handle_request_no_effects_with_authority(
+        method: &str,
+        path: &str,
+        coven_home: &std::path::Path,
+        daemon: Option<DaemonStatus>,
+        body: Option<&str>,
+        authority: RequestAuthority,
+    ) -> anyhow::Result<ApiResponse> {
+        crate::api::handle_request_with_runtime_and_authority(
+            method,
+            path,
+            coven_home,
+            daemon,
+            body,
+            &NoEffectsRuntime,
+            authority,
+        )
     }
 }
 

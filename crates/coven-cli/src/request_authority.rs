@@ -5,7 +5,7 @@
 //! risk, but they do not prove ownership of the daemon process.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequestAuthority {
+pub enum RequestAuthority {
     OwnerLocalIpc,
     Tcp,
 }

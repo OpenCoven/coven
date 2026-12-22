@@ -6,10 +6,9 @@ use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use crate::api::{
-    handle_request_with_runtime_and_authority, ApiResponse, SessionLaunch, SessionRuntime,
+use coven_cli::internal::{
+    handle_request_no_effects_with_authority, ApiResponse, RequestAuthority,
 };
-use crate::request_authority::RequestAuthority;
 
 // Keep these lists independent of the production gate. New advertised actions
 // are denied unless their read-only behavior has been deliberately reviewed.
@@ -37,35 +36,18 @@ const OWNER_LOCAL_READ_ACTIONS: &[&str] = &[
     "coven.automations.occurrence.get.v1",
 ];
 
-struct NoEffectsRuntime;
-
-impl SessionRuntime for NoEffectsRuntime {
-    fn launch_session(&self, _: &SessionLaunch) -> Result<()> {
-        panic!("request must not launch a runtime")
-    }
-
-    fn send_input(&self, _: &str, _: &Value) -> Result<()> {
-        panic!("request must not send runtime input")
-    }
-
-    fn kill_session(&self, _: &str) -> Result<()> {
-        panic!("request must not cancel a runtime")
-    }
-}
-
 fn request(
     home: &Path,
     route: &str,
     body: &Value,
     authority: RequestAuthority,
 ) -> Result<ApiResponse> {
-    handle_request_with_runtime_and_authority(
+    handle_request_no_effects_with_authority(
         "POST",
         route,
         home,
         None,
         Some(&body.to_string()),
-        &NoEffectsRuntime,
         authority,
     )
 }
@@ -136,7 +118,7 @@ fn database_snapshot(conn: &Connection) -> Result<Vec<(String, Vec<String>)>> {
 
 #[test]
 fn mutations_are_refused_before_store_open_or_runtime_effects() -> Result<()> {
-    let catalog = crate::control_plane::capabilities();
+    let catalog = coven_cli::internal::control_plane::capabilities();
     let mut actions = catalog
         .capabilities
         .iter()
@@ -202,7 +184,7 @@ fn untrusted_transport_cannot_replay_or_mutate_an_owners_committed_definition() 
         RequestAuthority::OwnerLocalIpc,
     )?;
     assert_eq!(owner.status, 200, "{}", owner.body);
-    let conn = crate::store::open_store(&temp.path().join("coven.sqlite3"))?;
+    let conn = coven_cli::internal::open_store(&temp.path().join("coven.sqlite3"))?;
     let before = database_snapshot(&conn)?;
     for action in [
         "coven.automations.definition.create.v1",
@@ -282,7 +264,7 @@ fn event_reads_require_owner_ipc_because_they_issue_checkpoints() -> Result<()> 
         RequestAuthority::OwnerLocalIpc,
     )?;
     assert_eq!(owner.status, 200, "{}", owner.body);
-    let conn = crate::store::open_store(&temp.path().join("coven.sqlite3"))?;
+    let conn = coven_cli::internal::open_store(&temp.path().join("coven.sqlite3"))?;
     let checkpoints = |conn: &Connection| -> Result<i64> {
         Ok(conn.query_row(
             "SELECT COUNT(*) FROM automation_event_checkpoints",
@@ -419,7 +401,7 @@ fn doctor_requires_owner_ipc_and_leaves_the_store_unchanged() -> Result<()> {
         RequestAuthority::OwnerLocalIpc,
     )?;
     assert_eq!(created.status, 200);
-    let conn = crate::store::open_store(&owner.path().join("coven.sqlite3"))?;
+    let conn = coven_cli::internal::open_store(&owner.path().join("coven.sqlite3"))?;
     let before = database_snapshot(&conn)?;
     let response = request(
         owner.path(),
@@ -449,7 +431,7 @@ fn doctor_uses_an_owned_read_connection_without_touching_caller_handlers() -> Re
         Arc,
     };
     let root = tempfile::tempdir()?;
-    let mut conn = crate::store::open_store(&root.path().join("coven.sqlite3"))?;
+    let mut conn = coven_cli::internal::open_store(&root.path().join("coven.sqlite3"))?;
     conn.busy_timeout(std::time::Duration::from_millis(1234))?;
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
@@ -460,10 +442,9 @@ fn doctor_uses_an_owned_read_connection_without_touching_caller_handlers() -> Re
             false
         }),
     )?;
-    let (status, response) = crate::control_plane::route_action(
+    let (status, response) = coven_cli::internal::control_plane::route_action_no_effects(
         json!({"action":"coven.automations.doctor.v1"}),
         &conn,
-        &NoEffectsRuntime,
     );
     assert_eq!(status, 200);
     assert!(response.ok);
@@ -487,12 +468,11 @@ fn doctor_preserves_existing_store_permissions() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir()?;
     let path = root.path().join("coven.sqlite3");
-    let conn = crate::store::open_store(&path)?;
+    let conn = coven_cli::internal::open_store(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))?;
-    let (status, response) = crate::control_plane::route_action(
+    let (status, response) = coven_cli::internal::control_plane::route_action_no_effects(
         json!({"action":"coven.automations.doctor.v1"}),
         &conn,
-        &NoEffectsRuntime,
     );
     assert_eq!(status, 200);
     assert!(response.ok);
@@ -507,7 +487,7 @@ fn doctor_preserves_existing_store_permissions() -> Result<()> {
 #[test]
 fn doctor_reports_a_fixed_budget_failure_without_partial_results() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let conn = crate::store::open_store(&root.path().join("coven.sqlite3"))?;
+    let conn = coven_cli::internal::open_store(&root.path().join("coven.sqlite3"))?;
     conn.execute_batch(
         "PRAGMA foreign_keys=OFF; DROP TABLE main.automation_occurrences;
         CREATE TABLE main.automation_occurrences(state,PRIVATE_payload);
@@ -515,10 +495,9 @@ fn doctor_reports_a_fixed_budget_failure_without_partial_results() -> Result<()>
         INSERT INTO main.automation_occurrences SELECT 'planned','PRIVATE_VALUE' FROM n;",
     )?;
     let before = conn.total_changes();
-    let (status, response) = crate::control_plane::route_action(
+    let (status, response) = coven_cli::internal::control_plane::route_action_no_effects(
         json!({"action":"coven.automations.doctor.v1"}),
         &conn,
-        &NoEffectsRuntime,
     );
     assert_eq!(status, 400);
     assert_eq!(
@@ -542,12 +521,11 @@ fn doctor_reports_a_fixed_budget_failure_without_partial_results() -> Result<()>
 #[test]
 fn doctor_refuses_a_locked_store_without_changing_caller_transaction() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let conn = crate::store::open_store(&root.path().join("coven.sqlite3"))?;
+    let conn = coven_cli::internal::open_store(&root.path().join("coven.sqlite3"))?;
     conn.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")?;
-    let (status, response) = crate::control_plane::route_action(
+    let (status, response) = coven_cli::internal::control_plane::route_action_no_effects(
         json!({"action":"coven.automations.doctor.v1"}),
         &conn,
-        &NoEffectsRuntime,
     );
     assert_eq!(status, 400);
     assert_eq!(
