@@ -271,15 +271,24 @@ fn dir_id(_path: &Path) -> Option<DirId> {
     None
 }
 
-/// Where the directory `id` is now, asked of the filesystem by identity.
-/// Nothing is listed, so the cost does not depend on any directory's size.
+/// Where the directory `id`, reserved at `recorded`, is now, asked of the
+/// filesystem by identity. Nothing is listed, so the cost does not depend on
+/// any directory's size.
 ///
 /// `None` means it was not found: it no longer exists, its volume cannot look
 /// up a directory by identity (exFAT, for one), or a directory above it denies
-/// this user the search. The result may be stale or, where a volume reuses
-/// identities, another directory, so the caller compares it with `id` again.
+/// this user the search. The result may be stale, so the caller compares it
+/// with `id` again. That shows the directory has this identity now, not that
+/// it is the one reserved: an identity that was given to another directory
+/// since passes too.
+///
+/// macOS identifies a volume by its device number, and gives the number of a
+/// detached volume to the next one attached. The number is trusted only while
+/// what is left of `recorded` is on a volume that has it. The cost is a miss
+/// when a volume is mounted at another path under the same number, which is
+/// preferred to refusing launches on an unrelated volume.
 #[cfg(target_os = "macos")]
-fn locate_dir(id: DirId, _volume_paths: [&Path; 2]) -> Option<PathBuf> {
+fn locate_dir(id: DirId, recorded: &Path, _requested: &Path) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
     extern "C" {
@@ -292,6 +301,9 @@ fn locate_dir(id: DirId, _volume_paths: [&Path; 2]) -> Option<PathBuf> {
         ) -> libc::ssize_t;
     }
 
+    if recorded.ancestors().find_map(dir_id)?.volume != id.volume {
+        return None;
+    }
     // The system finds the volume by the first word, its device number.
     let volume = [i32::try_from(id.volume).ok()?, 0];
     let object = u64::try_from(id.file).ok()?;
@@ -305,9 +317,11 @@ fn locate_dir(id: DirId, _volume_paths: [&Path; 2]) -> Option<PathBuf> {
 }
 
 /// As above. Windows opens by identity relative to a handle on the same
-/// volume, which `volume_paths` or a directory above one of them supplies.
+/// volume, which either path or a directory above it supplies. The volume is
+/// identified by its serial number, which stays with it, so the requested path
+/// serves as well as the recorded one, whose drive letter may have changed.
 #[cfg(windows)]
-fn locate_dir(id: DirId, volume_paths: [&Path; 2]) -> Option<PathBuf> {
+fn locate_dir(id: DirId, recorded: &Path, requested: &Path) -> Option<PathBuf> {
     use std::os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle},
@@ -321,7 +335,7 @@ fn locate_dir(id: DirId, volume_paths: [&Path; 2]) -> Option<PathBuf> {
         },
     };
 
-    let on_volume = volume_paths
+    let on_volume = [recorded, requested]
         .into_iter()
         .flat_map(Path::ancestors)
         .filter_map(open_dir)
@@ -396,7 +410,7 @@ fn locate_dir(id: DirId, volume_paths: [&Path; 2]) -> Option<PathBuf> {
 /// held directory that left its recorded path is recognized from itself and
 /// from inside it, but not from above.
 #[cfg(not(any(target_os = "macos", windows)))]
-fn locate_dir(_id: DirId, _volume_paths: [&Path; 2]) -> Option<PathBuf> {
+fn locate_dir(_id: DirId, _recorded: &Path, _requested: &Path) -> Option<PathBuf> {
     None
 }
 
@@ -468,7 +482,7 @@ impl RootKey {
         if dir_id(held_root) == Some(held) {
             return false;
         }
-        locate_dir(held, [held_root, &self.canonical]).is_some_and(|path| {
+        locate_dir(held, held_root, &self.canonical).is_some_and(|path| {
             let chain = identity_chain(&path);
             chain.first() == Some(&held) && chain.contains(&id)
         })
@@ -2336,6 +2350,31 @@ description = "Builds."
             .try_for_each(|root| fixture.assert_held_on_every_path(root, &holder, "req-1"));
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
         held
+    }
+
+    /// macOS gives the device number of a volume that was detached to the
+    /// next one attached, so a held identity can name an unrelated directory
+    /// there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_identity_is_not_looked_up_once_its_volume_is_gone() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let unrelated = dir_id(&fixture.root("other/proj")?).expect("identity");
+        let other = RootKey::new(crate::project::canonical_project_root(
+            &fixture.root("other")?,
+        )?);
+        let held = unrelated.encode();
+
+        // The recorded path is on another volume now. `/dev` always is one.
+        let elsewhere = dir_id(Path::new("/dev")).expect("identity");
+        assert_ne!(elsewhere.volume, unrelated.volume);
+        assert!(!other.conflicts_with_hold(Path::new("/dev/detached/here/repo"), Some(&held)));
+
+        // While the recorded path is still on that volume, the identity does
+        // name the held directory.
+        let recorded = fixture.root("here")?.join("repo");
+        assert!(other.conflicts_with_hold(&recorded, Some(&held)));
+        Ok(())
     }
 
     #[test]
