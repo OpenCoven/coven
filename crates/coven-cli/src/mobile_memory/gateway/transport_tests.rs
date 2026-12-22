@@ -121,6 +121,16 @@ impl Fixture {
         self.request_body(method, path, id, &[])
     }
     fn request_body(&self, method: &str, path: &str, id: Uuid, body: &[u8]) -> Vec<u8> {
+        Self::signed_request(&self.device, method, path, id, body)
+    }
+    /// A signed request from a device whose fixture state is owned elsewhere.
+    pub(super) fn signed_request(
+        device: &SigningKey,
+        method: &str,
+        path: &str,
+        id: Uuid,
+        body: &[u8],
+    ) -> Vec<u8> {
         use ring::rand::SecureRandom;
         let timestamp = UtcTime::now().timestamp();
         let mut request_nonce = [0_u8; 32];
@@ -132,7 +142,7 @@ impl Fixture {
         let canonical =
             crate::mobile_memory::auth::canonical_request(method, path, timestamp, &nonce, &digest)
                 .unwrap();
-        let signature: Signature = self.device.sign(&canonical);
+        let signature: Signature = device.sign(&canonical);
         let mut request=format!("{method} {path} HTTP/1.1\r\nx-coven-protocol: 1\r\nx-coven-device: {id}\r\nx-coven-timestamp: {timestamp}\r\nx-coven-nonce: {nonce}\r\nx-coven-body-sha256: {digest}\r\nx-coven-signature: {}\r\ncontent-length: {}\r\n\r\n",URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),body.len()).into_bytes();
         request.extend_from_slice(body);
         request
