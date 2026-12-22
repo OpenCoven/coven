@@ -49,8 +49,6 @@ pub mod postcondition;
 pub(crate) mod psyche_bridge;
 pub mod receipts;
 pub mod recovery;
-#[cfg(test)]
-mod release_upgrade_tests;
 pub(crate) mod retry_cli;
 pub mod rich_definition;
 pub mod rrule;
@@ -87,8 +85,6 @@ pub mod terminal_observer;
 #[allow(dead_code)]
 pub mod threads_decisions;
 pub mod transition_events;
-#[cfg(test)]
-mod transport_authority_tests;
 // The trusted Runtime Authority adapter (coven#857, slice 6).
 pub mod trusted_authority;
 // Launching a trusted attempt under its decision's scopes (coven#857 slice 6,

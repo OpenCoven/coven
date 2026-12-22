@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::{types::Value as SqlValue, Connection};
 use serde_json::Value;
 
-use super::contract::migration::definition_digest;
-use super::contract::types::EventEnvelope;
+use coven_cli::internal::contract::migration::definition_digest;
+use coven_cli::internal::contract::types::EventEnvelope;
 
-const V0_4_3: &str = include_str!("../../tests/fixtures/automations-release-stores/v0.4.3.sql");
-const V0_4_6: &str = include_str!("../../tests/fixtures/automations-release-stores/v0.4.6.sql");
+const V0_4_3: &str = include_str!("fixtures/automations-release-stores/v0.4.3.sql");
+const V0_4_6: &str = include_str!("fixtures/automations-release-stores/v0.4.6.sql");
 const V0_4_6_ROLLBACK: &str =
-    include_str!("../../tests/fixtures/automations-release-stores/v0.4.6-rollback.sql");
+    include_str!("fixtures/automations-release-stores/v0.4.6-rollback.sql");
 
 fn restore(dump: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -34,7 +34,7 @@ fn restore(dump: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 fn upgrade(path: &Path) -> Connection {
-    crate::store::initialize_store(path).unwrap();
+    coven_cli::internal::initialize_store(path).unwrap();
     Connection::open(path).unwrap()
 }
 
@@ -339,7 +339,7 @@ fn a_v0_4_3_store_upgrades_without_activating_or_reattributing_history() {
 
     // A second start changes nothing.
     let first = snapshot(&path);
-    crate::store::initialize_store(&path).unwrap();
+    coven_cli::internal::initialize_store(&path).unwrap();
     assert_eq!(snapshot(&path), first);
 }
 
@@ -401,7 +401,7 @@ fn a_v0_4_6_store_upgrades_without_rewriting_its_history() {
     );
 
     let first = snapshot(&path);
-    crate::store::initialize_store(&path).unwrap();
+    coven_cli::internal::initialize_store(&path).unwrap();
     assert_eq!(snapshot(&path), first);
 }
 
@@ -454,7 +454,7 @@ fn an_upgraded_store_survives_a_v0_4_6_rollback_and_rolls_forward() {
         rows(&conn, "SELECT NULL")
     );
     assert_eq!(
-        super::rich_definition::current_view(&conn, "rich-briefing").unwrap(),
+        coven_cli::internal::rich_definition::current_view(&conn, "rich-briefing").unwrap(),
         None
     );
     assert_eq!(
@@ -466,6 +466,6 @@ fn an_upgraded_store_survives_a_v0_4_6_rollback_and_rolls_forward() {
     );
 
     let first = snapshot(&path);
-    crate::store::initialize_store(&path).unwrap();
+    coven_cli::internal::initialize_store(&path).unwrap();
     assert_eq!(snapshot(&path), first);
 }
