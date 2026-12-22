@@ -22,11 +22,15 @@ pub struct DaemonHttpResponse {
 pub struct DaemonClient {
     endpoint: DaemonEndpoint,
     negotiated: Option<NegotiatedDaemon>,
+    #[cfg(unix)]
+    keep_alive: Option<transport::KeepAliveStream>,
 }
 
 struct NegotiatedDaemon {
     capabilities: HealthCapabilities,
     peer_identity: PeerIdentity,
+    #[cfg(unix)]
+    keep_alive_supported: bool,
 }
 
 impl DaemonClient {
@@ -34,6 +38,15 @@ impl DaemonClient {
         Self {
             endpoint,
             negotiated: None,
+            #[cfg(unix)]
+            keep_alive: None,
+        }
+    }
+
+    fn clear_keep_alive(&mut self) {
+        #[cfg(unix)]
+        {
+            self.keep_alive = None;
         }
     }
 
@@ -43,11 +56,13 @@ impl DaemonClient {
         // earlier call, which would let dependent requests bypass
         // revalidation against a now-incompatible daemon.
         self.negotiated = None;
+        self.clear_keep_alive();
         let transport = transport::request(&self.endpoint, "GET", HEALTH_PATH, None)?;
         self.finish_health(transport)
     }
 
     fn finish_health(&mut self, transport: TransportResponse) -> Result<Health, ClientError> {
+        let advertises_keep_alive = transport.advertises_keep_alive;
         let health: Health = self.decode(transport.response)?;
         if health.api_version != PROTOCOL_VERSION {
             return Err(ClientError::ProtocolVersion {
@@ -61,9 +76,13 @@ impl DaemonClient {
         if !health.ok {
             return Err(ClientError::HealthNotReady);
         }
+        #[cfg(not(unix))]
+        let _ = advertises_keep_alive;
         self.negotiated = Some(NegotiatedDaemon {
             capabilities: health.capabilities.clone(),
             peer_identity: transport.peer_identity,
+            #[cfg(unix)]
+            keep_alive_supported: advertises_keep_alive,
         });
         Ok(health)
     }
@@ -112,24 +131,49 @@ impl DaemonClient {
                 transport::request_until(&self.endpoint, "GET", HEALTH_PATH, None, None, deadline)?;
             self.finish_health(health)?;
         }
-        let expected = self
+        let negotiated = self
             .negotiated
             .as_ref()
-            .ok_or(ClientError::HealthNotReady)?
-            .peer_identity
-            .clone();
-        let response = match transport::request_until(
+            .ok_or(ClientError::HealthNotReady)?;
+        let expected = negotiated.peer_identity.clone();
+        #[cfg(unix)]
+        let use_keep_alive = negotiated.keep_alive_supported;
+        #[cfg(unix)]
+        let result = if use_keep_alive {
+            transport::request_bound_keep_alive(
+                &self.endpoint,
+                &mut self.keep_alive,
+                method,
+                path,
+                body.as_deref(),
+                &expected,
+                Some(deadline),
+            )
+        } else {
+            transport::request_until(
+                &self.endpoint,
+                method,
+                path,
+                body.as_deref(),
+                Some(&expected),
+                deadline,
+            )
+        };
+        #[cfg(not(unix))]
+        let result = transport::request_until(
             &self.endpoint,
             method,
             path,
             body.as_deref(),
             Some(&expected),
             deadline,
-        ) {
+        );
+        let response = match result {
             Ok(response) => response.response,
             Err(error) => {
                 if matches!(error, ClientError::DaemonInstanceChanged) {
                     self.negotiated = None;
+                    self.clear_keep_alive();
                 }
                 return Err(error);
             }
@@ -313,6 +357,7 @@ impl DaemonClient {
             Err(error) => {
                 if matches!(error, ClientError::DaemonInstanceChanged) {
                     self.negotiated = None;
+                    self.clear_keep_alive();
                 }
                 Err(error)
             }
@@ -332,17 +377,35 @@ impl DaemonClient {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, ClientError> {
-        let expected_peer = self
+        let negotiated = self
             .negotiated
             .as_ref()
-            .ok_or(ClientError::HealthNotReady)?
-            .peer_identity
-            .clone();
-        match transport::request_bound(&self.endpoint, method, path, body, &expected_peer) {
+            .ok_or(ClientError::HealthNotReady)?;
+        let expected_peer = negotiated.peer_identity.clone();
+        #[cfg(unix)]
+        let use_keep_alive = negotiated.keep_alive_supported;
+        #[cfg(unix)]
+        let result = if use_keep_alive {
+            transport::request_bound_keep_alive(
+                &self.endpoint,
+                &mut self.keep_alive,
+                method,
+                path,
+                body,
+                &expected_peer,
+                None,
+            )
+        } else {
+            transport::request_bound(&self.endpoint, method, path, body, &expected_peer)
+        };
+        #[cfg(not(unix))]
+        let result = transport::request_bound(&self.endpoint, method, path, body, &expected_peer);
+        match result {
             Ok(response) => Ok(response.response),
             Err(error) => {
                 if matches!(error, ClientError::DaemonInstanceChanged) {
                     self.negotiated = None;
+                    self.clear_keep_alive();
                 }
                 Err(error)
             }

@@ -28,6 +28,7 @@ mod durability;
 mod events;
 mod handoffs;
 mod maintenance;
+pub(crate) mod pool;
 pub(crate) mod registration;
 mod schema;
 mod sessions;

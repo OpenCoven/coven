@@ -99,11 +99,12 @@ impl BorderTile {
         let mut pixels = [0u8; 32 * 32 * 3];
         for y in 0..32 {
             for x in 0..32 {
-                let dx = (23.5 - x as f32).max(0.);
-                let dy = (31.5 - y as f32).max(0.);
+                let (cx, cy) = (23.5, 31.5);
+                let dx = (cx - x as f32).max(0.);
+                let dy = (cy - y as f32).max(0.);
                 let d = match self.segment {
                     Segment::Arc => dx.hypot(dy) - 16.,
-                    Segment::Horizontal => 15.5 - y as f32,
+                    Segment::Horizontal => cy - 16.0 - y as f32,
                     Segment::Vertical => (15.5 - x as f32) / 2.,
                 };
                 let coverage = |v: f32| (100. * v.clamp(0., 1.)) as u16;
@@ -130,6 +131,7 @@ impl BorderTile {
 #[derive(Default)]
 pub(in crate::tui::chat) struct Graphics {
     protocol: Protocol,
+    captures_image_clicks: bool,
     force: bool,
     borders: Vec<(BorderTile, Vec<u8>)>,
     frames: Vec<(Rect, Color)>,
@@ -216,15 +218,28 @@ impl Graphics {
         let index = if let Some(i) = self.borders.iter().position(|(k, _)| *k == key) {
             i
         } else {
-            // Keep the atlas inside this invocation's 2048 reserved IDs.
-            if self.borders.len() >= 128 {
-                return;
-            }
             let Some(bytes) = key.png() else {
                 return;
             };
-            self.borders.push((key, bytes));
-            self.borders.len() - 1
+            // Recycle only tiles absent from both frames. Kitty replaces
+            // the image on upload, so a live placement must keep its ID.
+            if self.borders.len() < 128 {
+                self.borders.push((key, bytes));
+                self.borders.len() - 1
+            } else {
+                let Some(slot) = (0..self.borders.len()).find(|slot| {
+                    !self
+                        .front
+                        .iter()
+                        .chain(&self.next)
+                        .any(|p| p.id == COUNT + slot)
+                }) else {
+                    return;
+                };
+                self.loaded.remove(&(COUNT + slot));
+                self.borders[slot] = (key, bytes);
+                slot
+            }
         };
         self.next.push(Placement {
             id: COUNT + index,
@@ -236,6 +251,16 @@ impl Graphics {
     }
     pub(super) fn detect(&mut self) {
         self.protocol = Protocol::detect();
+        // Warp-based panes forward motion over OSC 1337 images but intercept
+        // presses. Replace only the tile under the pointer with terminal cells.
+        self.captures_image_clicks = self.inline()
+            && matches!(
+                std::env::var("TERM_PROGRAM")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "warpterminal" | "warp" | "castcodes" | "cast-codes"
+            );
         if matches!(self.protocol, Protocol::Kitty | Protocol::Iterm) {
             // Reserve an unpredictable ID range for this invocation alone.
             self.base = (uuid::Uuid::new_v4().as_u128() as u32 & 0x7fff_f800) + 1;
@@ -268,11 +293,14 @@ impl Graphics {
         }
     }
     pub(super) fn cover(&mut self, r: Rect) {
-        self.frames.retain(|(area, _)| !r.intersects(*area));
+        self.frames.retain(|(area, ..)| !r.intersects(*area));
         self.next.retain(|p| !r.intersects(p.area))
     }
-    pub(super) fn inline_images(&self) -> bool {
-        self.base != 0
+    pub(super) fn captures_image_clicks(&self) -> bool {
+        self.captures_image_clicks
+    }
+    pub(super) fn inline(&self) -> bool {
+        self.protocol == Protocol::Iterm
     }
     pub(super) fn layered(&self) -> bool {
         self.base != 0 && self.protocol == Protocol::Kitty
@@ -341,9 +369,9 @@ impl Graphics {
         )
     }
     pub(super) fn button(&mut self, r: Rect, order: usize, control: Control, state: &str) -> bool {
-        let compact = r.width == 4 && r.height == 3 && self.layered();
+        let compact = r.width == 4 && r.height == 3;
         let id = tile(order, control.role(), state, compact);
-        if self.layered() {
+        if self.layered() || compact {
             self.layer(id, r, 1)
         } else {
             self.push(id, r)

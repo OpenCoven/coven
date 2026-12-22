@@ -202,13 +202,16 @@ pub fn get_sensitive_artifact(
 ) -> Result<Option<SensitiveArtifactRecord>> {
     use rusqlite::OptionalExtension;
 
-    conn.query_row(
-        "SELECT id, session_id, event_id, kind, nonce, ciphertext, created_at, expires_at
-         FROM sensitive_artifacts
-         WHERE id = ?1 AND session_id = ?2
-         LIMIT 1",
-        params![artifact_id, session_id],
-        |row| {
+    let mut statement = conn
+        .prepare_cached(
+            "SELECT id, session_id, event_id, kind, nonce, ciphertext, created_at, expires_at
+             FROM sensitive_artifacts
+             WHERE id = ?1 AND session_id = ?2
+             LIMIT 1",
+        )
+        .context("failed to prepare sensitive artifact lookup")?;
+    statement
+        .query_row(params![artifact_id, session_id], |row| {
             Ok(SensitiveArtifactRecord {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
@@ -219,10 +222,9 @@ pub fn get_sensitive_artifact(
                 created_at: row.get(6)?,
                 expires_at: row.get(7)?,
             })
-        },
-    )
-    .optional()
-    .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
+        })
+        .optional()
+        .with_context(|| format!("failed to get sensitive artifact {artifact_id}"))
 }
 
 #[cfg(test)]

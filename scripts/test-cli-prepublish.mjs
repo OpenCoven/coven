@@ -167,6 +167,19 @@ if (withCargoGates) {
   );
 }
 
+// Local staging builds the CLI and any platform helper before the npm dry run.
+// Prebuilt packages still use the ordinary command timeout.
+export function stageDryRun(targetName, dryRunVersion, skipBuild, execute = run) {
+  const publishArgs = ['scripts/publish-npm.mjs', `--target=${targetName}`, '--dry-run'];
+  if (skipBuild) {
+    publishArgs.push('--skip-build');
+  }
+  execute('node', publishArgs, {
+    timeoutMs: skipBuild ? DEFAULT_COMMAND_TIMEOUT_MS : CARGO_GATE_TIMEOUT_MS,
+    env: { ...process.env, COVEN_NPM_VERSION: dryRunVersion }
+  });
+}
+
 let dryRunVersion;
 step(`stage dist via publish-npm.mjs --dry-run --target=${targetName}`, () => {
   // `npm publish --dry-run` refuses to publish under the "latest" tag with a
@@ -176,13 +189,7 @@ step(`stage dist via publish-npm.mjs --dry-run --target=${targetName}`, () => {
   dryRunVersion = synthesizeDryRunVersion('@opencoven/cli');
   console.log(`using dry-run version ${dryRunVersion}`);
 
-  const publishArgs = ['scripts/publish-npm.mjs', `--target=${targetName}`, '--dry-run'];
-  if (skipBuild) {
-    publishArgs.push('--skip-build');
-  }
-  run('node', publishArgs, {
-    env: { ...process.env, COVEN_NPM_VERSION: dryRunVersion }
-  });
+  stageDryRun(targetName, dryRunVersion, skipBuild);
   const platformDir = path.join(distRoot, targetName);
   const wrapperDir = path.join(distRoot, 'coven');
   if (!existsSync(platformDir)) {

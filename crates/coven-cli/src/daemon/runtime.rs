@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 pub struct LiveSessionRuntime {
     pub(super) registration: crate::store::registration::RegistrationWriter,
+    pub(super) store_pool: crate::store::pool::StorePool,
     pub(super) host_worker: Option<crate::host_sync::Workers>,
     pub(super) coven_home: Option<PathBuf>,
     pub(super) event_writer: Option<crate::event_writer::EventWriter>,
@@ -445,6 +446,7 @@ impl LiveSessionRuntime {
             registration: crate::store::registration::RegistrationWriter::with_turns(
                 event_writer.write_turns(),
             ),
+            store_pool: Default::default(),
             host_worker: Some(crate::host_sync::Workers::new(&coven_home)),
             coven_home: Some(coven_home),
             event_writer: Some(event_writer),
@@ -1020,6 +1022,10 @@ pub(super) static CLAUDE_JSON_TMP_SEQ: std::sync::atomic::AtomicU64 =
 impl SessionRuntime for LiveSessionRuntime {
     fn registration_writer(&self) -> Option<&crate::store::registration::RegistrationWriter> {
         Some(&self.registration)
+    }
+
+    fn store_pool(&self) -> Option<&crate::store::pool::StorePool> {
+        Some(&self.store_pool)
     }
 
     fn host_worker(&self) -> Option<&crate::host_sync::Workers> {

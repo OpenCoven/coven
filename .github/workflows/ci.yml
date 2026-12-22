@@ -433,7 +433,7 @@ jobs:
       - name: Install native link dependencies
         run: bash scripts/install-native-link-dependencies.sh
       - name: Exercise isolated Threads clock feature
-        run: cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_
+        run: cargo test --locked -p coven-cli --lib --features threads-test-clock threads_
       - name: Exercise real-daemon Threads journeys
         run: cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock --test threads_identity_invariants --test threads_protected_intake --test threads_terminal_recovery --no-fail-fast
 
@@ -553,7 +553,7 @@ jobs:
             ${{ runner.os }}-rust-test-
       - name: Exercise isolated Threads clock feature
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_
+        run: cargo test --locked -p coven-cli --lib --features threads-test-clock threads_
       - name: Exercise real-daemon Threads journeys
         if: ${{ !cancelled() }}
         run: cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock --test threads_identity_invariants --test threads_protected_intake --test threads_terminal_recovery --no-fail-fast
@@ -647,7 +647,7 @@ jobs:
             ${{ runner.os }}-rust-test-no-debug-v1-
       - name: Exercise isolated Threads clock feature
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_
+        run: cargo test --locked -p coven-cli --lib --features threads-test-clock threads_
       - name: Exercise real-daemon Threads journeys
         if: ${{ !cancelled() }}
         run: cargo test --locked -p coven-cli --test threads_e2e --features threads-test-clock --test threads_identity_invariants --test threads_protected_intake --test threads_terminal_recovery --no-fail-fast
@@ -801,7 +801,7 @@ jobs:
       - name: Collect deterministic TUI scheduling metric
         run: |
           set -o pipefail
-          cargo test -p coven-cli --bin coven tui::chat::events::tests::benchmark_schedule_metrics_emit_json --locked -- --ignored --nocapture | tee coven-tui-metrics.txt
+          cargo test -p coven-cli --lib tui::chat::events::tests::benchmark_schedule_metrics_emit_json --locked -- --ignored --nocapture | tee coven-tui-metrics.txt
       - name: Upload baseline artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -914,7 +914,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             npm-target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
     steps:
@@ -934,9 +934,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-npm-
+            ${{ matrix.os }}-rust-npm-
       - name: Install native link dependencies
         run: bash scripts/install-native-link-dependencies.sh
       - run: cargo build --release --package coven-cli --target ${{ matrix.rust-target }}
@@ -959,7 +959,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             npm-target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
             job-timeout: 20
@@ -990,9 +990,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-npm-
+            ${{ matrix.os }}-rust-npm-
       - name: Install native link dependencies (Linux only)
         if: runner.os == 'Linux'
         run: bash scripts/install-native-link-dependencies.sh
@@ -1035,7 +1035,7 @@ jobs:
             npm-target: macos-x64
             rust-target: x86_64-apple-darwin
             job-timeout: 45
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             npm-target: linux-x64
             rust-target: x86_64-unknown-linux-gnu
             job-timeout: 20
@@ -1058,9 +1058,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-rust-npm-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-npm-
+            ${{ matrix.os }}-rust-npm-
       - name: Install native link dependencies (Linux only)
         if: runner.os == 'Linux'
         run: bash scripts/install-native-link-dependencies.sh

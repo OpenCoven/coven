@@ -39,7 +39,7 @@ impl fmt::Display for InvalidTimestamp {
 impl std::error::Error for InvalidTimestamp {}
 
 impl UtcTime {
-    pub(crate) fn now() -> Self {
+    pub fn now() -> Self {
         Self::from_jiff(jiff::Timestamp::now())
     }
 
@@ -81,7 +81,8 @@ impl UtcTime {
         self.seconds
     }
 
-    pub(crate) fn timestamp_millis(self) -> i64 {
+    #[doc(hidden)]
+    pub fn timestamp_millis(self) -> i64 {
         self.seconds * 1000 + i64::from(self.nanos / 1_000_000)
     }
 
@@ -106,13 +107,13 @@ impl UtcTime {
         self.nanos
     }
 
-    #[cfg(test)]
-    pub(crate) fn utc_hour(self) -> u32 {
+    #[doc(hidden)]
+    pub fn utc_hour(self) -> u32 {
         (self.seconds.rem_euclid(DAY) / 3600) as u32
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_ymd_hms(
+    #[doc(hidden)]
+    pub fn from_ymd_hms(
         year: i32,
         month: u32,
         day: u32,

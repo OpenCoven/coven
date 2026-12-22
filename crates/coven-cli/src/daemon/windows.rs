@@ -222,6 +222,11 @@ pub(super) fn serve_forever_with_lifetime_job_installer(
     startup.append(coven_home, StartupCheckpoint::MobileGatewayEnd);
 
     let slots = Arc::new(slots::Slots::default());
+    let windows_workers = worker_pool::WorkerPool::new(
+        "coven-windows-api",
+        worker_pool::DEFAULT_MAX_WORKERS,
+        worker_pool::DEFAULT_IDLE_TIMEOUT,
+    );
     startup.append(coven_home, StartupCheckpoint::ApiAcceptLoopEnter);
     startup_store.close_after_readiness();
     let shutdown_connections =
@@ -257,27 +262,25 @@ pub(super) fn serve_forever_with_lifetime_job_installer(
             break;
         }
         let conn_shutdown_connections = Arc::clone(&shutdown_connections);
-        let spawn_result = std::thread::Builder::new()
-            .name("coven-windows-api".into())
-            .spawn(move || {
-                match serve_named_pipe_connection(
-                    &stream,
-                    &conn_home,
-                    Some(conn_status),
-                    conn_runtime.as_ref(),
-                ) {
-                    Ok(HttpStreamOutcome::HoldForShutdown) => {
-                        permit.charge_shutdown();
-                        retain_windows_shutdown_connection(&conn_shutdown_connections, stream);
-                    }
-                    Ok(HttpStreamOutcome::Complete) => {}
-                    Err(error) => {
-                        if !is_client_disconnect(&error) {
-                            eprintln!("coven daemon: pipe connection error: {error:#}");
-                        }
+        let spawn_result = windows_workers.execute(move || {
+            match serve_named_pipe_connection(
+                &stream,
+                &conn_home,
+                Some(conn_status),
+                conn_runtime.as_ref(),
+            ) {
+                Ok(HttpStreamOutcome::HoldForShutdown) => {
+                    permit.charge_shutdown();
+                    retain_windows_shutdown_connection(&conn_shutdown_connections, stream);
+                }
+                Ok(HttpStreamOutcome::Complete) => {}
+                Err(error) => {
+                    if !is_client_disconnect(&error) {
+                        eprintln!("coven daemon: pipe connection error: {error:#}");
                     }
                 }
-            });
+            }
+        });
         if let Err(error) = spawn_result {
             eprintln!("coven daemon: failed to spawn pipe handler: {error:#}");
         }
@@ -358,6 +361,7 @@ pub(super) fn serve_named_pipe_connection(
             host_guard: HostGuard::Disabled,
             lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: Some(&configure),
+            keep_alive: None,
         },
     );
     if streaming.get()

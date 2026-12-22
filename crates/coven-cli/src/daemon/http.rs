@@ -15,49 +15,106 @@ pub(super) fn if_none_match_names(header: &str, etag: &str) -> bool {
         .any(|candidate| candidate == "*" || candidate.trim_start_matches("W/") == bare)
 }
 
-/// Conditional GET (#1153). A successful JSON `GET` carries a content `ETag`,
-/// and a request whose `If-None-Match` already names it gets a bodiless `304`.
-/// Pollers such as Coven Cave's chat list then skip re-downloading and
-/// re-parsing an unchanged payload (the session list is ~1.4 MB on a real
-/// profile). Every other response is written exactly as before.
-pub(super) fn write_api_response_conditional<W: Write>(
-    write: &mut W,
-    response: &crate::api::ApiResponse,
-    method: &str,
-    if_none_match: Option<&str>,
-) -> Result<()> {
-    if method != "GET"
-        || response.status != 200
-        || !response.content_type.starts_with("application/json")
-    {
-        return write_api_response(write, response);
-    }
-    let etag = json_body_etag(&response.body);
-    // No Content-Length on a 304: there it would describe the selected
-    // representation (RFC 9110 §8.6), and the connection closes anyway.
-    let http = if if_none_match.is_some_and(|header| if_none_match_names(header, &etag)) {
-        format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n")
+pub(super) fn connection_headers(keep_alive: bool) -> &'static str {
+    if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=256"
     } else {
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n{}",
-            response.content_type,
-            response.body.len(),
-            response.body
-        )
-    };
+        "Connection: close"
+    }
+}
+
+pub(super) fn write_not_modified_response<W: Write>(
+    write: &mut W,
+    etag: &str,
+    keep_alive: bool,
+) -> Result<()> {
+    // No Content-Length on a 304: there it would describe the selected
+    // representation (RFC 9110 §8.6).
+    let conn = connection_headers(keep_alive);
+    let http = format!("HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{conn}\r\n\r\n");
     write
         .write_all(http.as_bytes())
         .context("failed to write API response")?;
     Ok(())
 }
 
+/// Conditional GET (#1153). A successful JSON `GET` carries a content `ETag`,
+/// and a request whose `If-None-Match` already names it gets a bodiless `304`.
+/// Pollers such as Coven Cave's chat list then skip re-downloading and
+/// re-parsing an unchanged payload (the session list is ~1.4 MB on a real
+/// profile). Every other response is written exactly as before.
+#[cfg(test)]
+pub(super) fn write_api_response_conditional<W: Write>(
+    write: &mut W,
+    response: &crate::api::ApiResponse,
+    method: &str,
+    if_none_match: Option<&str>,
+) -> Result<()> {
+    write_api_response_conditional_with_options(
+        write,
+        response,
+        method,
+        if_none_match,
+        false,
+        false,
+    )
+    .map(|_| ())
+}
+
+pub(super) fn write_api_response_conditional_with_options<W: Write>(
+    write: &mut W,
+    response: &crate::api::ApiResponse,
+    method: &str,
+    if_none_match: Option<&str>,
+    keep_alive: bool,
+    advertise_keep_alive: bool,
+) -> Result<Option<String>> {
+    if method != "GET"
+        || response.status != 200
+        || !response.content_type.starts_with("application/json")
+    {
+        write_api_response_with_keep_alive(write, response, keep_alive)?;
+        return Ok(None);
+    }
+    let etag = json_body_etag(&response.body);
+    if if_none_match.is_some_and(|header| if_none_match_names(header, &etag)) {
+        write_not_modified_response(write, &etag, keep_alive)?;
+        return Ok(Some(etag));
+    }
+    let conn = connection_headers(keep_alive);
+    let advertise = if advertise_keep_alive {
+        "X-Coven-Keep-Alive: 1\r\n"
+    } else {
+        ""
+    };
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nETag: {etag}\r\n{advertise}{conn}\r\n\r\n{}",
+        response.content_type,
+        response.body.len(),
+        response.body
+    );
+    write
+        .write_all(http.as_bytes())
+        .context("failed to write API response")?;
+    Ok(Some(etag))
+}
+
 pub(super) fn write_api_response<W: Write>(
     write: &mut W,
     response: &crate::api::ApiResponse,
 ) -> Result<()> {
+    write_api_response_with_keep_alive(write, response, false)
+}
+
+pub(super) fn write_api_response_with_keep_alive<W: Write>(
+    write: &mut W,
+    response: &crate::api::ApiResponse,
+    keep_alive: bool,
+) -> Result<()> {
     let reason = http_reason_phrase(response.status);
+    let conn = connection_headers(keep_alive);
     let http = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{conn}\r\n\r\n{}",
         response.status,
         reason,
         response.content_type,
@@ -304,12 +361,25 @@ pub fn serve_next_connection(
 /// `serve_next_connection` so the accept loop can hand each connection to its
 /// own thread (see `serve_forever`) — accept stays serial and cheap, while the
 /// blocking request handling runs off the accept thread.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(super) fn serve_accepted_connection(
     stream: UnixStream,
     coven_home: &Path,
     status: Option<DaemonStatus>,
     runtime: &dyn SessionRuntime,
+) -> Result<Option<UnixStream>> {
+    serve_accepted_connection_with_keep_alive(stream, coven_home, status, runtime, &|| {
+        !daemon_termination_requested()
+    })
+}
+
+#[cfg(unix)]
+pub(super) fn serve_accepted_connection_with_keep_alive(
+    stream: UnixStream,
+    coven_home: &Path,
+    status: Option<DaemonStatus>,
+    runtime: &dyn SessionRuntime,
+    can_keep_alive: &dyn Fn() -> bool,
 ) -> Result<Option<UnixStream>> {
     stream
         .set_nonblocking(false)
@@ -333,6 +403,9 @@ pub(super) fn serve_accepted_connection(
             .set_write_timeout(Some(crate::main_session_events::WRITE_TIMEOUT))
             .context("failed to bound SSE writes")
     };
+    let set_read_timeout = |timeout: Option<Duration>| {
+        let _ = stream.set_read_timeout(Some(timeout.unwrap_or(SOCKET_IO_TIMEOUT)));
+    };
     let outcome = handle_http_stream_with_lifecycle(
         read,
         &stream,
@@ -344,6 +417,10 @@ pub(super) fn serve_accepted_connection(
             host_guard: HostGuard::Disabled,
             lifecycle: LifecycleControl::OwnerLocal,
             configure_stream: Some(&configure_stream),
+            keep_alive: Some(KeepAliveControl {
+                can_keep_alive,
+                set_read_timeout: Some(&set_read_timeout),
+            }),
         },
     )?;
     Ok((outcome == HttpStreamOutcome::HoldForShutdown).then_some(stream))
@@ -378,12 +455,67 @@ pub(super) fn read_http_request_line<R: BufRead>(reader: &mut R) -> Result<Strin
     Ok(line)
 }
 
+pub(super) fn read_next_keep_alive_request_line<R: BufRead>(
+    reader: &mut R,
+    keep_alive: Option<KeepAliveControl<'_>>,
+) -> Result<Option<String>> {
+    let Some(control) = keep_alive else {
+        return Ok(None);
+    };
+    let idle_deadline = Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT;
+    if let Some(set_timeout) = control.set_read_timeout {
+        set_timeout(Some(KEEP_ALIVE_POLL_SLICE));
+    }
+    let mut line = String::new();
+    let result = loop {
+        if daemon_termination_requested() {
+            break Ok(None);
+        }
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                if line.is_empty() {
+                    break Ok(None);
+                }
+                break Err(anyhow::anyhow!(
+                    "truncated API request line on keep-alive connection"
+                ));
+            }
+            Ok(_) => break Ok(Some(line)),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                // Only shed a keep-alive socket under slot pressure once it has
+                // actually gone idle for a poll slice, never immediately after
+                // promising `Connection: keep-alive` to a pipelined/active peer.
+                if !line.is_empty()
+                    || Instant::now() >= idle_deadline
+                    || !(control.can_keep_alive)()
+                {
+                    break Ok(None);
+                }
+            }
+            Err(error) => break Err(error).context("failed to read API request line"),
+        }
+    };
+    if let Some(set_timeout) = control.set_read_timeout {
+        set_timeout(None);
+    }
+    result
+}
+
 pub(super) struct ParsedHeaders {
     pub(super) content_length: usize,
     pub(super) host: Option<String>,
     pub(super) origin: Option<String>,
     pub(super) if_none_match: Option<String>,
     pub(super) last_event_id: Option<String>,
+    pub(super) keep_alive_requested: bool,
+    pub(super) connection_close: bool,
 }
 
 pub(super) fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHeaders> {
@@ -393,6 +525,8 @@ pub(super) fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHead
         origin: None,
         if_none_match: None,
         last_event_id: None,
+        keep_alive_requested: false,
+        connection_close: false,
     };
     let mut header = String::new();
     loop {
@@ -412,6 +546,14 @@ pub(super) fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHead
                 headers.host = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("origin") {
                 headers.origin = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("connection") {
+                for token in value.split(',').map(str::trim) {
+                    if token.eq_ignore_ascii_case("keep-alive") {
+                        headers.keep_alive_requested = true;
+                    } else if token.eq_ignore_ascii_case("close") {
+                        headers.connection_close = true;
+                    }
+                }
             } else if name.eq_ignore_ascii_case("last-event-id") {
                 // Repeated cursors are ambiguous; retain a bounded invalid
                 // sentinel so the SSE route returns a structured 400.
@@ -431,6 +573,10 @@ pub(super) fn read_http_headers<R: BufRead>(reader: &mut R) -> Result<ParsedHead
         }
     }
     Ok(headers)
+}
+
+pub(super) fn request_line_is_http_1_1(line: &str) -> bool {
+    line.split_whitespace().nth(2) == Some("HTTP/1.1")
 }
 
 pub(super) fn read_http_body<R: Read>(

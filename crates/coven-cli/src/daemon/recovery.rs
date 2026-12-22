@@ -100,13 +100,32 @@ pub fn serve_next_tcp_connection(
     serve_accepted_tcp_connection(stream, coven_home, status, runtime, allowed_hosts)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 pub(super) fn serve_accepted_tcp_connection(
     stream: TcpStream,
     coven_home: &Path,
     status: Option<DaemonStatus>,
     runtime: &dyn SessionRuntime,
     allowed_hosts: &[String],
+) -> Result<()> {
+    serve_accepted_tcp_connection_with_keep_alive(
+        stream,
+        coven_home,
+        status,
+        runtime,
+        allowed_hosts,
+        &|| !daemon_termination_requested(),
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn serve_accepted_tcp_connection_with_keep_alive(
+    stream: TcpStream,
+    coven_home: &Path,
+    status: Option<DaemonStatus>,
+    runtime: &dyn SessionRuntime,
+    allowed_hosts: &[String],
+    can_keep_alive: &dyn Fn() -> bool,
 ) -> Result<()> {
     // Production may place the listener in nonblocking mode so its auxiliary
     // accept thread can observe daemon shutdown. Accepted sockets must retain
@@ -126,6 +145,9 @@ pub(super) fn serve_accepted_tcp_connection(
             .set_write_timeout(Some(crate::main_session_events::WRITE_TIMEOUT))
             .context("failed to bound SSE writes")
     };
+    let set_read_timeout = |timeout: Option<Duration>| {
+        let _ = stream.set_read_timeout(Some(timeout.unwrap_or(TCP_IO_TIMEOUT)));
+    };
     handle_http_stream_with_lifecycle(
         read,
         &stream,
@@ -137,6 +159,10 @@ pub(super) fn serve_accepted_tcp_connection(
             host_guard: HostGuard::Loopback { allowed_hosts },
             lifecycle: LifecycleControl::Disabled,
             configure_stream: Some(&configure_stream),
+            keep_alive: Some(KeepAliveControl {
+                can_keep_alive,
+                set_read_timeout: Some(&set_read_timeout),
+            }),
         },
     )
     .map(|_| ())

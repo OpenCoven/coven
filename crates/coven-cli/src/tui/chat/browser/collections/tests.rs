@@ -218,6 +218,10 @@ fn workspace_rail_reflows_without_moving_the_selection_or_narrowing_focus() {
     v.key(F(6));
     let collapsed = draw(&mut v, 205, 73);
     assert_eq!(collapsed[(0, 0)].symbol(), "╭");
+    assert_eq!(collapsed[(2, 1)].symbol(), "╭");
+    assert_eq!(collapsed[(6, 3)].symbol(), "╯");
+    assert_eq!(collapsed[(4, 2)].symbol(), "◫");
+    assert_eq!(collapsed[(9, 2)].symbol(), "S");
     let key = v.mouse(MouseEvent {
         column: 3,
         row: 2,

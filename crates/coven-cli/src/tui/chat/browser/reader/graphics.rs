@@ -56,7 +56,13 @@ impl Protocol {
             Self::Kitty
         } else if matches!(
             app.as_str(),
-            "iterm.app" | "iterm2" | "wezterm" | "warpterminal"
+            "iterm.app"
+                | "iterm2"
+                | "wezterm"
+                | "warpterminal"
+                | "warp"
+                | "castcodes"
+                | "cast-codes"
         ) || env("LC_TERMINAL") == "iTerm2"
             || !env("WEZTERM_PANE").is_empty()
         {
@@ -399,8 +405,29 @@ mod tests {
         };
         assert_eq!(pick(&[("TERM", "xterm-kitty")]), Protocol::Kitty);
         assert_eq!(pick(&[("TERM_PROGRAM", "ghostty")]), Protocol::Kitty);
-        for app in ["WarpTerminal", "iTerm.app", "WezTerm"] {
+        for app in [
+            "WarpTerminal",
+            "Warp",
+            "CastCodes",
+            "Cast-Codes",
+            "iTerm.app",
+            "WezTerm",
+        ] {
             assert_eq!(pick(&[("TERM_PROGRAM", app)]), Protocol::Iterm);
+        }
+        for app in ["WarpTerminal", "CastCodes"] {
+            assert_eq!(
+                pick(&[("TERM_PROGRAM", app), ("COVEN_TUI_GRAPHICS", "cells")]),
+                Protocol::Cells
+            );
+            assert_eq!(
+                pick(&[("TERM_PROGRAM", app), ("TMUX", "1")]),
+                Protocol::Cells
+            );
+            assert_eq!(
+                pick(&[("TERM_PROGRAM", app), ("TERM", "xterm-kitty")]),
+                Protocol::Kitty
+            );
         }
         assert_eq!(pick(&[("TERM", "foot")]), Protocol::Sixel);
         assert_eq!(pick(&[("TERM", "xterm-256color")]), Protocol::Cells);

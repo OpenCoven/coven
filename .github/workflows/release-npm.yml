@@ -163,7 +163,7 @@ jobs:
       - name: Collect deterministic TUI scheduling metric
         run: |
           set -o pipefail
-          cargo test -p coven-cli --bin coven tui::chat::events::tests::benchmark_schedule_metrics_emit_json --locked -- --ignored --nocapture | tee coven-tui-metrics.txt
+          cargo test -p coven-cli --lib tui::chat::events::tests::benchmark_schedule_metrics_emit_json --locked -- --ignored --nocapture | tee coven-tui-metrics.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coven-release-performance-${{ needs.verify-tag.outputs.release_tag }}

@@ -15,6 +15,8 @@ const MAX_TURN_WAIT: Duration = Duration::from_millis(128);
 pub(crate) struct RegistrationWriter {
     connection: FairMutex<Option<(PathBuf, Connection)>>,
     turns: WriteTurns,
+    #[cfg(unix)]
+    inputs: parking_lot::Mutex<Vec<InputConnection>>,
 }
 
 /// One per live runtime. Registrations, direct input leases, Stop status and
@@ -57,10 +59,96 @@ impl WriteTurns {
     }
 }
 
+/// An input owns its connection from session lookup through lease release.
+/// Only idle handles are shared. Never hold a mutex across a send or an
+/// event acknowledgement. Keep opening fresh connections on platforms
+/// where SQLite cannot detect a replaced file.
+pub(crate) struct InputConnection {
+    pub(crate) conn: Connection,
+    #[cfg(unix)]
+    path: PathBuf,
+    #[cfg(unix)]
+    schema: i64,
+}
+
+impl InputConnection {
+    pub(crate) fn open(path: &Path, writer: Option<&RegistrationWriter>) -> Result<Self> {
+        #[cfg(unix)]
+        if let Some(input) = writer.and_then(|w| w.inputs.lock().pop()) {
+            if input.path == path && input.reusable()? {
+                return Ok(input);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = writer;
+        let conn = super::open_store(path)?;
+        Ok(Self {
+            #[cfg(unix)]
+            path: path.to_owned(),
+            #[cfg(unix)]
+            schema: conn.query_row("PRAGMA main.schema_version", [], |row| row.get(0))?,
+            conn,
+        })
+    }
+
+    #[cfg(unix)]
+    fn reusable(&self) -> Result<bool> {
+        use rustix::fs::{access, Access};
+
+        validate_connection(&self.path, &self.conn, "input")?;
+        access(&self.path, Access::READ_OK | Access::WRITE_OK)
+            .context("input store is no longer writable")?;
+        // The last lease release charged time spent waiting for its turn.
+        // Restore the normal lookup budget before touching the database.
+        self.conn.busy_timeout(WRITE_BUDGET)?;
+        // Schema changes require a new connection with updated Ward checks
+        // and connection-local triggers, including after VACUUM.
+        let schema: i64 = self
+            .conn
+            .query_row("PRAGMA main.schema_version", [], |row| row.get(0))?;
+        Ok(schema == self.schema)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn recycle(self, writer: &RegistrationWriter) {
+        // Bound retained resources without limiting concurrent inputs.
+        const MAX_IDLE: usize = 4;
+        if self.conn.is_autocommit() && matches!(self.conn.is_readonly("main"), Ok(false)) {
+            let mut inputs = writer.inputs.lock();
+            if inputs.len() < MAX_IDLE {
+                inputs.push(self);
+            }
+        }
+    }
+}
+
+fn validate_connection(path: &Path, conn: &Connection, purpose: &str) -> Result<()> {
+    super::ensure_private_store_directory(path.parent().context("missing store directory")?)?;
+    ensure!(
+        super::existing_store_file_present(path)?,
+        "{purpose} store disappeared"
+    );
+    // An open handle can refer to an unlinked file on Unix.
+    #[cfg(unix)]
+    {
+        let mut moved = -1;
+        conn.file_control(
+            rusqlite::DEFAULT_NAME,
+            rusqlite::FileControl::HasMoved(&mut moved),
+        )?;
+        ensure!(moved == 0, "{purpose} store was replaced");
+    }
+    #[cfg(not(unix))]
+    let _ = conn;
+    Ok(())
+}
+
 impl RegistrationWriter {
     pub(crate) fn with_turns(turns: WriteTurns) -> Self {
         Self {
             connection: Default::default(),
+            #[cfg(unix)]
+            inputs: Default::default(),
             turns,
         }
     }
@@ -92,23 +180,7 @@ impl RegistrationWriter {
         // lend a caller another request's failed transaction or busy handler.
         let mut conn = match slot.take() {
             Some((previous, conn)) if previous == path => {
-                super::ensure_private_store_directory(
-                    path.parent().context("missing store directory")?,
-                )?;
-                ensure!(
-                    super::existing_store_file_present(path)?,
-                    "registration store disappeared"
-                );
-                // An open handle can refer to an unlinked file on Unix.
-                #[cfg(unix)]
-                {
-                    let mut moved = -1;
-                    conn.file_control(
-                        rusqlite::DEFAULT_NAME,
-                        rusqlite::FileControl::HasMoved(&mut moved),
-                    )?;
-                    ensure!(moved == 0, "registration store was replaced");
-                }
+                validate_connection(path, &conn, "registration")?;
                 conn
             }
             _ => super::open_store(path)?,
@@ -157,6 +229,89 @@ fn retry_delay(attempt: i32, remaining: Duration) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_input_handles_are_exclusive_bounded_and_clean() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("store.sqlite3");
+        let writer = RegistrationWriter::default();
+        let open = || InputConnection::open(&path, Some(&writer));
+        let first = open()?;
+        first.conn.execute_batch("CREATE TEMP TABLE marker(n);")?;
+        let other = open()?;
+        assert!(!other.conn.table_exists(Some("temp"), "marker")?);
+        first.conn.busy_timeout(Duration::ZERO)?;
+        first.recycle(&writer);
+        let again = open()?;
+        assert!(again.conn.table_exists(Some("temp"), "marker")?);
+        let timeout: u32 = again
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        assert_eq!(u128::from(timeout), WRITE_BUDGET.as_millis());
+        again
+            .conn
+            .execute_batch("BEGIN IMMEDIATE; CREATE TABLE unfinished(n)")?;
+        again.recycle(&writer);
+        assert!(writer.inputs.lock().is_empty());
+        assert!(!other.conn.table_exists(None::<&str>, "unfinished")?);
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            held.push(open()?);
+        }
+        for input in held {
+            input.recycle(&writer);
+        }
+        assert_eq!(writer.inputs.lock().len(), 4);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_handles_reopen_for_a_changed_schema_and_refuse_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("store.sqlite3");
+        let writer = RegistrationWriter::default();
+        let open = || InputConnection::open(&path, Some(&writer));
+        let first = open()?;
+        first.conn.execute_batch("CREATE TEMP TABLE marker(n);")?;
+        first.recycle(&writer);
+        super::super::open_store(&path)?.execute_batch("CREATE TABLE added(n)")?;
+        let fresh = open()?;
+        assert!(!fresh.conn.table_exists(Some("temp"), "marker")?);
+        assert!(fresh.conn.table_exists(None::<&str>, "added")?);
+        fresh.recycle(&writer);
+        let other = home.path().join("other");
+        std::fs::rename(&path, &other)?;
+        symlink(&other, &path)?;
+        assert!(open().is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_input_does_not_pin_a_snapshot_or_cross_store_paths() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("first.sqlite3");
+        let other = home.path().join("other.sqlite3");
+        let writer = RegistrationWriter::default();
+        let open = |path: &Path| InputConnection::open(path, Some(&writer));
+        let first = open(&path)?;
+        first.conn.execute_batch("CREATE TEMP TABLE marker(n);")?;
+        first.recycle(&writer);
+        super::super::vacuum_store_path(&path)?;
+        let fresh = open(&path)?;
+        assert!(!fresh.conn.table_exists(Some("temp"), "marker")?);
+        fresh
+            .conn
+            .execute_batch("CREATE TEMP TABLE second_marker(n);")?;
+        fresh.recycle(&writer);
+        let separate = open(&other)?;
+        assert!(!separate.conn.table_exists(Some("temp"), "second_marker")?);
+        assert!(other.is_file());
+        Ok(())
+    }
 
     #[test]
     fn registration_only_owns_the_shared_turn_during_the_write() -> Result<()> {

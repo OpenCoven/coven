@@ -46,6 +46,7 @@ pub(crate) struct LaunchRequest {
     pub(crate) project_root: String,
     pub(crate) cwd: String,
     pub(crate) harness: String,
+    pub(crate) model: Option<String>,
     pub(crate) launch_mode: harness::HarnessLaunchMode,
     pub(crate) prompt: String,
     pub(crate) title: String,
@@ -71,6 +72,7 @@ impl LaunchRequest {
             project_root: cwd.clone(),
             cwd,
             harness: harness.to_string(),
+            model: None,
             launch_mode: harness::HarnessLaunchMode::NonInteractive,
             prompt: prompt.to_string(),
             title: session_title(prompt),
@@ -519,6 +521,9 @@ impl ChatClient for DaemonChatClient {
             "prompt": request.prompt,
             "title": request.title,
         });
+        if let Some(model) = request.model.as_deref() {
+            body["model"] = serde_json::json!(model);
+        }
         if request.harness == "agy" {
             anyhow::ensure!(
                 request.launch_mode == harness::HarnessLaunchMode::Stream

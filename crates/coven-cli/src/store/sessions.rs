@@ -329,7 +329,7 @@ pub fn mark_stale_created_sessions_failed(
 
 pub fn get_session(conn: &Connection, session_id: &str) -> Result<Option<SessionRecord>> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions
@@ -351,7 +351,7 @@ pub fn get_latest_session_by_conversation_id(
     conversation_id: &str,
 ) -> Result<Option<SessionRecord>> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions
@@ -376,7 +376,7 @@ pub fn list_sessions(conn: &Connection) -> Result<Vec<SessionRecord>> {
 /// corrupt record still fails the overview.
 pub(crate) fn open_session_summary(conn: &Connection) -> Result<(u32, HashSet<String>)> {
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions WHERE archived_at IS NULL"
         ))
         .context("failed to prepare session list query")?;
@@ -456,7 +456,7 @@ pub fn list_session_page(conn: &Connection, query: SessionListQuery<'_>) -> Resu
     let cursor = query.cursor.map(decode_session_cursor).transpose()?;
     let sql = session_page_sql(query.include_archived, cursor.is_some());
     let mut statement = conn
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .context("failed to prepare paginated session list query")?;
     let limit = i64::try_from(query.limit + 1).expect("bounded session page limit fits i64");
     let mut sessions = match cursor {
@@ -517,7 +517,7 @@ pub(super) fn list_sessions_with_archive_filter(
         "WHERE archived_at IS NULL"
     };
     let mut statement = conn
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT
                 {SESSION_COLUMNS}
             FROM sessions

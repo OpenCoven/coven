@@ -357,7 +357,7 @@ test('release platform matrix omits Intel macOS for the pre-Intel package set', 
   assert.deepEqual(platformMatrix('pre-intel'), {
     include: [
       { 'npm-target': 'macos', 'rust-target': 'aarch64-apple-darwin', runner: 'macos-26', binary: 'coven' },
-      { 'npm-target': 'linux-x64', 'rust-target': 'x86_64-unknown-linux-gnu', runner: 'ubuntu-latest', binary: 'coven' },
+      { 'npm-target': 'linux-x64', 'rust-target': 'x86_64-unknown-linux-gnu', runner: 'ubuntu-24.04', binary: 'coven' },
       { 'npm-target': 'windows', 'rust-target': 'x86_64-pc-windows-msvc', runner: 'windows-latest', binary: 'coven.exe' }
     ]
   });
@@ -365,6 +365,11 @@ test('release platform matrix omits Intel macOS for the pre-Intel package set', 
     platformMatrix('post-intel').include.some((entry) => entry['npm-target'] === 'macos-x64'),
     true
   );
+});
+
+test('the current Linux release builds on the glibc 2.39 baseline', () => {
+  const linux = platformMatrix().include.find((entry) => entry['npm-target'] === 'linux-x64');
+  assert.equal(linux.runner, 'ubuntu-24.04');
 });
 
 test('linux x64 target publishes under linux native package name', () => {
