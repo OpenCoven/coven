@@ -1506,11 +1506,12 @@ enum QuarantinedEvidence {
     IntactWithoutRecord,
     /// Only an untrusted name remains and the bound replay copy is gone.
     Untrusted,
-    /// Only an untrusted name remains, but the bound replay copy is intact and
-    /// the target changed. Untrusted names are never replayed, and this copy
-    /// is not restored for review while a name for the proposal remains, so
-    /// even a diverged replay holds.
-    UntrustedWithCopy,
+    /// Only an untrusted name remains, the bound replay copy is intact and the
+    /// target is unchanged: held for the owner restore path, as `Replays`.
+    UntrustedReplays,
+    /// As `UntrustedReplays`, but the target changed: the bound copy diverges
+    /// and restore refuses it, so the window closes, as `Diverged` (#2169).
+    UntrustedDiverged,
 }
 
 fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<()> {
@@ -1524,11 +1525,10 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
         let changed = format!("{FORMAT_BEFORE} ");
         let mut quarantined_claim = None;
         match evidence {
-            E::Replays => {}
-            E::Diverged => fs::write(&target, &changed)?,
+            E::Replays | E::UntrustedReplays => {}
+            E::Diverged | E::UntrustedDiverged => fs::write(&target, &changed)?,
             #[cfg(unix)]
             E::TransientRead => fs::write(&target, &changed)?,
-            E::UntrustedWithCopy => fs::write(&target, &changed)?,
             E::NotProducible
             | E::ApplyIntent
             | E::ApplyingSidecar
@@ -1542,7 +1542,10 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
                 anyhow::ensure!(deleted == 1);
             }
         }
-        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedWithCopy);
+        let untrusted = matches!(
+            evidence,
+            E::Untrusted | E::UntrustedReplays | E::UntrustedDiverged
+        );
         if untrusted {
             // An unknown suffix is never authoritative (census: untrusted).
             fs::rename(&pending, pending.with_extension("json.partial"))?;
@@ -1642,7 +1645,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             anyhow::ensure!(window["terminalRows"] == json!([]), "closed on a transient read failure");
         }
         let expected = match evidence {
-            E::Diverged => Some("evidence_diverged"),
+            E::Diverged | E::UntrustedDiverged => Some("evidence_diverged"),
             #[cfg(unix)]
             E::TransientRead => Some("evidence_diverged"),
             E::NotProducible | E::Untrusted => Some("revalidation_failed"),
@@ -1651,9 +1654,9 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             | E::ApplyingSidecar
             | E::MalformedClaim
             | E::IntactWithoutRecord
-            | E::UntrustedWithCopy => None,
+            | E::UntrustedReplays => None,
         };
-        let bytes = if matches!(expected, Some("evidence_diverged")) || evidence == E::UntrustedWithCopy {
+        let bytes = if matches!(expected, Some("evidence_diverged")) {
             changed.clone()
         } else {
             FORMAT_BEFORE.to_owned()
@@ -1743,8 +1746,13 @@ fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> 
 }
 
 #[test]
-fn untrusted_window_with_a_replay_copy_is_held() -> Result<()> {
-    quarantined_window_case("untrusted-with-copy-held", QuarantinedEvidence::UntrustedWithCopy)
+fn untrusted_window_with_replayable_evidence_is_held_for_owner_restore() -> Result<()> {
+    quarantined_window_case("untrusted-replays-held", QuarantinedEvidence::UntrustedReplays)
+}
+
+#[test]
+fn untrusted_window_with_diverged_replay_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("untrusted-diverged", QuarantinedEvidence::UntrustedDiverged)
 }
 
 #[test]

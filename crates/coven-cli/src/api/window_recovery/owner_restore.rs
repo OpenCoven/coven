@@ -4,6 +4,9 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {

@@ -330,12 +330,16 @@ fn proven_window(
 /// untrusted file; they stay for investigation. Caller owns the write/audit
 /// lock.
 ///
+/// The bound replay copy and each quarantined pending item are tried as
+/// evidence. Untrusted names never are, so a window that kept only those
+/// settles on the bound copy alone (#2169).
+///
 /// | Bound evidence | Quarantined pending item | Only untrusted names |
 /// |---|---|---|
 /// | none re-derives to the receipt's digest | `revalidation_failed` | `revalidation_failed` |
-/// | re-derives, replay still matches | held, for the owner restore path (#1900) | held |
-/// | re-derives, replay diverged | `evidence_diverged` | held (never replayed) |
-/// | re-derives, replay undetermined | held, retried | held |
+/// | re-derives, replay still matches | held, for the owner restore path (#1900) | held, for the owner restore path (#1900) |
+/// | re-derives, replay diverged | `evidence_diverged` | `evidence_diverged` |
+/// | re-derives, replay undetermined | held, retried | held, retried |
 /// | re-derives, authority no longer proves out | held | held |
 ///
 /// It never fails the scheduler pass. A window that cannot be decided, for
@@ -398,8 +402,6 @@ fn quarantined_candidates(
 
 /// What remains of a proposal on disk when only damaged state is left.
 struct DamagedArtifacts {
-    /// At least one quarantined pending item exists.
-    quarantined: bool,
     /// Each quarantined pending item small enough to be the staged envelope.
     /// Untrusted names are never read.
     copies: Vec<PathBuf>,
@@ -455,10 +457,7 @@ fn damaged_artifacts_locked(home: &Path, proposal: Uuid) -> Result<Option<Damage
             }
         }
     }
-    Ok(Some(DamagedArtifacts {
-        quarantined: artifacts.quarantine > 0,
-        copies,
-    }))
+    Ok(Some(DamagedArtifacts { copies }))
 }
 
 // Decide outside the write transaction, which a held window never opens.
@@ -541,9 +540,6 @@ fn quarantine_close(
     }
     Ok(match evidence {
         None => Some(coven_threads_core::WindowCloseReason::RevalidationFailed),
-        // Evidence exists for a window that kept only untrusted names: those
-        // are never replayed, so nothing here may decide it.
-        Some(_) if !damaged.quarantined => None,
         Some(document) => match deadline_replay_matches(home, conn, &document, now)? {
             Some(false) => Some(coven_threads_core::WindowCloseReason::EvidenceDiverged),
             Some(true) | None => None,
