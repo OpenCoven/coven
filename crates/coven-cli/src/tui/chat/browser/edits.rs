@@ -51,6 +51,7 @@ pub(super) fn hunk_line(line: &str) -> Option<usize> {
 #[derive(Default)]
 pub(super) struct Reports {
     pub files: Vec<Edit>,
+    pub files_changed: bool,
     pub commands: super::runs::Journal,
     // A display excerpt and the event completing it, never a verified target.
     pub reported_reply: Option<(String, String)>,
@@ -79,6 +80,17 @@ pub(super) fn relative(s: &str) -> bool {
 
 impl Reports {
     pub fn observe(&mut self, harness: &str, root: &str, e: &EventRecord, data: &str) {
+        self.observe_frames(harness, root, e, data, |_| {});
+    }
+    pub fn observe_frames(
+        &mut self,
+        harness: &str,
+        root: &str,
+        e: &EventRecord,
+        data: &str,
+        frame: impl FnMut(&serde_json::Value),
+    ) {
+        self.files_changed = false;
         if e.kind == "input" {
             self.reported_reply = None;
             self.last_denial = None;
@@ -94,7 +106,7 @@ impl Reports {
             return;
         }
         if matches!(harness, "claude" | "agy") {
-            self.stream_frames(root, e, data, harness == "claude");
+            self.stream_frames(root, e, data, harness == "claude", frame);
             return;
         }
         if harness == "copilot" {
@@ -151,6 +163,7 @@ impl Reports {
     }
 
     fn add(&mut self, edit: Edit) {
+        self.files_changed = true;
         if let Some(index) = self.files.iter().position(|f| f.path == edit.path) {
             self.files[index] = edit;
         } else {
@@ -295,7 +308,14 @@ struct Call {
 }
 
 impl Reports {
-    fn stream_frames(&mut self, root: &str, e: &EventRecord, data: &str, claude_tools: bool) {
+    fn stream_frames(
+        &mut self,
+        root: &str,
+        e: &EventRecord,
+        data: &str,
+        claude_tools: bool,
+        mut frame: impl FnMut(&serde_json::Value),
+    ) {
         // Stream JSON is newline delimited, independent of daemon chunks.
         for piece in data.split_inclusive('\n') {
             if self.pending.len() + piece.len() > MAX_FRAME {
@@ -317,6 +337,7 @@ impl Reports {
             let Ok(v) = value else {
                 continue;
             };
+            frame(&v);
             if claude_tools {
                 self.commands.claude(root, e, &v);
             } else if let Some(notice) = crate::agy_stream::denial_notice(&v) {

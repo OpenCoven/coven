@@ -1,9 +1,12 @@
 //! Persistent chat-TUI settings. The on-disk form is a small JSON document at
 //! `<coven_home>/chat-settings.json` so non-Coven tooling can inspect or edit
-//! it without learning a custom format. Today the only setting is the
-//! streaming mode toggle; future entries should land in the same file rather
-//! than introducing a parallel store.
+//! it without learning a custom format. Streaming and background preferences
+//! share the same file.
 
+use super::{
+    ambient::{Motion, Palette},
+    scenes::Scene,
+};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +45,14 @@ impl StreamingMode {
 pub(super) struct ChatSettings {
     #[serde(default)]
     pub(super) streaming: StreamingMode,
+    #[serde(default)]
+    pub(super) background: Scene,
+    #[serde(default)]
+    pub(super) motion: Motion,
+    #[serde(default)]
+    pub(super) hide_art: bool,
+    #[serde(default)]
+    pub(super) palette: Palette,
 }
 
 pub(super) fn settings_path(coven_home: &Path) -> PathBuf {
@@ -162,6 +173,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let settings = ChatSettings {
             streaming: StreamingMode::Batched,
+            background: Scene::Psyche,
+            motion: Motion::Silk,
+            hide_art: true,
+            palette: Palette::Mono,
         };
         save_to(temp.path(), &settings).expect("save settings");
         let reloaded = load_from(temp.path());
@@ -176,10 +191,58 @@ mod tests {
 
         let settings = ChatSettings {
             streaming: StreamingMode::Batched,
+            background: Scene::Psyche,
+            motion: Motion::Silk,
+            hide_art: true,
+            palette: Palette::Mono,
         };
         save_to(temp.path(), &settings).expect("overwrite existing settings");
 
         assert_eq!(load_from(temp.path()), settings);
+    }
+
+    #[test]
+    fn retired_scenes_load_as_psyche_without_discarding_other_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = settings_path(temp.path());
+        for old in ["throne", "armillary", "stag"] {
+            let saved = serde_json::json!({
+                "background": old, "streaming": "batched", "motion": "silk",
+                "palette": "mono", "hide_art": true
+            });
+            std::fs::write(&path, saved.to_string()).unwrap();
+            let settings = load_from(temp.path());
+            assert_eq!(
+                settings,
+                ChatSettings {
+                    background: Scene::Psyche,
+                    streaming: StreamingMode::Batched,
+                    motion: Motion::Silk,
+                    palette: Palette::Mono,
+                    hide_art: true
+                }
+            );
+            save_to(temp.path(), &settings).unwrap();
+            let updated: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(updated["background"], "psyche");
+        }
+    }
+
+    #[test]
+    fn missing_or_unknown_motion_keeps_existing_preferences_and_stays_off() {
+        for data in [
+            r#"{"streaming":"batched","background":"raven"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"unknown"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"stars"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"ripple"}"#,
+            r#"{"streaming":"batched","background":"raven","motion":"aurora"}"#,
+        ] {
+            let settings: ChatSettings = serde_json::from_str(data).unwrap();
+            assert_eq!(settings.streaming, StreamingMode::Batched);
+            assert_eq!(settings.background, Scene::Raven);
+            assert_eq!(settings.motion, Motion::Off);
+        }
     }
 
     #[test]

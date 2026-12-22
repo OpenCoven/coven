@@ -1578,7 +1578,7 @@ mod tests {
         let manager = PairingManager::new(registry);
         let pairing_id = Uuid::from_u128(1);
         let expired_now = UtcTime::now() - SignedDuration::from_mins(6);
-        let pairing_nonce = [7; 32];
+        let pairing_nonce = rand::random::<[u8; 32]>();
         let signing_key = p256::SecretKey::from_slice(&[1; 32]).unwrap();
         let public_key = signing_key.public_key().to_sec1_point(false);
         let request = MobilePairingRequest {

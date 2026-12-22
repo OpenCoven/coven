@@ -496,7 +496,10 @@ class CheckCiWorkflowTests(unittest.TestCase):
             "key: ${{ runner.os }}-${{ runner.arch }}-rust-engine-${{ hashFiles('Cargo.lock') }}",
             job,
         )
-        self.assertIn('cargo run -p coven-cli --locked -- engine install', job)
+        install = job.split('      - name: Install the pinned engine\n', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("          COVEN_ENGINE_INSTALL_TIMINGS: '1'", install)
+        self.assertEqual(job.count('COVEN_ENGINE_INSTALL_TIMINGS'), 1)
+        self.assertIn('cargo run -p coven-cli --locked -- engine install', install)
         self.assertIn('engine which', job)
         self.assertIn(
             'COVEN_ENGINE_BIN="$ENGINE" cargo test -p coven-cli --locked contract -- --nocapture',
@@ -586,7 +589,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertEqual(targets, {
             'macos': ('macos-26', 'aarch64-apple-darwin', 20),
             'macos-x64': ('macos-15-intel', 'x86_64-apple-darwin', 45),
-            'linux-x64': ('ubuntu-latest', 'x86_64-unknown-linux-gnu', 20),
+            'linux-x64': ('ubuntu-24.04', 'x86_64-unknown-linux-gnu', 20),
             'windows': ('windows-latest', 'x86_64-pc-windows-msvc', 20),
         })
         self.assertIn("if: ${{ github.event_name == 'push' }}", job)
@@ -604,7 +607,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn("os: macos-15-intel\n            npm-target: macos-x64\n"
                       "            rust-target: x86_64-apple-darwin\n            job-timeout: 45", job)
         self.assertIn("os: windows-latest\n            npm-target: windows\n", job)
-        self.assertIn("os: ubuntu-latest\n            npm-target: linux-x64\n", job)
+        self.assertIn("os: ubuntu-24.04\n            npm-target: linux-x64\n", job)
         # The queue commit is the commit that lands; no row may build another ref.
         self.assertNotIn('ref:', job)
         self.assertIn('EXPECTED_SHA: ${{ github.sha }}', job)
@@ -625,7 +628,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn(
             "\n    if: ${{ github.event_name == 'pull_request'"
             " && needs.changes.outputs.npm_packaging == 'true' }}\n", job)
-        self.assertEqual(re.findall(r'^          - os: (.+)$', job, re.MULTILINE), ['ubuntu-latest'])
+        self.assertEqual(re.findall(r'^          - os: (.+)$', job, re.MULTILINE), ['ubuntu-24.04'])
         self.assertNotIn('windows', job)
         self.assertNotIn('macos', job)
         self.assertIn('npm-target: linux-x64', job)
@@ -931,7 +934,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertNotIn("cargo test --workspace", threads)
         self.assertIn(THREADS_FEATURE_COMMAND, threads)
         self.assertIn(
-            "cargo test --locked -p coven-cli --bin coven --features threads-test-clock threads_",
+            "cargo test --locked -p coven-cli --lib --features threads-test-clock threads_",
             threads,
         )
         for name, job in (("native-audit-linux", audit), ("rust-test-linux", workspace),

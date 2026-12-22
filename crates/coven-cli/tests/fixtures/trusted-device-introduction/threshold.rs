@@ -540,7 +540,7 @@ mod ledger {
             revision: 1,
             previous_digest: None,
             policy: fixture.policy.clone(),
-            nonce: [4; 32],
+            nonce: rand::random(),
             issued_at: fixture.now,
             expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
@@ -591,7 +591,7 @@ mod ledger {
             revision: 2,
             previous_digest: Some(head.digest.clone()),
             policy: lower,
-            nonce: [5; 32],
+            nonce: rand::random(),
             issued_at: fixture.now,
             expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
@@ -803,7 +803,7 @@ mod ledger {
             revision: 2,
             previous_digest: Some(head.digest),
             policy: tighter,
-            nonce: [5; 32],
+            nonce: rand::random(),
             issued_at: fixture.now,
             expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };
@@ -921,7 +921,7 @@ mod ledger {
             revision: 2,
             previous_digest: Some(head.digest),
             policy: fixture.policy.clone(),
-            nonce: [6; 32],
+            nonce: rand::random(),
             issued_at: fixture.now,
             expires_at: fixture.now + jiff::SignedDuration::from_secs(60),
         };

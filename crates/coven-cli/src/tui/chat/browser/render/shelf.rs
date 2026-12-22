@@ -2,14 +2,13 @@ use super::*;
 
 impl Browser {
     pub(super) fn library_pages(&mut self, f: &mut Frame, body: Rect, at: usize) {
-        let area = body.inner(Margin::new(body.width.saturating_sub(94) / 2, 0));
         let [title, description, list, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(2),
             Constraint::Length(1),
         ])
-        .areas(area);
+        .areas(body);
         line(
             f,
             title,
@@ -24,12 +23,7 @@ impl Browser {
         );
         fill(f, list, SURFACE_STRONG);
         if self.shelf.docs.is_empty() {
-            line(
-                f,
-                row(list, 1),
-                " No pages yet · G create · I import",
-                ink(TEXT),
-            );
+            line(f, row(list, 1), " No saved pages", ink(TEXT));
         }
         let shown = usize::from(list.height);
         let start = (at + 1).saturating_sub(shown);

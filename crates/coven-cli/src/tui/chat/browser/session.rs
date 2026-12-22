@@ -1,6 +1,7 @@
 //! A review never attaches, resumes, or redirects the chat's active harness.
 //! The disposable request channel owns its result. A cancelled read can never
 //! replace another session's data.
+mod stream;
 use super::*;
 use crate::{
     store::{EventRecord, SessionRecord},
@@ -26,6 +27,7 @@ const CHANGED: &str = "Session changed · refresh to review again";
 
 #[derive(Clone)]
 pub(super) struct Selection {
+    expected: Option<SessionRecord>,
     pub id: String,
     pub reply: Option<Target>,
     pub proposal: Option<String>,
@@ -44,7 +46,7 @@ pub(super) struct Review {
 }
 
 pub(super) enum Answer {
-    Sessions(Vec<SessionRecord>),
+    Sessions(Box<collections::Snapshot>),
     Review(Box<Update>),
 }
 
@@ -72,6 +74,7 @@ pub(super) struct Live {
 pub(super) struct Panel {
     pub home: Option<PathBuf>,
     pub(super) jump: Option<checklist::Jump>,
+    pub(super) inspect: Option<activity::Record>,
     pub(super) binding: Option<checklist::Binding>,
     pub(super) grant: Option<SessionRecord>,
     pub root: Option<PathBuf>,
@@ -83,7 +86,7 @@ pub(super) struct Panel {
     pub(super) pending: Option<Receiver<Result<Answer>>>,
 }
 
-pub(super) fn text(s: &str, limit: usize) -> String {
+pub(in crate::tui::chat) fn text(s: &str, limit: usize) -> String {
     s.chars()
         .take(limit)
         .filter(|c| {
@@ -134,6 +137,8 @@ fn tool_name(data: &str, obj: &Value) -> Option<String> {
 struct Events {
     timeline: Timeline,
     rows: VecDeque<Row>,
+    burst: Option<stream::Burst>,
+    evicted: bool,
     pinned: Vec<Row>,
     requested: Option<Target>,
     input: Option<String>,
@@ -150,7 +155,9 @@ impl Events {
     fn observe(&mut self, e: &EventRecord, harness: &str, root: &str) {
         let payload: Value = serde_json::from_str(&e.payload_json).unwrap_or_default();
         let data = payload["data"].as_str().unwrap_or("");
-        self.reports.observe(harness, root, e, data);
+        let mut excerpt = stream::Excerpt::default();
+        self.reports
+            .observe_frames(harness, root, e, data, |v| excerpt.frame(v));
         self.timeline
             .observe(&e.session_id, &e.id, e.seq, &e.kind, Some(data));
         self.count += 1;
@@ -164,6 +171,9 @@ impl Events {
         }
         let label = if e.kind == "output" {
             let frame: Value = serde_json::from_str(data).unwrap_or_default();
+            if matches!(harness, "claude" | "agy") && !data.contains('\n') && !frame.is_null() {
+                excerpt.frame(&frame);
+            }
             if let Some(name) = tool_name(data, &frame) {
                 if self.tools.len() < 16 && !self.tools.contains(&name) {
                     self.tools.push(name.clone());
@@ -186,12 +196,48 @@ impl Events {
         } else {
             single(&e.kind)
         };
-        let excerpt = if matches!(e.kind.as_str(), "output" | "input") {
-            text(data, 1024)
+        let (label, detail) = if excerpt.fragments > 0
+            && !excerpt.mixed
+            && self.timeline.selected().is_none_or(|t| t.event != e.id)
+            && self.requested.as_ref().is_none_or(|t| t.event != e.id)
+        {
+            let (merge, label, detail) = stream::Burst::push(&mut self.burst, e, &excerpt);
+            if merge {
+                self.rows.pop_back();
+            }
+            (label, detail)
         } else {
-            String::new()
+            self.burst = None;
+            let body = if let Some((_, reply)) = self
+                .reports
+                .reported_reply
+                .as_ref()
+                .filter(|(id, _)| id == &e.id)
+            {
+                reply.clone()
+            } else if !excerpt.body.is_empty() {
+                excerpt.body
+            } else if matches!(e.kind.as_str(), "output" | "input") {
+                let mut raw = text(data, 1024);
+                if data.chars().nth(1024).is_some() {
+                    raw.push_str("\n… excerpt");
+                }
+                raw
+            } else {
+                String::new()
+            };
+            let source = format!("{}\nEvent #{} · {}", e.created_at, e.seq, e.id);
+            (
+                label,
+                if body.is_empty() {
+                    source
+                } else {
+                    format!("{body}\n\n{source}")
+                },
+            )
         };
         if self.rows.len() == 128 {
+            self.evicted = true;
             let old = self.rows.pop_front().unwrap();
             // Keep a bounded excerpt for referenced events even when they
             // leave the activity window. Release superseded references.
@@ -228,12 +274,12 @@ impl Events {
             &e.id,
             Kind::Event,
             &format!("{}  {label}", e.seq),
-            &format!("{}\nEvent {}\n\n{}", e.created_at, e.id, excerpt),
+            &detail,
         ));
     }
 }
 
-pub(super) fn same_session(a: &SessionRecord, b: &SessionRecord) -> bool {
+pub(in crate::tui::chat) fn same_session(a: &SessionRecord, b: &SessionRecord) -> bool {
     a.id == b.id
         && a.external == b.external
         && a.execution_binding == b.execution_binding
@@ -254,6 +300,13 @@ fn load(
     let id = &selected.id;
     let session = client.get_session(id).map_err(|_| UNAVAILABLE)?;
     if session.id != *id || session.archived_at.is_some() {
+        return Err(CHANGED);
+    }
+    if selected
+        .expected
+        .as_ref()
+        .is_some_and(|s| !same_session(s, &session))
+    {
         return Err(CHANGED);
     }
     let scope = Scope {
@@ -452,7 +505,7 @@ fn assemble(
             ));
         }
         let row = item("missing", Kind::Card, "Evidence unavailable", reason);
-        changes.push(row.clone());
+        changes.push(item("missing",Kind::Card,"No verified file changes", &format!("{reason}\n\nReported edits, if present, are listed separately. Check Activity for file operations.")));
         evidence.push(row);
         unresolved.push(reason.to_owned());
     }
@@ -468,7 +521,7 @@ fn assemble(
         };
         let receipt = item(
             "terminal", Kind::Event, &label,
-            &format!("Session {} · {}\nEvent #{seq} · {id}\n{kind} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.",session.id, session.status),
+            &format!("Process {} · exit code {code}\n\nProcess evidence only. Individual commands and file edits require separate evidence.\n\nSession {}\nEvent #{seq} · {id}",session.status, session.id),
         );
         if kind == "kill" || session.exit_code != Some(0) {
             overview.push(receipt.clone());
@@ -494,6 +547,7 @@ fn assemble(
             links.insert(edit.key(), edit.event.clone());
             reported.push(edit.row());
         }
+        reported.sort_by(|a, b| a.label.cmp(&b.label));
         reported.append(&mut changes);
         changes = reported;
     }
@@ -503,16 +557,31 @@ fn assemble(
             "partial-edits", Kind::Card, "Partial edit reports",
             "Some reports were incomplete, oversized or unsupported. Inspect Activity for the recorded output."));
     }
-    if !files.is_empty() || reports.partial || changes.iter().any(|row| row.id != "missing") {
+    files.sort();
+    files.dedup();
+    if changes.is_empty() {
+        changes.push(item("no-changes",Kind::Card,"No changes recorded","No file changes in this review window. This does not establish that the checkout is unchanged."));
+    }
+    if !files.is_empty()
+        || reports.partial
+        || changes
+            .iter()
+            .any(|row| !matches!(row.id.as_str(), "missing" | "no-changes"))
+    {
         overview.push(item(
             "changes",
             Kind::Tree,
             &format!("Changes · {} files", files.len()),
-            &files.join("\n"),
+            &if files.is_empty() {
+                "Review incomplete change records".into()
+            } else {
+                files.join("\n")
+            },
         ));
     }
     let journal = &reports.commands;
-    let runs: Vec<_> = journal.entries.iter().rev().cloned().collect();
+    let mut runs: Vec<_> = journal.entries.iter().rev().cloned().collect();
+    runs.sort_by_key(|run| !run.needs_attention());
     if !runs.is_empty() {
         let attention = runs.iter().filter(|r| r.needs_attention()).count();
         let title = format!("Commands · {} · {} to review", runs.len(), attention);
@@ -526,10 +595,13 @@ fn assemble(
             }
             rows.push(row);
         }
-        let first = runs.iter().position(|r| r.needs_attention()).unwrap_or(0);
-        let mut action = rows[first].clone();
+        let mut action = rows[0].clone();
         action.detail = format!("{}\n\n{}", title, action.detail);
-        overview.insert(0, action);
+        if attention > 0 {
+            overview.insert(0, action);
+        } else {
+            overview.push(action);
+        }
         overview.push(item(
             "commands",
             Kind::Event,
@@ -563,27 +635,52 @@ fn assemble(
         "activity",
         Kind::Event,
         &format!("Activity · {} events", events.count),
-        &format!("Harness reports · unverified\n{tools}"),
+        &format!(
+            "{} events · {} timeline entries{}\n{} commands · {} files\n\nHarness reports · unverified\n{tools}",
+            events.count,
+            events.rows.len()+events.pinned.len(),
+            if events.partial || events.evicted {" · partial"}else{""},
+            runs.len(),
+            files.len()
+        ),
     ));
     evidence.push(context);
     overview.push(item(
         "evidence",
         Kind::Card,
-        "Evidence",
+        &if unresolved.is_empty() {
+            format!("Evidence · {} records", evidence.len())
+        } else {
+            format!("Evidence · {} to review", unresolved.len())
+        },
         &if unresolved.is_empty() {
             "Inspect session records".into()
         } else {
-            format!("Unverified or missing records\n{}", unresolved.join("\n"))
+            format!(
+                "Unverified or missing records\n\n• {}",
+                unresolved.join("\n• ")
+            )
         },
     ));
     let mut activity: Vec<_> = events.rows.iter().rev().cloned().collect();
     activity.extend(events.pinned.iter().rev().cloned());
-    if events.partial || events.count > 128 {
+    if let Some((seq, kind, id)) = &events.terminal {
+        if let Some(row) = activity.iter_mut().find(|row| row.id == *id) {
+            let outcome = match (kind.as_str(), session.exit_code) {
+                ("kill", _) => "Process stopped".into(),
+                (_, Some(code)) => format!("Process exited · code {code}"),
+                _ => "Process exited · code unavailable".into(),
+            };
+            row.label = format!("{seq}  {outcome}");
+            row.detail=format!("Daemon recorded a process {}.\nCommand and file outcomes are listed separately in Evidence and Changes.\n\n{}",if kind=="kill" {"stop"}else{"exit"},row.detail);
+        }
+    }
+    if events.partial || events.evicted {
         activity.push(item(
             "window",
             Kind::Card,
             "Partial event history",
-            "Showing up to 128 recent entries and retained references. Output excerpts are limited to 1,024 characters.",
+            "Showing up to 128 recent entries and retained references. Long excerpts may be shortened.",
         ));
     }
     if activity.is_empty() {
@@ -610,9 +707,9 @@ fn assemble(
 // Cancellation drops the receiver. Keep the concurrency limit in force
 // until the outstanding IPC or filesystem operation actually returns.
 static READERS: AtomicUsize = AtomicUsize::new(0);
-pub(super) struct ReadSlot;
+pub(in crate::tui::chat) struct ReadSlot;
 impl ReadSlot {
-    pub(super) fn reserve() -> Result<Self> {
+    pub(in crate::tui::chat) fn reserve() -> Result<Self> {
         READERS
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 3).then_some(n + 1)
@@ -639,10 +736,12 @@ impl Panel {
         }
         self.pending = None;
         self.jump = None;
+        self.inspect = None;
         true
     }
     fn stop(&mut self) {
         self.jump = None;
+        self.inspect = None;
         self.pending = None;
         self.live = Live::default();
         self.binding = None;
@@ -656,6 +755,7 @@ impl Panel {
         let slot = ReadSlot::reserve()?;
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
+        let root = self.root.clone();
         let feed = self.live.feed.take();
         self.live.background = background;
         self.live.next = None;
@@ -664,10 +764,11 @@ impl Panel {
             let answer = match select {
                 Some(selection) => load(&home, &mut client, &selection, feed)
                     .map(|data| Answer::Review(Box::new(data))),
-                None => client
-                    .list_sessions()
-                    .map(Answer::Sessions)
-                    .map_err(|_| UNAVAILABLE),
+                None => Ok(Answer::Sessions(Box::new(collections::snapshot(
+                    &home,
+                    client.session_snapshot().ok(),
+                    root.as_deref(),
+                )))),
             };
             drop(slot);
             let _ = tx.send(answer);
@@ -678,15 +779,17 @@ impl Panel {
 
 impl Browser {
     pub(in crate::tui::chat) fn reset_review(&mut self) {
+        self.activity = None;
         self.checkout = Default::default();
         self.component_layout.clear();
+        self.patch_map.clear();
         self.panel.stop();
         self.panel.grant = None;
         self.panel.selection = None;
         self.panel.data = None;
         self.panel.error = None;
         self.panel.newer = false;
-        self.sessions.clear();
+        self.collections = Default::default();
         if self.live_tab() || self.tab() == Tab::Sessions {
             self.go(Tab::GitHub);
         }
@@ -726,6 +829,17 @@ impl Browser {
         session: Option<&str>,
         reply: Option<Target>,
     ) {
+        self.open_selection(session, reply, None);
+    }
+    pub(in crate::tui::chat) fn open_project_session(&mut self, s: &SessionRecord) {
+        self.open_selection(Some(&s.id), None, Some(s.clone()));
+    }
+    fn open_selection(
+        &mut self,
+        session: Option<&str>,
+        reply: Option<Target>,
+        expected: Option<SessionRecord>,
+    ) {
         if self.busy()
             || self.checkout.source.is_some()
             || self.mode.is_some()
@@ -749,6 +863,7 @@ impl Browser {
             return;
         };
         self.panel.selection = Some(Selection {
+            expected,
             id,
             reply,
             proposal: None,
@@ -762,13 +877,11 @@ impl Browser {
 
     pub(in crate::tui::chat) fn refresh_sessions(&mut self) {
         self.refresh = false;
-        self.sessions.clear();
-        self.notice = self
-            .panel
-            .request(None, false)
-            .err()
-            .unwrap_or_default()
-            .into();
+        self.collections.begin();
+        self.notice.clear();
+        if self.panel.request(None, false).is_err() {
+            self.load_sessions(None);
+        }
     }
     fn reload_session(&mut self) {
         self.panel.data = None;
@@ -851,11 +964,16 @@ impl Browser {
             .iter()
             .any(|s| same_session(s, &review.session))
         {
+            let policy = if review.session.harness == "agy" {
+                "Antigravity file edits"
+            } else {
+                "Codex workspace-write"
+            };
             let approval = item(
                 "work-grant",
                 Kind::Card,
                 "Approved here · one work turn",
-                &format!("Local confirmation · Codex workspace-write\nSession {}\n{}\n{}\n\nThis terminal accepted one turn. The daemon session identifies the launch. The local decision is not an execution receipt and expires with this client.",review.session.id, review.session.project_root, review.session.created_at),
+                &format!("Local confirmation · {policy}\nSession {}\n{}\n{}\n\nThis terminal accepted one turn. The daemon session identifies the launch. The local decision is not an execution receipt and expires with this client.",review.session.id, review.session.project_root, review.session.created_at),
             );
             review.pages[0].push(approval.clone());
             review.pages[3].push(approval);
@@ -867,6 +985,14 @@ impl Browser {
             .as_ref()
             .is_some_and(|feed| feed.events.partial)
         {
+            if let Some(record) = self.panel.inspect.take() {
+                anchor = None;
+                if let Some(position) = record.locate(&review) {
+                    self.state.pos = position;
+                } else {
+                    self.notice = "Record changed or unavailable · review current records".into();
+                }
+            }
             if let Some(jump) = self.panel.jump.take() {
                 if let Some(position) = review.locate(jump) {
                     anchor = None;
@@ -922,7 +1048,8 @@ impl Browser {
         self.panel.pending = None;
         let background = std::mem::take(&mut self.panel.live.background);
         match answer {
-            Ok(Answer::Sessions(list)) => self.load_sessions(Some(list)),
+            Ok(Answer::Sessions(list)) => self.load_sessions(Some(*list)),
+            Err(_) if self.tab() == Tab::Sessions => self.load_sessions(None),
             Ok(Answer::Review(update)) => return self.install_update(*update),
             Err(e) => {
                 self.panel.data = None;
@@ -976,6 +1103,9 @@ impl Browser {
     }
 
     pub(in crate::tui::chat) fn approved_work(&mut self, launch: SessionRecord) {
+        if let Some(activity) = &mut self.activity {
+            activity.approve(&launch);
+        }
         self.panel.grant = Some(launch);
     }
     pub(super) fn current_run(&self) -> Option<&runs::Run> {
@@ -1296,6 +1426,7 @@ mod tests {
         let mut client =
             RecordingChatClient::with_session(test_session("s", "codex", "active", "running"));
         let select = Selection {
+            expected: None,
             id: "s".into(),
             reply: None,
             proposal: None,
@@ -1346,12 +1477,21 @@ mod tests {
         let mut client =
             RecordingChatClient::with_session(test_session("s", "codex", "active", "running"));
         let select = Selection {
+            expected: None,
             id: "s".into(),
             reply: None,
             proposal: None,
         };
         let first = load(home.path(), &mut client, &select, None).unwrap();
+        let pinned = Selection {
+            expected: Some(client.sessions.borrow()[0].clone()),
+            ..select.clone()
+        };
         client.sessions.borrow_mut()[0].project_root = "/elsewhere".into();
+        assert!(matches!(
+            load(home.path(), &mut client, &pinned, None),
+            Err(CHANGED)
+        ));
         assert!(matches!(
             load(home.path(), &mut client, &select, first.feed),
             Err(CHANGED)
@@ -1393,8 +1533,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         b.panel.pending = Some(rx);
         assert!(b.cancel());
-        assert!(tx.send(Ok(Answer::Sessions(vec![]))).is_err());
+        assert!(tx.send(Ok(Answer::Sessions(Box::default()))).is_err());
         b.panel.selection = Some(Selection {
+            expected: None,
             id: "prior".into(),
             reply: None,
             proposal: Some("old".into()),
@@ -1430,6 +1571,151 @@ mod activity_tests {
         b.panel.data = Some(assemble(&session, &events, None));
         b.go(Tab::Overview);
         b
+    }
+
+    #[test]
+    fn review_tabs_share_the_catalog_and_focus_has_only_small_gutters() {
+        use super::super::Hit;
+        use crate::theme::{self, collections as colors};
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut b = trial("codex", &["hello"]);
+        for (w, h) in [
+            (32, 9),
+            (40, 12),
+            (60, 18),
+            (80, 24),
+            (100, 30),
+            (120, 40),
+            (132, 42),
+            (160, 48),
+            (200, 60),
+            (256, 80),
+        ] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            for tab in [Tab::Overview, Tab::Changes, Tab::Activity, Tab::Evidence] {
+                assert_eq!(b.tab(), tab);
+                t.draw(|f| b.render(f, false, false)).unwrap();
+                let buf = t.backend().buffer();
+                let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+                assert!(text.contains(tab.name()) && !text.contains("Session record"));
+                assert!(b
+                    .hits
+                    .iter()
+                    .all(|(r, _)| r.right() <= w && r.bottom() <= h));
+                assert!(b
+                    .hits
+                    .iter()
+                    .any(|(_, a)| matches!(a, Hit::Key(K::Char('.')))));
+                if h >= 24 {
+                    assert_eq!(
+                        buf[(w - 1, 0)].bg,
+                        colors::resolve(colors::BG, theme::mode(), theme::appearance())
+                    );
+                    assert!(text.contains(tab.review_heading()) && text.contains("╭"));
+                }
+                if !b.session_rows().is_empty() {
+                    b.key(K::F(8));
+                    assert!(b.focus_detail);
+                    t.draw(|f| b.render(f, false, false)).unwrap();
+                    let detail = b.detail_area.unwrap();
+                    let pad = if w < 64 { 1 } else { 2 };
+                    assert_eq!((detail.x, detail.right()), (pad, w - pad));
+                    b.key(K::Esc);
+                    assert!(!b.focus_detail);
+                }
+                b.key(K::Tab);
+            }
+        }
+        b.key(K::BackTab);
+        assert_eq!(b.tab(), Tab::Evidence);
+        assert!(b.draft.is_none());
+    }
+
+    #[test]
+    fn timeline_joins_deltas_and_keeps_tool_and_result_anchors() {
+        let first = "{\"type\":\"text_delta\",\"text\":\"Hello \"}\n";
+        let next = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"世界\\n\"}}}\n";
+        let tool = "{\"type\":\"tool_result\",\"is_error\":true,\"content\":\"denied\"}\n";
+        let result = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Final reply\"}\n";
+        for harness in ["agy", "claude"] {
+            let mut b = trial(
+                harness,
+                &[first, next, tool, &format!("{first}{next}{result}")],
+            );
+            let review = b.panel.data.as_ref().unwrap();
+            let rows = &review.pages[2];
+            assert_eq!(rows.len(), 4);
+            assert!(rows[3].detail.starts_with("Hello 世界\n"));
+            assert!(rows[3].detail.contains("Events #1–2"));
+            assert!(rows[2].detail.starts_with("Tool error\n\ndenied"));
+            assert!(rows[1].detail.starts_with("Final reply"));
+            assert!(!rows.iter().any(|r| r.detail.contains("text_delta")));
+            assert!(review.completed.is_none() && review.target.is_none());
+            b.state.pos.index = b
+                .session_rows()
+                .iter()
+                .position(|r| r.id == "reported-reply")
+                .unwrap();
+            b.key(K::Enter);
+            assert_eq!(b.tab(), Tab::Activity);
+            assert_eq!(b.session_rows()[b.state.pos.index].id, "event-4");
+        }
+    }
+
+    #[test]
+    fn grouped_output_is_bounded_and_does_not_hide_discontinuities() {
+        let mut events = Events::default();
+        for n in (1..=130).chain([132]) {
+            events.observe(
+                &output_event(n, "s", "{\"type\":\"text_delta\",\"text\":\"•\"}\n"),
+                "agy",
+                "/work",
+            );
+        }
+        assert_eq!(events.rows.len(), 4);
+        assert!(!events.evicted);
+        assert_eq!(events.rows.back().unwrap().id, "event-132");
+        assert_eq!(events.rows[0].detail.matches('•').count(), 64);
+        assert!(events.reports.reported_reply.is_none());
+    }
+
+    #[test]
+    fn changes_sort_by_path_and_keep_the_matching_activity_link() {
+        let mut events = Events::default();
+        let session = test_session("s", "codex", "Review", "completed");
+        for (seq, path) in [(1, "z/lib.rs"), (2, "a/lib.rs")] {
+            events.reports.files.push(edits::Edit {
+                path: path.into(),
+                event: format!("event-{seq}"),
+                seq,
+                patch: "@@ -1 +1 @@\n-old\n+new".into(),
+                after: None,
+            });
+            events.observe(&output_event(seq, "s", "sample"), "codex", "/work");
+        }
+        let mut b = Browser::default();
+        b.panel.data = Some(assemble(&session, &events, None));
+        b.go(Tab::Changes);
+        assert_eq!(b.current_edit().unwrap().path, "a/lib.rs");
+        b.key(K::Char('a'));
+        assert_eq!(b.tab(), Tab::Activity);
+        assert_eq!(b.session_rows()[b.state.pos.index].id, "event-2");
+    }
+
+    #[test]
+    fn older_failed_command_precedes_newer_success_without_reordering_events() {
+        let b = trial(
+            "codex",
+            &[
+                "exec\ncargo test in /work\n exited 1 in 3ms:\nfail\n",
+                "exec\nls in /work\n succeeded in 2ms:\n",
+            ],
+        );
+        let review = b.panel.data.as_ref().unwrap();
+        assert_eq!(review.runs.len(), 2);
+        assert!(review.runs[0].needs_attention() && !review.runs[1].needs_attention());
+        assert_eq!(review.pages[0][0].id, review.pages[3][0].id);
+        assert_eq!(review.pages[2][0].id, "event-3");
     }
 
     #[test]

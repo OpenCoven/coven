@@ -1,3 +1,5 @@
+mod absent;
+pub(super) use absent::Absence;
 mod processes;
 mod pulls;
 use std::path::{Path, PathBuf};
@@ -14,18 +16,30 @@ pub(super) struct Scope {
     heads: Vec<String>,
     #[serde(skip)]
     identity: WorktreeIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absence: Option<Absence>,
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .current_dir(path)
         .args(args)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_NAMESPACE")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
         .output()
         .context("could not inspect the worktree")?;
-    ensure!(output.status.success(), "worktree identity unavailable");
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "worktree identity unavailable"
+    );
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
@@ -45,20 +59,7 @@ impl WorktreeIdentity {
         );
         let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         let common_dir = Path::new(&git(path, &common)?).canonicalize()?;
-        let remote = git(path, &["config", "--get", "remote.origin.url"])?;
-        let slug = [
-            "https://github.com/",
-            "git@github.com:",
-            "ssh://git@github.com/",
-        ]
-        .iter()
-        .find_map(|prefix| remote.strip_prefix(prefix))
-        .context("unrecognized repository origin")?;
-        let slug = slug.strip_suffix(".git").unwrap_or(slug);
-        ensure!(
-            slug.eq_ignore_ascii_case(repository),
-            "repository does not match the worktree origin"
-        );
+        verify_origin(path, repository)?;
         ensure!(
             git(path, &["symbolic-ref", "--short", "HEAD"])? == branch,
             "branch does not match the worktree"
@@ -79,10 +80,15 @@ impl Scope {
         path: PathBuf,
         branch: String,
         mut heads: Vec<String>,
+        absence: Absence,
     ) -> Result<Self> {
         ensure!(pulls::repo_name(&repository), "invalid repository");
         ensure!(path.is_absolute(), "worktree must be absolute");
-        let identity = WorktreeIdentity::read(&path, &repository, &branch)?;
+        let absence = absence.validate()?;
+        let identity = match &absence {
+            Some(request) => request.inspect(caller, &path, &repository, &branch)?,
+            None => WorktreeIdentity::read(&path, &repository, &branch)?,
+        };
         let caller_common = git(
             caller,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -101,7 +107,7 @@ impl Scope {
                 "invalid audited head"
             );
             ensure!(
-                git(&path, &["cat-file", "-t", oid])? == "commit",
+                git(&identity.root, &["cat-file", "-t", oid])? == "commit",
                 "audited head is not a commit"
             );
         }
@@ -111,6 +117,7 @@ impl Scope {
             branch,
             heads,
             identity,
+            absence,
         })
     }
 }
@@ -121,11 +128,38 @@ impl Scope {
         let mut db = crate::store::open_existing_store_read_only(&store)?
             .context("session store unavailable")?;
         let snapshot = db.transaction()?;
-        let worktree = self.path.canonicalize()?;
+        let worktree = if self.absence.is_some() {
+            self.path.clone()
+        } else {
+            self.path.canonicalize()?
+        };
         let root = worktree.to_str().context("non-UTF-8 worktree")?;
         // Use literal component boundaries. SQL LIKE would interpret branch/worktree
         // names containing '%' or '_' as patterns and also fold ASCII case.
         let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
+        if self.absence.is_some() {
+            // There is no directory left to disambiguate nested repositories.
+            // Return no session identifiers or descendants for an absent path.
+            let busy: bool = snapshot.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions
+                 WHERE (project_root = ?1 COLLATE NOCASE
+                        OR substr(project_root,1,length(?2)) = ?2 COLLATE NOCASE)
+                   AND (status IS NULL OR status NOT IN ('completed','failed','killed')))",
+                [root, &prefix],
+                |row| row.get(0),
+            )?;
+            ensure!(!busy, "unresolved session at former path");
+            return Ok(Vec::new());
+        }
+        // Never retrieve another checkout's session rows to resolve a case
+        // alias. A different spelling can designate this very unit on macOS.
+        let alias: bool = snapshot.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions
+             WHERE (project_root = ?1 COLLATE NOCASE OR substr(project_root,1,length(?2)) = ?2 COLLATE NOCASE)
+               AND project_root != ?1 COLLATE BINARY AND substr(project_root,1,length(?2)) != ?2 COLLATE BINARY)",
+            [root, &prefix], |row| row.get(0),
+        )?;
+        ensure!(!alias, "ambiguous session root spelling");
         let mut roots = snapshot.prepare("SELECT DISTINCT project_root FROM sessions WHERE project_root = ?1 OR substr(project_root, 1, length(?2)) = ?2 ORDER BY project_root")?;
         let mut by_root = snapshot
             .prepare("SELECT id, status FROM sessions WHERE project_root = ?1 ORDER BY id")?;
@@ -153,18 +187,19 @@ impl Scope {
         Ok(sessions)
     }
 
-    pub(super) fn print_report(&self) -> Result<()> {
+    fn runtime(&self) -> Result<serde_json::Value> {
         let mut missing = Vec::new();
-        let (process_count, occupied) = processes::observe(&self.path).unwrap_or_else(|_| {
-            missing.push("processes");
-            (0, false)
-        });
+        let (process_count, occupied) = processes::observe(&self.path, self.absence.is_some())
+            .unwrap_or_else(|_| {
+                missing.push("processes");
+                (0, false)
+            });
         let processes: Vec<_> = occupied
             .then(|| serde_json::json!({"occupied":true}))
             .into_iter()
             .collect();
         let common_dir = git(
-            &self.path,
+            &self.identity.root,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
         let claims =
@@ -181,15 +216,47 @@ impl Scope {
             missing.push("sessions");
             Vec::new()
         });
+        Ok(
+            serde_json::json!({"scope":{"repository":self.repository,"path":self.path}, "missingSources":missing, "sessions":sessions, "claims":claims, "surfaceClaims":surface, "processRecordsObserved":process_count, "processes":processes}),
+        )
+    }
+
+    pub(super) fn print_report(&self) -> Result<()> {
+        let mut runtime = self.runtime()?;
         let (associations, head_search) = pulls::evidence(self);
+        if self.absence.is_some() {
+            let current = self.runtime()?;
+            for key in [
+                "claims",
+                "sessions",
+                "surfaceClaims",
+                "processes",
+                "missingSources",
+            ] {
+                ensure!(
+                    runtime[key] == current[key],
+                    "runtime evidence changed during observation"
+                );
+            }
+            runtime = current;
+        }
         ensure!(
-            WorktreeIdentity::read(&self.path, &self.repository, &self.branch)? == self.identity,
+            match &self.absence {
+                Some(request) => request.inspect(
+                    &self.identity.root,
+                    &self.path,
+                    &self.repository,
+                    &self.branch
+                )?,
+                None => WorktreeIdentity::read(&self.path, &self.repository, &self.branch)?,
+            } == self.identity,
             "worktree changed during evidence collection"
         );
         let report = serde_json::json!({
             "schemaVersion": 1, "scope": self,
+            "absentWorktreeVersion": 1, "commonDir":self.identity.common_dir,
             "producer": {"id":"coven", "version":env!("CARGO_PKG_VERSION")},
-            "runtime": {"scope":{"repository":self.repository,"path":self.path}, "missingSources":missing, "sessions":sessions, "claims":claims, "surfaceClaims":surface, "processRecordsObserved":process_count, "processes":processes},
+            "runtime": runtime,
             "associations":associations, "headSearch":head_search
         });
         println!("{}", serde_json::to_string(&report)?);
@@ -233,7 +300,10 @@ fn surface_claims(common_dir: &Path) -> Result<serde_json::Value> {
     file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1024 * 1024, "surface claim ledger too large");
     let entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
-    if entries.keys().any(|key| !key.starts_with('_')) {
+    if entries
+        .keys()
+        .any(|key| !matches!(key.as_str(), "_protocol" | "_updated"))
+    {
         return Ok(serde_json::json!({"occupied":true}));
     }
     ensure!(
@@ -246,4 +316,22 @@ fn surface_claims(common_dir: &Path) -> Result<serde_json::Value> {
 #[cfg(not(unix))]
 fn surface_claims(_: &Path) -> Result<serde_json::Value> {
     anyhow::bail!("verified surface claim ledger unavailable")
+}
+
+fn verify_origin(path: &Path, repository: &str) -> Result<()> {
+    let remote = git(path, &["config", "--get-all", "remote.origin.url"])?;
+    let slug = [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| remote.strip_prefix(prefix))
+    .context("unrecognized repository origin")?;
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
+    ensure!(
+        slug.eq_ignore_ascii_case(repository),
+        "repository does not match the worktree origin"
+    );
+    Ok(())
 }

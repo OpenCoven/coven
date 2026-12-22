@@ -40,6 +40,36 @@ fn agy_chat_requires_opt_in_and_never_falls_back_to_the_default() {
 }
 
 #[test]
+fn agy_work_is_fresh_and_returns_to_the_read_only_stream() {
+    let (mut app, client) = app_with_client(RecordingChatClient::default());
+    app.agents.push(agent("agy",true));
+    let chat=app.run_harness_prompt("agy","hello").unwrap();
+    let done="{\"type\":\"result\",\"is_error\":false}\n";
+    app.push_event_message(&output_event(1,&chat.id,done));
+    for command in ["/work edit notes","cancel","/work edit notes","yes"] {
+        app.insert_str(command);
+        app.handle_input();
+        assert_eq!(client.launched.borrow().len(),1);
+    }
+    assert!(app.work_pending());
+    app.insert_str("work");
+    app.handle_input();
+    assert!(app.editing_with_agy());
+    let edit=app.active_session_id().unwrap().to_owned();
+    assert_ne!(chat.id,edit);
+    let request=client.launched.borrow()[1].clone();
+    assert_eq!(request.harness,"agy");
+    assert_eq!(request.work_root,std::env::current_dir().ok());
+    assert_eq!(request.prompt,"edit notes");
+    app.push_event_message(&output_event(1,&edit,done));
+    app.push_event_message(&terminal_event(2,&edit,"exit"));
+    app.insert_str("again");
+    app.handle_input();
+    assert!(client.calls.borrow().contains(&format!("input:{}:again",chat.id)));
+    assert_eq!(client.launched.borrow().len(),2);
+}
+
+#[test]
 fn agy_review_draft_cannot_revive_an_ended_or_external_stream() {
     let (mut app, client) = app_with_client(RecordingChatClient::default());
     app.agents.push(agent("agy",true));

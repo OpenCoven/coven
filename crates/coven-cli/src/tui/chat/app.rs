@@ -1,6 +1,8 @@
 //! Chat application state, behavior, and helpers. Owns `App` and all of its
 //! methods; provides `discover_agents` and the spinner-frame data.
 
+mod rail;
+pub(super) use rail::scoped as project_chats;
 mod turns;
 use super::workspace::ChatWorkspace;
 use crate::timestamp::UtcTime;
@@ -21,6 +23,7 @@ use crate::{
     },
 };
 
+use super::ambient::Background;
 use super::client::{
     validated_event_page_cursor, ChatClient, ChatDaemonStatus, ChatEventQuery, DaemonChatClient,
     LaunchRequest, EVENT_PAGES_PER_POLL, EVENT_PAGE_LIMIT,
@@ -210,8 +213,18 @@ pub(super) enum SlashCommandResult {
 // ── App state ──────────────────────────────────────────────────────────────
 
 pub(super) struct App {
+    pub(super) home: super::render::home::State,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) input: String,
+    // Set only by the native preview entry points. Never persisted in the
+    // conversation or sent to a harness.
+    pub(super) native_chat: bool,
+    pub(super) focus_chat: bool,
+    pub(super) rail: rail::Rail,
+    pub(super) key_guide: bool,
+    pub(super) chat_page: usize,
+    pub(super) transcript: super::render::home::Transcript,
+    pub(super) copy_map: super::selection::TextMap,
     pub(super) chat_hits: Vec<(ratatui::layout::Rect, super::render::ChatAction)>,
     pub(super) cursor_pos: usize,
     pub(super) scroll_offset: usize,
@@ -253,6 +266,8 @@ pub(super) struct App {
     origins: Vec<persistence::Origin>,
     pub(super) show_diagnostics: bool,
     streaming_mode: StreamingMode,
+    pub(super) preview_background: Option<Background>,
+    pub(super) scene_save_failed: bool,
     pending_agent_buffer: Option<(String, String)>,
     agent_output_mode: AgentOutputMode,
     coven_home: Option<PathBuf>,
@@ -269,7 +284,7 @@ pub(super) struct App {
     /// Canonical project root used to scope persisted conversation ids. If
     /// missing (e.g. tests, broken cwd), the chat runs without cross-restart
     /// persistence.
-    project_root: Option<PathBuf>,
+    pub(super) project_root: Option<PathBuf>,
     /// True when `active_session_id` points at a session this chat launched
     /// as a turn (so the next message should be a fresh launch + resume).
     /// False when the user `/attach`ed an externally-spawned session, in
@@ -299,8 +314,8 @@ pub(super) struct App {
     /// On the first chat turn for a stream-capable harness we launch with
     /// `HarnessLaunchMode::Stream` and store the daemon session id here;
     /// subsequent turns reuse it via `send_input` (no fresh launch, no
-    /// cold-start). Cleared on session exit/kill/`/clear`/`/new`. Today
-    /// only claude is stream-capable. See `docs/chat-persistence.md`.
+    /// cold-start). Edit streams use session-specific keys so cancellation
+    /// and cleanup still find them but ordinary follow-ups never do.
     harness_stream_session_ids: HashMap<String, String>,
     /// Per-stream-session accumulator for partial JSON lines. Daemon
     /// output events come from 8KiB reads of the child's stdout; a single
@@ -366,11 +381,19 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/work",
-        summary: "Review access for one Codex workspace-write turn",
+        summary: "Approve one edit turn with Antigravity or Codex",
     },
     SlashCommand {
         name: "/browser",
         summary: "Browse pages in this terminal (F2)",
+    },
+    SlashCommand {
+        name: "/focus",
+        summary: "Toggle Focus (F9)",
+    },
+    SlashCommand {
+        name: "/background",
+        summary: "Choose artwork and motion (F4)",
     },
     SlashCommand {
         name: "/diagnostics",
@@ -398,7 +421,19 @@ pub(super) const SLASH_COMMANDS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/sessions",
-        summary: "Open the daemon session overlay",
+        summary: "Browse daemon sessions",
+    },
+    SlashCommand {
+        name: "/chats",
+        summary: "Read conversations in this directory",
+    },
+    SlashCommand {
+        name: "/connections",
+        summary: "Inspect harnesses, providers and account setup",
+    },
+    SlashCommand {
+        name: "/familiars",
+        summary: "Inspect the familiar roster and current revisions",
     },
     SlashCommand {
         name: "/workspace",
@@ -439,12 +474,14 @@ impl App {
         let agents = discover_agents();
         let active_agent = agents.iter().position(|a| a.available);
         let coven_home = crate::coven_home_dir()?;
-        Ok(Self::new_with_state(
+        let mut app = Self::new_with_state(
             agents,
             active_agent,
             Box::new(DaemonChatClient::with_coven_home(coven_home.clone())),
             Some(coven_home),
-        ))
+        );
+        app.browser.detect_repository();
+        Ok(app)
     }
 
     pub(super) fn new_with_state(
@@ -469,9 +506,9 @@ impl App {
         coven_home: Option<PathBuf>,
         project_root: Option<PathBuf>,
     ) -> Self {
-        let streaming_mode = coven_home
+        let settings = coven_home
             .as_deref()
-            .map(|home| settings::load_from(home).streaming)
+            .map(settings::load_from)
             .unwrap_or_default();
         let daemon_status =
             client
@@ -485,8 +522,16 @@ impl App {
         };
         let harness_conversation_ids = stored.conversations;
         let mut app = App {
+            home: Default::default(),
             messages: Vec::new(),
             input: String::new(),
+            native_chat: false,
+            focus_chat: false,
+            rail: Default::default(),
+            key_guide: false,
+            chat_page: 1,
+            transcript: Default::default(),
+            copy_map: Default::default(),
             chat_hits: Vec::new(),
             cursor_pos: 0,
             scroll_offset: 0,
@@ -524,7 +569,9 @@ impl App {
             follow_up: None,
             origins: stored.origins,
             show_diagnostics: false,
-            streaming_mode,
+            streaming_mode: settings.streaming,
+            preview_background: None,
+            scene_save_failed: false,
             pending_agent_buffer: None,
             agent_output_mode: AgentOutputMode::Unknown,
             coven_home,
@@ -549,6 +596,12 @@ impl App {
             client,
         };
 
+        app.browser.ambient.background = Background {
+            scene: settings.background,
+            motion: settings.motion,
+            hide_art: settings.hide_art,
+            palette: settings.palette,
+        };
         app.push_startup_notice("Ready. Type a task or /help.");
 
         if app.active_agent.is_none() {
@@ -593,6 +646,20 @@ impl App {
     /// `/clear` that already wiped them), so it is safe to call on every
     /// submission.
     fn collapse_startup_notices(&mut self) {
+        if !self.messages.iter().any(|m| m.startup_notice) {
+            return;
+        }
+        self.transcript = Default::default();
+        if !self.home.authors.is_empty() {
+            self.home.authors = self
+                .messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.startup_notice)
+                .enumerate()
+                .filter_map(|(new, (old, _))| self.home.authors.get(&old).map(|&v| (new, v)))
+                .collect();
+        }
         self.messages.retain(|m| !m.startup_notice);
     }
 
@@ -607,6 +674,11 @@ impl App {
     }
 
     fn push_agent_message(&mut self, agent_name: &str, content: &str) {
+        if self.home.enabled && !self.home_external() {
+            self.home
+                .authors
+                .insert(self.messages.len(), self.home.order);
+        }
         self.messages.push(ChatMessage {
             role: MessageRole::Agent,
             sender: agent_name.to_string(),
@@ -632,8 +704,10 @@ impl App {
         content: &str,
         boundary: SegmentBoundary,
     ) {
+        let message_count = self.messages.len();
         if let Some(last) = self.messages.last_mut() {
             if matches!(last.role, MessageRole::Agent) && last.sender == agent_name {
+                self.transcript.invalidate_last(message_count);
                 if boundary == SegmentBoundary::NewSegment {
                     last.content.push_str(segment_separator(&last.content));
                 }
@@ -722,7 +796,10 @@ impl App {
             self.flush_pending_agent_buffer();
         }
         if let Some(home) = self.coven_home.clone() {
-            let settings = ChatSettings { streaming: mode };
+            let settings = ChatSettings {
+                streaming: mode,
+                ..settings::load_from(&home)
+            };
             if let Err(error) = settings::save_to(&home, &settings) {
                 self.push_system_message(&format!(
                     "Streaming preference not persisted: {error}. Setting still active for this session."
@@ -743,6 +820,20 @@ impl App {
             .and_then(|idx| self.agents.get(idx))
             .map(|a| a.label.as_str())
             .unwrap_or("none")
+    }
+
+    pub(super) fn editing_with_agy(&self) -> bool {
+        self.is_responding
+            && self.active_session_harness.as_deref() == Some("agy")
+            && self.active_session_id.as_ref().is_some_and(|id| {
+                self.harness_stream_session_ids
+                    .contains_key(&format!("agy-edit:{id}"))
+            })
+    }
+
+    pub(super) fn active_stream_connected(&self) -> bool {
+        self.harness_stream_session_ids
+            .contains_key(self.active_agent_harness())
     }
 
     pub(super) fn active_agent_harness(&self) -> &str {
@@ -770,6 +861,25 @@ impl App {
         }
     }
 
+    pub(super) fn home_external(&self) -> bool {
+        self.active_session_id.is_some() && !self.chat_owns_active_session
+    }
+
+    pub(super) fn home_root(&self) -> String {
+        self.project_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.project_label.clone())
+    }
+
+    pub(super) fn home_harness(&self) -> &str {
+        if self.home_external() {
+            self.active_session_harness.as_deref().unwrap_or("—")
+        } else {
+            self.active_agent_harness()
+        }
+    }
+
     pub(super) fn can_pick_agent(&self) -> bool {
         !self.is_responding
             && !self.work_pending()
@@ -779,6 +889,16 @@ impl App {
     }
 
     pub(super) fn prefer_live_chat(&mut self) {
+        self.native_chat = true;
+        if self
+            .coven_home
+            .as_deref()
+            .is_none_or(|home| !settings::settings_path(home).exists())
+        {
+            self.browser.ambient.background.scene = super::scenes::Scene::Tiara;
+        }
+        self.home.enable();
+        super::render::home::refresh(self);
         let previous = self.active_agent_harness().to_owned();
         // Keep a single-turn fallback only on machines with no chat harness.
         let conversational =
@@ -801,6 +921,34 @@ impl App {
         {
             self.active_agent = Some(i);
         }
+    }
+
+    pub(super) fn open_gallery(&mut self) {
+        if self.can_pick_agent() {
+            self.preview_background = Some(self.browser.ambient.background);
+            self.scene_save_failed = false;
+        }
+    }
+
+    pub(super) fn save_background(&mut self) {
+        let Some(background) = self.preview_background else {
+            return;
+        };
+        if let Some(home) = self.coven_home.as_deref() {
+            let next = ChatSettings {
+                background: background.scene,
+                motion: background.motion,
+                hide_art: background.hide_art,
+                palette: background.palette,
+                ..settings::load_from(home)
+            };
+            if settings::save_to(home, &next).is_err() {
+                self.scene_save_failed = true;
+                return;
+            }
+        }
+        self.browser.ambient.background = background;
+        self.preview_background = None;
     }
 
     pub(super) fn pick_agent(&mut self) {
@@ -859,6 +1007,16 @@ impl App {
     }
 
     pub(super) fn handle_input(&mut self) -> Option<SlashCommandResult> {
+        // Collection commands are local inspections even during a reply or
+        // while drafting a follow-up. Pending decisions keep their own input.
+        if !self.work_pending() && self.pending_cast_confirmation.is_none() {
+            if let Some(tab) = collection_command(self.input.trim(), self.native_chat) {
+                self.input.clear();
+                self.cursor_pos = 0;
+                self.open_collection(tab);
+                return Some(SlashCommandResult::Handled);
+            }
+        }
         // Do not echo an unsent message or lose the next draft. An attached
         // terminal still accepts input while the external process is running.
         if self.is_responding
@@ -916,6 +1074,39 @@ impl App {
             return Some(result);
         }
 
+        if let Some(session) = self
+            .rail
+            .bound
+            .as_ref()
+            .filter(|_| !raw.starts_with('/') && !self.chat_owns_active_session)
+            .cloned()
+        {
+            if self.active_session_id.as_ref() == Some(&session.id) {
+                let current = self.client.get_session(&session.id);
+                if !current.is_ok_and(|s| {
+                    super::browser::same_session(&session, &s)
+                        && s.status == "running"
+                        && s.exit_code.is_none()
+                }) {
+                    self.insert_str(&raw);
+                    self.push_system_message("Session changed or unavailable. Nothing sent.");
+                    return Some(SlashCommandResult::Handled);
+                }
+                self.record_history(&raw);
+                self.push_user_message(&raw);
+                self.forward_input_to_session(&session.id, &raw);
+            } else if matches!(session.status.as_str(), "completed" | "idle") {
+                self.send_follow_up(&session, &raw);
+            } else {
+                self.insert_str(&raw);
+                self.push_system_message(
+                    "Session ended. Select a chat or start a new one. Nothing sent.",
+                );
+            }
+            self.scroll_to_bottom();
+            return Some(SlashCommandResult::Handled);
+        }
+
         let raw = self.cast_slash_with_context(&raw);
 
         if raw.starts_with('/') && is_chat_local_slash(&raw) {
@@ -970,15 +1161,21 @@ impl App {
         if self.pending_sacrifice_target().is_some() {
             self.pending_cast_confirmation = None;
         }
+        self.rail.bound = None;
+        self.rail.drafts.clear();
         self.messages.clear();
+        self.transcript = Default::default();
+        self.home.authors.clear();
         self.scroll_offset = 0;
         self.last_bottom = 0;
         self.workspace = Default::default();
         self.browser.save_positions();
+        let ambient = std::mem::take(&mut self.browser.ambient);
         self.browser = super::browser::Browser::for_home(
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
+        self.browser.ambient = ambient;
         self.codex_header = CodexHeader::Closed;
         self.origins.clear();
         self.work = None;
@@ -1005,12 +1202,20 @@ impl App {
     /// the head of an in-flight line still streaming into that transcript
     /// — dropping it would render the line's tail without its head (#489).
     pub(super) fn start_new_conversation(&mut self) {
+        self.rail.bound = None;
+        if self.input.is_empty() {
+            if let Some(draft) = self.rail.drafts.remove(&None) {
+                (self.input, self.cursor_pos) = draft;
+            }
+        }
         self.workspace = Default::default();
         self.browser.save_positions();
+        let ambient = std::mem::take(&mut self.browser.ambient);
         self.browser = super::browser::Browser::for_home(
             self.coven_home.as_deref(),
             self.project_root.as_deref(),
         );
+        self.browser.ambient = ambient;
         self.codex_header = CodexHeader::Closed;
         self.origins.clear();
         self.work = None;
@@ -1084,6 +1289,14 @@ impl App {
         let cmd = parts[0].to_lowercase();
         let arg = parts.get(1).map(|s| s.trim()).unwrap_or("");
 
+        if let Some(tab) = collection_command(&cmd, self.native_chat) {
+            if arg.is_empty() {
+                self.open_collection(tab);
+            } else {
+                self.push_system_message(&format!("Type {cmd} and press / to filter records."));
+            }
+            return SlashCommandResult::Handled;
+        }
         match cmd.as_str() {
             "/work" => {
                 self.request_work(arg);
@@ -1100,6 +1313,18 @@ impl App {
                 }
                 SlashCommandResult::Handled
             }
+            "/focus" => {
+                if self.native_chat {
+                    self.focus_chat = !self.focus_chat;
+                } else {
+                    self.push_system_message("Focus is available in coven tui --native.");
+                }
+                SlashCommandResult::Handled
+            }
+            "/background" => {
+                self.open_gallery();
+                SlashCommandResult::Handled
+            }
             "/diagnostics" => {
                 self.show_diagnostics = !self.show_diagnostics;
                 self.push_system_message(if self.show_diagnostics {
@@ -1110,7 +1335,11 @@ impl App {
                 SlashCommandResult::Handled
             }
             "/help" | "/h" => {
-                self.toggle_help();
+                if self.native_chat {
+                    self.key_guide = !self.key_guide;
+                } else {
+                    self.toggle_help();
+                }
                 SlashCommandResult::Handled
             }
             "/clear" | "/cls" => {
@@ -1278,6 +1507,14 @@ impl App {
                         self.record_delegation(caller_id, callee_id, prompt, &session.id);
                     }
                 }
+            }
+            CastIntent::OpenAllSessions if self.native_chat => {
+                self.push_system_message(
+                    "Use coven sessions --all in a shell to include archived sessions.",
+                );
+            }
+            CastIntent::OpenSessions if self.native_chat => {
+                self.open_collection(0);
             }
             CastIntent::OpenSessions | CastIntent::OpenAllSessions => {
                 self.refresh_sessions();
@@ -1538,6 +1775,13 @@ impl App {
         }
     }
 
+    fn bind_chat_session(&mut self, session: &store::SessionRecord) {
+        self.rail.bound = None;
+        self.workspace.bind(session);
+        self.browser.bind_activity(session);
+        self.refresh_rail();
+    }
+
     fn run_harness_prompt(&mut self, harness: &str, prompt: &str) -> Option<store::SessionRecord> {
         self.run_turn(harness, prompt, None)
     }
@@ -1571,17 +1815,22 @@ impl App {
         // already have a long-lived stream session for this harness, send
         // the next user message into it instead of cold-starting a new
         // daemon session.
-        if stream {
+        if stream && work_root.is_none() {
             if let Some(stream_id) = self.harness_stream_session_ids.get(harness).cloned() {
                 if self.active_session_id.as_ref() != Some(&stream_id) {
                     self.last_event_seq = self.stream_cursors.get(&stream_id).copied();
                     self.workspace = Default::default();
                     self.browser.reset_review();
                     if let Ok(session) = self.client.get_session(&stream_id) {
-                        self.workspace.bind(&session);
+                        self.bind_chat_session(&session);
                     }
                 }
                 self.select_chat_agent(harness);
+                if self.home.enabled {
+                    self.home
+                        .session_faces
+                        .insert(stream_id.clone(), self.home.order);
+                }
                 self.active_session_id = Some(stream_id.clone());
                 self.active_session_harness = Some(harness.to_string());
                 self.chat_owns_active_session = true;
@@ -1607,6 +1856,9 @@ impl App {
         };
         let result = LaunchRequest::for_current_dir(harness, prompt).map(|mut request| {
             request.launch_mode = launch_mode;
+            if self.home.enabled {
+                request.model = self.home.models.get(harness).cloned();
+            }
             request.work_root = work_root.map(ToOwned::to_owned);
             let request = match hint {
                 Some(hint) => request.with_conversation(hint),
@@ -1622,7 +1874,7 @@ impl App {
             Ok(session) => {
                 self.select_chat_agent(harness);
                 self.browser.reset_review();
-                self.workspace.bind(&session);
+                self.bind_chat_session(&session);
                 self.codex_header =
                     if harness == "codex" && !self.harness_conversation_ids.contains_key("codex") {
                         CodexHeader::Open
@@ -1631,14 +1883,28 @@ impl App {
                     };
                 self.remember_origin(harness, &session.id);
                 self.persist_conversations();
+                if self.home.enabled {
+                    self.home
+                        .session_faces
+                        .insert(session.id.clone(), self.home.order);
+                    self.sessions.retain(|s| s.id != session.id);
+                    self.sessions.insert(0, session.clone());
+                    self.rebuild_session_overlay_entries();
+                }
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = true;
                 self.last_event_seq = None;
                 self.reset_event_poll_failures();
                 if launch_mode == crate::harness::HarnessLaunchMode::Stream {
+                    // Retain ownership for cancellation, never for chat reuse.
+                    let key = if harness == "agy" && work_root.is_some() {
+                        format!("agy-edit:{}", session.id)
+                    } else {
+                        harness.to_string()
+                    };
                     self.harness_stream_session_ids
-                        .insert(harness.to_string(), session.id.clone());
+                        .insert(key, session.id.clone());
                 }
                 self.push_system_message("Connected. Waiting for the reply.");
                 self.poll_session_events();
@@ -1827,7 +2093,7 @@ impl App {
         match self.resolve_session_reference(session_id) {
             Ok(session) => {
                 self.browser.reset_review();
-                self.workspace.bind(&session);
+                self.bind_chat_session(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 self.chat_owns_active_session = false;
@@ -1873,7 +2139,7 @@ impl App {
             Ok(session) => {
                 self.push_system_message(&format!("Summoned session {session_id}."));
                 self.browser.reset_review();
-                self.workspace.bind(&session);
+                self.bind_chat_session(&session);
                 self.active_session_id = Some(session.id.clone());
                 self.active_session_harness = Some(session.harness.clone());
                 // Summon attaches to an externally-spawned (or
@@ -1923,6 +2189,10 @@ impl App {
     /// down (#451: a sacrificed session kept rendering until the next overlay
     /// toggle, and re-sacrificing it reported "session not found").
     fn remove_session_from_list(&mut self, session_id: &str) {
+        self.rail
+            .rows
+            .retain(|(session, _)| session.id != session_id);
+        self.refresh_rail();
         self.sessions.retain(|session| session.id != session_id);
         self.rebuild_session_overlay_entries();
     }
@@ -1945,7 +2215,15 @@ impl App {
         self.browser.import_reply(reply.as_deref());
     }
 
-    pub(super) fn review_session(&mut self) {
+    pub(super) fn open_collection(&mut self, tab: usize) {
+        self.key_guide = false;
+        self.show_help = false;
+        self.show_session_overlay = false;
+        self.rail.focused = false;
+        self.browser.open_collections(tab);
+    }
+
+    fn review_session(&mut self) {
         let timeline = &self.workspace.timeline;
         let id = self
             .active_session_id
@@ -1960,13 +2238,14 @@ impl App {
     }
 
     pub(super) fn browse(&mut self, event: crossterm::event::Event) {
-        if matches!(event,crossterm::event::Event::Key(k) if k.code==crossterm::event::KeyCode::F(3) && k.kind==crossterm::event::KeyEventKind::Press)
-        {
-            self.review_session();
+        self.browser.event(event);
+        if let Some((session, count)) = self.browser.read_chat.take() {
+            self.read_project_chat(session, count);
             return;
         }
-
-        self.browser.event(event);
+        if self.browser.draft.is_some() {
+            self.rail.history = None;
+        }
         if let Some((session, subject)) = self.browser.draft.take() {
             self.stage_follow_up(session, subject);
             return;
@@ -1993,6 +2272,18 @@ impl App {
 
     fn rebuild_session_overlay_entries(&mut self) {
         self.session_overlay_entries = collapse_session_overlay_indices(&self.sessions);
+        if self.home.enabled {
+            let prior: HashSet<_> = self
+                .session_overlay_entries
+                .iter()
+                .flat_map(|(i, _)| self.first_turns(&self.sessions[*i]))
+                .collect();
+            self.session_overlay_entries.retain(|(i, _)| {
+                let s = &self.sessions[*i];
+                s.conversation_id.is_some() || s.harness != "codex" || !prior.contains(&s.id)
+            });
+            super::render::home::refresh(self);
+        }
     }
 
     /// The Coven home for store-backed views and exports: the app-pinned
@@ -2446,7 +2737,7 @@ impl App {
                     self.flush_pending_agent_buffer();
                     let label = name.as_deref().unwrap_or("tool");
                     if let Some(denial) = denial {
-                        self.push_tool_message(&format!("{denial} · F3 Review"));
+                        self.push_tool_message(&format!("{denial} · F3 Sessions"));
                         continue;
                     }
                     let notice = match detail {
@@ -2461,7 +2752,7 @@ impl App {
                     self.is_responding = false;
                     self.responding_since = None;
                     if let Some(denial) = denial {
-                        self.push_tool_message(&format!("{denial} · F3 Review"));
+                        self.push_tool_message(&format!("{denial} · F3 Sessions"));
                     }
                     // A turn can die (rate limit, auth expiry, max-turns
                     // abort) — surface why instead of letting the spinner
@@ -2575,8 +2866,10 @@ impl App {
         }
         let sender = self.active_agent_label().to_string();
         if self.streaming_mode.is_live() {
+            let message_count = self.messages.len();
             if let Some(last) = self.messages.last_mut() {
                 if matches!(last.role, MessageRole::Agent) && last.sender == sender {
+                    self.transcript.invalidate_last(message_count);
                     truncate_suffix_chars(&mut last.content, chars);
                 }
             }
@@ -2790,9 +3083,22 @@ impl App {
             }
             return;
         }
+        if self.home.enabled && matches!(event.kind.as_str(), "exit" | "kill") {
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == event.session_id) {
+                session.status = event_payload_text(event, "status").unwrap_or_else(|| {
+                    if event.kind == "kill" {
+                        "killed".into()
+                    } else {
+                        "exited".into()
+                    }
+                });
+            }
+        }
         let data = (event.kind == "output")
             .then(|| event_payload_text(event, "data"))
             .flatten();
+        self.browser
+            .record_activity(event, data.as_deref().unwrap_or_default());
         self.browser.observe_session(&event.session_id, &event.kind);
         self.workspace.timeline.observe(
             &event.session_id,
@@ -3000,7 +3306,8 @@ impl App {
     pub(super) fn tick_timeout(&self) -> Option<Duration> {
         if self.is_responding
             || self.workspace.open
-            || self.browser.busy()
+            || self.rail.loading()
+            || self.browser.needs_poll()
             || self.browser.following()
         {
             return Some(CHAT_TICK_INTERVAL.saturating_sub(self.last_tick.elapsed()));
@@ -3033,7 +3340,11 @@ impl App {
         }
         let session_changed = self.poll_session_events();
         let page_changed = self.browser.poll();
+        let rail_changed = self.poll_rail();
+        let replay_changed = self.poll_chat_history();
         self.workspace.poll(self.coven_home.as_deref())
+            || replay_changed
+            || rail_changed
             || page_changed
             || spinner_changed
             || session_changed
@@ -3059,43 +3370,37 @@ impl App {
 
     pub(super) fn delete_char_before_cursor(&mut self) {
         if self.cursor_pos > 0 {
-            let prev = self.input[..self.cursor_pos]
-                .chars()
-                .last()
-                .map(|c| c.len_utf8())
-                .unwrap_or(0);
-            self.cursor_pos -= prev;
-            self.input.remove(self.cursor_pos);
+            let end = self.cursor_pos;
+            self.move_cursor_left();
+            self.input.drain(self.cursor_pos..end);
             self.reset_slash_popup_state_on_edit();
         }
     }
 
     pub(super) fn delete_char_at_cursor(&mut self) {
         if self.cursor_pos < self.input.len() {
-            self.input.remove(self.cursor_pos);
+            let start = self.cursor_pos;
+            self.move_cursor_right();
+            self.input.drain(start..self.cursor_pos);
+            self.cursor_pos = start;
             self.reset_slash_popup_state_on_edit();
         }
     }
 
     pub(super) fn move_cursor_left(&mut self) {
-        if self.cursor_pos > 0 {
-            let prev = self.input[..self.cursor_pos]
-                .chars()
-                .last()
-                .map(|c| c.len_utf8())
-                .unwrap_or(0);
-            self.cursor_pos -= prev;
+        use unicode_segmentation::UnicodeSegmentation;
+        if let Some((i, _)) = self.input[..self.cursor_pos]
+            .grapheme_indices(true)
+            .next_back()
+        {
+            self.cursor_pos = i;
         }
     }
 
     pub(super) fn move_cursor_right(&mut self) {
-        if self.cursor_pos < self.input.len() {
-            let next = self.input[self.cursor_pos..]
-                .chars()
-                .next()
-                .map(|c| c.len_utf8())
-                .unwrap_or(0);
-            self.cursor_pos += next;
+        use unicode_segmentation::UnicodeSegmentation;
+        if let Some(cluster) = self.input[self.cursor_pos..].graphemes(true).next() {
+            self.cursor_pos += cluster.len();
         }
     }
 
@@ -3123,7 +3428,12 @@ impl App {
     }
 
     pub(super) fn slash_suggestions(&self) -> Vec<&'static SlashCommand> {
-        if self.slash_popup_dismissed {
+        if self.slash_popup_dismissed
+            || (self.native_chat
+                && (self.work_pending()
+                    || self.has_pending_cast_confirmation()
+                    || self.drafting_follow_up()))
+        {
             return Vec::new();
         }
         let raw = self.input.as_str();
@@ -3140,6 +3450,12 @@ impl App {
         SLASH_COMMANDS
             .iter()
             .filter(|cmd| {
+                if !self.native_chat
+                    && (cmd.name == "/focus"
+                        || collection_command(cmd.name, true).is_some_and(|tab| tab != 0))
+                {
+                    return false;
+                }
                 if prefix == "/" {
                     matches!(cmd.name, "/agent" | "/new" | "/work" | "/help")
                 } else {
@@ -3321,6 +3637,21 @@ fn is_local_clear_command(input: &str) -> bool {
     matches!(command.as_str(), "/clear" | "/cls")
 }
 
+fn collection_command(input: &str, native: bool) -> Option<usize> {
+    if !native || !input.starts_with('/') || input.len() > 12 {
+        return None;
+    }
+    match input.to_ascii_lowercase().as_str() {
+        "/sessions" | "/session" => Some(0),
+        "/connections" | "/providers" | "/accounts" | "/harnesses" => {
+            Some(super::browser::CONNECTIONS)
+        }
+        "/familiars" => Some(super::browser::FAMILIARS),
+        "/chats" => Some(super::browser::CHATS),
+        _ => None,
+    }
+}
+
 fn is_chat_local_slash(input: &str) -> bool {
     let command = input
         .split_whitespace()
@@ -3332,6 +3663,14 @@ fn is_chat_local_slash(input: &str) -> bool {
         "/help"
             | "/work"
             | "/browser"
+            | "/background"
+            | "/focus"
+            | "/chats"
+            | "/connections"
+            | "/providers"
+            | "/accounts"
+            | "/familiars"
+            | "/harnesses"
             | "/diagnostics"
             | "/workspace"
             | "/h"
@@ -3898,6 +4237,7 @@ where
 #[cfg(test)]
 pub(super) mod tests {
     include!("app/review_tests.rs");
+    include!("app/chrome_tests.rs");
     use super::*;
     use crate::store::{EventRecord, SessionRecord};
     use crate::tui::chat::client::{
@@ -4100,6 +4440,46 @@ pub(super) mod tests {
         (app, mirror)
     }
 
+    #[test]
+    fn backgrounds_are_local_and_survive_stream_changes_reset_and_restart() {
+        use crate::tui::chat::{ambient::Motion, scenes::Scene};
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let new = || app_with_persistence(Default::default(), home.path(), root.path()).0;
+        let mut app = new();
+        assert!(is_chat_local_slash("/background"));
+        app.input = "/background".into();
+        app.handle_input();
+        assert_eq!(app.preview_background, Some(Background::default()));
+        let choice = Background {
+            scene: Scene::Moth,
+            motion: Motion::Silk,
+            hide_art: false,
+            palette: crate::tui::chat::ambient::Palette::Mono,
+        };
+        app.preview_background = Some(choice);
+        assert!(render_app_plain(&mut app, 80, 24).contains("Moth"));
+        assert!(!settings::settings_path(home.path()).exists());
+        app.save_background();
+        app.handle_slash_command("/stream off");
+        app.clear_transcript();
+        assert_eq!(app.browser.ambient.background, choice);
+        let mut restarted = new();
+        assert_eq!(restarted.browser.ambient.background, choice);
+        assert!(!restarted.streaming_mode().is_live());
+        restarted.open_gallery();
+        restarted.preview_background = Some(Background {
+            scene: Scene::Psyche,
+            motion: Motion::Off,
+            hide_art: true,
+            ..Default::default()
+        });
+        restarted.save_background();
+        assert_eq!(new().browser.ambient.background.motion, Motion::Off);
+        assert!(new().browser.ambient.background.hide_art);
+        assert!(!new().streaming_mode().is_live());
+    }
+
     pub(in crate::tui::chat) fn test_session(
         id: &str,
         harness: &str,
@@ -4187,6 +4567,81 @@ pub(super) mod tests {
             SlashCommandResult::Unknown(command) => assert_eq!(command, "/unknown"),
             other => panic!("expected unknown command result, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn full_width_chat_reflows_activity_without_dispatching_the_draft() {
+        use crate::tui::chat::render::ChatAction;
+        use crossterm::event::KeyCode;
+        let (mut app, client) = app_with_client(RecordingChatClient::default());
+        app.insert_str("draft 雨");
+        let wide = render_app_plain(&mut app, 185, 62);
+        assert!(wide.lines().next().unwrap().find("Coven").unwrap() > 150);
+        assert!(wide.lines().any(|line| line.starts_with("  › draft")));
+        let session = test_session("live", "codex", "demo", "running");
+        app.bind_chat_session(&session);
+        app.push_event_message(&output_event(
+            1,
+            "live",
+            "exec\ncargo test in /tmp/project\n",
+        ));
+        let idle = render_app_plain(&mut app, 185, 62);
+        assert!(idle.contains("No result") && !idle.contains("Session activity"));
+        assert!(app
+            .chat_hits
+            .iter()
+            .any(|(r, action)| r.right() == 185 && matches!(action, ChatAction::Activity)));
+        assert!(app.browser.activity_key(KeyCode::BackTab));
+        app.push_event_message(&output_event(
+            2,
+            "live",
+            " exited 1 in 125ms:\ntest result: FAILED. 2 passed; 1 failed; 0 ignored;\n",
+        ));
+        app.push_event_message(&output_event(
+            3,
+            "live",
+            "exec\ncargo check in /tmp/project\n succeeded in 2ms:\n",
+        ));
+        let frame = render_app_plain(&mut app, 185, 62);
+        assert!(
+            frame.contains("Session activity") && frame.contains("› × Tests failed"),
+            "{frame}"
+        );
+        assert!(app
+            .chat_hits
+            .iter()
+            .any(|(r, action)| r.right() == 185 && matches!(action, ChatAction::Inspect(_))));
+        let small = render_app_plain(&mut app, 44, 14);
+        assert!(small.contains("Tests failed · reported") && !small.contains("Session activity"));
+        assert!(app.browser.activity_key(KeyCode::Up));
+        assert!(render_app_plain(&mut app, 80, 24).contains("Command succeeded"));
+        assert!(app.browser.activity_key(KeyCode::Esc));
+        let closed = render_app_plain(&mut app, 185, 62);
+        assert!(!closed.contains("Session activity") && closed.contains("Tests failed · reported"));
+        assert!(app.chat_hits.iter().any(|(r, action)| r.x == 0
+            && r.y == 57
+            && r.width > 160
+            && r.height == 1
+            && matches!(action, ChatAction::Inspect(_))));
+        for (width, height) in [(9, 4), (10, 5), (37, 12), (38, 12), (116, 20), (240, 64)] {
+            render_app_plain(&mut app, width, height);
+        }
+        assert_eq!(app.input, "draft 雨");
+        app.switch_agent_by_index(1);
+        assert!(!render_app_plain(&mut app, 185, 62).contains("Session activity"));
+        app.switch_agent_by_index(0);
+        app.bind_chat_session(&test_session("other", "codex", "new", "running"));
+        app.browser.record_activity(
+            &output_event(4, "live", ""),
+            "exec\ncargo test in /tmp/project\n",
+        );
+        assert!(!render_app_plain(&mut app, 185, 62).contains("Session activity"));
+        assert!(client.launched.borrow().is_empty());
+        assert!(!client
+            .calls
+            .borrow()
+            .iter()
+            .any(|s| s.starts_with("input:")));
     }
 
     #[test]
@@ -4377,6 +4832,70 @@ pub(super) mod tests {
             !transcript.contains("Run `coven daemon status`"),
             "daemon status should render inline, not hand the user back to the shell:\n{transcript}"
         );
+    }
+
+    #[test]
+    fn sessions_shortcut_matches_slash_command_during_a_live_turn() {
+        let (mut app, mirror) = app_with_client(RecordingChatClient::default());
+        app.prefer_live_chat();
+        app.active_session_id = Some("live".into());
+        app.is_responding = true;
+        let before = mirror.calls.borrow().len();
+        app.insert_str("/sessions");
+        app.handle_input();
+        let inspector = render_app_plain(&mut app, 132, 42);
+        assert!(inspector.contains("Recent sessions") && inspector.contains("Connections"));
+
+        app.browser.open = false;
+        app.insert_str("unsent");
+        app.review_session();
+        assert!(render_app_plain(&mut app, 132, 42).contains("Session review"));
+        app.open_collection(0);
+        assert_eq!(render_app_plain(&mut app, 132, 42), inspector);
+        assert_eq!(app.input, "unsent");
+        assert_eq!(app.active_session_id(), Some("live"));
+        assert!(app.is_responding);
+        assert_eq!(mirror.calls.borrow().len(), before);
+    }
+
+    #[test]
+    fn collection_commands_are_local_while_drafting_a_follow_up() {
+        for command in [
+            "/sessions",
+            "/connections",
+            "/providers",
+            "/accounts",
+            "/familiars",
+            "/harnesses",
+            "/chats",
+        ] {
+            let (mut app, mirror) = app_with_client(RecordingChatClient::default());
+            app.prefer_live_chat();
+            app.follow_up = Some(test_session("previous", "codex", "pending", "completed"));
+            let before = mirror.calls.borrow().len();
+            app.insert_str(command);
+            app.handle_input();
+            assert!(app.browser.open && app.drafting_follow_up());
+            assert_eq!(mirror.calls.borrow().len(), before);
+            assert!(!app.show_session_overlay);
+            let frame = render_app_plain(&mut app, 132, 42);
+            let expected = match command {
+                "/providers" | "/accounts" | "/harnesses" => "connections",
+                _ => &command[1..],
+            };
+            assert!(frame.to_lowercase().contains(expected));
+            assert_eq!(
+                collection_command(command, true),
+                collection_command(&format!("/{expected}"), true)
+            );
+            use crate::tui::chat::ambient::Motion;
+            app.browser.ambient.background.motion = Motion::Off;
+            render_app_plain(&mut app, 132, 42);
+            assert!(app.browser.ambient.wait(Instant::now(), None).is_none());
+            app.browser.ambient.background.motion = Motion::Silk;
+            render_app_plain(&mut app, 132, 42);
+            assert!(app.browser.ambient.wait(Instant::now(), None).is_some());
+        }
     }
 
     #[test]
@@ -7495,6 +8014,53 @@ pub(super) mod tests {
             .messages
             .iter()
             .any(|message| message.content.contains("placeholder response")));
+    }
+
+    #[test]
+    fn home_sends_through_the_existing_client_and_preserves_reply_authorship() {
+        let (mut app, client) = app_with_client(RecordingChatClient::default());
+        app.home.enable();
+        app.home.order = 1;
+        app.insert_str("Review edge cases");
+        app.handle_input();
+        let id = app
+            .active_session_id()
+            .expect("launched session")
+            .to_owned();
+        assert_eq!(client.launched.borrow().len(), 1);
+        assert_eq!(client.launched.borrow()[0].prompt, "Review edge cases");
+        assert_eq!(client.launched.borrow()[0].harness, "codex");
+        assert_eq!(app.home.session_faces.get(&id), Some(&1));
+        assert!(app.familiar_id.is_none());
+        app.push_event_message(&output_event(1, &id, "Review finished.\n"));
+        app.push_event_message(&terminal_event(2, &id, "exit"));
+        assert_eq!(app.sessions[0].status, "completed");
+        app.home.order = 2;
+        let text = render_app_plain(&mut app, 120, 35);
+        assert!(text.contains("Review finished."), "{text}");
+        assert!(
+            text.contains("Silk") && text.contains("Message Vesper"),
+            "{text}"
+        );
+        assert!(app.active_session_id().is_none());
+        assert_eq!(client.launched.borrow().len(), 1);
+    }
+
+    #[test]
+    fn home_does_not_relabel_an_external_session_as_the_selected_profile() {
+        let (mut app, _) = app_with_client(RecordingChatClient::default());
+        app.home.enable();
+        app.active_session_id = Some("outside".to_owned());
+        app.chat_owns_active_session = false;
+        app.active_session_harness = Some("codex".to_owned());
+        app.push_agent_message("Outside", "External message");
+        assert!(app.home.authors.is_empty());
+        let text = render_app_plain(&mut app, 120, 35);
+        assert!(
+            text.contains("External message") && text.contains("Outside"),
+            "{text}"
+        );
+        assert!(!text.contains("Jev"));
     }
 
     #[test]

@@ -7,7 +7,6 @@ const ROUTES: &[(char, &str)] = &[
     ('1', "Session review"),
     ('0', "GitHub"),
     ('l', "Saved pages"),
-    ('g', "Generate a page"),
     ('6', "Documentation"),
     ('8', "Quick guide"),
 ];
@@ -45,21 +44,31 @@ impl Browser {
     }
 
     pub(super) fn palette_view(&mut self, f: &mut Frame, area: Rect, i: usize) {
+        let roomy = area.height >= 15;
         let pane = area.inner(Margin::new(
             area.width.saturating_sub(58) / 2,
-            area.height.saturating_sub(13) / 2,
+            area.height.saturating_sub(if roomy { 15 } else { 13 }) / 2,
         ));
+        self.windows.push((pane, color(SURFACE)));
         fill(f, pane, SURFACE_STRONG);
-        let block = Block::bordered().border_style(ink(BORDER_DIM));
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(ink(BORDER_DIM));
         let inner = block.inner(pane);
         f.render_widget(block, pane);
         line(f, row(inner, 0), "  ✦  Go to", strong());
-        let height = inner.height.saturating_sub(4) as usize;
+        let height = inner.height.saturating_sub(if roomy { 6 } else { 4 }) as usize;
         let top = i
             .saturating_sub(height / 2)
             .min(ROUTES.len().saturating_sub(height));
         for (at, (n, (k, text))) in ROUTES.iter().enumerate().skip(top).take(height).enumerate() {
-            let r = row(inner, at as u16 + 2);
+            let card = roomy && i == n;
+            let y = inner.y + at as u16 + 2 + if roomy && n > i { 2 } else { 0 };
+            let hit = Rect::new(inner.x + 1, y, inner.width - 2, if card { 3 } else { 1 });
+            if card {
+                Self::selection_card(&mut self.windows, f, hit);
+            }
+            let r = hit.inner(Margin::new(1, u16::from(card)));
             let mark = if i == n { "›" } else { " " };
             line(
                 f,
@@ -67,7 +76,7 @@ impl Browser {
                 format!(" {mark} {}   {text}", k.to_ascii_uppercase()),
                 if i == n { selected() } else { ink(TEXT) },
             );
-            self.hits.push((r, Hit::Key(K::Char(*k))));
+            self.hits.push((hit, Hit::Key(K::Char(*k))));
         }
         line(
             f,

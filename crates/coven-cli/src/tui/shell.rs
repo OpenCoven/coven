@@ -85,17 +85,34 @@ pub(crate) struct MagicalTuiItem {
     pub(crate) action: MagicalTuiAction,
 }
 
-/// The OpenCoven crown, downsampled from `brand/logo/opencoven-mark.svg` to
-/// half-block cells. Foreground glyphs only — no surface fill, so the canvas
-/// stays `--oc-surface-0` per the Cast TUI contract §2.4.
-const MASTHEAD_ART: [&str; 5] = [
-    "          \u{2584}\u{2584}          ",
-    "        \u{2584}\u{2588}\u{2588}\u{2588}\u{2588}\u{2584}        ",
-    "\u{2588}\u{2588}\u{2588}\u{2588}\u{2584}\u{2584}\u{2588}\u{2588}\u{2580}\u{2580}  \u{2580}\u{2580}\u{2588}\u{2588}\u{2584}\u{2584}\u{2588}\u{2588}\u{2588}\u{2588}",
-    " \u{2588}\u{2588}  \u{2580}\u{2580}\u{2588}\u{2588}\u{2584}  \u{2584}\u{2588}\u{2588}\u{2580}\u{2580} \u{2584}\u{2588}\u{2588} ",
-    "  \u{2580}\u{2580}\u{2588}\u{2588}\u{2584}\u{2584}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2584}\u{2584}\u{2588}\u{2588}\u{2580}\u{2580}  ",
+/// Hand-tuned half-block samples of the OpenCoven mark. A terminal cell
+/// is roughly twice as tall as it is wide. Keep the tip, the two cutouts
+/// and the base symmetric at each size instead of stretching the glyphs.
+const SMALL_CROWN: [&str; 4] = ["    ▄▄    ", "▄▄ █▀▀█ ▄▄", "▀█▄█  █▄█▀", " ▀▄▄██▄▄▀ "];
+const MEDIUM_CROWN: [&str; 5] = [
+    "     ▄▄     ",
+    "    ▄██▄    ",
+    "█▄▄█▀  ▀█▄▄█",
+    " █ ▀█▄▄█▀ █ ",
+    "  ▀▄▄██▄▄▀  ",
 ];
-const MASTHEAD_WIDTH: usize = 22;
+const LARGE_CROWN: [&str; 6] = [
+    "      ▄▄      ",
+    "     ▄██▄     ",
+    "▄▄  ▄█▀▀█▄  ▄▄",
+    "█▀██▀    ▀██▀█",
+    " █▄▀█▄  ▄█▀▄█ ",
+    "  ▀█▄████▄█▀  ",
+];
+
+pub(super) fn crown(width: usize, height: usize) -> &'static [&'static str] {
+    match (width, height) {
+        (96.., 24..) => &LARGE_CROWN,
+        (56.., 15..) => &MEDIUM_CROWN,
+        (24.., 9..) => &SMALL_CROWN,
+        _ => &[],
+    }
+}
 
 /// Terminal rows needed before the masthead earns its space. Below this the
 /// launcher keeps the single-line identity from contract §2.5 — density wins
@@ -1181,6 +1198,7 @@ fn dispatch_via_daemon(
         .unwrap_or_else(|| prompt.chars().take(48).collect());
 
     let launch = LaunchRequest {
+        model: None,
         work_root: None,
         id: Uuid::new_v4().to_string(),
         project_root: project_root.to_string_lossy().into_owned(),
@@ -2163,8 +2181,11 @@ fn render_magical_tui_frame_with_mode_and_width(
     //    exception from DESIGN.md §6, not a general license to decorate: it
     //    only renders where there is color to carry the ramp and vertical room
     //    to spend, and it never fills a surface.
-    if masthead_is_visible(mode, inner_width, rows) {
-        push_masthead(&mut frame, mode, inner_width);
+    if mode != theme::TerminalMode::NoColor && rows >= MASTHEAD_MIN_ROWS {
+        let art = crown(inner_width, rows);
+        if !art.is_empty() {
+            push_masthead(&mut frame, mode, inner_width, art);
+        }
     }
     push_line(
         &mut frame,
@@ -2366,17 +2387,6 @@ fn magical_tui_command_row(selected: bool, item: &MagicalTuiItem) -> String {
     format!("{pointer} {:<10} {}", item.slash, item.label)
 }
 
-/// Whether the launcher has both the color and the room to crown itself.
-///
-/// `NoColor` is a hard no: the ramp is the whole point, and the plain frame is
-/// a documented line-oriented contract that piped output and the design tests
-/// depend on staying austere.
-fn masthead_is_visible(mode: theme::TerminalMode, inner_width: usize, rows: usize) -> bool {
-    mode != theme::TerminalMode::NoColor
-        && rows >= MASTHEAD_MIN_ROWS
-        && inner_width >= MASTHEAD_WIDTH
-}
-
 /// Push the crown, one row per ramp step.
 ///
 /// Left-aligned on the same grid as every other row in the frame: the launcher
@@ -2386,10 +2396,10 @@ fn masthead_is_visible(mode: theme::TerminalMode, inner_width: usize, rows: usiz
 ///
 /// The ramp runs `PURPLE_1 → PURPLE_3` top to bottom — the terminal analog of
 /// `--oc-gradient-signature`.
-fn push_masthead(frame: &mut String, mode: theme::TerminalMode, inner_width: usize) {
+fn push_masthead(frame: &mut String, mode: theme::TerminalMode, inner_width: usize, rows: &[&str]) {
     let reset = theme::Reset::with_mode(mode);
-    let last = MASTHEAD_ART.len().saturating_sub(1).max(1);
-    for (index, art) in MASTHEAD_ART.iter().enumerate() {
+    let last = rows.len() - 1;
+    for (index, art) in rows.iter().enumerate() {
         let tint = theme::brand::PURPLE_1.lerp(theme::brand::PURPLE_3, index as f32 / last as f32);
         push_line(
             frame,
@@ -2542,7 +2552,7 @@ mod masthead_tests {
 
     #[test]
     fn masthead_yields_to_a_narrow_terminal() {
-        let rendered = frame(theme::TerminalMode::TrueColor, MASTHEAD_WIDTH - 1, 40);
+        let rendered = frame(theme::TerminalMode::TrueColor, 23, 40);
         assert!(!has_crown(&rendered), "crown never renders clipped");
     }
 
@@ -2562,13 +2572,23 @@ mod masthead_tests {
     }
 
     #[test]
-    fn masthead_art_rows_share_one_width() {
-        for art in MASTHEAD_ART {
-            assert_eq!(
-                art.chars().count(),
-                MASTHEAD_WIDTH,
-                "every art row is exactly MASTHEAD_WIDTH: {art:?}"
-            );
+    fn crown_fits_both_dimensions_and_stays_symmetric() {
+        for (width, height, expected) in [
+            (23, 64, 0),
+            (240, 8, 0),
+            (24, 9, 10),
+            (95, 15, 12),
+            (96, 23, 12),
+            (96, 24, 14),
+            (185, 62, 14),
+            (240, 10, 10),
+        ] {
+            let rows = crown(width, height);
+            assert_eq!(rows.first().map_or(0, |row| row.chars().count()), expected);
+            for row in rows {
+                assert_eq!(row.chars().count(), expected);
+                assert!(row.chars().eq(row.chars().rev()), "{row}");
+            }
         }
     }
 

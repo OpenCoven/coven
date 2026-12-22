@@ -4,6 +4,7 @@
 //!   ingest  <path> --familiar <name>   Ingest a file or directory
 //!   search  <query> [--familiar <name>] [--k <n>]  Semantic search
 //!   status                             Index stats
+//!   compare --owner <dir> --copy <dir> Compare one approved source on an offline copy
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -38,6 +39,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Compare one approved source to a disposable offline snapshot (Unix).
+    Compare {
+        /// Private directory containing the owner's scope.json and current.txt
+        #[arg(long)]
+        owner: PathBuf,
+        /// Separate private directory containing only the selected snapshot.sqlite3
+        #[arg(long)]
+        copy: PathBuf,
+    },
     /// Ingest a file or directory into archival memory
     Ingest {
         /// Path to file or directory
@@ -69,6 +79,17 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Cmd::Compare { owner, copy } = &cli.command {
+        // Never open the regular store. Its normal open initializes schema and permissions.
+        if cli.index.is_none() && cli.db.is_none() {
+            if let Some(report) = coven_memory::ingest::comparison::compare(owner, copy) {
+                println!("{report}");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("archival comparison unavailable");
+    }
 
     let index_path = cli.index.unwrap_or_else(default_index_path);
     let db_path = cli.db.unwrap_or_else(default_db_path);
@@ -169,7 +190,9 @@ fn main() -> Result<()> {
             println!("  Indexed:  {indexed} vectors in turbovec");
             println!("────────────────────────────────────────────────────");
         }
-        Cmd::Rebuild { .. } => unreachable!("rebuild is handled before loading the old index"),
+        Cmd::Rebuild { .. } | Cmd::Compare { .. } => {
+            unreachable!("handled before opening the index")
+        }
     }
 
     Ok(())

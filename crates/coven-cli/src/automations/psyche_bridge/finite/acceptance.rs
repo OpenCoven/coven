@@ -1,6 +1,7 @@
 //! Register restrictions only. The historical reader cannot grant authority.
 //! A signed decision and explicit single-use owner confirmation bind the full
 //! projection. Registration and consumption commit together or both roll back.
+mod inspection;
 mod lifecycle;
 use super::*;
 use crate::automations::{owner_grants, threads_decisions as threads};
@@ -61,6 +62,13 @@ enum Command {
     Withdraw { ticket: Ticket },
     #[serde(rename = "coven.automations.psyche.finite.lookup.v1")]
     Lookup { operation: Uuid },
+    #[serde(rename = "coven.automations.psyche.finite.inspect.v1")]
+    Inspect {
+        automation_id: String,
+        expected_revision: u64,
+        #[serde(default, deserialize_with = "inspection::supplied_revision")]
+        agreement_revision: Option<u8>,
+    },
     #[serde(rename = "coven.automations.psyche.finite.status.v1")]
     Status {
         ticket: Ticket,
@@ -146,6 +154,18 @@ impl Candidate {
         }
         let (def, definition) =
             definition_at_revision(conn, &self.automation_id, self.expected_revision)?;
+        if super::super::report::enabled(&def) {
+            ensure!(
+                v["response"] == "Observe"
+                    && v["repairs"] == 0
+                    && (1..=super::super::report::MAX_CHECKS).contains(&number(v, "checks")?),
+                "disposable reports are observation only"
+            );
+            super::super::report::project(
+                &authority_keys::store_home(conn).context("missing home")?,
+                &def,
+            )?;
+        }
         let familiar = def.familiar_id.context("missing familiar")?;
         let live =
             crate::familiar_ledger::live_head(conn, &familiar)?.context("missing identity")?;
@@ -228,7 +248,7 @@ fn pending(conn: &Connection, op: Uuid) -> Result<(Ticket, Value)> {
  [op.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
     let proposal: Value = serde_json::from_str(&body)?;
     let ticket: Ticket = serde_json::from_value(proposal["ticket"].clone())?;
-    let d = threads::recorded(conn, &id)?.map_err(|_| anyhow!("invalid decision"))?;
+    let d = threads::recorded_existing(conn, &id)?.map_err(|_| anyhow!("invalid decision"))?;
     ensure!(
         ticket.operation == op
             && ticket.decision_id == id
@@ -247,21 +267,30 @@ fn pending(conn: &Connection, op: Uuid) -> Result<(Ticket, Value)> {
 }
 
 fn terminal(conn: &Connection, t: &Ticket, proposal: &Value) -> Result<Option<Value>> {
-    let raw: Option<String> = conn
+    let row: Option<(String, String, String, String)> = conn
         .query_row(
-            "SELECT body FROM automation_psyche_acceptance_v1
- WHERE operation=?1 AND phase='terminal'",
+            "SELECT body,action,decision,pin FROM automation_psyche_acceptance_v1
+             WHERE operation=?1 AND phase='terminal'",
             [t.operation.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some(raw) = raw else { return Ok(None) };
+    let Some((raw, action, decision, pin)) = row else {
+        return Ok(None);
+    };
+    ensure!(
+        t.action_digest == action
+            && t.decision_id == decision
+            && proposal["binding"]["projection"]["pin"] == pin,
+        "terminal identity mismatch"
+    );
     let row: Value = serde_json::from_str(&raw)?;
     ensure!(row["ticket"] == json!(t), "terminal mismatch");
     if row["status"] == "withdrawn" {
         return Ok(Some(row));
     }
-    let d = threads::recorded(conn, &t.decision_id)?.map_err(|_| anyhow!("invalid decision"))?;
+    let d = threads::recorded_existing(conn, &t.decision_id)?
+        .map_err(|_| anyhow!("invalid decision"))?;
     protected::check_consumed_bundle(
         conn,
         &d,
@@ -277,21 +306,26 @@ fn terminal(conn: &Connection, t: &Ticket, proposal: &Value) -> Result<Option<Va
     Ok(Some(receipt))
 }
 
-pub(super) fn verify_registration(conn: &Connection, t: &Terms) -> Result<()> {
+pub(super) fn verify_registration(conn: &Connection, t: &Terms) -> Result<(Value, Value)> {
     ensure!(
         schema::has(conn, Adjunct::Acceptance)?,
         "missing acceptance evidence"
     );
-    let operation: String = conn.query_row(
-        "SELECT operation FROM automation_psyche_acceptance_v1 WHERE pin=?1 AND phase='terminal' AND json_extract(body,'$.status')='registered'",
-        [&t.pin],|row|row.get(0))?;
+    let mut stmt = conn.prepare(
+        "SELECT operation FROM automation_psyche_acceptance_v1
+         WHERE pin=?1 AND phase='terminal' AND json_extract(body,'$.status')='registered'
+         LIMIT 2",
+    )?;
+    let mut rows = stmt.query([&t.pin])?;
+    let operation: String = rows.next()?.context("missing confirmation")?.get(0)?;
+    ensure!(rows.next()?.is_none(), "ambiguous registration");
     let (ticket, proposal) = pending(conn, Uuid::parse_str(&operation)?)?;
     let receipt = terminal(conn, &ticket, &proposal)?.context("missing signed confirmation")?;
     ensure!(
         receipt["status"] == "registered" && proposal["binding"]["projection"] == json!(t),
         "accepted limits differ"
     );
-    Ok(())
+    Ok((proposal, receipt))
 }
 
 fn prepare(conn: &Connection, home: &Path, c: Candidate, report: Value) -> Result<Value> {
@@ -461,6 +495,11 @@ pub(in crate::automations::psyche_bridge) fn execute(
             tx.commit()?;
             Ok(row)
         }
+        Command::Inspect {
+            automation_id,
+            expected_revision,
+            agreement_revision,
+        } => inspection::inspect(conn, &automation_id, expected_revision, agreement_revision),
         Command::Status {
             ticket,
             expected_principal_id,
@@ -498,15 +537,25 @@ pub(in crate::automations::psyche_bridge) fn exercise(
         operation: Uuid::new_v4(),
         automation_id: t.automation.clone(),
         expected_revision: reg.automation_revision,
-        chain: vec![Link {
-            intent: t.root.clone(),
-            fingerprint: t.pin.clone(),
-        }],
+        chain: t
+            .previous
+            .iter()
+            .chain(std::iter::once(&t.pin))
+            .enumerate()
+            .map(|(i, pin)| Link {
+                intent: if i == 0 {
+                    t.root.clone()
+                } else {
+                    format!("{}-successor", t.root)
+                },
+                fingerprint: pin.clone(),
+            })
+            .collect(),
     };
     let report = json!({"profile":"psyche.finite-readback.v1","status":"historical","fingerprint":t.pin,"terms":{
- "root":t.root,"previous":null,"revision":1,"principal":principal,"familiar":reg.subject,"criteria":digest(&json!("criteria"))?,
+ "root":t.root,"previous":t.previous,"revision":t.revision,"principal":principal,"familiar":reg.subject,"criteria":digest(&json!("criteria"))?,
  "scope":digest(&json!("scope"))?,"triggers":digest(&json!("triggers"))?,"checker":t.checker,
- "checks":t.checks,"repairs":t.repairs,"freshness_seconds":t.freshness_seconds,"response":"Propose",
+ "checks":t.checks,"repairs":t.repairs,"freshness_seconds":t.freshness_seconds,"response":if t.repairs==0 {"Observe"} else {"Propose"},
  "start":UtcTime::from_timestamp_millis(t.start_ms).unwrap().millis_z(),"expiry":UtcTime::from_timestamp_millis(t.expiry_ms).unwrap().millis_z()}});
     // Change one field at a time in a valid owner snapshot. A missing
     // transaction must not accidentally make every negative case pass.
@@ -525,6 +574,19 @@ pub(in crate::automations::psyche_bridge) fn exercise(
         let mut invalid = report.clone();
         invalid["terms"][field] = value;
         assert!(c().bind(&tx, &invalid).is_err(), "accepted changed {field}");
+    }
+    if t.repairs == 0 {
+        let mut boundary = report.clone();
+        boundary["terms"]["checks"] = json!(16);
+        c().bind(&tx, &boundary)?;
+        boundary["terms"]["checks"] = json!(17);
+        assert!(c().bind(&tx, &boundary).is_err());
+        for (response, repairs) in [("Propose", 0), ("RequestAuthorization", 0), ("Observe", 1)] {
+            let mut denied = report.clone();
+            denied["terms"]["response"] = json!(response);
+            denied["terms"]["repairs"] = json!(repairs);
+            assert!(c().bind(&tx, &denied).is_err());
+        }
     }
     tx.commit()?;
     let p = prepare(conn, home, c(), report.clone())?;
@@ -553,7 +615,7 @@ pub(in crate::automations::psyche_bridge) fn exercise(
     assert_eq!(withdrawn["status"], "withdrawn");
     let proposal = prepare(conn, home, c(), report.clone())?;
     let ticket = || serde_json::from_value::<Ticket>(proposal["ticket"].clone()).unwrap();
-    let decision = threads::recorded(conn, &ticket().decision_id)?.unwrap();
+    let decision = threads::recorded_existing(conn, &ticket().decision_id)?.unwrap();
     assert!(protected::consent(conn, home, &decision, &proposal["event"], UtcTime::now()).is_err());
     let mut changed = ticket();
     changed.action_digest = t.pin.clone();
