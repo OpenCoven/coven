@@ -1,7 +1,10 @@
 //! How a damaged window ends after its deadline, with and without the receipt
-//! of an owner restore that stopped before publication (#2169). The daemon
-//! journeys in `threads_audit_lifecycle_cases.rs` cover the main sequences
-//! with a real crash.
+//! of an owner restore that stopped before publication (#2169).
+//!
+//! Staging a window is slow, so the decision table and the receipt variants
+//! share one window and roll each case back. They stop at the decision. The
+//! other tests run the scheduler itself, through the append. The daemon
+//! journeys in `threads_audit_lifecycle_cases.rs` add a real crash.
 use super::*;
 
 const TARGET: &str = "output-format.json";
@@ -182,6 +185,16 @@ impl DamagedWindow {
         )?)
     }
 
+    /// What the scheduler would decide now: candidate discovery and then the
+    /// decision, as in `settle_due_quarantined`, without the append.
+    fn decide(&self, conn: &rusqlite::Connection, minutes: i64) -> Result<Option<&'static str>> {
+        let now = self.opened + time::Duration::minutes(minutes);
+        if !quarantined_candidates(&self.home, conn, now)?.contains(&self.id) {
+            return Ok(None);
+        }
+        Ok(quarantine_close(&self.home, conn, &self.id, now)?.map(|reason| reason.tag()))
+    }
+
     /// Run the scheduler twice and list every close so far. A held
     /// window lists none, and no pass may touch the retained files.
     fn closes_at(&self, minutes: i64) -> Result<Vec<String>> {
@@ -207,6 +220,12 @@ impl DamagedWindow {
             })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(closes)
+    }
+
+    fn retain_claim(&self) -> Result<PathBuf> {
+        let claim = quarantine_name(&self.home, &self.pending, "approve.deciding.invalid")?;
+        fs::write(&claim, DAMAGED)?;
+        Ok(claim)
     }
 
     /// Every file on disk that names this proposal, with its bytes.
@@ -243,8 +262,8 @@ impl DamagedWindow {
         )?)
     }
 
-    fn execute(&self, sql: &str) -> Result<()> {
-        let changed = self.store()?.execute(sql, [&self.id])?;
+    fn execute(&self, conn: &rusqlite::Connection, sql: &str) -> Result<()> {
+        let changed = conn.execute(sql, [&self.id])?;
         anyhow::ensure!(changed == 1, "changed {changed} rows: {sql}");
         Ok(())
     }
@@ -261,15 +280,76 @@ fn quarantine_name(home: &Path, pending: &Path, reason: &str) -> Result<PathBuf>
     )))
 }
 
-const HELD: &[&str] = &[];
-const DIVERGED: &[&str] = &["proposal_rejected evidence_diverged matched=false"];
-const UNPROVABLE: &[&str] = &["proposal_rejected revalidation_failed matched=false"];
+/// The closes the scheduler has appended.
+const OPEN: &[&str] = &[];
+const CLOSED: &[&str] = &["proposal_rejected evidence_diverged matched=false"];
+
+/// The close it decides on.
+const HELD: Option<&str> = None;
+const DIVERGED: Option<&str> = Some("evidence_diverged");
+const UNPROVABLE: Option<&str> = Some("revalidation_failed");
+
+const RESERVE: &str = "INSERT INTO coven_ward_audit_reservations(token,purpose,reserved_bytes)
+    VALUES ('proposal:'||?1||':approve','proposal-approval-automatic',4096)";
+const APPLY_INTENT: &str = "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,submitted_at,decided_at)
+    SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-apply-intent',files_touched,submitted_at,decided_at
+    FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'";
+const DROP_REPLAY_COPY: &str = "DELETE FROM coven_window_replay WHERE proposal_id=?1";
+
+/// The workspace and the retained files, to undo what a row did to them.
+/// Directories map to `None`.
+#[derive(PartialEq)]
+struct Files(BTreeMap<PathBuf, Option<Vec<u8>>>);
+
+impl Files {
+    fn read(window: &DamagedWindow) -> Result<Self> {
+        let mut found = BTreeMap::new();
+        let mut directories = vec![window.workspace.clone(), window.home.join("pending")];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    directories.push(path.clone());
+                    found.insert(path, None);
+                } else {
+                    let bytes = fs::read(&path)?;
+                    found.insert(path, Some(bytes));
+                }
+            }
+        }
+        Ok(Self(found))
+    }
+
+    /// Put everything back, and prove it.
+    fn restore(&self, window: &DamagedWindow) -> Result<()> {
+        for (path, contents) in Self::read(window)?.0.iter().rev() {
+            if self.0.get(path) != Some(contents) {
+                match contents {
+                    Some(_) => fs::remove_file(path)?,
+                    None => fs::remove_dir(path)?,
+                }
+            }
+        }
+        for (path, contents) in &self.0 {
+            match contents {
+                Some(bytes) if !path.exists() => fs::write(path, bytes)?,
+                None if !path.exists() => fs::create_dir(path)?,
+                _ => {}
+            }
+        }
+        anyhow::ensure!(
+            Self::read(window)? == *self,
+            "a row's files were not undone"
+        );
+        Ok(())
+    }
+}
 
 struct Row {
     name: &'static str,
-    arrange: fn(&DamagedWindow) -> Result<()>,
-    quarantined: &'static [&'static str],
-    untrusted: &'static [&'static str],
+    arrange: fn(&DamagedWindow, &rusqlite::Connection) -> Result<()>,
+    quarantined: Option<&'static str>,
+    untrusted: Option<&'static str>,
 }
 
 /// Every row of the owner's decision on #2169, then the states that hold a
@@ -277,19 +357,19 @@ struct Row {
 const ROWS: &[Row] = &[
     Row {
         name: "replay still matches",
-        arrange: |_| Ok(()),
+        arrange: |_, _| Ok(()),
         quarantined: HELD,
         untrusted: HELD,
     },
     Row {
         name: "diverged: target changed",
-        arrange: |window| window.change_target(),
+        arrange: |window, _| window.change_target(),
         quarantined: DIVERGED,
         untrusted: DIVERGED,
     },
     Row {
         name: "diverged: live approval policy changed",
-        arrange: |window| {
+        arrange: |window, _| {
             window.change_ward("human_veto_window_hours = 1", "human_veto_window_hours = 2")
         },
         quarantined: DIVERGED,
@@ -297,7 +377,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         name: "diverged: regression check changed",
-        arrange: |window| {
+        arrange: |window, _| {
             window.change_ward(
                 "[[probe]]",
                 "[[probe]]\nsurface = \"*.json\"\nid = \"size-delta\"\n[[probe]]",
@@ -308,7 +388,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         name: "undetermined: target cannot be read",
-        arrange: |window| {
+        arrange: |window, _| {
             let target = window.workspace.join(TARGET);
             fs::remove_file(&target)?;
             Ok(fs::create_dir(&target)?)
@@ -318,7 +398,7 @@ const ROWS: &[Row] = &[
     },
     Row {
         name: "undetermined: live policy missing",
-        arrange: |window| {
+        arrange: |window, _| {
             window.change_target()?;
             Ok(fs::remove_file(window.workspace.join("ward.toml"))?)
         },
@@ -327,23 +407,26 @@ const ROWS: &[Row] = &[
     },
     Row {
         name: "authority no longer proves out",
-        arrange: |window| {
+        arrange: |window, conn| {
             window.change_target()?;
-            contradict_submission(window)
+            contradict_submission(window, conn)
         },
         quarantined: HELD,
         untrusted: HELD,
     },
     Row {
         name: "replay copy missing",
-        arrange: |window| window.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1"),
+        arrange: |window, conn| window.execute(conn, DROP_REPLAY_COPY),
         quarantined: UNPROVABLE,
         untrusted: UNPROVABLE,
     },
     Row {
         name: "replay copy does not match the receipt",
-        arrange: |window| {
-            window.execute("UPDATE coven_window_replay SET envelope=x'1234' WHERE proposal_id=?1")
+        arrange: |window, conn| {
+            window.execute(
+                conn,
+                "UPDATE coven_window_replay SET envelope=x'1234' WHERE proposal_id=?1",
+            )
         },
         quarantined: UNPROVABLE,
         untrusted: UNPROVABLE,
@@ -352,44 +435,36 @@ const ROWS: &[Row] = &[
     // and their record is gone. Under an untrusted name they are never read.
     Row {
         name: "replay copy missing, staged bytes on disk",
-        arrange: |window| {
+        arrange: |window, conn| {
             fs::write(&window.damaged, &window.original)?;
-            window.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1")
+            window.execute(conn, DROP_REPLAY_COPY)
         },
         quarantined: HELD,
         untrusted: UNPROVABLE,
     },
     Row {
         name: "diverged, with a retained claim",
-        arrange: |window| {
+        arrange: |window, _| {
             window.change_target()?;
-            let claim = quarantine_name(&window.home, &window.pending, "approve.deciding.invalid")?;
-            Ok(fs::write(claim, DAMAGED)?)
+            window.retain_claim().map(drop)
         },
         quarantined: HELD,
         untrusted: HELD,
     },
     Row {
         name: "diverged, with a reservation",
-        arrange: |window| {
+        arrange: |window, conn| {
             window.change_target()?;
-            window.execute(
-                "INSERT INTO coven_ward_audit_reservations(token,purpose,reserved_bytes)
-                 VALUES ('proposal:'||?1||':approve','proposal-approval-automatic',4096)",
-            )
+            window.execute(conn, RESERVE)
         },
         quarantined: HELD,
         untrusted: HELD,
     },
     Row {
         name: "diverged, with an apply intent",
-        arrange: |window| {
+        arrange: |window, conn| {
             window.change_target()?;
-            window.execute(
-                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,submitted_at,decided_at)
-                 SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-apply-intent',files_touched,submitted_at,decided_at
-                 FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
-            )
+            window.execute(conn, APPLY_INTENT)
         },
         quarantined: HELD,
         untrusted: HELD,
@@ -398,8 +473,7 @@ const ROWS: &[Row] = &[
 
 /// Make the submission receipt contradict the envelope it binds. The audit is
 /// append-only, so this lifts its update guard and puts it back.
-fn contradict_submission(window: &DamagedWindow) -> Result<()> {
-    let conn = window.store()?;
+fn contradict_submission(window: &DamagedWindow, conn: &rusqlite::Connection) -> Result<()> {
     let guards = conn
         .prepare("SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name='ward_audit' AND sql LIKE '%BEFORE UPDATE%'")?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -423,23 +497,34 @@ fn contradict_submission(window: &DamagedWindow) -> Result<()> {
 /// assertion, so a failure names every row that differs.
 fn check_rows(open: fn(Kept) -> Result<DamagedWindow>) -> Result<()> {
     let mut wrong = Vec::new();
-    for row in ROWS {
-        for (kept, expected) in [(Quarantined, row.quarantined), (Untrusted, row.untrusted)] {
-            let window = open(kept)?;
-            (row.arrange)(&window).with_context(|| row.name)?;
-            if expected != HELD {
-                let early = window.closes_at(59)?;
-                if early != HELD {
-                    wrong.push(format!("{} ({kept:?}): closed early: {early:?}", row.name));
-                }
-            }
-            let closes = window.closes_at(120)?;
-            if closes != expected {
+    for kept in [Quarantined, Untrusted] {
+        let window = open(kept)?;
+        let mut conn = window.store()?;
+        let files = Files::read(&window)?;
+        for row in ROWS {
+            let expected = match kept {
+                Quarantined => row.quarantined,
+                Untrusted => row.untrusted,
+            };
+            let case = conn.savepoint()?;
+            (row.arrange)(&window, &case).with_context(|| row.name)?;
+            let arranged = Files::read(&window)?;
+            let early = window.decide(&case, 59)?;
+            let due = window.decide(&case, 120)?;
+            anyhow::ensure!(
+                Files::read(&window)? == arranged,
+                "{}: deciding changed a file",
+                row.name
+            );
+            if (early, due) != (HELD, expected) {
                 wrong.push(format!(
-                    "{} ({kept:?}): expected {expected:?}, got {closes:?}",
+                    "{} ({kept:?}): expected {expected:?}, got {due:?}, and {early:?} before the deadline",
                     row.name
                 ));
             }
+            // An uncommitted savepoint rolls back.
+            case.finish()?;
+            files.restore(&window)?;
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -463,13 +548,13 @@ fn an_interrupted_restore_closes_once_after_its_target_diverges() -> Result<()> 
         window.change_target()?;
         let refused = window.at(59, || window.retry())?;
         assert_eq!(refused, Some("restore-evidence-diverged"), "{kept:?}");
-        assert_eq!(window.closes_at(59)?, HELD, "{kept:?}");
-        assert_eq!(window.closes_at(120)?, DIVERGED, "{kept:?}");
+        assert_eq!(window.closes_at(59)?, OPEN, "{kept:?}");
+        assert_eq!(window.closes_at(120)?, CLOSED, "{kept:?}");
         // The close is final, even if the target changed only briefly.
         fs::write(window.workspace.join(TARGET), BEFORE)?;
         let refused = window.at(121, || window.retry())?;
         assert_eq!(refused, Some("restore-history-invalid"), "{kept:?}");
-        assert_eq!(window.closes_at(180)?, DIVERGED, "{kept:?}");
+        assert_eq!(window.closes_at(180)?, CLOSED, "{kept:?}");
         assert_eq!(window.receipts()?, 1, "{kept:?}");
         assert_eq!(fs::read(&window.damaged)?, DAMAGED, "{kept:?}");
         assert_eq!(
@@ -486,7 +571,7 @@ fn an_interrupted_restore_closes_once_after_its_target_diverges() -> Result<()> 
 fn an_interrupted_restore_that_still_replays_waits_for_the_retry() -> Result<()> {
     for kept in [Quarantined, Untrusted] {
         let window = DamagedWindow::interrupted(kept)?;
-        assert_eq!(window.closes_at(120)?, HELD, "{kept:?}");
+        assert_eq!(window.closes_at(120)?, OPEN, "{kept:?}");
         assert_eq!(window.at(121, || window.retry())?, None, "{kept:?}");
         assert_eq!(fs::read(&window.pending)?, window.original, "{kept:?}");
         assert_eq!(window.receipts()?, 1, "{kept:?}");
@@ -504,16 +589,47 @@ fn a_restored_file_damaged_again_closes_once_after_its_target_diverges() -> Resu
         fs::rename(&window.pending, &window.damaged)?;
         fs::write(&window.damaged, DAMAGED)?;
         window.change_target()?;
-        assert_eq!(window.closes_at(59)?, HELD, "{kept:?}");
-        assert_eq!(window.closes_at(120)?, DIVERGED, "{kept:?}");
+        assert_eq!(window.closes_at(59)?, OPEN, "{kept:?}");
+        assert_eq!(window.closes_at(120)?, CLOSED, "{kept:?}");
         assert_eq!(window.receipts()?, 1, "{kept:?}");
     }
     Ok(())
 }
 
+/// The close needs a demonstrated divergence: while the bound copy replays, the
+/// window waits for its owner, who can still restore it.
+#[test]
+fn an_untrusted_only_window_that_still_replays_stays_held_after_its_deadline() -> Result<()> {
+    let window = DamagedWindow::new(Untrusted)?;
+    assert_eq!(window.closes_at(120)?, OPEN);
+    assert_eq!(window.at(121, || window.retry())?, None);
+    assert_eq!(fs::read(&window.pending)?, window.original);
+    Ok(())
+}
+
+/// The scheduler also reconciles reservations and claims before it settles, so
+/// these holds are checked through a whole pass.
+#[test]
+fn a_claim_reservation_or_apply_intent_holds_a_diverged_window() -> Result<()> {
+    let window = DamagedWindow::new(Untrusted)?;
+    window.change_target()?;
+    let claim = window.retain_claim()?;
+    assert_eq!(window.closes_at(120)?, OPEN, "claim");
+    fs::remove_file(claim)?;
+    window.execute(&window.store()?, RESERVE)?;
+    assert_eq!(window.closes_at(121)?, OPEN, "reservation");
+    window.execute(
+        &window.store()?,
+        "DELETE FROM coven_ward_audit_reservations WHERE instr(token,?1)>0",
+    )?;
+    window.execute(&window.store()?, APPLY_INTENT)?;
+    assert_eq!(window.closes_at(122)?, OPEN, "apply intent");
+    Ok(())
+}
+
 /// Settlement accepts one receipt, and only the row `validate` writes for this
-/// window. The audit is append-only, so each case appends its own receipt with
-/// the named column replaced. `{exact}` is the detail `validate` writes.
+/// window. Each case appends its own receipt with the named column replaced, and
+/// rolls it back. `{exact}` is the detail `validate` writes.
 #[test]
 fn only_one_receipt_that_matches_the_window_lets_it_settle() -> Result<()> {
     const EXACT: &str = "json_object('envelopeSha256',json_extract(s.detail,'$.windowReplayV1'),\
@@ -616,9 +732,12 @@ fn only_one_receipt_that_matches_the_window_lets_it_settle() -> Result<()> {
         ("older than the opening", 1, "id", "-1", false),
         ("second receipt", 2, "", "", false),
     ];
+    let window = DamagedWindow::new(Untrusted)?;
+    window.change_target()?;
+    let mut conn = window.store()?;
     let mut wrong = Vec::new();
     for (name, copies, replaced, value, settles) in cases {
-        let window = DamagedWindow::new(Untrusted)?;
+        let case = conn.savepoint()?;
         let columns = [
             ("id", "NULL"),
             ("event_type", "'validation_verdict'"),
@@ -646,21 +765,24 @@ fn only_one_receipt_that_matches_the_window_lets_it_settle() -> Result<()> {
             .collect();
         for _ in 0..copies {
             window
-                .execute(&format!(
-                    "INSERT INTO ward_audit ({}) SELECT {}
+                .execute(
+                    &case,
+                    &format!(
+                        "INSERT INTO ward_audit ({}) SELECT {}
                      FROM ward_audit o JOIN ward_audit s ON s.proposal_id=o.proposal_id
                      WHERE o.proposal_id=?1 AND o.event_type='proposal_window_opened'
                        AND s.event_type='proposal_submitted'",
-                    names.join(","),
-                    values.join(",")
-                ))
+                        names.join(","),
+                        values.join(",")
+                    ),
+                )
                 .with_context(|| name)?;
         }
-        window.change_target()?;
-        let closes = window.closes_at(120)?;
-        if closes != if settles { DIVERGED } else { HELD } {
-            wrong.push(format!("{name}: {closes:?}"));
+        let close = window.decide(&case, 120)?;
+        if close != if settles { DIVERGED } else { HELD } {
+            wrong.push(format!("{name}: {close:?}"));
         }
+        case.finish()?;
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     Ok(())
