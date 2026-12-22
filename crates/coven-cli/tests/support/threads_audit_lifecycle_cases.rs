@@ -2115,6 +2115,95 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
     Ok(())
 }
 
+// #2169: the daemon stops after the restore receipt commits and before the file
+// is published, then the target changes. No retry can succeed, so the scheduler
+// must end the window itself, whichever kind of damaged file it kept.
+#[test]
+fn interrupted_restore_closes_once_after_its_target_diverges() -> Result<()> {
+    interrupted_then_diverged_case("restore-interrupt-diverged", false)?;
+    interrupted_then_diverged_case("restore-untrusted-interrupt-diverged", true)
+}
+
+fn interrupted_then_diverged_case(name: &str, untrusted: bool) -> Result<()> {
+    run_lifecycle_journey(name, |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, untrusted)?;
+        fixture.start_daemon()?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || {
+            daemon_http_request(
+                &home,
+                "POST",
+                &path,
+                Some(&json!({"rationale":"Review the verified original"})),
+            )
+        });
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("{error}: restore returned {:?}", restore.join());
+        }
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let clock = fixture
+            .coven_home
+            .join("test-fixtures/threads-deterministic-clock");
+        fs::remove_file(clock.join("pause-final-commit"))?;
+        fs::remove_file(clock.join("pause-final-commit.reached"))?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &changed)?;
+        fixture.start_daemon()?;
+
+        advance_clock_to_offset(fixture, capability, 3599)?;
+        tick_scheduler(fixture, capability)?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(
+            retry.status == 409 && retry.body["why"] == "restore-evidence-diverged",
+            "{retry:?}"
+        );
+        let class = if untrusted {
+            "untrusted_artifacts"
+        } else {
+            "quarantined_opening"
+        };
+        let held = census(fixture, &id, "interrupted", class)?;
+        anyhow::ensure!(
+            held["restoreRows"].as_array().map(Vec::len) == Some(1)
+                && held["terminalRows"] == json!([])
+                && held["applyIntentRows"] == json!([]),
+            "{held}"
+        );
+
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for label in ["deadline", "after-restart"] {
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(
+                fixture,
+                &id,
+                "proposal_rejected",
+                "evidence_diverged",
+                json!(false),
+            )?;
+            let closed = census(fixture, &id, label, "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                closed["restoreRows"] == held["restoreRows"]
+                    && closed["terminalRows"].as_array().map(Vec::len) == Some(1)
+                    && closed["applyIntentRows"] == json!([]),
+                "{closed}"
+            );
+            anyhow::ensure!(
+                !pending.exists()
+                    && fs::read(&damaged)? == b"never trust this body"
+                    && fs::read_to_string(&target)? == changed
+            );
+            fixture.restart_daemon()?;
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn owner_restore_after_deadline_requires_explicit_supersession() -> Result<()> {
     overdue_case("restore-overdue-mixed", false)?;

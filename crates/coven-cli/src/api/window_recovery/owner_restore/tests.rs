@@ -1,4 +1,5 @@
-//! How a damaged window ends after its deadline (#2169). The daemon
+//! How a damaged window ends after its deadline, with and without the receipt
+//! of an owner restore that stopped before publication (#2169). The daemon
 //! journeys in `threads_audit_lifecycle_cases.rs` cover the main sequences
 //! with a real crash.
 use super::*;
@@ -7,6 +8,7 @@ const TARGET: &str = "output-format.json";
 const BEFORE: &str = r#"{"schema":"coven.output-format/v1","indent":2,"final_newline":true}"#;
 const AFTER: &str = r#"{"schema":"coven.output-format/v1","indent":4,"final_newline":false}"#;
 const DAMAGED: &[u8] = b"never trust this body";
+const RATIONALE: &str = "Review the verified original";
 const FAMILIARS: &str = r#"[[familiar]]
 id = "sage"
 name = "Synthetic-format"
@@ -127,6 +129,19 @@ impl DamagedWindow {
         })
     }
 
+    /// The same window after an owner restore stopped between the committed
+    /// receipt and publication.
+    fn interrupted(kept: Kept) -> Result<Self> {
+        let window = Self::new(kept)?;
+        // Dropping the publication is the crash: the receipt is durable and
+        // the pending file was never written.
+        let decision = window.at(5, || window.decide_restore())?;
+        anyhow::ensure!(matches!(decision, Decision::Publish(_)), "restore refused");
+        drop(decision);
+        anyhow::ensure!(!window.pending.exists() && window.receipts()? == 1);
+        Ok(window)
+    }
+
     fn at<T>(&self, minutes: i64, action: impl FnOnce() -> Result<T>) -> Result<T> {
         let now = self.opened + time::Duration::minutes(minutes);
         crate::threads_clock::with_test_time(&self.home, now, action)
@@ -134,6 +149,36 @@ impl DamagedWindow {
 
     fn store(&self) -> Result<rusqlite::Connection> {
         store::open_store(&store_path(&self.home))
+    }
+
+    /// Everything the restore route does up to and including the commit.
+    fn decide_restore(&self) -> Result<Decision> {
+        let conn = self.store()?;
+        let request = Request {
+            rationale: RATIONALE.into(),
+        };
+        store::durable_transaction(&conn, || {
+            validate(&self.home, &conn, Uuid::parse_str(&self.id)?, &request)
+        })
+    }
+
+    /// Why a restore is refused now, or `None` once it has published.
+    fn retry(&self) -> Result<Option<&'static str>> {
+        match self.decide_restore()? {
+            Decision::Refused(why) => Ok(Some(why)),
+            Decision::Publish(item) => {
+                item.lock.publish(&self.home, &item.path, &item.bytes)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn receipts(&self) -> Result<i64> {
+        Ok(self.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND decision='proposal-restore'",
+            [&self.id],
+            |row| row.get(0),
+        )?)
     }
 
     /// Run the scheduler twice and list every close so far. A held
@@ -403,4 +448,219 @@ fn check_rows(open: fn(Kept) -> Result<DamagedWindow>) -> Result<()> {
 #[test]
 fn a_damaged_window_settles_by_its_evidence() -> Result<()> {
     check_rows(DamagedWindow::new)
+}
+
+#[test]
+fn an_interrupted_restore_changes_no_outcome() -> Result<()> {
+    check_rows(DamagedWindow::interrupted)
+}
+
+#[test]
+fn an_interrupted_restore_closes_once_after_its_target_diverges() -> Result<()> {
+    for kept in [Quarantined, Untrusted] {
+        let window = DamagedWindow::interrupted(kept)?;
+        window.change_target()?;
+        let refused = window.at(59, || window.retry())?;
+        assert_eq!(refused, Some("restore-evidence-diverged"), "{kept:?}");
+        assert_eq!(window.closes_at(59)?, HELD, "{kept:?}");
+        assert_eq!(window.closes_at(120)?, DIVERGED, "{kept:?}");
+        // The close is final, even if the target changed only briefly.
+        fs::write(window.workspace.join(TARGET), BEFORE)?;
+        let refused = window.at(121, || window.retry())?;
+        assert_eq!(refused, Some("restore-history-invalid"), "{kept:?}");
+        assert_eq!(window.closes_at(180)?, DIVERGED, "{kept:?}");
+        assert_eq!(window.receipts()?, 1, "{kept:?}");
+        assert_eq!(fs::read(&window.damaged)?, DAMAGED, "{kept:?}");
+        assert_eq!(
+            fs::read_to_string(window.workspace.join(TARGET))?,
+            BEFORE,
+            "{kept:?}"
+        );
+        assert!(!window.pending.exists(), "{kept:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_interrupted_restore_that_still_replays_waits_for_the_retry() -> Result<()> {
+    for kept in [Quarantined, Untrusted] {
+        let window = DamagedWindow::interrupted(kept)?;
+        assert_eq!(window.closes_at(120)?, HELD, "{kept:?}");
+        assert_eq!(window.at(121, || window.retry())?, None, "{kept:?}");
+        assert_eq!(fs::read(&window.pending)?, window.original, "{kept:?}");
+        assert_eq!(window.receipts()?, 1, "{kept:?}");
+    }
+    Ok(())
+}
+
+/// A completed restore leaves the same receipt, so later damage to the
+/// restored file must not strand the window either.
+#[test]
+fn a_restored_file_damaged_again_closes_once_after_its_target_diverges() -> Result<()> {
+    for kept in [Quarantined, Untrusted] {
+        let window = DamagedWindow::interrupted(kept)?;
+        assert_eq!(window.at(6, || window.retry())?, None, "{kept:?}");
+        fs::rename(&window.pending, &window.damaged)?;
+        fs::write(&window.damaged, DAMAGED)?;
+        window.change_target()?;
+        assert_eq!(window.closes_at(59)?, HELD, "{kept:?}");
+        assert_eq!(window.closes_at(120)?, DIVERGED, "{kept:?}");
+        assert_eq!(window.receipts()?, 1, "{kept:?}");
+    }
+    Ok(())
+}
+
+/// Settlement accepts one receipt, and only the row `validate` writes for this
+/// window. The audit is append-only, so each case appends its own receipt with
+/// the named column replaced. `{exact}` is the detail `validate` writes.
+#[test]
+fn only_one_receipt_that_matches_the_window_lets_it_settle() -> Result<()> {
+    const EXACT: &str = "json_object('envelopeSha256',json_extract(s.detail,'$.windowReplayV1'),\
+        'evidenceReplayHash',json_extract(o.detail,'$.evidence_replay_hash_hex'),'rationale','Synthetic')";
+    let cases = [
+        ("exact", 1, "", "", true),
+        (
+            "4,096-byte rationale",
+            1,
+            "detail",
+            "json_set({exact},'$.rationale',printf('%.*c',4096,'x'))",
+            true,
+        ),
+        (
+            "4,097-byte rationale",
+            1,
+            "detail",
+            "json_set({exact},'$.rationale',printf('%.*c',4097,'x'))",
+            false,
+        ),
+        // 2,049 characters, but 4,097 bytes.
+        (
+            "4,097-byte rationale in fewer characters",
+            1,
+            "detail",
+            "json_set({exact},'$.rationale',replace(printf('%.*c',2048,'x'),'x','é')||'x')",
+            false,
+        ),
+        (
+            "blank rationale",
+            1,
+            "detail",
+            "json_set({exact},'$.rationale',' ')",
+            false,
+        ),
+        (
+            "empty rationale",
+            1,
+            "detail",
+            "json_set({exact},'$.rationale','')",
+            false,
+        ),
+        (
+            "rationale is not text",
+            1,
+            "detail",
+            "json_set({exact},'$.rationale',1)",
+            false,
+        ),
+        (
+            "no rationale",
+            1,
+            "detail",
+            "json_remove({exact},'$.rationale')",
+            false,
+        ),
+        (
+            "another envelope",
+            1,
+            "detail",
+            "json_set({exact},'$.envelopeSha256',printf('%.*c',64,'0'))",
+            false,
+        ),
+        (
+            "another evidence hash",
+            1,
+            "detail",
+            "json_set({exact},'$.evidenceReplayHash',printf('%.*c',64,'0'))",
+            false,
+        ),
+        (
+            "extra field",
+            1,
+            "detail",
+            "json_insert({exact},'$.extra',1)",
+            false,
+        ),
+        ("reformatted detail", 1, "detail", "{exact}||' '", false),
+        ("unreadable detail", 1, "detail", "'restored'", false),
+        ("missing detail", 1, "detail", "NULL", false),
+        (
+            "detail is not text",
+            1,
+            "detail",
+            "CAST({exact} AS BLOB)",
+            false,
+        ),
+        ("another approver", 1, "approver", "'someone-else'", false),
+        ("no approver", 1, "approver", "NULL", false),
+        ("another familiar", 1, "familiar_id", "'other'", false),
+        ("another ward hash", 1, "ward_hash", "zeroblob(32)", false),
+        (
+            "another target",
+            1,
+            "files_touched",
+            "'[\"SOUL.md\"]'",
+            false,
+        ),
+        ("another channel", 1, "channel", "'discord'", false),
+        ("older than the opening", 1, "id", "-1", false),
+        ("second receipt", 2, "", "", false),
+    ];
+    let mut wrong = Vec::new();
+    for (name, copies, replaced, value, settles) in cases {
+        let window = DamagedWindow::new(Untrusted)?;
+        let columns = [
+            ("id", "NULL"),
+            ("event_type", "'validation_verdict'"),
+            ("proposal_id", "o.proposal_id"),
+            ("familiar_id", "o.familiar_id"),
+            ("ward_hash", "o.ward_hash"),
+            ("decision", "'proposal-restore'"),
+            ("approver", "'owner:local-ipc'"),
+            ("detail", EXACT),
+            ("files_touched", "o.files_touched"),
+            ("channel", "o.channel"),
+            ("submitted_at", "o.submitted_at"),
+            ("decided_at", "o.decided_at"),
+        ];
+        let names: Vec<&str> = columns.iter().map(|(column, _)| *column).collect();
+        let values: Vec<String> = columns
+            .iter()
+            .map(|(column, exact)| {
+                if *column == replaced {
+                    value.replace("{exact}", EXACT)
+                } else {
+                    (*exact).to_owned()
+                }
+            })
+            .collect();
+        for _ in 0..copies {
+            window
+                .execute(&format!(
+                    "INSERT INTO ward_audit ({}) SELECT {}
+                     FROM ward_audit o JOIN ward_audit s ON s.proposal_id=o.proposal_id
+                     WHERE o.proposal_id=?1 AND o.event_type='proposal_window_opened'
+                       AND s.event_type='proposal_submitted'",
+                    names.join(","),
+                    values.join(",")
+                ))
+                .with_context(|| name)?;
+        }
+        window.change_target()?;
+        let closes = window.closes_at(120)?;
+        if closes != if settles { DIVERGED } else { HELD } {
+            wrong.push(format!("{name}: {closes:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    Ok(())
 }
