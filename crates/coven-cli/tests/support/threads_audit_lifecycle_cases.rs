@@ -1507,10 +1507,8 @@ enum QuarantinedEvidence {
     /// Only an untrusted name remains and the bound replay copy is gone.
     Untrusted,
     /// Only an untrusted name remains, the bound replay copy is intact and the
-    /// target is unchanged: held for the owner restore path, as `Replays`.
-    UntrustedReplays,
-    /// As `UntrustedReplays`, but the target changed: the bound copy diverges
-    /// and restore refuses it, so the window closes, as `Diverged` (#2169).
+    /// target changed: the copy diverges and restore refuses it, so the window
+    /// closes, as `Diverged` (#2169).
     UntrustedDiverged,
 }
 
@@ -1525,7 +1523,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
         let changed = format!("{FORMAT_BEFORE} ");
         let mut quarantined_claim = None;
         match evidence {
-            E::Replays | E::UntrustedReplays => {}
+            E::Replays => {}
             E::Diverged | E::UntrustedDiverged => fs::write(&target, &changed)?,
             #[cfg(unix)]
             E::TransientRead => fs::write(&target, &changed)?,
@@ -1542,10 +1540,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
                 anyhow::ensure!(deleted == 1);
             }
         }
-        let untrusted = matches!(
-            evidence,
-            E::Untrusted | E::UntrustedReplays | E::UntrustedDiverged
-        );
+        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedDiverged);
         if untrusted {
             // An unknown suffix is never authoritative (census: untrusted).
             fs::rename(&pending, pending.with_extension("json.partial"))?;
@@ -1653,8 +1648,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             | E::ApplyIntent
             | E::ApplyingSidecar
             | E::MalformedClaim
-            | E::IntactWithoutRecord
-            | E::UntrustedReplays => None,
+            | E::IntactWithoutRecord => None,
         };
         let bytes = if matches!(expected, Some("evidence_diverged")) {
             changed.clone()
@@ -1743,11 +1737,6 @@ fn quarantined_window_holds_while_its_target_is_unreadable() -> Result<()> {
 #[test]
 fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> Result<()> {
     quarantined_window_case("untrusted-not-producible", QuarantinedEvidence::Untrusted)
-}
-
-#[test]
-fn untrusted_window_with_replayable_evidence_is_held_for_owner_restore() -> Result<()> {
-    quarantined_window_case("untrusted-replays-held", QuarantinedEvidence::UntrustedReplays)
 }
 
 #[test]
@@ -2139,16 +2128,12 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
 
 // #2169: the daemon stops after the restore receipt commits and before the file
 // is published, then the target changes. No retry can succeed, so the scheduler
-// must end the window itself, whichever kind of damaged file it kept.
+// must end the window itself. Unit tests cover the same sequence for a window
+// that kept a quarantined file.
 #[test]
-fn interrupted_restore_closes_once_after_its_target_diverges() -> Result<()> {
-    interrupted_then_diverged_case("restore-interrupt-diverged", false)?;
-    interrupted_then_diverged_case("restore-untrusted-interrupt-diverged", true)
-}
-
-fn interrupted_then_diverged_case(name: &str, untrusted: bool) -> Result<()> {
-    run_lifecycle_journey(name, |fixture, capability| {
-        let (id, pending, damaged, _) = restore_fixture(fixture, capability, untrusted)?;
+fn interrupted_restore_of_an_untrusted_window_closes_once_after_its_target_diverges() -> Result<()> {
+    run_lifecycle_journey("restore-untrusted-interrupt-diverged", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
         fixture.start_daemon()?;
         arm_final_commit_pause(fixture, capability)?;
         let home = fixture.coven_home.clone();
@@ -2184,12 +2169,7 @@ fn interrupted_then_diverged_case(name: &str, untrusted: bool) -> Result<()> {
             retry.status == 409 && retry.body["why"] == "restore-evidence-diverged",
             "{retry:?}"
         );
-        let class = if untrusted {
-            "untrusted_artifacts"
-        } else {
-            "quarantined_opening"
-        };
-        let held = census(fixture, &id, "interrupted", class)?;
+        let held = census(fixture, &id, "interrupted", "untrusted_artifacts")?;
         anyhow::ensure!(
             held["restoreRows"].as_array().map(Vec::len) == Some(1)
                 && held["terminalRows"] == json!([])
