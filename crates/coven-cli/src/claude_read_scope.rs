@@ -249,7 +249,7 @@ mod tests {
         ] {
             assert!(readable(&policy, &f.path(tool)), "{tool}");
         }
-        for secret in [
+        for closed in [
             ".cargo/credentials.toml",
             ".npmrc",
             ".git-credentials",
@@ -260,12 +260,12 @@ mod tests {
             ".docker/config.json",
             "Library/Keychains/login.keychain-db",
         ] {
-            assert!(!readable(&policy, &f.path(secret)), "{secret}");
+            assert!(!readable(&policy, &f.path(closed)), "{closed}");
             assert!(
                 !TOOL_PATHS
                     .iter()
-                    .any(|tool| Path::new(secret).starts_with(tool)),
-                "{secret} is under a built-in tool path"
+                    .any(|tool| Path::new(closed).starts_with(tool)),
+                "{closed} is under a built-in tool path"
             );
         }
         assert!(
