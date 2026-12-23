@@ -125,7 +125,7 @@ The [trust layer contract](../coven-trust-layer/PRODUCT.md) is amended in the sa
 - The credential is "not passed to the harness", never "unreachable".
 - The model provider receives mail the agent reads.
 - Injected mail can distort answers or plant links. Pasting output into a full-access session reopens the exfiltration path.
-- Google's scope covers the whole mailbox, including password resets and login codes. The allowlist is Coven's filter only.
+- Google's scope covers the whole mailbox, including password resets and login codes. The allowlist is Coven's filter, not Google's, so a stolen token bypasses it.
 - Replies quoting mail stay unencrypted in SQLite for 30 days by default, visible over `/v1`.
 
 ## 10. Tests
@@ -164,7 +164,7 @@ PRs 1-5: Apple Silicon Mac, Claude Code, terminal only, one connected account, `
 
 The user confirms, the daemon starts a one-shot mail session, and the familiar answers from sender, subject and date.
 
-Before a real account is connected: isolation passes in each enabled harness, signing is settled, section 10 passes for the shipped scope, and the code has had a security review.
+Before a real account is connected: isolation passes in each enabled harness, signing is settled, section 10 passes for the shipped scope, and Salem has reviewed the code.
 
 ## 13. Decisions and open questions
 
