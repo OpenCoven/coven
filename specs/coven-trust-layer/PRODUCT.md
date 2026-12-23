@@ -17,17 +17,20 @@ Each row below is the **only** answer for that data class. There are no per-call
 | Data class | Stored? | Form on disk | Redacted before storing? | Encrypted at rest? | Retention | Visible over `/v1/*` (CastCodes)? |
 |---|---|---|---|---|---|---|
 | **Transcript text** (user prompts, assistant replies, plain prose) | Yes | SQLite `events.payload_json` | Yes — redact filter applied (regex + field-name patterns) before insert | No (redacted; not "sensitive") | `log_retention_days` (default 30) | Yes |
-| **Tool-call input/output** (command, args, exit code, stdout/stderr) | Yes | SQLite `events.payload_json` | Yes — same redact filter | No | `log_retention_days` (default 30) | Yes |
+| **Tool-call input/output, except connector tools** (command, args, exit code, stdout/stderr) | Yes | SQLite `events.payload_json` | Yes — same redact filter | No | `log_retention_days` (default 30) | Yes |
+| **Connector tool input/output** (planned, see [Coven Connectors](../coven-connectors/PRODUCT.md)) | **Never stored**: dropped before persistence. Only tool name, audit ID and call metadata are kept. Assistant replies that quote it are transcript text. | — | — | — | — | — |
 | **Raw artifact** (un-redacted command output, full tool-call body when redaction can't be guaranteed faithful) | Yes (only when `persist_raw_artifacts = true`) | SQLite `sensitive_artifacts.ciphertext` (XChaCha20Poly1305) | No (raw is the point) | **Yes, always** | `raw_artifact_retention_days` (default 7) | **No** — TCP path returns a placeholder ref; decrypt is Unix-socket-only |
 | **Changed-file snapshot** (pre/post content for files Coven touched) | Yes | SQLite `sensitive_artifacts.ciphertext` | No (file contents are not text-pattern redactable safely) | **Yes, always** | `raw_artifact_retention_days` (default 7) | **No** content over TCP; metadata (path, byte count, hash) yes |
 | **Verification output** (test runs, type checks, lint results) | Yes | `events.payload_json` if size ≤ 64 KiB, else encrypted artifact + ref | Yes (redact filter) | If artifact, yes | `log_retention_days` (default 30) | Yes (metadata always; full body if it was inline) |
 | **Handoff packet** | Yes | `events.payload_json` of kind `handoff` | Yes (redact filter) | No | `log_retention_days` (default 30) | Yes |
 | **Final session summary** | Yes | `events.payload_json` of kind `summary` | Yes (redact filter) | No | `log_retention_days` (default 30) | Yes |
 | **Provenance record** (which harness/run/cwd produced the event) | Yes | Columns on `events` (`producer_harness`, `producer_run_id`, `producer_cwd`) | Never redacted (it's metadata about the run, not content from the run) | No | Same as parent event | Yes |
-| **Secret material** (private keys, API tokens, bearer tokens, password fields) | **Never stored** — even when discovered mid-stream, the bytes are replaced with `[REDACTED]` before persistence. Coven does not keep the original. | — | — | — | — | — |
+| **Secret material in session content** (private keys, API tokens, bearer tokens, password fields) | **Never stored**: detected values are replaced with `[REDACTED]` before persistence. Coven does not keep the original. | — | — | — | — | — |
+| **User connector credentials** (OAuth refresh tokens and client secrets the user chose to connect; planned, see [Coven Connectors](../coven-connectors/PRODUCT.md)) | Yes, only in the OS credential store; never in SQLite, artifacts, logs or files. Access tokens stay in daemon memory. | OS credential store item | n/a | Yes, by the OS store | Until disconnect | **Never** |
+| **Runtime Authority API key** (`COVEN_HOME/credentials/anthropic-api-key`) | Yes, when the owner saves one (file, readable only by the owner) | Key text in a file outside the database | n/a | No | Until the owner replaces or removes it | **Never** |
 | **Session-encryption key** (`~/.coven/keys/session-artifacts.key`) | Yes (on disk, mode 0600) | Hex key file outside the database | n/a | n/a (it IS the key) | Persistent until user rotates | **Never** over any wire |
 | **`~/.coven/token`** (the bearer token CastCodes uses) | Yes (file, mode 0600) | Hex on disk | n/a | n/a | Persistent until rotated | Never (consumer reads its local file; daemon checks the value but never returns it) |
-| **OS keychain entries** | Not used today | — | — | — | — | — |
+| **OS keychain entries** | User connector credentials only (planned; not used today) | — | — | — | — | — |
 
 ## Defaults that must hold
 
@@ -40,7 +43,7 @@ Each row below is the **only** answer for that data class. There are no per-call
 
 These bytes never land in the SQLite database, never land in an encrypted artifact, never appear in any log Coven writes:
 
-1. The original bytes of a value that matched a secret pattern (private keys, `Authorization` header values, API keys for known vendors, `secret|password|*_token|*_key|auth*|api*` field values).
+1. The original bytes of a value in session content that matched a secret pattern (private keys, `Authorization` header values, API keys for known vendors, `secret|password|*_token|*_key|auth*|api*` field values).
 2. The plaintext of `~/.coven/keys/session-artifacts.key` or `~/.coven/token` (Coven reads them and uses them; it does not echo them into events, logs, or responses).
 3. The contents of files the user has explicitly added to `~/.coven/privacy.toml` `excluded_paths` (planned; see Gaps).
 4. Anything outside the project root that wasn't part of the agent's input or output (Coven does not snoop the home directory).
