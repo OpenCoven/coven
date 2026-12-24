@@ -1441,6 +1441,42 @@ fn list_events_with_after_seq_returns_tail() -> Result<()> {
 }
 
 #[test]
+fn cast_summary_check_uses_the_partial_index_and_stays_session_scoped() -> Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let conn = open_store(&temp_dir.path().join("coven.db"))?;
+    for id in ["one", "two"] {
+        insert_session(&conn, &session_record(id, "2026-04-27T06:00:00Z"))?;
+    }
+    for (id, kind) in [
+        ("one", "output"),
+        ("two", "cast.summary"),
+        ("two", "cast.summary"),
+    ] {
+        insert_json_event(
+            &conn,
+            id,
+            kind,
+            &serde_json::json!({}),
+            "2026-04-27T06:01:00Z",
+        )?;
+    }
+    assert!(!event_kind_exists(&conn, "one", "cast.summary")?);
+    assert!(event_kind_exists(&conn, "two", "cast.summary")?);
+    assert!(event_kind_exists(&conn, "one", "output")?);
+    let plan = explain_query_plan(
+        &conn,
+        "SELECT 1 FROM events WHERE session_id = ?1 AND kind = ?2 LIMIT 1",
+        params!["one", "cast.summary"],
+    )?;
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_events_cast_summary")),
+        "{plan:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn event_kind_exists_detects_kind_without_loading_event_payloads() -> Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let conn = open_store(&temp_dir.path().join("coven.db"))?;
