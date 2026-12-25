@@ -1,8 +1,13 @@
 //! Owner-local recovery of a damaged veto window. Publication is deliberately
 //! after the durable validation receipt and visibility hold. A crash in that
 //! gap can only be resumed by another authenticated, freshly validated request.
+//! If that request can no longer succeed because the evidence diverged, the
+//! scheduler closes the window after its deadline (#2169).
 use super::*;
 use rusqlite::OptionalExtension;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +24,68 @@ struct Publication {
 
 enum Decision {
     Refused(&'static str),
+    /// The window's receipt has another rationale, which a retry must repeat.
+    RationaleConflict {
+        audit: i64,
+        committed: String,
+    },
     Publish(Publication),
+}
+
+/// The owner restore receipt in a window's committed history.
+pub(super) enum CommittedReceipt {
+    Absent,
+    /// It records an owner's restore of exactly this window.
+    Matching {
+        row: i64,
+        rationale: String,
+    },
+    Mismatched,
+}
+
+/// The rule for a new request, and for a rationale read back from a receipt.
+fn rationale_valid(rationale: &str) -> bool {
+    !rationale.trim().is_empty() && rationale.len() <= 4096
+}
+
+fn receipt_detail(window: &ProvenWindow, rationale: &str) -> String {
+    json!({"evidenceReplayHash":window.evidence_hash,"envelopeSha256":window.replay_digest,"rationale":rationale}).to_string()
+}
+
+/// Check the whole receipt against the proven window and its opening. Its
+/// detail must be byte for byte what `validate` writes. The caller has already
+/// limited the history to at most one receipt.
+pub(super) fn committed_receipt(
+    conn: &rusqlite::Connection,
+    id: &str,
+    window: &ProvenWindow,
+) -> Result<CommittedReceipt> {
+    let receipt: Option<(i64, Option<String>, bool)> = conn
+        .query_row(
+            "SELECT r.id,CASE typeof(r.detail) WHEN 'text' THEN r.detail END,
+                    coalesce(r.id>o.id AND r.approver=?2 AND r.familiar_id=o.familiar_id
+                             AND r.ward_hash=o.ward_hash AND r.files_touched=o.files_touched
+                             AND r.channel=o.channel,0)
+             FROM ward_audit r JOIN ward_audit o ON o.proposal_id=r.proposal_id
+             WHERE r.proposal_id=?1 AND o.event_type='proposal_window_opened'
+               AND r.event_type='validation_verdict' AND r.decision='proposal-restore'",
+            rusqlite::params![id, OWNER_LOCAL_DECISION_ACTOR],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((row, detail, bound)) = receipt else {
+        return Ok(CommittedReceipt::Absent);
+    };
+    let rationale = detail.filter(|_| bound).and_then(|detail| {
+        let parsed: Value = serde_json::from_str(&detail).ok()?;
+        let rationale = parsed["rationale"].as_str()?;
+        (rationale_valid(rationale) && receipt_detail(window, rationale) == detail)
+            .then(|| rationale.to_owned())
+    });
+    Ok(match rationale {
+        Some(rationale) => CommittedReceipt::Matching { row, rationale },
+        None => CommittedReceipt::Mismatched,
+    })
 }
 
 fn refused(status: u16, why: &str) -> Result<ApiResponse> {
@@ -41,7 +107,7 @@ pub(in crate::api) fn restore(
     ) else {
         return refused(400, "invalid-restore-request");
     };
-    if request.rationale.trim().is_empty() || request.rationale.len() > 4096 {
+    if !rationale_valid(&request.rationale) {
         return refused(400, "restore-rationale-required");
     }
     let _guard = ward_write_audit_lock()
@@ -51,6 +117,13 @@ pub(in crate::api) fn restore(
     let decision = store::durable_transaction(&conn, || validate(home, &conn, id, &request))?;
     match decision {
         Decision::Refused(why) => refused(409, why),
+        // Only the owner's own socket reaches this route, and the receipt was
+        // checked in full, so the owner is shown their own words.
+        Decision::RationaleConflict { audit, committed } => json_response(
+            409,
+            &json!({"blocked":true, "why":"restore-conflict", "writeApplied":false,
+                    "auditId":audit, "committedRationale":committed}),
+        ),
         Decision::Publish(item) => {
             #[cfg(feature = "threads-test-clock")]
             pause_threads_final_commit_fixture(home)?;
@@ -75,11 +148,7 @@ fn validate(
 ) -> Result<Decision> {
     use Decision::Refused;
     let id = proposal.to_string();
-    let prior:Option<i64>=conn.query_row(
-        "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
-        [&id],|row|row.get(0)).optional()?;
-    let mode = prior.map_or(ReplayCopy::Any, ReplayCopy::RestoreRetry);
-    if !post_marker_receipt_pairs(conn, mode, Some(&id), None)?.contains(&id) {
+    if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(&id), None)?.contains(&id) {
         return Ok(Refused("restore-history-invalid"));
     }
     let Some(window) = proven_window(conn, &id, None)? else {
@@ -127,33 +196,35 @@ fn validate(
     if path.try_exists()? {
         return Ok(Refused("restore-artifacts-ambiguous"));
     }
-    let detail=json!({"evidenceReplayHash":window.evidence_hash,"envelopeSha256":window.replay_digest,"rationale":request.rationale}).to_string();
-    let audit = if let Some(row) = prior {
-        let matches:bool=conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM ward_audit r JOIN ward_audit o ON o.proposal_id=r.proposal_id
-             WHERE r.id=?1 AND o.event_type='proposal_window_opened' AND r.id>o.id
-               AND r.detail=?2 AND r.approver=?3 AND r.familiar_id=o.familiar_id
-               AND r.ward_hash=o.ward_hash AND r.files_touched=o.files_touched AND r.channel=o.channel)",
-            rusqlite::params![row,detail,OWNER_LOCAL_DECISION_ACTOR],|r|r.get(0))?;
-        if !matches || !visibility_interrupted(conn, &id)? {
+    let audit = match committed_receipt(conn, &id, &window)? {
+        CommittedReceipt::Matching { row, rationale } if rationale != request.rationale => {
+            return Ok(Decision::RationaleConflict {
+                audit: row,
+                committed: rationale,
+            });
+        }
+        CommittedReceipt::Matching { row, .. } if visibility_interrupted(conn, &id)? => row,
+        CommittedReceipt::Matching { .. } | CommittedReceipt::Mismatched => {
             return Ok(Refused("restore-conflict"));
         }
-        row
-    } else {
-        let now = crate::threads_clock::now(home)?
-            .format(&time::format_description::well_known::Rfc3339)?;
-        anyhow::ensure!(
-            conn.execute(
-                "UPDATE coven_window_replay SET visibility_interrupted=1 WHERE proposal_id=?1",
-                [&id]
-            )? == 1
-        );
-        anyhow::ensure!(conn.execute(
-            "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,approver,detail,files_touched,channel,submitted_at,decided_at)
-             SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-restore',?2,?3,files_touched,channel,?4,?4
-             FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
-            rusqlite::params![id,OWNER_LOCAL_DECISION_ACTOR,detail,now])?==1);
-        conn.last_insert_rowid()
+        CommittedReceipt::Absent => {
+            let now = crate::threads_clock::now(home)?
+                .format(&time::format_description::well_known::Rfc3339)?;
+            let detail = receipt_detail(&window, &request.rationale);
+            anyhow::ensure!(
+                conn.execute(
+                    "UPDATE coven_window_replay SET visibility_interrupted=1 WHERE proposal_id=?1",
+                    [&id]
+                )? == 1
+            );
+            anyhow::ensure!(conn.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,approver,detail,files_touched,channel,submitted_at,decided_at)
+                 SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-restore',?2,?3,files_touched,channel,?4,?4
+                 FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                rusqlite::params![id, OWNER_LOCAL_DECISION_ACTOR, detail, now],
+            )? == 1);
+            conn.last_insert_rowid()
+        }
     };
     #[cfg(feature = "threads-test-clock")]
     if home
