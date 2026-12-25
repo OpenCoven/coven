@@ -378,6 +378,11 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_events_session_id
             ON events(session_id);
 
+        -- Finishing or reattaching a Cast checks for an existing summary.
+        -- Keep ordinary output out of this index and tolerate duplicate summaries.
+        CREATE INDEX IF NOT EXISTS idx_events_cast_summary
+            ON events(session_id) WHERE kind = 'cast.summary';
+
         CREATE TABLE IF NOT EXISTS session_handoffs (
             id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL,
