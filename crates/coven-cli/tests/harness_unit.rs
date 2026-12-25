@@ -813,14 +813,13 @@ fn installed_agy_specs() -> anyhow::Result<(tempfile::TempDir, Vec<HarnessComman
     Ok((temp_dir, specs))
 }
 
-/// Cave writes this manifest into COVEN_HOME/adapters/agy.json from the
-/// coven-runtimes registry entry. A daemon started outside Cave has no
-/// COVEN_HARNESS_ADAPTER_DIRS, so it trusts that file only when the bytes
-/// equal this recipe.
+/// Cave's 0.1.0 registry manifest remains trusted through
+/// `legacy_adapter_manifests` so existing `COVEN_HOME/adapters/agy.json` files
+/// keep working without `COVEN_HARNESS_ADAPTER_DIRS` while executing the
+/// updated in-memory recipe.
 #[test]
 fn agy_recipe_bytes_match_the_manifest_cave_writes_from_the_registry() -> anyhow::Result<()> {
     let cave = include_str!("../tests/fixtures/agy/cave-registry-manifest.json");
-    assert_eq!(AGY_ADAPTER_MANIFEST, cave);
     let temp_dir = tempfile::tempdir()?;
     let path = temp_dir.path().join("agy.json");
     fs::write(&path, cave)?;
@@ -865,7 +864,12 @@ fn agy_recipe_matches_headless_cli_contract() -> anyhow::Result<()> {
     );
     assert_eq!(
         agy.prompt_args("fix tests", HarnessLaunchMode::NonInteractive),
-        ["--output-format", "text", "--print=fix tests"]
+        [
+            "--output-format",
+            "text",
+            "--disable-slash-commands",
+            "--print=fix tests"
+        ]
     );
     assert_eq!(
         agy.prompt_args("fix tests", HarnessLaunchMode::Interactive),
@@ -897,7 +901,7 @@ fn agy_prompt_that_looks_like_a_flag_stays_the_prompt() -> anyhow::Result<()> {
     for prompt in ["-x", "--dangerously-skip-permissions", "--print=other"] {
         let args = agy.prompt_args(prompt, HarnessLaunchMode::NonInteractive);
         assert_eq!(args.last(), Some(&format!("--print={prompt}")), "{prompt}");
-        assert_eq!(args.len(), 3, "{prompt}");
+        assert_eq!(args.len(), 4, "{prompt}");
     }
     Ok(())
 }
@@ -943,9 +947,10 @@ fn agy_recipe_declares_stream_effort_and_model_listing() -> anyhow::Result<()> {
                 "stream-json".to_string(),
                 "--input-format".to_string(),
                 "stream-json".to_string(),
+                "--disable-slash-commands".to_string(),
             ],
             session_id_flag: None,
-            resume_flag: None,
+            resume_flag: Some("--conversation".to_string()),
         })
     );
     assert_eq!(agy.effort_flag.as_deref(), Some("--effort"));
@@ -980,7 +985,8 @@ fn agy_edit_policy_only_permits_streamed_edits() -> anyhow::Result<()> {
             "--output-format",
             "stream-json",
             "--input-format",
-            "stream-json"
+            "stream-json",
+            "--disable-slash-commands"
         ]
     );
     assert!(build(HarnessLaunchMode::NonInteractive).is_err());
@@ -1010,7 +1016,8 @@ fn agy_chat_applies_the_enforced_read_only_recipe_to_streams() -> anyhow::Result
             "--output-format",
             "stream-json",
             "--input-format",
-            "stream-json"
+            "stream-json",
+            "--disable-slash-commands"
         ]
     );
     Ok(())
@@ -1050,6 +1057,7 @@ fn installed_agy_recipe_launches_a_stream_session_without_a_prompt_argument() ->
                 "stream-json".to_string(),
                 "--input-format".to_string(),
                 "stream-json".to_string(),
+                "--disable-slash-commands".to_string(),
             ],
         )
     );
@@ -1246,11 +1254,19 @@ fn agy_chat_sessions_do_not_claim_cross_launch_resume() -> anyhow::Result<()> {
 }
 
 #[test]
-fn agy_recipe_declares_no_session_continuity() -> anyhow::Result<()> {
+fn agy_recipe_declares_conversation_resume_without_preassigned_session_id() -> anyhow::Result<()> {
     let agy = agy_recipe_spec()?;
     let id = "11111111-2222-4333-8444-555555555555".to_string();
 
-    assert_eq!(agy.continuity_args, None);
+    assert_eq!(
+        agy.continuity_args,
+        Some(ContinuityArgs {
+            init_prefix_args: Vec::new(),
+            resume_prefix_args: Vec::new(),
+            session_id_flag: None,
+            resume_flag: Some("--conversation".to_string()),
+        })
+    );
     assert_eq!(
         continuity_args(
             &agy,
@@ -1263,10 +1279,71 @@ fn agy_recipe_declares_no_session_continuity() -> anyhow::Result<()> {
         continuity_args(
             &agy,
             HarnessLaunchMode::NonInteractive,
-            &ConversationHint::Resume { id },
+            &ConversationHint::Resume { id: id.clone() },
         ),
-        None
+        Some(vec!["--conversation".to_string(), id.clone()])
     );
+    assert_eq!(
+        stream_args(&agy, Some(&ConversationHint::Resume { id: id.clone() })),
+        Some(vec![
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--input-format".to_string(),
+            "stream-json".to_string(),
+            "--disable-slash-commands".to_string(),
+            "--conversation".to_string(),
+            id,
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn agy_omits_effort_for_orchestrator_and_effort_suffixed_models() -> anyhow::Result<()> {
+    let (_temp_dir, specs) = installed_agy_specs()?;
+    for model in [
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "google/gemini-pro-orchestrator-neon",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-hydrogen-low",
+        "google/gemini-4-hydrogen-low",
+    ] {
+        let (_, args) = command_parts_in_specs(
+            &specs,
+            "agy",
+            "hi",
+            HarnessLaunchMode::Stream,
+            None,
+            None,
+            HarnessLaunchOptions {
+                model: Some(model),
+                think: true,
+                speed: Some(HarnessSpeed::Fast),
+                ..Default::default()
+            },
+        )?;
+        assert!(
+            !args.iter().any(|arg| arg == "--effort"),
+            "fixed-effort or orchestrator model `{model}` must not receive --effort: {args:?}"
+        );
+    }
+    let (_, family_args) = command_parts_in_specs(
+        &specs,
+        "agy",
+        "hi",
+        HarnessLaunchMode::Stream,
+        None,
+        None,
+        HarnessLaunchOptions {
+            model: Some("gemini-4-neon"),
+            speed: Some(HarnessSpeed::Fast),
+            ..Default::default()
+        },
+    )?;
+    assert!(family_args.windows(2).any(|w| w == ["--effort", "low"]));
     Ok(())
 }
 
@@ -1309,6 +1386,7 @@ fn installed_agy_recipe_constructs_complete_launch_argv() -> anyhow::Result<()> 
                 "/tmp/b".to_string(),
                 "--output-format".to_string(),
                 "text".to_string(),
+                "--disable-slash-commands".to_string(),
                 format!("--print={}\n\n-x fix tests", familiar.identity_preamble()),
             ],
         )
@@ -1345,6 +1423,7 @@ fn installed_agy_recipe_maps_full_permission_to_accept_edits() -> anyhow::Result
             "accept-edits",
             "--output-format",
             "text",
+            "--disable-slash-commands",
             "--print=fix tests"
         ]
     );
@@ -1368,7 +1447,15 @@ fn installed_agy_recipe_adds_no_permission_args_when_permission_is_unset() -> an
         HarnessLaunchOptions::default(),
     )?;
 
-    assert_eq!(args, ["--output-format", "text", "--print=fix tests"]);
+    assert_eq!(
+        args,
+        [
+            "--output-format",
+            "text",
+            "--disable-slash-commands",
+            "--print=fix tests"
+        ]
+    );
     Ok(())
 }
 

@@ -1307,6 +1307,7 @@ pub fn legacy_adapter_manifests(adapter_id: &str) -> &'static [&'static str] {
     // only exact previously trusted bytes, then execute the current recipe in
     // memory. Apply that same migration rule to every updated trusted recipe.
     match adapter_id {
+        "agy" => &[LEGACY_AGY_ADAPTER_MANIFEST],
         "grok" => &[LEGACY_GROK_BUILD_ADAPTER_MANIFEST],
         "hermes" => &[
             LEGACY_HERMES_ADAPTER_MANIFEST,
@@ -1384,8 +1385,11 @@ pub fn trusted_adapter_manifest_size_is_candidate(adapter_id: &str, size: u64) -
 // (OpenCoven/coven-runtimes#52), so the manifest Cave writes from that
 // registry into COVEN_HOME/adapters/agy.json is byte-identical to this
 // recipe and trusted without COVEN_HARNESS_ADAPTER_DIRS. Keep the order.
-#[doc(hidden)]
-pub const AGY_ADAPTER_MANIFEST: &str = r#"{
+// Keep the previous 0.1.0 manifest bytes (also written by Cave from
+// OpenCoven/coven-runtimes#52) in `LEGACY_AGY_ADAPTER_MANIFEST` so existing
+// `COVEN_HOME/adapters/agy.json` files stay trusted and execute the current
+// recipe in memory.
+const LEGACY_AGY_ADAPTER_MANIFEST: &str = r#"{
   "adapters": [
     {
       "id": "agy",
@@ -1432,6 +1436,65 @@ pub const AGY_ADAPTER_MANIFEST: &str = r#"{
       "version": "0.1.0",
       "homepage": "https://antigravity.google/docs/cli/headless",
       "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort`; `agy models` lists the available models. Full permission maps to `--mode accept-edits`: file edits in the workspace run and shell commands are denied. Read-only maps to session-only `--settings` deny rules for file writes and commands. No continuity across launches."
+    }
+  ]
+}
+"#;
+
+#[doc(hidden)]
+pub const AGY_ADAPTER_MANIFEST: &str = r#"{
+  "adapters": [
+    {
+      "id": "agy",
+      "label": "Antigravity CLI",
+      "executable": "agy",
+      "interactive_prompt_prefix_args": [],
+      "non_interactive_prompt_prefix_args": [
+        "--output-format",
+        "text",
+        "--disable-slash-commands"
+      ],
+      "prompt_flag": "--print",
+      "interactive_prompt_flag": "--prompt-interactive",
+      "install_hint": "Install Google's Antigravity CLI by following https://antigravity.google/docs/getting-started?tab=cli. Make sure `agy` is on PATH and sign in with `agy login`, then retry `coven adapter doctor agy`.",
+      "model_flag": "--model",
+      "capabilities": {
+        "stream": true,
+        "preassigned_session_id": false,
+        "think": true,
+        "speed": true
+      },
+      "sandbox": {
+        "full_args": [
+          "--mode",
+          "accept-edits"
+        ],
+        "read_only_args": [
+          "--settings={\"permissions\":{\"deny\":[\"write_file(*)\",\"command(*)\"]}}"
+        ]
+      },
+      "stream_args": {
+        "prefix_args": [
+          "--output-format",
+          "stream-json",
+          "--input-format",
+          "stream-json",
+          "--disable-slash-commands"
+        ],
+        "resume_flag": "--conversation"
+      },
+      "continuity_args": {
+        "resume_flag": "--conversation"
+      },
+      "add_dir_flag": "--add-dir",
+      "stream_protocol": "agy-stream-json",
+      "effort_flag": "--effort",
+      "models_command": [
+        "models"
+      ],
+      "version": "0.2.0",
+      "homepage": "https://antigravity.google/docs/cli/headless",
+      "description": "Google Antigravity CLI adapter. One-shot headless runs use `--print=<prompt>` in text output mode with `--disable-slash-commands`. Stream sessions use agy's `stream-json` on stdin and stdout, translated to the frames Coven's stream consumers read, so tool calls and token usage are visible; agy reports a thinking-token count but no reasoning text. `--think` and `--speed` map to `--effort` when the selected model does not already fix an effort level; `agy models` lists the available models. Full permission maps to `--mode accept-edits`: file edits in the workspace run and shell commands are denied. Read-only maps to session-only `--settings` deny rules for file writes and commands. Resumes captured conversations via `--conversation`."
     }
   ]
 }
@@ -2700,6 +2763,18 @@ pub fn add_codex_exec_json_flag(spec: &HarnessCommandSpec, args: &mut Vec<String
     Ok(())
 }
 
+/// Antigravity models whose effort cannot be combined with `--effort`:
+/// Orchestrator models reject `--effort` outright, and suffixed slugs such as
+/// `gemini-4-neon-xhigh` or `gemini-4-hydrogen-low` reject any conflicting
+/// `--effort` with exit status 1.
+fn agy_model_fixes_effort(model: &str) -> bool {
+    let bare = normalize_model_id(model);
+    bare.starts_with("gemini-pro-orchestrator")
+        || ["-low", "-medium", "-high", "-xhigh", "-max"]
+            .iter()
+            .any(|suffix| bare.ends_with(suffix))
+}
+
 /// `--think` and `--speed` as the harness's declared effort flag. A harness
 /// that declares none (codex) gets no argument; the run layer warns.
 #[doc(hidden)]
@@ -2710,6 +2785,9 @@ pub fn launch_option_args(
     let Some(flag) = spec.effort_flag.as_deref() else {
         return Vec::new();
     };
+    if spec.id == "agy" && options.model.is_some_and(agy_model_fixes_effort) {
+        return Vec::new();
+    }
     options
         .claude_effort()
         .map(|effort| vec![flag.to_string(), effort.to_string()])
