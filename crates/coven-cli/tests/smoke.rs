@@ -431,6 +431,43 @@ fn daemon_start_does_not_hand_the_callers_descriptors_to_the_daemon() -> anyhow:
 }
 
 #[test]
+fn session_poll_then_cli_list_preserves_store_after_daemon_stop() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let coven = coven_bin();
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: path.clone(),
+    };
+
+    let start = run_coven(&coven, &home, &path, &["daemon", "start"])?;
+    assert_success("start daemon", &start);
+    wait_for_daemon_health(&home)?;
+    let (status, body) = json_request(&home, "GET", "/api/v1/sessions", None)?;
+    assert_eq!(status, 200);
+    assert_eq!(body, json!([]));
+
+    // A separate process opens and closes the same store after the daemon
+    // has cached a revision. Neither command needs a session or a harness.
+    let listed = run_coven(&coven, &home, &path, &["sessions", "--json", "--all"])?;
+    assert_success("list from a second process", &listed);
+    let ledger: Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(ledger["sessions"], json!([]));
+    let stop = run_coven(&coven, &home, &path, &["daemon", "stop"])?;
+    assert_success("stop after polling", &stop);
+
+    let reopened = rusqlite::Connection::open_with_flags(
+        home.join("coven.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let integrity: String = reopened.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    assert_eq!(integrity, "ok");
+    Ok(())
+}
+
+#[test]
 fn daemon_start_is_idempotent_when_daemon_is_already_running() -> anyhow::Result<()> {
     let temp_dir = tempfile::tempdir()?;
     let coven_home = temp_dir.path().join("coven-home");
