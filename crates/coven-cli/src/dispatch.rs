@@ -184,9 +184,17 @@ struct DirId {
 
 impl DirId {
     /// The form stored with a reservation, so a held directory is still
-    /// recognized after it is renamed.
+    /// recognized after it is renamed or moved.
     fn encode(self) -> String {
         format!("{:x}:{:x}", self.volume, self.file)
+    }
+
+    fn decode(stored: &str) -> Option<Self> {
+        let (volume, file) = stored.split_once(':')?;
+        Some(Self {
+            volume: u64::from_str_radix(volume, 16).ok()?,
+            file: u128::from_str_radix(file, 16).ok()?,
+        })
     }
 }
 
@@ -205,10 +213,15 @@ fn dir_id(path: &Path) -> Option<DirId> {
 
 #[cfg(windows)]
 fn dir_id(path: &Path) -> Option<DirId> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    handle_id(&open_dir(path)?)
+}
+
+/// Opens a directory for its identity only.
+#[cfg(windows)]
+fn open_dir(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     if !path.is_dir() {
@@ -216,12 +229,21 @@ fn dir_id(path: &Path) -> Option<DirId> {
     }
     // Backup semantics are what let a directory be opened at all; no access
     // right is requested because only its identity is read.
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .access_mode(0)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
-        .ok()?;
+        .ok()
+}
+
+#[cfg(windows)]
+fn handle_id(file: &std::fs::File) -> Option<DirId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+
     let mut info = FILE_ID_INFO::default();
     // SAFETY: `file` owns a valid handle and `info` is a correctly sized,
     // writable FILE_ID_INFO buffer that remains alive for the call.
@@ -246,6 +268,149 @@ fn dir_id(path: &Path) -> Option<DirId> {
 
 #[cfg(not(any(unix, windows)))]
 fn dir_id(_path: &Path) -> Option<DirId> {
+    None
+}
+
+/// Where the directory `id`, reserved at `recorded`, is now, asked of the
+/// filesystem by identity. Nothing is listed, so the cost does not depend on
+/// any directory's size.
+///
+/// `None` means it was not found: it no longer exists, its volume cannot look
+/// up a directory by identity (exFAT, for one), or a directory above it denies
+/// this user the search. The result may be stale, so the caller compares it
+/// with `id` again. That shows the directory has this identity now, not that
+/// it is the one reserved: an identity that was given to another directory
+/// since passes too.
+///
+/// macOS identifies a volume by its device number, and gives the number of a
+/// detached volume to the next one attached. The number is trusted only while
+/// what is left of `recorded` is on a volume that has it. The cost is a miss
+/// when a volume is mounted at another path under the same number, which is
+/// preferred to refusing launches on an unrelated volume.
+#[cfg(target_os = "macos")]
+fn locate_dir(id: DirId, recorded: &Path, _requested: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    extern "C" {
+        /// `fsgetpath(2)`, macOS 10.13 and later. Not in the `libc` crate.
+        fn fsgetpath(
+            buffer: *mut libc::c_char,
+            size: libc::size_t,
+            volume: *const [i32; 2],
+            object: u64,
+        ) -> libc::ssize_t;
+    }
+
+    if recorded.ancestors().find_map(dir_id)?.volume != id.volume {
+        return None;
+    }
+    // The system finds the volume by the first word, its device number.
+    let volume = [i32::try_from(id.volume).ok()?, 0];
+    let object = u64::try_from(id.file).ok()?;
+    let mut buffer = vec![0u8; usize::try_from(libc::PATH_MAX).ok()?];
+    // SAFETY: `buffer` is writable for the length passed, and `volume` has
+    // the size and alignment of an `fsid_t` and outlives the call.
+    let written = unsafe { fsgetpath(buffer.as_mut_ptr().cast(), buffer.len(), &volume, object) };
+    // The count includes the terminating NUL.
+    buffer.truncate(usize::try_from(written).ok()?.checked_sub(1)?);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+}
+
+/// As above. Windows opens by identity relative to a handle on the same
+/// volume, which either path or a directory above it supplies. The volume is
+/// identified by its serial number, which stays with it, so the requested path
+/// serves as well as the recorded one, whose drive letter may have changed.
+#[cfg(windows)]
+fn locate_dir(id: DirId, recorded: &Path, requested: &Path) -> Option<PathBuf> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            ExtendedFileIdType, FileIdType, GetFinalPathNameByHandleW, OpenFileById,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+
+    let on_volume = [recorded, requested]
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .filter_map(open_dir)
+        .find(|file| handle_id(file).is_some_and(|found| found.volume == id.volume))?;
+    // NTFS identities fit the 64-bit form; ReFS needs the 128-bit one.
+    let short = u64::try_from(id.file).ok().map(|file| {
+        (
+            FileIdType,
+            FILE_ID_DESCRIPTOR_0 {
+                FileId: file.cast_signed(),
+            },
+        )
+    });
+    let extended = (
+        ExtendedFileIdType,
+        FILE_ID_DESCRIPTOR_0 {
+            ExtendedFileId: FILE_ID_128 {
+                Identifier: id.file.to_le_bytes(),
+            },
+        },
+    );
+    let file = short
+        .into_iter()
+        .chain([extended])
+        .find_map(|(kind, value)| {
+            let descriptor = FILE_ID_DESCRIPTOR {
+                dwSize: u32::try_from(std::mem::size_of::<FILE_ID_DESCRIPTOR>())
+                    .expect("FILE_ID_DESCRIPTOR size fits in u32"),
+                Type: kind,
+                Anonymous: value,
+            };
+            // SAFETY: `on_volume` owns a valid handle, `descriptor` is fully
+            // initialized for its type and outlives the call, and null security
+            // attributes are allowed.
+            let handle = unsafe {
+                OpenFileById(
+                    on_volume.as_raw_handle() as _,
+                    &descriptor,
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            // SAFETY: the call above returned this handle and nothing else owns
+            // it.
+            let file = unsafe { std::fs::File::from_raw_handle(handle as _) };
+            (handle_id(&file) == Some(id)).then_some(file)
+        })?;
+    // The longest path Windows supports, so one call is enough.
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: `file` owns a valid handle and `buffer` is writable for the
+    // length passed.
+    let written = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle() as _,
+            buffer.as_mut_ptr(),
+            u32::try_from(buffer.len()).ok()?,
+            0,
+        )
+    };
+    let written = usize::try_from(written).ok()?;
+    // Zero is a failure; a length that does not fit is one too.
+    (written != 0 && written < buffer.len())
+        .then(|| PathBuf::from(std::ffi::OsString::from_wide(&buffer[..written])))
+}
+
+/// Linux opens a file by identity only for a privileged process, so there a
+/// held directory that left its recorded path is recognized from itself and
+/// from inside it, but not from above.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn locate_dir(_id: DirId, _recorded: &Path, _requested: &Path) -> Option<PathBuf> {
     None
 }
 
@@ -295,11 +460,32 @@ impl RootKey {
     }
 
     /// Whether this root conflicts with a held one. The identity recorded at
-    /// reservation time still finds the held directory, and anything inside
-    /// it, after the directory has been renamed.
+    /// reservation time still finds the held directory after it has been
+    /// renamed or moved: from the directory itself and anything inside it by
+    /// comparing identities, and from a directory it was moved into by asking
+    /// the filesystem where it is now.
     fn conflicts_with_hold(&self, held_root: &Path, held_identity: Option<&str>) -> bool {
-        self.conflicts_with(held_root)
-            || held_identity.is_some_and(|held| self.chain.iter().any(|id| id.encode() == held))
+        if self.conflicts_with(held_root) {
+            return true;
+        }
+        let Some(held) = held_identity.and_then(DirId::decode) else {
+            return false;
+        };
+        if self.chain.contains(&held) {
+            return true;
+        }
+        let Some(id) = self.id else {
+            return false;
+        };
+        // While the held directory is still at its recorded path, the
+        // comparison above has already covered every directory over it.
+        if dir_id(held_root) == Some(held) {
+            return false;
+        }
+        locate_dir(held, held_root, &self.canonical).is_some_and(|path| {
+            let chain = identity_chain(&path);
+            chain.first() == Some(&held) && chain.contains(&id)
+        })
     }
 }
 
@@ -1070,6 +1256,46 @@ description = "Builds."
             let details = &body(response)["error"]["details"];
             assert_eq!(details["sessionId"], holder);
             assert_eq!(details["requestId"], request_id);
+        }
+
+        /// Every way of starting a session in `root` is refused for
+        /// `holder`: a dispatch, the ordinary daemon launch, an external
+        /// registration, and the store insert that `coven run`, patch
+        /// sessions and automations share. Nothing is launched or recorded.
+        #[cfg(any(target_os = "macos", windows))]
+        fn assert_held_on_every_path(
+            &self,
+            root: &Path,
+            holder: &str,
+            request_id: &str,
+        ) -> Result<()> {
+            let sessions = self.session_count()?;
+            let (refused, launches) = self.send(&self.request("contender", root))?;
+            self.assert_reserved(&refused, holder, request_id);
+            assert!(launches.is_empty());
+            self.assert_reserved(&self.post_session(root)?, holder, request_id);
+            self.assert_reserved(
+                &self.register_external("contender", root)?,
+                holder,
+                request_id,
+            );
+            let error = self
+                .insert_ordinary_session("contender", &root.to_string_lossy(), "running")
+                .expect_err("the store refuses the row");
+            let reserved = error.downcast_ref::<RootReserved>().expect("a hold");
+            assert_eq!(reserved.session_id, holder);
+            assert_eq!(self.session_count()?, sessions);
+            Ok(())
+        }
+
+        /// Dispatches into `root`, then loses the daemon as an interrupted
+        /// one is lost: its successor marks the session `orphaned`.
+        #[cfg(any(target_os = "macos", windows))]
+        fn hold_through_a_restart(&self, request_id: &str, root: &Path) -> Result<String> {
+            let (held, _) = self.send(&self.request(request_id, root))?;
+            assert_eq!(held.status, 201, "{}", held.body);
+            crate::daemon::recover_orphaned_sessions(&self.home(), "2026-12-15T12:00:00Z")?;
+            Ok(session_id(&held))
         }
 
         fn session_count(&self) -> Result<i64> {
@@ -2007,6 +2233,166 @@ description = "Builds."
         );
         let (refused, _) = fixture.send(&fixture.request("req-2", &moved))?;
         fixture.assert_reserved(&refused, &holder, "req-1");
+        Ok(())
+    }
+
+    // The next tests need the system to find a directory by its identity
+    // alone, which Linux does not offer an ordinary process (see
+    // `locate_dir`).
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_project_moved_to_another_parent_is_held_against_that_parent() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("here/repo")?;
+        fixture.root("here/repo/packages/app")?;
+        let above = fixture.root("there")?;
+        let parent = fixture.root("there/inner")?;
+        let sibling = fixture.root("there/inner/sibling")?;
+        let request = fixture.request("req-1", &root);
+        let holder = fixture.hold_through_a_restart("req-1", &root)?;
+
+        let moved = parent.join("renamed");
+        std::fs::rename(&root, &moved)?;
+
+        for contested in [&moved, &moved.join("packages/app"), &parent, &above] {
+            fixture.assert_held_on_every_path(contested, &holder, "req-1")?;
+        }
+
+        // The dispatch itself is still answered, not launched again.
+        let (replay, launches) = fixture.send(&request)?;
+        assert_eq!(replay.status, 200, "{}", replay.body);
+        assert_eq!(session_id(&replay), holder);
+        assert!(launches.is_empty());
+
+        // The project's new siblings are as free as its old ones were.
+        let (free, _) = fixture.send(&fixture.request("req-sibling", &sibling))?;
+        assert_eq!(free.status, 201, "{}", free.body);
+        fixture.set_status(&session_id(&free), "completed")?;
+
+        // The owner's release frees the new parent too.
+        crate::release_dispatch_command(&fixture.home(), &holder)?;
+        let (admitted, _) = fixture.send(&fixture.request("req-2", &parent))?;
+        assert_eq!(admitted.status, 201, "{}", admitted.body);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_moved_project_is_released_when_its_session_ends() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let parent = fixture.root("there")?;
+        for status in ["completed", "killed", "failed"] {
+            let root = fixture.root(&format!("here/{status}"))?;
+            let holder = fixture.hold_through_a_restart(&format!("hold-{status}"), &root)?;
+            std::fs::rename(&root, parent.join(status))?;
+            fixture.assert_held_on_every_path(&parent, &holder, &format!("hold-{status}"))?;
+
+            fixture.set_status(&holder, status)?;
+            let launched = fixture.post_session(&parent)?;
+            assert_eq!(launched.status, 201, "{status}: {}", launched.body);
+            fixture.set_status(&session_id(&launched), "completed")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_moved_project_is_found_after_a_second_move_and_a_replacement() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("here/repo")?;
+        let first = fixture.root("first")?;
+        let second = fixture.root("second")?;
+        let holder = fixture.hold_through_a_restart("req-1", &root)?;
+
+        std::fs::rename(&root, first.join("repo"))?;
+        fixture.assert_held_on_every_path(&first, &holder, "req-1")?;
+
+        // Another directory takes the recorded path. It is not the held one,
+        // but the path is still the one the session was given.
+        std::fs::create_dir(&root)?;
+        fixture.assert_held_on_every_path(&first, &holder, "req-1")?;
+        fixture.assert_held_on_every_path(&root, &holder, "req-1")?;
+
+        std::fs::rename(first.join("repo"), second.join("repo"))?;
+        fixture.assert_held_on_every_path(&second, &holder, "req-1")?;
+        // It left the first parent, so that one is free again.
+        let launched = fixture.post_session(&first)?;
+        assert_eq!(launched.status, 201, "{}", launched.body);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_parent_is_recognized_by_any_spelling_and_is_never_listed() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new()?;
+        let root = fixture.root("here/repo")?;
+        let parent = fixture.root("There")?;
+        let alias = fixture.temp.path().join("alias");
+        std::os::unix::fs::symlink(&parent, &alias)?;
+        let holder = fixture.hold_through_a_restart("req-1", &root)?;
+        std::fs::rename(&root, parent.join("repo"))?;
+
+        // Search permission without read permission: admission can pass
+        // through the requested directory but cannot list it, so finding the
+        // project does not depend on what else is there.
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o311))?;
+        assert!(std::fs::read_dir(&parent).is_err());
+        let mut spellings = vec![parent.clone(), alias];
+        // The default macOS volume ignores case.
+        let other_case = fixture.temp.path().join("tHERE");
+        if other_case.is_dir() {
+            spellings.push(other_case);
+        }
+        let held = spellings
+            .iter()
+            .try_for_each(|root| fixture.assert_held_on_every_path(root, &holder, "req-1"));
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))?;
+        held
+    }
+
+    /// macOS gives the device number of a volume that was detached to the
+    /// next one attached, so a held identity can name an unrelated directory
+    /// there.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_identity_is_not_looked_up_once_its_volume_is_gone() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let unrelated = dir_id(&fixture.root("other/proj")?).expect("identity");
+        let other = RootKey::new(crate::project::canonical_project_root(
+            &fixture.root("other")?,
+        )?);
+        let held = unrelated.encode();
+
+        // The recorded path is on another volume now. `/dev` always is one.
+        let elsewhere = dir_id(Path::new("/dev")).expect("identity");
+        assert_ne!(elsewhere.volume, unrelated.volume);
+        assert!(!other.conflicts_with_hold(Path::new("/dev/detached/here/repo"), Some(&held)));
+
+        // While the recorded path is still on that volume, the identity does
+        // name the held directory.
+        let recorded = fixture.root("here")?.join("repo");
+        assert!(other.conflicts_with_hold(&recorded, Some(&held)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_project_that_was_deleted_holds_only_its_recorded_path() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let root = fixture.root("here/repo")?;
+        let above = fixture.root("here")?;
+        let elsewhere = fixture.root("there")?;
+        let (held, _) = fixture.send(&fixture.request("req-1", &root))?;
+        let holder = session_id(&held);
+        fixture.set_status(&holder, "orphaned")?;
+        std::fs::remove_dir(&root)?;
+
+        // A directory that is nowhere cannot be inside another root, so an
+        // unrelated one stays free. The recorded path is still held.
+        fixture.assert_reserved(&fixture.post_session(&above)?, &holder, "req-1");
+        let launched = fixture.post_session(&elsewhere)?;
+        assert_eq!(launched.status, 201, "{}", launched.body);
         Ok(())
     }
 
