@@ -4166,6 +4166,7 @@ pub struct NativeStreamExit {
     pub budget_queries_complete: bool,
     pub exit_code: i32,
     pub harness_error: Option<String>,
+    pub harness_session_id: Option<String>,
     pub stderr_tail: String,
 }
 
@@ -4515,6 +4516,7 @@ fn normalize_native_stream_line<W: Write>(
     ledger_session_id: &str,
     out: &mut W,
     harness_error: &mut Option<String>,
+    harness_session_id: &mut Option<String>,
     budget_result: &mut Option<crate::run_budget::Receipt>,
     privacy: &crate::privacy::PrivacyConfig,
     policy: Option<&crate::chat_workspace_policy::ChatWorkspacePolicy>,
@@ -4567,6 +4569,7 @@ fn normalize_native_stream_line<W: Write>(
         if let Some(native_session_id) = object
             .get("session_id")
             .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
             .map(str::to_string)
         {
             object.insert(
@@ -4574,6 +4577,13 @@ fn normalize_native_stream_line<W: Write>(
                 serde_json::Value::String(native_session_id),
             );
         }
+    }
+    if let Some(native_session_id) = object
+        .get("harness_session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+    {
+        *harness_session_id = Some(native_session_id.to_string());
     }
     object.insert(
         "session_id".to_string(),
@@ -4771,6 +4781,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
     let mut stderr_forwarded = false;
     let mut workspace_admitted = false;
     let mut harness_error: Option<String> = None;
+    let mut harness_session_id: Option<String> = None;
     let mut budget_result = None;
     let mut completed_budget_queries = 0;
     // A harness with its own stream protocol is translated line by line into
@@ -4867,6 +4878,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
                             ledger_session_id,
                             out,
                             &mut harness_error,
+                            &mut harness_session_id,
                             &mut budget_result,
                             privacy,
                             policy,
@@ -4946,6 +4958,7 @@ fn stream_harness_with_program_and_env_and_privacy<W: Write>(
         budget_queries_complete,
         exit_code: status.code().unwrap_or(1),
         harness_error,
+        harness_session_id,
         stderr_tail,
     })
 }
@@ -5493,11 +5506,17 @@ fn spawn_piped_with_protocol(
     std_command.args(&command.args);
     let agy = protocol == crate::harness::StreamProtocol::AgyStreamJson;
     if stream_text {
-        std_command.arg(if agy {
-            "--disable-slash-commands"
+        if agy {
+            if !command
+                .args
+                .iter()
+                .any(|arg| arg == "--disable-slash-commands")
+            {
+                std_command.arg("--disable-slash-commands");
+            }
         } else {
-            "--include-partial-messages"
-        });
+            std_command.arg("--include-partial-messages");
+        }
     }
     std_command.current_dir(&command.cwd);
     std_command.stdin(Stdio::piped());
@@ -9722,6 +9741,7 @@ exit 1
             budget_queries_complete: true,
             exit_code: 3,
             harness_error: None,
+            harness_session_id: None,
             stderr_tail: "   \n".to_string(),
         };
         assert_eq!(
