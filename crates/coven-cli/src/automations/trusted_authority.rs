@@ -561,6 +561,15 @@ impl<'a> TrustedAuthority<'a> {
         ] {
             invocation[field] = base[field].clone();
         }
+        if let Some(choices) = super::contract::psyche::placement::resolve(
+            self.coven_home,
+            &invocation,
+            &binding["authentication"]["keyId"],
+        )
+        .map_err(|_| super::psyche_bridge::placement_refused())?
+        {
+            invocation["familiarSelections"] = choices;
+        }
         self.seal(&mut invocation, super::contract::psyche::INVOCATION_DOMAIN)?;
         Ok(invocation)
     }
