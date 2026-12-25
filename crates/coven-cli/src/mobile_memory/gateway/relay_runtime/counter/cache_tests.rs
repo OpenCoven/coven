@@ -331,3 +331,67 @@ fn unchanged_counter_snapshot_still_enforces_grant_time_windows() {
         drop(held);
     }
 }
+
+#[test]
+fn a_raced_host_identity_read_closes_the_counter_room() {
+    let (fixture, host, mut manager) = configured();
+    let (key, held) = hold(
+        &mut manager,
+        &fixture.state,
+        &host,
+        fixture.pairing.device_id,
+    );
+    let state = Arc::new(fixture.state);
+    let now = Instant::now();
+    manager.tick(&state, &host, &Stop::default(), now);
+    assert!(!manager.counters.workers[&key].worker.control.cancelled());
+    let path = state.coven_home.join("mobile/host-identity.json");
+    let rewrite = move || {
+        let bytes = std::fs::read(&path).unwrap();
+        atomic_replace_private(&path, &bytes).unwrap();
+    };
+    rewrite(); // Make the next pass read, and race that read.
+    manager.identity.after_load = Some(Box::new(rewrite));
+    manager.tick(&state, &host, &Stop::default(), now);
+    assert!(
+        manager.identity.raced == Some(true),
+        "the read was not raced"
+    );
+    assert!(manager.counters.workers[&key].worker.control.cancelled());
+    drop(held);
+}
+
+#[test]
+fn a_raced_registry_read_starts_no_counter_worker() {
+    let (fixture, host, mut manager) = configured();
+    let relay = transport::test_support::Relay::start_literal();
+    let configuration = manager.configuration.as_mut().unwrap();
+    configuration.endpoints = vec![relay.configuration()];
+    configuration.save(&fixture.state.coven_home).unwrap();
+    manager.endpoints = vec![Arc::new(relay.configuration().parse().unwrap())];
+    let id = fixture.pairing.device_id;
+    // Hand the pairing over to v2, then forget the synthetic worker.
+    let (key, held) = hold(&mut manager, &fixture.state, &host, id);
+    drop(held);
+    drop(manager.counters.workers.remove(&key));
+    let state = Arc::new(fixture.state);
+    let writer = Arc::clone(&state);
+    manager.registry.after_load = Some(Box::new(move || {
+        writer.registry.rename(id, "Renamed".into()).unwrap();
+    }));
+    let now = Instant::now();
+    manager.tick(&state, &host, &Stop::default(), now);
+    assert!(manager.registry.raced.is_some(), "the read was not raced");
+    assert!(
+        manager.counters.workers.is_empty(),
+        "a raced registry read started a counter worker"
+    );
+    manager.registry.after_load = None;
+    // The legacy path refused the pairing, which now has v2 state.
+    manager.tick(&state, &host, &Stop::default(), now);
+    assert_eq!(
+        manager.counters.workers.len(),
+        routing::WINDOW as usize,
+        "the stable pass did not start the window"
+    );
+}

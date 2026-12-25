@@ -278,8 +278,8 @@ impl Manager {
                 && self
                     .current
                     .get(&id)
-                    .is_some_and(|current| current.value.is_some())
-                && self.registry.value.as_ref().is_some_and(|records| {
+                    .is_some_and(|current| current.observed().is_some())
+                && self.registry.observed().is_some_and(|records| {
                     records
                         .iter()
                         .find(|record| record.device.id == id)
@@ -291,7 +291,11 @@ impl Manager {
             drop(worker);
             Retry::failed(&mut self.retries, id, recovered, now);
         }
-        let Some(devices) = self.registry.value.as_ref() else {
+        // A registry write that races this read, such as renaming or enrolling
+        // any device, must not close every room. The read is a complete registry
+        // taken under the store lock in this pass, and is not reused. The host
+        // identity has no routine writer, so a race there still fails closed.
+        let Some(devices) = self.registry.observed() else {
             for worker in self.workers.values() {
                 worker.control.cancel();
             }
@@ -320,13 +324,16 @@ impl Manager {
                 || self
                     .current
                     .get(id)
-                    .is_none_or(|current| current.value.is_none())
+                    .is_none_or(|current| current.observed().is_none())
             {
                 worker.control.cancel();
             }
         }
+        // A raced registry read may keep existing rooms but never starts one.
+        let start = self.registry.raced.is_none();
         for offset in 0..devices.len() {
-            if self.workers.len() + self.counters.pairing_count() >= MAX_WORKERS
+            if !start
+                || self.workers.len() + self.counters.pairing_count() >= MAX_WORKERS
                 || stop.requested.load(Ordering::Acquire)
             {
                 break;
@@ -408,6 +415,7 @@ impl Manager {
             ids: &ids,
             records: devices,
             legacy: &self.workers,
+            start,
             stop,
             now,
         });
