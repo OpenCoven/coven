@@ -740,6 +740,11 @@ enum Command {
         speed: Option<String>,
         #[arg(
             long,
+            help = "Turn on Claude Code's fast mode: the same model, quicker, at a higher price. Separate from --speed. Applies to runs without a terminal; unsupported harnesses warn and continue."
+        )]
+        fast_mode: bool,
+        #[arg(
+            long,
             value_name = "N",
             help = "Positive finite model-round budget; requires a declared adapter and negotiated engine run-budget v1"
         )]
@@ -2721,6 +2726,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             model,
             think,
             speed,
+            fast_mode,
             max_turns,
             permission,
             add_dir,
@@ -2745,6 +2751,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             model.as_deref(),
             think,
             speed.as_deref(),
+            fast_mode,
             max_turns.map(std::num::NonZeroU32::get),
             permission.as_deref(),
             add_dir,
@@ -6480,6 +6487,7 @@ fn run_session(
     model: Option<&str>,
     think: bool,
     speed: Option<&str>,
+    fast_mode: bool,
     max_turns: Option<u32>,
     permission: Option<&str>,
     add_dirs: Vec<String>,
@@ -6565,10 +6573,16 @@ fn run_session(
             &project_root,
             continue_session.is_some(),
         )?;
-        admission.check_policy(&serde_json::json!({
+        let mut policy = serde_json::json!({
             "permission": permission, "addDirs": add_dirs,
             "think": think, "speed": speed,
-        }))?;
+        });
+        // Named only when asked for, so an intent that never mentions the
+        // extra cost cannot admit a run that has it.
+        if fast_mode {
+            policy["fastMode"] = serde_json::json!(true);
+        }
+        admission.check_policy(&policy)?;
         if let Some(session_id) = continue_session {
             admission.check_session_target(session_id)?;
         }
@@ -6672,6 +6686,22 @@ fn run_session(
             );
         }
     }
+    if fast_mode {
+        if !harness::harness_supports_fast_mode(&selected_harness.id) {
+            eprintln!(
+                "warning: harness `{}` does not support --fast-mode; ignoring the request",
+                selected_harness.id
+            );
+        } else if !stream_json
+            && harness_launch_mode_for_stdio(&selected_harness.id)
+                == harness::HarnessLaunchMode::Interactive
+        {
+            eprintln!(
+                "warning: --fast-mode applies to runs without a terminal; type /fast in this \
+                 session to turn it on"
+            );
+        }
+    }
     if let (Some(requested), Some(s)) = (requested_permission, spec.as_ref()) {
         if !s.supports_permission() {
             eprintln!(
@@ -6717,6 +6747,7 @@ fn run_session(
         model: requested_model,
         think,
         speed: requested_speed,
+        fast_mode,
         max_turns,
         permission: requested_permission,
         add_dirs: &requested_add_dirs,

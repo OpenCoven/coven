@@ -147,6 +147,12 @@ impl ClaudeWriteScope {
     }
 
     pub fn native_args(&self) -> Result<Vec<String>> {
+        self.native_args_with(false)
+    }
+
+    /// `native_args`, with Claude Code's fast mode turned on when asked. That
+    /// is one more settings key; the scope itself is identical.
+    pub(crate) fn native_args_with(&self, fast_mode: bool) -> Result<Vec<String>> {
         let scope = self.validate_for_cwd(Path::new(&self.primary_root))?;
         scope.audit_denied_objects()?;
         let owner_grants =
@@ -221,6 +227,9 @@ impl ClaudeWriteScope {
         // are never touched.
         if let Some(grants) = &owner_grants {
             grants.apply(&mut settings);
+        }
+        if fast_mode {
+            settings[crate::claude_policy::FAST_MODE_KEY] = json!(true);
         }
         let mcp_config = scope
             .mcp_config_file
@@ -534,6 +543,46 @@ mod tests {
             settings["sandbox"]["filesystem"]["denyWrite"],
             json!([skills])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_mode_adds_one_settings_key_and_leaves_the_scope_alone() {
+        use crate::harness::{
+            command_parts_for_harness_with_conversation, HarnessLaunchMode, HarnessLaunchOptions,
+            LaunchPolicy,
+        };
+        let (_temp, value) = fixture();
+        let cwd = PathBuf::from(value["primaryRoot"].as_str().unwrap());
+        let policy =
+            LaunchPolicy::ClaudeScopedWrite(ClaudeWriteScope::from_value(value, &cwd).unwrap());
+        let launch = |fast_mode| {
+            let options = HarnessLaunchOptions {
+                fast_mode,
+                launch_policy: Some(&policy),
+                ..HarnessLaunchOptions::default()
+            };
+            command_parts_for_harness_with_conversation(
+                "claude",
+                "",
+                HarnessLaunchMode::Stream,
+                None,
+                None,
+                options,
+            )
+            .unwrap()
+            .1
+        };
+        let (standard, mut fast) = (launch(false), launch(true));
+        assert_eq!(fast.iter().filter(|arg| *arg == "--settings").count(), 1);
+        let at = fast.iter().position(|arg| arg == "--settings").unwrap() + 1;
+        let mut settings: Value = serde_json::from_str(&fast[at]).unwrap();
+        assert_eq!(
+            settings.as_object_mut().unwrap().remove("fastMode"),
+            Some(json!(true))
+        );
+        fast[at] = settings.to_string();
+        assert_eq!(fast, standard);
     }
 
     #[cfg(unix)]

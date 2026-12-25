@@ -158,6 +158,9 @@ pub struct HarnessLaunchOptions<'a> {
     pub model: Option<&'a str>,
     pub think: bool,
     pub speed: Option<HarnessSpeed>,
+    /// Claude Code's fast mode: the same model, served quicker at a higher
+    /// price. Separate from `speed`, which sets how hard the model thinks.
+    pub fast_mode: bool,
     /// Explicit finite model-round allowance, never a prompt-text hint.
     pub max_turns: Option<u32>,
     /// Sandbox/permission policy. `None` leaves the harness at its default
@@ -364,6 +367,12 @@ pub fn harness_supports_think(harness_id: &str) -> bool {
 
 pub fn harness_supports_speed(harness_id: &str) -> bool {
     declared_capabilities(harness_id).speed
+}
+
+/// Fast mode is a Claude Code setting, carried by the settings Coven gives a
+/// headless launch. No adapter manifest can declare it.
+pub(crate) fn harness_supports_fast_mode(harness_id: &str) -> bool {
+    harness_id == "claude"
 }
 
 // The sandbox/permission mapping is the shared `coven_runtime_spec::SandboxMapping`:
@@ -2753,7 +2762,7 @@ pub fn launch_policy_args(
             options.permission.is_none() && options.add_dirs.is_empty(),
             "writeScope cannot be combined with permission or add-dir options"
         );
-        return scope.native_args();
+        return scope.native_args_with(options.fast_mode);
     }
     let LaunchPolicy::UnattendedWorkspaceWrite { add_dirs } = policy else {
         unreachable!()
