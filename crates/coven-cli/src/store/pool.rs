@@ -19,11 +19,61 @@ const DEFAULT_WRITE_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct StorePool {
+    observer: Mutex<Option<RevisionObserver>>,
     readers: Mutex<Vec<(PathBuf, Connection)>>,
     writer: FairMutex<Option<(PathBuf, Connection)>>,
 }
 
+// SQLite data_version is comparable only on the same connection. This
+// dedicated read-only handle never performs writes or holds a transaction.
+struct RevisionObserver {
+    path: PathBuf,
+    conn: Connection,
+    generation: uuid::Uuid,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StoreRevision {
+    generation: uuid::Uuid,
+    version: i64,
+}
+
 impl StorePool {
+    /// Never open and close the database or shared-memory file outside
+    /// SQLite. On POSIX, closing even a different file descriptor can drop
+    /// this process's SQLite locks and let another process unlink a live WAL.
+    pub(crate) fn revision(&self, path: &Path) -> Option<StoreRevision> {
+        // Under contention, let the caller take the normal query path.
+        let mut slot = self.observer.try_lock()?;
+        let observer = match slot.take() {
+            Some(old)
+                if old.path == path
+                    && validate_reusable_connection(&old.conn, path, true).ok()? =>
+            {
+                old
+            }
+            _ => {
+                let conn = super::open_existing_store_read_only(path).ok()??;
+                conn.busy_timeout(Duration::ZERO).ok()?;
+                RevisionObserver {
+                    path: path.to_owned(),
+                    conn,
+                    generation: uuid::Uuid::new_v4(),
+                }
+            }
+        };
+        let version = observer
+            .conn
+            .query_row("PRAGMA main.data_version", [], |row| row.get(0))
+            .ok()?;
+        let revision = StoreRevision {
+            generation: observer.generation,
+            version,
+        };
+        *slot = Some(observer);
+        Some(revision)
+    }
+
     /// Run a read-only query against a warm pooled connection for `path`.
     ///
     /// Cold (uninitialized) stores fall back to `open_store` once so first-open
@@ -97,6 +147,7 @@ impl StorePool {
 
     /// Drop all idle pooled connections (for example before `VACUUM`).
     pub(crate) fn clear(&self) {
+        self.observer.lock().take();
         self.readers.lock().clear();
         self.writer.lock().take();
     }
@@ -155,6 +206,68 @@ fn validate_reusable_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_falls_back_without_creating_a_store_or_blocking_reads() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let pool = StorePool::default();
+        assert!(pool.revision(&path).is_none());
+        assert!(!path.exists());
+
+        drop(super::super::open_store(&path)?);
+        let initial = pool.revision(&path).expect("first observer");
+        assert_eq!(pool.revision(&path), Some(initial));
+        {
+            let guard = pool.observer.lock();
+            let conn = &guard.as_ref().expect("observer retained").conn;
+            assert!(conn.is_readonly("main")?);
+            assert!(conn.is_autocommit());
+            assert!(pool.revision(&path).is_none());
+            pool.with_read_connection(&path, |reader| {
+                let count: i64 =
+                    reader.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))?;
+                assert_eq!(count, 0);
+                Ok(())
+            })?;
+            // An unfinished transaction must never pin later reads to an old snapshot.
+            conn.execute_batch("BEGIN")?;
+        }
+        let fresh = pool.revision(&path).expect("discard dirty handle");
+        assert_ne!(fresh.generation, initial.generation);
+        assert!(pool
+            .revision(&home.path().join("missing.sqlite3"))
+            .is_none());
+        assert!(pool.observer.lock().is_none());
+        let reopened = pool.revision(&path).expect("reopen");
+        assert_ne!(reopened.generation, fresh.generation);
+        pool.clear();
+        assert!(pool.observer.lock().is_none());
+        assert_ne!(
+            pool.revision(&path).expect("after clear").generation,
+            reopened.generation
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observer_sees_commits_but_ignores_uncommitted_and_rolled_back_rows() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let pool = StorePool::default();
+        let writer = super::super::open_store(&path)?;
+        writer.execute_batch("CREATE TABLE probe(n INTEGER)")?;
+        let before = pool.revision(&path).expect("before transaction");
+        writer.execute_batch("BEGIN; INSERT INTO probe VALUES (1)")?;
+        assert_eq!(pool.revision(&path), Some(before));
+        writer.execute_batch("ROLLBACK")?;
+        assert_eq!(pool.revision(&path), Some(before));
+        writer.execute("INSERT INTO probe VALUES (2)", [])?;
+        let after = pool.revision(&path).expect("after commit");
+        assert_eq!(after.generation, before.generation);
+        assert_ne!(after.version, before.version);
+        Ok(())
+    }
 
     #[test]
     fn read_pool_enforces_read_only_and_sees_fresh_wal_commits() -> Result<()> {
@@ -271,12 +384,19 @@ mod tests {
             Ok(conn.query_row("SELECT id FROM sessions LIMIT 1", [], |row| row.get(0))?)
         })?;
         assert_eq!(first_id, "old");
+        let old_revision = pool.revision(&path).expect("original observer");
 
         std::fs::rename(&replacement, &path)?;
         let second_id: String = pool.with_read_connection(&path, |conn| {
             Ok(conn.query_row("SELECT id FROM sessions LIMIT 1", [], |row| row.get(0))?)
         })?;
         assert_eq!(second_id, "new");
+        assert_ne!(
+            old_revision.generation,
+            pool.revision(&path)
+                .expect("replacement observer")
+                .generation
+        );
         Ok(())
     }
 }
