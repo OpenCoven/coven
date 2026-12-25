@@ -11,6 +11,9 @@
 //! - A read-only launch gets the same refusals without the allow list, from
 //!   a second file. Claude Code applies allow rules in plan mode too, so the
 //!   approved commands would otherwise write files in a read-only turn.
+//! - A launch that asks for fast mode gets a copy of whichever file applies,
+//!   with `fastMode` added (#2324). Claude Code takes one `--settings`, and
+//!   the copy keeps the file other launches read as it is.
 //! - `--settings <that file>` sits above every settings file, and no other
 //!   source can undo one of its deny rules.
 //! - `--setting-sources project` leaves out the operator's `~/.claude` and the
@@ -48,6 +51,10 @@ const POLICY: &str = include_str!("../policy/claude-settings.json");
 const POLICY_DIR: &str = "policy";
 const POLICY_FILE: &str = "claude-settings.json";
 const READ_ONLY_POLICY_FILE: &str = "claude-settings-read-only.json";
+const FAST_POLICY_FILE: &str = "claude-settings-fast.json";
+const READ_ONLY_FAST_POLICY_FILE: &str = "claude-settings-read-only-fast.json";
+/// The settings key that turns on Claude Code's fast mode.
+pub(crate) const FAST_MODE_KEY: &str = "fastMode";
 /// The settings files Claude Code still reads beside the policy.
 const SETTING_SOURCES: &str = "project";
 /// Names a JSON object for the engine: `version`, `settingsFile`,
@@ -172,7 +179,10 @@ fn additions(
             }
             // Coven passes this harness its permission mode itself, so the
             // file that matches it is known here.
-            let settings = if options.effective_permission() == Some(Permission::ReadOnly) {
+            let read_only = options.effective_permission() == Some(Permission::ReadOnly);
+            let settings = if options.fast_mode {
+                utf8(&materialize_fast(coven_home, read_only)?)?
+            } else if read_only {
                 read_only_settings
             } else {
                 settings
@@ -252,6 +262,20 @@ fn materialize(coven_home: &Path) -> Result<PolicyFiles> {
             read_only_policy(),
         )?,
     })
+}
+
+/// Write the fast-mode copy of one policy file. Only a launch that asks for
+/// fast mode creates it.
+fn materialize_fast(coven_home: &Path, read_only: bool) -> Result<PathBuf> {
+    let (name, policy) = if read_only {
+        (READ_ONLY_FAST_POLICY_FILE, read_only_policy())
+    } else {
+        (FAST_POLICY_FILE, POLICY)
+    };
+    let mut policy: Value = serde_json::from_str(policy).expect("the compiled-in policy is JSON");
+    policy[FAST_MODE_KEY] = json!(true);
+    let directory = absolute_path(coven_home)?.join(POLICY_DIR);
+    materialize_file(&directory, name, &format!("{policy:#}\n"))
 }
 
 fn materialize_file(directory: &Path, name: &str, content: &str) -> Result<PathBuf> {
