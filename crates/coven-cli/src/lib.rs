@@ -30,6 +30,7 @@ mod chat_workspace_policy;
 mod child_descriptors;
 mod claude_owner_grants;
 mod claude_policy;
+mod claude_read_scope;
 mod claude_write_scope;
 mod claude_write_scope_audit;
 mod cockpit_sources;
