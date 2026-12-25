@@ -17,6 +17,11 @@ use anyhow::ensure;
 use owner_grants::CommandAuthority;
 use uuid::Uuid;
 
+mod history;
+mod readback;
+pub(in crate::automations) use readback::lookup;
+pub(in crate::automations) const LOOKUP: &str = "coven.automations.psyche.rehearsal.lookup.v1";
+
 pub(super) const PROFILE: &str = "coven.rehearsal.local-state.v1";
 const TARGET: &str = "disposable/rehearsal-state";
 const DDL: &str = "
@@ -160,36 +165,50 @@ impl Selection {
         "effect":"state.migrate","target":TARGET,"use":"single_use"}),
         )
     }
-    fn check(&self, conn: &Connection, now: UtcTime) -> Result<()> {
+    fn check(&self, conn: &Connection) -> Result<UtcTime> {
+        let slot = self.slot()?;
+        history::require_accounted_decisions(conn, &slot)?;
+        let (revision, previous) = history::head(conn, &slot, i64::MAX)?;
+        ensure!(
+            revision == self.revision && self.previous == previous,
+            "target changed"
+        );
+        // Read the clock after checking historical signatures. A long chain
+        // must never let a stale approval pass on its original start time.
+        let now = UtcTime::now();
         ensure!(
             owner_grants::read_owner_principal_id(conn)?.as_ref() == Some(&self.principal)
                 && self.expires > now
                 && self.expires <= now + jiff::SignedDuration::from_secs(300),
             "inactive owner or window"
         );
-        let (revision, bytes): (i64, Vec<u8>) = conn
-            .query_row(
-                "SELECT revision,artifact FROM rehearsal_state_v1
-             WHERE slot=?1 ORDER BY revision DESC LIMIT 1",
-                [self.slot()?],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .unwrap_or_default();
-        ensure!(
-            revision == self.revision && self.previous == hash(&bytes),
-            "target changed"
-        );
-        Ok(())
+        Ok(now)
     }
 }
 
-pub(crate) fn prepare(conn: &Connection, home: &Path, s: &Selection) -> Result<Ticket> {
+/// The coordinator resolves the selection only after acquiring the writer.
+/// Any reservations it records here roll back with a refused request.
+pub(crate) fn prepare(
+    conn: &Connection,
+    home: &Path,
+    resolve: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Selection>,
+) -> Result<Ticket> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    ensure_threads_decisions_schema(&tx)?;
+    let prior: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE
+          lower(tbl_name) IN ('automation_threads_decisions','automation_threads_store_events')
+          OR lower(tbl_name) GLOB 'rehearsal_*')",
+        [],
+        |row| row.get(0),
+    )?;
+    if prior {
+        require_threads_schema(&tx)?;
+    } else {
+        ensure_threads_decisions_schema(&tx)?;
+    }
     schema(&tx, true)?;
-    let now = UtcTime::now();
-    s.check(&tx, now)?;
+    let s = resolve(&tx)?;
+    let now = s.check(&tx)?;
     let action = digest(&s.binding()?)?;
     let operation = s.operation;
     let manifest = digest(&json!([PROFILE, TARGET, "state.mutate"]))?;
@@ -247,7 +266,12 @@ pub(crate) fn prepare(conn: &Connection, home: &Path, s: &Selection) -> Result<T
 }
 
 fn request(conn: &Connection, t: &Ticket) -> Result<Value> {
+    require_threads_schema(conn)?;
     schema(conn, false)?;
+    retained_event(conn, t)
+}
+
+fn retained_event(conn: &Connection, t: &Ticket) -> Result<Value> {
     let event: String = conn.query_row(
         "SELECT event FROM rehearsal_requests_v1
          WHERE operation=?1 AND action=?2 AND approval=?3 AND decision=?4
@@ -261,8 +285,32 @@ fn request(conn: &Connection, t: &Ticket) -> Result<Value> {
 pub(crate) fn withdraw(conn: &Connection, authority: CommandAuthority, t: &Ticket) -> Result<()> {
     ensure!(authority == CommandAuthority::OwnerLocal, "owner required");
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    request(&tx, t)?;
-    ensure!(!consumed(&tx, &t.decision_id)?, "already applied");
+    let event = request(&tx, t)?;
+    let applied: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rehearsal_state_v1 WHERE operation=?1)",
+        [id(t.operation)],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !applied && !consumed(&tx, &t.decision_id)?,
+        "already applied"
+    );
+    let d =
+        recorded_existing(&tx, &t.decision_id)?.map_err(|_| anyhow::anyhow!("unknown decision"))?;
+    history::exact_adoption(&tx, t, &d)?;
+    let owner = owner_grants::read_owner_principal_id(&tx)?.context("missing owner")?;
+    let ring = keyring_at(&tx, &owner, d.decided_at)?;
+    let requested = coven_threads_core::automation_authority::apply_lifecycle_event(
+        None, &event, None, &ring, &Ed25519,
+    )?;
+    ensure!(
+        d.request["principal"]["id"] == owner
+            && requested.state == "requested"
+            && requested.approval_id == t.approval_id
+            && requested.request_digest == d.request_digest
+            && requested.decision_digest == d.decision_digest,
+        "unrelated withdrawal"
+    );
     tx.execute(
         "INSERT INTO rehearsal_withdrawals_v1(operation) VALUES (?1)",
         [id(t.operation)],
@@ -271,7 +319,14 @@ pub(crate) fn withdraw(conn: &Connection, authority: CommandAuthority, t: &Ticke
     Ok(())
 }
 
-fn receipt(conn: &Connection, t: &Ticket, event: &Value) -> Result<Option<Receipt>> {
+struct Applied {
+    at: String,
+    slot: String,
+    previous: String,
+    receipt: Receipt,
+}
+
+fn receipt(conn: &Connection, t: &Ticket, event: &Value) -> Result<Option<Applied>> {
     let mut stmt = conn.prepare(
         "SELECT slot,revision,artifact,binding,bundle,applied
          FROM rehearsal_state_v1 WHERE operation=?1",
@@ -286,27 +341,44 @@ fn receipt(conn: &Connection, t: &Ticket, event: &Value) -> Result<Option<Receip
     let binding: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
     let bundle: Value = serde_json::from_str(&row.get::<_, String>(4)?)?;
     let at: String = row.get(5)?;
-    let d = recorded(conn, &t.decision_id)?.map_err(|_| anyhow::anyhow!("unavailable decision"))?;
+    let d = recorded_existing(conn, &t.decision_id)?
+        .map_err(|_| anyhow::anyhow!("unavailable decision"))?;
+    history::exact_adoption(conn, t, &d)?;
+    let owner = owner_grants::read_owner_principal_id(conn)?.context("missing owner")?;
+    let expected = history::signed_slot(&d)?;
     let artifact = hash(&bytes);
     ensure!(
-        binding["slot"] == slot
+        d.request["principal"]["id"] == owner
+            && binding["principal"] == owner
+            && binding["slot"] == slot
+            && expected == slot
+            && binding["effect"] == "state.migrate"
+            && binding["target"] == TARGET
+            && binding["use"] == "single_use"
+            && bytes.len() <= 4096
             && binding["operation"] == id(t.operation)
             && binding["artifact"] == artifact
             && binding["revision"].as_i64().and_then(|v| v.checked_add(1)) == Some(revision)
             && binding["profile"] == PROFILE
             && digest(&binding)? == t.action
-            && d.request["action"]["digest"] == t.action
-            && d.request["versions"]["manifest"] == PROFILE
             && event["approval_id"] == t.approval_id
             && bundle["approval"]["approval_id"] == t.approval_id,
         "receipt mismatch"
     );
     protected::check_consumed_bundle(conn, &d, event, &bundle, &at)?;
-    Ok(Some(Receipt {
-        operation: t.operation,
-        revision,
-        artifact,
-        decision_id: t.decision_id.clone(),
+    Ok(Some(Applied {
+        at,
+        slot,
+        previous: binding["previous"]
+            .as_str()
+            .context("missing predecessor")?
+            .to_owned(),
+        receipt: Receipt {
+            operation: t.operation,
+            revision,
+            artifact,
+            decision_id: t.decision_id.clone(),
+        },
     }))
 }
 
@@ -318,33 +390,32 @@ pub(crate) fn apply(
     home: &Path,
     authority: CommandAuthority,
     t: &Ticket,
-    resolve: impl FnOnce(&Connection) -> Result<Selection>,
+    resolve: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<Selection>,
 ) -> Result<Receipt> {
     ensure!(authority == CommandAuthority::OwnerLocal, "owner required");
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let event = request(&tx, t)?;
     if let Some(existing) = receipt(&tx, t, &event)? {
-        return Ok(existing);
+        history::verify_prefix(&tx, &existing)?;
+        return Ok(existing.receipt);
     }
+    ensure!(!consumed(&tx, &t.decision_id)?, "missing consumed receipt");
     let s = resolve(&tx)?;
     let binding = s.binding()?;
     ensure!(
         s.operation == t.operation && digest(&binding)? == t.action,
         "selection changed"
     );
-    let now = UtcTime::now();
-    s.check(&tx, now)?;
+    let now = s.check(&tx)?;
     let d =
         valid_at(&tx, &t.decision_id, now)?.map_err(|_| anyhow::anyhow!("inactive decision"))?;
     ensure!(
-        d.outcome == "requires_approval"
-            && d.request["action"]["digest"] == t.action
-            && d.request["versions"]["manifest"] == PROFILE
-            && d.request["principal"]["id"] == s.principal
+        d.request["principal"]["id"] == s.principal
             && event["approval_id"] == t.approval_id
             && !consumed(&tx, &t.decision_id)?,
         "approval unavailable"
     );
+    history::exact_adoption(&tx, t, &d)?;
     let bundle = protected::artifact_consent(&tx, home, &d, &event, now)?;
     tx.execute(
         "INSERT INTO rehearsal_state_v1(operation,slot,revision,artifact,binding,bundle,applied)
@@ -365,7 +436,7 @@ pub(crate) fn apply(
         "approval expired"
     );
     tx.commit()?;
-    Ok(result)
+    Ok(result.receipt)
 }
 
 #[cfg(test)]
