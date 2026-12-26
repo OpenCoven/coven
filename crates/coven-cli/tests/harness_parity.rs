@@ -615,3 +615,103 @@ fn no_harness_silently_drops_a_supported_flag() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// `--fast-mode` adds one key to the settings Coven already gives a headless
+/// Claude Code launch (#2324). It is separate from `--speed`, which sets how
+/// hard the model thinks.
+#[test]
+fn fast_mode_reaches_claude_inside_covens_own_settings() -> anyhow::Result<()> {
+    for (permission, standard_name, fast_name) in [
+        ("full", "claude-settings.json", "claude-settings-fast.json"),
+        (
+            "read-only",
+            "claude-settings-read-only.json",
+            "claude-settings-read-only-fast.json",
+        ),
+    ] {
+        let launch = |fixture: &Fixture, fast: bool| -> anyhow::Result<Vec<String>> {
+            let mut args = vec!["run", "claude", "--permission", permission];
+            args.extend(["--speed", "thorough"]);
+            if fast {
+                args.push("--fast-mode");
+            }
+            args.push("prompt");
+            let output = fixture.run(&args)?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fixture.recorded()
+        };
+        let fixture = Fixture::new(0, false)?;
+        let policy = fixture.coven_home.join("policy");
+        let standard = launch(&fixture, false)?;
+        let before = fs::read(policy.join(standard_name))?;
+        assert!(
+            !policy.join(fast_name).exists(),
+            "a standard launch wrote the fast settings"
+        );
+        let recorded = launch(&fixture, true)?;
+        // The recorder may keep earlier launches; the last one is this one.
+        let fast = &recorded[recorded.len() - standard.len()..];
+
+        // Only the settings path differs, so `--speed` still sets the effort
+        // and there is still exactly one `--settings`.
+        let differing: Vec<_> = standard
+            .iter()
+            .zip(fast)
+            .filter(|(standard, fast)| standard != fast)
+            .collect();
+        let [(was, now)] = differing.as_slice() else {
+            panic!("{permission}: {differing:?}");
+        };
+        assert_eq!(Path::new(was), policy.join(standard_name));
+        assert_eq!(Path::new(now), policy.join(fast_name));
+        assert_eq!(fast.iter().filter(|arg| *arg == "--settings").count(), 1);
+        assert!(fast.windows(2).any(|pair| pair == ["--effort", "high"]));
+
+        let mut settings: serde_json::Value =
+            serde_json::from_slice(&fs::read(policy.join(fast_name))?)?;
+        assert_eq!(
+            settings.as_object_mut().unwrap().remove("fastMode"),
+            Some(serde_json::json!(true))
+        );
+        assert_eq!(
+            settings,
+            serde_json::from_slice::<serde_json::Value>(&before)?,
+            "fast mode changed a permission rule"
+        );
+        assert_eq!(
+            fs::read(policy.join(standard_name))?,
+            before,
+            "a fast launch changed the file standard launches read"
+        );
+    }
+    Ok(())
+}
+
+/// A harness without the setting says so and still runs, as with `--speed`.
+#[test]
+fn fast_mode_warns_and_continues_where_it_does_not_exist() -> anyhow::Result<()> {
+    for harness in ["codex", "copilot"] {
+        let fixture = Fixture::new(0, false)?;
+        let output = fixture.run(&["run", harness, "--fast-mode", "prompt"])?;
+        assert!(output.status.success(), "{harness}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "harness `{harness}` does not support --fast-mode; ignoring the request"
+            )),
+            "{harness}: {stderr}"
+        );
+        assert!(
+            !fixture
+                .recorded()?
+                .iter()
+                .any(|arg| arg.to_lowercase().contains("fast")),
+            "{harness} was handed a fast mode argument"
+        );
+    }
+    Ok(())
+}

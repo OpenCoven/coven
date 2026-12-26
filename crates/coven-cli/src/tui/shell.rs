@@ -1280,6 +1280,8 @@ fn dispatch_via_local_pty(
         None,
         false,
         None,
+        // fast mode costs more, so a shell launch never turns it on.
+        false,
         // max-turns: shell launches do not request a budget.
         None,
         // permission: the cast/shell path uses the harness default.
@@ -2033,6 +2035,8 @@ fn run_guided_harness_session() -> Result<()> {
         None,
         false,
         None,
+        // fast mode costs more, so a shell launch never turns it on.
+        false,
         // max-turns: shell launches do not request a budget.
         None,
         // permission: the cast/shell path uses the harness default.

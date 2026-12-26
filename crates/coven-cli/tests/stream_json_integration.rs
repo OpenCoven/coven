@@ -850,6 +850,73 @@ printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"ty
     );
 }
 
+/// Claude Code reports whether a run really used fast mode (#2324). Coven
+/// passes that through, so a client never has to assume the request was met.
+/// The field name is Claude Code's; these frames are constructed, not captured.
+#[cfg(unix)]
+#[test]
+fn claude_native_stream_keeps_the_reported_fast_mode_state() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let project_root = temp_dir.path().join("project");
+    fs::create_dir_all(&project_root).unwrap();
+    let fake_bin = temp_dir.path().join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_claude = fake_bin.join("claude");
+    fs::write(
+        &fake_claude,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"native","fast_mode_state":"on"}'
+printf '%s\n' '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"reply"}]},"session_id":"native"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"result":"reply","session_id":"native","fast_mode_state":"cooldown"}'
+"#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&fake_claude).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&fake_claude, permissions).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(fake_bin).chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_coven"))
+        .args(["run", "claude", "--stream-json", "--fast-mode", "--", "hi"])
+        .current_dir(&project_root)
+        .env("COVEN_HOME", temp_dir.path().join("coven-home"))
+        .env("PATH", &path)
+        .output_serialized()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let states: Vec<(String, String)> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|frame| {
+            Some((
+                frame["type"].as_str()?.to_owned(),
+                frame["fast_mode_state"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("system".to_owned(), "on".to_owned()),
+            ("result".to_owned(), "cooldown".to_owned())
+        ]
+    );
+}
+
 /// #1268: a stream-capable harness that exits non-zero without a `result`
 /// frame (coven-code's one-shot `--output-format stream-json` path reports
 /// the failure on stderr) must not reach clients as `error: null`, and the

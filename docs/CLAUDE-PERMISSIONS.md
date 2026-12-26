@@ -95,6 +95,11 @@ line on stderr for each. Later launches compare the files with the compiled-in
 content and leave them alone when they match, so an edited or outdated copy is
 replaced.
 
+A run with `--fast-mode` uses a copy of whichever file applies, with
+`"fastMode": true` added and every rule the same: `claude-settings-fast.json` or
+`claude-settings-read-only-fast.json`. Only such a run writes them. A
+`--write-scope` run adds the same key to its own settings.
+
 There is nothing to migrate by hand. An operator's own Claude settings files
 are not edited or removed. Covered launches stop reading them.
 
