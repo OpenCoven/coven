@@ -203,14 +203,14 @@ class CheckCiWorkflowTests(unittest.TestCase):
             r"- shard: (\S+)\n\s+test-args: '[^'\n]+'\n\s+job-timeout: (\d+)\n",
             windows,
         )
-        self.assertEqual(len(budgets), 2)
-        self.assertEqual(dict(budgets), {'named': '30', 'rest': '45'})
+        self.assertEqual(len(budgets), 3)
+        self.assertEqual(dict(budgets), {'automations': '30', 'core': '30', 'rest': '45'})
 
     def test_windows_workspace_shards_partition_one_name_predicate(self) -> None:
-        # The Windows workspace suite runs as two shards of one predicate
-        # (#1227): `named` keeps the tests whose names contain a token and
-        # `rest` skips exactly those. If the lists drift apart, a test either
-        # runs twice or, worse, in neither shard, and every guard still passes.
+        # The Windows workspace suite runs as three mutually exclusive,
+        # collectively exhaustive shards (#1227, #2334). Prove the partition
+        # across every boolean combination of the shard tokens so no test can
+        # ever run twice or be dropped.
         windows = ci_job_block('rust-test-windows')
         self.assertIn('name: Rust tests (Windows, ${{ matrix.shard }})', windows)
         self.assertIn('\n      fail-fast: false\n', windows)
@@ -220,14 +220,59 @@ class CheckCiWorkflowTests(unittest.TestCase):
         )
         self.assertEqual(windows.count('run: cargo test'), 1)
         shards = dict(re.findall(r"- shard: (\S+)\n\s+test-args: '([^'\n]+)'\n", windows))
-        self.assertEqual(sorted(shards), ['named', 'rest'])
-        named = shards['named'].split()
-        rest = shards['rest'].split()
-        self.assertTrue(named)
-        self.assertFalse([token for token in named if token.startswith('-')])
-        self.assertEqual(rest[0::2], ['--skip'] * len(named))
-        self.assertEqual(rest[1::2], named)
-        self.assertEqual(len(rest), 2 * len(named))
+        self.assertEqual(sorted(shards), ['automations', 'core', 'rest'])
+
+        def parse_libtest_filter(args: str) -> tuple[list[str], list[str]]:
+            tokens = args.split()
+            include: list[str] = []
+            skip: list[str] = []
+            idx = 0
+            while idx < len(tokens):
+                if tokens[idx] == '--skip':
+                    self.assertLess(idx + 1, len(tokens))
+                    skip.append(tokens[idx + 1])
+                    idx += 2
+                else:
+                    self.assertFalse(tokens[idx].startswith('-'), tokens[idx])
+                    include.append(tokens[idx])
+                    idx += 1
+            return include, skip
+
+        parsed = {name: parse_libtest_filter(args) for name, args in shards.items()}
+        all_tokens = sorted({t for inc, skp in parsed.values() for t in (*inc, *skp)})
+        self.assertTrue(all_tokens)
+
+        def matches(name: str, inc: list[str], skp: list[str]) -> bool:
+            included = True if not inc else any(token in name for token in inc)
+            skipped = any(token in name for token in skp)
+            return included and not skipped
+
+        # Exhaustive truth-table proof across all 2^len(all_tokens) subsets.
+        for mask in range(1 << len(all_tokens)):
+            synthetic = '::'.join(
+                token for bit, token in enumerate(all_tokens) if mask & (1 << bit)
+            ) or 'unrelated_test'
+            hits = [
+                shard for shard, (inc, skp) in parsed.items()
+                if matches(synthetic, inc, skp)
+            ]
+            self.assertEqual(len(hits), 1, f'{synthetic!r} matched {hits!r}')
+
+        # Spot-check real test paths span all three shards cleanly.
+        for test_name, expected_shard in (
+            ('automations::daemon_tick::tests::scheduler_start_pins_its_generation_on_scheduled_work', 'automations'),
+            ('api::tests::threads::threads_proposals_lists_staged_coherence_proposal', 'core'),
+            ('store::tests::sessions_and_events::list_events_uses_index', 'core'),
+            ('daemon::tests::startup_and_recovery::restarts_cleanly', 'core'),
+            ('mobile_memory::transport::storage::v2::tests::process_crash::counter', 'core'),
+            ('tui::chat::app::tests::renders_prompt', 'rest'),
+            ('integration_smoke', 'rest'),
+        ):
+            hits = [
+                shard for shard, (inc, skp) in parsed.items()
+                if matches(test_name, inc, skp)
+            ]
+            self.assertEqual(hits, [expected_shard], test_name)
 
     def test_windows_relay_partition_keeps_every_package_required(self) -> None:
         # Excluding the slow relay from both name shards is safe only when its
@@ -329,12 +374,10 @@ class CheckCiWorkflowTests(unittest.TestCase):
                 self.assertIn("key: " + prefix + "${{ hashFiles('Cargo.lock') }}\n", job)
                 self.assertEqual(re.findall(r"^            (.+-rust-test-.*)$", job, re.M), [prefix])
 
-    def test_macos_workspace_shards_reuse_the_windows_predicate(self) -> None:
-        # The macOS workspace suite outgrew its 30-minute hang guard as one job
-        # (#1687). It is split with the exact Windows predicate, so both
-        # platforms partition the same tests, and the Threads feature build runs
-        # in its own job instead of after the workspace.
-        windows = ci_job_block('rust-test-windows')
+    def test_macos_workspace_shards_partition_one_name_predicate(self) -> None:
+        # The macOS workspace suite stays on two complementary shards so main
+        # pushes do not spend a third macOS runner, and the Threads feature
+        # build runs in its own job instead of after the workspace (#1687).
         macos = ci_job_block('rust-test-macos')
         threads = ci_job_block('threads-test-macos')
         self.assertIn('name: Rust tests (macOS, ${{ matrix.shard }})', macos)
@@ -344,8 +387,15 @@ class CheckCiWorkflowTests(unittest.TestCase):
             macos,
         )
         self.assertEqual(macos.count('run: cargo test'), 1)
-        pattern = r"- shard: (\S+)\n\s+test-args: '([^'\n]+)'\n"
-        self.assertEqual(dict(re.findall(pattern, macos)), dict(re.findall(pattern, windows)))
+        shards = dict(re.findall(r"- shard: (\S+)\n\s+test-args: '([^'\n]+)'\n", macos))
+        self.assertEqual(sorted(shards), ['named', 'rest'])
+        named = shards['named'].split()
+        rest = shards['rest'].split()
+        self.assertTrue(named)
+        self.assertFalse([token for token in named if token.startswith('-')])
+        self.assertEqual(rest[0::2], ['--skip'] * len(named))
+        self.assertEqual(rest[1::2], named)
+        self.assertEqual(len(rest), 2 * len(named))
         self.assertNotIn('--features threads-test-clock', macos)
         self.assertNotIn('cargo test --workspace', threads)
         for step in ["Exercise isolated Threads clock feature", "Exercise real-daemon Threads journeys"]:
@@ -403,7 +453,7 @@ class CheckCiWorkflowTests(unittest.TestCase):
             ('mobile_memory::transport::storage::v2::tests::process_crash::counter', True),
             ('mobile_memory::transport::storage::v2::restore::install::mixed_sources', True),
             ('mobile_memory::gateway::transport_tests::v2_journeys::handover', False),
-            ('automations::daemon_tick::tests::scheduler_start_pins_its_generation_on_scheduled_work', False),
+            ('automations::daemon_tick::tests::scheduler_start_pins_its_generation_on_scheduled_work', True),
             ('ws::wire::idle_peer_expires_at_the_unchanged_production_deadline', False),
             ('integration_smoke', False),
         ):
@@ -438,23 +488,49 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn("bash scripts/install-native-link-dependencies.sh", warm)
         self.assertNotIn("continue-on-error:", warm)
         linux = ci_job_block('rust-test-linux')
+        audit = ci_job_block('native-audit-linux')
         expected_cache = (
             "          path: |\n"
             "            ~/.cargo/registry\n"
             "            ~/.cargo/git\n"
             "            ${{ runner.temp }}/coven-target\n"
-            "          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}\n"
+            "          key: ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}\n"
             "          restore-keys: |\n"
-            "            ${{ runner.os }}-rust-test-"
+            "            ${{ runner.os }}-ci-test-no-debug-v1-"
         )
-        for workflow, action in ((warm, 'cache'), (linux, 'cache/restore')):
+        for workflow, action in ((warm, 'cache'), (linux, 'cache/restore'), (audit, 'cache/restore')):
             with self.subTest(action=action):
                 self.assertIn(f"uses: actions/{action}@{CACHE_SHA}", workflow)
                 self.assertIn(expected_cache, workflow)
+                self.assert_windows_test_profile(workflow)
                 self.assertLess(
                     workflow.index('CARGO_TARGET_DIR=${{ runner.temp }}/coven-target'),
                     workflow.index(f'uses: actions/{action}@'),
                 )
+
+    def test_scheduled_ci_test_cache_warmer_matches_acceptance_profiles(self) -> None:
+        warmer = (CI_WORKFLOW.parent / 'warm-ci-test-cache.yml').read_text(encoding='utf-8')
+        code = workflow_code(warmer)
+        self.assertIn("permissions:\n  contents: read\n", code)
+        self.assertNotIn("write", code)
+        self.assertIn("  push:\n    branches: [main]\n", code)
+        self.assertIn("  schedule:\n", code)
+        self.assertIn("  workflow_dispatch:\n", code)
+        self.assertNotRegex(code, r"(?m)^  (pull_request|merge_group|workflow_run):")
+        linux = code.split("\n  linux:\n", 1)[1].split("\n  windows:\n", 1)[0]
+        windows = code.split("\n  windows:\n", 1)[1]
+        for platform, job, target_dir in (
+            ('linux', linux, '${{ runner.temp }}/coven-target'),
+            ('windows', windows, 'target'),
+        ):
+            with self.subTest(platform=platform):
+                self.assertIn("if: ${{ github.ref == 'refs/heads/main' }}", job)
+                self.assertIn(f"uses: actions/cache@{CACHE_SHA}", job)
+                self.assert_windows_test_profile(job)
+                self.assertIn(f"            {target_dir}\n", job)
+                self.assertIn("cargo test --workspace --locked --no-run", job)
+                self.assertNotIn("continue-on-error:", job)
+        self.assertIn("bash scripts/install-native-link-dependencies.sh", linux)
 
     def assert_windows_test_profile(self, job: str) -> None:
         # The opt-in reliability experiment restores Windows-rust-test-*.
@@ -964,12 +1040,16 @@ class CheckCiWorkflowTests(unittest.TestCase):
                 self.assertNotIn("--test-threads", job)
                 self.assertIn(f"\n      - {name}\n", ci_job_block("pr-gate"))
         # Separate keys prevent the two profiles racing to save one cache.
-        self.assertIn("${{ runner.os }}-rust-threads-", threads)
-        self.assertIn("${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}", threads)
+        self.assertIn(
+            '\n    env:\n      CARGO_PROFILE_TEST_DEBUG: "0"\n      CARGO_INCREMENTAL: "0"\n',
+            threads,
+        )
+        self.assertIn("${{ runner.os }}-ci-threads-no-debug-v1-", threads)
+        self.assertIn("${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}", threads)
         restore = threads.split("          restore-keys: |\n", 1)[1].split("      - name:", 1)[0]
         self.assertEqual(restore.strip().splitlines(), [
-            "${{ runner.os }}-rust-threads-",
-            "            ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}",
+            "${{ runner.os }}-ci-threads-no-debug-v1-",
+            "            ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}",
         ])
 
     def test_windows_build_profiles_run_in_separate_required_jobs(self) -> None:

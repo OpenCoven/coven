@@ -307,6 +307,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -318,16 +321,16 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-      # Cache packing belongs to the manual warmer, outside acceptance.
+      # Cache packing belongs to the dedicated warmer, outside acceptance.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ${{ runner.temp }}/coven-target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-ci-test-no-debug-v1-
       - name: Install native link dependencies
         run: bash scripts/install-native-link-dependencies.sh
       # This job owns a clean checkout at the same immutable source revision.
@@ -350,21 +353,25 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    # Keep debug assertions. Skip symbols and incremental state on disposable
+    # runners; the cache warmers and Threads job use the same lean profile.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: ${{ matrix.job-timeout }}
     # The native v2 storage matrices grew beyond one job's cold-cache budget
-    # (#1763). One name predicate and its exact complement retain every default
-    # test, including new tests, without serializing the matrices with the rest.
-    # The rest shard hit 20 minutes during the real 120-second relay idle test
-    # (run 49578781601), before the passkey journey could run.
+    # (#1763), and `automations::` also balances the 2-shard split (#2334).
+    # One name predicate and its exact complement retain every default test,
+    # including new tests, without serializing heavy suites in `rest`.
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: storage
-            test-args: 'mobile_memory::transport::storage::v2'
+            test-args: 'mobile_memory::transport::storage::v2 automations::'
             job-timeout: 20
           - shard: rest
-            test-args: '--skip mobile_memory::transport::storage::v2'
+            test-args: '--skip mobile_memory::transport::storage::v2 --skip automations::'
             job-timeout: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -376,16 +383,16 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
-      # Cache packing belongs to the manual warmer, outside acceptance.
+      # Cache packing belongs to the dedicated warmer, outside acceptance.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             ${{ runner.temp }}/coven-target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-ci-test-no-debug-v1-
       - name: Install native link dependencies
         run: bash scripts/install-native-link-dependencies.sh
       - run: cargo test --workspace --locked -- ${{ matrix.test-args }}
@@ -409,6 +416,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -426,10 +436,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ${{ runner.temp }}/coven-target
-          key: ${{ runner.os }}-rust-threads-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ci-threads-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-threads-
-            ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+            ${{ runner.os }}-ci-threads-no-debug-v1-
+            ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
       - name: Install native link dependencies
         run: bash scripts/install-native-link-dependencies.sh
       - name: Exercise isolated Threads clock feature
@@ -459,26 +469,26 @@ jobs:
     # Only rest gets a 45m CI hang guard; hosted acceptance targets <=33.75m
     # (at least 25% headroom), without changing test deadlines or coverage.
     timeout-minutes: ${{ matrix.job-timeout }}
-    # One libtest name predicate splits `cargo test --workspace` across two
-    # runners (#1227). `named` runs every test whose name contains one of the
-    # tokens and `rest` skips exactly those, so each test runs in exactly one
-    # shard, and a new test lands in one without editing this list. The relay
-    # package runs unfiltered in its own required job: its production
-    # idle-expiry case otherwise consumes the rest shard's remaining budget.
-    # Before sharding, the `coven` unit suite alone took 622-1,192 s of a
-    # 30-minute budget;
-    # these tokens divide it roughly evenly, and `rest` also carries the
-    # integration targets. `fail-fast: false` keeps one shard's failure from
-    # cancelling the other's evidence.
+    # Three mutually exclusive, collectively exhaustive libtest predicates split
+    # `cargo test --workspace` evenly across Windows runners (#1227, #2334):
+    # `automations` takes `automations::`; `core` takes `api::`, `store::`,
+    # `daemon::`, and `mobile_memory::` while skipping `automations::`; and
+    # `rest` skips all five tokens (carrying the remaining unit suites plus
+    # integration targets). Every test lands in exactly one shard without
+    # editing this list. The relay package runs unfiltered in its own required
+    # job. `fail-fast: false` keeps one shard's failure from cancelling another.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: named
-            test-args: 'automations:: api::tests::threads'
+          - shard: automations
+            test-args: 'automations::'
+            job-timeout: 30
+          - shard: core
+            test-args: 'api:: store:: daemon:: mobile_memory:: --skip automations::'
             job-timeout: 30
           - shard: rest
-            test-args: '--skip automations:: --skip api::tests::threads'
+            test-args: '--skip automations:: --skip api:: --skip store:: --skip daemon:: --skip mobile_memory::'
             job-timeout: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
