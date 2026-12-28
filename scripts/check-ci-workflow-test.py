@@ -567,6 +567,27 @@ class CheckCiWorkflowTests(unittest.TestCase):
                 self.assertIn("timeout-minutes: 30", windows)
             self.assertNotIn("continue-on-error:", windows)
 
+    def test_windows_engine_cache_archives_only_dependencies(self) -> None:
+        job = workflow_code(ci_job_block('engine-contract'))
+        self.assertIn('os: windows-latest\n            job-timeout: 30', job)
+        caches = [step for step in job.split('\n      - ') if 'actions/cache' in step]
+        self.assertEqual(len(caches), 2)
+        for os_name, suffix, paths in (
+            ('Linux', 'rust-engine-', ['~/.cargo/registry', '~/.cargo/git', 'target']),
+            ('Windows', 'rust-engine-deps-v1-', ['~/.cargo/registry', '~/.cargo/git']),
+        ):
+            with self.subTest(os=os_name):
+                guard = f"if: runner.os == '{os_name}'"
+                matches = [step for step in caches if f'\n        {guard}\n' in step]
+                self.assertEqual(len(matches), 1)
+                step = matches[0]
+                self.assertEqual(step.splitlines()[0].split(' #')[0], f'uses: actions/cache@{CACHE_SHA}')
+                archive = step.split('path: |\n', 1)[1].split('          key:', 1)[0]
+                self.assertEqual(archive.split(), paths)
+                prefix = '${{ runner.os }}-${{ runner.arch }}-' + suffix
+                self.assertIn("key: " + prefix + "${{ hashFiles('Cargo.lock') }}\n", step)
+                self.assertEqual(step.split('restore-keys: |', 1)[1].strip(), prefix)
+
     def test_engine_contract_runs_on_each_hosted_linux_and_windows_engine_platform(self) -> None:
         job = ci_job_block('engine-contract')
         for platform, runner in (
