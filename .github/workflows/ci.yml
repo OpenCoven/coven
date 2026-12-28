@@ -1125,6 +1125,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Linux'
         with:
           path: |
             ~/.cargo/registry
@@ -1133,6 +1134,17 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-rust-engine-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-rust-engine-
+      # Packing target after successful Windows contracts exhausted the job
+      # budget on cold runs (#2336). Cache only dependency downloads here.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'Windows'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-engine-deps-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-engine-deps-v1-
       # libopenblas-dev links coven; the Linux engine binary loads
       # libasound.so.2 at start (OpenCoven/coven-code#505).
       - name: Install native link dependencies and the engine's ALSA library (Linux only)
