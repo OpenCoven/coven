@@ -85,10 +85,12 @@ def main():
     if sys.platform == "darwin":
         subprocess.run(["sysctl", "hw.memsize", "hw.logicalcpu"], check=True)
         subprocess.run(["vm_stat"], check=True)
-    targets = ["coven", "process_supervisor", "automations_events_daemon",
+    # The coven binary delegates to the library. Its own test harness is empty.
+    unit = "coven_cli"
+    targets = [unit, "process_supervisor", "automations_events_daemon",
                "windows_daemon_lifecycle" if os.name == "nt" else "smoke"]
     cmd = ["cargo", "test", "--locked", "-p", "coven-cli", "--no-run",
-           "--message-format=json", "--bin", "coven"]
+           "--message-format=json", "--lib"]
     for target in targets[1:]:
         cmd.extend(["--test", target])
     print("build", cmd, flush=True)
@@ -111,14 +113,14 @@ def main():
             print(target, digest.hexdigest(), flush=True)
     with tempfile.TemporaryDirectory() as home:
         env = dict(os.environ, COVEN_HOME=home)
-        run_test(bins["coven"], SUITE+"concurrent_strict_children_observe_independent_eof_and_cancellation", env)
-        run_test(bins["coven"], SUITE+"completed_pty_releases_startup_observer_before_deadline", env)
+        run_test(bins[unit], SUITE+"concurrent_strict_children_observe_independent_eof_and_cancellation", env)
+        run_test(bins[unit], SUITE+"completed_pty_releases_startup_observer_before_deadline", env)
         if os.name == "nt":
-            run_test(bins["coven"], SUITE+"windows_pty_resource_phases", env, True)
-            run_test(bins["coven"], "pty_runner::tests::windows_detached_pty_stub_completes_after_terminal_replies", env)
-            run_test(bins["coven"], "pty_runner::tests::windows_detached_pty_timeout_fails_and_kills_descendant", env)
+            run_test(bins[unit], SUITE+"windows_pty_resource_phases", env, True)
+            run_test(bins[unit], "pty_runner::tests::windows_detached_pty_stub_completes_after_terminal_replies", env)
+            run_test(bins[unit], "pty_runner::tests::windows_detached_pty_timeout_fails_and_kills_descendant", env)
         elif sys.platform == "darwin":
-            run_test(bins["coven"], SUITE+"detached_pty_drains_short_lived_child_before_reporting_exit", env)
+            run_test(bins[unit], SUITE+"detached_pty_drains_short_lived_child_before_reporting_exit", env)
         run_test(bins["process_supervisor"], "supervisor_owner_eof_terminates_and_reaps_descendants", env)
         # Separate profiles in each fixture, with simultaneous requests within
         # the Unix session test. Repeat to exercise teardown and recreation.
@@ -133,7 +135,7 @@ def main():
                 automation.result()
         if os.name == "nt":
             run_test(bins["windows_daemon_lifecycle"], "abrupt_daemon_termination_kills_child_stalled_before_per_session_job_attachment", env)
-            run_test(bins["coven"], "pty_runner::tests::windows_kill_on_job_close_backstop_kills_descendant", env)
+            run_test(bins[unit], "pty_runner::tests::windows_kill_on_job_close_backstop_kills_descendant", env)
         else:
             for name in ["concurrent_daemon_start_commands_share_one_daemon",
                          "main_session_native_conversation_survives_real_daemon_restart",
@@ -142,7 +144,7 @@ def main():
         for trial in range(2):
             idle = sys.platform == "darwin" and idle_sample()
             print("trial", trial, "macOS idle eligible", idle, flush=True)
-            raw = run_test(bins["coven"], SUITE+"sustained_launch_qualification", env, True)
+            raw = run_test(bins[unit], SUITE+"sustained_launch_qualification", env, True)
             for row in summary(raw):
                 print(json.dumps(row), flush=True)
 

@@ -5,11 +5,13 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 CI_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'ci.yml'
 RELEASE_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / '.github' / 'workflows' / 'release-npm.yml'
@@ -1211,6 +1213,36 @@ class CheckCiWorkflowTests(unittest.TestCase):
         self.assertIn("python3 -u scripts/qualify-launches.py | tee launch-lifecycle.log", lifecycle)
         self.assertIn("if-no-files-found: error", lifecycle)
         self.assertNotIn("continue-on-error:", lifecycle)
+
+    def test_launch_lifecycle_selects_library_tests_and_rejects_empty_runs(self) -> None:
+        runner = runpy.run_path(str(pathlib.Path(__file__).with_name("qualify-launches.py")))
+        integrations = ["process_supervisor", "automations_events_daemon",
+                        "windows_daemon_lifecycle" if os.name == "nt" else "smoke"]
+        # Stand in for Cargo and libtest. No test binaries are built in Policy guard.
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "cargo":
+                self.assertIn("--locked", cmd)
+                self.assertIn("--lib", cmd)
+                self.assertNotIn("--bin", cmd)
+                self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--test"],
+                                 integrations)
+                rows = [
+                    json.dumps({"target": {"name": name}, "profile": {"test": True},
+                                "executable": __file__ if name == "coven_cli" else str(CI_WORKFLOW)})
+                    for name in ["coven_cli", *integrations]
+                ]
+                return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(rows))
+            if "--exact" in cmd:
+                self.assertEqual(cmd[cmd.index("--exact") - 1], __file__)
+                return subprocess.CompletedProcess(cmd, 0, stdout="test result: ok. 0 passed;")
+            return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+        with mock.patch("platform.platform", return_value="fixture"), \
+                mock.patch.object(subprocess, "run", side_effect=run), \
+                mock.patch("builtins.print"):
+            with self.assertRaisesRegex(RuntimeError, "missing exact test pty_runner::"):
+                runner["main"]()
 
     def test_release_governance_check_runs_read_only_with_the_dedicated_credential(self) -> None:
         text = (CI_WORKFLOW.parent / 'release-governance.yml').read_text(encoding='utf-8')
