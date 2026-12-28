@@ -28,10 +28,15 @@ jobs:
     name: Propose engine pin bump
     runs-on: ubuntu-latest
     steps:
+      # Keep checkout on github.token with persist-credentials: false so an
+      # expired or revoked ENGINE_BUMP_TOKEN cannot break checkout or up-to-date
+      # daily runs before release detection runs (#2332). scripts/propose-engine-bump.sh
+      # supplies GH_TOKEN ephemerally only when a newer release actually needs
+      # remote git operations.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: true
-          token: ${{ secrets.ENGINE_BUMP_TOKEN || github.token }}
+          persist-credentials: false
+          token: ${{ github.token }}
 
       - name: Detect latest engine release vs the pin
         id: detect

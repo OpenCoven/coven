@@ -25,9 +25,27 @@ BRANCH="engine-bump/${VERSION}"
 TITLE="chore(engine): bump pinned engine to ${VERSION}"
 TOKEN_HELP="Set the ENGINE_BUMP_TOKEN repository secret to a token with contents and pull-request write access to this repository."
 
+git_remote() {
+  local origin_url
+  origin_url="$(git remote get-url origin 2>/dev/null || true)"
+  if [ -n "${GH_TOKEN:-}" ] && [[ "$origin_url" == https://github.com/* ]]; then
+    local auth_b64
+    auth_b64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+    GIT_TERMINAL_PROMPT=0 \
+      GIT_CONFIG_COUNT=1 \
+      GIT_CONFIG_KEY_0=http.https://github.com/.extraheader \
+      GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}" \
+      git "$@"
+  else
+    GIT_TERMINAL_PROMPT=0 git "$@"
+  fi
+}
+
 bash scripts/pin-engine.sh "$VERSION"
 
-if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+ls_remote_rc=0
+git_remote ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1 || ls_remote_rc=$?
+if [ "$ls_remote_rc" -eq 0 ]; then
   if ! PR_COUNT="$(gh pr list --head "$BRANCH" --state all --json number --jq length)"; then
     echo "::error::Could not check pull requests for $BRANCH. $TOKEN_HELP" >&2
     exit 1
@@ -36,13 +54,16 @@ if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
     echo "a pull request for $BRANCH already exists; nothing to do"
     exit 0
   fi
-  git fetch --quiet origin "refs/heads/$BRANCH"
+  if ! git_remote fetch --quiet origin "refs/heads/$BRANCH"; then
+    echo "::error::Could not fetch $BRANCH from origin. If ENGINE_BUMP_TOKEN expired or was revoked, rotate it. $TOKEN_HELP"
+    exit 1
+  fi
   if ! git show "FETCH_HEAD:$LOCK" | cmp -s - "$LOCK"; then
     echo "::error::$BRANCH is on origin with an engine.lock that differs from the one v${VERSION} produces now. Delete the branch, then run this workflow again."
     exit 1
   fi
   echo "$BRANCH is on origin without a pull request; opening it"
-else
+elif [ "$ls_remote_rc" -eq 2 ]; then
   git config user.name "coven-bot"
   git config user.email "coven-bot@users.noreply.github.com"
   git checkout -b "$BRANCH"
@@ -52,7 +73,13 @@ else
   # through GitHub. The resulting merge or squash commit is what branch
   # protection governs; do not add signing config here.
   git commit -m "$TITLE"
-  git push origin "$BRANCH"
+  if ! git_remote push origin "$BRANCH"; then
+    echo "::error::Could not push $BRANCH to origin. If ENGINE_BUMP_TOKEN expired or was revoked, rotate it. $TOKEN_HELP"
+    exit 1
+  fi
+else
+  echo "::error::Could not query origin for $BRANCH (git ls-remote exited $ls_remote_rc). If ENGINE_BUMP_TOKEN expired or was revoked, rotate it. $TOKEN_HELP"
+  exit 1
 fi
 
 if ! gh pr create \
