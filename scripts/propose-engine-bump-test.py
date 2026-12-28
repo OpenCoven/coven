@@ -2,6 +2,7 @@
 """Run propose-engine-bump.sh against a local origin and a recording stand-in for gh."""
 from __future__ import annotations
 
+import base64
 import os
 from pathlib import Path
 import shutil
@@ -149,12 +150,71 @@ class ProposeEngineBumpTests(unittest.TestCase):
                 self.assertEqual(self.origin_head(), '')
                 self.assertEqual(self.git('status', '--porcelain'), '')
 
+    def test_origin_query_failure_fails_before_committing_and_names_the_secret(self) -> None:
+        self.git('remote', 'set-url', 'origin', str(self.directory / 'missing-origin.git'))
+        done = self.propose()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('::error::Could not query origin', done.stdout)
+        self.assertIn('ENGINE_BUMP_TOKEN', done.stdout)
+        self.assertEqual(self.gh_calls(), [])
+        self.assertEqual(self.git('branch', '--show-current'), 'main')
+
+    def test_push_failure_fails_and_names_the_secret(self) -> None:
+        hook = self.origin / 'hooks' / 'pre-receive'
+        hook.write_text('#!/bin/sh\necho "rejected by hook" >&2\nexit 1\n', encoding='utf-8')
+        hook.chmod(0o700)
+        done = self.propose()
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('::error::Could not push', done.stdout)
+        self.assertIn('ENGINE_BUMP_TOKEN', done.stdout)
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_github_https_origin_uses_ephemeral_auth_header_without_persisting(self) -> None:
+        real_git = shutil.which('git')
+        assert real_git is not None
+        capture = self.directory / 'git-auth-env'
+        wrapper_dir = self.directory / 'git-shim'
+        wrapper_dir.mkdir()
+        (wrapper_dir / 'git').write_text(
+            f'#!/bin/sh\n'
+            f'if [ "$1" = "ls-remote" ]; then\n'
+            f'  printf "PROMPT=%s\\nCOUNT=%s\\nKEY=%s\\nVAL=%s\\n" '
+            f'"$GIT_TERMINAL_PROMPT" "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0" '
+            f'> "{capture}"\n'
+            f'  exit 128\n'
+            f'fi\n'
+            f'exec "{real_git}" "$@"\n',
+            encoding='utf-8',
+        )
+        (wrapper_dir / 'git').chmod(0o700)
+        self.git('remote', 'set-url', 'origin', 'https://github.com/OpenCoven/coven.git')
+        done = self.propose(
+            PATH=f"{wrapper_dir}:{self.env['PATH']}",
+            GH_TOKEN='placeholder-token',
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('::error::Could not query origin', done.stdout)
+        self.assertIn('ENGINE_BUMP_TOKEN', done.stdout)
+        recorded = dict(
+            line.split('=', 1)
+            for line in capture.read_text(encoding='utf-8').splitlines()
+        )
+        self.assertEqual(recorded['PROMPT'], '0')
+        self.assertEqual(recorded['COUNT'], '1')
+        self.assertEqual(recorded['KEY'], 'http.https://github.com/.extraheader')
+        self.assertTrue(recorded['VAL'].startswith('AUTHORIZATION: basic '))
+        decoded = base64.b64decode(recorded['VAL'].split(' ', 2)[2])
+        self.assertEqual(decoded, b'x-access-token:placeholder-token')
+        git_config = (self.work / '.git' / 'config').read_text(encoding='utf-8')
+        self.assertNotIn('extraheader', git_config)
+        self.assertNotIn('placeholder-token', git_config)
+
     def test_workflow_runs_the_script_with_the_secret_and_says_when_it_is_missing(self) -> None:
         self.assertIn('  schedule:\n', WORKFLOW)
         self.assertIn('  workflow_dispatch:\n', WORKFLOW)
         self.assertIn('concurrency:\n  group: engine-bump\n  cancel-in-progress: false\n', WORKFLOW)
-        self.assertIn('          persist-credentials: true\n'
-                      '          token: ${{ secrets.ENGINE_BUMP_TOKEN || github.token }}\n', WORKFLOW)
+        self.assertIn('          persist-credentials: false\n'
+                      '          token: ${{ github.token }}\n', WORKFLOW)
         step = WORKFLOW.split('      - name: Regenerate the pin and open a PR\n', 1)[1]
         self.assertIn("        if: steps.detect.outputs.newer == 'true'\n", step)
         self.assertIn('          GH_TOKEN: ${{ secrets.ENGINE_BUMP_TOKEN || github.token }}\n', step)
