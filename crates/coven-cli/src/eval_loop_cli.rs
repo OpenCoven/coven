@@ -53,6 +53,8 @@ const MAX_TRAIN_FAILURES_IN_CONTEXT: usize = 20;
 const MAX_FILES_PER_PROPOSAL: usize = 3;
 const STALL_REVERTS: usize = 3;
 const NOISE_AGING_ACCEPTS: u32 = 5;
+/// No reported held-out number may describe fewer cases than this.
+const MIN_TEST_TAG_CASES: usize = 3;
 const LEAK_MIN_CHARS: usize = 40;
 const LEAK_WINDOW_CHARS: usize = 60;
 const LEAK_STRIDE_CHARS: usize = 20;
@@ -230,9 +232,11 @@ fn publish_calibration(l: &Layout, plan: &mut NoisePlan) -> Result<Outcome> {
         .result
         .as_ref()
         .context("calibration has no recorded result")?;
-    Ok(Outcome::Ok(
-        json!({ "track": l.track, "noise": result.noise, "baseline": result.baseline, "pass_means": result.pass_means }),
-    ))
+    let mut out = json!({ "track": l.track, "noise": result.noise, "baseline": result.baseline, "pass_means": result.pass_means });
+    if let Some(tags) = tag_report(l, &result.baseline) {
+        out["tags"] = serde_json::to_value(tags)?;
+    }
+    Ok(Outcome::Ok(out))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -696,6 +700,171 @@ fn ids(cases: &[Case]) -> Vec<String> {
     cases.iter().map(|c| c.id.clone()).collect()
 }
 
+// ── Per-tag results (operator output only) ───────────────────────────────────
+
+#[derive(Debug, Serialize)]
+struct TagGroup {
+    tag: String,
+    cases: usize,
+    /// Absent when reporting it could expose held-out cases, or no scores exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean: Option<f64>,
+}
+
+/// Printed by `noise finalize` and `status`, never written to disk and never
+/// part of `IterationContext`: `test` holds held-out results.
+#[derive(Debug, Default, Serialize)]
+struct TagReport {
+    train: Vec<TagGroup>,
+    test: Vec<TagGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
+}
+
+/// Group results by tag; a case counts once in each of its tags.
+///
+/// Published means can be combined (overall minus a group, one group minus
+/// another), so a size check on each group alone is not enough. Track which
+/// cases the published groups can tell apart, and publish a group only while
+/// every distinguishable set keeps `min_cases` cases. Any sum or difference of
+/// published means then also covers at least that many. The choice depends on
+/// tags alone, never on scores, so a missing mean says nothing about a result.
+fn tag_groups(
+    cases: &[Case],
+    scores: Option<&BTreeMap<String, f64>>,
+    min_cases: usize,
+) -> Vec<TagGroup> {
+    let mut members: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+    for (i, case) in cases.iter().enumerate() {
+        for tag in case.tags.iter().flatten().map(|t| t.trim()) {
+            if !tag.is_empty() {
+                members.entry(tag).or_default().insert(i);
+            }
+        }
+    }
+    let mut largest_first: Vec<_> = members.iter().collect();
+    largest_first.sort_by_key(|(_, m)| std::cmp::Reverse(m.len()));
+    // Start with one set: the overall mean is already public.
+    let mut set_of = vec![0usize; cases.len()];
+    let mut published = BTreeSet::new();
+    for (tag, m) in largest_first {
+        let mut split: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
+        for (i, set) in set_of.iter().enumerate() {
+            split.entry((*set, m.contains(&i))).or_default().push(i);
+        }
+        if split.values().any(|part| part.len() < min_cases) {
+            continue;
+        }
+        for (set, part) in split.values().enumerate() {
+            for i in part {
+                set_of[*i] = set;
+            }
+        }
+        published.insert(*tag);
+    }
+    members
+        .iter()
+        .map(|(tag, m)| TagGroup {
+            tag: tag.to_string(),
+            cases: m.len(),
+            mean: scores.filter(|_| published.contains(tag)).map(|scores| {
+                let ids: Vec<String> = m.iter().map(|i| cases[*i].id.clone()).collect();
+                mean_of(scores, &ids)
+            }),
+        })
+        .collect()
+}
+
+/// Held-out scores behind `baseline`, read from the files it was computed from.
+/// `None` when those files are gone, replaced, or no longer give its mean.
+fn baseline_test_scores(
+    l: &Layout,
+    baseline: &Baseline,
+    test_ids: &[String],
+) -> Option<BTreeMap<String, f64>> {
+    let files = if let Some(n) = baseline.source.strip_prefix("iteration:") {
+        vec![l
+            .iteration(n.parse().ok()?)
+            .join(SCORES_DIR)
+            .join("test.jsonl")]
+    } else {
+        let plan: NoisePlan = read_json(&l.noise_dir().join("plan.json")).ok()?;
+        // A later `noise start` replaces the plan; its passes are not ours.
+        if plan.result.as_ref()?.baseline.measured_at != baseline.measured_at {
+            return None;
+        }
+        let dir = noise_scores(l, &plan).ok()?;
+        (1..=plan.runs)
+            .map(|k| dir.join(format!("pass-{k}.jsonl")))
+            .collect()
+    };
+    let mut totals: BTreeMap<String, f64> = BTreeMap::new();
+    for file in &files {
+        let map = validate_scores(&read_jsonl::<Score>(file).ok()?, test_ids, "test").ok()?;
+        for id in test_ids {
+            *totals.entry(id.clone()).or_default() += map[id] / files.len() as f64;
+        }
+    }
+    ((mean_of(&totals, test_ids) - baseline.test_mean).abs() < 1e-9).then_some(totals)
+}
+
+/// Per-tag results for `baseline`. `None` when the set has no tags (or cannot
+/// be loaded). Derived on demand, so it always describes the baseline it is
+/// given and an ACCEPT cannot leave old groups behind.
+fn tag_report(l: &Layout, baseline: &Baseline) -> Option<TagReport> {
+    let set = load_set(l).ok()?.ok()?;
+    let train = tag_groups(&set.train, Some(&baseline.train_cases), 1);
+    let test = tag_groups(&set.test, None, MIN_TEST_TAG_CASES);
+    if train.is_empty() && test.is_empty() {
+        return None;
+    }
+    if set.hash != baseline.eval_set_hash || set.measurement_hash != baseline.measurement_hash {
+        return Some(TagReport {
+            note: Some("evaluation inputs changed since the baseline was measured; recalibrate"),
+            ..TagReport::default()
+        });
+    }
+    // A proposer may be working and can run `status`; counts only until `decide`.
+    if active_iteration(l).is_some() {
+        return Some(TagReport {
+            train,
+            test,
+            note: Some("test means are withheld while an iteration is open"),
+        });
+    }
+    Some(
+        match baseline_test_scores(l, baseline, &ids(&set.test)) {
+            Some(scores) => TagReport {
+                train,
+                test: tag_groups(&set.test, Some(&scores), MIN_TEST_TAG_CASES),
+                note: None,
+            },
+            None => TagReport {
+                train,
+                test,
+                note: Some("test means are unavailable: the baseline's score files are missing or were replaced"),
+            },
+        },
+    )
+}
+
+/// Names only; the numbers stay in `status`. Weak means below `saturation`.
+fn weak_tags(report: &TagReport, saturation: f64) -> Value {
+    let names = |groups: &[TagGroup], keep: &dyn Fn(Option<f64>) -> bool| -> Vec<String> {
+        groups
+            .iter()
+            .filter(|g| keep(g.mean))
+            .map(|g| g.tag.clone())
+            .collect()
+    };
+    let weak = |mean: Option<f64>| mean.is_some_and(|m| m < saturation);
+    json!({
+        "train": names(&report.train, &weak),
+        "test": names(&report.test, &weak),
+        "test_not_shown": names(&report.test, &|mean| mean.is_none()),
+    })
+}
+
 // ── Iteration bookkeeping ────────────────────────────────────────────────────
 
 fn iteration_dirs(l: &Layout) -> Vec<u32> {
@@ -1039,11 +1208,19 @@ pub fn begin(ws: &Path, track: &str, from_run_json: bool, ack_unreviewed: bool) 
 
     // 4. headroom
     if baseline.test_mean >= set.config.saturation {
-        return refuse(
-            &l,
-            "saturated",
-            json!({ "test_mean": baseline.test_mean, "saturation": set.config.saturation }),
-        );
+        let mut detail =
+            json!({ "test_mean": baseline.test_mean, "saturation": set.config.saturation });
+        // Log before adding tags: skips.jsonl outlives this refusal and a later
+        // proposer can read it.
+        record_skip(&l, "saturated", &detail, adopted_run_id.as_deref())?;
+        if let Some(report) = tag_report(&l, &baseline) {
+            detail["weak_tags"] = weak_tags(&report, set.config.saturation);
+            detail["hint"] = json!("the overall mean is saturated; run `coven eval-loop status` for per-tag results and add cases for weak tags");
+        }
+        return Ok(Outcome::Refused {
+            reason: "saturated",
+            detail,
+        });
     }
 
     // 5. open iteration / human gate
@@ -1714,7 +1891,9 @@ pub fn status(ws: &Path, track: &str, last: usize) -> Result<Outcome> {
         .into_iter()
         .filter(|s| s.track == track)
         .count();
-    Ok(Outcome::Ok(json!({
+    let baseline = read_json_opt::<Baseline>(&l.baseline())?;
+    let tags = baseline.as_ref().and_then(|b| tag_report(&l, b));
+    let mut out = json!({
         "track": track,
         "workspace": ws,
         "iterations_total": rows.len(),
@@ -1725,12 +1904,16 @@ pub fn status(ws: &Path, track: &str, last: usize) -> Result<Outcome> {
         "active_iteration": active_iteration(&l),
         "lock": eval_loop::eval_loop_lock(ws),
         "noise": read_json_opt::<Noise>(&l.noise())?,
-        "baseline": read_json_opt::<Baseline>(&l.baseline())?.map(|b| json!({
+        "baseline": baseline.map(|b| json!({
             "eval_set_hash": b.eval_set_hash, "commit": b.commit, "test_mean": b.test_mean,
             "train_mean": b.train_mean, "measured_at": b.measured_at, "source": b.source,
         })),
         "last": shown,
-    })))
+    });
+    if let Some(tags) = tags {
+        out["tags"] = serde_json::to_value(tags)?;
+    }
+    Ok(Outcome::Ok(out))
 }
 
 const JUDGE_TEMPLATE: &str = "# Judge rubric\n\nYou are grading ONE case. Return a single JSON object: {\"id\": \"<case id>\", \"score\": <0.0–1.0>, \"notes\": \"<one sentence>\"}.\n\n- 1.0: fully meets `expected` / the rubric.\n- 0.5: partially correct or correct with a material omission.\n- 0.0: wrong, missing, or violates a hard constraint.\n\nGrade the output, not the effort. Do not reward length. If `expected` is given, compare semantically, not by exact string match, unless the case says otherwise.\n";
@@ -1780,6 +1963,15 @@ mod tests {
 
     /// Run noise start+finalize with constant pass scores → floor 0.01 and baseline means `base`.
     fn establish_baseline(l: &Layout, base_test: f64, base_train: f64) -> NoisePlan {
+        calibrate(l, |_| base_test, |_| base_train).0
+    }
+
+    /// Calibrate with per-case scores; returns the plan and `noise finalize` output.
+    fn calibrate(
+        l: &Layout,
+        test: impl Fn(&str) -> f64,
+        train: impl Fn(&str) -> f64,
+    ) -> (NoisePlan, Value) {
         let out = noise_start(&l.ws, &l.track, 3).unwrap();
         assert!(!out.is_refused(), "{:?}", out);
         let plan: NoisePlan = read_json(&l.noise_dir().join("plan.json")).unwrap();
@@ -1789,17 +1981,278 @@ mod tests {
                     .unwrap()
                     .join(format!("pass-{k}.jsonl")),
                 &plan.test_ids,
-                |_| base_test,
+                &test,
             );
         }
         write_scores(
             &noise_scores(l, &plan).unwrap().join("train.jsonl"),
             &plan.train_ids,
-            |_| base_train,
+            &train,
         );
         let out = noise_finalize(&l.ws, &l.track).unwrap();
         assert!(!out.is_refused(), "{:?}", out);
-        plan
+        (plan, out.to_json())
+    }
+
+    /// Tag cases by split and position within it; returns (test ids, train ids).
+    fn tag_cases(
+        l: &Layout,
+        tags: impl Fn(&str, usize) -> Vec<&'static str>,
+    ) -> (Vec<String>, Vec<String>) {
+        let set = load_set(l).unwrap().unwrap();
+        let mut lines = Vec::new();
+        for (split, cases) in [("test", &set.test), ("train", &set.train)] {
+            for (i, c) in cases.iter().enumerate() {
+                let mut c = c.clone();
+                let t = tags(split, i);
+                c.tags = (!t.is_empty()).then(|| t.iter().map(|t| t.to_string()).collect());
+                lines.push(serde_json::to_string(&c).unwrap());
+            }
+        }
+        fs::write(l.cases(), lines.join("\n") + "\n").unwrap();
+        (ids(&set.test), ids(&set.train))
+    }
+
+    fn status_json(l: &Layout) -> Value {
+        status(&l.ws, &l.track, 5).unwrap().to_json()
+    }
+
+    fn group<'a>(tags: &'a Value, split: &str, tag: &str) -> &'a Value {
+        tags[split]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["tag"] == tag)
+            .unwrap_or_else(|| panic!("no {split} group {tag} in {tags}"))
+    }
+
+    fn near(v: &Value, want: f64) -> bool {
+        v.as_f64().is_some_and(|got| (got - want).abs() < 1e-9)
+    }
+
+    #[test]
+    fn saturated_refusal_names_a_weak_tag_behind_a_high_mean() {
+        let (_d, l) = fixture(60);
+        let (test, train) = tag_cases(
+            &l,
+            |_, i| if i < 3 { vec!["repeat"] } else { vec!["plain"] },
+        );
+        let weak: BTreeSet<String> = test[..3].iter().chain(&train[..3]).cloned().collect();
+        let score = |id: &str| if weak.contains(id) { 0.75 } else { 1.0 };
+        let (_, finalized) = calibrate(&l, score, score);
+
+        for out in [&finalized, &status_json(&l)] {
+            for split in ["test", "train"] {
+                let g = group(&out["tags"], split, "repeat");
+                assert_eq!(g["cases"], 3);
+                assert!(near(&g["mean"], 0.75), "{g}");
+                assert!(near(&group(&out["tags"], split, "plain")["mean"], 1.0));
+            }
+        }
+
+        let out = begin(&l.ws, &l.track, false, true).unwrap();
+        assert_eq!(out.refused_reason(), Some("saturated"));
+        assert_eq!(
+            out.to_json()["detail"]["weak_tags"],
+            json!({ "train": ["repeat"], "test": ["repeat"], "test_not_shown": [] })
+        );
+        // The durable log keeps exactly the fields it had before tags existed.
+        let skips = eval_loop::read_skips(&l.ws).unwrap();
+        let raw = fs::read_to_string(l.skips()).unwrap();
+        assert_eq!(skips.len(), 1);
+        assert!(!raw.contains("repeat") && !raw.contains("tag"), "{raw}");
+    }
+
+    #[test]
+    fn held_out_tag_results_never_reach_the_proposer() {
+        let (_d, l) = fixture(60);
+        // This tag exists only in the held-out split, so any mention is a leak.
+        let (test, _) = tag_cases(&l, |split, i| {
+            if split == "test" && i < 5 {
+                vec!["heldonly"]
+            } else {
+                vec![]
+            }
+        });
+        let weak: BTreeSet<String> = test[..5].iter().cloned().collect();
+        let (_, finalized) = calibrate(
+            &l,
+            |id| if weak.contains(id) { 0.125 } else { 0.9 },
+            |_| 0.5,
+        );
+        assert!(near(
+            &group(&finalized["tags"], "test", "heldonly")["mean"],
+            0.125
+        ));
+        for file in [l.noise(), l.baseline(), l.noise_dir().join("plan.json")] {
+            assert!(!fs::read_to_string(&file).unwrap().contains("heldonly"));
+        }
+
+        let out = begin(&l.ws, &l.track, false, true).unwrap();
+        assert!(!out.is_refused(), "{out:?}");
+        let context = fs::read_to_string(l.iteration(1).join(CONTEXT_FILE)).unwrap();
+        for seen in [out.to_json().to_string(), context] {
+            assert!(
+                !seen.contains("heldonly") && !seen.contains("0.125"),
+                "{seen}"
+            );
+        }
+        // Even `status` gives counts only until the iteration is decided.
+        let tags = status_json(&l)["tags"].clone();
+        assert_eq!(
+            tags["test"],
+            json!([{ "tag": "heldonly", "cases": 5 }]),
+            "{tags}"
+        );
+        assert!(tags["note"].as_str().unwrap().contains("iteration is open"));
+    }
+
+    #[test]
+    fn small_held_out_groups_show_counts_only() {
+        let (_d, l) = fixture(60);
+        tag_cases(&l, |_, i| if i == 0 { vec!["solo"] } else { vec!["rest"] });
+        let (_, out) = calibrate(&l, |_| 0.5, |_| 0.5);
+        assert_eq!(
+            *group(&out["tags"], "test", "solo"),
+            json!({ "tag": "solo", "cases": 1 })
+        );
+        // Overall minus `rest` would be `solo`, so `rest` is hidden as well.
+        assert_eq!(
+            *group(&out["tags"], "test", "rest"),
+            json!({ "tag": "rest", "cases": 18 })
+        );
+        // Train is not held out: its one-case group is reported.
+        assert!(near(&group(&out["tags"], "train", "solo")["mean"], 0.5));
+    }
+
+    #[test]
+    fn published_groups_cannot_be_combined_to_isolate_a_case() {
+        let cases: Vec<Case> = (0..12)
+            .map(|i| {
+                let mut tags = Vec::new();
+                if i < 6 {
+                    tags.push("big".to_string());
+                }
+                if i < 5 {
+                    // `big` minus `nested` is exactly case 5.
+                    tags.push("nested".to_string());
+                }
+                if i >= 9 {
+                    tags.push("apart".to_string());
+                }
+                Case {
+                    id: format!("c{i}"),
+                    source: None,
+                    input: String::new(),
+                    expected: None,
+                    rubric: None,
+                    tags: Some(tags),
+                }
+            })
+            .collect();
+        let scores: BTreeMap<String, f64> = cases.iter().map(|c| (c.id.clone(), 0.5)).collect();
+        let shown: Vec<(String, bool)> = tag_groups(&cases, Some(&scores), MIN_TEST_TAG_CASES)
+            .into_iter()
+            .map(|g| (g.tag, g.mean.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("apart".to_string(), true),
+                ("big".to_string(), true),
+                ("nested".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_case_with_several_tags_counts_once_in_each() {
+        let (_d, l) = fixture(60);
+        let (test, _) = tag_cases(&l, |_, i| match i {
+            0..=3 => vec!["a", "b", "a"],
+            4..=7 => vec!["a"],
+            _ => vec![],
+        });
+        let both: BTreeSet<String> = test[..4].iter().cloned().collect();
+        let (_, out) = calibrate(&l, |id| if both.contains(id) { 0.0 } else { 1.0 }, |_| 0.5);
+        let (a, b) = (
+            group(&out["tags"], "test", "a"),
+            group(&out["tags"], "test", "b"),
+        );
+        assert_eq!((&a["cases"], &b["cases"]), (&json!(8), &json!(4)));
+        assert!(near(&a["mean"], 0.5) && near(&b["mean"], 0.0), "{a} {b}");
+    }
+
+    #[test]
+    fn untagged_sets_report_nothing_new() {
+        let (_d, l) = fixture(60);
+        let (_, finalized) = calibrate(&l, |_| 0.97, |_| 0.5);
+        assert!(finalized.get("tags").is_none());
+        assert!(status_json(&l).get("tags").is_none());
+        let out = begin(&l.ws, &l.track, false, true).unwrap().to_json();
+        let keys: Vec<_> = out["detail"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["saturation", "test_mean"]);
+    }
+
+    #[test]
+    fn accept_moves_tag_results_to_the_new_baseline() {
+        let (_d, l) = fixture(60);
+        tag_cases(&l, |_, i| if i < 5 { vec!["t"] } else { vec![] });
+        calibrate(&l, |_| 0.5, |_| 0.5);
+        run_iteration(&l, 0.8, 0.7);
+        let status_after = status_json(&l);
+        assert_eq!(status_after["accepted"], 1, "{status_after}");
+        for (split, want) in [("test", 0.8), ("train", 0.7)] {
+            assert!(near(
+                &group(&status_after["tags"], split, "t")["mean"],
+                want
+            ));
+        }
+        // Changed inputs: no groups at all rather than groups for the old set.
+        fs::write(l.judge(), "a different rubric").unwrap();
+        let tags = status_json(&l)["tags"].clone();
+        assert_eq!((&tags["train"], &tags["test"]), (&json!([]), &json!([])));
+        assert!(tags["note"].as_str().unwrap().contains("recalibrate"));
+    }
+
+    #[test]
+    fn missing_or_replaced_score_files_hide_test_means() {
+        let (_d, l) = fixture(60);
+        tag_cases(&l, |_, i| if i < 5 { vec!["t"] } else { vec![] });
+        let (plan, _) = calibrate(&l, |_| 0.5, |_| 0.5);
+        let pass = noise_scores(&l, &plan).unwrap().join("pass-1.jsonl");
+        let original = fs::read_to_string(&pass).unwrap();
+        let hidden = |l: &Layout| {
+            let tags = status_json(l)["tags"].clone();
+            assert!(near(&group(&tags, "train", "t")["mean"], 0.5));
+            assert!(tags["note"].as_str().unwrap().contains("unavailable"));
+            group(&tags, "test", "t").get("mean").is_none()
+        };
+        write_scores(&pass, &plan.test_ids, |_| 0.9);
+        assert!(hidden(&l));
+        fs::remove_file(&pass).unwrap();
+        assert!(hidden(&l));
+        fs::write(&pass, original).unwrap();
+        assert!(status_json(&l)["tags"].get("note").is_none());
+        // A new `noise start` replaces the plan while the old baseline stands.
+        noise_start(&l.ws, &l.track, 3).unwrap();
+        assert!(hidden(&l));
+    }
+
+    #[test]
+    fn files_from_before_tag_reporting_still_load() {
+        let (_d, l) = fixture(60);
+        let set = load_set(&l).unwrap().unwrap();
+        let noise = json!({ "eval_set_hash": set.hash, "runs": 3, "mean": 0.5, "stddev": 0.0, "floor": 0.01, "measured_at": "2026-10-06T00:00:00.000Z" });
+        let baseline = json!({ "eval_set_hash": set.hash, "test_mean": 0.5, "train_mean": 0.5, "train_cases": {}, "measured_at": "2026-10-06T00:00:00.000Z", "source": "noise" });
+        let plan = json!({ "runs": 3, "eval_set_hash": set.hash, "test_ids": [], "train_ids": [], "created_at": "2026-10-06T00:00:00.000Z" });
+        write_json(&l.noise(), &noise).unwrap();
+        write_json(&l.baseline(), &baseline).unwrap();
+        write_json(&l.noise_dir().join("plan.json"), &plan).unwrap();
+        assert!(!calibration_pending(&l).unwrap());
+        let out = status_json(&l);
+        assert_eq!(out["baseline"]["test_mean"], 0.5);
+        assert_eq!(out["noise"]["runs"], 3);
     }
 
     fn begin_ok(l: &Layout) -> IterationContext {
