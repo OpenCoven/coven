@@ -322,7 +322,7 @@ fn locked_checked<T>(
             Err(std::sync::TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 crate::mobile_memory::store_lock::notify_process_wait();
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                crate::mobile_memory::store_lock::wait_for_contention()?;
             }
             Err(std::sync::TryLockError::Poisoned(_)) => {
                 anyhow::bail!("transport state lock poisoned")
@@ -338,7 +338,7 @@ fn locked_checked<T>(
             Err(error) if crate::state_lock::is_lock_contended(&error) => {
                 #[cfg(test)]
                 crate::mobile_memory::store_lock::notify(&directory.join(".transport.lock"));
-                std::thread::sleep(std::time::Duration::from_millis(10))
+                crate::mobile_memory::store_lock::wait_for_contention()?;
             }
             Err(error) => return Err(error.into()),
         }

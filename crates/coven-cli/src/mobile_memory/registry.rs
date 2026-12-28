@@ -71,15 +71,15 @@ impl DeviceRegistryStoreLock {
             );
             Ok(())
         };
-        let mut wait = || {
+        let mut wait = || -> Result<()> {
             waiting();
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            super::store_lock::wait_for_contention()
         };
         let process = loop {
             check()?;
             match DEVICE_REGISTRY_LOCK.try_lock() {
                 Ok(guard) => break guard,
-                Err(std::sync::TryLockError::WouldBlock) => wait(),
+                Err(std::sync::TryLockError::WouldBlock) => wait()?,
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     bail!("mobile device registry process lock poisoned")
                 }
@@ -97,7 +97,7 @@ impl DeviceRegistryStoreLock {
                 Err(error) if crate::state_lock::is_lock_contended(&error) => {
                     #[cfg(test)]
                     super::store_lock::notify(&lock_path);
-                    wait();
+                    wait()?;
                 }
                 Err(error) => {
                     return Err(error)
