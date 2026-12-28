@@ -7,6 +7,7 @@ use crate::timestamp::Rfc3339;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
+#[cfg(test)]
 use std::time::Duration;
 
 use crate::timestamp::UtcTime;
@@ -222,7 +223,7 @@ impl IntroductionLedger {
                     if let Some(observer) = self.lock_wait_observer.lock().unwrap().as_ref() {
                         let _ = observer.try_send(());
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    super::store_lock::wait_for_contention()?;
                 }
             }
         }

@@ -11,12 +11,12 @@ use std::sync::{
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-// One absolute budget spans nested initial stores. This bounds contention
-// before a runtime handle exists; it does not promise a storage I/O deadline.
+// One shared budget spans nested initial stores. This bounds lock contention
+// before a runtime handle exists; uncontended storage I/O does not consume it.
 const STARTUP_LOCK_BUDGET: Duration = Duration::from_secs(1);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 thread_local! {
-    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static CONTENTION_BUDGET: Cell<Option<Duration>> = const { Cell::new(None) };
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
 }
 
@@ -56,24 +56,39 @@ impl Drop for Scope {
 }
 
 fn is_scoped() -> bool {
-    DEADLINE.with(|slot| slot.get().is_some()) || RUNTIME.with(|slot| slot.borrow().is_some())
+    CONTENTION_BUDGET.with(|slot| slot.get().is_some())
+        || RUNTIME.with(|slot| slot.borrow().is_some())
 }
 
-struct RestoreDeadline(Option<Instant>);
-impl Drop for RestoreDeadline {
+struct ClearOuterBudget(bool);
+impl Drop for ClearOuterBudget {
     fn drop(&mut self) {
-        DEADLINE.with(|slot| slot.set(self.0));
+        if self.0 {
+            CONTENTION_BUDGET.with(|slot| slot.set(None));
+        }
     }
 }
 
 pub(super) fn during_startup<T>(operation: impl FnOnce() -> Result<T>) -> Result<T> {
-    let deadline = Instant::now() + STARTUP_LOCK_BUDGET;
-    let previous = DEADLINE.with(|slot| {
-        let previous = slot.get();
-        slot.set(Some(previous.map_or(deadline, |old| old.min(deadline))));
-        previous
+    during_startup_with_budget(STARTUP_LOCK_BUDGET, operation)
+}
+
+fn during_startup_with_budget<T>(
+    budget: Duration,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // Only the outermost startup frame installs and clears the budget so nested
+    // startup calls share one contention allowance and never renew or restore
+    // time spent waiting inside an inner store.
+    let installed_outer = CONTENTION_BUDGET.with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(budget));
+            true
+        } else {
+            false
+        }
     });
-    let _restore = RestoreDeadline(previous);
+    let _clear = ClearOuterBudget(installed_outer);
     let runtime = Runtime::current();
     let _scope = runtime.enter();
     check()?;
@@ -89,10 +104,28 @@ pub(super) fn check() -> Result<()> {
         "mobile store operation cancelled during runtime shutdown"
     );
     anyhow::ensure!(
-        DEADLINE.with(|slot| slot.get().is_none_or(|end| Instant::now() < end)),
+        CONTENTION_BUDGET.with(|slot| slot.get().is_none_or(|rem| !rem.is_zero())),
         "mobile startup store-lock admission deadline expired"
     );
     Ok(())
+}
+
+/// Sleeps one poll interval after an observed lock contention failure, charging
+/// actual elapsed wait time against the shared startup contention budget.
+pub(super) fn wait_for_contention() -> Result<()> {
+    check()?;
+    let remaining = CONTENTION_BUDGET.with(Cell::get);
+    let sleep_for = match remaining {
+        Some(rem) => POLL_INTERVAL.min(rem),
+        None => POLL_INTERVAL,
+    };
+    let before = Instant::now();
+    std::thread::sleep(sleep_for);
+    let waited = before.elapsed();
+    if let Some(rem) = remaining {
+        CONTENTION_BUDGET.with(|slot| slot.set(Some(rem.saturating_sub(waited))));
+    }
+    check()
 }
 
 pub(super) fn process<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
@@ -112,7 +145,7 @@ pub(super) fn process<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
             Err(TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 notify_process_wait();
-                std::thread::sleep(POLL_INTERVAL);
+                wait_for_contention()?;
             }
             Err(TryLockError::Poisoned(_)) => anyhow::bail!("mobile store process lock poisoned"),
         }
@@ -135,7 +168,7 @@ pub(super) fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<()> {
                         .lock_exclusive()
                         .with_context(|| format!("failed to lock {}", path.display()));
                 }
-                std::thread::sleep(POLL_INTERVAL);
+                wait_for_contention()?;
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to lock {}", path.display()))
@@ -280,9 +313,14 @@ mod tests {
 
     #[test]
     fn nested_startup_never_renews_an_expired_admission_deadline() {
-        let expired = Instant::now() - Duration::from_secs(1);
-        let previous = DEADLINE.with(|slot| slot.replace(Some(expired)));
-        let _restore = RestoreDeadline(previous);
+        let previous = CONTENTION_BUDGET.with(|slot| slot.replace(Some(Duration::ZERO)));
+        struct RestorePrevious(Option<Duration>);
+        impl Drop for RestorePrevious {
+            fn drop(&mut self) {
+                CONTENTION_BUDGET.with(|slot| slot.set(self.0));
+            }
+        }
+        let _restore = RestorePrevious(previous);
         let mut admitted = false;
         let result = during_startup(|| {
             admitted = true;
@@ -290,6 +328,81 @@ mod tests {
         });
         assert!(result.is_err(), "nested startup renewed an expired budget");
         assert!(!admitted, "expired startup reached store work");
-        assert_eq!(DEADLINE.with(Cell::get), Some(expired));
+        assert_eq!(CONTENTION_BUDGET.with(Cell::get), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn uncontended_startup_io_delay_does_not_exhaust_contention_budget() {
+        let mutex = Arc::new(Mutex::new(()));
+        let budget = Duration::from_millis(40);
+        during_startup_with_budget(budget, || {
+            // Simulate uncontended disk/TLS/recovery I/O exceeding the contention
+            // budget: an uncontended lock must still admit with budget intact.
+            std::thread::sleep(Duration::from_millis(60));
+            let _guard = process(&mutex)?;
+            assert_eq!(
+                CONTENTION_BUDGET.with(Cell::get),
+                Some(budget),
+                "uncontended lock acquisition must not consume contention budget"
+            );
+            Ok(())
+        })
+        .expect("uncontended startup work should not trip contention deadline");
+
+        // Contention inside the same budget must still expire promptly.
+        let held = mutex.lock().unwrap();
+        let worker_mutex = Arc::clone(&mutex);
+        let (finished, outcome) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = during_startup_with_budget(budget, || process(&worker_mutex).map(drop));
+            let _ = finished.send((started.elapsed(), result.map_err(|e| e.to_string())));
+        });
+        let (elapsed, result) = outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("contended startup worker should fail promptly");
+        drop(held);
+        worker.join().unwrap();
+        let error = result.expect_err("contended lock must expire on startup budget");
+        assert!(error.contains("deadline"), "unexpected error: {error}");
+        assert!(
+            elapsed >= budget.saturating_sub(Duration::from_millis(5)),
+            "expired before contention budget elapsed: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn nested_startup_keeps_contention_budget_deductions() {
+        let mutex = Arc::new(Mutex::new(()));
+        let held = mutex.lock().unwrap();
+        let worker_mutex = Arc::clone(&mutex);
+        let (finished, outcome) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let result = during_startup_with_budget(Duration::from_millis(40), || {
+                // Inner nested startup exhausts the shared budget on a contended lock.
+                let inner = during_startup(|| process(&worker_mutex).map(drop));
+                assert!(inner.is_err(), "inner contended lock must fail");
+                // Outer startup must see the exhausted budget, never a restored one.
+                let after = CONTENTION_BUDGET.with(Cell::get);
+                assert_eq!(
+                    after,
+                    Some(Duration::ZERO),
+                    "nested startup must not restore consumed contention budget"
+                );
+                let second = during_startup(|| Ok(()));
+                assert!(
+                    second.is_err(),
+                    "subsequent startup after exhausted budget must fail"
+                );
+                Ok(())
+            });
+            let _ = finished.send(result.map_err(|e| e.to_string()));
+        });
+        let result = outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("nested startup contention test should finish promptly");
+        drop(held);
+        worker.join().unwrap();
+        result.unwrap();
     }
 }

@@ -456,17 +456,35 @@ class CheckCiWorkflowTests(unittest.TestCase):
                     workflow.index(f'uses: actions/{action}@'),
                 )
 
+    def assert_windows_test_profile(self, job: str) -> None:
+        # The opt-in reliability experiment restores Windows-rust-test-*.
+        # Nesting the new key under that prefix would mix build profiles.
+        prefix = "${{ runner.os }}-ci-test-no-debug-v1-"
+        job = workflow_code(job)
+        self.assertIn(
+            '\n    env:\n      CARGO_PROFILE_TEST_DEBUG: "0"\n      CARGO_INCREMENTAL: "0"\n',
+            job,
+        )
+        self.assertEqual(job.count('CARGO_PROFILE_TEST_'), 1)
+        self.assertEqual(job.count('CARGO_INCREMENTAL'), 1)
+        # Match the full restore list through the next step. Even a second
+        # fallback can load artifacts from a different profile.
+        self.assertEqual(job.count('          key: '), 1)
+        cache = job.split('\n          key: ', 1)[1].split('\n      - ', 1)[0]
+        self.assertEqual(cache.splitlines(), [
+            prefix + "${{ hashFiles('Cargo.lock') }}",
+            "          restore-keys: |",
+            "            " + prefix,
+        ])
+
     def test_windows_rust_gate_restores_without_post_job_cache_packing(self) -> None:
-        for job in ('rust-test-windows', 'relay-test-windows', 'threads-test-windows'):
+        for job in WINDOWS_RUST_JOBS:
             windows = ci_job_block(job)
             self.assertIn(f"uses: actions/cache/restore@{CACHE_SHA}", windows)
             self.assertNotIn("uses: actions/cache@", windows)
             self.assertNotIn("uses: actions/cache/save@", windows)
-            self.assertIn(
-                "key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}",
-                windows,
-            )
-            self.assertIn("${{ runner.os }}-rust-test-", windows)
+            with self.subTest(job=job):
+                self.assert_windows_test_profile(windows)
             if job == 'rust-test-windows':
                 self.assertIn('timeout-minutes: ${{ matrix.job-timeout }}', windows)
             else:
@@ -512,16 +530,9 @@ class CheckCiWorkflowTests(unittest.TestCase):
         stress = RELEASE_STRESS_WORKFLOW.read_text(encoding='utf-8')
         triggers = stress.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertEqual(triggers.strip(), "workflow_dispatch:")
-        windows = stress.split("\n  windows:\n", 1)[1]
-        cache = windows.split(f"- uses: actions/cache@{CACHE_SHA}", 1)[1].split(
-            "\n      - name:", 1
-        )[0]
-        self.assertIn(
-            "key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}",
-            cache,
-        )
-        self.assertIn("${{ runner.os }}-rust-test-", cache)
-        self.assertIn("${{ runner.os }}-release-stress-", cache)
+        windows = stress.split("\n  windows:\n", 1)[1].split("\n  launch-lifecycle:\n", 1)[0]
+        self.assertIn(f"uses: actions/cache@{CACHE_SHA}", windows)
+        self.assert_windows_test_profile(windows)
         self.assertIn("timeout-minutes: 45", windows)
         self.assertIn("cargo test --workspace --locked --no-run", windows)
         self.assertNotIn("continue-on-error:", windows)

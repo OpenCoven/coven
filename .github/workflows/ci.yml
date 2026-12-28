@@ -448,6 +448,11 @@ jobs:
     needs: changes
     if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
+    # Keep debug assertions. Skip symbols and incremental state on disposable
+    # runners. Relay, Threads and the manual cache writer use this same profile.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     # Keep the two build profiles in separate required jobs so feature
     # evidence cannot be cancelled after the workspace consumes its budget.
     # #1734: cold-cache rest runs exhausted 30m without a reported test failure.
@@ -496,9 +501,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-ci-test-no-debug-v1-
       - run: cargo test --workspace --locked --exclude coven-relay -- ${{ matrix.test-args }}
 
   relay-test-windows:
@@ -506,6 +511,9 @@ jobs:
     needs: changes
     if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     # Separate package coverage preserves the real idle-expiry contract without
     # competing with workspace compilation and CLI integrations for one budget.
     timeout-minutes: 30
@@ -520,9 +528,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-ci-test-no-debug-v1-
       - run: cargo test --locked -p coven-relay
 
   threads-test-windows:
@@ -530,6 +538,9 @@ jobs:
     needs: changes
     if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -548,9 +559,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-rust-test-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-ci-test-no-debug-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-test-
+            ${{ runner.os }}-ci-test-no-debug-v1-
       - name: Exercise isolated Threads clock feature
         if: ${{ !cancelled() }}
         run: cargo test --locked -p coven-cli --lib --features threads-test-clock threads_
