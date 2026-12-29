@@ -4941,6 +4941,55 @@ fn run_adapter_list(json: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgyLoginStatus {
+    SignedIn,
+    SignedOut,
+    Unknown,
+}
+
+/// Probe `agy login --status` using exit code alone (`0` = signed in, `1` =
+/// signed out). Never capture stdout or stderr so account details cannot reach
+/// logs or doctor reports.
+fn probe_agy_login_status(executable: &str, timeout: Duration) -> AgyLoginStatus {
+    let program = harness::spawn_executable_for_platform(executable);
+    let mut child = match std::process::Command::new(program)
+        .args(["login", "--status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return AgyLoginStatus::Unknown,
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => AgyLoginStatus::SignedIn,
+                    Some(1) => AgyLoginStatus::SignedOut,
+                    _ => AgyLoginStatus::Unknown,
+                };
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return AgyLoginStatus::Unknown;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return AgyLoginStatus::Unknown;
+            }
+        }
+    }
+}
+
 fn run_adapter_doctor(adapter: Option<&str>, json: bool) -> Result<()> {
     let harnesses = harness::configured_harnesses()?;
     let filtered: Vec<_> = match adapter {
@@ -4959,21 +5008,41 @@ fn run_adapter_doctor(adapter: Option<&str>, json: bool) -> Result<()> {
         }
     }
 
-    let ok = filtered.iter().all(|harness| harness.available);
+    let statuses: Vec<_> = filtered
+        .iter()
+        .map(|harness| {
+            let login = (harness.id == "agy" && harness.available)
+                .then(|| probe_agy_login_status(&harness.executable, Duration::from_secs(5)));
+            (harness, login)
+        })
+        .collect();
+
+    let ok = statuses
+        .iter()
+        .all(|(harness, login)| harness.available && *login != Some(AgyLoginStatus::SignedOut));
     if json {
-        let checks: Vec<DoctorCheck> = filtered
+        let checks: Vec<DoctorCheck> = statuses
             .iter()
-            .map(|harness| {
-                if harness.available {
-                    DoctorCheck::pass(
-                        format!("adapter:{}", harness.id),
-                        format!("`{}` is ready", harness.executable),
-                    )
-                } else {
+            .map(|(harness, login)| {
+                if !harness.available {
                     DoctorCheck::fail(
                         format!("adapter:{}", harness.id),
                         format!("`{}` is missing", harness.executable),
                         Some(harness.install_hint.trim().to_string()),
+                    )
+                } else if *login == Some(AgyLoginStatus::SignedOut) {
+                    DoctorCheck::fail(
+                        format!("adapter:{}", harness.id),
+                        format!("`{}` is installed but not signed in", harness.executable),
+                        Some(
+                            "Run `agy login` to sign in to Antigravity, then retry `coven adapter doctor agy`."
+                                .to_string(),
+                        ),
+                    )
+                } else {
+                    DoctorCheck::pass(
+                        format!("adapter:{}", harness.id),
+                        format!("`{}` is ready", harness.executable),
                     )
                 }
             })
@@ -4993,12 +5062,15 @@ fn run_adapter_doctor(adapter: Option<&str>, json: bool) -> Result<()> {
     }
 
     println!("Coven adapter doctor");
-    for harness in &filtered {
-        let marker = if harness.available { "OK" } else { "!!" };
-        let status = if harness.available {
-            "ready"
-        } else {
+    for (harness, login) in &statuses {
+        let ready = harness.available && *login != Some(AgyLoginStatus::SignedOut);
+        let marker = if ready { "OK" } else { "!!" };
+        let status = if !harness.available {
             "missing"
+        } else if *login == Some(AgyLoginStatus::SignedOut) {
+            "not signed in"
+        } else {
+            "ready"
         };
         println!(
             "  [{marker}] {:<18} `{}` is {status}",
@@ -5009,6 +5081,10 @@ fn run_adapter_doctor(adapter: Option<&str>, json: bool) -> Result<()> {
         }
         if !harness.available {
             println!("       {}", harness.install_hint);
+        } else if *login == Some(AgyLoginStatus::SignedOut) {
+            println!(
+                "       Run `agy login` to sign in to Antigravity, then retry `coven adapter doctor agy`."
+            );
         }
     }
     if !ok {
@@ -7241,6 +7317,16 @@ fn run_session(
                 &privacy_config,
             )
         });
+        if !is_resume && !selected_harness.capabilities.preassigned_session_id {
+            if let Some(thread_id) = stream_exit.harness_session_id.as_deref() {
+                store::update_session_conversation_id(
+                    &conn,
+                    &record.id,
+                    thread_id,
+                    &current_timestamp(),
+                )?;
+            }
+        }
         store::update_session_status(
             &conn,
             &record.id,
@@ -7266,7 +7352,7 @@ fn run_session(
             is_error,
             num_turns: 1,
             session_id: record.id.clone(),
-            harness_session_id: None,
+            harness_session_id: stream_exit.harness_session_id.clone(),
             error: failure.clone(),
             usage: None,
         };

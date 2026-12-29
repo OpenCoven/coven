@@ -72,9 +72,9 @@ an API key or an enterprise plan as Google's FAQ describes.
   </Step>
 </Steps>
 
-`coven adapter doctor agy` checks only that `agy` is on `PATH`. It does not
-check that you are signed in. A headless run without a sign-in waits 60 seconds
-for authentication, prints a login URL on stderr, and exits with status 1.
+`coven adapter doctor agy` checks that `agy` is on `PATH` and probes
+`agy login --status` (exit `0` = signed in, exit `1` = signed out, without
+capturing or logging output). If you are signed out, run `agy login` and retry.
 
 ## Native chat
 
@@ -88,16 +88,16 @@ For one edit, enter `/work <task>` in an idle Antigravity chat. Review the proje
 
 | Coven behavior | Antigravity CLI argv |
 |---|---|
-| One-shot prompt | `--output-format text --print=<prompt>` |
+| One-shot prompt | `--output-format text --disable-slash-commands --print=<prompt>` |
 | Interactive prompt | `--prompt-interactive=<prompt>` |
-| Stream turn (`coven run agy --stream-json`) | `--output-format stream-json --print=<prompt>` |
-| Stream session (chat, daemon) | `--output-format stream-json --input-format stream-json`, prompts on stdin |
+| Stream turn (`coven run agy --stream-json`) | `--output-format stream-json --disable-slash-commands --print=<prompt>` |
+| Stream session (chat, daemon) | `--output-format stream-json --input-format stream-json --disable-slash-commands`, prompts on stdin |
 | Model selection | `--model <slug>`, with any provider prefix removed (`google/gemini-4-neon` becomes `gemini-4-neon`) |
-| `--think` | `--effort high` |
-| `--speed fast`, `balanced`, `thorough` | `--effort low`, `medium`, `high` |
+| `--think` | `--effort high` (omitted when `--model` already fixes effort or names Orchestrator) |
+| `--speed fast`, `balanced`, `thorough` | `--effort low`, `medium`, `high` (omitted when `--model` already fixes effort or names Orchestrator) |
 | Additional directory | `--add-dir <dir>`, repeated per directory |
 | Familiar identity | No flag. Coven prepends the identity line to a one-shot prompt. A stream session does not carry it yet. |
-| Session continuity | Within one stream session only. Nothing resumes across launches. |
+| Session continuity | `coven run agy --stream-json` stores `agy`'s reported `conversation_id` on the session record; `coven run agy --continue <id>` resumes it via `--conversation <id>`. |
 
 The prompt is bound to `--print` with `=` and is the final argv entry.
 `agy` rejects a stray positional argument, so a prompt cannot follow `--`. The
@@ -185,9 +185,11 @@ depending on the model. Coven's flags reach `low`, `medium`, and `high`. For
 `xhigh`, pick a model slug that names it, such as `gemini-4-neon-xhigh`.
 
 Pair `--think` or `--speed` with a model family, such as
-`--model gemini-4-neon --think`. An id already names its effort, and `agy`
-exits 1 when `--effort` contradicts it (`gemini-4-neon-low` with
-`--effort high`). The Orchestrator models refuse `--effort` altogether.
+`--model gemini-4-neon --think`. An effort-suffixed id already fixes its effort
+(and `agy` exits 1 when `--effort` contradicts it), and Orchestrator models
+refuse `--effort` altogether, so Coven omits `--effort` when `--model` already
+names an effort suffix (`-low`, `-medium`, `-high`, `-xhigh`, `-max`) or an
+Orchestrator model.
 
 `agy` has no speed or service-tier setting. `--speed` changes effort, not
 priority.
@@ -235,10 +237,11 @@ turn that produced no text prints `jetski: no output produced` on stderr.
 A chat keeps one `agy` stream process alive and sends each turn to it on stdin,
 so turns in the same chat run share one `agy` conversation.
 
-Nothing resumes across launches. `agy` cannot be given a conversation id up
-front; it reports one in its stream. `agy --conversation <id>` resumes that
-conversation (tested with 1.5.27 in print mode), but Coven does not yet store
-the id for a later resume. `coven run agy --continue <id>` is unsupported.
+Across `coven run agy --stream-json` launches, Coven captures the `conversation_id`
+`agy` reports in its stream and stores it on the session record. Passing
+`coven run agy --continue <session-id>` resumes that conversation with
+`--conversation <conversation-id>`. Native TUI chat sessions remain live-process
+only and do not claim cross-launch resume.
 
 `agy` scopes its own conversations to the working directory. Coven does not
 pass `--continue`, so it never resumes one of your own `agy` conversations by
@@ -262,14 +265,16 @@ This recipe covers:
 - a two-turn daemon stream session against a fake `agy`;
 - `--think`, `--speed`, and `coven adapter models agy`, with the real 1.5.27
   model listing and its signed-out failure;
+- continuity across `coven run agy --stream-json --continue <id>` launches via
+  captured `conversation_id` and `--conversation`, plus `agy login --status`
+  probing in `coven adapter doctor agy` and `--disable-slash-commands` on
+  headless launches;
 - the `full`, `read-only` and omitted permission behavior in the table above,
   tested by hand against a signed-in `agy` 1.5.27 on macOS.
 
 Not yet done, and required before this graduates past experimental:
 
 - the same on Linux and Windows;
-- continuity across launches, by storing the conversation id `agy` reports and
-  resuming with `--conversation`;
 - familiar identity in stream sessions and stdin turns for `--stream-json-input`.
 
 ## Upstream references

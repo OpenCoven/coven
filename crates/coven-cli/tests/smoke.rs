@@ -3327,12 +3327,122 @@ fn agy_stream_json_run_shows_the_tool_call_and_thinking_usage() -> anyhow::Resul
     let invocations = fs::read_to_string(&fixture.arg_log)?;
     let args: Vec<&str> = invocations.lines().collect();
     assert!(invocations.contains("--output-format\nstream-json\n"));
+    assert!(invocations.contains("--disable-slash-commands\n"));
     assert!(invocations.contains("--effort\nhigh\n"));
     assert!(
         !invocations.contains("--input-format"),
         "a one-shot stream run must not ask agy to read prompts from stdin"
     );
     assert_eq!(args.last(), Some(&"--print=explain this repo"));
+    Ok(())
+}
+
+#[test]
+fn agy_stream_json_persists_conversation_id_and_resumes_via_conversation_flag() -> anyhow::Result<()>
+{
+    let fixture = installed_fake_agy()?;
+    let arg_log_value = fixture.arg_log.to_string_lossy().into_owned();
+    let first = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--stream-json",
+            "--model",
+            "gemini-pro-orchestrator-neon",
+            "--think",
+            "turn one",
+        ],
+    )?;
+    assert_success("agy turn one", &first);
+    let first_frames: Vec<serde_json::Value> = String::from_utf8(first.stdout.clone())?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let session_id = first_frames[0]["session_id"]
+        .as_str()
+        .expect("init frame must carry ledger session id")
+        .to_string();
+    let conversation = "edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3";
+    assert_eq!(
+        first_frames
+            .last()
+            .and_then(|frame| frame["harness_session_id"].as_str()),
+        Some(conversation)
+    );
+    let shown = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["sessions", "show", &session_id, "--json"],
+    )?;
+    assert_success("sessions show", &shown);
+    let shown_json: serde_json::Value = serde_json::from_slice(&shown.stdout)?;
+    assert_eq!(shown_json["conversation_id"], conversation);
+
+    let first_args = fs::read_to_string(&fixture.arg_log)?;
+    assert!(
+        !first_args.contains("--effort"),
+        "orchestrator model must not receive --effort: {first_args}"
+    );
+    fs::write(&fixture.arg_log, "")?;
+
+    let second = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_ARG_LOG", arg_log_value.as_str())],
+        &[
+            "run",
+            "agy",
+            "--stream-json",
+            "--continue",
+            &session_id,
+            "turn two",
+        ],
+    )?;
+    assert_success("agy turn two", &second);
+    let second_args = fs::read_to_string(&fixture.arg_log)?;
+    assert!(
+        second_args.contains(&format!("--conversation\n{conversation}\n")),
+        "resumed agy run must pass --conversation <captured-id>: {second_args}"
+    );
+    assert!(second_args.contains("--disable-slash-commands\n"));
+    Ok(())
+}
+
+#[test]
+fn agy_adapter_doctor_reports_signed_out_login_status() -> anyhow::Result<()> {
+    let fixture = installed_fake_agy()?;
+    let signed_in = run_coven(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &["adapter", "doctor", "agy", "--json"],
+    )?;
+    assert_success("adapter doctor agy signed in", &signed_in);
+    let report: serde_json::Value = serde_json::from_slice(&signed_in.stdout)?;
+    assert_eq!(report["ok"], true);
+
+    let signed_out = run_coven_in(
+        &coven_bin(),
+        &fixture.coven_home,
+        &fixture.path,
+        &fixture.repo,
+        &[("FAKE_AGY_SIGNED_OUT", "1")],
+        &["adapter", "doctor", "agy", "--json"],
+    )?;
+    assert_failure("adapter doctor agy signed out", &signed_out);
+    let report: serde_json::Value = serde_json::from_slice(&signed_out.stdout)?;
+    assert_eq!(report["ok"], false);
+    assert!(report["checks"][0]["hint"]
+        .as_str()
+        .is_some_and(|hint| hint.contains("agy login")));
     Ok(())
 }
 
@@ -4157,6 +4267,13 @@ if [ -n "$FAKE_AGY_ARG_LOG" ]; then
   for arg in "$@"; do
     printf '%s\n' "$arg" >> "$FAKE_AGY_ARG_LOG"
   done
+fi
+
+if [ "$1" = "login" ] && [ "$2" = "--status" ]; then
+  if [ -n "$FAKE_AGY_SIGNED_OUT" ]; then
+    exit 1
+  fi
+  exit 0
 fi
 
 if [ "$1" = "models" ]; then
