@@ -45,6 +45,7 @@
   "pnpm": {
     "overrides": {
       "@hono/node-server": "2.1.6",
+      "linkedom>htmlparser2": "12.0.0",
       "openclaw>minimatch": "11.0.10",
       "undici": "8.12.2"
     }
