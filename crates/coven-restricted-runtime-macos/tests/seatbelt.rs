@@ -66,6 +66,39 @@ mod target {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "pid:{}", std::process::id());
         let _ = writeln!(out, "env:{}", std::env::vars_os().count());
+        let inputs = workspace.join("closure");
+        if inputs.join("input").exists() {
+            use std::fs::read_to_string;
+            use std::io::ErrorKind;
+            use std::net::TcpStream;
+            let input = read_to_string(inputs.join("input")).unwrap();
+            let failures = input
+                .lines()
+                .filter(|line| line.starts_with("FAIL "))
+                .count();
+            writeln!(
+                out,
+                "report:{failures} failure in {} checks",
+                input.lines().count()
+            )
+            .unwrap();
+            let other = read_to_string(inputs.join("other")).unwrap();
+            assert_eq!(
+                File::open(other).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            writeln!(out, "other:denied").unwrap();
+            let port = read_to_string(inputs.join("port"))
+                .unwrap()
+                .parse::<u16>()
+                .unwrap();
+            assert_eq!(
+                TcpStream::connect(("127.0.0.1", port)).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+            writeln!(out, "network:denied").unwrap();
+            return;
+        }
         // `closure/escape` asks the worker to leave the process group the
         // guardian created. `setsid` is refused by the kernel for a group
         // leader (EPERM), but `setpgid` into another group of the same session
@@ -280,6 +313,46 @@ mod suite {
             report.lines().any(|l| l == line),
             "expected `{line}` in worker report:\n{report}"
         );
+    }
+
+    fn sealed_report_is_private_and_offline() {
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Positive control. An unreachable service cannot count as a denial.
+        let control = TcpStream::connect(addr).unwrap();
+        drop(listener.accept().unwrap());
+        drop(control);
+        listener.set_nonblocking(true).unwrap();
+        let sibling = Workspace::create("other-report", false);
+        let other = sibling.root.join("closure/note.txt");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "sealed\n");
+        let ws = Workspace::create("report", false);
+        fs::write(
+            ws.root.join("closure/input"),
+            "PASS one\nFAIL two\nPASS three\n",
+        )
+        .unwrap();
+        fs::write(ws.root.join("closure/port"), addr.port().to_string()).unwrap();
+        fs::write(ws.root.join("closure/other"), other.to_str().unwrap()).unwrap();
+        let (mut ctl, mut stdio) = launch(&ws, 10_000);
+        drop(stdio.stdin);
+        let report = read_all(&mut stdio.stdout);
+        assert_eq!(await_termination(&mut ctl).reason, None);
+        assert_eq!(
+            ctl.request_cleanup().unwrap().cleanup,
+            CleanupState::Released
+        );
+        assert!(read_all(&mut stdio.stderr).is_empty());
+        assert_line(&report, "env:0");
+        assert_line(&report, "report:1 failure in 3 checks");
+        assert_line(&report, "other:denied");
+        assert_line(&report, "network:denied");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read_to_string(&other).unwrap(), "sealed\n");
     }
 
     fn kernel_denies_everything_outside_the_sealed_closure() {
@@ -682,7 +755,11 @@ mod suite {
         if args.next().is_some_and(|a| a == "--owner-probe") {
             owner_probe(PathBuf::from(args.next().expect("workspace path")));
         }
-        let cases: [(&str, fn()); 9] = [
+        let cases: [(&str, fn()); 10] = [
+            (
+                "sealed_report_is_private_and_offline",
+                sealed_report_is_private_and_offline,
+            ),
             (
                 "kernel_denies_everything_outside_the_sealed_closure",
                 kernel_denies_everything_outside_the_sealed_closure,
