@@ -115,7 +115,7 @@ fn post_marker_receipt_pairs(
     let (replay, restores) = match replay {
         ReplayCopy::Absent => (
             "AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)",
-            0,
+            1,
         ),
         ReplayCopy::Any => ("", 1),
     };
@@ -204,6 +204,12 @@ fn settle_one_orphan(
     let Some(window) = proven_window(conn, id, Some(now))? else {
         return Ok(false);
     };
+    if matches!(
+        owner_restore::committed_receipt(conn, id, &window)?,
+        owner_restore::CommittedReceipt::Mismatched
+    ) {
+        return Ok(false);
+    }
     append_recovery_close(
         conn,
         id,
