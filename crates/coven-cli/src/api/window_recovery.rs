@@ -524,6 +524,14 @@ fn quarantine_close(
             |row| row.get(0),
         )
         .optional()?;
+    // A readable replay blob that disagrees with its committed digest is an
+    // integrity incident. Keep the bytes even if a damaged file also exists.
+    if retained
+        .as_ref()
+        .is_some_and(|body| crate::threads_gate::sha256_hex(body) != window.replay_digest)
+    {
+        return Ok(None);
+    }
     // The bound copy first, then each quarantined item, read one at a time.
     // A quarantined item proves out only while the bound record exists, so
     // without it an intact item is unprovable and holds.
