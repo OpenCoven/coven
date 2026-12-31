@@ -2552,3 +2552,75 @@ fn terminal_audit_capacity_holds_replay_until_expansion() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn interrupted_restore_stage_holds_unrelated_damage_but_not_healthy_or_veto_paths() -> Result<()> {
+    run_lifecycle_journey("restore-stage-unrelated-liveness", |fixture, capability| {
+        let (a, a_pending, a_damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let (b, b_pending, b_damaged, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let (c, _) = open(fixture, capability)?;
+        let (d, _) = open(fixture, capability)?;
+        fixture.stop_daemon()?;
+        fixture.store()?.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [&b])?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 120)?;
+        let directory = a_pending.parent().context("pending directory")?;
+        let before = fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-stage-sync"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let route = format!("/api/v1/threads/proposals/{a}/restore");
+        let restore = thread::spawn(move || daemon_http_request(
+            &home, "POST", &route, Some(&json!({"rationale":"Review the verified original"}))
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("staged publication pause was not reached: {error}: {:?}", restore.join());
+        }
+        let stages = fs::read_dir(directory)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|entry| !before.contains(&entry.file_name()))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(stages.len() == 1, "expected one interrupted stage, saw {stages:?}");
+        let stage = stages[0].path();
+        anyhow::ensure!(fs::read(&stage)? == original && !a_pending.exists() && !b_pending.exists());
+        write_evidence(fixture, "publication-stage-paused", &state(fixture)?)?;
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        fixture.start_daemon()?;
+        anyhow::ensure!(stage.exists() && !a_pending.exists());
+        write_evidence(fixture, "publication-stage-restarted", &state(fixture)?)?;
+        let veto = proposal_decision_payload(fixture, &d, "Veto an independent proposal")?;
+        let response = fixture.request("POST", &format!("/api/v1/threads/proposals/{d}/reject"), Some(&veto))?;
+        anyhow::ensure!(response.status == 200, "{response:?}");
+        assert_window_terminal(fixture, &d, "proposal_vetoed", "vetoed", Value::Null)?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &c, "proposal_approved", "applied", json!(true))?;
+        let b_terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+            [&b], |row| row.get(0),
+        )?;
+        anyhow::ensure!(b_terminals == 0 && stage.exists() && a_damaged.exists() && b_damaged.exists());
+        write_evidence(fixture, "publication-stage-blocking-b", &state(fixture)?)?;
+        fs::remove_file(&stage)?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &b, "proposal_rejected", "revalidation_failed", json!(false))?;
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &b, "proposal_rejected", "revalidation_failed", json!(false))?;
+        assert_window_terminal(fixture, &c, "proposal_approved", "applied", json!(true))?;
+        assert_window_terminal(fixture, &d, "proposal_vetoed", "vetoed", Value::Null)?;
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_AFTER);
+        Ok(())
+    })
+}
