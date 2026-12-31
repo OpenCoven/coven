@@ -143,7 +143,7 @@ The Chat owner can pin a reviewed, reachable Coven revision after the [transport
 
 ```sh
 cargo test --locked -p coven-mobile-transport -p coven-mobile-apple --all-targets
-cargo test --locked -p coven-cli --bin coven -- mobile_memory::transport:: mobile_memory::gateway::transport_tests::
+cargo test --locked -p coven-cli --lib -- mobile_memory::transport:: mobile_memory::gateway::transport_tests::
 (cd crates/coven-mobile-transport/src/vectors && python3 generate.py --check && python3 generate-v2.py --check && node generate-channel-v2.mjs --check)
 ```
 
