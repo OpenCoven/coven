@@ -1432,7 +1432,31 @@ fn dispatch_occurrence_with_clock(
 
     let ownership_published = Cell::new(false);
     let ownership_publication_error = RefCell::new(None);
-    let journal_ready = super::journal::prepare(conn, definition, &mut launch, control.cancelled);
+    let journal_ready =
+        super::journal::prepare(conn, definition, &mut launch, control.cancelled, || {
+            if let Some(fence) = control.scheduler_fence {
+                require_current_scheduler_fence(conn, occurrence_id, fence)
+                    .map_err(anyhow::Error::msg)?;
+            }
+            let current: bool = conn.query_row(
+                "SELECT EXISTS (
+                SELECT 1 FROM automation_runs r
+                JOIN automation_attempts a ON a.run_id = r.id
+                JOIN automation_occurrences o ON o.id = r.occurrence_id
+                WHERE r.id = ?1 AND a.attempt_number = ?2 AND r.status = 'running'
+                  AND a.state = 'dispatching' AND a.occurrence_fence_generation = o.attempt
+                  AND r.timeout_at > ?3
+            )",
+                rusqlite::params![
+                    run_id,
+                    i64::from(attempt.attempt_number),
+                    (control.clock)().max(now).millis_z()
+                ],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(current, "journal dispatch is no longer current");
+            Ok(())
+        });
     let mut ownership_established = || match publish_runtime_ownership(
         conn,
         occurrence_id,

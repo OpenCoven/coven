@@ -129,7 +129,7 @@ fn replacement_after_approval_is_refused_before_launch() {
         .as_str()
         .unwrap();
     std::fs::write(script, b"changed").unwrap();
-    let err = prepare(&conn, &routine, &mut launch, &|| false).unwrap_err();
+    let err = prepare(&conn, &routine, &mut launch, &|| false, || Ok(())).unwrap_err();
     assert_eq!(err.to_string(), "journal script changed");
     assert_eq!(launch.prompt, routine.prompt);
 }
@@ -148,7 +148,7 @@ fn another_routine_or_familiar_cannot_consume_a_grant() {
             .unwrap();
     launch.familiar_id = Some("ember".to_owned());
     assert_eq!(
-        prepare(&conn, &routine, &mut launch, &|| false)
+        prepare(&conn, &routine, &mut launch, &|| false, || Ok(()))
             .unwrap_err()
             .to_string(),
         "journal launch mismatch"
@@ -193,14 +193,14 @@ fn missing_approval_stops_v4_without_changing_ordinary_dispatch() {
         super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
             .unwrap();
     assert_eq!(
-        prepare(&conn, &routine, &mut launch, &|| false)
+        prepare(&conn, &routine, &mut launch, &|| false, || Ok(()))
             .unwrap_err()
             .to_string(),
         "journal approval missing"
     );
     routine.prompt = "ordinary reflection".to_string();
     launch.prompt = routine.prompt.clone();
-    prepare(&conn, &routine, &mut launch, &|| false).unwrap();
+    prepare(&conn, &routine, &mut launch, &|| false, || Ok(())).unwrap();
     assert_eq!(launch.prompt, routine.prompt);
     assert!(launch.launch_policy.is_none());
 }
@@ -221,10 +221,29 @@ fn only_owner_control_can_record_approval() {
         super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
             .unwrap();
     assert_eq!(
-        prepare(&conn, &routine, &mut launch, &|| true)
+        prepare(&conn, &routine, &mut launch, &|| true, || Ok(()))
             .unwrap_err()
             .to_string(),
         "journal cancelled"
     );
     assert!(!route(OWNER).1.accepted);
+}
+
+#[cfg(unix)]
+#[test]
+fn revoked_while_validating_inputs_never_reaches_the_child() {
+    let (_temp, conn, routine, request) = profile();
+    execute(&request, &conn, OWNER, NOW).unwrap();
+    let mut launch =
+        super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
+            .unwrap();
+    let revoke =
+        json!({"action":ACTION,"id":routine.id,"operation":{"kind":"revoke","generation":1}});
+    let err = prepare(&conn, &routine, &mut launch, &|| false, || {
+        execute(&revoke, &conn, OWNER, NOW)?;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "journal approval changed before execution");
+    assert_eq!(launch.prompt, routine.prompt);
 }
