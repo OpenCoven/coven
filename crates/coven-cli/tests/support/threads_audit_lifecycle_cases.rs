@@ -2410,3 +2410,43 @@ fn owner_restore_capacity_boundary_and_retry() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn terminal_transaction_rechecks_changed_live_evidence() -> Result<()> {
+    run_lifecycle_journey("transaction-live-recheck", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        fs::write(&target, format!("{FORMAT_BEFORE} "))?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("recovery-before-terminal-transaction"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let body = json!({"capability":capability});
+        let tick = thread::spawn(move || daemon_http_request(
+            &home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body)
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("second decision was not reached: {error}: {:?}", tick.join());
+        }
+        fs::write(&target, FORMAT_BEFORE)?;
+        release_final_commit_pause(fixture, capability)?;
+        anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+        fs::remove_file(clock.join("recovery-before-terminal-transaction"))?;
+        let terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(terminals == 0 && !pending.exists() && damaged.exists());
+        fixture.restart_daemon()?;
+        fs::write(&target, format!("{FORMAT_BEFORE} "))?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        Ok(())
+    })
+}
