@@ -1,6 +1,6 @@
 # Approving a Cave journal command
 
-The owner-local control action `coven.automations.journal.v1` supports the daily reflection in OpenCoven/coven-cave#6579. Unix is the only supported execution platform. Check daemon capabilities before offering approval. If the action is absent, the version is unknown or the request fails, keep the routine paused and explain that the installed daemon cannot perform this approval. Never substitute a shell allow rule.
+The owner-local control action `coven.automations.journal.v1` supports the daily reflection in OpenCoven/coven-cave#6579. Unix is the only supported execution platform. Require the dedicated `coven.automations.journal` capability with status `available`, policy `requiresApproval` and the exact versioned action before offering approval. If the action is absent, the version is unknown or the request fails, keep the routine paused and explain that the installed daemon cannot perform this approval. Never substitute a shell allow rule.
 
 ## Owner flow
 
