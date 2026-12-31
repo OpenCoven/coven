@@ -223,7 +223,7 @@ never re-applies or re-authorizes a change. The fixture is
 `tests/fixtures/owner-introduction-policy/mod.rs`:
 
 ```sh
-cargo test -p coven-cli --bin coven mobile_memory::owner_policy --locked
+cargo test --locked -p coven-cli --lib mobile_memory::owner_policy
 ```
 
 ### Owner CLI
@@ -311,7 +311,7 @@ The exclusive fixture is `tests/fixtures/trusted-device-introduction/mod.rs`,
 compiled into the CLI unit tests. Run it with:
 
 ```sh
-cargo test -p coven-cli --bin coven mobile_memory::introduction --locked
+cargo test --locked -p coven-cli --lib mobile_memory::introduction
 ```
 
 Remote (relay) transport, the mobile client's rendering/signing of the pending

@@ -374,3 +374,10 @@ test('mobile memory recovery doc selects coven-cli library tests', () => {
   assert.ok(contract, `missing qualification contract for ${docPath}`);
   assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
 });
+
+test('trusted-device introduction doc selects coven-cli library tests for policy and introduction', () => {
+  const docPath = 'crates/coven-cli/src/mobile_memory/TRUSTED-DEVICE-INTRODUCTION.md';
+  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
+  assert.ok(contract, `missing qualification contract for ${docPath}`);
+  assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
+});
