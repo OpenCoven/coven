@@ -106,3 +106,12 @@ fn revocation_survives_restart_and_rejects_replay() {
         .invocation
         .is_none());
 }
+
+#[cfg(unix)]
+#[test]
+fn linked_entry_cannot_expand_read_scope() {
+    let (temp, conn, routine, request) = profile();
+    let link = Path::new(routine.cwd.as_ref().unwrap()).join("2026-12-01.md");
+    std::os::unix::fs::symlink(temp.path().join("store.sqlite"), link).unwrap();
+    assert!(execute(&request, &conn, OWNER, NOW).is_err());
+}

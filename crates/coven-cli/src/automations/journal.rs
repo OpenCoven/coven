@@ -32,6 +32,7 @@ fn shell_word(word: &str) -> String {
     }
 }
 
+mod scope;
 impl Invocation {
     fn step(&self) -> String {
         let line = std::iter::once(&self.script)
@@ -209,6 +210,7 @@ pub(crate) fn execute(
             let routine: RoutineDefinition = serde_json::from_str(&row.definition_json)?;
             ensure!(routine.id == id, "routine mismatch");
             invocation.matches(&routine)?;
+            invocation.check_paths()?;
             invocation.verified_source()?;
             (revision, digest, Some(serde_json::to_string(&invocation)?))
         }
