@@ -2450,3 +2450,66 @@ fn terminal_transaction_rechecks_changed_live_evidence() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn terminal_transaction_rechecks_changed_artifact_inventory() -> Result<()> {
+    for case in ["unknown", "claim"] {
+        run_lifecycle_journey(&format!("transaction-inventory-{case}"), |fixture, capability| {
+            let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+            let target = fixture.workspace.join(FORMAT_PATH);
+            let changed = format!("{FORMAT_BEFORE} ");
+            fs::write(&target, &changed)?;
+            fixture.start_daemon()?;
+            advance_clock_to_offset(fixture, capability, 7200)?;
+            let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+            fs::write(clock.join("recovery-before-terminal-transaction"), b"")?;
+            arm_final_commit_pause(fixture, capability)?;
+            let home = fixture.coven_home.clone();
+            let body = json!({"capability":capability});
+            let tick = thread::spawn(move || daemon_http_request(
+                &home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body)
+            ));
+            if let Err(error) = wait_for_final_commit_pause(fixture) {
+                release_final_commit_pause(fixture, capability)?;
+                anyhow::bail!("second decision was not reached: {error}: {:?}", tick.join());
+            }
+            let intruder = if case == "unknown" {
+                pending.parent().unwrap().join(".unattributed-publication-stage")
+            } else {
+                pending.with_extension("json.approve.deciding")
+            };
+            fs::write(&intruder, b"untrusted")?;
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+            fs::remove_file(clock.join("recovery-before-terminal-transaction"))?;
+            let terminals: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                [&id], |row| row.get(0),
+            )?;
+            anyhow::ensure!(terminals == 0 && !pending.exists() && damaged.exists() && fs::read_to_string(&target)? == changed);
+            fixture.restart_daemon()?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                [&id], |row| row.get::<_, i64>(0),
+            )? == 0);
+            if case == "unknown" {
+                fs::remove_file(intruder)?;
+                tick_scheduler(fixture, capability)?;
+                assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+            } else {
+                let quarantined = fixture
+                    .coven_home
+                    .join("pending/quarantine")
+                    .read_dir()?
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                let prefix = format!("{}.invalid.", intruder.file_name().unwrap().to_string_lossy());
+                anyhow::ensure!(quarantined
+                    .iter()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
