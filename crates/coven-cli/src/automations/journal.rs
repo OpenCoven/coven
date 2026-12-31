@@ -152,8 +152,22 @@ fn lookup(conn: &Connection, id: &str) -> Result<Option<Grant>> {
     if !conn.table_exists(None, "automation_journal_grants")? {
         return Ok(None);
     }
-    Ok(conn.query_row("SELECT generation,principal,revision,digest,invocation FROM automation_journal_grants WHERE automation_id=?1", [id],
-        |r| Ok(Grant {generation:r.get(0)?, principal:r.get(1)?,revision:r.get(2)?,digest:r.get(3)?,invocation:r.get(4)?})).optional()?)
+    Ok(conn
+        .query_row(
+            "SELECT generation, principal, revision, digest, invocation
+         FROM automation_journal_grants WHERE automation_id = ?1",
+            [id],
+            |row| {
+                Ok(Grant {
+                    generation: row.get(0)?,
+                    principal: row.get(1)?,
+                    revision: store::revision_from_row(row, 2)?,
+                    digest: row.get(3)?,
+                    invocation: row.get(4)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 // Keep a tombstone after revocation. Replaying the earlier approval must
@@ -228,9 +242,12 @@ pub(crate) fn execute(
         principal TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
         invocation TEXT, updated_at TEXT NOT NULL)",
     )?;
-    tx.execute("INSERT OR REPLACE INTO automation_journal_grants
+    let revision = i64::try_from(revision).context("journal revision exceeds SQLite range")?;
+    tx.execute(
+        "INSERT OR REPLACE INTO automation_journal_grants
         (automation_id,generation,principal,revision,digest,invocation,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        params![id,generation,principal,revision,digest,invocation,now])?;
+        params![id, generation, principal, revision, digest, invocation, now],
+    )?;
     tx.commit()?;
     Ok(json!({"generation":generation,"recorded":invocation.is_some()}))
 }
