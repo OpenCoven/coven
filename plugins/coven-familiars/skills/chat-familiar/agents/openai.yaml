@@ -1,7 +1,7 @@
 interface:
   display_name: "Chat with a familiar"
   short_description: "Talk to your existing Coven familiars"
-  brand_color: "#8E3DFF"
+  brand_color: "#6859AC"
   default_prompt: "Use $chat-familiar to help me talk to one of my existing Coven familiars."
 
 dependencies:

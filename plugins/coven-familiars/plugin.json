@@ -21,7 +21,7 @@
         "developerName": "OpenCoven",
         "category": "Communication",
         "capabilities": ["Read", "Write"],
-        "brandColor": "#8E3DFF",
+        "brandColor": "#6859AC",
         "composerIcon": "./assets/opencoven.svg",
         "logo": "./assets/opencoven.svg",
         "websiteURL": "https://opencoven.ai",

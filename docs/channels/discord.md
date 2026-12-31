@@ -77,7 +77,7 @@ await discord.send('coven-general', {
   embed: {
     title: 'Weekly Open Coven — May 25',
     description: 'Here's what shipped this week...',
-    color: 0x8E3DFF,            // coven violet
+    color: 0x6859AC,            // Coven Lavender
     author: {
       name: 'Charm ✨',
       icon_url: 'https://opencoven.dev/avatars/charm.jpg',

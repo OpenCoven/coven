@@ -29,7 +29,7 @@ await discord.send("coven-general", {
   embed: {
     title: "Weekly Open Coven",
     description: "Here is what shipped this week.",
-    color: 0x8e3dff,
+    color: 0x6859AC,
     author: {
       name: "Charm",
       icon_url: "https://opencoven.ai/avatars/charm.png",
