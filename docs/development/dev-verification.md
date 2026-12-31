@@ -209,12 +209,16 @@ Run this opt-in check for each Claude Code version proposed for [scoped writes](
 
 ```bash
 (
-  set -eu
+  set -euo pipefail
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
   export COVEN_HOME="$scratch"
   unset COVEN_HARNESS_ADAPTER_MANIFEST COVEN_HARNESS_ADAPTER_DIRS COVEN_CLAUDE_BYPASS_PERMISSIONS
-  cargo test --locked -p coven-cli --lib installed_claude_scoped -- --ignored --nocapture
+  cargo test --locked -p coven-cli --lib installed_claude_scoped -- --ignored --nocapture | tee "$scratch/result"
+  if ! grep -Fq 'test result: ok. 2 passed; 0 failed;' "$scratch/result"; then
+    echo 'Expected two passing installed Claude tests. Check the target and filter.' >&2
+    exit 1
+  fi
 )
 ```
 
