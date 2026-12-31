@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
+  INSTALLED_CLAUDE_QUALIFICATION_CONTRACT,
+  QUALIFICATION_SELECTOR_CONTRACTS,
   extractFencedShellBlocks,
   extractLogicalShellLines,
   findStaleCovenBinTestCommands,
@@ -246,3 +251,105 @@ test('qualification selector parser extracts fenced shell commands and detects s
   assert.deepEqual(validated.errors, []);
   assert.ok(validated.snippet);
 });
+
+test('dev-verification installed Claude qualification uses the library selector and guards count', () => {
+  const docPath = INSTALLED_CLAUDE_QUALIFICATION_CONTRACT.path;
+  const doc = readRepoFile(docPath);
+  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
+  assert.ok(contract, `missing qualification contract for ${docPath}`);
+  assert.deepEqual(validateQualificationDoc(docPath, doc, contract), []);
+
+  const { snippet, errors } = validateInstalledClaudeSnippet(doc);
+  assert.deepEqual(errors, []);
+  assert.ok(snippet);
+});
+
+test(
+  'documented installed Claude snippet accepts two passes and rejects zero, one, three, or cargo failure',
+  {
+    skip:
+      process.platform === 'win32'
+        ? 'installed Claude qualification snippet is a macOS/POSIX bash subshell'
+        : false
+  },
+  (t) => {
+    const doc = readRepoFile(INSTALLED_CLAUDE_QUALIFICATION_CONTRACT.path);
+    const { snippet, errors } = validateInstalledClaudeSnippet(doc);
+    assert.deepEqual(errors, []);
+    assert.ok(snippet);
+
+    const scratch = mkdtempSync(path.join(os.tmpdir(), 'coven-qual-snippet-'));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+    const runWithFakeCargo = (summaryLine, exitCode = 0) => {
+      const binDir = mkdtempSync(path.join(scratch, 'bin-'));
+      const argsFile = path.join(binDir, 'args.txt');
+      const envFile = path.join(binDir, 'env.txt');
+      const fakeCargo = path.join(binDir, 'cargo');
+      writeFileSync(
+        fakeCargo,
+        [
+          '#!/usr/bin/env bash',
+          `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+          `printf 'COVEN_HOME=%s\\nMANIFEST=%s\\nDIRS=%s\\nBYPASS=%s\\n' "$COVEN_HOME" "\${COVEN_HARNESS_ADAPTER_MANIFEST-}" "\${COVEN_HARNESS_ADAPTER_DIRS-}" "\${COVEN_CLAUDE_BYPASS_PERMISSIONS-}" > ${JSON.stringify(envFile)}`,
+          `printf '%s\\n' ${JSON.stringify(summaryLine)}`,
+          `exit ${exitCode}`
+        ].join('\n')
+      );
+      chmodSync(fakeCargo, 0o755);
+
+      const result = spawnSync('bash', ['-c', snippet], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ''}`,
+          COVEN_HARNESS_ADAPTER_MANIFEST: 'stale-manifest',
+          COVEN_HARNESS_ADAPTER_DIRS: 'stale-dirs',
+          COVEN_CLAUDE_BYPASS_PERMISSIONS: '1'
+        },
+        timeout: 15_000
+      });
+      assert.ifError(result.error);
+      return {
+        result,
+        args: readFileSync(argsFile, 'utf8').trim().split('\n'),
+        envDump: readFileSync(envFile, 'utf8')
+      };
+    };
+
+    const ok = runWithFakeCargo('test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;');
+    assert.equal(ok.result.status, 0, ok.result.stderr);
+    assert.deepEqual(ok.args, [
+      'test',
+      '--locked',
+      '-p',
+      'coven-cli',
+      '--lib',
+      'installed_claude_scoped',
+      '--',
+      '--ignored',
+      '--nocapture'
+    ]);
+    assert.match(ok.envDump, /^COVEN_HOME=.+$/m);
+    assert.match(ok.envDump, /^MANIFEST=$/m);
+    assert.match(ok.envDump, /^DIRS=$/m);
+    assert.match(ok.envDump, /^BYPASS=$/m);
+
+    for (const badSummary of [
+      'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      'test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;'
+    ]) {
+      const rejected = runWithFakeCargo(badSummary, 0);
+      assert.equal(rejected.result.status, 1, `expected rejection for: ${badSummary}`);
+      assert.match(rejected.result.stderr, /Expected two passing installed Claude tests/);
+    }
+
+    const cargoFailure = runWithFakeCargo(
+      'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      101
+    );
+    assert.equal(cargoFailure.result.status, 101, 'pipefail must preserve cargo exit status 101');
+  }
+);
