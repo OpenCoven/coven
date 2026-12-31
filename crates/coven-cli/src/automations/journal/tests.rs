@@ -3,6 +3,7 @@ use tempfile::TempDir;
 
 // Exact Cave b0fa4d073e7651ca94e55941e09ee39f27892dee script, under LICENSE-MIT.
 const SCRIPT: &[u8] = include_bytes!("journal-context.sh.fixture");
+#[cfg(unix)]
 const OWNER: CommandAuthority = CommandAuthority::OwnerLocal;
 const NOW: &str = "2026-12-01T12:00:00Z";
 
@@ -114,4 +115,73 @@ fn linked_entry_cannot_expand_read_scope() {
     let link = Path::new(routine.cwd.as_ref().unwrap()).join("2026-12-01.md");
     std::os::unix::fs::symlink(temp.path().join("store.sqlite"), link).unwrap();
     assert!(execute(&request, &conn, OWNER, NOW).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_after_approval_is_refused_before_launch() {
+    let (_temp, conn, routine, request) = profile();
+    execute(&request, &conn, OWNER, NOW).unwrap();
+    let mut launch =
+        super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
+            .unwrap();
+    let script = request["operation"]["invocation"]["script"]
+        .as_str()
+        .unwrap();
+    std::fs::write(script, b"changed").unwrap();
+    let err = prepare(&conn, &routine, &mut launch, &|| false).unwrap_err();
+    assert_eq!(err.to_string(), "journal script changed");
+    assert_eq!(launch.prompt, routine.prompt);
+}
+
+#[cfg(unix)]
+#[test]
+fn another_routine_or_familiar_cannot_consume_a_grant() {
+    let (_temp, conn, routine, request) = profile();
+    execute(&request, &conn, OWNER, NOW).unwrap();
+    let grant = lookup(&conn, &routine.id).unwrap().unwrap();
+    let mut other = routine.clone();
+    other.id = "journal-reflection-ember".to_owned();
+    assert!(validate_grant(&conn, &other, &grant).is_err());
+    let mut launch =
+        super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
+            .unwrap();
+    launch.familiar_id = Some("ember".to_owned());
+    assert_eq!(
+        prepare(&conn, &routine, &mut launch, &|| false)
+            .unwrap_err()
+            .to_string(),
+        "journal launch mismatch"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_cave_script_uses_the_verified_snapshot_and_exact_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, conn, routine, request) = profile();
+    execute(&request, &conn, OWNER, NOW).unwrap();
+    let grant = lookup(&conn, &routine.id).unwrap().unwrap();
+    let invocation = validate_grant(&conn, &routine, &grant).unwrap();
+    let source = invocation.verified_source().unwrap();
+    let ledger = temp.path().join("test-ledger");
+    std::fs::write(
+        &ledger,
+        r#"#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = sessions ] && [ "$2" = --all ] && [ "$3" = --json ] || exit 1
+echo '{"sessions":[]}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Replace the on-disk file between verification and spawn. The shell
+    // should only see the earlier verified bytes, with spaces kept intact.
+    std::fs::write(&invocation.script, b"exit 99").unwrap();
+    let facts = run::gather(&invocation, &source, &|| false, &ledger).unwrap();
+    for section in ["DATES", "ENTRIES", "PREV", "SESSIONS", "BOARD", "FILES"] {
+        assert!(
+            facts.lines().any(|line| line == format!("== {section}")),
+            "{section}"
+        );
+    }
 }
