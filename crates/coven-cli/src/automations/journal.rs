@@ -232,3 +232,6 @@ pub(crate) fn execute(
     tx.commit()?;
     Ok(json!({"generation":generation,"recorded":invocation.is_some()}))
 }
+
+#[cfg(test)]
+mod tests;
