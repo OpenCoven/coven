@@ -2331,6 +2331,7 @@ fn readable_mismatched_replay_is_retained_for_integrity_review() -> Result<()> {
                     [&id], |row| row.get(0),
                 )?;
                 anyhow::ensure!(replay == bytes && terminals == 0 && !pending.exists());
+                write_evidence(fixture, "integrity-held", &state(fixture)?)?;
                 Ok(())
             },
         )?;
@@ -2346,6 +2347,7 @@ fn complete_loss_after_valid_restore_receipt_closes_once() -> Result<()> {
         let restored = request_restore(fixture, &id)?;
         anyhow::ensure!(restored.status == 200);
         fixture.stop_daemon()?;
+        write_evidence(fixture, "before-total-loss", &state(fixture)?)?;
         fs::remove_file(&pending)?;
         fs::remove_file(&damaged)?;
         anyhow::ensure!(fixture.store()?.execute(
@@ -2359,6 +2361,7 @@ fn complete_loss_after_valid_restore_receipt_closes_once() -> Result<()> {
             fixture.restart_daemon()?;
         }
         anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        write_evidence(fixture, "after-total-loss", &state(fixture)?)?;
         Ok(())
     })
 }
@@ -2405,6 +2408,7 @@ fn owner_restore_capacity_boundary_and_retry() -> Result<()> {
                 if case == "measure" { charge = after - before; }
                 anyhow::ensure!(charge > 0 && after - before == charge);
             }
+            write_evidence(fixture, "capacity-final", &state(fixture)?)?;
             Ok(())
         })?;
     }
@@ -2508,6 +2512,7 @@ fn terminal_transaction_rechecks_changed_artifact_inventory() -> Result<()> {
                     .iter()
                     .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
             }
+            write_evidence(fixture, "inventory-final", &state(fixture)?)?;
             Ok(())
         })?;
     }
@@ -2556,12 +2561,23 @@ fn terminal_audit_capacity_holds_replay_until_expansion() -> Result<()> {
 #[test]
 fn interrupted_restore_stage_holds_unrelated_damage_but_not_healthy_or_veto_paths() -> Result<()> {
     run_lifecycle_journey("restore-stage-unrelated-liveness", |fixture, capability| {
+        let retain_intake = |fixture: &ThreadsFixture, label: &str| -> Result<()> {
+            fs::copy(
+                fixture.artifact_dir.join("audit-lifecycle-intake.json"),
+                fixture.artifact_dir.join(format!("audit-lifecycle-intake-{label}.json")),
+            )?;
+            Ok(())
+        };
         let (a, a_pending, a_damaged, original) = restore_fixture(fixture, capability, true)?;
+        retain_intake(fixture, "a")?;
         fixture.start_daemon()?;
         let (b, b_pending, b_damaged, _) = restore_fixture(fixture, capability, true)?;
+        retain_intake(fixture, "b")?;
         fixture.start_daemon()?;
         let (c, _) = open(fixture, capability)?;
+        retain_intake(fixture, "c")?;
         let (d, _) = open(fixture, capability)?;
+        retain_intake(fixture, "d")?;
         fixture.stop_daemon()?;
         fixture.store()?.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [&b])?;
         fixture.start_daemon()?;
@@ -2630,6 +2646,7 @@ fn interrupted_restore_stage_holds_unrelated_damage_but_not_healthy_or_veto_path
         assert_window_terminal(fixture, &c, "proposal_approved", "applied", json!(true))?;
         assert_window_terminal(fixture, &d, "proposal_vetoed", "vetoed", Value::Null)?;
         anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_AFTER);
+        write_evidence(fixture, "publication-stage-final", &state(fixture)?)?;
         Ok(())
     })
 }
