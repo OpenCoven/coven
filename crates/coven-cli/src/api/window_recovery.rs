@@ -88,16 +88,17 @@ fn audit_only_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTr
 enum ReplayCopy {
     /// The window has no retained replay copy.
     Absent,
-    /// The window may or may not have one.
+    /// The window may or may not have one. Its history may also hold one owner
+    /// restore receipt, which commits before the file is published, so an
+    /// interrupted restore leaves it behind (#2169). The caller must check that
+    /// receipt with `owner_restore::committed_receipt`.
     Any,
-    /// Owner retry after committing validation but before file publication.
-    /// The caller checks the entire excluded receipt in the same transaction.
-    RestoreRetry(i64),
 }
 
 /// Proposals whose committed history is exactly one post-marker scheduled
 /// submission and one matching opening, and nothing else: no terminal of any
 /// kind (an untyped legacy one included), no apply intent and no reservation.
+/// `ReplayCopy::Any` also allows a single owner restore receipt.
 /// A missing intent proves that no write started only after the durability
 /// marker (#1899 work item 2).
 ///
@@ -111,15 +112,12 @@ fn post_marker_receipt_pairs(
     only: Option<&str>,
     due_by: Option<&str>,
 ) -> Result<BTreeSet<String>> {
-    let retry = match replay {
-        ReplayCopy::RestoreRetry(row) => Some(row),
-        _ => None,
-    };
-    let replay = match replay {
-        ReplayCopy::Absent => {
-            "AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)"
-        }
-        ReplayCopy::Any | ReplayCopy::RestoreRetry(_) => "",
+    let (replay, restores) = match replay {
+        ReplayCopy::Absent => (
+            "AND NOT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=o.proposal_id)",
+            0,
+        ),
+        ReplayCopy::Any => ("", 1),
     };
     let mut statement = conn.prepare(&format!(
         "SELECT o.proposal_id
@@ -138,7 +136,11 @@ fn post_marker_receipt_pairs(
            AND o.approver IS NULL AND s.approver IS NULL
            AND o.thread_id IS NULL AND s.thread_id IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM ward_audit x WHERE x.proposal_id=o.proposal_id
-                           AND x.id NOT IN (o.id,s.id) AND x.id IS NOT ?3)
+                           AND x.id NOT IN (o.id,s.id)
+                           AND NOT (x.event_type IS 'validation_verdict'
+                                    AND x.decision IS 'proposal-restore'))
+           AND (SELECT COUNT(*) FROM ward_audit x WHERE x.proposal_id=o.proposal_id
+                AND x.event_type='validation_verdict' AND x.decision='proposal-restore')<=?3
            {replay}
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations
                            WHERE instr(token,o.proposal_id)>0)
@@ -147,7 +149,7 @@ fn post_marker_receipt_pairs(
                 THEN coalesce(julianday(json_extract(o.detail,'$.deadline'))<=julianday(?2),1)
                 ELSE 1 END)",
     ))?;
-    let ids = statement.query_map(rusqlite::params![only, due_by, retry], |row| row.get(0))?;
+    let ids = statement.query_map(rusqlite::params![only, due_by, restores], |row| row.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -327,15 +329,20 @@ fn proven_window(
 /// artifacts are quarantined pending items or untrusted names. Any claim name,
 /// live or quarantined, holds it: an unreadable or applying claim cannot show
 /// that no write started. The close never moves or deletes a quarantined or
-/// untrusted file; they stay for investigation. Caller owns the write/audit
-/// lock.
+/// untrusted file; they stay for investigation. One matching owner restore
+/// receipt does not change the outcome; any other holds the window (#2169).
+/// Caller owns the write/audit lock.
+///
+/// The bound replay copy and each quarantined pending item are tried as
+/// evidence. Untrusted names never are, so a window that kept only those
+/// settles on the bound copy alone (#2169).
 ///
 /// | Bound evidence | Quarantined pending item | Only untrusted names |
 /// |---|---|---|
 /// | none re-derives to the receipt's digest | `revalidation_failed` | `revalidation_failed` |
-/// | re-derives, replay still matches | held, for the owner restore path (#1900) | held |
-/// | re-derives, replay diverged | `evidence_diverged` | held (never replayed) |
-/// | re-derives, replay undetermined | held, retried | held |
+/// | re-derives, replay still matches | held, for the owner restore path (#1900) | held, for the owner restore path (#1900) |
+/// | re-derives, replay diverged | `evidence_diverged` | `evidence_diverged` |
+/// | re-derives, replay undetermined | held, retried | held, retried |
 /// | re-derives, authority no longer proves out | held | held |
 ///
 /// It never fails the scheduler pass. A window that cannot be decided, for
@@ -398,8 +405,6 @@ fn quarantined_candidates(
 
 /// What remains of a proposal on disk when only damaged state is left.
 struct DamagedArtifacts {
-    /// At least one quarantined pending item exists.
-    quarantined: bool,
     /// Each quarantined pending item small enough to be the staged envelope.
     /// Untrusted names are never read.
     copies: Vec<PathBuf>,
@@ -455,10 +460,7 @@ fn damaged_artifacts_locked(home: &Path, proposal: Uuid) -> Result<Option<Damage
             }
         }
     }
-    Ok(Some(DamagedArtifacts {
-        quarantined: artifacts.quarantine > 0,
-        copies,
-    }))
+    Ok(Some(DamagedArtifacts { copies }))
 }
 
 // Decide outside the write transaction, which a held window never opens.
@@ -500,6 +502,15 @@ fn quarantine_close(
     let Some(window) = proven_window(conn, id, Some(now))? else {
         return Ok(None);
     };
+    // A restore interrupted before publication, or damaged again after it, left
+    // its receipt. That receipt records a review, not a write, so the window
+    // keeps the same exits. One that does not match this window holds it.
+    if matches!(
+        owner_restore::committed_receipt(conn, id, &window)?,
+        owner_restore::CommittedReceipt::Mismatched
+    ) {
+        return Ok(None);
+    }
     let Some(damaged) = damaged_artifacts(home, id)? else {
         return Ok(None);
     };
@@ -541,9 +552,6 @@ fn quarantine_close(
     }
     Ok(match evidence {
         None => Some(coven_threads_core::WindowCloseReason::RevalidationFailed),
-        // Evidence exists for a window that kept only untrusted names: those
-        // are never replayed, so nothing here may decide it.
-        Some(_) if !damaged.quarantined => None,
         Some(document) => match deadline_replay_matches(home, conn, &document, now)? {
             Some(false) => Some(coven_threads_core::WindowCloseReason::EvidenceDiverged),
             Some(true) | None => None,

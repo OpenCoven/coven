@@ -1506,11 +1506,10 @@ enum QuarantinedEvidence {
     IntactWithoutRecord,
     /// Only an untrusted name remains and the bound replay copy is gone.
     Untrusted,
-    /// Only an untrusted name remains, but the bound replay copy is intact and
-    /// the target changed. Untrusted names are never replayed, and this copy
-    /// is not restored for review while a name for the proposal remains, so
-    /// even a diverged replay holds.
-    UntrustedWithCopy,
+    /// Only an untrusted name remains, the bound replay copy is intact and the
+    /// target changed: the copy diverges and restore refuses it, so the window
+    /// closes, as `Diverged` (#2169).
+    UntrustedDiverged,
 }
 
 fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<()> {
@@ -1525,10 +1524,9 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
         let mut quarantined_claim = None;
         match evidence {
             E::Replays => {}
-            E::Diverged => fs::write(&target, &changed)?,
+            E::Diverged | E::UntrustedDiverged => fs::write(&target, &changed)?,
             #[cfg(unix)]
             E::TransientRead => fs::write(&target, &changed)?,
-            E::UntrustedWithCopy => fs::write(&target, &changed)?,
             E::NotProducible
             | E::ApplyIntent
             | E::ApplyingSidecar
@@ -1542,7 +1540,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
                 anyhow::ensure!(deleted == 1);
             }
         }
-        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedWithCopy);
+        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedDiverged);
         if untrusted {
             // An unknown suffix is never authoritative (census: untrusted).
             fs::rename(&pending, pending.with_extension("json.partial"))?;
@@ -1642,7 +1640,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             anyhow::ensure!(window["terminalRows"] == json!([]), "closed on a transient read failure");
         }
         let expected = match evidence {
-            E::Diverged => Some("evidence_diverged"),
+            E::Diverged | E::UntrustedDiverged => Some("evidence_diverged"),
             #[cfg(unix)]
             E::TransientRead => Some("evidence_diverged"),
             E::NotProducible | E::Untrusted => Some("revalidation_failed"),
@@ -1650,10 +1648,9 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             | E::ApplyIntent
             | E::ApplyingSidecar
             | E::MalformedClaim
-            | E::IntactWithoutRecord
-            | E::UntrustedWithCopy => None,
+            | E::IntactWithoutRecord => None,
         };
-        let bytes = if matches!(expected, Some("evidence_diverged")) || evidence == E::UntrustedWithCopy {
+        let bytes = if matches!(expected, Some("evidence_diverged")) {
             changed.clone()
         } else {
             FORMAT_BEFORE.to_owned()
@@ -1743,8 +1740,8 @@ fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> 
 }
 
 #[test]
-fn untrusted_window_with_a_replay_copy_is_held() -> Result<()> {
-    quarantined_window_case("untrusted-with-copy-held", QuarantinedEvidence::UntrustedWithCopy)
+fn untrusted_window_with_diverged_replay_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("untrusted-diverged", QuarantinedEvidence::UntrustedDiverged)
 }
 
 #[test]
@@ -2067,6 +2064,28 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
                             == usize::from(phase == "after")
                     );
                     anyhow::ensure!(!pending.exists());
+                    if phase == "after" {
+                        // The retry must repeat the committed rationale, so
+                        // the conflict says what it was (#2169).
+                        let audit = all_audit_columns(fixture)?;
+                        let conflict = fixture.request(
+                            "POST",
+                            &format!("/api/v1/threads/proposals/{id}/restore"),
+                            Some(&json!({"rationale":"Another reason"})),
+                        )?;
+                        anyhow::ensure!(
+                            conflict.status == 409
+                                && conflict.body["why"] == "restore-conflict"
+                                && conflict.body["writeApplied"] == json!(false)
+                                && conflict.body["auditId"] == held["restoreRows"][0]
+                                && conflict.body["committedRationale"]
+                                    == "Review the verified original",
+                            "{conflict:?}"
+                        );
+                        anyhow::ensure!(
+                            !pending.exists() && all_audit_columns(fixture)? == audit
+                        );
+                    }
                     let resumed = request_restore(fixture, &id)?;
                     anyhow::ensure!(resumed.status == 200, "{resumed:?}");
                 }
@@ -2105,6 +2124,86 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+// #2169: the daemon stops after the restore receipt commits and before the file
+// is published, then the target changes. No retry can succeed, so the scheduler
+// must end the window itself. Unit tests cover the same sequence for a window
+// that kept a quarantined file.
+#[test]
+fn interrupted_restore_of_an_untrusted_window_closes_once_after_its_target_diverges() -> Result<()> {
+    run_lifecycle_journey("restore-untrusted-interrupt-diverged", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || {
+            daemon_http_request(
+                &home,
+                "POST",
+                &path,
+                Some(&json!({"rationale":"Review the verified original"})),
+            )
+        });
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("{error}: restore returned {:?}", restore.join());
+        }
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let clock = fixture
+            .coven_home
+            .join("test-fixtures/threads-deterministic-clock");
+        fs::remove_file(clock.join("pause-final-commit"))?;
+        fs::remove_file(clock.join("pause-final-commit.reached"))?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &changed)?;
+        fixture.start_daemon()?;
+
+        advance_clock_to_offset(fixture, capability, 3599)?;
+        tick_scheduler(fixture, capability)?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(
+            retry.status == 409 && retry.body["why"] == "restore-evidence-diverged",
+            "{retry:?}"
+        );
+        let held = census(fixture, &id, "interrupted", "untrusted_artifacts")?;
+        anyhow::ensure!(
+            held["restoreRows"].as_array().map(Vec::len) == Some(1)
+                && held["terminalRows"] == json!([])
+                && held["applyIntentRows"] == json!([]),
+            "{held}"
+        );
+
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for label in ["deadline", "after-restart"] {
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(
+                fixture,
+                &id,
+                "proposal_rejected",
+                "evidence_diverged",
+                json!(false),
+            )?;
+            let closed = census(fixture, &id, label, "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                closed["restoreRows"] == held["restoreRows"]
+                    && closed["terminalRows"].as_array().map(Vec::len) == Some(1)
+                    && closed["applyIntentRows"] == json!([]),
+                "{closed}"
+            );
+            anyhow::ensure!(
+                !pending.exists()
+                    && fs::read(&damaged)? == b"never trust this body"
+                    && fs::read_to_string(&target)? == changed
+            );
+            fixture.restart_daemon()?;
+        }
+        Ok(())
+    })
 }
 
 #[test]
