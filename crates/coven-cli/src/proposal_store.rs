@@ -453,6 +453,13 @@ impl ProposalStoreLock {
         let mut stage = tempfile::NamedTempFile::new_in(&dir)?;
         stage.write_all(body)?;
         stage.as_file().sync_all()?;
+        #[cfg(feature = "threads-test-clock")]
+        if home
+            .join("test-fixtures/threads-deterministic-clock/restore-after-stage-sync")
+            .exists()
+        {
+            crate::threads_clock::pause_final_commit_if_requested(home)?;
+        }
         stage.persist_noclobber(path)?;
         crate::durable_fs::sync_parent(path)
     }

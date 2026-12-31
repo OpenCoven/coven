@@ -2612,11 +2612,20 @@ fn interrupted_restore_stage_holds_unrelated_damage_but_not_healthy_or_veto_path
         )?;
         anyhow::ensure!(b_terminals == 0 && stage.exists() && a_damaged.exists() && b_damaged.exists());
         write_evidence(fixture, "publication-stage-blocking-b", &state(fixture)?)?;
+        let a_replay: Vec<u8> = fixture.store()?.query_row(
+            "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+            [&a], |row| row.get(0),
+        )?;
+        anyhow::ensure!(a_replay == original, "A lost its bound replay before synthetic cleanup");
+        // Synthetic operator cleanup isolates the effect of the unattributed stage;
+        // production recovery must not delete unknown artifacts automatically.
         fs::remove_file(&stage)?;
         tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &a, "proposal_rejected", "evidence_diverged", json!(false))?;
         assert_window_terminal(fixture, &b, "proposal_rejected", "revalidation_failed", json!(false))?;
         fixture.restart_daemon()?;
         tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &a, "proposal_rejected", "evidence_diverged", json!(false))?;
         assert_window_terminal(fixture, &b, "proposal_rejected", "revalidation_failed", json!(false))?;
         assert_window_terminal(fixture, &c, "proposal_approved", "applied", json!(true))?;
         assert_window_terminal(fixture, &d, "proposal_vetoed", "vetoed", Value::Null)?;

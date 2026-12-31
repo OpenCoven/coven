@@ -135,7 +135,12 @@ pub(in crate::api) fn restore(
         ),
         Decision::Publish(item) => {
             #[cfg(feature = "threads-test-clock")]
-            pause_threads_final_commit_fixture(home)?;
+            if !home
+                .join("test-fixtures/threads-deterministic-clock/restore-after-stage-sync")
+                .exists()
+            {
+                pause_threads_final_commit_fixture(home)?;
+            }
             // Keep the proposal-store lock from census through no-clobber publication.
             if let Err(error) = item.lock.publish(home, &item.path, &item.bytes) {
                 log::warn!("restore validated but publication not confirmed for {id}: {error}");
