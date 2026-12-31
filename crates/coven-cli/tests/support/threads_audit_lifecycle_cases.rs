@@ -2513,3 +2513,42 @@ fn terminal_transaction_rechecks_changed_artifact_inventory() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn terminal_audit_capacity_holds_replay_until_expansion() -> Result<()> {
+    run_lifecycle_journey("terminal-capacity-hold-retry", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &changed)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        fixture.store()?.execute(
+            "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes WHERE singleton=1",
+            [],
+        )?;
+        for label in ["full", "restart-full"] {
+            tick_scheduler(fixture, capability)?;
+            let (terminals, copies): (i64, i64) = fixture.store()?.query_row(
+                "SELECT (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')),
+                        (SELECT COUNT(*) FROM coven_window_replay WHERE proposal_id=?1)",
+                [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(terminals == 0 && copies == 1 && !pending.exists() && damaged.exists() && fs::read_to_string(&target)? == changed, "{label}: {terminals} terminals, {copies} replay copies");
+            fixture.restart_daemon()?;
+        }
+        fixture.stop_daemon()?;
+        fixture.store()?.execute(
+            "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+1000000 WHERE singleton=1",
+            [],
+        )?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        anyhow::ensure!(fs::read_to_string(&target)? == changed && damaged.exists());
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        Ok(())
+    })
+}
