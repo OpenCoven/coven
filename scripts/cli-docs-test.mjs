@@ -353,3 +353,10 @@ test(
     assert.equal(cargoFailure.result.status, 101, 'pipefail must preserve cargo exit status 101');
   }
 );
+
+test('native-workspace frame measurement selects library tests while keeping the binary build', () => {
+  const docPath = 'docs/development/native-workspace.md';
+  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
+  assert.ok(contract, `missing qualification contract for ${docPath}`);
+  assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
+});
