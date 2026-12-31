@@ -354,30 +354,16 @@ test(
   }
 );
 
-test('native-workspace frame measurement selects library tests while keeping the binary build', () => {
-  const docPath = 'docs/development/native-workspace.md';
-  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
-  assert.ok(contract, `missing qualification contract for ${docPath}`);
-  assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
-});
+test('CLI qualification commands select library tests and keep opt-in checks explicit', () => {
+  assert.equal(QUALIFICATION_SELECTOR_CONTRACTS.length, 6);
+  const totalSelectors = QUALIFICATION_SELECTOR_CONTRACTS.reduce(
+    (sum, entry) => sum + entry.requiredCommands.length,
+    0
+  );
+  assert.equal(totalSelectors, 7);
 
-test('coven-mobile-apple README compatibility check selects coven-cli library tests', () => {
-  const docPath = 'crates/coven-mobile-apple/README.md';
-  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
-  assert.ok(contract, `missing qualification contract for ${docPath}`);
-  assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
-});
-
-test('mobile memory recovery doc selects coven-cli library tests', () => {
-  const docPath = 'crates/coven-cli/src/mobile_memory/RECOVERY.md';
-  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
-  assert.ok(contract, `missing qualification contract for ${docPath}`);
-  assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
-});
-
-test('trusted-device introduction doc selects coven-cli library tests for policy and introduction', () => {
-  const docPath = 'crates/coven-cli/src/mobile_memory/TRUSTED-DEVICE-INTRODUCTION.md';
-  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
-  assert.ok(contract, `missing qualification contract for ${docPath}`);
-  assert.deepEqual(validateQualificationDoc(docPath, readRepoFile(docPath), contract), []);
+  for (const contract of QUALIFICATION_SELECTOR_CONTRACTS) {
+    const errors = validateQualificationDoc(contract.path, readRepoFile(contract.path), contract);
+    assert.deepEqual(errors, [], `${contract.path} failed selector validation`);
+  }
 });
