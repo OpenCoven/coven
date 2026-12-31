@@ -185,3 +185,46 @@ echo '{"sessions":[]}'
         );
     }
 }
+
+#[test]
+fn missing_approval_stops_v4_without_changing_ordinary_dispatch() {
+    let (_temp, conn, mut routine, _) = profile();
+    let mut launch =
+        super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
+            .unwrap();
+    assert_eq!(
+        prepare(&conn, &routine, &mut launch, &|| false)
+            .unwrap_err()
+            .to_string(),
+        "journal approval missing"
+    );
+    routine.prompt = "ordinary reflection".to_string();
+    launch.prompt = routine.prompt.clone();
+    prepare(&conn, &routine, &mut launch, &|| false).unwrap();
+    assert_eq!(launch.prompt, routine.prompt);
+    assert!(launch.launch_policy.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_owner_control_can_record_approval() {
+    use crate::{api::NoopSessionRuntime, control_plane::route_action_with_authority};
+    let (_temp, conn, routine, request) = profile();
+    let route =
+        |auth| route_action_with_authority(request.clone(), &conn, &NoopSessionRuntime, auth);
+    assert!(!route(CommandAuthority::Unauthenticated).1.accepted);
+    assert!(lookup(&conn, &routine.id).unwrap().is_none());
+    let (status, response) = route(OWNER);
+    assert_eq!(status, 200);
+    assert!(response.accepted && response.event.is_none());
+    let mut launch =
+        super::super::runner::build_session_launch(&routine, routine.cwd.as_ref().unwrap())
+            .unwrap();
+    assert_eq!(
+        prepare(&conn, &routine, &mut launch, &|| true)
+            .unwrap_err()
+            .to_string(),
+        "journal cancelled"
+    );
+    assert!(!route(OWNER).1.accepted);
+}

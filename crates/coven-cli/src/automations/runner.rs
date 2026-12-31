@@ -1432,13 +1432,13 @@ fn dispatch_occurrence_with_clock(
 
     let ownership_published = Cell::new(false);
     let ownership_publication_error = RefCell::new(None);
-    let owned_session_id = launch.id.clone();
+    let journal_ready = super::journal::prepare(conn, definition, &mut launch, control.cancelled);
     let mut ownership_established = || match publish_runtime_ownership(
         conn,
         occurrence_id,
         &attempt.run_id,
         attempt.attempt_number,
-        &owned_session_id,
+        &launch.id,
         now,
         control.scheduler_fence,
     ) {
@@ -1453,7 +1453,7 @@ fn dispatch_occurrence_with_clock(
             ))
         }
     };
-    let launch_result = super::journal::prepare(conn, definition, &mut launch, control.cancelled)
+    let launch_result = journal_ready
         .map_err(|_| {
             anyhow::anyhow!(
                 "journal context unavailable; check the saved command and owner approval"
