@@ -23,6 +23,7 @@ use crate::{
     privacy::{self, PrivacyConfig},
 };
 
+pub(crate) mod diagnostics;
 pub(crate) mod direct_owner;
 mod durability;
 mod events;
@@ -623,13 +624,20 @@ pub(crate) fn existing_store_file_present(path: &Path) -> Result<bool> {
 #[cfg(unix)]
 fn harden_existing_store_file(path: &Path, metadata: std::fs::Metadata) -> Result<()> {
     if metadata.file_type().is_symlink() {
-        bail!(
-            "refusing to use symlinked Coven store file {}",
-            path.display()
+        return Err(anyhow::Error::new(diagnostics::StoreFileTypeError::Symlink)).with_context(
+            || {
+                format!(
+                    "refusing to use symlinked Coven store file {}",
+                    path.display()
+                )
+            },
         );
     }
     if !metadata.is_file() {
-        bail!("Coven store path {} is not a regular file", path.display());
+        return Err(anyhow::Error::new(
+            diagnostics::StoreFileTypeError::NotRegularFile,
+        ))
+        .with_context(|| format!("Coven store path {} is not a regular file", path.display()));
     }
     if metadata.mode() & 0o077 != 0 {
         let mut permissions = metadata.permissions();
@@ -647,13 +655,20 @@ fn harden_existing_store_file(path: &Path, metadata: std::fs::Metadata) -> Resul
 #[cfg(not(unix))]
 fn harden_existing_store_file(path: &Path, metadata: std::fs::Metadata) -> Result<()> {
     if metadata.file_type().is_symlink() {
-        bail!(
-            "refusing to use symlinked Coven store file {}",
-            path.display()
+        return Err(anyhow::Error::new(diagnostics::StoreFileTypeError::Symlink)).with_context(
+            || {
+                format!(
+                    "refusing to use symlinked Coven store file {}",
+                    path.display()
+                )
+            },
         );
     }
     if !metadata.is_file() {
-        bail!("Coven store path {} is not a regular file", path.display());
+        return Err(anyhow::Error::new(
+            diagnostics::StoreFileTypeError::NotRegularFile,
+        ))
+        .with_context(|| format!("Coven store path {} is not a regular file", path.display()));
     }
     Ok(())
 }
