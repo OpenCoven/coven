@@ -420,6 +420,8 @@ const ROWS: &[Row] = &[
         quarantined: UNPROVABLE,
         untrusted: UNPROVABLE,
     },
+    // A readable blob with a false committed digest is an integrity hold.
+    // It must not be consumed to prove absence, even alongside damaged files.
     Row {
         name: "replay copy does not match the receipt",
         arrange: |window, conn| {
@@ -428,8 +430,8 @@ const ROWS: &[Row] = &[
                 "UPDATE coven_window_replay SET envelope=x'1234' WHERE proposal_id=?1",
             )
         },
-        quarantined: UNPROVABLE,
-        untrusted: UNPROVABLE,
+        quarantined: HELD,
+        untrusted: HELD,
     },
     // The exact staged bytes hold a quarantined window, because they are read
     // and their record is gone. Under an untrusted name they are never read.
