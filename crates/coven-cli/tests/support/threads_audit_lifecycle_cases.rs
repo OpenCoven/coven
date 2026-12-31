@@ -2362,3 +2362,51 @@ fn complete_loss_after_valid_restore_receipt_closes_once() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn owner_restore_capacity_boundary_and_retry() -> Result<()> {
+    let mut charge = 0_i64;
+    for case in ["measure", "exact", "short"] {
+        run_lifecycle_journey(&format!("restore-capacity-{case}"), |fixture, _| {
+            let (id, pending, _, original) = restore_fixture(fixture, "", true)?;
+            let used = |fixture: &ThreadsFixture| -> Result<i64> {
+                Ok(fixture.store()?.query_row(
+                    "SELECT used_bytes FROM coven_ward_audit_capacity WHERE singleton=1",
+                    [], |row| row.get(0),
+                )?)
+            };
+            let before = used(fixture)?;
+            if case != "measure" {
+                fixture.store()?.execute(
+                    "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+?1 WHERE singleton=1",
+                    [charge - i64::from(case == "short")],
+                )?;
+            }
+            fixture.start_daemon()?;
+            let invalid = fixture.request(
+                "POST", &format!("/api/v1/threads/proposals/{id}/restore"),
+                Some(&json!({"rationale":" "})),
+            )?;
+            anyhow::ensure!(invalid.status == 400);
+            let response = request_restore(fixture, &id)?;
+            let after = used(fixture)?;
+            if case == "short" {
+                anyhow::ensure!(response.status == 507 && response.body["error"]["details"]["requiredBytes"] == charge && before == after && !pending.exists(), "{response:?}");
+                let again = request_restore(fixture, &id)?;
+                anyhow::ensure!(again.status == 507);
+                fixture.restart_daemon()?;
+                anyhow::ensure!(request_restore(fixture, &id)?.status == 507);
+                fixture.stop_daemon()?;
+                fixture.store()?.execute("UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+?1 WHERE singleton=1", [charge])?;
+                fixture.start_daemon()?;
+                anyhow::ensure!(request_restore(fixture, &id)?.status == 200 && fs::read(&pending)? == original);
+            } else {
+                anyhow::ensure!(response.status == 200 && fs::read(&pending)? == original, "{response:?}");
+                if case == "measure" { charge = after - before; }
+                anyhow::ensure!(charge > 0 && after - before == charge);
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
