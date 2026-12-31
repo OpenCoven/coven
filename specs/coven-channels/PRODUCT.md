@@ -72,7 +72,7 @@ interface ChannelMessage {
   embed?: {
     title?: string;
     description?: string;
-    color?: number;        // hex int, e.g. 0x6859AC for Coven Lavender
+    color?: number;        // hex int, e.g. 0x9386D0 for Coven Lavender
     author?: {
       name: string;        // e.g. "Charm ✨"
       icon_url?: string;

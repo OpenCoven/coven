@@ -9,7 +9,7 @@ test("toDiscordPayload translates text and embeds", () => {
     embed: {
       title: "Coven release",
       description: "New build is available.",
-      color: 0x6859AC,
+      color: 0x9386D0,
       author: {
         name: "Charm",
         icon_url: "https://opencoven.ai/avatars/charm.png",
@@ -26,7 +26,7 @@ test("toDiscordPayload translates text and embeds", () => {
       {
         title: "Coven release",
         description: "New build is available.",
-        color: 0x6859AC,
+        color: 0x9386D0,
         author: {
           name: "Charm",
           icon_url: "https://opencoven.ai/avatars/charm.png",

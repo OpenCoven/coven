@@ -250,7 +250,7 @@ await discord.send('CHANNEL_ID_HERE', {
   embed: {
     title: 'Weekly Open Coven — May 25',
     description: 'Here's what shipped this week in the Coven...',
-    color: 0x6859AC,  // Coven Lavender
+    color: 0x9386D0,  // Coven Lavender
     author: {
       name: 'Charm ✨',
       icon_url: 'https://opencoven.dev/avatars/charm.jpg',
@@ -333,7 +333,7 @@ await connector.send(channelId, {
   embed: {
     title: 'Coven Channels smoke test',
     description: 'If you see this, the connector works.',
-    color: 0x6859AC,
+    color: 0x9386D0,
     author: { name: 'Charm ✨' },
     timestamp: new Date().toISOString(),
   },
