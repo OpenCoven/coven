@@ -136,6 +136,7 @@ pub fn capabilities() -> CapabilityCatalog {
                     "coven.automations.definition.list.v1",
                     "coven.automations.definition.get.v1",
                     "coven.automations.command.v1",
+                    crate::automations::journal::ACTION,
                     "coven.automations.psyche.pin.v1",
                     "coven.automations.psyche.dispatch.v1",
                     "coven.automations.psyche.inspectMissionAttempt.v1",
@@ -918,6 +919,30 @@ pub(crate) fn route_action_at(
                     automation_error(
                         crate::automations::contract::error::ErrorCode::Internal,
                         error,
+                    ),
+                ),
+            }
+        }
+        crate::automations::journal::ACTION => {
+            match crate::automations::journal::execute(&payload, conn, authority, recorded_at) {
+                Ok(result) => (
+                    200,
+                    ControlActionResponse {
+                        ok: true,
+                        accepted: true,
+                        action: action.to_owned(),
+                        status: ActionStatus::Completed,
+                        reason: None,
+                        error: None,
+                        result: Some(result),
+                        event: None,
+                    },
+                ),
+                Err(_) => (
+                    400,
+                    rejected_action(
+                        action,
+                        "journal request refused, check owner, revision, generation and script",
                     ),
                 ),
             }

@@ -106,3 +106,129 @@ impl Invocation {
         Ok(String::from_utf8(bytes)?)
     }
 }
+
+use super::{
+    owner_grants::{self, CommandAuthority},
+    store,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+pub(crate) const ACTION: &str = "coven.automations.journal.v1";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Request {
+    action: String,
+    id: String,
+    operation: Operation,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum Operation {
+    Inspect,
+    Approve {
+        generation: i64,
+        revision: u64,
+        digest: String,
+        invocation: Invocation,
+    },
+    Revoke {
+        generation: i64,
+    },
+}
+
+struct Grant {
+    generation: i64,
+    principal: String,
+    revision: u64,
+    digest: String,
+    invocation: Option<String>,
+}
+
+fn lookup(conn: &Connection, id: &str) -> Result<Option<Grant>> {
+    if !conn.table_exists(None, "automation_journal_grants")? {
+        return Ok(None);
+    }
+    Ok(conn.query_row("SELECT generation,principal,revision,digest,invocation FROM automation_journal_grants WHERE automation_id=?1", [id],
+        |r| Ok(Grant {generation:r.get(0)?, principal:r.get(1)?,revision:r.get(2)?,digest:r.get(3)?,invocation:r.get(4)?})).optional()?)
+}
+
+// Keep a tombstone after revocation. Replaying the earlier approval must
+// never restore permission, even if the saved routine hasn't changed.
+pub(crate) fn execute(
+    payload: &Value,
+    conn: &Connection,
+    authority: CommandAuthority,
+    now: &str,
+) -> Result<Value> {
+    ensure!(
+        authority == CommandAuthority::OwnerLocal,
+        "owner-local channel required"
+    );
+    let Request {
+        action,
+        id,
+        operation,
+    } = serde_json::from_value(payload.clone())?;
+    ensure!(
+        action == ACTION && id.starts_with("journal-reflection-"),
+        "unsupported request"
+    );
+    let tx = conn.unchecked_transaction()?;
+    let old = lookup(&tx, &id)?;
+    let current = old.as_ref().map_or(0, |g| g.generation);
+    let (revision, digest, invocation) = match operation {
+        Operation::Inspect => {
+            let row = store::get_definition(&tx, &id)?.context("missing routine")?;
+            return Ok(
+                json!({"generation":current,"revision":row.revision,"digest":row.definition_digest,
+                "grantRevision":old.as_ref().map(|g|g.revision),
+                "recorded":old.is_some_and(|g|g.invocation.is_some())}),
+            );
+        }
+        Operation::Approve {
+            generation,
+            revision,
+            digest,
+            invocation,
+        } => {
+            ensure!(
+                cfg!(unix) && current == generation,
+                "unsupported platform or stale grant"
+            );
+            let row = store::get_definition(&tx, &id)?.context("missing routine")?;
+            ensure!(
+                row.revision == revision
+                    && row.definition_digest.as_ref() == Some(&digest)
+                    && super::contract::migration::definition_digest(&row.definition_json)?
+                        == digest,
+                "stale routine"
+            );
+            let routine: RoutineDefinition = serde_json::from_str(&row.definition_json)?;
+            ensure!(routine.id == id, "routine mismatch");
+            invocation.matches(&routine)?;
+            invocation.verified_source()?;
+            (revision, digest, Some(serde_json::to_string(&invocation)?))
+        }
+        Operation::Revoke { generation } => {
+            let grant = old.context("no grant")?;
+            ensure!(current == generation, "stale grant");
+            (grant.revision, grant.digest, None)
+        }
+    };
+    let principal = owner_grants::owner_principal_id(&tx, now)?;
+    let generation = current.checked_add(1).context("generation overflow")?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS automation_journal_grants (
+        automation_id TEXT PRIMARY KEY NOT NULL, generation INTEGER NOT NULL,
+        principal TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
+        invocation TEXT, updated_at TEXT NOT NULL)",
+    )?;
+    tx.execute("INSERT OR REPLACE INTO automation_journal_grants
+        (automation_id,generation,principal,revision,digest,invocation,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![id,generation,principal,revision,digest,invocation,now])?;
+    tx.commit()?;
+    Ok(json!({"generation":generation,"recorded":invocation.is_some()}))
+}
