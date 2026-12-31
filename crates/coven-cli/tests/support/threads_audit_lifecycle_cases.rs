@@ -2299,3 +2299,41 @@ fn comparison_capacity() -> Result<()> {
         write_evidence(fixture,"capacity",&json!({"status":r.status,"body":r.body,"state":state(fixture)?}))
     })
 }
+
+#[test]
+fn readable_mismatched_replay_is_retained_for_integrity_review() -> Result<()> {
+    for retained_damage in [false, true] {
+        run_lifecycle_journey(
+            if retained_damage { "mismatch-retained-damage" } else { "mismatch-no-artifact" },
+            |fixture, capability| {
+                let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+                if !retained_damage {
+                    fs::remove_file(&damaged)?;
+                }
+                let bytes = b"readable but no longer bound".to_vec();
+                fixture.store()?.execute(
+                    "UPDATE coven_window_replay SET envelope=?1 WHERE proposal_id=?2",
+                    rusqlite::params![bytes, id],
+                )?;
+                fixture.start_daemon()?;
+                advance_clock_to_offset(fixture, capability, 7200)?;
+                for _ in 0..2 {
+                    tick_scheduler(fixture, capability)?;
+                    fixture.restart_daemon()?;
+                }
+                let conn = fixture.store()?;
+                let replay: Vec<u8> = conn.query_row(
+                    "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+                    [&id], |row| row.get(0),
+                )?;
+                let terminals: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                    [&id], |row| row.get(0),
+                )?;
+                anyhow::ensure!(replay == bytes && terminals == 0 && !pending.exists());
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
