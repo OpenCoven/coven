@@ -2367,8 +2367,8 @@ fn complete_loss_after_valid_restore_receipt_closes_once() -> Result<()> {
 fn owner_restore_capacity_boundary_and_retry() -> Result<()> {
     let mut charge = 0_i64;
     for case in ["measure", "exact", "short"] {
-        run_lifecycle_journey(&format!("restore-capacity-{case}"), |fixture, _| {
-            let (id, pending, _, original) = restore_fixture(fixture, "", true)?;
+        run_lifecycle_journey(&format!("restore-capacity-{case}"), |fixture, capability| {
+            let (id, pending, _, original) = restore_fixture(fixture, capability, true)?;
             let used = |fixture: &ThreadsFixture| -> Result<i64> {
                 Ok(fixture.store()?.query_row(
                     "SELECT used_bytes FROM coven_ward_audit_capacity WHERE singleton=1",
