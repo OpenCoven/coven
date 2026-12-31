@@ -480,6 +480,13 @@ fn settle_one_quarantined(
     let Some(reason) = quarantine_close(home, conn, id, now)? else {
         return Ok(false);
     };
+    #[cfg(feature = "threads-test-clock")]
+    if home
+        .join("test-fixtures/threads-deterministic-clock/recovery-before-terminal-transaction")
+        .exists()
+    {
+        pause_threads_final_commit_fixture(home)?;
+    }
     crate::store::durable_transaction(conn, || {
         let Some(window) = proven_window(conn, id, Some(now))? else {
             return Ok(false);
