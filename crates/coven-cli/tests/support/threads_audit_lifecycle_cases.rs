@@ -2337,3 +2337,28 @@ fn readable_mismatched_replay_is_retained_for_integrity_review() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn complete_loss_after_valid_restore_receipt_closes_once() -> Result<()> {
+    run_lifecycle_journey("restore-total-loss", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let restored = request_restore(fixture, &id)?;
+        anyhow::ensure!(restored.status == 200);
+        fixture.stop_daemon()?;
+        fs::remove_file(&pending)?;
+        fs::remove_file(&damaged)?;
+        anyhow::ensure!(fixture.store()?.execute(
+            "DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id]
+        )? == 1);
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for _ in 0..2 {
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(fixture, &id, "proposal_rejected", "revalidation_failed", json!(false))?;
+            fixture.restart_daemon()?;
+        }
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        Ok(())
+    })
+}
