@@ -48,7 +48,16 @@ pub(in crate::api) fn restore(
         .lock()
         .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
     let conn = store::open_store(&store_path(home))?;
-    let decision = store::durable_transaction(&conn, || validate(home, &conn, id, &request))?;
+    let decision = match store::durable_transaction(&conn, || validate(home, &conn, id, &request)) {
+        Ok(decision) => decision,
+        Err(error) if store::ward_audit_capacity_failure(&error).is_some() => {
+            return ward_audit_capacity_exceeded_response(
+                store::ward_audit_capacity_failure(&error).expect("typed capacity failure"),
+                Some(false),
+            );
+        }
+        Err(error) => return Err(error),
+    };
     match decision {
         Decision::Refused(why) => refused(409, why),
         Decision::Publish(item) => {
@@ -148,11 +157,51 @@ fn validate(
                 [&id]
             )? == 1
         );
-        anyhow::ensure!(conn.execute(
+        // Compute the trigger's exact row charge from the same prospective values.
+        // The trigger remains the final admission authority inside this transaction.
+        let charge = store::ward_audit_row_charge_sql("candidate");
+        let required: i64 = conn.query_row(
+            &format!(
+                "SELECT {charge} FROM (
+                SELECT 'validation_verdict' AS event_type, proposal_id, familiar_id,
+                       NULL AS ward_version, ward_hash, NULL AS tier,
+                       'proposal-restore' AS decision, ?2 AS approver, NULL AS diff_hash,
+                       ?3 AS detail, files_touched, channel, NULL AS thread_id,
+                       ?4 AS submitted_at, ?4 AS decided_at,
+                       strftime('%Y-%m-%dT%H:%M:%fZ','now') AS recorded_at
+                FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'
+             ) AS candidate"
+            ),
+            rusqlite::params![id, OWNER_LOCAL_DECISION_ACTOR, detail, now],
+            |row| row.get(0),
+        )?;
+        let inserted = conn.execute(
             "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,approver,detail,files_touched,channel,submitted_at,decided_at)
              SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-restore',?2,?3,files_touched,channel,?4,?4
              FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
-            rusqlite::params![id,OWNER_LOCAL_DECISION_ACTOR,detail,now])?==1);
+            rusqlite::params![id, OWNER_LOCAL_DECISION_ACTOR, detail, now],
+        );
+        let inserted = match inserted {
+            Err(rusqlite::Error::SqliteFailure(failure, Some(message)))
+                if failure.code == rusqlite::ErrorCode::ConstraintViolation
+                    && message == "ward audit capacity exceeded" =>
+            {
+                let (limit, used): (i64, i64) = conn.query_row(
+                    "SELECT limit_bytes, used_bytes FROM coven_ward_audit_capacity WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                return Err(store::WardAuditCapacityExceeded {
+                    resource: store::WardAuditCapacityResource::Ledger,
+                    limit_bytes: u64::try_from(limit)?,
+                    used_bytes: u64::try_from(used)?,
+                    required_bytes: u64::try_from(required)?,
+                }
+                .into());
+            }
+            result => result?,
+        };
+        anyhow::ensure!(inserted == 1);
         conn.last_insert_rowid()
     };
     #[cfg(feature = "threads-test-clock")]
