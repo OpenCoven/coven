@@ -2184,3 +2184,19 @@ fn overdue_case(name: &str, untrusted: bool) -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn comparison_capacity() -> Result<()> {
+    run_lifecycle_journey("probe-capacity", |fixture, capability| {
+        let (id, pending, _, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let initial = all_audit_columns(fixture)?;
+        fixture.store()?.execute("UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes WHERE singleton=1", [])?;
+        let r = request_restore(fixture,&id)?;
+        eprintln!("probe capacity {r:?}");
+        anyhow::ensure!(r.status >= 400 && !pending.exists() && initial == all_audit_columns(fixture)?);
+        anyhow::ensure!(r.status == 507 && r.body["error"]["code"] == "ward_audit_capacity_exceeded",
+            "expected typed ledger refusal, observed {r:?}");
+        write_evidence(fixture,"capacity",&json!({"status":r.status,"body":r.body,"state":state(fixture)?}))
+    })
+}

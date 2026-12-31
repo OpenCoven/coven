@@ -870,7 +870,7 @@ fn configure_ward_audit_wal(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn ward_audit_row_charge_sql(prefix: &str) -> String {
+pub(crate) fn ward_audit_row_charge_sql(prefix: &str) -> String {
     let column = |name: &str| format!("COALESCE(length(CAST({prefix}.{name} AS BLOB)), 0)");
     format!(
         "(SELECT row_overhead_bytes FROM coven_ward_audit_capacity WHERE singleton = 1)

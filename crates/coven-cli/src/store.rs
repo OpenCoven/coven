@@ -881,6 +881,8 @@ impl std::fmt::Display for WardAuditCapacityExceeded {
 
 impl std::error::Error for WardAuditCapacityExceeded {}
 
+pub(crate) use schema::ward_audit_row_charge_sql;
+
 pub fn ward_audit_capacity_failure(error: &anyhow::Error) -> Option<&WardAuditCapacityExceeded> {
     error
         .chain()
