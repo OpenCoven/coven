@@ -367,3 +367,71 @@ test('CLI qualification commands select library tests and keep opt-in checks exp
     assert.deepEqual(errors, [], `${contract.path} failed selector validation`);
   }
 });
+
+test('qualification drift guard rejects stale binary-target flag variants and allows safe invocations', () => {
+  for (const staleCommand of [
+    'cargo test -p coven-cli --bin coven mobile_memory::recovery --locked',
+    'cargo test --locked --package coven-cli --bin coven -- mobile_memory::transport::',
+    'cargo test --bin=coven --package=coven-cli measure_native_conversation_frames',
+    'cargo test -pcoven-cli --bin coven -- --ignored',
+    'COVEN_HOME=/tmp/x cargo test --locked -p coven-cli --bin coven installed_claude_scoped | tee out'
+  ]) {
+    assert.equal(
+      isStaleCovenBinTestCommand(staleCommand),
+      true,
+      `must reject stale binary selector: ${staleCommand}`
+    );
+  }
+
+  for (const allowedCommand of [
+    'cargo build --locked -p coven-cli --bin coven',
+    'cargo build --release --locked -p coven-cli --bin coven',
+    'cargo test --locked -p coven-cli --lib mobile_memory::recovery',
+    'cargo test --locked -p coven-cli --test smoke -- --bin coven',
+    'cargo test --locked -p other-crate --bin coven foo'
+  ]) {
+    assert.equal(
+      isStaleCovenBinTestCommand(allowedCommand),
+      false,
+      `must not flag allowed command: ${allowedCommand}`
+    );
+  }
+
+  const staleDocErrors = validateQualificationDoc(
+    'docs/development/native-workspace.md',
+    [
+      '```sh',
+      'cargo test --locked -p coven-cli --bin coven measure_native_conversation_frames -- --ignored --nocapture',
+      '```'
+    ].join('\n'),
+    QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === 'docs/development/native-workspace.md')
+  );
+  assert.ok(staleDocErrors.some((msg) => msg.includes('must run cargo test --locked -p coven-cli --lib')));
+  assert.ok(staleDocErrors.some((msg) => msg.includes('still selects binary test target')));
+  assert.ok(staleDocErrors.some((msg) => msg.includes('must preserve build command cargo build --locked -p coven-cli --bin coven')));
+
+  const weakClaudeDoc = [
+    '## Qualifying an installed Claude Code version on macOS',
+    '',
+    '```bash',
+    '(',
+    '  set -eu',
+    '  cargo test --locked -p coven-cli --lib installed_claude_scoped_write -- --ignored --nocapture',
+    ')',
+    '```'
+  ].join('\n');
+  const weakClaude = validateInstalledClaudeSnippet(weakClaudeDoc);
+  assert.ok(weakClaude.errors.some((msg) => msg.includes('set -euo pipefail')));
+  assert.ok(weakClaude.errors.some((msg) => msg.includes('installed_claude_scoped')));
+  assert.ok(weakClaude.errors.some((msg) => msg.includes('2 passed; 0 failed;')));
+});
+
+test('coven-cli binary entrypoint stays a thin wrapper and historical run records remain preserved', () => {
+  const mainRs = readRepoFile('crates/coven-cli/src/main.rs');
+  assert.match(mainRs, /coven_cli::run\(\)/);
+  assert.doesNotMatch(mainRs, /#\[(?:cfg\(test\)|test)\]/);
+
+  const rebindSpec = readRepoFile('specs/psyche/IDENTITY_REBIND_MAPPING.md');
+  assert.match(rebindSpec, /## 5\. Canary run record/);
+  assert.match(rebindSpec, /cargo test -p coven-cli --locked --bin coven -- --exact/);
+});
