@@ -1369,7 +1369,7 @@ fn dispatch_occurrence_with_clock(
     }
     let run_id =
         current_run_id_for_occurrence(conn, occurrence_id)?.unwrap_or_else(|| fresh_id("run"));
-    let launch = build_session_launch(definition, cwd)?;
+    let mut launch = build_session_launch(definition, cwd)?;
     let attempt = match persist_launch_with_clock(
         conn,
         &run_id,
@@ -1432,12 +1432,13 @@ fn dispatch_occurrence_with_clock(
 
     let ownership_published = Cell::new(false);
     let ownership_publication_error = RefCell::new(None);
+    let owned_session_id = launch.id.clone();
     let mut ownership_established = || match publish_runtime_ownership(
         conn,
         occurrence_id,
         &attempt.run_id,
         attempt.attempt_number,
-        &launch.id,
+        &owned_session_id,
         now,
         control.scheduler_fence,
     ) {
@@ -1452,15 +1453,23 @@ fn dispatch_occurrence_with_clock(
             ))
         }
     };
-    let launch_result = runtime.launch_authorized_contained_adopted_session(
-        &launch,
-        attempt
-            .authority
-            .as_deref()
-            .map(|authority| &authority.consumer_projection),
-        None,
-        &mut ownership_established,
-    );
+    let launch_result = super::journal::prepare(conn, definition, &mut launch, control.cancelled)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "journal context unavailable; check the saved command and owner approval"
+            )
+        })
+        .and_then(|()| {
+            runtime.launch_authorized_contained_adopted_session(
+                &launch,
+                attempt
+                    .authority
+                    .as_deref()
+                    .map(|authority| &authority.consumer_projection),
+                None,
+                &mut ownership_established,
+            )
+        });
     if let Some(fence) = control.scheduler_fence {
         if !fence
             .is_current(conn)
