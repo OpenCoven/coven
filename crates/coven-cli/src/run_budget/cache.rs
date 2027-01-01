@@ -6,6 +6,8 @@
 //! the caller's turn.
 
 use std::ffi::OsStr;
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -16,6 +18,7 @@ pub const CACHE_VERSION: u32 = 1;
 pub const CACHE_DIR_NAME: &str = "cache";
 pub const CACHE_FILE_NAME: &str = "engine-capabilities-v1.json";
 pub const NO_CAPABILITY_CACHE_ENV: &str = "COVEN_NO_CAPABILITY_CACHE";
+const MAX_CACHE_BYTES: u64 = 32 * 1024;
 
 /// Platform file identity for a Unix regular file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +224,257 @@ pub fn capture_file_identity(_canonical_path: &Path) -> Result<FileIdentity> {
     anyhow::bail!("engine capability cache stat identity is unsupported on this platform")
 }
 
+/// Outcome of a stat-cached capability resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeSource {
+    CacheHit,
+    LiveProbe { persisted: bool },
+}
+
+fn open_cache_file_no_follow(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+    }
+    Ok(file)
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Strictly read-only lookup of a stat-verified capability cache record.
+/// Fails closed (`None`) on any missing file, symlink, oversize payload,
+/// parse error, schema mismatch, or stat-identity mismatch.
+pub fn read_verified_record(
+    coven_home: &Path,
+    expected_identity: &FileIdentity,
+) -> Option<CapabilityCacheRecord> {
+    if !ensure_non_symlink_dir(coven_home) {
+        return None;
+    }
+    let cache_dir = coven_home.join(CACHE_DIR_NAME);
+    if !ensure_non_symlink_dir(&cache_dir) {
+        return None;
+    }
+    let cache_path = cache_dir.join(CACHE_FILE_NAME);
+    let file = open_cache_file_no_follow(&cache_path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return None;
+    }
+    let record: CapabilityCacheRecord = serde_json::from_slice(&bytes).ok()?;
+    record.matches_identity(expected_identity).then_some(record)
+}
+
+/// Read a warm, stat-verified engine version from the capability cache without
+/// writing or creating any files beneath `coven_home`.
+pub fn read_cached_engine_version(
+    coven_home: &Path,
+    canonical_engine: &Path,
+    no_cache: bool,
+) -> Option<String> {
+    if no_cache || cache_disabled_by_env() {
+        return None;
+    }
+    let identity = capture_file_identity(canonical_engine).ok()?;
+    let record = read_verified_record(coven_home, &identity)?;
+    let version = record.engine_version?;
+    if version.is_empty() || version.len() > 64 {
+        return None;
+    }
+    Some(version)
+}
+
+/// Atomically persist a capability cache record with private file permissions,
+/// refusing symlinks/reparse points at every owned directory and leaf path.
+pub fn write_atomic_record(coven_home: &Path, record: &CapabilityCacheRecord) -> Result<()> {
+    match fs::symlink_metadata(coven_home) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "refusing to write capability cache beneath non-directory or symlink {}",
+                coven_home.display()
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                ensure!(
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "refusing to write capability cache beneath reparse point {}",
+                    coven_home.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(coven_home)
+                .with_context(|| format!("create COVEN_HOME for cache {}", coven_home.display()))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    let cache_dir = coven_home.join(CACHE_DIR_NAME);
+    match fs::symlink_metadata(&cache_dir) {
+        Ok(_) => {
+            ensure!(
+                ensure_non_symlink_dir(&cache_dir),
+                "refusing to write capability cache into symlink or non-directory {}",
+                cache_dir.display()
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(&cache_dir)
+                .with_context(|| format!("create capability cache dir {}", cache_dir.display()))?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    let cache_path = cache_dir.join(CACHE_FILE_NAME);
+    match fs::symlink_metadata(&cache_path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "refusing to replace symlink or non-file capability cache {}",
+                cache_path.display()
+            );
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                ensure!(
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "refusing to replace reparse point capability cache {}",
+                    cache_path.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let payload = serde_json::to_vec_pretty(record).context("serialize capability cache record")?;
+    let mut temp_builder = tempfile::Builder::new();
+    temp_builder
+        .prefix(".engine-capabilities-v1-")
+        .suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp_builder.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut temp = temp_builder
+        .tempfile_in(&cache_dir)
+        .context("create temporary capability cache file")?;
+    temp.write_all(&payload)
+        .context("write temporary capability cache file")?;
+    temp.as_file()
+        .flush()
+        .context("flush temporary capability cache file")?;
+    temp.persist(&cache_path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("persist capability cache {}", cache_path.display()))?;
+    Ok(())
+}
+
+/// Resolve engine run-budget v1 capabilities using the stat-validated cache
+/// with pre/post probe identity re-validation and fail-closed fallback.
+pub fn resolve_capabilities_with_cache<F>(
+    coven_home: Option<&Path>,
+    canonical_engine: &Path,
+    no_cache: bool,
+    probe_fn: F,
+) -> Result<(CachedCapabilities, ProbeSource)>
+where
+    F: FnOnce(&Path) -> Result<(CachedCapabilities, Option<String>)>,
+{
+    let use_cache = !no_cache && !cache_disabled_by_env() && coven_home.is_some();
+    let before_identity = if use_cache {
+        capture_file_identity(canonical_engine).ok()
+    } else {
+        None
+    };
+
+    if let (Some(home), Some(before)) = (coven_home.filter(|_| use_cache), before_identity.as_ref())
+    {
+        if let Some(record) = read_verified_record(home, before) {
+            return Ok((record.capabilities, ProbeSource::CacheHit));
+        }
+    }
+
+    let (caps, engine_version) = probe_fn(canonical_engine)?;
+    ensure!(
+        caps.is_valid_v1(),
+        "Engine does not provide the required run-budget v1 contract; update the engine"
+    );
+
+    let mut persisted = false;
+    if let (Some(home), Some(before)) = (coven_home.filter(|_| use_cache), before_identity) {
+        if let Ok(after) = capture_file_identity(canonical_engine) {
+            if after == before {
+                let record = CapabilityCacheRecord::new(before, caps.clone(), engine_version);
+                persisted = write_atomic_record(home, &record).is_ok();
+            }
+        }
+    }
+
+    Ok((caps, ProbeSource::LiveProbe { persisted }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +572,58 @@ mod tests {
             cache_file_path(home),
             PathBuf::from("/tmp/coven-home/cache/engine-capabilities-v1.json")
         );
+    }
+
+    #[test]
+    fn cold_probe_persists_private_cache_and_warm_call_hits_without_spawning() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let coven_home = root.path().join("coven-home");
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"fake-engine-binary")?;
+        let canonical = engine.canonicalize()?;
+
+        let mut probes = 0usize;
+        let (first, source) =
+            resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |_| {
+                probes += 1;
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(first, sample_v1_capabilities());
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: true });
+        assert_eq!(probes, 1);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::symlink_metadata(coven_home.join(CACHE_DIR_NAME))?
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::symlink_metadata(cache_file_path(&coven_home))?
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(file_mode, 0o600);
+        }
+
+        let (second, source) =
+            resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |_| {
+                probes += 1;
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(second, sample_v1_capabilities());
+        assert_eq!(source, ProbeSource::CacheHit);
+        assert_eq!(probes, 1, "warm cache hit must not invoke probe");
+
+        assert_eq!(
+            read_cached_engine_version(&coven_home, &canonical, false).as_deref(),
+            Some("0.9.4")
+        );
+        assert_eq!(
+            read_cached_engine_version(&coven_home, &canonical, true),
+            None
+        );
+        Ok(())
     }
 }
