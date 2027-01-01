@@ -3008,6 +3008,14 @@ fn attributed_restore_stage_allows_unrelated_damage_healthy_and_veto_paths() -> 
         write_evidence(fixture, "publication-stage-paused", &json!({"stageCount": 1, "stageMatchesReplay": true, "pendingPublished": false}))?;
         fixture.crash_daemon()?;
         anyhow::ensure!(restore.join().unwrap().is_err());
+        let (publication_state, recorded_stage): (String, String) = fixture.store()?.query_row(
+            "SELECT state,stage_name FROM coven_restore_publications WHERE proposal_id=?1",
+            [&a], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(publication_state == "prepared"
+            && stage.file_name().and_then(|name| name.to_str()) == Some(recorded_stage.as_str()),
+            "the interrupted stage lost its committed attribution");
+        write_evidence(fixture, "publication-stage-postcrash", &state(fixture)?)?;
         for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
             fs::remove_file(clock.join(name))?;
         }
