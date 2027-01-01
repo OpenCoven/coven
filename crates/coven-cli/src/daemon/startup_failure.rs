@@ -13,6 +13,7 @@ use super::{
     append_daemon_recovery_log, daemon_recovery_log_path, DaemonStatus, LifecycleDeadline,
 };
 use crate::mobile_memory::config::MobileConfigValidationFailure;
+use crate::store::diagnostics::{classify_store_error_for_path, StoreDiagnosticClass};
 
 const MAX_LOG_BYTES: u64 = 16 * 1024;
 const OBSERVATION_INTERVAL: Duration = Duration::from_millis(50);
@@ -22,13 +23,19 @@ enum Failure {
     MobileConfiguration,
     MobileInitialization,
     PsycheSchema,
+    Store(StoreDiagnosticClass),
 }
 
 impl Failure {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 8] = [
         Self::MobileConfiguration,
         Self::MobileInitialization,
         Self::PsycheSchema,
+        Self::Store(StoreDiagnosticClass::NotADatabase),
+        Self::Store(StoreDiagnosticClass::Corrupt),
+        Self::Store(StoreDiagnosticClass::PermissionDenied),
+        Self::Store(StoreDiagnosticClass::Busy),
+        Self::Store(StoreDiagnosticClass::Unreadable),
     ];
 
     fn code(self) -> &'static str {
@@ -36,6 +43,7 @@ impl Failure {
             Self::PsycheSchema => "psyche-schema-unsupported",
             Self::MobileConfiguration => "mobile-configuration",
             Self::MobileInitialization => "mobile-initialization",
+            Self::Store(class) => class.code(),
         }
     }
 
@@ -44,6 +52,7 @@ impl Failure {
             Self::PsycheSchema => "psyche-schema-unsupported — preserve both stores and use a compatible Coven build or restore a tested pre-upgrade backup in a separate directory",
             Self::MobileConfiguration => "invalid mobile gateway configuration; check mobile/gateway.json: bind must use a non-zero private-network port and advertisedEndpoint must be a matching HTTPS endpoint; then run `coven daemon restart`",
             Self::MobileInitialization => "mobile gateway initialization failed; check mobile/gateway.json, its permissions and local address/port availability; then run `coven daemon restart`",
+            Self::Store(class) => class.startup_guidance(),
         }
     }
 
@@ -61,9 +70,20 @@ impl Failure {
 }
 
 pub(super) fn record_store_failure(home: &Path, status: &DaemonStatus, error: &anyhow::Error) {
-    if error.is::<crate::automations::psyche_bridge::UnsupportedBridgeSchema>() {
-        append_daemon_recovery_log(home, &Failure::PsycheSchema.record(status));
+    if let Some(failure) = classify_store_failure(home, error) {
+        append_daemon_recovery_log(home, &failure.record(status));
     }
+}
+
+fn classify_store_failure(home: &Path, error: &anyhow::Error) -> Option<Failure> {
+    if error
+        .chain()
+        .any(|cause| cause.is::<crate::automations::psyche_bridge::UnsupportedBridgeSchema>())
+    {
+        return Some(Failure::PsycheSchema);
+    }
+    let store_path = home.join(crate::STORE_FILE_NAME);
+    classify_store_error_for_path(&store_path, error, true).map(Failure::Store)
 }
 
 pub(super) fn record(home: &Path, status: &DaemonStatus, error: &anyhow::Error) {
@@ -623,6 +643,131 @@ mod tests {
         release_tx.send(())?;
         finished_rx.recv_timeout(Duration::from_secs(30))?;
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    fn typed_sqlite_error(code: rusqlite::ErrorCode, detail: &str) -> anyhow::Error {
+        let ffi_err = rusqlite::ffi::Error {
+            code,
+            extended_code: 0,
+        };
+        anyhow::Error::new(rusqlite::Error::SqliteFailure(
+            ffi_err,
+            Some(detail.to_owned()),
+        ))
+        .context("failed to open /tmp/private-coven-home/coven.sqlite3")
+    }
+
+    #[test]
+    fn record_store_failure_emits_fixed_codes_for_typed_sqlite_errors_without_leaking_secrets(
+    ) -> Result<()> {
+        let marker = "private-row-marker-never-emit";
+        let cases = [
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::NotADatabase, marker),
+                Some(Failure::Store(StoreDiagnosticClass::NotADatabase)),
+            ),
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::DatabaseCorrupt, marker),
+                Some(Failure::Store(StoreDiagnosticClass::Corrupt)),
+            ),
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::PermissionDenied, marker),
+                Some(Failure::Store(StoreDiagnosticClass::PermissionDenied)),
+            ),
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::ReadOnly, marker),
+                Some(Failure::Store(StoreDiagnosticClass::PermissionDenied)),
+            ),
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::DatabaseBusy, marker),
+                Some(Failure::Store(StoreDiagnosticClass::Busy)),
+            ),
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::DatabaseLocked, marker),
+                Some(Failure::Store(StoreDiagnosticClass::Busy)),
+            ),
+            (
+                typed_sqlite_error(rusqlite::ErrorCode::CannotOpen, marker),
+                Some(Failure::Store(StoreDiagnosticClass::Unreadable)),
+            ),
+            (
+                anyhow::Error::new(crate::store::diagnostics::StoreFileTypeError::Symlink)
+                    .context(marker),
+                Some(Failure::Store(StoreDiagnosticClass::Unreadable)),
+            ),
+            (
+                anyhow::Error::new(crate::automations::psyche_bridge::UnsupportedBridgeSchema)
+                    .context(marker),
+                Some(Failure::PsycheSchema),
+            ),
+            (anyhow::anyhow!("untyped generic failure: {marker}"), None),
+        ];
+
+        for (index, (error, expected)) in cases.into_iter().enumerate() {
+            let temp = tempfile::tempdir()?;
+            let attempt = status(1000 + index as u32, &format!("store-attempt-{index}"));
+            record_store_failure(temp.path(), &attempt, &error);
+            let log_path = daemon_recovery_log_path(temp.path());
+            match expected {
+                Some(failure) => {
+                    let log = fs::read_to_string(&log_path)?;
+                    assert_eq!(log.lines().count(), 1);
+                    assert!(
+                        log.contains(&format!("code={}", failure.code())),
+                        "missing code {} in {log}",
+                        failure.code()
+                    );
+                    for private in [
+                        marker,
+                        "private-coven-home",
+                        &attempt.socket,
+                        &attempt.started_at,
+                    ] {
+                        assert!(
+                            !log.contains(private),
+                            "private detail `{private}` leaked into recovery log: {log}"
+                        );
+                    }
+                    let expected_records = Failure::ALL.map(|entry| entry.record(&attempt));
+                    assert_eq!(read_failure(temp.path(), &expected_records)?, Some(failure));
+                }
+                None => {
+                    assert!(
+                        !log_path.exists(),
+                        "unclassified error must not emit a startup failure record"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn store_startup_failure_observer_enriches_failed_health_while_preserving_cause() -> Result<()>
+    {
+        for class in StoreDiagnosticClass::ALL {
+            let temp = tempfile::tempdir()?;
+            let attempt = status(777, &format!("enrich-{}", class.code()));
+            let failure = Failure::Store(class);
+            append_daemon_recovery_log(temp.path(), &failure.record(&attempt));
+
+            let deadline = LifecycleDeadline::after(Duration::from_secs(5))?;
+            let observer = Observer::start(temp.path(), &attempt, deadline);
+            let enriched = observer
+                .enrich::<()>(
+                    Err(anyhow::anyhow!(
+                        "timed out waiting for Coven daemon startup health"
+                    )),
+                    deadline,
+                )
+                .unwrap_err();
+            assert_eq!(enriched.to_string(), class.startup_guidance());
+            assert_eq!(
+                enriched.root_cause().to_string(),
+                "timed out waiting for Coven daemon startup health"
+            );
+        }
         Ok(())
     }
 }
