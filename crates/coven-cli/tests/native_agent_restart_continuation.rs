@@ -567,3 +567,316 @@ fn real_daemon_rejects_reused_tool_call_id_before_tool_execution_after_restart()
         Ok(())
     })
 }
+
+#[test]
+fn real_daemon_distinguishes_completed_replay_refusal_and_recovery_required_across_restart(
+) -> Result<()> {
+    run_journey(|fixture| {
+        activate_experiment(&fixture.coven_home)?;
+
+        let conversation_id = "conv-restart-dispositions";
+        let inv_completed = Uuid::new_v4().to_string();
+        let completed_payload = turn_payload(
+            conversation_id,
+            FAMILIAR_ID,
+            PROJECT_ID,
+            RUNTIME_ID,
+            "run-1",
+            &inv_completed,
+            0,
+            "Complete turn one cleanly.",
+            turn_one_tool_scenario(),
+        );
+        let turn1 = post_turn(fixture, &completed_payload)?;
+        assert_eq!(turn1.status, 200, "{:?}", turn1.body);
+        assert_eq!(turn1.body["disposition"], "dispatched_completed");
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        // Pre-turn refusal (stale revision) settles as `rejected`.
+        let inv_rejected = Uuid::new_v4().to_string();
+        let rejected_payload = turn_payload(
+            conversation_id,
+            FAMILIAR_ID,
+            PROJECT_ID,
+            RUNTIME_ID,
+            "run-rejected",
+            &inv_rejected,
+            9,
+            "Rejected before turn one.",
+            json!({ "kind": "direct_respond", "final_response": "unused" }),
+        );
+        let rejected = post_turn(fixture, &rejected_payload)?;
+        assert_eq!(rejected.status, 409, "{:?}", rejected.body);
+        assert_eq!(rejected.body["error"]["code"], "stale_revision");
+        assert_eq!(rejected.body["error"]["details"]["disposition"], "rejected");
+
+        // In-flight tool cancellation without NotStarted proof settles as TerminationUnknown -> RecoveryRequired.
+        let inv_unknown = Uuid::new_v4().to_string();
+        let unknown_payload = turn_payload(
+            conversation_id,
+            FAMILIAR_ID,
+            PROJECT_ID,
+            RUNTIME_ID,
+            "run-unknown",
+            &inv_unknown,
+            1,
+            "Interrupt while tool is running.",
+            json!({
+                "kind": "cancel_during_tool_unknown",
+                "call_id": "call-unknown",
+                "tool_name": "record_effect",
+                "tool_arguments": { "step": "unknown" }
+            }),
+        );
+        let unknown = post_turn(fixture, &unknown_payload)?;
+        assert_eq!(unknown.status, 409, "{:?}", unknown.body);
+        assert_eq!(unknown.body["error"]["code"], "recovery_required");
+        assert_eq!(
+            unknown.body["error"]["details"]["disposition"],
+            "recovery_required"
+        );
+        assert_eq!(
+            unknown.body["error"]["details"]["invocation"]["state"]["type"],
+            "termination_unknown"
+        );
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 2);
+
+        // Restart the daemon cleanly against the same COVEN_HOME.
+        fixture.stop_daemon()?;
+        fixture.start_daemon()?;
+
+        // 1. Completed invocation replay: returns replayed/completed with zero new execution.
+        let replay = post_turn(fixture, &completed_payload)?;
+        assert_eq!(replay.status, 200, "{:?}", replay.body);
+        assert_eq!(replay.body["disposition"], "replayed");
+        assert_eq!(replay.body["replayedState"], "completed");
+        assert_eq!(
+            replay.body["capturedModelRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 2);
+
+        // 2. Refusal on conflicting input or binding under the same invocation ID.
+        let conflict_input = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-1",
+                &inv_completed,
+                0,
+                "Tampered input on existing invocation id.",
+                turn_one_tool_scenario(),
+            ),
+        )?;
+        assert_eq!(conflict_input.status, 409, "{:?}", conflict_input.body);
+        assert_eq!(conflict_input.body["error"]["code"], "invocation_conflict");
+        assert_eq!(
+            conflict_input.body["error"]["details"]["disposition"],
+            "refused"
+        );
+
+        let conflict_binding = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                "project-tampered",
+                RUNTIME_ID,
+                "run-1",
+                &inv_completed,
+                0,
+                "Complete turn one cleanly.",
+                turn_one_tool_scenario(),
+            ),
+        )?;
+        assert_eq!(conflict_binding.status, 409, "{:?}", conflict_binding.body);
+        assert_eq!(
+            conflict_binding.body["error"]["code"],
+            "invocation_conflict"
+        );
+        assert_eq!(
+            conflict_binding.body["error"]["details"]["disposition"],
+            "refused"
+        );
+
+        // 3. Replaying the rejected invocation remains distinct from completed replay.
+        let replay_rejected = post_turn(fixture, &rejected_payload)?;
+        assert_eq!(replay_rejected.status, 200, "{:?}", replay_rejected.body);
+        assert_eq!(replay_rejected.body["disposition"], "replayed");
+        assert_eq!(replay_rejected.body["replayedState"], "rejected");
+
+        // 4. Uncertain execution stays RecoveryRequired across restart and never re-runs.
+        let retry_unknown = post_turn(fixture, &unknown_payload)?;
+        assert_eq!(retry_unknown.status, 409, "{:?}", retry_unknown.body);
+        assert_eq!(retry_unknown.body["error"]["code"], "recovery_required");
+        assert_eq!(
+            retry_unknown.body["error"]["details"]["disposition"],
+            "recovery_required"
+        );
+        assert_eq!(
+            retry_unknown.body["error"]["details"]["invocation"]["state"]["type"],
+            "termination_unknown"
+        );
+        assert_eq!(
+            retry_unknown.body["error"]["details"]["capturedModelRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 2);
+
+        let inspected_inv = inspect_invocation(fixture, &inv_unknown)?;
+        assert_eq!(inspected_inv.status, 200, "{:?}", inspected_inv.body);
+        assert_eq!(inspected_inv.body["disposition"], "recovery_required");
+        assert_eq!(inspected_inv.body["state"], "termination_unknown");
+
+        // Conversation history was never partially mutated by the interrupted turn.
+        let inspected_conv = inspect_conversation(fixture, conversation_id)?;
+        assert_eq!(inspected_conv.status, 200, "{:?}", inspected_conv.body);
+        assert_eq!(inspected_conv.body["conversation"]["revision"], 1);
+        assert_eq!(inspected_conv.body["items"].as_array().unwrap().len(), 4);
+        Ok(())
+    })
+}
+
+#[test]
+fn real_daemon_fails_closed_on_malformed_run_item_and_unsupported_schema_version() -> Result<()> {
+    run_journey(|fixture| {
+        activate_experiment(&fixture.coven_home)?;
+
+        for conv in [
+            "conv-corrupt-item",
+            "conv-corrupt-header-schema",
+            "conv-corrupt-item-schema",
+        ] {
+            let inv = Uuid::new_v4().to_string();
+            let res = post_turn(
+                fixture,
+                &turn_payload(
+                    conv,
+                    FAMILIAR_ID,
+                    PROJECT_ID,
+                    RUNTIME_ID,
+                    "run-1",
+                    &inv,
+                    0,
+                    "Seed valid history.",
+                    turn_one_tool_scenario(),
+                ),
+            )?;
+            assert_eq!(res.status, 200, "{conv}: {:?}", res.body);
+        }
+
+        fixture.stop_daemon()?;
+
+        // Inject malformed RunItem JSON and unsupported schema versions directly into SQLite.
+        {
+            let conn = rusqlite::Connection::open(fixture.coven_home.join("coven.sqlite3"))?;
+            conn.execute(
+                "UPDATE native_agent_conversation_items
+                 SET item_json = '{malformed-json'
+                 WHERE conversation_id = 'conv-corrupt-item' AND seq = 1",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE native_agent_conversations
+                 SET schema_version = 42
+                 WHERE conversation_id = 'conv-corrupt-header-schema'",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE native_agent_conversation_items
+                 SET schema_version = 43
+                 WHERE conversation_id = 'conv-corrupt-item-schema' AND seq = 2",
+                [],
+            )?;
+        }
+
+        fixture.start_daemon()?;
+
+        let malformed_turn = post_turn(
+            fixture,
+            &turn_payload(
+                "conv-corrupt-item",
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-2",
+                &Uuid::new_v4().to_string(),
+                1,
+                "Should fail closed on malformed RunItem.",
+                json!({ "kind": "direct_respond", "final_response": "must not run" }),
+            ),
+        )?;
+        assert_eq!(malformed_turn.status, 422, "{:?}", malformed_turn.body);
+        assert_eq!(malformed_turn.body["error"]["code"], "malformed_run_item");
+        assert_eq!(malformed_turn.body["error"]["details"]["seq"], 1);
+        assert_eq!(
+            malformed_turn.body["error"]["details"]["capturedModelRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let malformed_inspect = inspect_conversation(fixture, "conv-corrupt-item")?;
+        assert_eq!(
+            malformed_inspect.status, 422,
+            "{:?}",
+            malformed_inspect.body
+        );
+        assert_eq!(
+            malformed_inspect.body["error"]["code"],
+            "malformed_run_item"
+        );
+
+        for (conv, expected_version) in [
+            ("conv-corrupt-header-schema", 42_i64),
+            ("conv-corrupt-item-schema", 43_i64),
+        ] {
+            let res = post_turn(
+                fixture,
+                &turn_payload(
+                    conv,
+                    FAMILIAR_ID,
+                    PROJECT_ID,
+                    RUNTIME_ID,
+                    "run-2",
+                    &Uuid::new_v4().to_string(),
+                    1,
+                    "Should fail closed on unsupported schema version.",
+                    json!({ "kind": "direct_respond", "final_response": "must not run" }),
+                ),
+            )?;
+            assert_eq!(res.status, 422, "{conv}: {:?}", res.body);
+            assert_eq!(res.body["error"]["code"], "unsupported_schema_version");
+            assert_eq!(
+                res.body["error"]["details"]["foundSchemaVersion"],
+                expected_version
+            );
+            assert_eq!(res.body["error"]["details"]["supportedSchemaVersion"], 1);
+            assert_eq!(
+                res.body["error"]["details"]["capturedModelRequests"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+
+            let inspected = inspect_conversation(fixture, conv)?;
+            assert_eq!(inspected.status, 422, "{conv}: {:?}", inspected.body);
+            assert_eq!(
+                inspected.body["error"]["code"],
+                "unsupported_schema_version"
+            );
+        }
+        Ok(())
+    })
+}
