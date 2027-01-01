@@ -92,6 +92,17 @@ fn startup_observation(line: &str) -> Option<String> {
             ("code=mobile-initialization", None) => {
                 Some("startup_failure code=mobile-initialization".to_owned())
             }
+            ("code=store-not-a-database", None) => {
+                Some("startup_failure code=store-not-a-database".to_owned())
+            }
+            ("code=store-corrupt", None) => Some("startup_failure code=store-corrupt".to_owned()),
+            ("code=store-permission-denied", None) => {
+                Some("startup_failure code=store-permission-denied".to_owned())
+            }
+            ("code=store-busy", None) => Some("startup_failure code=store-busy".to_owned()),
+            ("code=store-unreadable", None) => {
+                Some("startup_failure code=store-unreadable".to_owned())
+            }
             _ => None,
         };
     }

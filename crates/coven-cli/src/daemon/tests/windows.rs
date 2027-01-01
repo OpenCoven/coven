@@ -1507,3 +1507,75 @@ fn inherited_acl_status_rejects_cross_profile_and_arbitrary_pipe_redirection() -
     }
     Ok(())
 }
+
+#[test]
+fn windows_startup_wait_timeout_directs_status_check_and_surfaces_confirmed_store_failure(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let status = parse_daemon_status(&windows_status_fixture(None))?;
+
+    // Without a confirmed store failure record, Windows startup wait preserves
+    // `last_readiness=...`, directs checking daemon status, and never reports
+    // false corruption.
+    let expired = LifecycleDeadline::from_instant(Instant::now());
+    let observer = startup_failure::Observer::start(temp.path(), &status, expired);
+    let wait_result =
+        wait_for_windows_running_daemon_with_identity_probe_until(&status, expired, |_, _| {
+            Ok(None)
+        });
+    let timeout_error = observer
+        .enrich(wait_result, expired)
+        .expect_err("expired Windows startup deadline must fail");
+    let timeout_rendered = format!("{timeout_error:#}");
+    assert!(
+        timeout_rendered.contains("timed out waiting for Coven daemon startup health"),
+        "{timeout_rendered}"
+    );
+    assert!(
+        timeout_rendered.contains("last_readiness=not-probed"),
+        "{timeout_rendered}"
+    );
+    assert!(
+        timeout_rendered.contains("coven daemon status"),
+        "{timeout_rendered}"
+    );
+    assert!(
+        !timeout_rendered.contains("store-corrupt")
+            && !timeout_rendered.contains("store-not-a-database"),
+        "{timeout_rendered}"
+    );
+
+    // With a confirmed SQLite store failure recorded for the Windows attempt,
+    // enrichment surfaces the exact typed store diagnostic while preserving the
+    // Windows readiness timeout cause and never leaking raw SQLite strings.
+    let ffi_err = rusqlite::ffi::Error {
+        code: rusqlite::ErrorCode::NotADatabase,
+        extended_code: 0,
+    };
+    let store_err = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        ffi_err,
+        Some("windows-private-sqlite-detail".to_owned()),
+    ));
+    startup_failure::record_store_failure(temp.path(), &status, &store_err);
+    let deadline = LifecycleDeadline::after(Duration::from_millis(500))?;
+    let observer = startup_failure::Observer::start(temp.path(), &status, deadline);
+    let wait_result =
+        wait_for_windows_running_daemon_with_identity_probe_until(&status, deadline, |_, _| {
+            Ok(None)
+        });
+    let enriched = observer
+        .enrich(wait_result, deadline)
+        .expect_err("confirmed Windows store failure must enrich timeout");
+    let rendered = format!("{enriched:#}");
+    assert!(rendered.contains("store-not-a-database"), "{rendered}");
+    assert!(rendered.contains("preserve coven.sqlite3"), "{rendered}");
+    assert!(
+        rendered.contains("last_readiness=unavailable-or-unmatched-health"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("windows-private-sqlite-detail"),
+        "{rendered}"
+    );
+    Ok(())
+}

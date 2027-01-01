@@ -190,9 +190,15 @@ pub(super) fn serve_forever_with_lifetime_job_installer(
     // Match the Unix runtime interval; status publication is not readiness.
     let mut startup = StartupCheckpointObserver::new(Instant::now());
     startup.append(coven_home, StartupCheckpoint::RuntimeInitializeBegin);
-    recover_orphaned_sessions(coven_home, &started_at)?;
+    recover_orphaned_sessions(coven_home, &started_at).inspect_err(|error| {
+        startup_store.close_before_reporting_failure();
+        startup_failure::record_store_failure(coven_home, &status, error);
+    })?;
     startup.append(coven_home, StartupCheckpoint::OrphanedSessionsEnd);
-    recover_stale_created_sessions(coven_home, &started_at)?;
+    recover_stale_created_sessions(coven_home, &started_at).inspect_err(|error| {
+        startup_store.close_before_reporting_failure();
+        startup_failure::record_store_failure(coven_home, &status, error);
+    })?;
     startup.append(coven_home, StartupCheckpoint::StaleCreatedSessionsEnd);
     recover_orphaned_afs_mounts(coven_home);
     startup.append(coven_home, StartupCheckpoint::AfsRecoveryEnd);

@@ -1,3 +1,6 @@
+#[path = "fixtures/sqlite_store_fixtures.rs"]
+mod sqlite_store_fixtures;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -134,6 +137,7 @@ fn doctor_json_is_stable_redacted_and_stdout_pure() -> anyhow::Result<()> {
             // check below it describes a different binary than the operator
             // thinks they are running.
             "install:conflicts",
+            "store",
             "daemon",
             "repo:alias_a",
             "repo:alias_b",
@@ -298,5 +302,219 @@ fn compatibility_report_precedes_initialization_and_redacts_store_errors() -> an
     assert_eq!(probe()?["wardAudit"]["state"], "damaged");
     assert_eq!(fs::read_to_string(&path)?, "private-data-marker");
     assert_eq!(fs::read_dir(&home)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn doctor_json_reports_missing_healthy_busy_unreadable_corrupt_and_permission_denied_stores(
+) -> anyhow::Result<()> {
+    use rusqlite::{Connection, ErrorCode, OpenFlags};
+    use std::time::Duration;
+
+    let find_check = |report: &Value, id: &str| -> Value {
+        report["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing check {id} in {report}"))
+    };
+
+    let run_doctor_json =
+        |root: &Path, coven_home: &Path| -> anyhow::Result<(Option<i32>, Value)> {
+            let project = root.join("project");
+            fs::create_dir_all(project.join(".git"))?;
+            fs::create_dir_all(root.join("user-home"))?;
+            fs::create_dir_all(root.join("xdg-config"))?;
+            let output = isolated_doctor_command(root, &project, coven_home, &["doctor", "--json"])
+                .output()?;
+            let json = assert_single_json_document(&output)?;
+            Ok((output.status.code(), json))
+        };
+
+    // 1. Missing store control: stays absent, store check passes.
+    let missing_root = tempfile::tempdir()?;
+    let missing_home = missing_root.path().join("private-missing-home");
+    fs::create_dir_all(&missing_home)?;
+    let (_, missing_json) = run_doctor_json(missing_root.path(), &missing_home)?;
+    let missing_store = find_check(&missing_json, "store");
+    assert_eq!(missing_store["status"], "pass");
+    assert!(!missing_home
+        .join(sqlite_store_fixtures::STORE_FILE_NAME)
+        .exists());
+    assert!(!missing_json.to_string().contains("private-missing-home"));
+
+    // 2. Healthy closed WAL store control: passes, stays closed, hash unchanged.
+    let healthy_root = tempfile::tempdir()?;
+    let healthy_home = healthy_root.path().join("private-healthy-home");
+    fs::create_dir_all(&healthy_home)?;
+    let healthy_db =
+        sqlite_store_fixtures::create_healthy_wal_store(&healthy_home, "private-healthy-row")?;
+    let healthy_digest = sqlite_store_fixtures::sha256_file(&healthy_db)?;
+    let (_, healthy_json) = run_doctor_json(healthy_root.path(), &healthy_home)?;
+    let healthy_store = find_check(&healthy_json, "store");
+    assert_eq!(healthy_store["status"], "pass");
+    assert_eq!(
+        find_check(&healthy_json, "daemon")["hint"],
+        "run: coven daemon start"
+    );
+    assert_eq!(
+        sqlite_store_fixtures::sha256_file(&healthy_db)?,
+        healthy_digest
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = healthy_home.join(format!(
+            "{}{suffix}",
+            sqlite_store_fixtures::STORE_FILE_NAME
+        ));
+        assert!(
+            !sidecar.exists(),
+            "doctor must not create SQLite sidecar {sidecar:?} for a closed WAL store"
+        );
+    }
+    assert!(!healthy_json.to_string().contains("private-healthy-row"));
+    assert!(!healthy_json.to_string().contains("private-healthy-home"));
+
+    // 3. Synthetic 4,096-'A' unreadable store (#2325 reproduction): fails with
+    //    SQLite error 26, differs from healthy stopped profile, suppresses
+    //    `coven daemon start` hint, preserves exact bytes, and leaks nothing.
+    let unreadable_root = tempfile::tempdir()?;
+    let unreadable_home = unreadable_root.path().join("private-unreadable-home");
+    fs::create_dir_all(&unreadable_home)?;
+    let unreadable_db = sqlite_store_fixtures::create_synthetic_unreadable_store(&unreadable_home)?;
+    let unreadable_digest = sqlite_store_fixtures::sha256_file(&unreadable_db)?;
+    let (code, unreadable_json) = run_doctor_json(unreadable_root.path(), &unreadable_home)?;
+    assert_eq!(code, Some(1));
+    assert_ne!(unreadable_json, healthy_json);
+    let unreadable_store = find_check(&unreadable_json, "store");
+    assert_eq!(unreadable_store["status"], "fail");
+    assert!(unreadable_store["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("SQLite error 26")));
+    assert!(unreadable_store["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("preserve coven.sqlite3") && !h.contains("coven reset")));
+    assert_ne!(
+        find_check(&unreadable_json, "daemon")["hint"],
+        "run: coven daemon start"
+    );
+    assert_eq!(
+        sqlite_store_fixtures::sha256_file(&unreadable_db)?,
+        unreadable_digest
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = unreadable_home.join(format!(
+            "{}{suffix}",
+            sqlite_store_fixtures::STORE_FILE_NAME
+        ));
+        assert!(
+            !sidecar.exists(),
+            "doctor must not create SQLite sidecar {sidecar:?} for an unreadable store"
+        );
+    }
+    assert!(!unreadable_json
+        .to_string()
+        .contains("private-unreadable-home"));
+
+    // 4. Corrupt SQLite B-tree store (SQLite error 11): fails without leaking rows.
+    let corrupt_root = tempfile::tempdir()?;
+    let corrupt_home = corrupt_root.path().join("private-corrupt-home");
+    fs::create_dir_all(&corrupt_home)?;
+    let corrupt_db = sqlite_store_fixtures::create_corrupt_sqlite_store(
+        &corrupt_home,
+        "private-corrupt-row-sentinel",
+    )?;
+    let corrupt_digest = sqlite_store_fixtures::sha256_file(&corrupt_db)?;
+    let (code, corrupt_json) = run_doctor_json(corrupt_root.path(), &corrupt_home)?;
+    assert_eq!(code, Some(1));
+    let corrupt_store = find_check(&corrupt_json, "store");
+    assert_eq!(corrupt_store["status"], "fail");
+    assert!(corrupt_store["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("SQLite error 11")));
+    assert_eq!(
+        sqlite_store_fixtures::sha256_file(&corrupt_db)?,
+        corrupt_digest
+    );
+    let corrupt_text = corrupt_json.to_string();
+    for marker in [
+        "private-corrupt-home",
+        "private-corrupt-row-sentinel",
+        "synthetic_private_rows",
+    ] {
+        assert!(
+            !corrupt_text.contains(marker),
+            "doctor JSON leaked a private store marker"
+        );
+    }
+
+    // 5. Busy/locked store control: warns with SQLite error 5 (never false
+    //    corruption), preserves lock and bytes, passes after rollback.
+    let busy_root = tempfile::tempdir()?;
+    let busy_home = busy_root.path().join("private-busy-home");
+    fs::create_dir_all(&busy_home)?;
+    let busy_db = sqlite_store_fixtures::create_healthy_rollback_store(
+        &busy_home,
+        "private-busy-row-sentinel",
+    )?;
+    let busy_digest = sqlite_store_fixtures::sha256_file(&busy_db)?;
+    let writer = Connection::open(&busy_db)?;
+    writer.execute_batch("BEGIN EXCLUSIVE;")?;
+    let (_, busy_json) = run_doctor_json(busy_root.path(), &busy_home)?;
+    let busy_store = find_check(&busy_json, "store");
+    assert_eq!(busy_store["status"], "warn");
+    assert!(busy_store["message"]
+        .as_str()
+        .is_some_and(|m| m.contains("SQLite error 5")));
+    assert!(busy_store["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("coven daemon status")));
+    assert!(!busy_json.to_string().contains("private-busy-row-sentinel"));
+    // Verify lock is still held after doctor ran in its own process.
+    let reader = Connection::open_with_flags(&busy_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    reader.busy_timeout(Duration::from_millis(50))?;
+    let lock_err = reader
+        .query_row("SELECT count(*) FROM main.sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect_err("exclusive lock must still be active");
+    assert_eq!(lock_err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+    writer.execute_batch("ROLLBACK;")?;
+    drop(reader);
+    drop(writer);
+    assert_eq!(sqlite_store_fixtures::sha256_file(&busy_db)?, busy_digest);
+    sqlite_store_fixtures::assert_sqlite_integrity_ok(&busy_db)?;
+    let (_, recovered_json) = run_doctor_json(busy_root.path(), &busy_home)?;
+    assert_eq!(find_check(&recovered_json, "store")["status"], "pass");
+
+    // 6. Permission-denied store control (Unix non-root).
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        let perm_root = tempfile::tempdir()?;
+        let perm_home = perm_root.path().join("private-perm-home");
+        fs::create_dir_all(&perm_home)?;
+        let perm_db =
+            sqlite_store_fixtures::create_healthy_wal_store(&perm_home, "private-perm-row")?;
+        let perm_digest = sqlite_store_fixtures::sha256_file(&perm_db)?;
+        let guard =
+            sqlite_store_fixtures::PermissionRestoreGuard::restrict(perm_db.clone(), 0o000, 0o600)?;
+        let (code, perm_json) = run_doctor_json(perm_root.path(), &perm_home)?;
+        drop(guard);
+        assert_eq!(code, Some(1));
+        let perm_store = find_check(&perm_json, "store");
+        assert_eq!(perm_store["status"], "fail");
+        assert!(perm_store["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("permission denied")));
+        assert_ne!(
+            find_check(&perm_json, "daemon")["hint"],
+            "run: coven daemon start"
+        );
+        assert_eq!(sqlite_store_fixtures::sha256_file(&perm_db)?, perm_digest);
+        assert!(!perm_json.to_string().contains("private-perm-home"));
+        assert!(!perm_json.to_string().contains("private-perm-row"));
+    }
+
     Ok(())
 }
