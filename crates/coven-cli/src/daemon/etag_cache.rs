@@ -3,63 +3,24 @@
 //! Conditional `GET` responses (#1153) normally execute the full SQLite query,
 //! serialize the JSON body (~1.4 MB on active profiles), and BLAKE3-hash it
 //! before returning `304 Not Modified`. For unchanged `GET /sessions` and
-//! `GET /api/v1/sessions` polls, inspecting the SQLite database file header
-//! (`file_change_counter`), WAL header, and SHM `WalIndexHdr` detects any local
-//! or external SQLite commit in microseconds so matching `If-None-Match` polls
-//! short-circuit directly to `304 Not Modified`.
+//! `GET /api/v1/sessions` polls, observing SQLite's `PRAGMA data_version`
+//! through the daemon's pooled read-only observer connection detects any local
+//! or external SQLite commit without opening or closing `.sqlite3`, `-wal`, or
+//! `-shm` files outside SQLite (which on POSIX releases `fcntl` advisory locks
+//! held by other SQLite connections in the same process).
+
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+use crate::store::pool::{StorePool, StoreRevision};
 
 const MAX_CACHE_ENTRIES: usize = 64;
 /// Strictly shorter than `STALE_CREATED_REAP_INTERVAL_SECS` (60 s) so
 /// periodic reaping in `list_sessions_response` is never starved while steady
 /// high-frequency polling still hits the cache almost every time.
 const MAX_CACHE_ENTRY_AGE: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WalStamp {
-    file: FileStamp,
-    /// First 32 bytes of `coven.sqlite3-wal`: magic, format, page size,
-    /// checkpoint sequence, salts, and header checksum.
-    header: Option<[u8; 32]>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ShmStamp {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    /// Both copies of SQLite's 48-byte `WalIndexHdr` (`0..48` and `48..96`)
-    /// must match for a consistent committed state; capturing the verified
-    /// 48-byte header catches every WAL commit (`iChange`, `mxFrame`, salts,
-    /// and checksums), including frame overwrites after a passive checkpoint.
-    header: [u8; 48],
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StoreFileRevision {
-    db: FileStamp,
-    /// SQLite database header bytes `24..28` (`file_change_counter`), which
-    /// increment on every rollback-journal commit and every checkpoint.
-    db_change_counter: [u8; 4],
-    wal: Option<WalStamp>,
-    shm: Option<ShmStamp>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct EtagCacheKey {
@@ -68,7 +29,7 @@ pub(super) struct EtagCacheKey {
 }
 
 struct CachedEtag {
-    revision: StoreFileRevision,
+    revision: StoreRevision,
     etag: String,
     stored_at: Instant,
 }
@@ -108,38 +69,24 @@ pub(super) fn sessions_etag_cache_key(
     })
 }
 
-/// Captures an on-disk revision fingerprint of `coven.sqlite3`, `-wal`, and
-/// `-shm`. Returns `None` if the database does not exist yet, is a symlink,
-/// is mid-write (mismatched SHM header copies), or has an unrecovered WAL
-/// without a SHM index — forcing the caller to fall through to SQLite.
-pub(super) fn capture_store_revision(coven_home: &Path) -> Option<StoreFileRevision> {
+/// Captures SQLite's current revision through the pool's dedicated read-only
+/// observer connection. Returns `None` if no pool is attached, the store does
+/// not exist yet, the observer is busy, or SQLite reports contention/error —
+/// forcing the caller to fall through to a normal SQLite query.
+pub(super) fn capture_store_revision(
+    coven_home: &Path,
+    pool: Option<&StorePool>,
+) -> Option<StoreRevision> {
+    let pool = pool?;
     let db_path = crate::api::store_path(coven_home);
-    let (db_stamp, db_change_counter) = read_db_stamp(&db_path)?;
-    let wal_path = sidecar_path(&db_path, "-wal");
-    let shm_path = sidecar_path(&db_path, "-shm");
-
-    let wal = read_wal_stamp(&wal_path)?;
-    let shm = read_shm_stamp(&shm_path)?;
-
-    // A non-empty WAL without a valid SHM index means WAL recovery has not run
-    // yet; never serve a cached ETag against unrecovered WAL frames.
-    if wal.as_ref().is_some_and(|w| w.file.len > 0) && shm.is_none() {
-        return None;
-    }
-
-    Some(StoreFileRevision {
-        db: db_stamp,
-        db_change_counter,
-        wal,
-        shm,
-    })
+    pool.observe_store_revision(&db_path).ok().flatten()
 }
 
 /// Looks up a cached `ETag` matching `current_revision` and not older than
 /// `MAX_CACHE_ENTRY_AGE`.
 pub(super) fn lookup_cached_etag(
     key: &EtagCacheKey,
-    current_revision: &StoreFileRevision,
+    current_revision: &StoreRevision,
 ) -> Option<String> {
     let guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     let entry = guard.get(key)?;
@@ -152,7 +99,7 @@ pub(super) fn lookup_cached_etag(
 
 /// Stores a newly computed `ETag` observed while `revision` remained stable
 /// across the read.
-pub(super) fn store_cached_etag(key: EtagCacheKey, revision: StoreFileRevision, etag: String) {
+pub(super) fn store_cached_etag(key: EtagCacheKey, revision: StoreRevision, etag: String) {
     let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
         if let Some(oldest_key) = guard
@@ -171,110 +118,6 @@ pub(super) fn store_cached_etag(key: EtagCacheKey, revision: StoreFileRevision, 
             stored_at: Instant::now(),
         },
     );
-}
-
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp> {
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(FileStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
-
-fn read_db_stamp(db_path: &Path) -> Option<(FileStamp, [u8; 4])> {
-    let meta = std::fs::symlink_metadata(db_path).ok()?;
-    let stamp = file_stamp_from_meta(&meta)?;
-    if stamp.len < 100 {
-        return None;
-    }
-    let mut file = File::open(db_path).ok()?;
-    let mut counter = [0_u8; 4];
-    file.seek(SeekFrom::Start(24)).ok()?;
-    file.read_exact(&mut counter).ok()?;
-    Some((stamp, counter))
-}
-
-/// Returns `Some(None)` if the WAL does not exist, `Some(Some(stamp))` if it
-/// is readable and consistent, or `None` if it is a symlink/partial/unreadable.
-fn read_wal_stamp(wal_path: &Path) -> Option<Option<WalStamp>> {
-    let meta = match std::fs::symlink_metadata(wal_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
-    let stamp = file_stamp_from_meta(&meta)?;
-    if stamp.len == 0 {
-        return Some(Some(WalStamp {
-            file: stamp,
-            header: None,
-        }));
-    }
-    if stamp.len < 32 {
-        return None;
-    }
-    let mut file = File::open(wal_path).ok()?;
-    let mut header = [0_u8; 32];
-    file.read_exact(&mut header).ok()?;
-    Some(Some(WalStamp {
-        file: stamp,
-        header: Some(header),
-    }))
-}
-
-/// Returns `Some(None)` if the SHM file does not exist, `Some(Some(stamp))` if
-/// both copies of SQLite's 48-byte `WalIndexHdr` match, or `None` if a write
-/// is mid-flight or the file is unreadable/unusual.
-fn read_shm_stamp(shm_path: &Path) -> Option<Option<ShmStamp>> {
-    let meta = match std::fs::symlink_metadata(shm_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
-    if !meta.file_type().is_file() || meta.len() < 96 {
-        return None;
-    }
-    let mut file = File::open(shm_path).ok()?;
-    let mut buf = [0_u8; 96];
-    file.read_exact(&mut buf).ok()?;
-    if buf[..48] != buf[48..96] {
-        return None;
-    }
-    let mut header = [0_u8; 48];
-    header.copy_from_slice(&buf[..48]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(Some(ShmStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            header,
-        }))
-    }
-    #[cfg(not(unix))]
-    {
-        Some(Some(ShmStamp { header }))
-    }
 }
 
 #[cfg(test)]
@@ -303,7 +146,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let db_path = crate::api::store_path(temp.path());
         let conn = crate::store::open_store(&db_path).expect("open store");
-        let rev_before = capture_store_revision(temp.path()).expect("initial revision");
+        let pool = StorePool::default();
+        let rev_before =
+            capture_store_revision(temp.path(), Some(&pool)).expect("initial revision");
 
         conn.execute(
             "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
@@ -320,7 +165,8 @@ mod tests {
         )
         .expect("insert session");
 
-        let rev_after = capture_store_revision(temp.path()).expect("post-write revision");
+        let rev_after =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-write revision");
         assert_ne!(
             rev_before, rev_after,
             "SQLite commit must invalidate the cached store revision immediately"
