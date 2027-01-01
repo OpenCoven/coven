@@ -43,6 +43,13 @@ impl StoreLockWaitPhase {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ObservedWait {
+    pub(super) kind: StoreLockKind,
+    pub(super) phase: StoreLockWaitPhase,
+}
+
 pub(super) struct ProcessMutex {
     held: Mutex<bool>,
     released: Condvar,
@@ -293,7 +300,10 @@ pub(super) fn process_for_path(lock_path: &Path, kind: StoreLockKind) -> Result<
             return Ok(guard);
         }
         #[cfg(test)]
-        notify_process_wait();
+        {
+            notify_process_wait();
+            notify_wait_phase(kind, StoreLockWaitPhase::ProcessMutex);
+        }
         wait_for_contention_in(Some(kind), Some(StoreLockWaitPhase::ProcessMutex))?;
     }
 }
@@ -348,7 +358,12 @@ fn lock_exclusive_inner(
             }
             Err(error) if crate::state_lock::is_lock_contended(&error) => {
                 #[cfg(test)]
-                notify(path);
+                {
+                    notify(path);
+                    if let Some(kind) = kind {
+                        notify_wait_phase(kind, StoreLockWaitPhase::FileLock);
+                    }
+                }
                 if !is_scoped() {
                     return file
                         .lock_exclusive()
@@ -400,6 +415,8 @@ pub(super) fn notify(path: &Path) {
 #[cfg(test)]
 thread_local! {
     static PROCESS_WAITER: RefCell<Option<mpsc::SyncSender<()>>> = const { RefCell::new(None) };
+    static WAIT_PHASE_OBSERVER: RefCell<Option<mpsc::SyncSender<ObservedWait>>> =
+        const { RefCell::new(None) };
 }
 #[cfg(test)]
 pub(super) fn notify_process_wait() {
@@ -414,6 +431,40 @@ pub(super) fn notify_process_wait() {
 pub(super) fn observe_process_waits(sender: mpsc::SyncSender<()>) {
     PROCESS_WAITER.with(|slot| {
         slot.replace(Some(sender));
+    });
+}
+
+#[cfg(test)]
+pub(super) struct WaitPhaseObserverGuard {
+    previous: Option<mpsc::SyncSender<ObservedWait>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for WaitPhaseObserverGuard {
+    fn drop(&mut self) {
+        WAIT_PHASE_OBSERVER.with(|slot| {
+            slot.replace(self.previous.take());
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn observe_wait_phases(
+    sender: mpsc::SyncSender<ObservedWait>,
+) -> WaitPhaseObserverGuard {
+    WaitPhaseObserverGuard {
+        previous: WAIT_PHASE_OBSERVER.with(|slot| slot.replace(Some(sender))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn notify_wait_phase(kind: StoreLockKind, phase: StoreLockWaitPhase) {
+    WAIT_PHASE_OBSERVER.with(|slot| {
+        if let Some(sender) = slot.borrow().as_ref() {
+            let _ = sender.try_send(ObservedWait { kind, phase });
+        }
     });
 }
 
@@ -586,5 +637,111 @@ mod tests {
         drop(held);
         worker.join().unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn process_and_file_wait_phases_are_classified_and_observed_independently() {
+        let home = tempfile::tempdir().unwrap();
+        let lock_path = home.path().join(".devices.lock");
+        let _ = crate::state_lock::open_lock_file(&lock_path).unwrap();
+
+        // 1. Process-mutex wait phase
+        let held_process = process_mutex_for(&lock_path).lock_blocking().unwrap();
+        let worker_path = lock_path.clone();
+        let (phase_tx, phase_rx) = mpsc::sync_channel(4);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result = during_startup_with_budget(Duration::from_millis(40), || {
+                process_for_path(&worker_path, StoreLockKind::DeviceRegistry).map(drop)
+            });
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed_process = phase_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let process_err = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        drop(held_process);
+        worker.join().unwrap();
+        assert_eq!(
+            observed_process,
+            ObservedWait {
+                kind: StoreLockKind::DeviceRegistry,
+                phase: StoreLockWaitPhase::ProcessMutex,
+            }
+        );
+        assert!(
+            process_err.contains("store=device-registry")
+                && process_err.contains("wait=process-mutex"),
+            "missing process-mutex classification: {process_err}"
+        );
+        assert!(
+            !process_err.contains(&home.path().display().to_string()),
+            "deadline error leaked profile path: {process_err}"
+        );
+
+        // 2. File-lock wait phase
+        let held_file = crate::state_lock::open_lock_file(&lock_path).unwrap();
+        held_file.lock_exclusive().unwrap();
+        let worker_path = lock_path.clone();
+        let (phase_tx, phase_rx) = mpsc::sync_channel(4);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let file = crate::state_lock::open_lock_file(&worker_path).unwrap();
+            let result = during_startup_with_budget(Duration::from_millis(40), || {
+                lock_exclusive_for(&file, &worker_path, StoreLockKind::DeviceRegistry)
+            });
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed_file = phase_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let file_err = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        FileExt::unlock(&held_file).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            observed_file,
+            ObservedWait {
+                kind: StoreLockKind::DeviceRegistry,
+                phase: StoreLockWaitPhase::FileLock,
+            }
+        );
+        assert!(
+            file_err.contains("store=device-registry") && file_err.contains("wait=file-lock"),
+            "missing file-lock classification: {file_err}"
+        );
+        assert!(
+            !file_err.contains(&home.path().display().to_string()),
+            "deadline error leaked profile path: {file_err}"
+        );
+    }
+
+    #[test]
+    fn per_path_process_mutexes_isolate_independent_profiles() {
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        let lock_a = profile_a.path().join(".devices.lock");
+        let lock_b = profile_b.path().join(".devices.lock");
+
+        let _held_a = process_mutex_for(&lock_a).lock_blocking().unwrap();
+        let started = Instant::now();
+        during_startup(|| {
+            let _guard_b = process_for_path(&lock_b, StoreLockKind::DeviceRegistry)?;
+            assert_eq!(
+                CONTENTION_BUDGET.with(Cell::get),
+                Some(STARTUP_LOCK_BUDGET),
+                "unrelated profile lock must not consume contention budget"
+            );
+            Ok(())
+        })
+        .expect("profile B must not contend with profile A process lock");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "profile B waited unexpectedly: {:?}",
+            started.elapsed()
+        );
     }
 }

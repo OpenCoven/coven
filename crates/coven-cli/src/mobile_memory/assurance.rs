@@ -1426,7 +1426,101 @@ mod tests {
             !error.contains("poisoned"),
             "ordinary contention was mislabeled: {error}"
         );
+        assert!(
+            error.contains("store=assurance-challenges") && error.contains("wait=process-mutex"),
+            "missing challenge process-mutex wait classification: {error}"
+        );
         assert!(AssuranceChallengeStore::load(home.path()).is_ok());
+    }
+
+    #[test]
+    fn startup_assurance_locks_isolate_profiles_and_classify_key_wait_phases() {
+        use super::super::store_lock::{
+            during_startup, observe_wait_phases, process_mutex_for, ObservedWait, StoreLockKind,
+            StoreLockWaitPhase,
+        };
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        let challenge_lock_a = ensure_private_mobile_dir(profile_a.path())
+            .unwrap()
+            .join(ASSURANCE_CHALLENGE_LOCK_FILE);
+        let key_lock_a = ensure_private_mobile_dir(profile_a.path())
+            .unwrap()
+            .join(AUTHORIZATION_KEY_LOCK_FILE);
+
+        let _held_challenge_a = process_mutex_for(&challenge_lock_a)
+            .lock_blocking()
+            .unwrap();
+        let _held_key_a = process_mutex_for(&key_lock_a).lock_blocking().unwrap();
+        during_startup(|| {
+            AssuranceChallengeStore::load(profile_b.path())?;
+            AuthorizationKeyRegistry::load(profile_b.path())?;
+            Ok(())
+        })
+        .expect("profile B assurance stores must not block on profile A process locks");
+        drop(_held_challenge_a);
+
+        // Same-profile authorization-key process-mutex contention
+        let worker_home = profile_a.path().to_owned();
+        let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result = during_startup(|| AuthorizationKeyRegistry::load(&worker_home)).map(drop);
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed = phase_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let error = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        drop(_held_key_a);
+        worker.join().unwrap();
+        assert_eq!(
+            observed,
+            ObservedWait {
+                kind: StoreLockKind::AuthorizationKeys,
+                phase: StoreLockWaitPhase::ProcessMutex,
+            }
+        );
+        assert!(
+            error.contains("store=authorization-keys") && error.contains("wait=process-mutex"),
+            "missing key process-mutex classification: {error}"
+        );
+
+        // Same-profile authorization-key file-lock contention
+        let held_file = crate::state_lock::open_lock_file(&key_lock_a).unwrap();
+        held_file.lock_exclusive().unwrap();
+        let worker_home = profile_a.path().to_owned();
+        let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result = during_startup(|| AuthorizationKeyRegistry::load(&worker_home)).map(drop);
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed = phase_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let error = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        FileExt::unlock(&held_file).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            observed,
+            ObservedWait {
+                kind: StoreLockKind::AuthorizationKeys,
+                phase: StoreLockWaitPhase::FileLock,
+            }
+        );
+        assert!(
+            error.contains("store=authorization-keys") && error.contains("wait=file-lock"),
+            "missing key file-lock classification: {error}"
+        );
     }
     use super::super::grant::{DeviceActionIntent, DeviceScope, DEVICE_ACTION_VERSION};
     use super::*;
