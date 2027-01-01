@@ -3122,6 +3122,67 @@ fn owner_retry_after_stage_sync_uses_a_new_publication_identity() -> Result<()> 
 }
 
 #[test]
+fn owner_retry_reclaims_proven_own_stages_before_global_stage_admission() -> Result<()> {
+    run_lifecycle_journey("restore-own-stage-capacity-retry", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let first = request_restore(fixture, &id)?;
+        anyhow::ensure!(first.status == 200 && fs::read(&pending)? == original, "{first:?}");
+        fixture.stop_daemon()?;
+        fs::remove_file(&pending)?;
+        let conn = fixture.store()?;
+        let (submission, receipt, detail): (i64, i64, String) = conn.query_row(
+            "SELECT s.id,r.id,s.detail FROM ward_audit s JOIN ward_audit r
+             ON r.proposal_id=s.proposal_id WHERE s.proposal_id=?1
+             AND s.event_type='proposal_submitted' AND r.event_type='validation_verdict'
+             AND r.decision='proposal-restore'",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let digest = serde_json::from_str::<Value>(&detail)?["windowReplayV1"]
+            .as_str().context("submission replay digest")?.to_owned();
+        let pending_name = pending.file_name().and_then(|name| name.to_str())
+            .context("pending basename")?;
+        let mut stages = Vec::new();
+        for _ in 0..64 {
+            let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+            fs::write(fixture.coven_home.join("pending").join(&stage_name), &original)?;
+            conn.execute(
+                "INSERT INTO coven_restore_publications
+                 (proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+                 VALUES (?1,?2,?3,?4,?5,?6,'retired')",
+                rusqlite::params![id, submission, receipt, stage_name, pending_name, digest],
+            )?;
+            stages.push(stage_name);
+        }
+        anyhow::ensure!(conn.execute(
+            "UPDATE coven_restore_publication_capacity SET per_window_limit=66 WHERE singleton=1",
+            [],
+        )? == 1);
+        drop(conn);
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && retry.body["writeApplied"] == json!(false),
+            "proven own stages blocked retry: {retry:?}");
+        let conn = fixture.store()?;
+        let (rows, receipts): (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(rows == 66 && receipts == 1 && fs::read(&pending)? == original
+            && damaged.exists() && stages.iter().all(|name| !fixture.coven_home.join("pending").join(name).exists())
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+            "unexpected own-stage retry: {rows} rows, {receipts} receipts");
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        write_evidence(fixture, "own-stage-capacity-retry", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
 fn owner_publication_row_limit_rolls_back_a_new_restore_receipt() -> Result<()> {
     run_lifecycle_journey("restore-publication-row-limit", |fixture, capability| {
         let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
