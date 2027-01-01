@@ -19,8 +19,8 @@ fn restore_publication_schema_is_idempotent_and_rejects_foreign_key_or_shape_dri
     assert!(table.contains("stage_name TEXT NOT NULL UNIQUE"));
     let bad_reference = conn.execute(
         "INSERT INTO coven_restore_publications
-         (publication_id,proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
-         VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',999999,NULL,'.stage','pending.json',?1,'prepared')",
+         (proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+         VALUES ('00000000-0000-0000-0000-000000000002',999999,NULL,'.stage','pending.json',?1,'prepared')",
         ["00".repeat(32)],
     );
     assert!(

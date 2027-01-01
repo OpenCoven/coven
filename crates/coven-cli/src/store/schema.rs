@@ -9,6 +9,20 @@ use super::{
 };
 
 pub const DEFAULT_WARD_AUDIT_CAPACITY_BYTES: u64 = 256 * 1024 * 1024;
+const RESTORE_PUBLICATIONS_TABLE_SQL: &str = "CREATE TABLE coven_restore_publications (
+            publication_id INTEGER PRIMARY KEY,
+            proposal_id TEXT NOT NULL,
+            submission_id INTEGER NOT NULL REFERENCES ward_audit(id),
+            restore_receipt_id INTEGER REFERENCES ward_audit(id),
+            stage_name TEXT NOT NULL UNIQUE,
+            pending_name TEXT NOT NULL,
+            replay_sha256 TEXT NOT NULL CHECK (length(replay_sha256) = 64),
+            state TEXT NOT NULL CHECK (state IN ('prepared','durable','retired')),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+            state_changed_at TEXT
+        )";
+const RESTORE_PUBLICATIONS_INDEX_SQL: &str = "CREATE INDEX coven_restore_publications_by_proposal
+            ON coven_restore_publications(proposal_id, publication_id)";
 pub const WARD_AUDIT_WAL_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
 const FTS_BACKFILL_BATCH_SIZE: i64 = 1_000;
 const FTS_BACKFILL_COMPLETE_KEY: &str = "events_fts_backfill_complete";
@@ -679,6 +693,7 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
         ",
     )
     .context("failed to initialize Coven store schema")?;
+    ensure_restore_publications_schema(conn)?;
     // The per-familiar surface baseline manifest is idempotent. The Ward audit
     // ledger ran before this transaction because legacy migration SQL owns its
     // own transaction.
@@ -761,6 +776,46 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
 
     backfill_events_fts_if_needed(conn)?;
 
+    Ok(())
+}
+
+/// Local publication identity is separate from the canonical Ward audit schema.
+/// A name collision with a different table or index must not silently accept
+/// weaker constraints on the durable receipt and stage binding.
+fn ensure_restore_publications_schema(conn: &Connection) -> Result<()> {
+    for (object_type, name, expected) in [
+        (
+            "table",
+            "coven_restore_publications",
+            RESTORE_PUBLICATIONS_TABLE_SQL,
+        ),
+        (
+            "index",
+            "coven_restore_publications_by_proposal",
+            RESTORE_PUBLICATIONS_INDEX_SQL,
+        ),
+    ] {
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
+                params![object_type, name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_none() {
+            conn.execute_batch(expected)
+                .with_context(|| format!("creating restore publication schema {name}"))?;
+        }
+        let actual: String = conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
+            params![object_type, name],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            actual == expected,
+            "unsupported restore publication schema for {name}"
+        );
+    }
     Ok(())
 }
 
