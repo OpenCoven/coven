@@ -32,12 +32,14 @@ const PROJECT_ID: &str = "project-alpha";
 const RUNTIME_ID: &str = "runtime-coven-agents-fixture";
 
 fn activate_experiment(coven_home: &Path) -> Result<()> {
-    let root = coven_home.join("test-fixtures");
-    let dir = root.join("native-agent-experiment");
+    let dir = coven_home
+        .join("test-fixtures")
+        .join("native-agent-experiment");
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let root = coven_home.join("test-fixtures");
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
@@ -68,11 +70,21 @@ fn effect_ledger_count(coven_home: &Path) -> usize {
     }
 }
 
+struct TurnBinding<'a> {
+    familiar_id: &'a str,
+    project_id: &'a str,
+    runtime_id: &'a str,
+}
+
+const DEFAULT_BINDING: TurnBinding<'static> = TurnBinding {
+    familiar_id: FAMILIAR_ID,
+    project_id: PROJECT_ID,
+    runtime_id: RUNTIME_ID,
+};
+
 fn turn_payload(
     conversation_id: &str,
-    familiar_id: &str,
-    project_id: &str,
-    runtime_id: &str,
+    binding: &TurnBinding<'_>,
     run_id: &str,
     invocation_id: &str,
     expected_revision: u64,
@@ -82,9 +94,9 @@ fn turn_payload(
     json!({
         "capability": EXPERIMENT_CAPABILITY,
         "conversationId": conversation_id,
-        "familiarId": familiar_id,
-        "projectId": project_id,
-        "runtimeId": runtime_id,
+        "familiarId": binding.familiar_id,
+        "projectId": binding.project_id,
+        "runtimeId": binding.runtime_id,
         "runId": run_id,
         "invocationId": invocation_id,
         "expectedRevision": expected_revision,
@@ -141,9 +153,7 @@ fn real_daemon_restart_continues_conversation_without_repeating_tool_effect() ->
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-1",
                 &inv1,
                 0,
@@ -234,9 +244,7 @@ fn real_daemon_restart_continues_conversation_without_repeating_tool_effect() ->
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-2",
                 &inv2,
                 1,
@@ -347,9 +355,7 @@ fn real_daemon_stale_revision_and_binding_mismatches_fail_without_mutation() -> 
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-1",
                 &inv1,
                 0,
@@ -371,9 +377,7 @@ fn real_daemon_stale_revision_and_binding_mismatches_fail_without_mutation() -> 
                 fixture,
                 &turn_payload(
                     conversation_id,
-                    FAMILIAR_ID,
-                    PROJECT_ID,
-                    RUNTIME_ID,
+                    &DEFAULT_BINDING,
                     "run-stale",
                     &inv,
                     stale_rev,
@@ -412,9 +416,11 @@ fn real_daemon_stale_revision_and_binding_mismatches_fail_without_mutation() -> 
                 fixture,
                 &turn_payload(
                     conversation_id,
-                    familiar,
-                    project,
-                    runtime,
+                    &TurnBinding {
+                        familiar_id: familiar,
+                        project_id: project,
+                        runtime_id: runtime,
+                    },
                     "run-mismatch",
                     &inv,
                     1,
@@ -453,9 +459,7 @@ fn real_daemon_stale_revision_and_binding_mismatches_fail_without_mutation() -> 
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-2",
                 &inv_ok,
                 1,
@@ -484,9 +488,7 @@ fn real_daemon_rejects_reused_tool_call_id_before_tool_execution_after_restart()
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-1",
                 &inv1,
                 0,
@@ -506,9 +508,7 @@ fn real_daemon_rejects_reused_tool_call_id_before_tool_execution_after_restart()
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-dup",
                 &inv_dup,
                 1,
@@ -544,9 +544,7 @@ fn real_daemon_rejects_reused_tool_call_id_before_tool_execution_after_restart()
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-2",
                 &inv_fresh,
                 1,
@@ -578,9 +576,7 @@ fn real_daemon_distinguishes_completed_replay_refusal_and_recovery_required_acro
         let inv_completed = Uuid::new_v4().to_string();
         let completed_payload = turn_payload(
             conversation_id,
-            FAMILIAR_ID,
-            PROJECT_ID,
-            RUNTIME_ID,
+            &DEFAULT_BINDING,
             "run-1",
             &inv_completed,
             0,
@@ -596,9 +592,7 @@ fn real_daemon_distinguishes_completed_replay_refusal_and_recovery_required_acro
         let inv_rejected = Uuid::new_v4().to_string();
         let rejected_payload = turn_payload(
             conversation_id,
-            FAMILIAR_ID,
-            PROJECT_ID,
-            RUNTIME_ID,
+            &DEFAULT_BINDING,
             "run-rejected",
             &inv_rejected,
             9,
@@ -614,9 +608,7 @@ fn real_daemon_distinguishes_completed_replay_refusal_and_recovery_required_acro
         let inv_unknown = Uuid::new_v4().to_string();
         let unknown_payload = turn_payload(
             conversation_id,
-            FAMILIAR_ID,
-            PROJECT_ID,
-            RUNTIME_ID,
+            &DEFAULT_BINDING,
             "run-unknown",
             &inv_unknown,
             1,
@@ -664,9 +656,7 @@ fn real_daemon_distinguishes_completed_replay_refusal_and_recovery_required_acro
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-1",
                 &inv_completed,
                 0,
@@ -685,9 +675,11 @@ fn real_daemon_distinguishes_completed_replay_refusal_and_recovery_required_acro
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                "project-tampered",
-                RUNTIME_ID,
+                &TurnBinding {
+                    familiar_id: FAMILIAR_ID,
+                    project_id: "project-tampered",
+                    runtime_id: RUNTIME_ID,
+                },
                 "run-1",
                 &inv_completed,
                 0,
@@ -761,9 +753,7 @@ fn real_daemon_fails_closed_on_malformed_run_item_and_unsupported_schema_version
                 fixture,
                 &turn_payload(
                     conv,
-                    FAMILIAR_ID,
-                    PROJECT_ID,
-                    RUNTIME_ID,
+                    &DEFAULT_BINDING,
                     "run-1",
                     &inv,
                     0,
@@ -805,9 +795,7 @@ fn real_daemon_fails_closed_on_malformed_run_item_and_unsupported_schema_version
             fixture,
             &turn_payload(
                 "conv-corrupt-item",
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-2",
                 &Uuid::new_v4().to_string(),
                 1,
@@ -845,9 +833,7 @@ fn real_daemon_fails_closed_on_malformed_run_item_and_unsupported_schema_version
                 fixture,
                 &turn_payload(
                     conv,
-                    FAMILIAR_ID,
-                    PROJECT_ID,
-                    RUNTIME_ID,
+                    &DEFAULT_BINDING,
                     "run-2",
                     &Uuid::new_v4().to_string(),
                     1,
@@ -892,9 +878,7 @@ fn real_daemon_cancellation_before_settlement_has_explicit_restart_behavior() ->
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-1",
                 &inv1,
                 0,
@@ -913,9 +897,7 @@ fn real_daemon_cancellation_before_settlement_has_explicit_restart_behavior() ->
         let inv_cancelled = Uuid::new_v4().to_string();
         let cancelled_payload = turn_payload(
             conversation_id,
-            FAMILIAR_ID,
-            PROJECT_ID,
-            RUNTIME_ID,
+            &DEFAULT_BINDING,
             "run-cancel-clean",
             &inv_cancelled,
             1,
@@ -944,9 +926,7 @@ fn real_daemon_cancellation_before_settlement_has_explicit_restart_behavior() ->
         let inv_unsettled = Uuid::new_v4().to_string();
         let unsettled_payload = turn_payload(
             conversation_id,
-            FAMILIAR_ID,
-            PROJECT_ID,
-            RUNTIME_ID,
+            &DEFAULT_BINDING,
             "run-cancel-unsettled",
             &inv_unsettled,
             1,
@@ -1044,9 +1024,7 @@ fn real_daemon_cancellation_before_settlement_has_explicit_restart_behavior() ->
             fixture,
             &turn_payload(
                 conversation_id,
-                FAMILIAR_ID,
-                PROJECT_ID,
-                RUNTIME_ID,
+                &DEFAULT_BINDING,
                 "run-after-cancel",
                 &inv_continue,
                 1,
