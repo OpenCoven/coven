@@ -19,8 +19,39 @@ pub(crate) const MAX_PENDING_PROPOSALS: usize = 64;
 /// room for several maximum-size encoded proposals while placing a meaningful
 /// ceiling on persistent disk use and aggregate parse work.
 pub(crate) const MAX_PENDING_PROPOSAL_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(test)]
 const MAX_RECORDED_RESTORE_STAGES: usize = 64;
+#[cfg(test)]
 const MAX_RECORDED_RESTORE_STAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecordedStageCapacity {
+    count_limit: usize,
+    bytes_limit: u64,
+}
+
+impl RecordedStageCapacity {
+    #[cfg(test)]
+    const DEFAULT: Self = Self {
+        count_limit: MAX_RECORDED_RESTORE_STAGES,
+        bytes_limit: MAX_RECORDED_RESTORE_STAGE_BYTES,
+    };
+}
+
+pub(crate) fn recorded_stage_capacity(
+    conn: &rusqlite::Connection,
+) -> Result<RecordedStageCapacity> {
+    let (count, bytes): (i64, i64) = conn.query_row(
+        "SELECT count_limit,bytes_limit FROM coven_restore_stage_capacity WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    anyhow::ensure!(count > 0 && bytes > 0, "invalid restoration stage capacity");
+    Ok(RecordedStageCapacity {
+        count_limit: usize::try_from(count)?,
+        bytes_limit: u64::try_from(bytes)?,
+    })
+}
 pub(crate) const PROPOSAL_SCHEDULER_BATCH_LIMIT: usize = 16;
 /// Human review should complete well inside a month; terminally rejecting
 /// older proposals prevents abandoned decisions from reserving quota forever.
@@ -142,8 +173,9 @@ impl ProposalStoreLock {
         home: &Path,
         path: &Path,
         incoming_bytes: u64,
+        capacity: RecordedStageCapacity,
     ) -> Result<()> {
-        self.check_recorded_stage_capacity_excluding(home, path, incoming_bytes, &[])
+        self.check_recorded_stage_capacity_excluding(home, path, incoming_bytes, &[], capacity)
     }
 
     pub(crate) fn check_recorded_stage_capacity_after_retirement(
@@ -153,10 +185,11 @@ impl ProposalStoreLock {
         incoming_bytes: u64,
         stages: &[String],
         replay: &[u8],
+        capacity: RecordedStageCapacity,
     ) -> Result<()> {
         self.verify_recorded_stages(home, stages, replay)
             .context(RecordedStageProofFailure)?;
-        self.check_recorded_stage_capacity_excluding(home, path, incoming_bytes, stages)
+        self.check_recorded_stage_capacity_excluding(home, path, incoming_bytes, stages, capacity)
     }
 
     fn check_recorded_stage_capacity_excluding(
@@ -165,12 +198,13 @@ impl ProposalStoreLock {
         path: &Path,
         incoming_bytes: u64,
         proven_retiring_stages: &[String],
+        capacity: RecordedStageCapacity,
     ) -> Result<()> {
         let dir = home.join("pending");
         anyhow::ensure!(path.parent() == Some(dir.as_path()));
         let usage = pending_proposal_usage(&dir, Some(path))?;
         validate_quota(usage, incoming_bytes)?;
-        validate_recorded_stage_quota(&dir, incoming_bytes, proven_retiring_stages)
+        validate_recorded_stage_quota(&dir, incoming_bytes, proven_retiring_stages, capacity)
     }
 
     pub(crate) fn verify_and_sync_recorded_pending(
@@ -539,6 +573,7 @@ fn validate_recorded_stage_quota(
     directory: &Path,
     incoming_bytes: u64,
     proven_retiring_stages: &[String],
+    capacity: RecordedStageCapacity,
 ) -> Result<()> {
     let mut count = 0_usize;
     let mut bytes = 0_u64;
@@ -562,10 +597,10 @@ fn validate_recorded_stage_quota(
         count = count.saturating_add(1);
         bytes = bytes.saturating_add(metadata.len());
     }
-    if count.saturating_add(1) > MAX_RECORDED_RESTORE_STAGES {
+    if count.saturating_add(1) > capacity.count_limit {
         return Err(RecordedStageQuotaExceeded::Count.into());
     }
-    if bytes.saturating_add(incoming_bytes) > MAX_RECORDED_RESTORE_STAGE_BYTES {
+    if bytes.saturating_add(incoming_bytes) > capacity.bytes_limit {
         return Err(RecordedStageQuotaExceeded::Bytes.into());
     }
     Ok(())
@@ -648,6 +683,7 @@ impl ProposalStoreLock {
         path: &Path,
         stage_name: &str,
         body: &[u8],
+        capacity: RecordedStageCapacity,
     ) -> Result<()> {
         let dir = home.join("pending");
         anyhow::ensure!(path.parent() == Some(dir.as_path()));
@@ -655,7 +691,7 @@ impl ProposalStoreLock {
             valid_recorded_stage_name(stage_name),
             "invalid recorded restoration stage name"
         );
-        self.check_recorded_stage_capacity(home, path, body.len() as u64)?;
+        self.check_recorded_stage_capacity(home, path, body.len() as u64, capacity)?;
         let stage_path = dir.join(stage_name);
         let mut options = fs::OpenOptions::new();
         options.create_new(true).write(true);
@@ -1162,7 +1198,13 @@ mod tests {
         fs::write(&stage, b"surviving interrupted stage")?;
         let lock = lock_for_restore(temp.path())?;
         assert!(lock
-            .publish_recorded(temp.path(), &path, &name, b"new replay")
+            .publish_recorded(
+                temp.path(),
+                &path,
+                &name,
+                b"new replay",
+                RecordedStageCapacity::DEFAULT
+            )
             .is_err());
         assert_eq!(fs::read(&stage)?, b"surviving interrupted stage");
         assert!(!path.exists());
@@ -1204,7 +1246,13 @@ mod tests {
         let stage = format!(".restore-{}.staged", Uuid::new_v4());
         let lock = lock_for_restore(temp.path())?;
         let error = lock
-            .publish_recorded(temp.path(), &path, &stage, b"replay")
+            .publish_recorded(
+                temp.path(),
+                &path,
+                &stage,
+                b"replay",
+                RecordedStageCapacity::DEFAULT,
+            )
             .expect_err("the stage budget must hold the new publication");
         assert!(recorded_stage_quota_failure(&error));
         assert!(!pending.join(stage).exists() && !path.exists());
@@ -1222,7 +1270,13 @@ mod tests {
         let stage = format!(".restore-{}.staged", Uuid::new_v4());
         let lock = lock_for_restore(temp.path())?;
         let error = lock
-            .publish_recorded(temp.path(), &path, &stage, b"x")
+            .publish_recorded(
+                temp.path(),
+                &path,
+                &stage,
+                b"x",
+                RecordedStageCapacity::DEFAULT,
+            )
             .expect_err("the stage byte budget must hold the new publication");
         assert!(recorded_stage_quota_failure(&error));
         assert!(!pending.join(stage).exists() && !path.exists());

@@ -23,6 +23,7 @@ struct Publication {
     publication_id: i64,
     stage_name: String,
     retired_stages: Vec<String>,
+    stage_capacity: crate::proposal_store::RecordedStageCapacity,
 }
 
 enum Decision {
@@ -569,10 +570,13 @@ pub(in crate::api) fn restore(
                 log::warn!("restore could not retire verified old stages for {id}: {error}");
                 return refused(503, "restore-publication-unconfirmed");
             }
-            if let Err(error) =
-                item.lock
-                    .publish_recorded(home, &item.path, &item.stage_name, &item.bytes)
-            {
+            if let Err(error) = item.lock.publish_recorded(
+                home,
+                &item.path,
+                &item.stage_name,
+                &item.bytes,
+                item.stage_capacity,
+            ) {
                 log::warn!("restore validated but publication not confirmed for {id}: {error}");
                 return refused(503, "restore-publication-unconfirmed");
             }
@@ -777,6 +781,7 @@ fn validate(
         }
     };
     ensure_publication_row_capacity(conn, &id)?;
+    let stage_capacity = crate::proposal_store::recorded_stage_capacity(conn)?;
     let retired_stages = conn
         .prepare(
             "SELECT stage_name FROM coven_restore_publications
@@ -790,6 +795,7 @@ fn validate(
         bytes.len() as u64,
         &retired_stages,
         &bytes,
+        stage_capacity,
     )?;
     conn.execute(
         "UPDATE coven_restore_publications SET state='retired',
@@ -831,5 +837,6 @@ fn validate(
         publication_id,
         stage_name,
         retired_stages,
+        stage_capacity,
     }))
 }

@@ -836,7 +836,13 @@ fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()>
             return Ok(None);
         }
         ensure_publication_row_capacity(conn, id)?;
-        lock.check_recorded_stage_capacity(home, &dir.join(&pending_name), body.len() as u64)?;
+        let stage_capacity = crate::proposal_store::recorded_stage_capacity(conn)?;
+        lock.check_recorded_stage_capacity(
+            home,
+            &dir.join(&pending_name),
+            body.len() as u64,
+            stage_capacity,
+        )?;
         anyhow::ensure!(
             conn.execute(
                 "UPDATE coven_window_replay SET visibility_interrupted=1 WHERE proposal_id=?1",
@@ -849,12 +855,18 @@ fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()>
              VALUES (?1,?2,?3,?4,?5,?6,'prepared')",
             rusqlite::params![id,submission_id,receipt_id,stage_name,pending_name,digest],
         )?;
-        Ok(Some(conn.last_insert_rowid()))
+        Ok(Some((conn.last_insert_rowid(), stage_capacity)))
     })?;
-    let Some(publication_id) = publication_id else {
+    let Some((publication_id, stage_capacity)) = publication_id else {
         return Ok(());
     };
-    lock.publish_recorded(home, &dir.join(&pending_name), &stage_name, &body)?;
+    lock.publish_recorded(
+        home,
+        &dir.join(&pending_name),
+        &stage_name,
+        &body,
+        stage_capacity,
+    )?;
     store::durable_transaction(conn, || {
         anyhow::ensure!(
             lock.verify_and_sync_recorded_pending(home, &dir.join(&pending_name), &body)?,

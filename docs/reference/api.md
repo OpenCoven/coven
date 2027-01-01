@@ -447,6 +447,8 @@ updates and deletes.
 
 To expand row capacity, stop the daemon and take and verify a consistent backup of `coven.sqlite3`, including committed WAL content. Choose limits that fit the storage budget, then raise `per_window_limit` and, if needed, `store_limit` in the singleton `coven_restore_publication_capacity` row of the stopped database. Confirm the updated values before restarting and retrying the owner request. Coven does not prune publication rows automatically; keep the backup and never delete recorded publication identities to make space. A malformed capacity table fails closed at store initialization; a missing singleton row is initialized to the defaults.
 
+The separate `coven_restore_stage_capacity` singleton persists the global admission limits for temporary restoration stages: 64 files and 67,108,864 bytes by default. A stage count or byte exhaustion returns `503 restore-publication-capacity-exceeded`; Ward ledger exhaustion remains `507 ward_audit_capacity_exceeded`. To expand stage capacity, stop the daemon, take and verify a consistent backup including committed WAL content, and update the positive `count_limit` or `bytes_limit` in the stopped database. Confirm the persisted values, restart, and retry through owner IPC. Choose limits within the available disk and bounded artifact-inventory budget. Expansion does not authorize deletion of stages, publication rows, unknown files or replay evidence; a malformed table fails closed at startup.
+
 Before JSON parsing, list, detail, approval, recovery, and scheduler paths
 require a regular file and preflight logical metadata size. Invalid,
 non-regular, corrupt, or globally oversized scheduler/list candidates move to
