@@ -1284,6 +1284,46 @@ mod tests {
     }
 
     #[test]
+    fn expanded_stage_limit_cannot_exceed_complete_inventory_headroom() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pending = temp.path().join("pending");
+        let quarantine = pending.join("quarantine");
+        fs::create_dir_all(&quarantine)?;
+        let path = pending_path(temp.path());
+        let lock = lock_for_restore(temp.path())?;
+        for index in 0..4094 {
+            fs::File::create(quarantine.join(format!("entry-{index}")))?;
+        }
+        let expanded = RecordedStageCapacity {
+            count_limit: 5000,
+            bytes_limit: MAX_RECORDED_RESTORE_STAGE_BYTES,
+        };
+        let full = lock
+            .check_recorded_stage_capacity(temp.path(), &path, 1, expanded)
+            .expect_err("one new stage would exceed the complete census bound");
+        assert!(recorded_stage_quota_failure(&full), "{full:#}");
+        fs::remove_file(quarantine.join("entry-4093"))?;
+        let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+        let stage = pending.join(&stage_name);
+        fs::write(&stage, b"x")?;
+        lock.check_recorded_stage_capacity_after_retirement(
+            temp.path(),
+            &path,
+            1,
+            std::slice::from_ref(&stage_name),
+            b"x",
+            expanded,
+        )?;
+        let still_full = lock
+            .check_recorded_stage_capacity(temp.path(), &path, 1, expanded)
+            .expect_err("the old stage has not actually retired yet");
+        assert!(recorded_stage_quota_failure(&still_full));
+        fs::remove_file(stage)?;
+        lock.check_recorded_stage_capacity(temp.path(), &path, 1, expanded)?;
+        Ok(())
+    }
+
+    #[test]
     fn single_proposal_over_global_bytes_is_rejected_without_staging_residue() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = pending_path(temp.path());
