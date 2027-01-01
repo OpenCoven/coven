@@ -293,7 +293,7 @@ pub fn read_verified_record(
     if !ensure_non_symlink_dir(&cache_dir) {
         return None;
     }
-    let cache_path = cache_dir.join(CACHE_FILE_NAME);
+    let cache_path = cache_file_path(coven_home);
     let file = open_cache_file_no_follow(&cache_path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_CACHE_BYTES + 1)
@@ -384,7 +384,7 @@ pub fn write_atomic_record(coven_home: &Path, record: &CapabilityCacheRecord) ->
         Err(error) => return Err(error.into()),
     }
 
-    let cache_path = cache_dir.join(CACHE_FILE_NAME);
+    let cache_path = cache_file_path(coven_home);
     match fs::symlink_metadata(&cache_path) {
         Ok(meta) => {
             ensure!(

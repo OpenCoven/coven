@@ -24,6 +24,7 @@ mod api;
 mod api_health;
 mod api_response;
 mod api_routes;
+mod bootstrap;
 mod capabilities;
 mod chat_context_admission;
 mod chat_workspace_policy;
