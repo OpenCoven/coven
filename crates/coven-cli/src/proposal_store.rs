@@ -824,10 +824,19 @@ fn recorded_stage_file_identity(_file: &fs::File) -> Result<(u64, u128)> {
 }
 
 fn retire_verified_recorded_stage(
-    _home: &Path,
+    home: &Path,
     stage: VerifiedRecordedStage,
-    _replay: &[u8],
+    replay: &[u8],
 ) -> Result<()> {
+    // Reopen without following links immediately before unlink. Equal bytes
+    // at the same pathname are insufficient if another file replaced the
+    // one whose derivative authority was proven above.
+    let current = verified_recorded_stage(home, &stage.name, replay)?
+        .context("recorded stage disappeared before retirement")?;
+    anyhow::ensure!(
+        current.identity == stage.identity && current.path == stage.path,
+        "recorded stage identity changed before retirement"
+    );
     fs::remove_file(&stage.path)?;
     crate::durable_fs::sync_parent(&stage.path)
 }
