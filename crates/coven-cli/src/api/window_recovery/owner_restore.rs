@@ -328,6 +328,19 @@ pub(super) fn retire_uncertain_automatic_for_retry(
 /// complete inventory and committed binding inside the write transaction.
 /// A retained replay still has to prove out for the ordinary damaged-window
 /// decision; total replay loss uses the separate orphan decision.
+fn exact_publication_names_absent(home: &Path, pending_name: &str) -> Result<bool> {
+    let pending = home.join("pending");
+    for suffix in ["", ".approve.deciding", ".reject.deciding"] {
+        let path = pending.join(format!("{pending_name}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn retire_empty_prepared_for_settlement(
     home: &Path,
     conn: &rusqlite::Connection,
@@ -396,6 +409,12 @@ pub(super) fn retire_empty_prepared_for_settlement(
                     crate::threads_gate::familiar_weave_id(&window.familiar).0
                 )
         {
+            return Ok(());
+        }
+        // Census classifies a nonregular exact pathname as untrusted. It is
+        // still publication evidence, including a dangling symlink, and must
+        // not be mistaken for an absent pending or decision claim.
+        if !exact_publication_names_absent(home, pending_name)? {
             return Ok(());
         }
         let bound_submission: bool = conn.query_row(

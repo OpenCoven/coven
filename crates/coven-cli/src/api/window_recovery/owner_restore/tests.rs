@@ -7,6 +7,31 @@
 //! journeys in `threads_audit_lifecycle_cases.rs` add a real crash.
 use super::*;
 
+#[test]
+fn exact_publication_name_requires_nofollow_absence() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let pending = temp.path().join("pending");
+    fs::create_dir(&pending)?;
+    let name = "synthetic-proposal.json";
+    assert!(exact_publication_names_absent(temp.path(), name)?);
+    let exact = pending.join(name);
+    fs::create_dir(&exact)?;
+    assert!(!exact_publication_names_absent(temp.path(), name)?);
+    fs::remove_dir(&exact)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing-target", &exact)?;
+        assert!(!exact_publication_names_absent(temp.path(), name)?);
+        fs::remove_file(&exact)?;
+    }
+    let claim = pending.join(format!("{name}.approve.deciding"));
+    fs::create_dir(&claim)?;
+    assert!(!exact_publication_names_absent(temp.path(), name)?);
+    fs::remove_dir(&claim)?;
+    assert!(exact_publication_names_absent(temp.path(), name)?);
+    Ok(())
+}
+
 const TARGET: &str = "output-format.json";
 const BEFORE: &str = r#"{"schema":"coven.output-format/v1","indent":2,"final_newline":true}"#;
 const AFTER: &str = r#"{"schema":"coven.output-format/v1","indent":4,"final_newline":false}"#;
