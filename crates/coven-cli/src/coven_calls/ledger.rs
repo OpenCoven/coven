@@ -124,15 +124,39 @@ pub(super) fn record(coven_home: &Path, conn: &Connection, call: &CovenCallRecor
     Ok(())
 }
 
-/// Whether `session_id` has a call that is still `running`. The daemon asks
-/// this for every session that exits, so it is one indexed lookup and never
-/// looks at the file.
-pub(super) fn has_open_call(conn: &Connection, session_id: &str) -> Result<bool> {
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM coven_calls WHERE session_id = ?1 AND status = 'running')",
-    )?
-    .query_row([session_id], |row| row.get(0))
-    .context("failed to look up a session's Coven Call")
+/// Whether `coven_calls` holds any rows for a session, and whether any are still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionCallPresence {
+    /// No call row references this session.
+    None,
+    /// At least one call row for this session is still `running`.
+    Open,
+    /// One or more call rows reference this session and all are already terminal.
+    ClosedOnly,
+}
+
+/// Inspect the call rows for `session_id` using the covering index
+/// `idx_coven_calls_session(session_id, status)`. Never opens the JSON copy.
+pub(super) fn session_call_presence(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionCallPresence> {
+    let mut statement =
+        conn.prepare_cached("SELECT status FROM coven_calls WHERE session_id = ?1")?;
+    let mut rows = statement.query([session_id])?;
+    let mut saw_any = false;
+    while let Some(row) = rows.next()? {
+        saw_any = true;
+        let status: String = row.get(0)?;
+        if status == CovenCallStatus::Running.as_str() {
+            return Ok(SessionCallPresence::Open);
+        }
+    }
+    Ok(if saw_any {
+        SessionCallPresence::ClosedOnly
+    } else {
+        SessionCallPresence::None
+    })
 }
 
 /// Close the `running` call of `session_id`. Returns whether one changed.

@@ -405,7 +405,7 @@ fn an_unrelated_exit_is_one_indexed_lookup_and_never_opens_the_file() {
     let plan: String = conn
         .query_row(
             "EXPLAIN QUERY PLAN
-             SELECT 1 FROM coven_calls WHERE session_id = ?1 AND status = 'running'",
+             SELECT status FROM coven_calls WHERE session_id = ?1",
             ["s-unrelated"],
             |row| row.get(3),
         )
@@ -413,6 +413,33 @@ fn an_unrelated_exit_is_one_indexed_lookup_and_never_opens_the_file() {
     assert!(
         plan.contains("SEARCH") && plan.contains("idx_coven_calls_session"),
         "{plan}"
+    );
+}
+
+#[test]
+fn session_call_presence_classifies_none_open_closed_and_mixed_sessions() {
+    let home = home();
+    let conn = store(home.path());
+    insert(&conn, &call("closed-1", "cancelled", Some("s-closed"))).unwrap();
+    insert(&conn, &call("open-1", "running", Some("s-open"))).unwrap();
+    insert(&conn, &call("mixed-closed", "completed", Some("s-mixed"))).unwrap();
+    insert(&conn, &call("mixed-open", "running", Some("s-mixed"))).unwrap();
+
+    assert_eq!(
+        session_call_presence(&conn, "s-missing").unwrap(),
+        SessionCallPresence::None
+    );
+    assert_eq!(
+        session_call_presence(&conn, "s-closed").unwrap(),
+        SessionCallPresence::ClosedOnly
+    );
+    assert_eq!(
+        session_call_presence(&conn, "s-open").unwrap(),
+        SessionCallPresence::Open
+    );
+    assert_eq!(
+        session_call_presence(&conn, "s-mixed").unwrap(),
+        SessionCallPresence::Open
     );
 }
 

@@ -297,7 +297,7 @@ fn settle_in_store(
 ) -> Result<bool> {
     // The daemon asks this for every session that exits, and most have no
     // call: that costs one indexed lookup however many calls are stored.
-    if !ledger::has_open_call(conn, session_id)? {
+    if ledger::session_call_presence(conn, session_id)? != ledger::SessionCallPresence::Open {
         return Ok(false);
     }
     let Some(session) = crate::store::get_session(conn, session_id)? else {
