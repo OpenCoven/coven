@@ -1714,9 +1714,10 @@ where
         } else {
             None
         };
+        let store_pool = runtime.store_pool();
         let rev_before = etag_key
             .as_ref()
-            .and_then(|_| etag_cache::capture_store_revision(coven_home));
+            .and_then(|_| etag_cache::capture_store_revision(coven_home, store_pool));
         if let (Some(if_none_match), Some(key), Some(rev)) = (
             headers.if_none_match.as_deref(),
             etag_key.as_ref(),
@@ -1802,7 +1803,8 @@ where
             advertise_keep_alive,
         )?;
         if let (Some(key), Some(before), Some(etag)) = (etag_key, rev_before, computed_etag) {
-            if etag_cache::capture_store_revision(coven_home).as_ref() == Some(&before) {
+            if etag_cache::capture_store_revision(coven_home, store_pool).as_ref() == Some(&before)
+            {
                 etag_cache::store_cached_etag(key, before, etag);
             }
         }

@@ -4605,3 +4605,209 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"f
     }
     Ok(())
 }
+
+fn unix_http_request_with_headers(
+    coven_home: &Path,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> anyhow::Result<(u16, Option<String>, String)> {
+    let body = body.unwrap_or_default();
+    let mut request = format!("{method} {path} HTTP/1.1\r\nHost: coven\r\n");
+    for (name, value) in extra_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str(&format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    let mut stream = UnixStream::connect(coven_home.join("coven.sock"))?;
+    stream.write_all(request.as_bytes())?;
+    finish_daemon_request(&stream)?;
+
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    let (head, resp_body) = response
+        .split_once("\r\n\r\n")
+        .unwrap_or((response.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|status| status.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid HTTP response: {response}"))?;
+    let etag = head
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .map(str::to_string);
+    Ok((status, etag, resp_body.to_string()))
+}
+
+#[test]
+fn session_poll_then_cli_list_preserves_store_after_daemon_stop() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let coven_home = temp_dir.path().join("coven-home");
+    let project_root = temp_dir.path().join("project");
+    fs::create_dir_all(&project_root)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let coven = coven_bin();
+    let _daemon_guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: coven_home.clone(),
+        path: path.clone(),
+    };
+
+    let start = run_coven(&coven, &coven_home, &path, &["daemon", "start"])?;
+    assert_success("daemon start for polling preservation", &start);
+    let _identity = wait_for_daemon_identity(&coven_home)?;
+
+    let (status_bare, etag_bare, _) =
+        unix_http_request_with_headers(&coven_home, "GET", "/api/v1/sessions", &[], None)?;
+    assert_eq!(status_bare, 200);
+    let etag_bare = etag_bare.context("bare sessions GET must return ETag")?;
+
+    let (status_bare_304, _, body_bare_304) = unix_http_request_with_headers(
+        &coven_home,
+        "GET",
+        "/api/v1/sessions",
+        &[("If-None-Match", &etag_bare)],
+        None,
+    )?;
+    assert_eq!(status_bare_304, 304);
+    assert!(body_bare_304.is_empty());
+
+    let (status_paged, etag_paged, _) =
+        unix_http_request_with_headers(&coven_home, "GET", "/api/v1/sessions?limit=20", &[], None)?;
+    assert_eq!(status_paged, 200);
+    let etag_paged = etag_paged.context("paged sessions GET must return ETag")?;
+
+    let (status_paged_304, _, _) = unix_http_request_with_headers(
+        &coven_home,
+        "GET",
+        "/api/v1/sessions?limit=20",
+        &[("If-None-Match", &etag_paged)],
+        None,
+    )?;
+    assert_eq!(status_paged_304, 304);
+
+    // Separate CLI process reads the live store; daemon WAL/SHM locks must
+    // remain intact so the CLI does not unlink sidecars out from under it.
+    let first_cli = run_coven(&coven, &coven_home, &path, &["sessions", "--json", "--all"])?;
+    assert_success("first separate CLI sessions list", &first_cli);
+    assert!(
+        coven_home.join("coven.sqlite3-wal").exists()
+            && coven_home.join("coven.sqlite3-shm").exists(),
+        "live daemon WAL and SHM sidecars must survive a separate CLI read after polling"
+    );
+
+    let mut expected_ids = Vec::new();
+    for idx in 0..8 {
+        let id = format!("smoke-poll-ext-{idx}");
+        let payload = json!({
+            "id": id,
+            "projectRoot": project_root,
+            "harness": "codex",
+            "title": format!("external session {idx}")
+        })
+        .to_string();
+        let (reg_status, _, reg_body) = unix_http_request_with_headers(
+            &coven_home,
+            "POST",
+            "/api/v1/sessions/external",
+            &[],
+            Some(&payload),
+        )?;
+        assert_eq!(
+            reg_status, 201,
+            "external registration {idx} failed: {reg_body}"
+        );
+        expected_ids.push(id);
+    }
+
+    let (after_bare_status, after_bare_etag, after_bare_body) = unix_http_request_with_headers(
+        &coven_home,
+        "GET",
+        "/api/v1/sessions",
+        &[("If-None-Match", &etag_bare)],
+        None,
+    )?;
+    assert_eq!(after_bare_status, 200);
+    let after_bare_etag = after_bare_etag.context("refreshed bare ETag")?;
+    assert_ne!(after_bare_etag, etag_bare);
+    for id in &expected_ids {
+        assert!(
+            after_bare_body.contains(id),
+            "refreshed sessions response missing {id}"
+        );
+    }
+    let (after_bare_304, _, _) = unix_http_request_with_headers(
+        &coven_home,
+        "GET",
+        "/api/v1/sessions",
+        &[("If-None-Match", &after_bare_etag)],
+        None,
+    )?;
+    assert_eq!(after_bare_304, 304);
+
+    let (after_paged_status, after_paged_etag, _) = unix_http_request_with_headers(
+        &coven_home,
+        "GET",
+        "/api/v1/sessions?limit=20",
+        &[("If-None-Match", &etag_paged)],
+        None,
+    )?;
+    assert_eq!(after_paged_status, 200);
+    let after_paged_etag = after_paged_etag.context("refreshed paged ETag")?;
+    assert_ne!(after_paged_etag, etag_paged);
+    let (after_paged_304, _, _) = unix_http_request_with_headers(
+        &coven_home,
+        "GET",
+        "/api/v1/sessions?limit=20",
+        &[("If-None-Match", &after_paged_etag)],
+        None,
+    )?;
+    assert_eq!(after_paged_304, 304);
+
+    let second_cli = run_coven(&coven, &coven_home, &path, &["sessions", "--json", "--all"])?;
+    assert_success("second separate CLI sessions list", &second_cli);
+    let listed = parse_stdout_json("second separate CLI sessions list", &second_cli)?;
+    let listed_ids: Vec<&str> = listed["sessions"]
+        .as_array()
+        .context("CLI sessions --json must return a sessions array")?
+        .iter()
+        .filter_map(|item| item.get("id").and_then(Value::as_str))
+        .collect();
+    for id in &expected_ids {
+        assert!(
+            listed_ids.contains(&id.as_str()),
+            "second CLI list missing registered session {id}: {listed_ids:?}"
+        );
+    }
+
+    let stop = run_coven(&coven, &coven_home, &path, &["daemon", "stop"])?;
+    assert_success("daemon stop after polling and CLI reads", &stop);
+
+    let conn = rusqlite::Connection::open_with_flags(
+        coven_home.join("coven.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    assert_eq!(integrity, "ok", "stopped store failed integrity_check");
+    let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
+    let fk_errors = fk_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .count();
+    assert_eq!(fk_errors, 0, "stopped store failed foreign_key_check");
+    let mut id_stmt = conn.prepare("SELECT id FROM sessions")?;
+    let persisted_ids: Vec<String> = id_stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for id in &expected_ids {
+        assert!(
+            persisted_ids.contains(id),
+            "stopped store missing registered session {id}: {persisted_ids:?}"
+        );
+    }
+    Ok(())
+}
