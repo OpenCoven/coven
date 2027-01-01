@@ -130,6 +130,12 @@ pub(crate) struct ProposalStoreLock {
     file: fs::File,
 }
 
+struct VerifiedRecordedStage {
+    path: PathBuf,
+    name: String,
+    identity: (u64, u128),
+}
+
 impl ProposalStoreLock {
     pub(crate) fn check_recorded_stage_capacity(
         &self,
@@ -217,9 +223,8 @@ impl ProposalStoreLock {
         replay: &[u8],
     ) -> Result<()> {
         for name in stages {
-            if let Some(path) = verified_recorded_stage(home, name, replay)? {
-                fs::remove_file(&path)?;
-                crate::durable_fs::sync_parent(&path)?;
+            if let Some(stage) = verified_recorded_stage(home, name, replay)? {
+                retire_verified_recorded_stage(home, stage, replay)?;
             }
         }
         Ok(())
@@ -730,7 +735,11 @@ fn valid_recorded_stage_name(name: &str) -> bool {
         .is_some_and(|id| format!(".restore-{id}.staged") == name)
 }
 
-fn verified_recorded_stage(home: &Path, name: &str, replay: &[u8]) -> Result<Option<PathBuf>> {
+fn verified_recorded_stage(
+    home: &Path,
+    name: &str,
+    replay: &[u8],
+) -> Result<Option<VerifiedRecordedStage>> {
     anyhow::ensure!(
         valid_recorded_stage_name(name),
         "invalid recorded stage name"
@@ -759,14 +768,68 @@ fn verified_recorded_stage(home: &Path, name: &str, replay: &[u8]) -> Result<Opt
     }
     let file = options.open(&path)?;
     anyhow::ensure!(file.metadata()?.is_file(), "recorded stage changed type");
+    let identity = recorded_stage_file_identity(&file)?;
     let mut observed = Vec::new();
-    file.take(replay.len() as u64 + 1)
+    (&file)
+        .take(replay.len() as u64 + 1)
         .read_to_end(&mut observed)?;
     anyhow::ensure!(
         replay.starts_with(&observed),
         "recorded stage is not a prefix of its bound replay"
     );
-    Ok(Some(path))
+    Ok(Some(VerifiedRecordedStage {
+        path,
+        name: name.to_owned(),
+        identity,
+    }))
+}
+
+#[cfg(unix)]
+fn recorded_stage_file_identity(file: &fs::File) -> Result<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), u128::from(metadata.ino())))
+}
+
+#[cfg(windows)]
+fn recorded_stage_file_identity(file: &fs::File) -> Result<(u64, u128)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: `file` holds a live handle and `info` is a writable FILE_ID_INFO.
+    let result = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as _,
+            FileIdInfo,
+            std::ptr::addr_of_mut!(info).cast(),
+            u32::try_from(std::mem::size_of::<FILE_ID_INFO>())?,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    anyhow::ensure!(
+        id != 0 && id != u128::MAX,
+        "unusable recorded stage file ID"
+    );
+    Ok((info.VolumeSerialNumber, id))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn recorded_stage_file_identity(_file: &fs::File) -> Result<(u64, u128)> {
+    anyhow::bail!("recorded stage file identity unsupported on this platform")
+}
+
+fn retire_verified_recorded_stage(
+    _home: &Path,
+    stage: VerifiedRecordedStage,
+    _replay: &[u8],
+) -> Result<()> {
+    fs::remove_file(&stage.path)?;
+    crate::durable_fs::sync_parent(&stage.path)
 }
 
 pub(crate) fn replace_existing(path: &Path, body: &[u8]) -> Result<()> {
@@ -1094,6 +1157,26 @@ mod tests {
             .is_err());
         assert_eq!(fs::read(&stage)?, b"surviving interrupted stage");
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_stage_replacement_after_proof_is_not_unlinked() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pending = temp.path().join("pending");
+        fs::create_dir_all(&pending)?;
+        let name = format!(".restore-{}.staged", Uuid::new_v4());
+        let stage = pending.join(&name);
+        let moved = pending.join("original-stage-retained");
+        let replay = b"bound replay";
+        fs::write(&stage, replay)?;
+        let proven = verified_recorded_stage(temp.path(), &name, replay)?
+            .context("the initial stage was not proven")?;
+        fs::rename(&stage, &moved)?;
+        fs::write(&stage, replay)?;
+        assert!(retire_verified_recorded_stage(temp.path(), proven, replay).is_err());
+        assert_eq!(fs::read(&stage)?, replay);
+        assert_eq!(fs::read(&moved)?, replay);
         Ok(())
     }
 
