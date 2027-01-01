@@ -39,6 +39,12 @@ impl RequestAuthority {
     pub(crate) fn allows_reply_attribution(self) -> bool {
         matches!(self, Self::OwnerLocalIpc)
     }
+
+    /// Internal native-agent continuation experiment routes (coven#2312).
+    /// Never reachable over loopback TCP or mobile transports.
+    pub(crate) fn allows_native_agent_experiment(self) -> bool {
+        matches!(self, Self::OwnerLocalIpc)
+    }
 }
 
 #[cfg(test)]
@@ -57,5 +63,7 @@ mod tests {
         assert!(!RequestAuthority::Tcp.allows_owner_automation_access());
         assert!(RequestAuthority::OwnerLocalIpc.allows_reply_attribution());
         assert!(!RequestAuthority::Tcp.allows_reply_attribution());
+        assert!(RequestAuthority::OwnerLocalIpc.allows_native_agent_experiment());
+        assert!(!RequestAuthority::Tcp.allows_native_agent_experiment());
     }
 }

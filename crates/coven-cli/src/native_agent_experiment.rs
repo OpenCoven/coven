@@ -28,7 +28,7 @@ use coven_agents::{
     DurableInvocationRunner, FileInvocationJournal, InvocationCapacity, InvocationContext,
     InvocationDisposition, InvocationId, InvocationJournal, InvocationRecord, InvocationRequest,
     InvocationSource, InvocationState, Model, ModelAction, ModelRequest, ModelResponse,
-    RunControls, RunError, RunOptions, RunSignal, Runner, Tool, ToolCall, ToolDefinition,
+    RunControls, RunError, RunOptions, Runner, Tool, ToolCall, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1174,6 +1174,36 @@ mod tests {
         assert_eq!(vj["found"], true);
         assert_eq!(vj["disposition"], "settled");
         assert_eq!(vj["state"], "completed");
+        Ok(())
+    }
+
+    #[test]
+    fn internal_routes_require_owner_local_ipc_and_preserve_health_contract() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for route in [
+            "/api/v1/internal/native-agent/turns",
+            "/api/v1/internal/native-agent/conversations/inspect",
+            "/api/v1/internal/native-agent/invocations/inspect",
+        ] {
+            let tcp = crate::api::handle_request_with_runtime_and_authority(
+                "POST",
+                route,
+                temp.path(),
+                None,
+                Some("{}"),
+                &crate::api::NoopSessionRuntime,
+                crate::api::RequestAuthority::Tcp,
+            )?;
+            assert_eq!(tcp.status, 403, "{route}: {}", tcp.body);
+            assert!(tcp.body.contains("transport_forbidden"));
+        }
+
+        let health = crate::api::handle_request("GET", "/api/v1/health", temp.path(), None)?;
+        assert_eq!(health.status, 200);
+        let parsed: Value = serde_json::from_str(&health.body)?;
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["apiVersion"], "coven.daemon.v1");
+        assert!(parsed["capabilities"].get("nativeAgent").is_none());
         Ok(())
     }
 }
