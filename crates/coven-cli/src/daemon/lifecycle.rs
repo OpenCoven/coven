@@ -1896,7 +1896,7 @@ where
             .remaining_at(probe_started, "waiting for Coven daemon startup health")
             .with_context(|| {
                 format!(
-                    "timed out waiting for Coven daemon startup health; last_readiness={}",
+                    "timed out waiting for Coven daemon startup health; last_readiness={}; check `coven daemon status` before attempting another start",
                     last_phase.label()
                 )
             })?
@@ -1920,7 +1920,7 @@ where
             .remaining("waiting for Coven daemon startup health")
             .with_context(|| {
                 format!(
-                    "timed out waiting for Coven daemon startup health; last_readiness={}",
+                    "timed out waiting for Coven daemon startup health; last_readiness={}; check `coven daemon status` before attempting another start",
                     last_phase.label()
                 )
             })?;
