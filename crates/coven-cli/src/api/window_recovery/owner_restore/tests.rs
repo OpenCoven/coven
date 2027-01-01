@@ -167,6 +167,16 @@ impl DamagedWindow {
         anyhow::ensure!(matches!(decision, Decision::Publish(_)), "restore refused");
         drop(decision);
         anyhow::ensure!(!window.pending.exists() && window.receipts()? == 1);
+        // The scheduler retires a committed intent whose exact pending name
+        // and stage are absent before making the damaged-window decision.
+        let conn = window.store()?;
+        retire_empty_prepared_for_settlement(&window.home, &conn, &window.id)?;
+        let state: String = conn.query_row(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+            [&window.id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(state == "retired", "empty restore intent remained {state}");
         Ok(window)
     }
 
