@@ -19,6 +19,23 @@ use uuid::Uuid;
 const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ARTIFACT_ENTRIES: usize = 4096;
 
+#[derive(Debug)]
+pub(crate) struct ArtifactInventoryLimitExceeded;
+
+impl std::fmt::Display for ArtifactInventoryLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("audit census exceeds 4096 artifact entries; no complete report produced")
+    }
+}
+
+impl std::error::Error for ArtifactInventoryLimitExceeded {}
+
+pub(crate) fn artifact_inventory_limit_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<ArtifactInventoryLimitExceeded>())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Census {
@@ -489,10 +506,9 @@ fn observe_artifacts(home: &Path, conn: &Connection) -> Result<(BTreeMap<Uuid, A
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             entries += 1;
-            ensure!(
-                entries <= MAX_ARTIFACT_ENTRIES,
-                "audit census exceeds 4096 artifact entries; no complete report produced"
-            );
+            if entries > MAX_ARTIFACT_ENTRIES {
+                return Err(ArtifactInventoryLimitExceeded.into());
+            }
             let name = entry.file_name();
             if !quarantine
                 && name == crate::durable_fs::PUBLICATION_DIRECTORY

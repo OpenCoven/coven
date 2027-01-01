@@ -110,7 +110,8 @@ pub(super) fn restore_for_review(
             if requested.is_none()
                 && (crate::proposal_store::quota_failure(&error).is_some()
                     || crate::proposal_store::recorded_stage_quota_failure(&error)
-                    || publication_row_quota_failure(&error))
+                    || publication_row_quota_failure(&error)
+                    || crate::ward_audit_census::artifact_inventory_limit_failure(&error))
             {
                 continue;
             }
