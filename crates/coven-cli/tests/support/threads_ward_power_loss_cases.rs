@@ -65,7 +65,7 @@ fn power_loss_control(fixture: &mut ThreadsFixture, capability: &str, action: &s
 /// Start observation from a quiescent store. The fixture refuses a baseline
 /// with a typed 503 while the daemon's startup store is still open or another
 /// connection holds the checkpoint lock, so wait for it to accept one.
-fn power_loss_baseline(fixture: &mut ThreadsFixture, capability: &str) -> Result<Value> {
+pub(super) fn power_loss_baseline(fixture: &mut ThreadsFixture, capability: &str) -> Result<Value> {
     // Hang guard only, far above what load can produce: the startup store
     // closes within tens of milliseconds of readiness.
     const HANG_GUARD: Duration = Duration::from_secs(60);

@@ -295,7 +295,9 @@ pub(super) fn threads_proposals_response(
             "probeSummary": probe_summary,
         });
         if let Some(conn) = &conn {
-            if window_recovery::visibility_interrupted(conn, &proposal.id.to_string())? {
+            if window_recovery::publication_unconfirmed(conn, &proposal.id.to_string())? {
+                view["automaticSettlementBlockedReason"] = json!("restore-publication-unconfirmed");
+            } else if window_recovery::visibility_interrupted(conn, &proposal.id.to_string())? {
                 view["automaticSettlementBlockedReason"] =
                     json!("proposal-window-visibility-interrupted");
             }
@@ -1277,6 +1279,12 @@ pub(super) fn decide_threads_proposal_inner(
         &conn,
         Some(proposal_uuid),
     )?;
+    if window_recovery::publication_unconfirmed(&conn, proposal_id)? {
+        return json_response(
+            409,
+            &json!({"blocked":true,"why":"restore-publication-unconfirmed","terminal":false}),
+        );
+    }
     let decision_now = crate::threads_clock::now(coven_home)?;
     if let Some(terminal) = proposal_terminal_event(&conn, proposal_id)? {
         store::durable_barrier(&conn)?;
@@ -4037,11 +4045,23 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         checkpoint(Phase::SchedulerAuditLockAcquired);
         let deferred = reconcile_scheduled_submission_reservations(coven_home)?;
         let conn = store::open_store(&store_path(coven_home))?;
-        window_recovery::restore_for_review(coven_home, &conn, None)?;
+        if let Err(error) = window_recovery::restore_for_review(coven_home, &conn, None) {
+            if !crate::ward_audit_census::artifact_inventory_limit_failure(&error) {
+                return Err(error);
+            }
+            log::warn!("damaged-window recovery held by incomplete artifact inventory: {error}");
+        }
+        let orphaned = match window_recovery::settle_due_orphans(coven_home, &conn) {
+            Ok(completed) => completed,
+            Err(error) if crate::ward_audit_census::artifact_inventory_limit_failure(&error) => {
+                log::warn!("orphan settlement held by incomplete artifact inventory: {error}");
+                0
+            }
+            Err(error) => return Err(error),
+        };
         (
             deferred,
-            window_recovery::settle_due_orphans(coven_home, &conn)?
-                + window_recovery::settle_due_quarantined(coven_home, &conn),
+            orphaned + window_recovery::settle_due_quarantined(coven_home, &conn),
         )
     };
     checkpoint(Phase::SchedulerReconcileReady);
@@ -4098,6 +4118,9 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         checkpoint(Phase::SchedulerDocumentReady);
         let conn = store::open_store(&store_path(coven_home))?;
         checkpoint(Phase::SchedulerStoreReady);
+        if window_recovery::publication_unconfirmed(&conn, &document.pending().id.to_string())? {
+            continue;
+        }
         if window_recovery::visibility_interrupted(&conn, &document.pending().id.to_string())?
             && window_recovery::deadline_replay_matches(coven_home, &conn, &document, now)?
                 != Some(false)

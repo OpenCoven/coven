@@ -1506,11 +1506,10 @@ enum QuarantinedEvidence {
     IntactWithoutRecord,
     /// Only an untrusted name remains and the bound replay copy is gone.
     Untrusted,
-    /// Only an untrusted name remains, but the bound replay copy is intact and
-    /// the target changed. Untrusted names are never replayed, and this copy
-    /// is not restored for review while a name for the proposal remains, so
-    /// even a diverged replay holds.
-    UntrustedWithCopy,
+    /// Only an untrusted name remains, the bound replay copy is intact and the
+    /// target changed: the copy diverges and restore refuses it, so the window
+    /// closes, as `Diverged` (#2169).
+    UntrustedDiverged,
 }
 
 fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<()> {
@@ -1525,10 +1524,9 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
         let mut quarantined_claim = None;
         match evidence {
             E::Replays => {}
-            E::Diverged => fs::write(&target, &changed)?,
+            E::Diverged | E::UntrustedDiverged => fs::write(&target, &changed)?,
             #[cfg(unix)]
             E::TransientRead => fs::write(&target, &changed)?,
-            E::UntrustedWithCopy => fs::write(&target, &changed)?,
             E::NotProducible
             | E::ApplyIntent
             | E::ApplyingSidecar
@@ -1542,7 +1540,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
                 anyhow::ensure!(deleted == 1);
             }
         }
-        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedWithCopy);
+        let untrusted = matches!(evidence, E::Untrusted | E::UntrustedDiverged);
         if untrusted {
             // An unknown suffix is never authoritative (census: untrusted).
             fs::rename(&pending, pending.with_extension("json.partial"))?;
@@ -1642,7 +1640,7 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             anyhow::ensure!(window["terminalRows"] == json!([]), "closed on a transient read failure");
         }
         let expected = match evidence {
-            E::Diverged => Some("evidence_diverged"),
+            E::Diverged | E::UntrustedDiverged => Some("evidence_diverged"),
             #[cfg(unix)]
             E::TransientRead => Some("evidence_diverged"),
             E::NotProducible | E::Untrusted => Some("revalidation_failed"),
@@ -1650,10 +1648,9 @@ fn quarantined_window_case(name: &str, evidence: QuarantinedEvidence) -> Result<
             | E::ApplyIntent
             | E::ApplyingSidecar
             | E::MalformedClaim
-            | E::IntactWithoutRecord
-            | E::UntrustedWithCopy => None,
+            | E::IntactWithoutRecord => None,
         };
-        let bytes = if matches!(expected, Some("evidence_diverged")) || evidence == E::UntrustedWithCopy {
+        let bytes = if matches!(expected, Some("evidence_diverged")) {
             changed.clone()
         } else {
             FORMAT_BEFORE.to_owned()
@@ -1743,8 +1740,8 @@ fn untrusted_window_without_producible_evidence_closes_once_after_deadline() -> 
 }
 
 #[test]
-fn untrusted_window_with_a_replay_copy_is_held() -> Result<()> {
-    quarantined_window_case("untrusted-with-copy-held", QuarantinedEvidence::UntrustedWithCopy)
+fn untrusted_window_with_diverged_replay_closes_once_after_deadline() -> Result<()> {
+    quarantined_window_case("untrusted-diverged", QuarantinedEvidence::UntrustedDiverged)
 }
 
 #[test]
@@ -1825,6 +1822,47 @@ fn request_restore(fixture: &mut ThreadsFixture, id: &str) -> Result<HttpRespons
         &format!("/api/v1/threads/proposals/{id}/restore"),
         Some(&json!({"rationale":"Review the verified original"})),
     )
+}
+
+#[test]
+fn owner_restoration_records_each_later_publication_under_one_receipt() -> Result<()> {
+    run_lifecycle_journey("restore-publication-identities", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let first = request_restore(fixture, &id)?;
+        anyhow::ensure!(first.status == 200 && fs::read(&pending)? == original);
+        write_evidence(fixture, "first-publication", &state(fixture)?)?;
+        fs::remove_file(&pending)?;
+        anyhow::ensure!(damaged.exists());
+        let second = request_restore(fixture, &id)?;
+        anyhow::ensure!(second.status == 200 && fs::read(&pending)? == original);
+        let repeated = request_restore(fixture, &id)?;
+        anyhow::ensure!(repeated.status == 409 && repeated.body["writeApplied"] == json!(false));
+        let conn = fixture.store()?;
+        let rows = conn.prepare(
+            "SELECT publication_id,restore_receipt_id,state FROM coven_restore_publications
+             WHERE proposal_id=?1 ORDER BY publication_id"
+        )?.query_map([&id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let receipt: i64 = conn.query_row(
+            "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0)
+        )?;
+        anyhow::ensure!(rows.len() == 2, "expected two distinct publications: {rows:?}");
+        anyhow::ensure!(rows.iter().all(|(_, bound, state)| *bound == Some(receipt) && state == "durable"));
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        let after = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id], |row| row.get::<_, i64>(0)
+        )?;
+        anyhow::ensure!(after == 2 && fs::read(&pending)? == original);
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        write_evidence(fixture, "later-publication", &state(fixture)?)?;
+        Ok(())
+    })
 }
 
 #[test]
@@ -2004,6 +2042,113 @@ fn owner_restore_survives_interruptions_and_concurrent_scheduler() -> Result<()>
     interruption_cases("restore-untrusted", true)
 }
 
+#[test]
+fn concurrent_owner_restore_requests_commit_one_receipt() -> Result<()> {
+    run_lifecycle_journey("restore-concurrent-owner", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let arrivals = fixture.coven_home.join("test-fixtures/threads-deterministic-clock/restore-lock-arrivals");
+        fs::write(&arrivals, b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let home = fixture.coven_home.clone();
+        let first_path = path.clone();
+        let first = thread::spawn(move || daemon_http_request(
+            &home, "POST", &first_path,
+            Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("first owner request did not reach the publication pause: {error}: {:?}", first.join());
+        }
+        anyhow::ensure!(fs::metadata(&arrivals)?.len() == 1);
+        let home = fixture.coven_home.clone();
+        let second = thread::spawn(move || daemon_http_request(
+            &home, "POST", &path,
+            Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        let until = Instant::now() + Duration::from_secs(30); // Hang guard, not a latency claim.
+        while fs::metadata(&arrivals)?.len() != 2 {
+            if second.is_finished() || Instant::now() >= until {
+                release_final_commit_pause(fixture, capability)?;
+                anyhow::bail!("second owner request did not reach the held lock: {:?}", second.join());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // The paused transaction owns a SQLite lock on Windows. Retain the
+        // observable contention now and inspect database state after release.
+        write_evidence(fixture, "owner-lock-contention", &json!({"arrivals": 2}))?;
+        release_final_commit_pause(fixture, capability)?;
+        let first = first.join().unwrap()?;
+        let second = second.join().unwrap()?;
+        fs::remove_file(arrivals)?;
+        anyhow::ensure!(first.0 == 200 && second.0 == 409, "{first:?}, {second:?}");
+        anyhow::ensure!(serde_json::from_str::<Value>(&first.1)?["writeApplied"] == json!(false));
+        anyhow::ensure!(serde_json::from_str::<Value>(&second.1)?["writeApplied"] == json!(false));
+        anyhow::ensure!(fs::read(&pending)? == original && damaged.exists());
+        let held = census(fixture, &id, "concurrent", "open_unverified")?;
+        anyhow::ensure!(held["restoreRows"].as_array().unwrap().len() == 1 && held["terminalRows"] == json!([]));
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        let after = census(fixture, &id, "concurrent-restart", "open_unverified")?;
+        anyhow::ensure!(after["restoreRows"] == held["restoreRows"] && fs::read(&pending)? == original);
+        Ok(())
+    })
+}
+
+#[test]
+fn durable_restore_with_lost_response_does_not_republish() -> Result<()> {
+    run_lifecycle_journey("restore-lost-success-response", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-durable-publication"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || daemon_http_request(
+            &home, "POST", &path,
+            Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("post-publication response pause not reached: {error}: {:?}", restore.join());
+        }
+        anyhow::ensure!(fs::read(&pending)? == original && damaged.exists());
+        // The file is durable but the local publication row is still prepared.
+        // Read the committed rows after process termination. A read-only
+        // connection cannot open beside this paused write on Windows.
+        write_evidence(fixture, "published-no-response", &json!({"pendingMatchesReplay": true, "damagedExists": true}))?;
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let before: String = fixture.store()?.query_row(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id], |row| row.get(0)
+        )?;
+        anyhow::ensure!(before == "prepared", "unexpected pre-crash publication: {before}");
+        let receipt: i64 = fixture.store()?.query_row(
+            "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0)
+        )?;
+        for name in ["restore-after-durable-publication", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 409 && retry.body["writeApplied"] == json!(false), "{retry:?}");
+        let after = census(fixture, &id, "lost-response-restart", "open_unverified")?;
+        let durable: String = fixture.store()?.query_row(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id], |row| row.get(0)
+        )?;
+        anyhow::ensure!(after["restoreRows"] == json!([receipt]) && after["terminalRows"] == json!([])
+            && durable == "durable"
+            && fs::read(&pending)? == original
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        Ok(())
+    })
+}
+
 fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
     for phase in ["before", "after", "race"] {
         run_lifecycle_journey(
@@ -2067,6 +2212,28 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
                             == usize::from(phase == "after")
                     );
                     anyhow::ensure!(!pending.exists());
+                    if phase == "after" {
+                        // The retry must repeat the committed rationale, so
+                        // the conflict says what it was (#2169).
+                        let audit = all_audit_columns(fixture)?;
+                        let conflict = fixture.request(
+                            "POST",
+                            &format!("/api/v1/threads/proposals/{id}/restore"),
+                            Some(&json!({"rationale":"Another reason"})),
+                        )?;
+                        anyhow::ensure!(
+                            conflict.status == 409
+                                && conflict.body["why"] == "restore-conflict"
+                                && conflict.body["writeApplied"] == json!(false)
+                                && conflict.body["auditId"] == held["restoreRows"][0]
+                                && conflict.body["committedRationale"]
+                                    == "Review the verified original",
+                            "{conflict:?}"
+                        );
+                        anyhow::ensure!(
+                            !pending.exists() && all_audit_columns(fixture)? == audit
+                        );
+                    }
                     let resumed = request_restore(fixture, &id)?;
                     anyhow::ensure!(resumed.status == 200, "{resumed:?}");
                 }
@@ -2105,6 +2272,153 @@ fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+// #2169: the daemon stops after the restore receipt commits and before the file
+// is published, then the target changes. No retry can succeed, so the scheduler
+// must end the window itself. Unit tests cover the same sequence for a window
+// that kept a quarantined file.
+#[test]
+fn interrupted_restore_of_an_untrusted_window_closes_once_after_its_target_diverges() -> Result<()> {
+    run_lifecycle_journey("restore-untrusted-interrupt-diverged", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || {
+            daemon_http_request(
+                &home,
+                "POST",
+                &path,
+                Some(&json!({"rationale":"Review the verified original"})),
+            )
+        });
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("{error}: restore returned {:?}", restore.join());
+        }
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let clock = fixture
+            .coven_home
+            .join("test-fixtures/threads-deterministic-clock");
+        fs::remove_file(clock.join("pause-final-commit"))?;
+        fs::remove_file(clock.join("pause-final-commit.reached"))?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &changed)?;
+        fixture.start_daemon()?;
+        let (publication_state, recorded_stage): (String, String) = fixture.store()?.query_row(
+            "SELECT state,stage_name FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let stage_present = fixture.coven_home.join("pending").join(recorded_stage).exists();
+        anyhow::ensure!(publication_state == "prepared" && !stage_present,
+            "the crash did not leave a stage-free prepared intent: {publication_state}, {stage_present}");
+        write_evidence(fixture, "prepared-before-divergence", &json!({
+            "publicationState": publication_state,
+            "recordedStagePresent": stage_present,
+        }))?;
+
+        advance_clock_to_offset(fixture, capability, 3599)?;
+        tick_scheduler(fixture, capability)?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(
+            retry.status == 409 && retry.body["why"] == "restore-evidence-diverged",
+            "{retry:?}"
+        );
+        let held = census(fixture, &id, "interrupted", "untrusted_artifacts")?;
+        anyhow::ensure!(
+            held["restoreRows"].as_array().map(Vec::len) == Some(1)
+                && held["terminalRows"] == json!([])
+                && held["applyIntentRows"] == json!([]),
+            "{held}"
+        );
+
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for label in ["deadline", "after-restart"] {
+            tick_scheduler(fixture, capability)?;
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(
+                fixture,
+                &id,
+                "proposal_rejected",
+                "evidence_diverged",
+                json!(false),
+            )?;
+            let publication_state: String = fixture.store()?.query_row(
+                "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(publication_state == "retired",
+                "a stage-free prepared intent was not retired before settlement: {publication_state}");
+            let closed = census(fixture, &id, label, "typed_terminal_recorded")?;
+            anyhow::ensure!(
+                closed["restoreRows"] == held["restoreRows"]
+                    && closed["terminalRows"].as_array().map(Vec::len) == Some(1)
+                    && closed["applyIntentRows"] == json!([]),
+                "{closed}"
+            );
+            anyhow::ensure!(
+                !pending.exists()
+                    && fs::read(&damaged)? == b"never trust this body"
+                    && fs::read_to_string(&target)? == changed
+            );
+            fixture.restart_daemon()?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn stage_free_restore_intent_holds_while_its_exact_pending_name_is_a_directory() -> Result<()> {
+    run_lifecycle_journey("restore-prepared-exact-name-directory", |fixture, capability| {
+        let (id, pending, _, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || {
+            daemon_http_request(
+                &home,
+                "POST",
+                &path,
+                Some(&json!({"rationale":"Review the verified original"})),
+            )
+        });
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("{error}: restore returned {:?}", restore.join());
+        }
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let clock = fixture
+            .coven_home
+            .join("test-fixtures/threads-deterministic-clock");
+        fs::remove_file(clock.join("pause-final-commit"))?;
+        fs::remove_file(clock.join("pause-final-commit.reached"))?;
+        fixture.start_daemon()?;
+        fs::create_dir(&pending)?;
+        tick_scheduler(fixture, capability)?;
+        let publication_state: String = fixture.store()?.query_row(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(publication_state == "prepared", "an occupied exact pending name retired its intent: {publication_state}");
+        let terminal_count: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN
+             ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
+            [id.as_str(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(terminal_count == 0, "the occupied pending name allowed a terminal");
+        write_evidence(fixture, "prepared-exact-name-directory", &state(fixture)?)?;
+        Ok(())
+    })
 }
 
 #[test]
@@ -2199,4 +2513,967 @@ fn comparison_capacity() -> Result<()> {
             "expected typed ledger refusal, observed {r:?}");
         write_evidence(fixture,"capacity",&json!({"status":r.status,"body":r.body,"state":state(fixture)?}))
     })
+}
+
+#[test]
+fn readable_mismatched_replay_is_retained_for_integrity_review() -> Result<()> {
+    for retained_damage in [false, true] {
+        run_lifecycle_journey(
+            if retained_damage { "mismatch-retained-damage" } else { "mismatch-no-artifact" },
+            |fixture, capability| {
+                let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+                if !retained_damage {
+                    fs::remove_file(&damaged)?;
+                }
+                let bytes = b"readable but no longer bound".to_vec();
+                fixture.store()?.execute(
+                    "UPDATE coven_window_replay SET envelope=?1 WHERE proposal_id=?2",
+                    rusqlite::params![bytes, id],
+                )?;
+                fixture.start_daemon()?;
+                advance_clock_to_offset(fixture, capability, 7200)?;
+                for _ in 0..2 {
+                    tick_scheduler(fixture, capability)?;
+                    fixture.restart_daemon()?;
+                }
+                let conn = fixture.store()?;
+                let replay: Vec<u8> = conn.query_row(
+                    "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+                    [&id], |row| row.get(0),
+                )?;
+                let terminals: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                    [&id], |row| row.get(0),
+                )?;
+                anyhow::ensure!(replay == bytes && terminals == 0 && !pending.exists());
+                write_evidence(fixture, "integrity-held", &state(fixture)?)?;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn complete_loss_after_valid_restore_receipt_closes_once() -> Result<()> {
+    run_lifecycle_journey("restore-total-loss", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let restored = request_restore(fixture, &id)?;
+        anyhow::ensure!(restored.status == 200);
+        fixture.stop_daemon()?;
+        write_evidence(fixture, "before-total-loss", &state(fixture)?)?;
+        fs::remove_file(&pending)?;
+        fs::remove_file(&damaged)?;
+        anyhow::ensure!(fixture.store()?.execute(
+            "DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id]
+        )? == 1);
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for _ in 0..2 {
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(fixture, &id, "proposal_rejected", "revalidation_failed", json!(false))?;
+            fixture.restart_daemon()?;
+        }
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        write_evidence(fixture, "after-total-loss", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn total_loss_after_committed_unpublished_restore_intent_closes_once() -> Result<()> {
+    run_lifecycle_journey("restore-prepared-total-loss", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-stage-sync"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let route = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || daemon_http_request(
+            &home, "POST", &route, Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("stage sync was not reached: {error}: {:?}", restore.join());
+        }
+        let stage: PathBuf = fixture.store()?.query_row(
+            "SELECT stage_name FROM coven_restore_publications WHERE proposal_id=?1 AND state='prepared'",
+            [&id], |row| row.get::<_, String>(0),
+        ).map(|name| fixture.coven_home.join("pending").join(name))?;
+        anyhow::ensure!(fs::read(&stage)? == original && !pending.exists());
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        // Additional synthetic damage after the process crash; the stage is
+        // deliberately absent, so there are no remaining candidate bytes.
+        fs::remove_file(&stage)?;
+        fs::remove_file(&damaged)?;
+        anyhow::ensure!(fixture.store()?.execute(
+            "DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id],
+        )? == 1);
+        write_evidence(fixture, "prepared-total-loss", &state(fixture)?)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        for _ in 0..2 {
+            tick_scheduler(fixture, capability)?;
+            assert_window_terminal(fixture, &id, "proposal_rejected", "revalidation_failed", json!(false))?;
+            fixture.restart_daemon()?;
+        }
+        let row_state: String = fixture.store()?.query_row(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(row_state == "retired" && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        write_evidence(fixture, "prepared-total-loss-closed", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn owner_restore_capacity_boundary_and_retry() -> Result<()> {
+    let mut charge = 0_i64;
+    for case in ["measure", "exact", "short"] {
+        run_lifecycle_journey(&format!("restore-capacity-{case}"), |fixture, capability| {
+            let (id, pending, _, original) = restore_fixture(fixture, capability, true)?;
+            let used = |fixture: &ThreadsFixture| -> Result<i64> {
+                Ok(fixture.store()?.query_row(
+                    "SELECT used_bytes FROM coven_ward_audit_capacity WHERE singleton=1",
+                    [], |row| row.get(0),
+                )?)
+            };
+            let before = used(fixture)?;
+            if case != "measure" {
+                fixture.store()?.execute(
+                    "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+?1 WHERE singleton=1",
+                    [charge - i64::from(case == "short")],
+                )?;
+            }
+            fixture.start_daemon()?;
+            let invalid = fixture.request(
+                "POST", &format!("/api/v1/threads/proposals/{id}/restore"),
+                Some(&json!({"rationale":" "})),
+            )?;
+            anyhow::ensure!(invalid.status == 400);
+            let response = request_restore(fixture, &id)?;
+            let after = used(fixture)?;
+            if case == "short" {
+                anyhow::ensure!(response.status == 507 && response.body["error"]["details"]["requiredBytes"] == charge && before == after && !pending.exists(), "{response:?}");
+                let again = request_restore(fixture, &id)?;
+                anyhow::ensure!(again.status == 507);
+                fixture.restart_daemon()?;
+                anyhow::ensure!(request_restore(fixture, &id)?.status == 507);
+                fixture.stop_daemon()?;
+                fixture.store()?.execute("UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+?1 WHERE singleton=1", [charge])?;
+                fixture.start_daemon()?;
+                anyhow::ensure!(request_restore(fixture, &id)?.status == 200 && fs::read(&pending)? == original);
+            } else {
+                anyhow::ensure!(response.status == 200 && fs::read(&pending)? == original, "{response:?}");
+                if case == "measure" { charge = after - before; }
+                anyhow::ensure!(charge > 0 && after - before == charge);
+            }
+            write_evidence(fixture, "capacity-final", &state(fixture)?)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_transaction_rechecks_changed_live_evidence() -> Result<()> {
+    run_lifecycle_journey("transaction-live-recheck", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        fs::write(&target, format!("{FORMAT_BEFORE} "))?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("recovery-before-terminal-transaction"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let body = json!({"capability":capability});
+        let tick = thread::spawn(move || daemon_http_request(
+            &home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body)
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("second decision was not reached: {error}: {:?}", tick.join());
+        }
+        fs::write(&target, FORMAT_BEFORE)?;
+        release_final_commit_pause(fixture, capability)?;
+        anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+        fs::remove_file(clock.join("recovery-before-terminal-transaction"))?;
+        let terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(terminals == 0 && !pending.exists() && damaged.exists());
+        fixture.restart_daemon()?;
+        fs::write(&target, format!("{FORMAT_BEFORE} "))?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn terminal_transaction_rechecks_changed_artifact_inventory() -> Result<()> {
+    for case in ["unknown", "claim"] {
+        run_lifecycle_journey(&format!("transaction-inventory-{case}"), |fixture, capability| {
+            let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+            let target = fixture.workspace.join(FORMAT_PATH);
+            let changed = format!("{FORMAT_BEFORE} ");
+            fs::write(&target, &changed)?;
+            fixture.start_daemon()?;
+            advance_clock_to_offset(fixture, capability, 7200)?;
+            let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+            fs::write(clock.join("recovery-before-terminal-transaction"), b"")?;
+            arm_final_commit_pause(fixture, capability)?;
+            let home = fixture.coven_home.clone();
+            let body = json!({"capability":capability});
+            let tick = thread::spawn(move || daemon_http_request(
+                &home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body)
+            ));
+            if let Err(error) = wait_for_final_commit_pause(fixture) {
+                release_final_commit_pause(fixture, capability)?;
+                anyhow::bail!("second decision was not reached: {error}: {:?}", tick.join());
+            }
+            let intruder = if case == "unknown" {
+                pending.parent().unwrap().join(".unattributed-publication-stage")
+            } else {
+                pending.with_extension("json.approve.deciding")
+            };
+            fs::write(&intruder, b"untrusted")?;
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+            fs::remove_file(clock.join("recovery-before-terminal-transaction"))?;
+            let terminals: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                [&id], |row| row.get(0),
+            )?;
+            anyhow::ensure!(terminals == 0 && !pending.exists() && damaged.exists() && fs::read_to_string(&target)? == changed);
+            fixture.restart_daemon()?;
+            tick_scheduler(fixture, capability)?;
+            anyhow::ensure!(fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                [&id], |row| row.get::<_, i64>(0),
+            )? == 0);
+            if case == "unknown" {
+                fs::remove_file(intruder)?;
+                tick_scheduler(fixture, capability)?;
+                assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+            } else {
+                let quarantined = fixture
+                    .coven_home
+                    .join("pending/quarantine")
+                    .read_dir()?
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                let prefix = format!("{}.invalid.", intruder.file_name().unwrap().to_string_lossy());
+                anyhow::ensure!(quarantined
+                    .iter()
+                    .any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
+            }
+            write_evidence(fixture, "inventory-final", &state(fixture)?)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+// Exercise mutations after the first damaged-window decision and before the
+// second decision inside the terminal transaction. Direct SQL writes here are
+// synthetic fixture damage, not a second audit writer or a supported owner API.
+fn transaction_database_recheck(case: &str) -> Result<()> {
+    run_lifecycle_journey(&format!("transaction-db-recheck-{case}"), |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let first_target = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &first_target)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("recovery-before-terminal-transaction"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let body = json!({"capability":capability});
+        let tick = thread::spawn(move || daemon_http_request(
+            &home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body)
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("second decision was not reached: {error}: {:?}", tick.join());
+        }
+        let (submission_id, original_replay, visibility): (i64, Vec<u8>, i64) = fixture.store()?.query_row(
+            "SELECT submission_id,envelope,visibility_interrupted FROM coven_window_replay WHERE proposal_id=?1",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        )?;
+        match case {
+            "replay-removed" => { fixture.store()?.execute(
+                "DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id]
+            )?; }
+            "replay-replaced" => { fixture.store()?.execute(
+                "UPDATE coven_window_replay SET envelope=x'1234' WHERE proposal_id=?1", [&id]
+            )?; }
+            "reservation" => { fixture.store()?.execute(
+                "INSERT INTO coven_ward_audit_reservations(token,purpose,reserved_bytes) VALUES (?1,'proposal-approval-automatic',4096)",
+                [format!("proposal:{id}:approve")]
+            )?; }
+            "malformed-receipt" => { fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,approver,detail,files_touched,channel,submitted_at,decided_at) SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-restore','owner:local-ipc','{}',files_touched,channel,submitted_at,decided_at FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                [&id]
+            )?; }
+            "preexisting-terminal-row" => { fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,detail,files_touched,channel,submitted_at,decided_at) SELECT 'proposal_rejected',proposal_id,familiar_id,ward_hash,'evidence_diverged',?2,files_touched,channel,submitted_at,decided_at FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                rusqlite::params![id,json!({"reason":"evidence_diverged","replay_hash_matched":false,"rationale":null}).to_string()]
+            )?; }
+            "contradictory-opening" => { fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,channel,submitted_at,decided_at,detail) SELECT event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,channel,submitted_at,decided_at,detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                [&id]
+            )?; }
+            "same-close-reason" => { fs::write(&target, format!("{FORMAT_BEFORE}  "))?; }
+            _ => unreachable!(),
+        }
+        write_evidence(fixture, "between-decisions", &state(fixture)?)?;
+        release_final_commit_pause(fixture, capability)?;
+        anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+        fs::remove_file(clock.join("recovery-before-terminal-transaction"))?;
+        let terminal_count = |fixture: &ThreadsFixture| -> Result<i64> {
+            Ok(fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                [&id], |row| row.get(0)
+            )?)
+        };
+        let expected = i64::from(matches!(case, "preexisting-terminal-row" | "same-close-reason"));
+        anyhow::ensure!(terminal_count(fixture)? == expected && !pending.exists() && damaged.exists());
+        if matches!(case, "replay-removed" | "replay-replaced") {
+            write_evidence(fixture, "held-before-repair", &state(fixture)?)?;
+        }
+        if case == "replay-removed" {
+            let remaining: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM coven_window_replay WHERE proposal_id=?1", [&id], |row| row.get(0)
+            )?;
+            anyhow::ensure!(remaining == 0);
+        }
+        if case == "replay-replaced" {
+            let observed: Vec<u8> = fixture.store()?.query_row(
+                "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1", [&id], |row| row.get(0)
+            )?;
+            anyhow::ensure!(observed == [0x12, 0x34]);
+        }
+        if case == "replay-removed" {
+            fixture.store()?.execute(
+                "INSERT INTO coven_window_replay (proposal_id,submission_id,envelope,visibility_interrupted) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![id,submission_id,original_replay,visibility]
+            )?;
+        } else if case == "replay-replaced" {
+            fixture.store()?.execute(
+                "UPDATE coven_window_replay SET envelope=?2 WHERE proposal_id=?1",
+                rusqlite::params![id,original_replay]
+            )?;
+        }
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        let after = terminal_count(fixture)?;
+        let after_expected = if matches!(case, "replay-removed" | "replay-replaced") { 1 } else { expected };
+        anyhow::ensure!(after == after_expected, "{case}: expected {after_expected} terminals, saw {after}");
+        let final_target = fs::read_to_string(&target)?;
+        if case == "same-close-reason" {
+            anyhow::ensure!(final_target == format!("{FORMAT_BEFORE}  "));
+            assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        } else {
+            anyhow::ensure!(final_target == first_target);
+        }
+        write_evidence(fixture, "after-restart", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn terminal_transaction_rechecks_removed_replay() -> Result<()> { transaction_database_recheck("replay-removed") }
+#[test]
+fn terminal_transaction_rechecks_replaced_replay() -> Result<()> { transaction_database_recheck("replay-replaced") }
+#[test]
+fn terminal_transaction_rechecks_new_reservation() -> Result<()> { transaction_database_recheck("reservation") }
+#[test]
+fn terminal_transaction_rechecks_malformed_receipt() -> Result<()> { transaction_database_recheck("malformed-receipt") }
+#[test]
+fn terminal_transaction_rechecks_preexisting_terminal_row() -> Result<()> { transaction_database_recheck("preexisting-terminal-row") }
+#[test]
+fn terminal_transaction_rechecks_contradictory_opening() -> Result<()> { transaction_database_recheck("contradictory-opening") }
+#[test]
+fn terminal_transaction_rechecks_same_reason_with_new_target() -> Result<()> { transaction_database_recheck("same-close-reason") }
+
+#[test]
+fn terminal_audit_capacity_holds_replay_until_expansion() -> Result<()> {
+    run_lifecycle_journey("terminal-capacity-hold-retry", |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let changed = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &changed)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        fixture.store()?.execute(
+            "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes WHERE singleton=1",
+            [],
+        )?;
+        for label in ["full", "restart-full"] {
+            tick_scheduler(fixture, capability)?;
+            let (terminals, copies): (i64, i64) = fixture.store()?.query_row(
+                "SELECT (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')),
+                        (SELECT COUNT(*) FROM coven_window_replay WHERE proposal_id=?1)",
+                [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            anyhow::ensure!(terminals == 0 && copies == 1 && !pending.exists() && damaged.exists() && fs::read_to_string(&target)? == changed, "{label}: {terminals} terminals, {copies} replay copies");
+            fixture.restart_daemon()?;
+        }
+        fixture.stop_daemon()?;
+        fixture.store()?.execute(
+            "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+?1 WHERE singleton=1",
+            [1_000_000_i64],
+        )?;
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        anyhow::ensure!(fs::read_to_string(&target)? == changed && damaged.exists());
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn attributed_restore_stage_allows_unrelated_damage_healthy_and_veto_paths() -> Result<()> {
+    run_lifecycle_journey("restore-stage-unrelated-liveness", |fixture, capability| {
+        let retain_intake = |fixture: &ThreadsFixture, label: &str| -> Result<()> {
+            fs::copy(
+                fixture.artifact_dir.join("audit-lifecycle-intake.json"),
+                fixture.artifact_dir.join(format!("audit-lifecycle-intake-{label}.json")),
+            )?;
+            Ok(())
+        };
+        let (a, a_pending, a_damaged, original) = restore_fixture(fixture, capability, true)?;
+        retain_intake(fixture, "a")?;
+        fixture.start_daemon()?;
+        let (b, b_pending, b_damaged, _) = restore_fixture(fixture, capability, true)?;
+        retain_intake(fixture, "b")?;
+        fixture.start_daemon()?;
+        let (c, _) = open(fixture, capability)?;
+        retain_intake(fixture, "c")?;
+        let (d, _) = open(fixture, capability)?;
+        retain_intake(fixture, "d")?;
+        fixture.stop_daemon()?;
+        fixture.store()?.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [&b])?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 120)?;
+        let directory = a_pending.parent().context("pending directory")?;
+        let before = fs::read_dir(directory)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-stage-sync"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let route = format!("/api/v1/threads/proposals/{a}/restore");
+        let restore = thread::spawn(move || daemon_http_request(
+            &home, "POST", &route, Some(&json!({"rationale":"Review the verified original"}))
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("staged publication pause was not reached: {error}: {:?}", restore.join());
+        }
+        let stages = fs::read_dir(directory)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|entry| !before.contains(&entry.file_name()))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(stages.len() == 1, "expected one interrupted stage, saw {stages:?}");
+        let stage = stages[0].path();
+        anyhow::ensure!(fs::read(&stage)? == original && !a_pending.exists() && !b_pending.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            anyhow::ensure!(fs::metadata(&stage)?.permissions().mode() & 0o077 == 0,
+                "recorded stage is readable outside its owner");
+        }
+        // The paused transaction holds a SQLite lock on Windows. Snapshot
+        // database state after the crash; these filesystem facts were just
+        // independently asserted while the daemon was paused.
+        write_evidence(fixture, "publication-stage-paused", &json!({"stageCount": 1, "stageMatchesReplay": true, "pendingPublished": false}))?;
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let (publication_state, recorded_stage): (String, String) = fixture.store()?.query_row(
+            "SELECT state,stage_name FROM coven_restore_publications WHERE proposal_id=?1",
+            [&a], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(publication_state == "prepared"
+            && stage.file_name().and_then(|name| name.to_str()) == Some(recorded_stage.as_str()),
+            "the interrupted stage lost its committed attribution");
+        write_evidence(fixture, "publication-stage-postcrash", &state(fixture)?)?;
+        for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        fixture.start_daemon()?;
+        anyhow::ensure!(stage.exists() && !a_pending.exists());
+        let a_replay: Vec<u8> = fixture.store()?.query_row(
+            "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+            [&a], |row| row.get(0),
+        )?;
+        anyhow::ensure!(a_replay == original, "A lost its bound replay in the process crash");
+        fs::write(&stage, b"not a prefix of the committed replay")?;
+        let refused = request_restore(fixture, &a)?;
+        let rows: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1",
+            [&a], |row| row.get(0),
+        )?;
+        anyhow::ensure!(refused.status == 409 && rows == 1 && stage.exists(),
+            "tampered stage created another publication intent: {refused:?}, {rows}");
+        fs::write(&stage, &original)?;
+        // Synthetic subsequent damage: stage ownership must still be scoped
+        // when the database replay copy is gone.
+        fixture.store()?.execute("DELETE FROM coven_window_replay WHERE proposal_id=?1", [&a])?;
+        write_evidence(fixture, "publication-stage-restarted", &state(fixture)?)?;
+        let veto = proposal_decision_payload(fixture, &d, "Veto an independent proposal")?;
+        let response = fixture.request("POST", &format!("/api/v1/threads/proposals/{d}/reject"), Some(&veto))?;
+        anyhow::ensure!(response.status == 200, "{response:?}");
+        assert_window_terminal(fixture, &d, "proposal_vetoed", "vetoed", Value::Null)?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        tick_scheduler(fixture, capability)?;
+        assert_window_terminal(fixture, &c, "proposal_approved", "applied", json!(true))?;
+        let a_terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+            [&a], |row| row.get(0),
+        )?;
+        anyhow::ensure!(a_terminals == 0 && stage.exists() && a_damaged.exists() && b_damaged.exists());
+        assert_window_terminal(fixture, &b, "proposal_rejected", "revalidation_failed", json!(false))?;
+        write_evidence(fixture, "publication-stage-independent-b", &state(fixture)?)?;
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        anyhow::ensure!(stage.exists());
+        let a_terminals: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+            [&a], |row| row.get(0),
+        )?;
+        anyhow::ensure!(a_terminals == 0, "the interrupted publication settled without resolving its stage");
+        assert_window_terminal(fixture, &b, "proposal_rejected", "revalidation_failed", json!(false))?;
+        assert_window_terminal(fixture, &c, "proposal_approved", "applied", json!(true))?;
+        assert_window_terminal(fixture, &d, "proposal_vetoed", "vetoed", Value::Null)?;
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_AFTER);
+        write_evidence(fixture, "publication-stage-final", &state(fixture)?)?;
+        fs::write(&stage, b"not a prefix of the committed replay")?;
+        let census = fixture.daemon_command(&["ward", "audit-census", "--json"])?;
+        anyhow::ensure!(census.status.success(), "tampered-stage census failed: {census:?}");
+        let report: Value = serde_json::from_slice(&census.stdout)?;
+        anyhow::ensure!(report["unattributedArtifactEntries"] == 0,
+            "a bound stage lost its durable ownership: {report}");
+        write_evidence(fixture, "publication-stage-tampered", &report)?;
+        fixture.store()?.execute(
+            "UPDATE coven_restore_publications SET pending_name=?2 WHERE proposal_id=?1",
+            rusqlite::params![a, format!("../outside-{a}.json")],
+        )?;
+        let malformed = fixture.daemon_command(&["ward", "audit-census", "--json"])?;
+        anyhow::ensure!(malformed.status.success());
+        let report: Value = serde_json::from_slice(&malformed.stdout)?;
+        anyhow::ensure!(report["unattributedArtifactEntries"] == 1,
+            "a malformed stage binding was accepted: {report}");
+        write_evidence(fixture, "publication-stage-malformed-row", &report)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn owner_retry_after_stage_sync_uses_a_new_publication_identity() -> Result<()> {
+    run_lifecycle_journey("restore-stage-owner-retry", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-stage-sync"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let route = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || daemon_http_request(
+            &home, "POST", &route, Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("stage sync was not reached: {error}: {:?}", restore.join());
+        }
+        let stage: PathBuf = fixture.store()?.query_row(
+            "SELECT stage_name FROM coven_restore_publications WHERE proposal_id=?1 AND state='prepared'",
+            [&id], |row| row.get::<_, String>(0),
+        ).map(|name| fixture.coven_home.join("pending").join(name))?;
+        anyhow::ensure!(stage.exists() && !pending.exists() && damaged.exists());
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && retry.body["writeApplied"] == json!(false), "{retry:?}");
+        anyhow::ensure!(!stage.exists() && fs::read(&pending)? == original && damaged.exists());
+        let conn = fixture.store()?;
+        let states = conn.prepare(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1 ORDER BY publication_id",
+        )?.query_map([&id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let receipts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(states == vec!["retired".to_string(), "durable".to_string()] && receipts == 1,
+            "unexpected retry history: {states:?}, receipts={receipts}");
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        write_evidence(fixture, "stage-owner-retry", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn owner_retry_reclaims_proven_own_stages_before_global_stage_admission() -> Result<()> {
+    run_lifecycle_journey("restore-own-stage-capacity-retry", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let first = request_restore(fixture, &id)?;
+        anyhow::ensure!(first.status == 200 && fs::read(&pending)? == original, "{first:?}");
+        fixture.stop_daemon()?;
+        fs::remove_file(&pending)?;
+        let conn = fixture.store()?;
+        let (submission, receipt, detail): (i64, i64, String) = conn.query_row(
+            "SELECT s.id,r.id,s.detail FROM ward_audit s JOIN ward_audit r
+             ON r.proposal_id=s.proposal_id WHERE s.proposal_id=?1
+             AND s.event_type='proposal_submitted' AND r.event_type='validation_verdict'
+             AND r.decision='proposal-restore'",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let digest = serde_json::from_str::<Value>(&detail)?["windowReplayV1"]
+            .as_str().context("submission replay digest")?.to_owned();
+        let pending_name = pending.file_name().and_then(|name| name.to_str())
+            .context("pending basename")?;
+        let mut stages = Vec::new();
+        for _ in 0..64 {
+            let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+            fs::write(fixture.coven_home.join("pending").join(&stage_name), &original)?;
+            conn.execute(
+                "INSERT INTO coven_restore_publications
+                 (proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+                 VALUES (?1,?2,?3,?4,?5,?6,'retired')",
+                rusqlite::params![id, submission, receipt, stage_name, pending_name, digest],
+            )?;
+            stages.push(stage_name);
+        }
+        anyhow::ensure!(conn.execute(
+            "UPDATE coven_restore_publication_capacity SET per_window_limit=66 WHERE singleton=1",
+            [],
+        )? == 1);
+        drop(conn);
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && retry.body["writeApplied"] == json!(false),
+            "proven own stages blocked retry: {retry:?}");
+        let conn = fixture.store()?;
+        let (rows, receipts): (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(rows == 66 && receipts == 1 && fs::read(&pending)? == original
+            && damaged.exists() && stages.iter().all(|name| !fixture.coven_home.join("pending").join(name).exists())
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+            "unexpected own-stage retry: {rows} rows, {receipts} receipts");
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        write_evidence(fixture, "own-stage-capacity-retry", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_expands_global_stage_capacity_without_deleting_foreign_stages() -> Result<()> {
+    run_lifecycle_journey("restore-global-stage-capacity-expansion", |fixture, capability| {
+        let (foreign_id, foreign_pending) = open(fixture, capability)?;
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        let conn = fixture.store()?;
+        let (submission, detail): (i64, String) = conn.query_row(
+            "SELECT id,detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_submitted'",
+            [&foreign_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let digest = serde_json::from_str::<Value>(&detail)?["windowReplayV1"]
+            .as_str().context("foreign submission replay digest")?.to_owned();
+        let pending_name = foreign_pending.file_name().and_then(|name| name.to_str())
+            .context("foreign pending basename")?;
+        let mut foreign_stages = Vec::new();
+        for _ in 0..64 {
+            let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+            fs::write(fixture.coven_home.join("pending").join(&stage_name), b"")?;
+            conn.execute(
+                "INSERT INTO coven_restore_publications
+                 (proposal_id,submission_id,stage_name,pending_name,replay_sha256,state)
+                 VALUES (?1,?2,?3,?4,?5,'retired')",
+                rusqlite::params![foreign_id, submission, stage_name, pending_name, digest],
+            )?;
+            foreign_stages.push(stage_name);
+        }
+        drop(conn);
+        fixture.start_daemon()?;
+        let held = request_restore(fixture, &id)?;
+        anyhow::ensure!(held.status == 503 && held.body["why"] == "restore-publication-capacity-exceeded"
+            && held.body["writeApplied"] == json!(false), "{held:?}");
+        let conn = fixture.store()?;
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(counts == (0, 0) && !pending.exists() && damaged.exists()
+            && foreign_stages.iter().all(|name| fixture.coven_home.join("pending").join(name).exists())
+            && conn.query_row("SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+                [&id], |row| row.get::<_, Vec<u8>>(0))? == original,
+            "global stage hold changed authority evidence: {counts:?}");
+        drop(conn);
+        write_evidence(fixture, "global-stage-capacity-held", &state(fixture)?)?;
+        fixture.stop_daemon()?;
+        let updated = fixture.store()?.execute(
+            "UPDATE coven_restore_stage_capacity SET count_limit=65
+             WHERE singleton=1 AND count_limit=64",
+            [],
+        )?;
+        anyhow::ensure!(updated == 1, "operator stage expansion was not persisted");
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && retry.body["writeApplied"] == json!(false), "{retry:?}");
+        let conn = fixture.store()?;
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(counts == (1, 1) && fs::read(&pending)? == original
+            && foreign_stages.iter().all(|name| fixture.coven_home.join("pending").join(name).exists())
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+            "stage expansion changed foreign evidence or target: {counts:?}");
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        write_evidence(fixture, "global-stage-capacity-expanded", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn owner_publication_row_limit_rolls_back_a_new_restore_receipt() -> Result<()> {
+    run_lifecycle_journey("restore-publication-row-limit", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        let conn = fixture.store()?;
+        let (submission, detail): (i64, String) = conn.query_row(
+            "SELECT id,detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_submitted'",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let digest = serde_json::from_str::<Value>(&detail)?["windowReplayV1"]
+            .as_str().context("submission replay digest")?.to_string();
+        let pending_name = pending.file_name().and_then(|name| name.to_str())
+            .context("pending basename")?;
+        for _ in 0..64 {
+            conn.execute(
+                "INSERT INTO coven_restore_publications
+                 (proposal_id,submission_id,stage_name,pending_name,replay_sha256,state)
+                 VALUES (?1,?2,?3,?4,?5,'retired')",
+                rusqlite::params![id,submission,format!(".restore-{}.staged", Uuid::new_v4()),pending_name,digest],
+            )?;
+        }
+        drop(conn);
+        fixture.start_daemon()?;
+        let response = request_restore(fixture, &id)?;
+        anyhow::ensure!(response.status == 503 && response.body["why"] == "restore-publication-capacity-exceeded"
+            && response.body["writeApplied"] == json!(false), "{response:?}");
+        let conn = fixture.store()?;
+        let receipts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0),
+        )?;
+        let rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(receipts == 0 && rows == 64 && !pending.exists() && damaged.exists()
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        let replay: Vec<u8> = conn.query_row(
+            "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(replay == original);
+        write_evidence(fixture, "publication-row-limit", &state(fixture)?)?;
+        drop(conn);
+        fixture.stop_daemon()?;
+        let expanded = fixture.store()?.execute(
+            "UPDATE coven_restore_publication_capacity
+             SET per_window_limit=65 WHERE singleton=1 AND per_window_limit=64",
+            [],
+        )?;
+        anyhow::ensure!(expanded == 1, "operator expansion did not change the local limit");
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && fs::read(&pending)? == original,
+            "restoration did not recover after capacity expansion: {retry:?}");
+        let conn = fixture.store()?;
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(counts == (65, 1) && damaged.exists()
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+            "capacity retry changed authority evidence: {counts:?}");
+        write_evidence(fixture, "publication-row-expanded", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn automatic_restore_retries_a_crashed_preowner_stage_with_a_new_identity() -> Result<()> {
+    run_lifecycle_journey("restore-automatic-stage-retry", |fixture, capability| {
+        let (id, pending) = open(fixture, capability)?;
+        let original = fs::read(&pending)?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-stage-sync"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        fs::remove_file(&pending)?;
+        let home = fixture.coven_home.clone();
+        let listing = thread::spawn(move || daemon_http_request(
+            &home, "GET", "/api/v1/threads/proposals", None,
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("automatic stage sync was not reached: {error}: {:?}", listing.join());
+        }
+        let stage: PathBuf = fixture.store()?.query_row(
+            "SELECT stage_name FROM coven_restore_publications
+             WHERE proposal_id=?1 AND restore_receipt_id IS NULL AND state='prepared'",
+            [&id], |row| row.get::<_, String>(0),
+        ).map(|name| fixture.coven_home.join("pending").join(name))?;
+        anyhow::ensure!(fs::read(&stage)? == original && !pending.exists());
+        fixture.crash_daemon()?;
+        anyhow::ensure!(listing.join().unwrap().is_err());
+        for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        fixture.start_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        let listing = fixture.request("GET", "/api/v1/threads/proposals", None)?;
+        write_evidence(fixture, "automatic-stage-restarted", &state(fixture)?)?;
+        let observed = fs::read(&pending);
+        let preowner_rows = fixture.store()?.prepare(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1 ORDER BY publication_id",
+        )?.query_map([&id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        anyhow::ensure!(listing.status == 200 && observed.as_ref().is_ok_and(|bytes| bytes == &original)
+            && !stage.exists(),
+            "automatic retry did not republish: listing={listing:?}, pending={observed:?}, stage={}, rows={preowner_rows:?}", stage.exists());
+        let conn = fixture.store()?;
+        let rows = conn.prepare(
+            "SELECT restore_receipt_id,state FROM coven_restore_publications
+             WHERE proposal_id=?1 ORDER BY publication_id",
+        )?.query_map([&id], |row| Ok((row.get::<_, Option<i64>>(0)?,row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let receipts: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0),
+        )?;
+        anyhow::ensure!(rows == vec![(None,"retired".to_string()),(None,"durable".to_string())]
+            && receipts == 0, "automatic retry history: {rows:?}, receipts={receipts}");
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(fs::read(&pending)? == original
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        write_evidence(fixture, "automatic-stage-retry", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn committed_restore_intent_survives_a_failed_store_directory_barrier() -> Result<()> {
+    let capability = Uuid::new_v4().to_string();
+    run_fixture_journey(
+        "restore-postcommit-store-barrier",
+        |evidence| {
+            ThreadsFixture::start_with_setup_and_start(
+                evidence,
+                |home, workspace| {
+                    seed_clock(home, &capability)?;
+                    seed_output_auto(home, workspace, true)?;
+                    let root = home.join("test-fixtures");
+                    let power = root.join("ward-power-loss");
+                    fs::create_dir_all(&power)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+                        fs::set_permissions(&power, fs::Permissions::from_mode(0o700))?;
+                    }
+                    write_private_fixture_file(&power.join("enabled"), "ward_power_loss_v1\n")?;
+                    write_private_fixture_file(&power.join("capability"), &capability)
+                },
+                |fixture| fixture.start_owned_daemon_with_readiness(|child, home| child.wait_for_health(home)),
+            )
+        },
+        |fixture| {
+            let (id, pending, damaged, original) = restore_fixture(fixture, &capability, true)?;
+            fixture.start_daemon()?;
+            super::super::ward_power_loss_cases::power_loss_baseline(fixture, &capability)?;
+            let conn = fixture.store()?;
+            conn.execute_batch("PRAGMA synchronous=NORMAL")?;
+            conn.execute("INSERT INTO store_meta(key,value) VALUES (?1,'unsynced')",
+                [format!("restore-barrier-prime-{}", Uuid::new_v4())])?;
+            drop(conn);
+            let armed = fixture.request(
+                "POST", "/api/v1/internal/ward/power-loss",
+                Some(&json!({"capability":capability,"action":"fail-next-store-directory-barrier"})),
+            )?;
+            anyhow::ensure!(armed.status == 200, "store barrier fixture: {armed:?}");
+            let first = request_restore(fixture, &id)?;
+            anyhow::ensure!(first.status != 200 && first.body["restored"] != true, "false restore acknowledgment: {first:?}");
+            let conn = fixture.store()?;
+            let (receipt_count, prepared_count): (i64,i64) = conn.query_row(
+                "SELECT
+                  (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'),
+                  (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1 AND state='prepared')",
+                [&id], |row| Ok((row.get(0)?,row.get(1)?)),
+            )?;
+            anyhow::ensure!(receipt_count == 1 && prepared_count == 1 && !pending.exists()
+                && damaged.exists(), "post-COMMIT barrier lost its intent: {receipt_count}, {prepared_count}");
+            drop(conn);
+            write_evidence(fixture, "postcommit-barrier", &state(fixture)?)?;
+            fixture.restart_daemon()?;
+            let retry = request_restore(fixture, &id)?;
+            anyhow::ensure!(retry.status == 200 && retry.body["writeApplied"] == json!(false)
+                && fs::read(&pending)? == original, "post-COMMIT retry: {retry:?}");
+            let conn = fixture.store()?;
+            let rows = conn.prepare(
+                "SELECT state FROM coven_restore_publications WHERE proposal_id=?1 ORDER BY publication_id",
+            )?.query_map([&id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let receipts: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+                [&id], |row| row.get(0),
+            )?;
+            anyhow::ensure!(rows == vec!["retired".to_string(),"durable".to_string()]
+                && receipts == 1 && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+                "post-COMMIT retry history: {rows:?}, receipts={receipts}");
+            write_evidence(fixture, "postcommit-barrier-retry", &state(fixture)?)?;
+            Ok(())
+        },
+    )
 }

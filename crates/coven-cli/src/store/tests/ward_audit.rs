@@ -3,6 +3,161 @@ use super::*;
 const TEST_WARD_AUDIT_CAPACITY_BYTES: i64 = 256 * 1024 * 1024;
 const TEST_WARD_AUDIT_WAL_LIMIT_BYTES: i64 = 128 * 1024 * 1024;
 const TEST_WARD_AUDIT_JOURNAL_RETAIN_BYTES: i64 = 16 * 1024 * 1024;
+
+#[test]
+fn restore_publication_schema_is_idempotent_and_rejects_foreign_key_or_shape_drift() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("publication.sqlite3");
+    let conn = open_store(&path)?;
+    let table: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coven_restore_publications'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(table.contains("restore_receipt_id INTEGER REFERENCES ward_audit(id)"));
+    assert!(table.contains("submission_id INTEGER NOT NULL REFERENCES ward_audit(id)"));
+    assert!(table.contains("stage_name TEXT NOT NULL UNIQUE"));
+    let bad_reference = conn.execute(
+        "INSERT INTO coven_restore_publications
+         (proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+         VALUES ('00000000-0000-0000-0000-000000000002',999999,NULL,'.stage','pending.json',?1,'prepared')",
+        ["00".repeat(32)],
+    );
+    assert!(
+        bad_reference.is_err(),
+        "publication must reference a real submission"
+    );
+    drop(conn);
+    let conn = open_store(&path)?;
+    let reopened: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coven_restore_publications'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(reopened, table);
+    let capacity_schema: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table'
+         AND name='coven_restore_publication_capacity'",
+        [],
+        |row| row.get(0),
+    )?;
+    let capacity: (i64, i64) = conn.query_row(
+        "SELECT per_window_limit,store_limit FROM coven_restore_publication_capacity
+         WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(capacity, (64, 4096));
+    assert!(conn
+        .execute(
+            "UPDATE coven_restore_publication_capacity SET per_window_limit=0 WHERE singleton=1",
+            [],
+        )
+        .is_err());
+    assert_eq!(
+        conn.execute(
+            "UPDATE coven_restore_publication_capacity SET per_window_limit=128 WHERE singleton=1",
+            [],
+        )?,
+        1
+    );
+    drop(conn);
+    let conn = open_store(&path)?;
+    assert_eq!(
+        conn.query_row(
+            "SELECT per_window_limit FROM coven_restore_publication_capacity WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?,
+        128
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table'
+         AND name='coven_restore_publication_capacity'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?,
+        capacity_schema
+    );
+    let stage_schema: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table'
+         AND name='coven_restore_stage_capacity'",
+        [],
+        |row| row.get(0),
+    )?;
+    let stage_limits: (i64, i64) = conn.query_row(
+        "SELECT count_limit,bytes_limit FROM coven_restore_stage_capacity WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(stage_limits, (64, 67_108_864));
+    assert!(conn
+        .execute(
+            "UPDATE coven_restore_stage_capacity SET count_limit=0 WHERE singleton=1",
+            [],
+        )
+        .is_err());
+    assert!(conn
+        .execute(
+            "UPDATE coven_restore_stage_capacity SET bytes_limit=0 WHERE singleton=1",
+            [],
+        )
+        .is_err());
+    assert_eq!(
+        conn.execute(
+            "UPDATE coven_restore_stage_capacity SET count_limit=65,bytes_limit=67108865
+             WHERE singleton=1",
+            [],
+        )?,
+        1
+    );
+    drop(conn);
+    let conn = open_store(&path)?;
+    assert_eq!(
+        conn.query_row(
+            "SELECT count_limit,bytes_limit FROM coven_restore_stage_capacity WHERE singleton=1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?,
+        (65, 67_108_865)
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table'
+             AND name='coven_restore_stage_capacity'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?,
+        stage_schema
+    );
+    drop(conn);
+
+    let malformed = temp.path().join("malformed-publication.sqlite3");
+    Connection::open(&malformed)?.execute_batch(
+        "CREATE TABLE coven_restore_publications(publication_id TEXT PRIMARY KEY, stage_name TEXT)",
+    )?;
+    let Err(error) = open_store(&malformed) else {
+        panic!("malformed publication schema must fail closed");
+    };
+    assert!(format!("{error:#}").contains("restore publication schema"));
+    let malformed_capacity = temp.path().join("malformed-publication-capacity.sqlite3");
+    Connection::open(&malformed_capacity)?.execute_batch(
+        "CREATE TABLE coven_restore_publication_capacity(singleton TEXT PRIMARY KEY)",
+    )?;
+    let Err(error) = open_store(&malformed_capacity) else {
+        panic!("malformed publication capacity schema must fail closed");
+    };
+    assert!(format!("{error:#}").contains("restore publication schema"));
+    let malformed_stage_capacity = temp.path().join("malformed-stage-capacity.sqlite3");
+    Connection::open(&malformed_stage_capacity)?
+        .execute_batch("CREATE TABLE coven_restore_stage_capacity(singleton TEXT PRIMARY KEY)")?;
+    let Err(error) = open_store(&malformed_stage_capacity) else {
+        panic!("malformed stage capacity schema must fail closed");
+    };
+    assert!(format!("{error:#}").contains("restore publication schema"));
+    Ok(())
+}
 const TEST_CAPACITY_TABLE_SQL: &str = "
         CREATE TABLE IF NOT EXISTS coven_ward_audit_capacity (
             singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),

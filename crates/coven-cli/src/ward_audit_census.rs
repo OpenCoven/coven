@@ -17,7 +17,25 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
 const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ARTIFACT_ENTRIES: usize = 4096;
+pub(crate) const MAX_ARTIFACT_ENTRIES: usize = 4096;
+
+#[derive(Debug)]
+pub(crate) struct ArtifactInventoryLimitExceeded;
+
+impl std::fmt::Display for ArtifactInventoryLimitExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("audit census exceeds 4096 artifact entries; no complete report produced")
+    }
+}
+
+impl std::error::Error for ArtifactInventoryLimitExceeded {}
+
+pub(crate) fn artifact_inventory_limit_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<ArtifactInventoryLimitExceeded>())
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +96,8 @@ pub(crate) struct Artifacts {
     pub(crate) claims: usize,
     pub(crate) quarantine: usize,
     pub(crate) untrusted: usize,
+    #[serde(skip)]
+    pub(crate) restore_stages: usize,
 }
 
 #[derive(Default)]
@@ -250,7 +270,7 @@ fn inspect(conn: &Connection, home: &Path, max_rows: u32) -> Result<Census> {
             history.terminals.push(checked);
         }
     }
-    let (mut artifacts, unattributed_artifact_entries) = observe_artifacts(home)?;
+    let (mut artifacts, unattributed_artifact_entries) = observe_artifacts(home, conn)?;
     let windows: Vec<_> = histories
         .into_iter()
         .filter(|(_, history)| !history.openings.is_empty())
@@ -427,12 +447,13 @@ fn classify(proposal_id: Option<Uuid>, history: History, artifacts: Artifacts) -
 /// partial or ambiguous inventory cannot establish absence for any proposal.
 pub(crate) fn exclude_observed_artifacts(
     home: &Path,
+    conn: &Connection,
     ids: &mut std::collections::BTreeSet<String>,
 ) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
-    let (observed, unattributed) = observe_artifacts(home)?;
+    let (observed, unattributed) = observe_artifacts(home, conn)?;
     if unattributed != 0 {
         ids.clear();
     } else {
@@ -445,22 +466,32 @@ pub(crate) fn exclude_observed_artifacts(
 /// unattributed entry means the inventory cannot establish absence.
 pub(crate) fn observe_all_window_artifacts(
     home: &Path,
+    conn: &Connection,
 ) -> Result<Option<BTreeMap<Uuid, Artifacts>>> {
-    let (observed, unattributed) = observe_artifacts(home)?;
+    let (observed, unattributed) = observe_artifacts(home, conn)?;
     Ok((unattributed == 0).then_some(observed))
 }
 
 /// The bounded filename inventory for one proposal, or `None` when an
 /// unattributed entry means the inventory cannot establish absence.
-pub(crate) fn observe_window_artifacts(home: &Path, proposal: Uuid) -> Result<Option<Artifacts>> {
-    let (mut observed, unattributed) = observe_artifacts(home)?;
+pub(crate) fn observe_window_artifacts(
+    home: &Path,
+    conn: &Connection,
+    proposal: Uuid,
+) -> Result<Option<Artifacts>> {
+    let (mut observed, unattributed) = observe_artifacts(home, conn)?;
     Ok((unattributed == 0).then(|| observed.remove(&proposal).unwrap_or_default()))
 }
 
-fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> {
+fn observe_artifacts(home: &Path, conn: &Connection) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> {
     let mut artifacts = BTreeMap::<Uuid, Artifacts>::new();
     let mut entries = 0;
     let mut unattributed = 0;
+    let stage_table = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coven_restore_publications')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
     for (directory, quarantine) in [
         (home.join("pending"), false),
         (home.join("pending/quarantine"), true),
@@ -476,10 +507,9 @@ fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> 
         for entry in fs::read_dir(&directory)? {
             let entry = entry?;
             entries += 1;
-            ensure!(
-                entries <= MAX_ARTIFACT_ENTRIES,
-                "audit census exceeds 4096 artifact entries; no complete report produced"
-            );
+            if entries > MAX_ARTIFACT_ENTRIES {
+                return Err(ArtifactInventoryLimitExceeded.into());
+            }
             let name = entry.file_name();
             if !quarantine
                 && name == crate::durable_fs::PUBLICATION_DIRECTORY
@@ -493,6 +523,27 @@ fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> 
                     Some("quarantine" | ".quota.lock" | ".scheduler-cursor")
                 )
             {
+                continue;
+            }
+            if !quarantine
+                && name
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".restore-"))
+            {
+                let metadata = fs::symlink_metadata(entry.path())?;
+                if stage_table
+                    && metadata.file_type().is_file()
+                    && metadata.len() <= crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES
+                {
+                    let name = name.to_str().expect("checked UTF-8 stage name");
+                    if let Some(id) = attributed_restore_stage(conn, name)? {
+                        let item = artifacts.entry(id).or_default();
+                        item.untrusted += 1;
+                        item.restore_stages += 1;
+                        continue;
+                    }
+                }
+                unattributed += 1;
                 continue;
             }
             let Some((id, suffix)) = name.to_str().and_then(artifact_id) else {
@@ -514,6 +565,78 @@ fn observe_artifacts(home: &Path) -> Result<(BTreeMap<Uuid, Artifacts>, usize)> 
         }
     }
     Ok((artifacts, unattributed))
+}
+
+/// A stage name is only a lookup key. The committed local row and the three
+/// canonical Ward records (or the submission/opening before an owner receipt)
+/// bind the same proposal and scope. Its bytes remain untrusted for recovery.
+fn attributed_restore_stage(conn: &Connection, name: &str) -> Result<Option<Uuid>> {
+    let Some(stage_uuid) = name
+        .strip_prefix(".restore-")
+        .and_then(|name| name.strip_suffix(".staged"))
+        .and_then(|name| Uuid::parse_str(name).ok())
+    else {
+        return Ok(None);
+    };
+    if format!(".restore-{stage_uuid}.staged") != name {
+        return Ok(None);
+    }
+    let mut statement = conn.prepare(
+        "SELECT p.proposal_id,p.pending_name,s.familiar_id FROM coven_restore_publications p
+         JOIN ward_audit s ON s.id=p.submission_id AND s.proposal_id=p.proposal_id
+         JOIN ward_audit o ON o.proposal_id=p.proposal_id
+         LEFT JOIN ward_audit r ON r.id=p.restore_receipt_id AND r.proposal_id=p.proposal_id
+         WHERE p.stage_name=?1 AND p.state IN ('prepared','retired')
+           AND s.event_type='proposal_submitted' AND s.decision='staged:scheduled'
+           AND o.event_type='proposal_window_opened' AND o.decision='window-opened'
+           AND s.id<o.id AND s.familiar_id=o.familiar_id
+           AND s.ward_hash=o.ward_hash AND s.files_touched=o.files_touched
+           AND s.channel IS o.channel
+           AND (SELECT COUNT(*) FROM ward_audit x WHERE x.proposal_id=p.proposal_id
+                AND x.event_type='proposal_window_opened')=1
+           AND (SELECT COUNT(*) FROM ward_audit x WHERE x.proposal_id=p.proposal_id
+                AND x.event_type='proposal_submitted')=1
+           AND CASE WHEN json_valid(s.detail)
+                THEN json_extract(s.detail,'$.windowReplayV1') END=p.replay_sha256
+           AND (p.restore_receipt_id IS NULL OR (
+               r.event_type='validation_verdict' AND r.decision='proposal-restore'
+               AND r.approver='owner:local-ipc' AND o.id<r.id
+               AND r.familiar_id=o.familiar_id AND r.ward_hash=o.ward_hash
+               AND r.files_touched=o.files_touched AND r.channel IS o.channel
+               AND (SELECT COUNT(*) FROM ward_audit x WHERE x.proposal_id=p.proposal_id
+                    AND x.event_type='validation_verdict' AND x.decision='proposal-restore')=1
+               AND CASE WHEN json_valid(r.detail)
+                    THEN json_extract(r.detail,'$.envelopeSha256') END=p.replay_sha256
+               AND CASE WHEN json_valid(r.detail)
+                    THEN json_extract(r.detail,'$.evidenceReplayHash') END=
+                   CASE WHEN json_valid(o.detail)
+                        THEN json_extract(o.detail,'$.evidence_replay_hash_hex') END
+               AND CASE WHEN json_valid(r.detail)
+                    THEN json_type(r.detail,'$.rationale')='text'
+                         AND length(trim(json_extract(r.detail,'$.rationale'))) BETWEEN 1 AND 4096
+                    ELSE 0 END
+           ))",
+    )?;
+    let rows = statement
+        .query_map([name], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let [(proposal, pending_name, familiar)] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let Ok(id) = Uuid::parse_str(proposal) else {
+        return Ok(None);
+    };
+    let familiar_id = crate::threads_gate::familiar_weave_id(familiar).0;
+    if id.to_string() != *proposal || *pending_name != format!("{familiar_id}-{id}.json") {
+        return Ok(None);
+    }
+    Ok(Some(id))
 }
 
 pub(crate) fn artifact_id(name: &str) -> Option<(Uuid, &str)> {
@@ -996,11 +1119,11 @@ pub(crate) mod tests {
             b"",
         )?;
         let mut candidates = both.clone();
-        exclude_observed_artifacts(home.path(), &mut candidates)?;
+        exclude_observed_artifacts(home.path(), &Connection::open_in_memory()?, &mut candidates)?;
         assert_eq!(candidates, BTreeSet::from([missing]));
         fs::write(pending.join("unknown"), b"")?;
         let mut candidates = both;
-        exclude_observed_artifacts(home.path(), &mut candidates)?;
+        exclude_observed_artifacts(home.path(), &Connection::open_in_memory()?, &mut candidates)?;
         assert!(candidates.is_empty());
         Ok(())
     }
