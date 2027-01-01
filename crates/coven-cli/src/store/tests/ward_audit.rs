@@ -137,24 +137,24 @@ fn restore_publication_schema_is_idempotent_and_rejects_foreign_key_or_shape_dri
     Connection::open(&malformed)?.execute_batch(
         "CREATE TABLE coven_restore_publications(publication_id TEXT PRIMARY KEY, stage_name TEXT)",
     )?;
-    let error = open_store(&malformed)
-        .err()
-        .expect("malformed publication schema must fail closed");
+    let Err(error) = open_store(&malformed) else {
+        panic!("malformed publication schema must fail closed");
+    };
     assert!(format!("{error:#}").contains("restore publication schema"));
     let malformed_capacity = temp.path().join("malformed-publication-capacity.sqlite3");
     Connection::open(&malformed_capacity)?.execute_batch(
         "CREATE TABLE coven_restore_publication_capacity(singleton TEXT PRIMARY KEY)",
     )?;
-    let error = open_store(&malformed_capacity)
-        .err()
-        .expect("malformed publication capacity schema must fail closed");
+    let Err(error) = open_store(&malformed_capacity) else {
+        panic!("malformed publication capacity schema must fail closed");
+    };
     assert!(format!("{error:#}").contains("restore publication schema"));
     let malformed_stage_capacity = temp.path().join("malformed-stage-capacity.sqlite3");
     Connection::open(&malformed_stage_capacity)?
         .execute_batch("CREATE TABLE coven_restore_stage_capacity(singleton TEXT PRIMARY KEY)")?;
-    let error = open_store(&malformed_stage_capacity)
-        .err()
-        .expect("malformed stage capacity schema must fail closed");
+    let Err(error) = open_store(&malformed_stage_capacity) else {
+        panic!("malformed stage capacity schema must fail closed");
+    };
     assert!(format!("{error:#}").contains("restore publication schema"));
     Ok(())
 }
