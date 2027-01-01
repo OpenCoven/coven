@@ -371,15 +371,22 @@ pub fn write_atomic_record(coven_home: &Path, record: &CapabilityCacheRecord) ->
             );
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&cache_dir)
+                    .with_context(|| {
+                        format!("create capability cache dir {}", cache_dir.display())
+                    })?;
             }
-            builder
-                .create(&cache_dir)
-                .with_context(|| format!("create capability cache dir {}", cache_dir.display()))?;
+            #[cfg(not(unix))]
+            {
+                fs::DirBuilder::new().create(&cache_dir).with_context(|| {
+                    format!("create capability cache dir {}", cache_dir.display())
+                })?;
+            }
         }
         Err(error) => return Err(error.into()),
     }
