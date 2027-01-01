@@ -876,6 +876,7 @@ name = "coven-cli"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "blake3",
@@ -886,6 +887,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "coven-afs",
+ "coven-agents",
  "coven-host",
  "coven-mobile-transport",
  "coven-relay",
