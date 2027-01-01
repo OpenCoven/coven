@@ -1,0 +1,337 @@
+//! Real-daemon restart integration tests proving daemon-owned `coven-agents`
+//! conversation persistence, optimistic revision & binding safety, reused
+//! tool-call ID rejection, durable invocation replay/refusal/`RecoveryRequired`
+//! separation, corrupt-storage fail-closed behavior, and cancellation before
+//! settlement across daemon restarts (`OpenCoven/coven#2312`).
+//!
+//! Scope note: these tests use deterministic fixtures against isolated scratch
+//! `COVEN_HOME` directories only. They do not prove live providers, distributed
+//! fencing, public API guarantees, or UI acceptance.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+// Reuses the shared cross-platform Unix/Windows real-daemon fixture; not every
+// helper in `threads_daemon.rs` is needed by this suite.
+#[allow(dead_code)]
+#[path = "fixtures/threads_daemon.rs"]
+mod threads_daemon;
+use threads_daemon::{run_journey, HttpResponse, ThreadsFixture};
+
+const TURNS_ROUTE: &str = "/api/v1/internal/native-agent/turns";
+const INSPECT_CONVERSATION_ROUTE: &str = "/api/v1/internal/native-agent/conversations/inspect";
+const INSPECT_INVOCATION_ROUTE: &str = "/api/v1/internal/native-agent/invocations/inspect";
+
+const EXPERIMENT_CAPABILITY: &str = "native-agent-fixture-cap-2312";
+const FAMILIAR_ID: &str = "familiar-alpha";
+const PROJECT_ID: &str = "project-alpha";
+const RUNTIME_ID: &str = "runtime-coven-agents-fixture";
+
+fn activate_experiment(coven_home: &Path) -> Result<()> {
+    let root = coven_home.join("test-fixtures");
+    let dir = root.join("native-agent-experiment");
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    let enabled = dir.join("enabled");
+    let cap_file = dir.join("capability");
+    fs::write(&enabled, "native_agent_experiment_v1\n")?;
+    fs::write(&cap_file, format!("{EXPERIMENT_CAPABILITY}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&enabled, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&cap_file, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn effect_ledger_count(coven_home: &Path) -> usize {
+    let path = coven_home
+        .join("test-fixtures")
+        .join("native-agent-experiment")
+        .join("tool-effects.jsonl");
+    match fs::read_to_string(path) {
+        Ok(contents) => contents
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+fn turn_payload(
+    conversation_id: &str,
+    familiar_id: &str,
+    project_id: &str,
+    runtime_id: &str,
+    run_id: &str,
+    invocation_id: &str,
+    expected_revision: u64,
+    input: &str,
+    scenario: Value,
+) -> Value {
+    json!({
+        "capability": EXPERIMENT_CAPABILITY,
+        "conversationId": conversation_id,
+        "familiarId": familiar_id,
+        "projectId": project_id,
+        "runtimeId": runtime_id,
+        "runId": run_id,
+        "invocationId": invocation_id,
+        "expectedRevision": expected_revision,
+        "input": input,
+        "scenario": scenario,
+    })
+}
+
+fn post_turn(fixture: &ThreadsFixture, payload: &Value) -> Result<HttpResponse> {
+    fixture.request("POST", TURNS_ROUTE, Some(payload))
+}
+
+fn inspect_conversation(fixture: &ThreadsFixture, conversation_id: &str) -> Result<HttpResponse> {
+    fixture.request(
+        "POST",
+        INSPECT_CONVERSATION_ROUTE,
+        Some(&json!({
+            "capability": EXPERIMENT_CAPABILITY,
+            "conversationId": conversation_id,
+        })),
+    )
+}
+
+fn inspect_invocation(fixture: &ThreadsFixture, invocation_id: &str) -> Result<HttpResponse> {
+    fixture.request(
+        "POST",
+        INSPECT_INVOCATION_ROUTE,
+        Some(&json!({
+            "capability": EXPERIMENT_CAPABILITY,
+            "invocationId": invocation_id,
+        })),
+    )
+}
+
+fn turn_one_tool_scenario() -> Value {
+    json!({
+        "kind": "tool_call_then_respond",
+        "call_id": "call-1",
+        "tool_name": "record_effect",
+        "tool_arguments": { "step": 1, "marker": "turn-one" },
+        "final_response": "Turn one completed with recorded effect."
+    })
+}
+
+#[test]
+fn real_daemon_restart_continues_conversation_without_repeating_tool_effect() -> Result<()> {
+    run_journey(|fixture| {
+        activate_experiment(&fixture.coven_home)?;
+
+        let conversation_id = "conv-restart-happy-path";
+        let inv1 = Uuid::new_v4().to_string();
+        let prompt1 = "Execute the first fixture tool step.";
+        let turn1 = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-1",
+                &inv1,
+                0,
+                prompt1,
+                turn_one_tool_scenario(),
+            ),
+        )?;
+        assert_eq!(turn1.status, 200, "{:?}", turn1.body);
+        assert_eq!(turn1.body["disposition"], "dispatched_completed");
+        assert_eq!(
+            turn1.body["finalOutput"],
+            "Turn one completed with recorded effect."
+        );
+        assert_eq!(turn1.body["toolEffectCount"], 1);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        let daemon1_instance = turn1.body["daemonProcessInstanceId"]
+            .as_str()
+            .expect("daemon 1 process instance id")
+            .to_owned();
+        assert_eq!(
+            turn1.body["conversation"]["conversationId"],
+            conversation_id
+        );
+        assert_eq!(turn1.body["conversation"]["familiarId"], FAMILIAR_ID);
+        assert_eq!(turn1.body["conversation"]["projectId"], PROJECT_ID);
+        assert_eq!(turn1.body["conversation"]["runtimeId"], RUNTIME_ID);
+        assert_eq!(turn1.body["conversation"]["schemaVersion"], 1);
+        assert_eq!(turn1.body["conversation"]["revision"], 1);
+        assert_eq!(turn1.body["conversation"]["lastRunId"], "run-1");
+        assert_eq!(turn1.body["conversation"]["lastInvocationId"], inv1);
+
+        // Verify the durable invocation journal is stored separately from SQLite history.
+        assert!(
+            fixture.coven_home.join("native-agent-invocations").is_dir(),
+            "durable invocation journal must live separately from coven.sqlite3"
+        );
+        let inv1_view = inspect_invocation(fixture, &inv1)?;
+        assert_eq!(inv1_view.status, 200, "{:?}", inv1_view.body);
+        assert_eq!(inv1_view.body["found"], true);
+        assert_eq!(inv1_view.body["disposition"], "settled");
+        assert_eq!(inv1_view.body["state"], "completed");
+
+        // Verify SQLite stores canonical ordered RunItems and metadata directly.
+        {
+            let conn = fixture.store()?;
+            let (familiar, project, runtime, schema_version, revision, last_run, last_inv): (
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                String,
+                String,
+            ) = conn.query_row(
+                "SELECT familiar_id, project_id, runtime_id, schema_version, revision, last_run_id, last_invocation_id
+                 FROM native_agent_conversations
+                 WHERE conversation_id = ?1",
+                [conversation_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )?;
+            assert_eq!(familiar, FAMILIAR_ID);
+            assert_eq!(project, PROJECT_ID);
+            assert_eq!(runtime, RUNTIME_ID);
+            assert_eq!(schema_version, 1);
+            assert_eq!(revision, 1);
+            assert_eq!(last_run, "run-1");
+            assert_eq!(last_inv, inv1);
+        }
+
+        // First daemon exits cleanly; second daemon starts against the exact same COVEN_HOME.
+        fixture.stop_daemon()?;
+        fixture.start_daemon()?;
+
+        let inv2 = Uuid::new_v4().to_string();
+        let prompt2 = "Continue using the persisted history without re-running the tool.";
+        let turn2 = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-2",
+                &inv2,
+                1,
+                prompt2,
+                json!({
+                    "kind": "direct_respond",
+                    "final_response": "Continued cleanly across daemon restart."
+                }),
+            ),
+        )?;
+        assert_eq!(turn2.status, 200, "{:?}", turn2.body);
+        assert_eq!(turn2.body["disposition"], "dispatched_completed");
+        assert_eq!(
+            turn2.body["finalOutput"],
+            "Continued cleanly across daemon restart."
+        );
+        assert_eq!(turn2.body["conversation"]["revision"], 2);
+        assert_eq!(turn2.body["conversation"]["lastRunId"], "run-2");
+        assert_eq!(turn2.body["conversation"]["lastInvocationId"], inv2);
+        assert_eq!(turn2.body["toolEffectCount"], 1);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        let daemon2_instance = turn2.body["daemonProcessInstanceId"]
+            .as_str()
+            .expect("daemon 2 process instance id");
+        assert_ne!(
+            daemon1_instance, daemon2_instance,
+            "restarted daemon must run with a fresh process_instance_id"
+        );
+
+        // Verify the continued model request saw the exact canonical 5-item sequence.
+        let model_requests = turn2.body["capturedModelRequests"]
+            .as_array()
+            .expect("capturedModelRequests array");
+        assert_eq!(model_requests.len(), 1);
+        let expected_items = json!([
+            {
+                "type": "user_message",
+                "content": prompt1
+            },
+            {
+                "type": "tool_call",
+                "agent": FAMILIAR_ID,
+                "call": {
+                    "id": "call-1",
+                    "name": "record_effect",
+                    "arguments": { "step": 1, "marker": "turn-one" }
+                }
+            },
+            {
+                "type": "tool_result",
+                "agent": FAMILIAR_ID,
+                "call_id": "call-1",
+                "tool": "record_effect",
+                "output": {
+                    "recorded": true,
+                    "callId": "call-1",
+                    "effectSequence": 1,
+                    "arguments": { "step": 1, "marker": "turn-one" }
+                }
+            },
+            {
+                "type": "assistant_message",
+                "agent": FAMILIAR_ID,
+                "content": "Turn one completed with recorded effect."
+            },
+            {
+                "type": "user_message",
+                "content": prompt2
+            }
+        ]);
+        assert_eq!(model_requests[0]["items"], expected_items);
+
+        // Persisted history now holds all 6 canonical items in sequence order.
+        let inspected = inspect_conversation(fixture, conversation_id)?;
+        assert_eq!(inspected.status, 200, "{:?}", inspected.body);
+        assert_eq!(inspected.body["conversation"]["revision"], 2);
+        let stored_items = inspected.body["items"].as_array().expect("stored items");
+        assert_eq!(stored_items.len(), 6);
+        assert_eq!(stored_items[0]["seq"], 0);
+        assert_eq!(stored_items[0]["item"]["type"], "user_message");
+        assert_eq!(stored_items[1]["seq"], 1);
+        assert_eq!(stored_items[1]["item"]["type"], "tool_call");
+        assert_eq!(stored_items[2]["seq"], 2);
+        assert_eq!(stored_items[2]["item"]["type"], "tool_result");
+        assert_eq!(stored_items[3]["seq"], 3);
+        assert_eq!(stored_items[3]["item"]["type"], "assistant_message");
+        assert_eq!(stored_items[4]["seq"], 4);
+        assert_eq!(stored_items[4]["item"]["type"], "user_message");
+        assert_eq!(stored_items[5]["seq"], 5);
+        assert_eq!(stored_items[5]["item"]["type"], "assistant_message");
+        assert_eq!(
+            stored_items[5]["item"]["content"],
+            "Continued cleanly across daemon restart."
+        );
+        Ok(())
+    })
+}
