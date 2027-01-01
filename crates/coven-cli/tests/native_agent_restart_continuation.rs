@@ -472,3 +472,98 @@ fn real_daemon_stale_revision_and_binding_mismatches_fail_without_mutation() -> 
         Ok(())
     })
 }
+
+#[test]
+fn real_daemon_rejects_reused_tool_call_id_before_tool_execution_after_restart() -> Result<()> {
+    run_journey(|fixture| {
+        activate_experiment(&fixture.coven_home)?;
+
+        let conversation_id = "conv-restart-dup-tool-call";
+        let inv1 = Uuid::new_v4().to_string();
+        let turn1 = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-1",
+                &inv1,
+                0,
+                "Run initial tool call-1.",
+                turn_one_tool_scenario(),
+            ),
+        )?;
+        assert_eq!(turn1.status, 200, "{:?}", turn1.body);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        fixture.stop_daemon()?;
+        fixture.start_daemon()?;
+
+        // Model attempts to reuse call-1 loaded from daemon-owned SQLite history.
+        let inv_dup = Uuid::new_v4().to_string();
+        let dup = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-dup",
+                &inv_dup,
+                1,
+                "Attempt to reuse call-1.",
+                json!({
+                    "kind": "tool_call_then_respond",
+                    "call_id": "call-1",
+                    "tool_name": "record_effect",
+                    "tool_arguments": { "step": 2, "duplicate": true },
+                    "final_response": "must never reach final response"
+                }),
+            ),
+        )?;
+        assert_eq!(dup.status, 409, "{:?}", dup.body);
+        assert_eq!(dup.body["error"]["code"], "duplicate_tool_call_id");
+        assert_eq!(dup.body["error"]["details"]["callId"], "call-1");
+        assert_eq!(dup.body["error"]["details"]["disposition"], "failed");
+        assert_eq!(dup.body["error"]["details"]["toolEffectCount"], 1);
+        assert_eq!(
+            effect_ledger_count(&fixture.coven_home),
+            1,
+            "reused tool-call ID must be rejected before tool execution"
+        );
+
+        let inspected = inspect_conversation(fixture, conversation_id)?;
+        assert_eq!(inspected.status, 200, "{:?}", inspected.body);
+        assert_eq!(inspected.body["conversation"]["revision"], 1);
+        assert_eq!(inspected.body["items"].as_array().unwrap().len(), 4);
+
+        // A fresh tool-call ID on the same conversation still succeeds cleanly.
+        let inv_fresh = Uuid::new_v4().to_string();
+        let fresh = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-2",
+                &inv_fresh,
+                1,
+                "Run fresh tool call-2.",
+                json!({
+                    "kind": "tool_call_then_respond",
+                    "call_id": "call-2",
+                    "tool_name": "record_effect",
+                    "tool_arguments": { "step": 2 },
+                    "final_response": "Fresh tool call completed."
+                }),
+            ),
+        )?;
+        assert_eq!(fresh.status, 200, "{:?}", fresh.body);
+        assert_eq!(fresh.body["conversation"]["revision"], 2);
+        assert_eq!(fresh.body["toolEffectCount"], 2);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 2);
+        Ok(())
+    })
+}
