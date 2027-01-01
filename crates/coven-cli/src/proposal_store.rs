@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock},
 };
@@ -19,6 +19,8 @@ pub(crate) const MAX_PENDING_PROPOSALS: usize = 64;
 /// room for several maximum-size encoded proposals while placing a meaningful
 /// ceiling on persistent disk use and aggregate parse work.
 pub(crate) const MAX_PENDING_PROPOSAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RECORDED_RESTORE_STAGES: usize = 64;
+const MAX_RECORDED_RESTORE_STAGE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const PROPOSAL_SCHEDULER_BATCH_LIMIT: usize = 16;
 /// Human review should complete well inside a month; terminally rejecting
 /// older proposals prevents abandoned decisions from reserving quota forever.
@@ -67,6 +69,51 @@ impl std::fmt::Display for ProposalQuotaExceeded {
 
 impl std::error::Error for ProposalQuotaExceeded {}
 
+#[derive(Debug)]
+pub(crate) enum RecordedStageQuotaExceeded {
+    Count,
+    Bytes,
+}
+
+impl std::fmt::Display for RecordedStageQuotaExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let resource = match self {
+            Self::Count => "count",
+            Self::Bytes => "byte",
+        };
+        write!(
+            formatter,
+            "recorded restoration stage {resource} quota exceeded"
+        )
+    }
+}
+
+impl std::error::Error for RecordedStageQuotaExceeded {}
+
+#[derive(Debug)]
+pub(crate) struct RecordedStageProofFailure;
+
+impl std::fmt::Display for RecordedStageProofFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("recorded restoration stage proof unavailable")
+    }
+}
+
+impl std::error::Error for RecordedStageProofFailure {}
+
+pub(crate) fn recorded_stage_proof_failure(error: &anyhow::Error) -> bool {
+    error.is::<RecordedStageProofFailure>()
+        || error
+            .chain()
+            .any(|cause| cause.is::<RecordedStageProofFailure>())
+}
+
+pub(crate) fn recorded_stage_quota_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<RecordedStageQuotaExceeded>())
+}
+
 pub(crate) fn quota_failure(error: &anyhow::Error) -> Option<&ProposalQuotaExceeded> {
     error
         .chain()
@@ -84,6 +131,89 @@ pub(crate) struct ProposalStoreLock {
 }
 
 impl ProposalStoreLock {
+    pub(crate) fn check_recorded_stage_capacity(
+        &self,
+        home: &Path,
+        path: &Path,
+        incoming_bytes: u64,
+    ) -> Result<()> {
+        let dir = home.join("pending");
+        anyhow::ensure!(path.parent() == Some(dir.as_path()));
+        let usage = pending_proposal_usage(&dir, Some(path))?;
+        validate_quota(usage, incoming_bytes)?;
+        validate_recorded_stage_quota(&dir, incoming_bytes)
+    }
+
+    pub(crate) fn verify_and_sync_recorded_pending(
+        &self,
+        home: &Path,
+        path: &Path,
+        expected: &[u8],
+    ) -> Result<bool> {
+        anyhow::ensure!(path.parent() == Some(home.join("pending").as_path()));
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(
+            metadata.is_file() && metadata.len() <= MAX_PENDING_PROPOSAL_BYTES,
+            "recorded pending publication is not a bounded regular file"
+        );
+        let mut bytes = Vec::new();
+        (&file)
+            .take(MAX_PENDING_PROPOSAL_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_PENDING_PROPOSAL_BYTES,
+            "recorded pending publication exceeds the byte limit"
+        );
+        if bytes != expected {
+            return Ok(false);
+        }
+        crate::durable_fs::sync_file(&file)?;
+        crate::durable_fs::sync_parent(path)?;
+        Ok(true)
+    }
+
+    pub(crate) fn retire_recorded_stages(
+        &self,
+        home: &Path,
+        stages: &[String],
+        replay: &[u8],
+    ) -> Result<()> {
+        for name in stages {
+            if let Some(path) = verified_recorded_stage(home, name, replay)? {
+                fs::remove_file(&path)?;
+                crate::durable_fs::sync_parent(&path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_recorded_stages(
+        &self,
+        home: &Path,
+        stages: &[String],
+        replay: &[u8],
+    ) -> Result<()> {
+        for name in stages {
+            verified_recorded_stage(home, name, replay)?;
+        }
+        Ok(())
+    }
+
     fn acquire(pending_dir: &Path) -> Result<Self> {
         crate::durable_fs::create_dir_all(pending_dir)
             .with_context(|| format!("creating {}", pending_dir.display()))?;
@@ -377,6 +507,31 @@ fn validate_quota(usage: PendingProposalUsage, incoming_bytes: u64) -> Result<()
     Ok(())
 }
 
+fn validate_recorded_stage_quota(directory: &Path, incoming_bytes: u64) -> Result<()> {
+    let mut count = 0_usize;
+    let mut bytes = 0_u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".restore-"))
+        {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        count = count.saturating_add(1);
+        bytes = bytes.saturating_add(metadata.len());
+    }
+    if count.saturating_add(1) > MAX_RECORDED_RESTORE_STAGES {
+        return Err(RecordedStageQuotaExceeded::Count.into());
+    }
+    if bytes.saturating_add(incoming_bytes) > MAX_RECORDED_RESTORE_STAGE_BYTES {
+        return Err(RecordedStageQuotaExceeded::Bytes.into());
+    }
+    Ok(())
+}
+
 fn validate_replacement_quota(usage: PendingProposalUsage, incoming_bytes: u64) -> Result<()> {
     let attempted_bytes = usage.bytes.saturating_add(incoming_bytes);
     if attempted_bytes > MAX_PENDING_PROPOSAL_BYTES {
@@ -434,6 +589,7 @@ pub(crate) fn publish_new(coven_home: &Path, path: &Path, body: &[u8]) -> Result
 
 /// Publish a recovery copy without replacing an entry which appeared while
 /// the snapshot was being checked. A partial write never becomes pending.
+#[cfg(test)]
 pub(crate) fn restore_missing(coven_home: &Path, path: &Path, body: &[u8]) -> Result<()> {
     let dir = coven_home.join("pending");
     anyhow::ensure!(path.parent() == Some(dir.as_path()));
@@ -445,6 +601,74 @@ pub(crate) fn lock_for_restore(home: &Path) -> Result<ProposalStoreLock> {
 }
 
 impl ProposalStoreLock {
+    /// The exact stage basename is committed before this method creates any
+    /// file, so a crashed write can be attributed by its durable row.
+    pub(crate) fn publish_recorded(
+        &self,
+        home: &Path,
+        path: &Path,
+        stage_name: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let dir = home.join("pending");
+        anyhow::ensure!(path.parent() == Some(dir.as_path()));
+        anyhow::ensure!(
+            valid_recorded_stage_name(stage_name),
+            "invalid recorded restoration stage name"
+        );
+        self.check_recorded_stage_capacity(home, path, body.len() as u64)?;
+        let stage_path = dir.join(stage_name);
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&stage_path).with_context(|| {
+            format!(
+                "creating recorded restoration stage {}",
+                stage_path.display()
+            )
+        })?;
+        // The TempPath owns deletion on drop. Only give it ownership after
+        // exclusive creation; a failed collision must preserve the old stage.
+        let temporary_path = tempfile::TempPath::try_from_path(stage_path.clone())?;
+        let mut stage = tempfile::NamedTempFile::from_parts(file, temporary_path);
+        let stage_result = (|| -> Result<()> {
+            stage.write_all(body)?;
+            stage.as_file().sync_all()?;
+            crate::durable_fs::sync_parent(&stage_path)?;
+            #[cfg(feature = "threads-test-clock")]
+            if home
+                .join("test-fixtures/threads-deterministic-clock/restore-after-stage-sync")
+                .exists()
+            {
+                crate::threads_clock::pause_final_commit_if_requested(home)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = stage_result {
+            stage
+                .keep()
+                .context("retaining uncertain restoration stage")?;
+            return Err(error);
+        }
+        if let Err(error) = stage.persist_noclobber(path) {
+            let source = error.error;
+            error
+                .file
+                .keep()
+                .context("retaining unpublished restoration stage")?;
+            return Err(source.into());
+        }
+        // A no-clobber implementation can leave its original hard link after
+        // publishing. Retire only this verified, recorded derivative.
+        self.retire_recorded_stages(home, &[stage_name.to_owned()], body)?;
+        crate::durable_fs::sync_parent(path)
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish(&self, home: &Path, path: &Path, body: &[u8]) -> Result<()> {
         let dir = home.join("pending");
         anyhow::ensure!(path.parent() == Some(dir.as_path()));
@@ -463,6 +687,52 @@ impl ProposalStoreLock {
         stage.persist_noclobber(path)?;
         crate::durable_fs::sync_parent(path)
     }
+}
+
+fn valid_recorded_stage_name(name: &str) -> bool {
+    name.strip_prefix(".restore-")
+        .and_then(|name| name.strip_suffix(".staged"))
+        .and_then(|name| Uuid::parse_str(name).ok())
+        .is_some_and(|id| format!(".restore-{id}.staged") == name)
+}
+
+fn verified_recorded_stage(home: &Path, name: &str, replay: &[u8]) -> Result<Option<PathBuf>> {
+    anyhow::ensure!(
+        valid_recorded_stage_name(name),
+        "invalid recorded stage name"
+    );
+    let path = home.join("pending").join(name);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(
+        metadata.file_type().is_file() && metadata.len() <= replay.len() as u64,
+        "recorded restoration stage is not a bounded regular file"
+    );
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "recorded stage changed type");
+    let mut observed = Vec::new();
+    file.take(replay.len() as u64 + 1)
+        .read_to_end(&mut observed)?;
+    anyhow::ensure!(
+        replay.starts_with(&observed),
+        "recorded stage is not a prefix of its bound replay"
+    );
+    Ok(Some(path))
 }
 
 pub(crate) fn replace_existing(path: &Path, body: &[u8]) -> Result<()> {
@@ -772,6 +1042,64 @@ mod tests {
             }
         })?;
         assert_eq!(total_bytes, EXPECTED_MAX_PENDING_PROPOSAL_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_stage_collision_preserves_existing_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pending = temp.path().join("pending");
+        fs::create_dir_all(&pending)?;
+        let path = pending_path(temp.path());
+        let name = format!(".restore-{}.staged", Uuid::new_v4());
+        let stage = pending.join(&name);
+        fs::write(&stage, b"surviving interrupted stage")?;
+        let lock = lock_for_restore(temp.path())?;
+        assert!(lock
+            .publish_recorded(temp.path(), &path, &name, b"new replay")
+            .is_err());
+        assert_eq!(fs::read(&stage)?, b"surviving interrupted stage");
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_stage_count_is_bounded_before_another_file_is_created() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pending = temp.path().join("pending");
+        fs::create_dir_all(&pending)?;
+        for _ in 0..MAX_RECORDED_RESTORE_STAGES {
+            fs::write(
+                pending.join(format!(".restore-{}.staged", Uuid::new_v4())),
+                b"",
+            )?;
+        }
+        let path = pending_path(temp.path());
+        let stage = format!(".restore-{}.staged", Uuid::new_v4());
+        let lock = lock_for_restore(temp.path())?;
+        let error = lock
+            .publish_recorded(temp.path(), &path, &stage, b"replay")
+            .expect_err("the stage budget must hold the new publication");
+        assert!(recorded_stage_quota_failure(&error));
+        assert!(!pending.join(stage).exists() && !path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_stage_bytes_are_bounded_before_another_file_is_created() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pending = temp.path().join("pending");
+        fs::create_dir_all(&pending)?;
+        fs::File::create(pending.join(format!(".restore-{}.staged", Uuid::new_v4())))?
+            .set_len(MAX_RECORDED_RESTORE_STAGE_BYTES)?;
+        let path = pending_path(temp.path());
+        let stage = format!(".restore-{}.staged", Uuid::new_v4());
+        let lock = lock_for_restore(temp.path())?;
+        let error = lock
+            .publish_recorded(temp.path(), &path, &stage, b"x")
+            .expect_err("the stage byte budget must hold the new publication");
+        assert!(recorded_stage_quota_failure(&error));
+        assert!(!pending.join(stage).exists() && !path.exists());
         Ok(())
     }
 
