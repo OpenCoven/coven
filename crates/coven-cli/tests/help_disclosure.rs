@@ -12,6 +12,7 @@ const CURATED_COMMANDS: &[&str] = &[
 ];
 const PUBLIC_COMMANDS: &[&str] = &[
     "doctor",
+    "bootstrap",
     "setup",
     "run",
     "sessions",

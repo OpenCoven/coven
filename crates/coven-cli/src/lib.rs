@@ -571,6 +571,11 @@ enum Command {
         #[arg(long, help = "Print checks as JSON (machine-readable)")]
         json: bool,
     },
+    #[command(about = "Print a read-only runtime bootstrap snapshot without mutating state")]
+    Bootstrap {
+        #[arg(long, help = "Print bootstrap metadata as JSON (machine-readable)")]
+        json: bool,
+    },
     #[command(about = "Run provider-owned login with explicit consent and direct terminal access")]
     Setup {
         #[arg(value_enum, default_value_t = setup::Selector::All)]
@@ -2504,6 +2509,9 @@ pub fn run() -> Result<()> {
     ) {
         return runtime_compatibility::run();
     }
+    if let Some(Command::Bootstrap { json }) = &cli.command {
+        return bootstrap::run(*json);
+    }
     // This diagnostic must not create COVEN_HOME through the shared state lock
     // or read settings contents during startup. Run it before normal state initialization.
     if matches!(&cli.command, Some(Command::Setup { .. })) {
@@ -2685,6 +2693,7 @@ fn run_cli(cli: Cli) -> Result<()> {
         None | Some(Command::Chat) => run_shared_interactive_shell(false, None),
         Some(Command::Tui { native, browser }) => run_shared_interactive_shell(native, browser),
         Some(Command::Doctor { json, .. }) => run_doctor(json),
+        Some(Command::Bootstrap { json }) => bootstrap::run(json),
         Some(Command::Setup {
             provider,
             verify,
@@ -8325,6 +8334,18 @@ mod tests {
                 json: false,
                 compatibility: false
             })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["coven", "bootstrap"]).command,
+            Some(Command::Bootstrap { json: false })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["coven", "bootstrap", "--json"]).command,
+            Some(Command::Bootstrap { json: true })
+        ));
+        assert!(matches!(
+            Cli::parse_from(["coven", "run", "coven-code", "--no-cache", "hi"]).command,
+            Some(Command::Run { no_cache: true, .. })
         ));
         assert!(matches!(
             Cli::parse_from(["coven", "doctor", "--json"]).command,
