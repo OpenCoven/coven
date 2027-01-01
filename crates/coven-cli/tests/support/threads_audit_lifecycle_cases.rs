@@ -2042,6 +2042,100 @@ fn owner_restore_survives_interruptions_and_concurrent_scheduler() -> Result<()>
     interruption_cases("restore-untrusted", true)
 }
 
+#[test]
+fn concurrent_owner_restore_requests_commit_one_receipt() -> Result<()> {
+    run_lifecycle_journey("restore-concurrent-owner", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let arrivals = fixture.coven_home.join("test-fixtures/threads-deterministic-clock/restore-lock-arrivals");
+        fs::write(&arrivals, b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let home = fixture.coven_home.clone();
+        let first_path = path.clone();
+        let first = thread::spawn(move || daemon_http_request(
+            &home, "POST", &first_path,
+            Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("first owner request did not reach the publication pause: {error}: {:?}", first.join());
+        }
+        anyhow::ensure!(fs::metadata(&arrivals)?.len() == 1);
+        let home = fixture.coven_home.clone();
+        let second = thread::spawn(move || daemon_http_request(
+            &home, "POST", &path,
+            Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        let until = Instant::now() + Duration::from_secs(30); // Hang guard, not a latency claim.
+        while fs::metadata(&arrivals)?.len() != 2 {
+            if second.is_finished() || Instant::now() >= until {
+                release_final_commit_pause(fixture, capability)?;
+                anyhow::bail!("second owner request did not reach the held lock: {:?}", second.join());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        write_evidence(fixture, "owner-lock-contention", &state(fixture)?)?;
+        release_final_commit_pause(fixture, capability)?;
+        let first = first.join().unwrap()?;
+        let second = second.join().unwrap()?;
+        fs::remove_file(arrivals)?;
+        anyhow::ensure!(first.0 == 200 && second.0 == 409, "{first:?}, {second:?}");
+        anyhow::ensure!(serde_json::from_str::<Value>(&first.1)?["writeApplied"] == json!(false));
+        anyhow::ensure!(serde_json::from_str::<Value>(&second.1)?["writeApplied"] == json!(false));
+        anyhow::ensure!(fs::read(&pending)? == original && damaged.exists());
+        let held = census(fixture, &id, "concurrent", "open_unverified")?;
+        anyhow::ensure!(held["restoreRows"].as_array().unwrap().len() == 1 && held["terminalRows"] == json!([]));
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        let after = census(fixture, &id, "concurrent-restart", "open_unverified")?;
+        anyhow::ensure!(after["restoreRows"] == held["restoreRows"] && fs::read(&pending)? == original);
+        Ok(())
+    })
+}
+
+#[test]
+fn durable_restore_with_lost_response_does_not_republish() -> Result<()> {
+    run_lifecycle_journey("restore-lost-success-response", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("restore-after-durable-publication"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || daemon_http_request(
+            &home, "POST", &path,
+            Some(&json!({"rationale":"Review the verified original"})),
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("post-publication response pause not reached: {error}: {:?}", restore.join());
+        }
+        anyhow::ensure!(fs::read(&pending)? == original && damaged.exists());
+        // The publishing handler still holds the proposal-store lock here, so
+        // record direct state rather than running a census that could wait on it.
+        write_evidence(fixture, "published-no-response", &state(fixture)?)?;
+        let receipt: i64 = fixture.store()?.query_row(
+            "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0)
+        )?;
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        for name in ["restore-after-durable-publication", "pause-final-commit", "pause-final-commit.reached"] {
+            fs::remove_file(clock.join(name))?;
+        }
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 409 && retry.body["writeApplied"] == json!(false), "{retry:?}");
+        let after = census(fixture, &id, "lost-response-restart", "open_unverified")?;
+        anyhow::ensure!(after["restoreRows"] == json!([receipt]) && after["terminalRows"] == json!([])
+            && fs::read(&pending)? == original
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        Ok(())
+    })
+}
+
 fn interruption_cases(kind: &str, untrusted: bool) -> Result<()> {
     for phase in ["before", "after", "race"] {
         run_lifecycle_journey(
@@ -2559,6 +2653,129 @@ fn terminal_transaction_rechecks_changed_artifact_inventory() -> Result<()> {
     }
     Ok(())
 }
+
+// Exercise mutations after the first damaged-window decision and before the
+// second decision inside the terminal transaction. Direct SQL writes here are
+// synthetic fixture damage, not a second audit writer or a supported owner API.
+fn transaction_database_recheck(case: &str) -> Result<()> {
+    run_lifecycle_journey(&format!("transaction-db-recheck-{case}"), |fixture, capability| {
+        let (id, pending, damaged, _) = restore_fixture(fixture, capability, true)?;
+        let target = fixture.workspace.join(FORMAT_PATH);
+        let first_target = format!("{FORMAT_BEFORE} ");
+        fs::write(&target, &first_target)?;
+        fixture.start_daemon()?;
+        advance_clock_to_offset(fixture, capability, 7200)?;
+        let clock = fixture.coven_home.join("test-fixtures/threads-deterministic-clock");
+        fs::write(clock.join("recovery-before-terminal-transaction"), b"")?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let body = json!({"capability":capability});
+        let tick = thread::spawn(move || daemon_http_request(
+            &home, "POST", "/api/v1/internal/threads/test-clock/tick", Some(&body)
+        ));
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("second decision was not reached: {error}: {:?}", tick.join());
+        }
+        let (submission_id, original_replay, visibility): (i64, Vec<u8>, i64) = fixture.store()?.query_row(
+            "SELECT submission_id,envelope,visibility_interrupted FROM coven_window_replay WHERE proposal_id=?1",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        )?;
+        match case {
+            "replay-removed" => { fixture.store()?.execute(
+                "DELETE FROM coven_window_replay WHERE proposal_id=?1", [&id]
+            )?; }
+            "replay-replaced" => { fixture.store()?.execute(
+                "UPDATE coven_window_replay SET envelope=x'1234' WHERE proposal_id=?1", [&id]
+            )?; }
+            "reservation" => { fixture.store()?.execute(
+                "INSERT INTO coven_ward_audit_reservations(token,purpose,reserved_bytes) VALUES (?1,'proposal-approval-automatic',4096)",
+                [format!("proposal:{id}:approve")]
+            )?; }
+            "malformed-receipt" => { fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,approver,detail,files_touched,channel,submitted_at,decided_at) SELECT 'validation_verdict',proposal_id,familiar_id,ward_hash,'proposal-restore','owner:local-ipc','{}',files_touched,channel,submitted_at,decided_at FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                [&id]
+            )?; }
+            "preexisting-terminal-row" => { fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,detail,files_touched,channel,submitted_at,decided_at) SELECT 'proposal_rejected',proposal_id,familiar_id,ward_hash,'evidence_diverged',?2,files_touched,channel,submitted_at,decided_at FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                rusqlite::params![id,json!({"reason":"evidence_diverged","replay_hash_matched":false,"rationale":null}).to_string()]
+            )?; }
+            "contradictory-opening" => { fixture.store()?.execute(
+                "INSERT INTO ward_audit (event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,channel,submitted_at,decided_at,detail) SELECT event_type,proposal_id,familiar_id,ward_hash,decision,files_touched,channel,submitted_at,decided_at,detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_window_opened'",
+                [&id]
+            )?; }
+            "same-close-reason" => { fs::write(&target, format!("{FORMAT_BEFORE}  "))?; }
+            _ => unreachable!(),
+        }
+        write_evidence(fixture, "between-decisions", &state(fixture)?)?;
+        release_final_commit_pause(fixture, capability)?;
+        anyhow::ensure!(tick.join().unwrap()?.0 == 200);
+        fs::remove_file(clock.join("recovery-before-terminal-transaction"))?;
+        let terminal_count = |fixture: &ThreadsFixture| -> Result<i64> {
+            Ok(fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed')",
+                [&id], |row| row.get(0)
+            )?)
+        };
+        let expected = i64::from(matches!(case, "preexisting-terminal-row" | "same-close-reason"));
+        anyhow::ensure!(terminal_count(fixture)? == expected && !pending.exists() && damaged.exists());
+        if matches!(case, "replay-removed" | "replay-replaced") {
+            write_evidence(fixture, "held-before-repair", &state(fixture)?)?;
+        }
+        if case == "replay-removed" {
+            let remaining: i64 = fixture.store()?.query_row(
+                "SELECT COUNT(*) FROM coven_window_replay WHERE proposal_id=?1", [&id], |row| row.get(0)
+            )?;
+            anyhow::ensure!(remaining == 0);
+        }
+        if case == "replay-replaced" {
+            let observed: Vec<u8> = fixture.store()?.query_row(
+                "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1", [&id], |row| row.get(0)
+            )?;
+            anyhow::ensure!(observed == [0x12, 0x34]);
+        }
+        if case == "replay-removed" {
+            fixture.store()?.execute(
+                "INSERT INTO coven_window_replay (proposal_id,submission_id,envelope,visibility_interrupted) VALUES (?1,?2,?3,?4)",
+                rusqlite::params![id,submission_id,original_replay,visibility]
+            )?;
+        } else if case == "replay-replaced" {
+            fixture.store()?.execute(
+                "UPDATE coven_window_replay SET envelope=?2 WHERE proposal_id=?1",
+                rusqlite::params![id,original_replay]
+            )?;
+        }
+        fixture.restart_daemon()?;
+        tick_scheduler(fixture, capability)?;
+        let after = terminal_count(fixture)?;
+        let after_expected = if matches!(case, "replay-removed" | "replay-replaced") { 1 } else { expected };
+        anyhow::ensure!(after == after_expected, "{case}: expected {after_expected} terminals, saw {after}");
+        let final_target = fs::read_to_string(&target)?;
+        if case == "same-close-reason" {
+            anyhow::ensure!(final_target == format!("{FORMAT_BEFORE}  "));
+            assert_window_terminal(fixture, &id, "proposal_rejected", "evidence_diverged", json!(false))?;
+        } else {
+            anyhow::ensure!(final_target == first_target);
+        }
+        write_evidence(fixture, "after-restart", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn terminal_transaction_rechecks_removed_replay() -> Result<()> { transaction_database_recheck("replay-removed") }
+#[test]
+fn terminal_transaction_rechecks_replaced_replay() -> Result<()> { transaction_database_recheck("replay-replaced") }
+#[test]
+fn terminal_transaction_rechecks_new_reservation() -> Result<()> { transaction_database_recheck("reservation") }
+#[test]
+fn terminal_transaction_rechecks_malformed_receipt() -> Result<()> { transaction_database_recheck("malformed-receipt") }
+#[test]
+fn terminal_transaction_rechecks_preexisting_terminal_row() -> Result<()> { transaction_database_recheck("preexisting-terminal-row") }
+#[test]
+fn terminal_transaction_rechecks_contradictory_opening() -> Result<()> { transaction_database_recheck("contradictory-opening") }
+#[test]
+fn terminal_transaction_rechecks_same_reason_with_new_target() -> Result<()> { transaction_database_recheck("same-close-reason") }
 
 #[test]
 fn terminal_audit_capacity_holds_replay_until_expansion() -> Result<()> {
