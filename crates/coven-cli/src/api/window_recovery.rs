@@ -6,9 +6,6 @@ use super::*;
 mod owner_restore;
 pub(super) use owner_restore::restore;
 
-const MAX_PUBLICATION_ROWS_PER_WINDOW: i64 = 64;
-const MAX_PUBLICATION_ROWS_PER_STORE: i64 = 4096;
-
 #[derive(Debug)]
 struct PublicationRowQuotaExceeded;
 
@@ -27,13 +24,15 @@ fn publication_row_quota_failure(error: &anyhow::Error) -> bool {
 }
 
 fn ensure_publication_row_capacity(conn: &rusqlite::Connection, id: &str) -> Result<()> {
-    let (for_window, total): (i64, i64) = conn.query_row(
+    let (for_window, total, per_window_limit, store_limit): (i64, i64, i64, i64) = conn.query_row(
         "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
-                (SELECT COUNT(*) FROM coven_restore_publications)",
+                (SELECT COUNT(*) FROM coven_restore_publications),
+                per_window_limit,store_limit
+         FROM coven_restore_publication_capacity WHERE singleton=1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    if for_window >= MAX_PUBLICATION_ROWS_PER_WINDOW || total >= MAX_PUBLICATION_ROWS_PER_STORE {
+    if for_window >= per_window_limit || total >= store_limit {
         return Err(PublicationRowQuotaExceeded.into());
     }
     Ok(())
