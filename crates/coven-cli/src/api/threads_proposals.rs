@@ -4045,11 +4045,23 @@ pub(crate) fn process_due_threads_proposals(coven_home: &Path) -> Result<usize> 
         checkpoint(Phase::SchedulerAuditLockAcquired);
         let deferred = reconcile_scheduled_submission_reservations(coven_home)?;
         let conn = store::open_store(&store_path(coven_home))?;
-        window_recovery::restore_for_review(coven_home, &conn, None)?;
+        if let Err(error) = window_recovery::restore_for_review(coven_home, &conn, None) {
+            if !crate::ward_audit_census::artifact_inventory_limit_failure(&error) {
+                return Err(error);
+            }
+            log::warn!("damaged-window recovery held by incomplete artifact inventory: {error}");
+        }
+        let orphaned = match window_recovery::settle_due_orphans(coven_home, &conn) {
+            Ok(completed) => completed,
+            Err(error) if crate::ward_audit_census::artifact_inventory_limit_failure(&error) => {
+                log::warn!("orphan settlement held by incomplete artifact inventory: {error}");
+                0
+            }
+            Err(error) => return Err(error),
+        };
         (
             deferred,
-            window_recovery::settle_due_orphans(coven_home, &conn)?
-                + window_recovery::settle_due_quarantined(coven_home, &conn),
+            orphaned + window_recovery::settle_due_quarantined(coven_home, &conn),
         )
     };
     checkpoint(Phase::SchedulerReconcileReady);
