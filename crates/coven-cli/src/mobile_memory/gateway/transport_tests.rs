@@ -3873,11 +3873,11 @@ fn native_initial_enrollment_journal_cut_matrix_recovers_exact_images() {
             None,
             &home.join(format!("{label}-restart-ready")),
         )
-        .unwrap()
-        .unwrap();
+        .unwrap_or_else(|error| panic!("{label}: restarted worker failed: {error:#}"))
+        .unwrap_or_else(|| panic!("{label}: restarted worker disabled mobile runtime"));
         let status = super::handle_local_control("POST", LOCAL_CONNECTION_PATH, Some("{}"))
-            .unwrap()
-            .unwrap();
+            .unwrap_or_else(|| panic!("{label}: local control proxy unavailable"))
+            .unwrap_or_else(|error| panic!("{label}: local control proxy failed: {error:#}"));
         assert_eq!(
             status.status, 200,
             "{label}: restarted control plane unavailable"
@@ -3911,6 +3911,272 @@ fn native_initial_enrollment_journal_cut_matrix_recovers_exact_images() {
             DeviceRegistry::load(home).is_ok(),
             "{label}: recovered registry is unreadable"
         );
+    }
+}
+
+/// Qualify real native child restarts when the unmodified 1-second startup
+/// store-lock admission deadline expires either before recovery admission
+/// (preserving `.initial-enrollment.json`) or after journal removal (failing
+/// the first restart cleanly while a subsequent clean restart on the same
+/// profile selects exact expected device and key images without replaying
+/// enrollment).
+#[test]
+fn native_initial_enrollment_restart_deadline_before_and_after_journal_removal_recovers_exact_images(
+) {
+    use super::super::{config::MobileWritePhase, registry::StartupRecoveryPhase};
+    use fs2::FileExt;
+    use process::native_fixture::{self, EnrollmentCut, RecoveryPhaseHold};
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
+
+    for (label, target_name, committed) in [
+        ("keys-renamed", "authorization-keys.json", false),
+        ("devices-renamed", "devices.json", true),
+    ] {
+        for expire_after_journal_removal in [false, true] {
+            let mode = if expire_after_journal_removal {
+                "after-journal-removal"
+            } else {
+                "before-recovery-admission"
+            };
+            let case = format!("{label}/{mode}");
+            let fixture = Fixture::with_authorization();
+            let _retained = process::RetainedOwnerGuard;
+            let home = &fixture.state.coven_home;
+            let relay = super::super::transport::test_support::Relay::start();
+            storage::RelayConfig {
+                listener_limit: storage::MAX_LISTENERS,
+                version: 1,
+                enabled: true,
+                endpoints: vec![relay.configuration()],
+            }
+            .save(home)
+            .unwrap();
+            let devices = home.join("mobile/devices.json");
+            let keys = home.join("mobile/authorization-keys.json");
+            let journal = home.join("mobile/.initial-enrollment.json");
+            let key_lock_path = home.join("mobile/.authorization-keys.lock");
+            let before_devices = std::fs::read(&devices).unwrap();
+            let before_keys = std::fs::read(&keys).unwrap();
+            let target = home.join("mobile").join(target_name);
+            let cut = EnrollmentCut {
+                target: &target,
+                phase: MobileWritePhase::Renamed,
+                skip_matching: 0,
+                fail_registry_commit: false,
+            };
+            let ready = home.join(format!("{label}-{mode}-held-ready"));
+            let prepared = home.join(format!("{label}-{mode}-pending.json"));
+            let mut runtime =
+                native_fixture::start_enrollment_cut_fixture(home, cut, &ready, &prepared)
+                    .unwrap_or_else(|error| panic!("{case}: cut fixture failed: {error:#}"))
+                    .unwrap_or_else(|| panic!("{case}: cut fixture disabled mobile runtime"));
+            let observation = runtime.observation();
+            let setup_deadline = Instant::now() + Duration::from_secs(30);
+            while !prepared.exists() && !observation.exited() && Instant::now() < setup_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                prepared.exists(),
+                "{case}: native pairing setup did not publish"
+            );
+            let pending: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&prepared).unwrap()).unwrap();
+            let path = format!(
+                "{LOCAL_CONTROL_ROOT}/{}/confirm",
+                pending["id"].as_str().unwrap()
+            );
+            let body = serde_json::json!({ "phrase": pending["phrase"] }).to_string();
+            let confirmation = std::thread::spawn(move || {
+                super::handle_local_control("POST", &path, Some(&body)).unwrap()
+            });
+            let phase_deadline = Instant::now() + Duration::from_secs(30);
+            while !ready.exists() && !observation.exited() && Instant::now() < phase_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let observed_marker = std::fs::read(&ready).ok();
+            let held_devices = std::fs::read(&devices).unwrap();
+            let held_keys = std::fs::read(&keys).unwrap();
+            let held_journal = std::fs::read(&journal).ok();
+            let started = Instant::now();
+            let stopped = runtime.shutdown_until(started + Duration::from_millis(1800));
+            let elapsed = started.elapsed();
+            let confirmation = confirmation.join().unwrap().unwrap();
+            drop(runtime);
+            assert_eq!(observed_marker, Some(cut.marker()), "{case}: missed cut");
+            assert!(
+                stopped.is_ok() && elapsed < Duration::from_secs(2),
+                "{case}: cut shutdown exceeded contract after {elapsed:?}: {stopped:?}"
+            );
+            assert!(
+                observation.exited() && observation.reaped(),
+                "{case}: cut child exit/reap not observed"
+            );
+            assert_eq!(
+                confirmation.status, 503,
+                "{case}: unacknowledged confirmation did not report uncertainty"
+            );
+            assert!(held_journal.is_some(), "{case}: expected recovery journal");
+
+            let expected_devices = if committed {
+                held_devices
+            } else {
+                before_devices
+            };
+            let expected_keys = if committed { held_keys } else { before_keys };
+
+            // First restart: deterministically expire the startup admission deadline
+            // either before recovery admission or after journal removal.
+            let first_lock_ready = home.join(format!("{label}-{mode}-first-lock-ready"));
+            let (send_obs, recv_obs) = std::sync::mpsc::sync_channel(1);
+            let (send_result, recv_result) = std::sync::mpsc::sync_channel(1);
+
+            let (first_observation, first_outcome, phase_marker_observed, journal_after_first) =
+                if !expire_after_journal_removal {
+                    let held = crate::state_lock::open_lock_file(&key_lock_path).unwrap();
+                    held.lock_exclusive().unwrap();
+                    let worker_home = home.clone();
+                    let worker_lock = key_lock_path.clone();
+                    let worker_ready = first_lock_ready.clone();
+                    let starter = std::thread::spawn(move || {
+                        let outcome = native_fixture::start_fixture_observing(
+                            &worker_home,
+                            None,
+                            Some(&worker_lock),
+                            &worker_ready,
+                            |handle| {
+                                let _ = send_obs.send(handle.observation());
+                            },
+                        )
+                        .map(drop);
+                        let _ = send_result.send(outcome);
+                    });
+                    let first_obs = recv_obs.recv_timeout(Duration::from_secs(30)).unwrap();
+                    let outcome = recv_result.recv_timeout(Duration::from_secs(30)).unwrap();
+                    starter.join().unwrap();
+                    let journal_present = journal.exists();
+                    FileExt::unlock(&held).unwrap();
+                    (first_obs, outcome, None, journal_present)
+                } else {
+                    let phase_ready = home.join(format!("{label}-{mode}-phase-ready"));
+                    let phase_release = home.join(format!("{label}-{mode}-phase-release"));
+                    let worker_home = home.clone();
+                    let worker_lock = key_lock_path.clone();
+                    let worker_ready = first_lock_ready.clone();
+                    let worker_phase_ready = phase_ready.clone();
+                    let worker_phase_release = phase_release.clone();
+                    let starter = std::thread::spawn(move || {
+                        let hold = RecoveryPhaseHold {
+                            phase: StartupRecoveryPhase::AfterJournalRemoval,
+                            phase_ready: &worker_phase_ready,
+                            release_path: &worker_phase_release,
+                        };
+                        let outcome = native_fixture::start_fixture_with_recovery_phase(
+                            &worker_home,
+                            Some(&worker_lock),
+                            &worker_ready,
+                            hold,
+                            |handle| {
+                                let _ = send_obs.send(handle.observation());
+                            },
+                        )
+                        .map(drop);
+                        let _ = send_result.send(outcome);
+                    });
+                    let first_obs = recv_obs.recv_timeout(Duration::from_secs(30)).unwrap();
+                    let wait_deadline = Instant::now() + Duration::from_secs(10);
+                    while !phase_ready.exists()
+                        && !first_obs.exited()
+                        && Instant::now() < wait_deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let held = crate::state_lock::open_lock_file(&key_lock_path).unwrap();
+                    held.lock_exclusive().unwrap();
+                    let marker = std::fs::read(&phase_ready).ok();
+                    let _ = std::fs::write(&phase_release, b"release\n");
+                    let outcome = recv_result.recv_timeout(Duration::from_secs(30)).unwrap();
+                    starter.join().unwrap();
+                    let journal_present = journal.exists();
+                    FileExt::unlock(&held).unwrap();
+                    (first_obs, outcome, marker, journal_present)
+                };
+
+            assert!(
+                first_outcome.is_err(),
+                "{case}: first restart unexpectedly admitted while key lock stayed held"
+            );
+            assert!(
+                first_observation.exited() && first_observation.reaped(),
+                "{case}: failed first restart child was not exited/reaped"
+            );
+            assert_eq!(
+                std::fs::read(&first_lock_ready).unwrap(),
+                b"failed-file-lock\n",
+                "{case}: child did not enter authorization-key file-lock contention"
+            );
+            if expire_after_journal_removal {
+                assert_eq!(
+                    phase_marker_observed,
+                    Some(b"held-after_journal_removal\n".to_vec()),
+                    "{case}: child did not reach AfterJournalRemoval checkpoint"
+                );
+                assert!(
+                    !journal_after_first,
+                    "{case}: journal still existed after AfterJournalRemoval refusal"
+                );
+            } else {
+                assert!(
+                    journal_after_first,
+                    "{case}: deadline expiry before recovery admission lost the recovery journal"
+                );
+            }
+
+            // Subsequent clean restart on the SAME profile without replaying enrollment.
+            let mut clean = native_fixture::start_fixture(
+                home,
+                None,
+                None,
+                &home.join(format!("{label}-{mode}-clean-restart-ready")),
+            )
+            .unwrap_or_else(|error| panic!("{case}: clean restart failed: {error:#}"))
+            .unwrap_or_else(|| panic!("{case}: clean restart disabled mobile runtime"));
+            let status = super::handle_local_control("POST", LOCAL_CONNECTION_PATH, Some("{}"))
+                .unwrap_or_else(|| panic!("{case}: clean local control unavailable"))
+                .unwrap_or_else(|error| panic!("{case}: clean local control failed: {error:#}"));
+            assert_eq!(
+                status.status, 200,
+                "{case}: clean restarted control plane unavailable"
+            );
+            assert_eq!(
+                std::fs::read(&devices).unwrap(),
+                expected_devices,
+                "{case}: clean restart selected wrong device image"
+            );
+            assert_eq!(
+                std::fs::read(&keys).unwrap(),
+                expected_keys,
+                "{case}: clean restart selected wrong key image"
+            );
+            assert!(
+                !journal.exists(),
+                "{case}: clean restart left enrollment recovery pending"
+            );
+            clean.shutdown().unwrap();
+            assert_eq!(
+                std::fs::read(&devices).unwrap(),
+                expected_devices,
+                "{case}: device image changed after clean shutdown"
+            );
+            assert_eq!(
+                std::fs::read(&keys).unwrap(),
+                expected_keys,
+                "{case}: key image changed after clean shutdown"
+            );
+            assert!(
+                DeviceRegistry::load(home).is_ok(),
+                "{case}: recovered registry is unreadable"
+            );
+        }
     }
 }
 
