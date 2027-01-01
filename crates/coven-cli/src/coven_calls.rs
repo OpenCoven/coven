@@ -2286,4 +2286,78 @@ mod tests {
             assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
         }
     }
+
+    #[test]
+    fn unrelated_session_settle_skips_copy_lock_and_file_even_when_another_call_lags() {
+        let home = Home::new();
+        home.session("sess-1", "killed");
+        let _call_id = home.call("sess-1");
+        assert!(
+            settle_in_store(home.path(), &home.conn, "sess-1", None)
+                .unwrap()
+                .closed_by_caller
+        );
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        // Hold the copy lock and damage the file: an unrelated session must
+        // neither wait on the lock nor open the file.
+        let _held = lock_ledger(home.path()).unwrap();
+        fs::write(calls_path(home.path()), "{ not json").unwrap();
+
+        let changed = settle_session(home.path(), &home.conn, "sess-unrelated", None).unwrap();
+        assert!(!changed);
+    }
+
+    #[test]
+    fn already_published_closed_call_skips_copy_lock_on_subsequent_settle() {
+        let home = Home::new();
+        home.session("sess-1", "killed");
+        let _call_id = home.call("sess-1");
+        assert!(settle_session(home.path(), &home.conn, "sess-1", None).unwrap());
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        // Holding the copy lock proves a second settle on an already-published
+        // call takes the revision fast path without blocking on the lock.
+        let _held = lock_ledger(home.path()).unwrap();
+        let changed = settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+        assert!(!changed);
+    }
+
+    #[test]
+    fn second_settler_preserves_bounded_warning_on_copy_write_failure_and_heals_on_restart() {
+        let home = Home::new();
+        home.session("sess-fail", "killed");
+        let call_id = home.call("sess-fail");
+        assert!(
+            settle_in_store(home.path(), &home.conn, "sess-fail", None)
+                .unwrap()
+                .closed_by_caller
+        );
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        // Block atomic copy publication with a directory at the staged temp path.
+        let staged = home.path().join(CALLS_TMP_FILE);
+        fs::create_dir(&staged).unwrap();
+
+        // Second settler warns but must not fail the caller or lose SQLite state.
+        let changed = settle_session(home.path(), &home.conn, "sess-fail", None).unwrap();
+        assert!(!changed);
+        assert_eq!(home.stored(&call_id).status, "cancelled");
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "running"
+        );
+
+        // Removing the obstruction and running startup reconciliation heals the copy.
+        fs::remove_dir(&staged).unwrap();
+        if let Some(thread) = reconcile_copy_at_start(home.path()) {
+            thread.join().unwrap();
+        }
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+        let direct = load_file(&calls_path(home.path())).unwrap().calls;
+        assert_eq!(direct[0].id, call_id);
+        assert_eq!(direct[0].status, "cancelled");
+        assert_eq!(direct[0].ended_at.as_deref(), Some(ENDED));
+    }
 }
