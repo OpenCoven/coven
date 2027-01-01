@@ -618,7 +618,9 @@ fn validate_recorded_stage_quota(
             }
         }
     }
-    if entries.saturating_sub(retiring_present).saturating_add(1)
+    // A no-clobber publish can briefly hold both the stage and destination
+    // names. A process exit in that interval must leave a complete census.
+    if entries.saturating_sub(retiring_present).saturating_add(2)
         > crate::ward_audit_census::MAX_ARTIFACT_ENTRIES
     {
         return Err(RecordedStageQuotaExceeded::Inventory.into());
