@@ -268,4 +268,146 @@ mod tests {
             "clearing the pool must invalidate cached ETags via a new observer generation"
         );
     }
+
+    #[test]
+    fn capture_store_revision_preserves_cross_process_wal_locks_and_detects_external_commits() {
+        const CHILD_STORE_ENV: &str = "COVEN_TEST_ETAG_CROSS_PROCESS_DB";
+        if let Some(db_path) = std::env::var_os(CHILD_STORE_ENV) {
+            let db_path = PathBuf::from(db_path);
+            let conn = crate::store::open_store(&db_path).expect("child open store");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .expect("child count sessions");
+            assert_eq!(count, 1, "child must see parent's committed WAL session");
+            conn.execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "external-commit",
+                    "/tmp",
+                    "codex",
+                    "external commit",
+                    "running",
+                    "2026-01-01T00:00:01Z",
+                    "2026-01-01T00:00:01Z",
+                ],
+            )
+            .expect("child insert session");
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = crate::api::store_path(temp.path());
+        let parent_conn = crate::store::open_store(&db_path).expect("parent open store");
+        parent_conn
+            .execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "parent-before-poll",
+                    "/tmp",
+                    "codex",
+                    "parent initial",
+                    "running",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                ],
+            )
+            .expect("parent insert initial session");
+
+        let pool = StorePool::default();
+        let rev_before =
+            capture_store_revision(temp.path(), Some(&pool)).expect("initial revision");
+        assert_eq!(
+            capture_store_revision(temp.path(), Some(&pool)),
+            Some(rev_before),
+            "repeated revision poll stays stable before external write"
+        );
+
+        let child = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "daemon::etag_cache::tests::capture_store_revision_preserves_cross_process_wal_locks_and_detects_external_commits",
+                "--nocapture",
+            ])
+            .env(CHILD_STORE_ENV, &db_path)
+            .output()
+            .expect("spawn external sqlite writer");
+        assert!(
+            child.status.success(),
+            "external sqlite writer failed:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+
+        #[cfg(unix)]
+        {
+            let mut wal = db_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            let mut shm = db_path.as_os_str().to_os_string();
+            shm.push("-shm");
+            assert!(
+                Path::new(&wal).exists() && Path::new(&shm).exists(),
+                "child exit must not unlink WAL/SHM while parent holds SQLite locks"
+            );
+        }
+
+        let rev_after_child =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-child revision");
+        assert_ne!(
+            rev_after_child, rev_before,
+            "external process commit must invalidate cached store revision"
+        );
+
+        let seen_by_parent: i64 = parent_conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .expect("parent read after child exit must not fail with SQLITE_IOERR");
+        assert_eq!(seen_by_parent, 2);
+
+        parent_conn
+            .execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "parent-after-child",
+                    "/tmp",
+                    "codex",
+                    "parent follow-up",
+                    "running",
+                    "2026-01-01T00:00:02Z",
+                    "2026-01-01T00:00:02Z",
+                ],
+            )
+            .expect("parent follow-up write must succeed cleanly");
+
+        let rev_after_parent =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-parent revision");
+        assert_ne!(rev_after_parent, rev_after_child);
+
+        pool.clear();
+        drop(parent_conn);
+
+        let verify = crate::store::open_existing_store_read_only(&db_path)
+            .expect("reopen stopped store")
+            .expect("stopped store exists");
+        let integrity: String = verify
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut fk_stmt = verify
+            .prepare("PRAGMA foreign_key_check")
+            .expect("prepare foreign_key_check");
+        let fk_rows = fk_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("run foreign_key_check")
+            .count();
+        assert_eq!(
+            fk_rows, 0,
+            "stopped store must have zero foreign key errors"
+        );
+        let total: i64 = verify
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .expect("count stopped sessions");
+        assert_eq!(total, 3);
+    }
 }
