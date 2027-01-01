@@ -1329,6 +1329,11 @@ mod tests {
             .expect_err("one new stage would exceed the complete census bound");
         assert!(recorded_stage_quota_failure(&full), "{full:#}");
         fs::remove_file(quarantine.join("entry-4093"))?;
+        let transiently_full = lock
+            .check_recorded_stage_capacity(temp.path(), &path, 1, expanded)
+            .expect_err("the stage and no-clobber destination need two entries");
+        assert!(recorded_stage_quota_failure(&transiently_full));
+        fs::remove_file(quarantine.join("entry-4092"))?;
         let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
         let stage = pending.join(&stage_name);
         fs::write(&stage, b"x")?;
@@ -1346,6 +1351,9 @@ mod tests {
         assert!(recorded_stage_quota_failure(&still_full));
         fs::remove_file(stage)?;
         lock.check_recorded_stage_capacity(temp.path(), &path, 1, expanded)?;
+        lock.publish_recorded(temp.path(), &path, &stage_name, b"x", expanded)?;
+        assert_eq!(fs::read(&path)?, b"x");
+        assert!(!pending.join(stage_name).exists());
         Ok(())
     }
 
