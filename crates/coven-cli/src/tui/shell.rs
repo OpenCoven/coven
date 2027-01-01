@@ -1284,6 +1284,8 @@ fn dispatch_via_local_pty(
         false,
         // max-turns: shell launches do not request a budget.
         None,
+        // no-cache: shell launches do not bypass capability caching.
+        false,
         // permission: the cast/shell path uses the harness default.
         None,
         // add-dirs: the cast/shell path grants no extra directories.
@@ -2039,6 +2041,8 @@ fn run_guided_harness_session() -> Result<()> {
         false,
         // max-turns: shell launches do not request a budget.
         None,
+        // no-cache: shell launches do not bypass capability caching.
+        false,
         // permission: the cast/shell path uses the harness default.
         None,
         // add-dirs: the cast/shell path grants no extra directories.

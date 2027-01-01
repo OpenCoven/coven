@@ -1266,3 +1266,133 @@ fn startup_reconciles_a_killed_direct_owner_but_preserves_a_live_one() {
         assert_eq!(row["status"], expected, "{row:?}");
     }
 }
+
+#[test]
+fn capability_cache_skips_repeat_probes_invalidates_on_swap_and_honors_opt_outs() {
+    let f = Fixture::new();
+    let probe_marker = f.0.path().join("capability-checked");
+    let cache_file =
+        f.0.path()
+            .join("state")
+            .join("cache")
+            .join("engine-capabilities-v1.json");
+
+    // 1. Cold budgeted run probes `--run-budget-capabilities` and writes cache.
+    let first = f
+        .command()
+        .env("TEST_ECHO_SESSION", "1")
+        .args([
+            "run",
+            "coven-code",
+            "--max-turns",
+            "12",
+            "--stream-json",
+            "--",
+            "first turn",
+        ])
+        .output_serialized()
+        .unwrap();
+    assert!(first.status.success(), "{first:?}");
+    assert!(probe_marker.exists(), "cold run must probe capabilities");
+    assert!(
+        cache_file.exists(),
+        "cold run must persist stat-validated cache file"
+    );
+
+    // 2. Warm budgeted run reuses the cache with zero capability probe spawns.
+    fs::remove_file(&probe_marker).unwrap();
+    let second = f
+        .command()
+        .env("TEST_ECHO_SESSION", "1")
+        .args([
+            "run",
+            "coven-code",
+            "--max-turns",
+            "12",
+            "--stream-json",
+            "--",
+            "second turn",
+        ])
+        .output_serialized()
+        .unwrap();
+    assert!(second.status.success(), "{second:?}");
+    assert!(
+        !probe_marker.exists(),
+        "warm budgeted run must skip --run-budget-capabilities probe"
+    );
+
+    // 3. `--no-cache` forces a live capability probe.
+    let no_cache_flag = f
+        .command()
+        .env("TEST_ECHO_SESSION", "1")
+        .args([
+            "run",
+            "coven-code",
+            "--max-turns",
+            "12",
+            "--no-cache",
+            "--stream-json",
+            "--",
+            "no cache flag",
+        ])
+        .output_serialized()
+        .unwrap();
+    assert!(no_cache_flag.status.success(), "{no_cache_flag:?}");
+    assert!(
+        probe_marker.exists(),
+        "--no-cache must bypass the capability cache"
+    );
+
+    // 4. `COVEN_NO_CAPABILITY_CACHE=1` forces a live capability probe.
+    fs::remove_file(&probe_marker).unwrap();
+    let no_cache_env = f
+        .command()
+        .env("TEST_ECHO_SESSION", "1")
+        .env("COVEN_NO_CAPABILITY_CACHE", "1")
+        .args([
+            "run",
+            "coven-code",
+            "--max-turns",
+            "12",
+            "--stream-json",
+            "--",
+            "no cache env",
+        ])
+        .output_serialized()
+        .unwrap();
+    assert!(no_cache_env.status.success(), "{no_cache_env:?}");
+    assert!(
+        probe_marker.exists(),
+        "COVEN_NO_CAPABILITY_CACHE=1 must bypass the capability cache"
+    );
+
+    // 5. Replacing the engine binary invalidates the cache and probes again.
+    fs::remove_file(&probe_marker).unwrap();
+    let engine_path = f.0.path().join("engine");
+    let swapped = f.0.path().join("engine-swapped");
+    let mut script = fs::read_to_string(&engine_path).unwrap();
+    script.push_str("\n# replaced engine binary\n");
+    fs::write(&swapped, script).unwrap();
+    fs::set_permissions(&swapped, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&swapped, &engine_path).unwrap();
+
+    let after_swap = f
+        .command()
+        .env("TEST_ECHO_SESSION", "1")
+        .args([
+            "run",
+            "coven-code",
+            "--max-turns",
+            "12",
+            "--stream-json",
+            "--",
+            "after engine replacement",
+        ])
+        .output_serialized()
+        .unwrap();
+    assert!(after_swap.status.success(), "{after_swap:?}");
+    assert!(
+        probe_marker.exists(),
+        "replacing the engine binary must invalidate the stat cache"
+    );
+}

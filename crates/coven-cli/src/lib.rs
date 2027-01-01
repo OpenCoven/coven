@@ -751,6 +751,11 @@ enum Command {
         max_turns: Option<std::num::NonZeroU32>,
         #[arg(
             long,
+            help = "Bypass the stat-validated engine capability cache for this run"
+        )]
+        no_cache: bool,
+        #[arg(
+            long,
             value_name = "MODE",
             value_parser = ["full", "read-only"],
             help = "Sandbox/permission policy for the harness: full (default) or read-only. Maps to each harness's native flag (codex --sandbox, claude --permission-mode). Harnesses with no sandbox mechanism warn and continue."
@@ -2728,6 +2733,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             speed,
             fast_mode,
             max_turns,
+            no_cache,
             permission,
             add_dir,
             write_scope,
@@ -2753,6 +2759,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             speed.as_deref(),
             fast_mode,
             max_turns.map(std::num::NonZeroU32::get),
+            no_cache,
             permission.as_deref(),
             add_dir,
             stream_json,
@@ -6565,6 +6572,7 @@ fn run_session(
     speed: Option<&str>,
     fast_mode: bool,
     max_turns: Option<u32>,
+    no_cache: bool,
     permission: Option<&str>,
     add_dirs: Vec<String>,
     stream_json: bool,
@@ -6616,7 +6624,9 @@ fn run_session(
         None
     };
     let mut budget_engine = if max_turns.is_some() {
-        Some(run_budget::negotiate(harness_id, max_turns)?)
+        Some(run_budget::negotiate_with_options(
+            harness_id, max_turns, no_cache,
+        )?)
     } else {
         None
     };
