@@ -323,10 +323,11 @@ pub(super) fn retire_uncertain_automatic_for_retry(
     Ok(())
 }
 
-/// An intent without any surviving candidate bytes cannot remain a permanent
-/// settlement veto. Retire only its identity, after checking the complete
-/// inventory and committed history again inside the write transaction. The
-/// ordinary orphan close still has to prove its own deadline and evidence.
+/// A prepared intent with no surviving pending or recorded stage cannot veto
+/// settlement forever. Retire only its attempt identity after rechecking the
+/// complete inventory and committed binding inside the write transaction.
+/// A retained replay still has to prove out for the ordinary damaged-window
+/// decision; total replay loss uses the separate orphan decision.
 pub(super) fn retire_empty_prepared_for_settlement(
     home: &Path,
     conn: &rusqlite::Connection,
@@ -413,14 +414,38 @@ pub(super) fn retire_empty_prepared_for_settlement(
             |row| row.get(0),
         )?;
         if replay_exists {
-            return Ok(());
+            let replay: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT envelope FROM coven_window_replay
+                     WHERE proposal_id=?1 AND submission_id=?2 AND typeof(envelope)='blob'
+                       AND length(envelope) BETWEEN 1 AND ?3",
+                    rusqlite::params![
+                        id,
+                        submission_id,
+                        crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES as i64
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(replay) = replay else {
+                return Ok(());
+            };
+            let BoundCopy::Usable(document) = bound_replay_document(conn, id, digest, &replay)?
+            else {
+                return Ok(());
+            };
+            if document.pending().file_name() != *pending_name {
+                return Ok(());
+            }
         }
         let Some(artifacts) =
             crate::ward_audit_census::observe_window_artifacts(home, conn, proposal)?
         else {
             return Ok(());
         };
-        if artifacts.pending + artifacts.claims + artifacts.quarantine + artifacts.untrusted > 0 {
+        if artifacts.pending + artifacts.claims + artifacts.restore_stages > 0
+            || (!replay_exists && artifacts.quarantine + artifacts.untrusted > 0)
+        {
             return Ok(());
         }
         anyhow::ensure!(

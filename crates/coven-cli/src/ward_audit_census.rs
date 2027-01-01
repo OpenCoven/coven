@@ -24,7 +24,8 @@ pub(crate) struct ArtifactInventoryLimitExceeded;
 
 impl std::fmt::Display for ArtifactInventoryLimitExceeded {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("audit census exceeds 4096 artifact entries; no complete report produced")
+        formatter
+            .write_str("audit census exceeds 4096 artifact entries; no complete report produced")
     }
 }
 
