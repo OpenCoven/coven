@@ -393,6 +393,157 @@ fn sessions_get_carries_an_etag_and_answers_a_matching_tag_with_304() {
 
 #[cfg(unix)]
 #[test]
+fn sessions_get_with_pooled_observer_preserves_304_across_uncommitted_writes_and_refreshes_on_commit(
+) {
+    use crate::api::{SessionLaunch, SessionRuntime};
+    use crate::store::pool::StorePool;
+    use std::io::Cursor;
+
+    struct PooledTestRuntime {
+        pool: StorePool,
+    }
+
+    impl SessionRuntime for PooledTestRuntime {
+        fn store_pool(&self) -> Option<&StorePool> {
+            Some(&self.pool)
+        }
+
+        fn launch_session(&self, _launch: &SessionLaunch) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn send_input(
+            &self,
+            _session_id: &str,
+            _payload: &serde_json::Value,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn kill_session(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    ensure_private_coven_home(temp.path()).expect("ensure home");
+    let writer = crate::store::open_store(&crate::api::store_path(temp.path())).expect("store");
+    let runtime = PooledTestRuntime {
+        pool: StorePool::default(),
+    };
+    let send = |request: String| {
+        let mut stream = Cursor::new(request.into_bytes());
+        let mut output: Vec<u8> = Vec::new();
+        handle_http_stream(
+            &mut stream,
+            &mut output,
+            temp.path(),
+            None,
+            &runtime,
+            None,
+            HostGuard::Disabled,
+        )
+        .expect("handle ok");
+        String::from_utf8(output).expect("utf8")
+    };
+
+    let first = send(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"
+            .to_string(),
+    );
+    assert!(first.starts_with("HTTP/1.1 200 OK"), "got: {first}");
+    let etag = first
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .expect("ETag present")
+        .to_string();
+
+    let hit_304 = send(format!(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        hit_304.starts_with("HTTP/1.1 304 Not Modified"),
+        "got: {hit_304}"
+    );
+
+    writer
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+             VALUES ('sess-uncommitted', '/tmp', 'codex', 'pending', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .expect("begin uncommitted write");
+    let uncommitted_304 = send(format!(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        uncommitted_304.starts_with("HTTP/1.1 304 Not Modified"),
+        "uncommitted write must keep 304: {uncommitted_304}"
+    );
+
+    writer.execute_batch("ROLLBACK;").expect("rollback");
+    let rollback_304 = send(format!(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        rollback_304.starts_with("HTTP/1.1 304 Not Modified"),
+        "rolled-back write must keep 304: {rollback_304}"
+    );
+
+    writer
+        .execute(
+            "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                "sess-pooled-committed",
+                "/tmp",
+                "codex",
+                "committed",
+                "running",
+                "2026-01-01T00:00:00Z",
+                "2026-01-01T00:00:00Z",
+            ],
+        )
+        .expect("commit session");
+
+    let after_commit = send(format!(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        after_commit.starts_with("HTTP/1.1 200 OK"),
+        "committed write must invalidate 304: {after_commit}"
+    );
+    assert!(
+        after_commit.contains("sess-pooled-committed"),
+        "response must include newly committed session: {after_commit}"
+    );
+    let refreshed_etag = after_commit
+        .lines()
+        .find_map(|line| line.strip_prefix("ETag: "))
+        .expect("refreshed ETag")
+        .to_string();
+    assert_ne!(refreshed_etag, etag);
+
+    let refreshed_304 = send(format!(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {refreshed_etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        refreshed_304.starts_with("HTTP/1.1 304 Not Modified"),
+        "refreshed ETag must return 304: {refreshed_304}"
+    );
+
+    runtime.pool.clear();
+    let after_clear_304 = send(format!(
+        "GET /api/v1/sessions?limit=20 HTTP/1.1\r\nHost: x\r\nIf-None-Match: {refreshed_etag}\r\nContent-Length: 0\r\n\r\n"
+    ));
+    assert!(
+        after_clear_304.starts_with("HTTP/1.1 304 Not Modified"),
+        "post-clear poll must recompute cleanly and still return 304: {after_clear_304}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn http_keep_alive_serves_multiple_requests_and_honors_connection_close() {
     use crate::api::NoopSessionRuntime;
     use std::io::Cursor;
