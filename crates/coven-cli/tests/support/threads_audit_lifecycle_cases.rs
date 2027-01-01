@@ -2399,12 +2399,12 @@ fn stage_free_restore_intent_holds_while_its_exact_pending_name_is_a_directory()
         fixture.start_daemon()?;
         fs::create_dir(&pending)?;
         tick_scheduler(fixture, capability)?;
-        let state: String = fixture.store()?.query_row(
+        let publication_state: String = fixture.store()?.query_row(
             "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
             [&id],
             |row| row.get(0),
         )?;
-        anyhow::ensure!(state == "prepared", "an occupied exact pending name retired its intent: {state}");
+        anyhow::ensure!(publication_state == "prepared", "an occupied exact pending name retired its intent: {publication_state}");
         let terminal_count: i64 = fixture.store()?.query_row(
             "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN
              ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
