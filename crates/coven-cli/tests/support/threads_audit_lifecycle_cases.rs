@@ -2305,6 +2305,18 @@ fn interrupted_restore_of_an_untrusted_window_closes_once_after_its_target_diver
         let changed = format!("{FORMAT_BEFORE} ");
         fs::write(&target, &changed)?;
         fixture.start_daemon()?;
+        let (publication_state, recorded_stage): (String, String) = fixture.store()?.query_row(
+            "SELECT state,stage_name FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let stage_present = fixture.coven_home.join("pending").join(recorded_stage).exists();
+        anyhow::ensure!(publication_state == "prepared" && !stage_present,
+            "the crash did not leave a stage-free prepared intent: {publication_state}, {stage_present}");
+        write_evidence(fixture, "prepared-before-divergence", &json!({
+            "publicationState": publication_state,
+            "recordedStagePresent": stage_present,
+        }))?;
 
         advance_clock_to_offset(fixture, capability, 3599)?;
         tick_scheduler(fixture, capability)?;
@@ -2332,6 +2344,13 @@ fn interrupted_restore_of_an_untrusted_window_closes_once_after_its_target_diver
                 "evidence_diverged",
                 json!(false),
             )?;
+            let publication_state: String = fixture.store()?.query_row(
+                "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            anyhow::ensure!(publication_state == "retired",
+                "a stage-free prepared intent was not retired before settlement: {publication_state}");
             let closed = census(fixture, &id, label, "typed_terminal_recorded")?;
             anyhow::ensure!(
                 closed["restoreRows"] == held["restoreRows"]
