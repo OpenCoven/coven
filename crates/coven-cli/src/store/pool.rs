@@ -424,4 +424,188 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn revision_observer_handles_missing_store_and_busy_contention() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let pool = StorePool::default();
+
+        assert_eq!(pool.observe_store_revision(&path)?, None);
+        assert!(
+            !path.exists(),
+            "observing a missing store must never create the database file"
+        );
+
+        let writer = super::super::open_store(&path)?;
+        let initial = pool
+            .observe_store_revision(&path)?
+            .expect("existing store yields revision");
+
+        {
+            let _held = pool.revision_observer.lock();
+            assert_eq!(
+                pool.observe_store_revision(&path)?,
+                None,
+                "busy observer slot must fall back immediately without blocking"
+            );
+        }
+        assert_eq!(pool.observe_store_revision(&path)?, Some(initial));
+
+        // Switch a cleared pool into rollback-journal mode and hold an
+        // exclusive lock to confirm SQLITE_BUSY falls back immediately and
+        // discards the observer slot.
+        pool.clear();
+        writer.execute_batch("PRAGMA journal_mode = DELETE;")?;
+        let before_exclusive = pool
+            .observe_store_revision(&path)?
+            .expect("observer works in rollback-journal mode");
+        assert!(before_exclusive.observer_generation() > initial.observer_generation());
+
+        writer.execute_batch("BEGIN EXCLUSIVE;")?;
+        assert_eq!(
+            pool.observe_store_revision(&path)?,
+            None,
+            "exclusive writer lock must trigger immediate fallback"
+        );
+        assert!(
+            pool.revision_observer.lock().is_none(),
+            "busy error must discard the observer slot so a fresh generation opens later"
+        );
+        writer.execute_batch("ROLLBACK; PRAGMA journal_mode = WAL;")?;
+
+        let reopened = pool
+            .observe_store_revision(&path)?
+            .expect("observer reopens after contention clears");
+        assert!(
+            reopened.observer_generation() > before_exclusive.observer_generation(),
+            "reopened observer must receive a strictly newer generation"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn revision_observer_recovers_from_dirty_transaction_and_clear() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let _init = super::super::open_store(&path)?;
+        drop(_init);
+
+        let pool = StorePool::default();
+        let initial = pool
+            .observe_store_revision(&path)?
+            .expect("initial revision");
+
+        {
+            let guard = pool.revision_observer.lock();
+            let observer = guard.as_ref().expect("observer present");
+            observer.conn.execute_batch("BEGIN DEFERRED;")?;
+            assert!(!observer.conn.is_autocommit());
+        }
+
+        let after_dirty = pool
+            .observe_store_revision(&path)?
+            .expect("dirty observer is replaced with a fresh connection");
+        assert!(after_dirty.observer_generation() > initial.observer_generation());
+        assert_ne!(after_dirty, initial);
+
+        pool.clear();
+        assert!(pool.revision_observer.lock().is_none());
+
+        let after_clear = pool
+            .observe_store_revision(&path)?
+            .expect("observer reopens after pool clear");
+        assert!(after_clear.observer_generation() > after_dirty.observer_generation());
+        assert_ne!(after_clear, after_dirty);
+        Ok(())
+    }
+
+    #[test]
+    fn revision_observer_ignores_uncommitted_and_rolled_back_writes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let writer = super::super::open_store(&path)?;
+        let pool = StorePool::default();
+
+        let baseline = pool
+            .observe_store_revision(&path)?
+            .expect("baseline revision");
+
+        writer.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+             VALUES ('uncommitted', '/tmp', 'codex', 'pending', 'running', '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z');",
+        )?;
+        assert_eq!(
+            pool.observe_store_revision(&path)?,
+            Some(baseline),
+            "uncommitted write must not advance the observed store revision"
+        );
+
+        writer.execute_batch("ROLLBACK;")?;
+        assert_eq!(
+            pool.observe_store_revision(&path)?,
+            Some(baseline),
+            "rolled-back write must not advance the observed store revision"
+        );
+
+        writer.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+             VALUES ('committed', '/tmp', 'codex', 'done', 'running', '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z');
+             COMMIT;",
+        )?;
+        let committed = pool
+            .observe_store_revision(&path)?
+            .expect("committed revision");
+        assert_eq!(
+            committed.observer_generation(),
+            baseline.observer_generation()
+        );
+        assert_ne!(committed.data_version(), baseline.data_version());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revision_observer_reopens_on_replaced_store_and_rejects_symlinks() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let replacement = home.path().join("replacement.sqlite3");
+        let target = home.path().join("symlink-target.sqlite3");
+
+        drop(super::super::open_store(&path)?);
+        drop(super::super::open_store(&replacement)?);
+        drop(super::super::open_store(&target)?);
+
+        let pool = StorePool::default();
+        let before_replace = pool
+            .observe_store_revision(&path)?
+            .expect("initial revision");
+
+        std::fs::rename(&replacement, &path)?;
+        let after_replace = pool
+            .observe_store_revision(&path)?
+            .expect("replaced store yields fresh revision");
+        assert!(
+            after_replace.observer_generation() > before_replace.observer_generation(),
+            "replaced store file must reopen the observer with a newer generation"
+        );
+        assert_ne!(after_replace, before_replace);
+
+        std::fs::remove_file(&path)?;
+        assert_eq!(
+            pool.observe_store_revision(&path)?,
+            None,
+            "deleted store must clear the observer and fall back to None"
+        );
+        assert!(pool.revision_observer.lock().is_none());
+
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(
+            pool.observe_store_revision(&path).is_err(),
+            "symlinked store path must fail closed"
+        );
+        Ok(())
+    }
 }
