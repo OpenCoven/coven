@@ -491,6 +491,22 @@ impl ScopedReader {
             .extend(protected.identities.into_inner());
         result
     }
+
+    /// Compare the already-open directory to an earlier caller policy check.
+    /// Never authorize by re-reading the supplied root name alone.
+    pub(crate) fn require_bound_root(
+        &self,
+        kind: RootKind,
+        path: &Path,
+        checked: &std::fs::Metadata,
+    ) -> Result<(), Refusal> {
+        let root = self
+            .roots
+            .iter()
+            .find(|root| root.kind == kind)
+            .ok_or(Refusal::RootUnbound)?;
+        platform::require_bound_root(root, path, checked)
+    }
 }
 
 /// A listing page and what scanning it cost.
@@ -716,6 +732,27 @@ mod platform {
             dir,
             identity: identity(&metadata),
         })
+    }
+
+    pub(super) fn require_bound_root(
+        root: &BoundRoot,
+        path: &Path,
+        checked: &std::fs::Metadata,
+    ) -> Result<(), Refusal> {
+        use std::os::unix::fs::MetadataExt as _;
+        let held = root.dir.dir_metadata().map_err(|_| Refusal::RootMoved)?;
+        if root.path == path
+            && root.identity == ambient_identity(checked)
+            && root.identity == identity(&held)
+            && held.is_dir()
+            && held.uid() == checked.uid()
+            && held.gid() == checked.gid()
+            && held.mode() == checked.mode()
+        {
+            Ok(())
+        } else {
+            Err(Refusal::RootMoved)
+        }
     }
 
     /// Rechecks that the root's path still names the bound directory, then
@@ -1439,6 +1476,14 @@ mod platform {
 
     pub(super) struct BoundRoot {
         pub kind: RootKind,
+    }
+
+    pub(super) fn require_bound_root(
+        _root: &BoundRoot,
+        _path: &Path,
+        _checked: &std::fs::Metadata,
+    ) -> Result<(), Refusal> {
+        Err(Refusal::PlatformUnsupported)
     }
 
     pub(super) struct Scope<'a> {
