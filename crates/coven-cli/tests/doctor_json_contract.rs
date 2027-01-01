@@ -1,3 +1,6 @@
+#[path = "fixtures/sqlite_store_fixtures.rs"]
+mod sqlite_store_fixtures;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
