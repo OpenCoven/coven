@@ -859,8 +859,18 @@ fn recorded_stage_file_identity(file: &fs::File) -> Result<(u64, u128)> {
 fn recorded_stage_file_identity(file: &fs::File) -> Result<(u64, u128)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        FileIdInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
     };
+    let mut attributes = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` holds a live handle and `attributes` is writable for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut attributes) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    anyhow::ensure!(
+        attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "recorded stage is a Windows reparse point"
+    );
     let mut info = FILE_ID_INFO::default();
     // SAFETY: `file` holds a live handle and `info` is a writable FILE_ID_INFO.
     let result = unsafe {
