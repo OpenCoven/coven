@@ -11,7 +11,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::RwLock;
+#[cfg(test)]
+use std::sync::{LazyLock, Mutex};
 
 use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
@@ -43,13 +45,12 @@ const MAX_ROTATION_TRANSITIONS: usize = 128;
 const MAX_GRANT_REISSUE_TRANSITIONS: usize = 128;
 const MAX_DEVICE_NAME_CHARS: usize = 80;
 const DEVICE_REGISTRY_LOCK_FILE: &str = ".devices.lock";
-static DEVICE_REGISTRY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 #[cfg(test)]
 static FAIL_DEVICE_REGISTRY_WRITE: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 struct DeviceRegistryStoreLock {
-    _process: MutexGuard<'static, ()>,
+    _process: super::store_lock::ProcessLockGuard,
     file: fs::File,
 }
 
@@ -63,41 +64,45 @@ impl DeviceRegistryStoreLock {
         stopped: &AtomicBool,
         mut waiting: impl FnMut(),
     ) -> Result<Self> {
-        let check = || -> Result<()> {
-            super::store_lock::check()?;
+        use super::store_lock::{StoreLockKind, StoreLockWaitPhase};
+        let parent = path
+            .parent()
+            .context("mobile device registry path has no parent")?;
+        let lock_path = parent.join(DEVICE_REGISTRY_LOCK_FILE);
+        let process_mutex = super::store_lock::process_mutex_for(&lock_path);
+        let check = |phase: StoreLockWaitPhase| -> Result<()> {
+            super::store_lock::check_for(Some(StoreLockKind::DeviceRegistry), Some(phase))?;
             anyhow::ensure!(
                 !stopped.load(Ordering::Acquire),
                 "mobile device registry is stopping"
             );
             Ok(())
         };
-        let mut wait = || -> Result<()> {
+        let mut wait = |phase: StoreLockWaitPhase| -> Result<()> {
             waiting();
-            super::store_lock::wait_for_contention()
+            super::store_lock::wait_for_contention_in(
+                Some(StoreLockKind::DeviceRegistry),
+                Some(phase),
+            )
         };
         let process = loop {
-            check()?;
-            match DEVICE_REGISTRY_LOCK.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::WouldBlock) => wait()?,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    bail!("mobile device registry process lock poisoned")
-                }
+            check(StoreLockWaitPhase::ProcessMutex)?;
+            if let Some(guard) = process_mutex.try_lock()? {
+                break guard;
             }
+            #[cfg(test)]
+            super::store_lock::notify_process_wait();
+            wait(StoreLockWaitPhase::ProcessMutex)?;
         };
-        let parent = path
-            .parent()
-            .context("mobile device registry path has no parent")?;
-        let lock_path = parent.join(DEVICE_REGISTRY_LOCK_FILE);
         let file = crate::state_lock::open_lock_file(&lock_path)?;
         loop {
-            check()?;
+            check(StoreLockWaitPhase::FileLock)?;
             match file.try_lock_exclusive() {
                 Ok(()) => break,
                 Err(error) if crate::state_lock::is_lock_contended(&error) => {
                     #[cfg(test)]
                     super::store_lock::notify(&lock_path);
-                    wait()?;
+                    wait(StoreLockWaitPhase::FileLock)?;
                 }
                 Err(error) => {
                     return Err(error)
@@ -106,7 +111,7 @@ impl DeviceRegistryStoreLock {
             }
         }
         // Cancellation stops admission, never interrupts an acquired transaction.
-        check()?;
+        check(StoreLockWaitPhase::FileLock)?;
         #[cfg(test)]
         super::test_io::lock(path);
         let guard = Self {
@@ -1553,7 +1558,13 @@ mod tests {
         let path = super::ensure_private_mobile_dir(home.path())
             .unwrap()
             .join(super::DEVICES_FILE);
-        let held = super::DEVICE_REGISTRY_LOCK.lock().unwrap();
+        let lock_path = path
+            .parent()
+            .unwrap()
+            .join(super::DEVICE_REGISTRY_LOCK_FILE);
+        let held = super::super::store_lock::process_mutex_for(&lock_path)
+            .lock_blocking()
+            .unwrap();
         let stopped = std::sync::Arc::new(super::AtomicBool::new(false));
         let worker_stopped = std::sync::Arc::clone(&stopped);
         let (ready, waiting) = std::sync::mpsc::sync_channel(1);

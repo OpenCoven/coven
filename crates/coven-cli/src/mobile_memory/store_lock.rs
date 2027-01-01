@@ -3,13 +3,135 @@
 use anyhow::{Context, Result};
 use fs2::FileExt;
 use std::cell::{Cell, RefCell};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError, Weak,
 };
-use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoreLockKind {
+    DeviceRegistry,
+    AuthorizationKeys,
+    AssuranceChallenges,
+}
+
+impl StoreLockKind {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::DeviceRegistry => "device-registry",
+            Self::AuthorizationKeys => "authorization-keys",
+            Self::AssuranceChallenges => "assurance-challenges",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoreLockWaitPhase {
+    ProcessMutex,
+    FileLock,
+}
+
+impl StoreLockWaitPhase {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::ProcessMutex => "process-mutex",
+            Self::FileLock => "file-lock",
+        }
+    }
+}
+
+pub(super) struct ProcessMutex {
+    held: Mutex<bool>,
+    released: Condvar,
+}
+
+pub(super) struct ProcessLockGuard {
+    mutex: Arc<ProcessMutex>,
+}
+
+impl Drop for ProcessLockGuard {
+    fn drop(&mut self) {
+        let mut held = self
+            .mutex
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *held = false;
+        self.mutex.released.notify_one();
+    }
+}
+
+impl ProcessMutex {
+    fn new() -> Self {
+        Self {
+            held: Mutex::new(false),
+            released: Condvar::new(),
+        }
+    }
+
+    pub(super) fn try_lock(self: &Arc<Self>) -> Result<Option<ProcessLockGuard>> {
+        let mut held = self
+            .held
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mobile store process lock poisoned"))?;
+        if *held {
+            Ok(None)
+        } else {
+            *held = true;
+            Ok(Some(ProcessLockGuard {
+                mutex: Arc::clone(self),
+            }))
+        }
+    }
+
+    pub(super) fn lock_blocking(self: &Arc<Self>) -> Result<ProcessLockGuard> {
+        let mut held = self
+            .held
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mobile store process lock poisoned"))?;
+        while *held {
+            held = self
+                .released
+                .wait(held)
+                .map_err(|_| anyhow::anyhow!("mobile store process lock poisoned"))?;
+        }
+        *held = true;
+        Ok(ProcessLockGuard {
+            mutex: Arc::clone(self),
+        })
+    }
+}
+
+static PROCESS_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<ProcessMutex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn normalize_lock_key(lock_path: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (lock_path.parent(), lock_path.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(file_name);
+        }
+    }
+    lock_path.to_path_buf()
+}
+
+pub(super) fn process_mutex_for(lock_path: &Path) -> Arc<ProcessMutex> {
+    let key = normalize_lock_key(lock_path);
+    let mut locks = PROCESS_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if locks.len() > 256 {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let created = Arc::new(ProcessMutex::new());
+    locks.insert(key, Arc::downgrade(&created));
+    created
+}
 
 // One shared budget spans nested initial stores. This bounds lock contention
 // before a runtime handle exists; uncontended storage I/O does not consume it.
@@ -96,6 +218,13 @@ fn during_startup_with_budget<T>(
 }
 
 pub(super) fn check() -> Result<()> {
+    check_for(None, None)
+}
+
+pub(super) fn check_for(
+    kind: Option<StoreLockKind>,
+    phase: Option<StoreLockWaitPhase>,
+) -> Result<()> {
     anyhow::ensure!(
         RUNTIME.with(|slot| slot
             .borrow()
@@ -103,17 +232,40 @@ pub(super) fn check() -> Result<()> {
             .is_none_or(|runtime| !runtime.0.load(Ordering::Acquire))),
         "mobile store operation cancelled during runtime shutdown"
     );
-    anyhow::ensure!(
-        CONTENTION_BUDGET.with(|slot| slot.get().is_none_or(|rem| !rem.is_zero())),
-        "mobile startup store-lock admission deadline expired"
-    );
+    if CONTENTION_BUDGET.with(|slot| slot.get().is_some_and(|rem| rem.is_zero())) {
+        match (kind, phase) {
+            (Some(kind), Some(phase)) => anyhow::bail!(
+                "mobile startup store-lock admission deadline expired (store={}, wait={})",
+                kind.label(),
+                phase.label()
+            ),
+            (Some(kind), None) => anyhow::bail!(
+                "mobile startup store-lock admission deadline expired (store={})",
+                kind.label()
+            ),
+            (None, Some(phase)) => anyhow::bail!(
+                "mobile startup store-lock admission deadline expired (wait={})",
+                phase.label()
+            ),
+            (None, None) => {
+                anyhow::bail!("mobile startup store-lock admission deadline expired")
+            }
+        }
+    }
     Ok(())
 }
 
 /// Sleeps one poll interval after an observed lock contention failure, charging
 /// actual elapsed wait time against the shared startup contention budget.
 pub(super) fn wait_for_contention() -> Result<()> {
-    check()?;
+    wait_for_contention_in(None, None)
+}
+
+pub(super) fn wait_for_contention_in(
+    kind: Option<StoreLockKind>,
+    phase: Option<StoreLockWaitPhase>,
+) -> Result<()> {
+    check_for(kind, phase)?;
     let remaining = CONTENTION_BUDGET.with(Cell::get);
     let sleep_for = match remaining {
         Some(rem) => POLL_INTERVAL.min(rem),
@@ -125,27 +277,45 @@ pub(super) fn wait_for_contention() -> Result<()> {
     if let Some(rem) = remaining {
         CONTENTION_BUDGET.with(|slot| slot.set(Some(rem.saturating_sub(waited))));
     }
-    check()
+    check_for(kind, phase)
+}
+
+pub(super) fn process_for_path(lock_path: &Path, kind: StoreLockKind) -> Result<ProcessLockGuard> {
+    let mutex = process_mutex_for(lock_path);
+    check_for(Some(kind), Some(StoreLockWaitPhase::ProcessMutex))?;
+    if !is_scoped() {
+        return mutex.lock_blocking();
+    }
+    loop {
+        check_for(Some(kind), Some(StoreLockWaitPhase::ProcessMutex))?;
+        if let Some(guard) = mutex.try_lock()? {
+            check_for(Some(kind), Some(StoreLockWaitPhase::ProcessMutex))?;
+            return Ok(guard);
+        }
+        #[cfg(test)]
+        notify_process_wait();
+        wait_for_contention_in(Some(kind), Some(StoreLockWaitPhase::ProcessMutex))?;
+    }
 }
 
 pub(super) fn process<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
-    check()?;
+    check_for(None, Some(StoreLockWaitPhase::ProcessMutex))?;
     if !is_scoped() {
         return mutex
             .lock()
             .map_err(|_| anyhow::anyhow!("mobile store process lock poisoned"));
     }
     loop {
-        check()?;
+        check_for(None, Some(StoreLockWaitPhase::ProcessMutex))?;
         match mutex.try_lock() {
             Ok(guard) => {
-                check()?;
+                check_for(None, Some(StoreLockWaitPhase::ProcessMutex))?;
                 return Ok(guard);
             }
             Err(TryLockError::WouldBlock) => {
                 #[cfg(test)]
                 notify_process_wait();
-                wait_for_contention()?;
+                wait_for_contention_in(None, Some(StoreLockWaitPhase::ProcessMutex))?;
             }
             Err(TryLockError::Poisoned(_)) => anyhow::bail!("mobile store process lock poisoned"),
         }
@@ -153,11 +323,27 @@ pub(super) fn process<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
 }
 
 pub(super) fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<()> {
+    lock_exclusive_inner(file, path, None)
+}
+
+pub(super) fn lock_exclusive_for(
+    file: &std::fs::File,
+    path: &Path,
+    kind: StoreLockKind,
+) -> Result<()> {
+    lock_exclusive_inner(file, path, Some(kind))
+}
+
+fn lock_exclusive_inner(
+    file: &std::fs::File,
+    path: &Path,
+    kind: Option<StoreLockKind>,
+) -> Result<()> {
     loop {
-        check()?;
+        check_for(kind, Some(StoreLockWaitPhase::FileLock))?;
         match file.try_lock_exclusive() {
             Ok(()) => {
-                check()?;
+                check_for(kind, Some(StoreLockWaitPhase::FileLock))?;
                 return Ok(());
             }
             Err(error) if crate::state_lock::is_lock_contended(&error) => {
@@ -168,7 +354,7 @@ pub(super) fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<()> {
                         .lock_exclusive()
                         .with_context(|| format!("failed to lock {}", path.display()));
                 }
-                wait_for_contention()?;
+                wait_for_contention_in(kind, Some(StoreLockWaitPhase::FileLock))?;
             }
             Err(error) => {
                 return Err(error).with_context(|| format!("failed to lock {}", path.display()))
@@ -178,11 +364,7 @@ pub(super) fn lock_exclusive(file: &std::fs::File, path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{mpsc, LazyLock},
-};
+use std::sync::mpsc;
 
 #[cfg(test)]
 static WAITERS: LazyLock<Mutex<HashMap<PathBuf, mpsc::SyncSender<()>>>> =
