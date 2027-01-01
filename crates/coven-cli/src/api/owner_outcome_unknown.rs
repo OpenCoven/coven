@@ -290,7 +290,7 @@ fn decide(
     let proposal = Uuid::parse_str(proposal_id)?;
     let (artifacts, sidecar) = crate::proposal_store::with_store_lock(coven_home, || {
         Ok((
-            crate::ward_audit_census::observe_window_artifacts(coven_home, &conn, proposal)?,
+            crate::ward_audit_census::observe_window_artifacts(coven_home, conn, proposal)?,
             applying_sidecar_retained(coven_home, proposal)?,
         ))
     })?;
