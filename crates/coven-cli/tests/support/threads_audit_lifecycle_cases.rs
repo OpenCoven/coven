@@ -3183,6 +3183,80 @@ fn owner_retry_reclaims_proven_own_stages_before_global_stage_admission() -> Res
 }
 
 #[test]
+fn operator_expands_global_stage_capacity_without_deleting_foreign_stages() -> Result<()> {
+    run_lifecycle_journey("restore-global-stage-capacity-expansion", |fixture, capability| {
+        let (foreign_id, foreign_pending) = open(fixture, capability)?;
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        let conn = fixture.store()?;
+        let (submission, detail): (i64, String) = conn.query_row(
+            "SELECT id,detail FROM ward_audit WHERE proposal_id=?1 AND event_type='proposal_submitted'",
+            [&foreign_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let digest = serde_json::from_str::<Value>(&detail)?["windowReplayV1"]
+            .as_str().context("foreign submission replay digest")?.to_owned();
+        let pending_name = foreign_pending.file_name().and_then(|name| name.to_str())
+            .context("foreign pending basename")?;
+        let mut foreign_stages = Vec::new();
+        for _ in 0..64 {
+            let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+            fs::write(fixture.coven_home.join("pending").join(&stage_name), b"")?;
+            conn.execute(
+                "INSERT INTO coven_restore_publications
+                 (proposal_id,submission_id,stage_name,pending_name,replay_sha256,state)
+                 VALUES (?1,?2,?3,?4,?5,'retired')",
+                rusqlite::params![foreign_id, submission, stage_name, pending_name, digest],
+            )?;
+            foreign_stages.push(stage_name);
+        }
+        drop(conn);
+        fixture.start_daemon()?;
+        let held = request_restore(fixture, &id)?;
+        anyhow::ensure!(held.status == 503 && held.body["why"] == "restore-publication-capacity-exceeded"
+            && held.body["writeApplied"] == json!(false), "{held:?}");
+        let conn = fixture.store()?;
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(counts == (0, 0) && !pending.exists() && damaged.exists()
+            && foreign_stages.iter().all(|name| fixture.coven_home.join("pending").join(name).exists())
+            && conn.query_row("SELECT envelope FROM coven_window_replay WHERE proposal_id=?1",
+                [&id], |row| row.get::<_, Vec<u8>>(0))? == original,
+            "global stage hold changed authority evidence: {counts:?}");
+        drop(conn);
+        write_evidence(fixture, "global-stage-capacity-held", &state(fixture)?)?;
+        fixture.stop_daemon()?;
+        let updated = fixture.store()?.execute(
+            "UPDATE coven_restore_stage_capacity SET count_limit=65
+             WHERE singleton=1 AND count_limit=64",
+            [],
+        )?;
+        anyhow::ensure!(updated == 1, "operator stage expansion was not persisted");
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && retry.body["writeApplied"] == json!(false), "{retry:?}");
+        let conn = fixture.store()?;
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(counts == (1, 1) && fs::read(&pending)? == original
+            && foreign_stages.iter().all(|name| fixture.coven_home.join("pending").join(name).exists())
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+            "stage expansion changed foreign evidence or target: {counts:?}");
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        write_evidence(fixture, "global-stage-capacity-expanded", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
 fn owner_publication_row_limit_rolls_back_a_new_restore_receipt() -> Result<()> {
     run_lifecycle_journey("restore-publication-row-limit", |fixture, capability| {
         let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
