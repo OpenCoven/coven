@@ -2412,6 +2412,7 @@ fn stage_free_restore_intent_holds_while_its_exact_pending_name_is_a_directory()
             |row| row.get(0),
         )?;
         anyhow::ensure!(terminal_count == 0, "the occupied pending name allowed a terminal");
+        write_evidence(fixture, "prepared-exact-name-directory", &state(fixture)?)?;
         Ok(())
     })
 }
