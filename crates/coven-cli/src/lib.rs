@@ -92,6 +92,7 @@ mod memory_dashboard;
 mod memory_import;
 mod missions_cli;
 pub mod mobile_memory;
+mod native_agent_store;
 mod observe;
 mod openclaw_repo;
 mod output_format_auto;
