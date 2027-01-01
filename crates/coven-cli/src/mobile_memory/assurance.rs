@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::RwLock;
 
 use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
@@ -31,8 +31,31 @@ const SPENT_CHALLENGE_RETENTION_SECONDS: i64 = 300;
 const ASSURANCE_DOMAIN: &[u8] = b"COVEN-ASSURANCE/1\0";
 const AUTHORIZATION_KEY_LOCK_FILE: &str = ".authorization-keys.lock";
 const ASSURANCE_CHALLENGE_LOCK_FILE: &str = ".assurance-challenges.lock";
-static CHALLENGE_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-static AUTHORIZATION_KEY_STORE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+fn lock_path_for(path: &Path, lock_name: &str) -> Result<PathBuf> {
+    Ok(path
+        .parent()
+        .context("mobile assurance store has no parent")?
+        .join(lock_name))
+}
+
+fn acquire_challenge_process_lock(path: &Path) -> Result<super::store_lock::ProcessLockGuard> {
+    let lock_path = lock_path_for(path, ASSURANCE_CHALLENGE_LOCK_FILE)?;
+    super::store_lock::process_for_path(
+        &lock_path,
+        super::store_lock::StoreLockKind::AssuranceChallenges,
+    )
+}
+
+fn acquire_authorization_key_process_lock(
+    path: &Path,
+) -> Result<super::store_lock::ProcessLockGuard> {
+    let lock_path = lock_path_for(path, AUTHORIZATION_KEY_LOCK_FILE)?;
+    super::store_lock::process_for_path(
+        &lock_path,
+        super::store_lock::StoreLockKind::AuthorizationKeys,
+    )
+}
 
 struct AssuranceStoreFileLock {
     file: fs::File,
@@ -49,7 +72,12 @@ impl AssuranceStoreFileLock {
             .context("mobile assurance store has no parent")?;
         let lock_path = parent.join(lock_name);
         let file = crate::state_lock::open_lock_file(&lock_path)?;
-        super::store_lock::lock_exclusive(&file, &lock_path)?;
+        let kind = if lock_name == AUTHORIZATION_KEY_LOCK_FILE {
+            super::store_lock::StoreLockKind::AuthorizationKeys
+        } else {
+            super::store_lock::StoreLockKind::AssuranceChallenges
+        };
+        super::store_lock::lock_exclusive_for(&file, &lock_path, kind)?;
         if lock_name == AUTHORIZATION_KEY_LOCK_FILE && !enrollment_recovery {
             // Never acquire registry after keys. An independent key caller
             // fails closed; the next registry admission performs recovery in
@@ -416,7 +444,7 @@ pub struct AssuranceChallengeStore {
 impl AssuranceChallengeStore {
     pub fn load(coven_home: &Path) -> Result<Self> {
         let path = ensure_private_mobile_dir(coven_home)?.join(ASSURANCE_CHALLENGES_FILE);
-        let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
+        let _guard = acquire_challenge_process_lock(&path)
             .context("mobile assurance challenge lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&path, ASSURANCE_CHALLENGE_LOCK_FILE)?;
         read_challenges(&path)?;
@@ -429,7 +457,7 @@ impl AssuranceChallengeStore {
         now: UtcTime,
     ) -> Result<IssuedAssuranceChallenge, AssuranceError> {
         validate_challenge_binding(&binding)?;
-        let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
+        let _guard = acquire_challenge_process_lock(&self.path)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, ASSURANCE_CHALLENGE_LOCK_FILE)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
@@ -479,7 +507,7 @@ impl AssuranceChallengeStore {
         now: UtcTime,
     ) -> Result<(), AssuranceError> {
         validate_challenge_binding(binding)?;
-        let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
+        let _guard = acquire_challenge_process_lock(&self.path)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, ASSURANCE_CHALLENGE_LOCK_FILE)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
@@ -510,7 +538,7 @@ impl AssuranceChallengeStore {
         now: UtcTime,
     ) -> Result<AssuranceChallengeState, AssuranceError> {
         validate_challenge_binding(binding)?;
-        let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
+        let _guard = acquire_challenge_process_lock(&self.path)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, ASSURANCE_CHALLENGE_LOCK_FILE)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
@@ -542,7 +570,7 @@ impl AssuranceChallengeStore {
         binding: &ChallengeBinding,
     ) -> Result<(), AssuranceError> {
         validate_challenge_binding(binding)?;
-        let _guard = super::store_lock::process(&CHALLENGE_STORE_LOCK)
+        let _guard = acquire_challenge_process_lock(&self.path)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, ASSURANCE_CHALLENGE_LOCK_FILE)
             .map_err(|_| AssuranceError::StoreUnavailable)?;
@@ -912,7 +940,7 @@ impl AuthorizationKeyRegistry {
         &self,
         operation: impl FnOnce(&EnrollmentImages<'_>) -> Result<T>,
     ) -> Result<T> {
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock =
             AssuranceStoreFileLock::acquire_inner(&self.path, AUTHORIZATION_KEY_LOCK_FILE, true)?;
@@ -920,7 +948,7 @@ impl AuthorizationKeyRegistry {
     }
     pub fn load(coven_home: &Path) -> Result<Self> {
         let path = ensure_private_mobile_dir(coven_home)?.join(AUTHORIZATION_KEYS_FILE);
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let keys = read_authorization_keys(&path)?;
@@ -931,7 +959,7 @@ impl AuthorizationKeyRegistry {
     }
 
     pub fn active(&self, device_id: Uuid) -> Result<Option<DeviceAuthorizationKeyRecord>> {
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let loaded = read_authorization_keys(&self.path)?;
@@ -964,7 +992,7 @@ impl AuthorizationKeyRegistry {
         device_ids: &[Uuid],
         operation: impl FnOnce(&[DeviceAuthorizationKeyRecord]) -> Result<T>,
     ) -> Result<T> {
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let keys = read_authorization_keys(&self.path)?;
@@ -1007,7 +1035,7 @@ impl AuthorizationKeyRegistry {
         if key.public_key_x963 == possession_public_key_x963 {
             bail!("mobile authorization key must differ from the possession key");
         }
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let keys = read_authorization_keys(&self.path)?;
@@ -1064,7 +1092,7 @@ impl AuthorizationKeyRegistry {
         if key.public_key_x963 == possession_public_key_x963 {
             bail!("mobile authorization key must differ from the possession key");
         }
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let keys = read_authorization_keys(&self.path)?;
@@ -1112,7 +1140,7 @@ impl AuthorizationKeyRegistry {
     }
 
     pub fn revoke(&self, device_id: Uuid, revoked_at: UtcTime) -> Result<()> {
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let keys = read_authorization_keys(&self.path)?;
@@ -1138,7 +1166,7 @@ impl AuthorizationKeyRegistry {
     }
 
     pub fn history(&self, device_id: Uuid) -> Result<Vec<DeviceAuthorizationKeyRecord>> {
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         let loaded = read_authorization_keys(&self.path)?;
@@ -1156,7 +1184,7 @@ impl AuthorizationKeyRegistry {
     }
 
     pub fn forget_all(&self) -> Result<()> {
-        let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+        let _guard = acquire_authorization_key_process_lock(&self.path)
             .context("mobile authorization-key store lock unavailable")?;
         let _file_lock = AssuranceStoreFileLock::acquire(&self.path, AUTHORIZATION_KEY_LOCK_FILE)?;
         write_authorization_keys(&self.path, &[])?;
@@ -1175,7 +1203,7 @@ pub(crate) fn with_restore_snapshot<T>(
     operation: impl FnOnce(zeroize::Zeroizing<Vec<u8>>) -> Result<T>,
 ) -> Result<T> {
     let path = ensure_private_mobile_dir(home)?.join(AUTHORIZATION_KEYS_FILE);
-    let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+    let _guard = acquire_authorization_key_process_lock(&path)
         .context("mobile authorization-key store lock unavailable")?;
     let _file = AssuranceStoreFileLock::acquire(&path, AUTHORIZATION_KEY_LOCK_FILE)?;
     super::config::validate_restore_export_component(&path)?;
@@ -1229,7 +1257,7 @@ pub(crate) fn restore_authorization_keys(home: &Path, encoded: &[u8], install: b
     );
     validate_authorization_keys(&incoming.keys)?;
     let path = ensure_private_mobile_dir(home)?.join(AUTHORIZATION_KEYS_FILE);
-    let _guard = super::store_lock::process(&AUTHORIZATION_KEY_STORE_LOCK)
+    let _guard = acquire_authorization_key_process_lock(&path)
         .context("mobile authorization-key store lock unavailable")?;
     let _file = AssuranceStoreFileLock::acquire(&path, AUTHORIZATION_KEY_LOCK_FILE)?;
     super::config::validate_restore_export_component(&path)?;
@@ -1358,8 +1386,12 @@ mod tests {
     #[test]
     fn startup_process_contention_reports_deadline_without_false_poisoning() {
         let home = tempfile::tempdir().unwrap();
-        ensure_private_mobile_dir(home.path()).unwrap();
-        let held = CHALLENGE_STORE_LOCK.lock().unwrap();
+        let lock_path = ensure_private_mobile_dir(home.path())
+            .unwrap()
+            .join(ASSURANCE_CHALLENGE_LOCK_FILE);
+        let held = super::super::store_lock::process_mutex_for(&lock_path)
+            .lock_blocking()
+            .unwrap();
         let worker_home = home.path().to_owned();
         let (ready, waiting) = std::sync::mpsc::sync_channel(1);
         let (finished, outcome) = std::sync::mpsc::sync_channel(1);
@@ -1394,7 +1426,101 @@ mod tests {
             !error.contains("poisoned"),
             "ordinary contention was mislabeled: {error}"
         );
+        assert!(
+            error.contains("store=assurance-challenges") && error.contains("wait=process-mutex"),
+            "missing challenge process-mutex wait classification: {error}"
+        );
         assert!(AssuranceChallengeStore::load(home.path()).is_ok());
+    }
+
+    #[test]
+    fn startup_assurance_locks_isolate_profiles_and_classify_key_wait_phases() {
+        use super::super::store_lock::{
+            during_startup, observe_wait_phases, process_mutex_for, ObservedWait, StoreLockKind,
+            StoreLockWaitPhase,
+        };
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        let challenge_lock_a = ensure_private_mobile_dir(profile_a.path())
+            .unwrap()
+            .join(ASSURANCE_CHALLENGE_LOCK_FILE);
+        let key_lock_a = ensure_private_mobile_dir(profile_a.path())
+            .unwrap()
+            .join(AUTHORIZATION_KEY_LOCK_FILE);
+
+        let _held_challenge_a = process_mutex_for(&challenge_lock_a)
+            .lock_blocking()
+            .unwrap();
+        let _held_key_a = process_mutex_for(&key_lock_a).lock_blocking().unwrap();
+        during_startup(|| {
+            AssuranceChallengeStore::load(profile_b.path())?;
+            AuthorizationKeyRegistry::load(profile_b.path())?;
+            Ok(())
+        })
+        .expect("profile B assurance stores must not block on profile A process locks");
+        drop(_held_challenge_a);
+
+        // Same-profile authorization-key process-mutex contention
+        let worker_home = profile_a.path().to_owned();
+        let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result = during_startup(|| AuthorizationKeyRegistry::load(&worker_home)).map(drop);
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed = phase_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let error = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        drop(_held_key_a);
+        worker.join().unwrap();
+        assert_eq!(
+            observed,
+            ObservedWait {
+                kind: StoreLockKind::AuthorizationKeys,
+                phase: StoreLockWaitPhase::ProcessMutex,
+            }
+        );
+        assert!(
+            error.contains("store=authorization-keys") && error.contains("wait=process-mutex"),
+            "missing key process-mutex classification: {error}"
+        );
+
+        // Same-profile authorization-key file-lock contention
+        let held_file = crate::state_lock::open_lock_file(&key_lock_a).unwrap();
+        held_file.lock_exclusive().unwrap();
+        let worker_home = profile_a.path().to_owned();
+        let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result = during_startup(|| AuthorizationKeyRegistry::load(&worker_home)).map(drop);
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed = phase_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let error = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        FileExt::unlock(&held_file).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            observed,
+            ObservedWait {
+                kind: StoreLockKind::AuthorizationKeys,
+                phase: StoreLockWaitPhase::FileLock,
+            }
+        );
+        assert!(
+            error.contains("store=authorization-keys") && error.contains("wait=file-lock"),
+            "missing key file-lock classification: {error}"
+        );
     }
     use super::super::grant::{DeviceActionIntent, DeviceScope, DEVICE_ACTION_VERSION};
     use super::*;
