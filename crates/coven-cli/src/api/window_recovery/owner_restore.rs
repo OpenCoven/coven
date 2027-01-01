@@ -777,7 +777,6 @@ fn validate(
         }
     };
     ensure_publication_row_capacity(conn, &id)?;
-    lock.check_recorded_stage_capacity(home, &path, bytes.len() as u64)?;
     let retired_stages = conn
         .prepare(
             "SELECT stage_name FROM coven_restore_publications
@@ -785,8 +784,13 @@ fn validate(
         )?
         .query_map([&id], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    lock.verify_recorded_stages(home, &retired_stages, &bytes)
-        .context(crate::proposal_store::RecordedStageProofFailure)?;
+    lock.check_recorded_stage_capacity_after_retirement(
+        home,
+        &path,
+        bytes.len() as u64,
+        &retired_stages,
+        &bytes,
+    )?;
     conn.execute(
         "UPDATE coven_restore_publications SET state='retired',
          state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')

@@ -137,11 +137,34 @@ impl ProposalStoreLock {
         path: &Path,
         incoming_bytes: u64,
     ) -> Result<()> {
+        self.check_recorded_stage_capacity_excluding(home, path, incoming_bytes, &[])
+    }
+
+    pub(crate) fn check_recorded_stage_capacity_after_retirement(
+        &self,
+        home: &Path,
+        path: &Path,
+        incoming_bytes: u64,
+        stages: &[String],
+        replay: &[u8],
+    ) -> Result<()> {
+        self.verify_recorded_stages(home, stages, replay)
+            .context(RecordedStageProofFailure)?;
+        self.check_recorded_stage_capacity_excluding(home, path, incoming_bytes, stages)
+    }
+
+    fn check_recorded_stage_capacity_excluding(
+        &self,
+        home: &Path,
+        path: &Path,
+        incoming_bytes: u64,
+        proven_retiring_stages: &[String],
+    ) -> Result<()> {
         let dir = home.join("pending");
         anyhow::ensure!(path.parent() == Some(dir.as_path()));
         let usage = pending_proposal_usage(&dir, Some(path))?;
         validate_quota(usage, incoming_bytes)?;
-        validate_recorded_stage_quota(&dir, incoming_bytes)
+        validate_recorded_stage_quota(&dir, incoming_bytes, proven_retiring_stages)
     }
 
     pub(crate) fn verify_and_sync_recorded_pending(
@@ -507,7 +530,11 @@ fn validate_quota(usage: PendingProposalUsage, incoming_bytes: u64) -> Result<()
     Ok(())
 }
 
-fn validate_recorded_stage_quota(directory: &Path, incoming_bytes: u64) -> Result<()> {
+fn validate_recorded_stage_quota(
+    directory: &Path,
+    incoming_bytes: u64,
+    proven_retiring_stages: &[String],
+) -> Result<()> {
     let mut count = 0_usize;
     let mut bytes = 0_u64;
     for entry in fs::read_dir(directory)? {
@@ -517,6 +544,13 @@ fn validate_recorded_stage_quota(directory: &Path, incoming_bytes: u64) -> Resul
             .to_str()
             .is_some_and(|name| name.starts_with(".restore-"))
         {
+            continue;
+        }
+        if entry.file_name().to_str().is_some_and(|name| {
+            proven_retiring_stages
+                .iter()
+                .any(|retiring| retiring == name)
+        }) {
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
