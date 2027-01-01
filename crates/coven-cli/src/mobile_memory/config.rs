@@ -222,8 +222,14 @@ pub(crate) fn ensure_private_mobile_dir(coven_home: &Path) -> Result<PathBuf> {
 pub(crate) fn validate_private_file(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)
         .with_context(|| format!("failed to inspect {}", path.display()))?;
+    validate_private_file_metadata(path, &metadata)
+}
+
+/// Check metadata the caller already read with `symlink_metadata`, so a file
+/// removed since then is not mistaken for an unsafe one.
+pub(crate) fn validate_private_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     if metadata.file_type().is_symlink()
-        || is_windows_reparse_point(&metadata)
+        || is_windows_reparse_point(metadata)
         || !metadata.is_file()
     {
         bail!(
@@ -231,7 +237,7 @@ pub(crate) fn validate_private_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    validate_owner_and_mode(path, &metadata, 0o600)
+    validate_owner_and_mode(path, metadata, 0o600)
 }
 
 pub(crate) fn validate_private_directory(path: &Path) -> Result<()> {

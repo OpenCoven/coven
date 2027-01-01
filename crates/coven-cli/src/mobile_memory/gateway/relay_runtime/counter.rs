@@ -80,6 +80,8 @@ struct CounterWorker {
 }
 #[derive(Default)]
 pub(super) struct Workers {
+    #[cfg(test)]
+    after_selection: Option<Box<dyn FnOnce() + Send + Sync>>,
     workers: BTreeMap<Key, CounterWorker>,
     retries: BTreeMap<Key, Retry>,
     snapshots: BTreeMap<Uuid, Cache<Option<v2::Snapshot>>>,
@@ -93,6 +95,8 @@ pub(super) struct Tick<'a> {
     pub ids: &'a [Uuid],
     pub records: &'a [super::super::super::registry::DeviceAuthorizationRecord],
     pub legacy: &'a BTreeMap<Uuid, Worker>,
+    /// Whether this pass may start workers, or only settle existing ones.
+    pub start: bool,
     pub stop: &'a Stop,
     pub now: Instant,
 }
@@ -188,6 +192,7 @@ impl Workers {
             ids,
             records,
             legacy,
+            start,
             stop,
             now,
         } = tick;
@@ -207,6 +212,8 @@ impl Workers {
             .retain(|id, _| ids.contains(id) && !legacy.contains_key(id));
         self.load_retries.retain(|id, _| ids.contains(id));
         let mut snapshots = BTreeMap::new();
+        // Generations read this pass while a watched file was being replaced.
+        let mut raced = BTreeMap::new();
         for id in ids {
             if legacy.contains_key(id) {
                 continue;
@@ -236,8 +243,7 @@ impl Workers {
                 },
             );
             let current = cached
-                .value
-                .as_ref()
+                .observed()
                 .and_then(Option::as_ref)
                 .filter(|snapshot| {
                     records
@@ -254,7 +260,17 @@ impl Workers {
                         })
                 });
             if let Some(snapshot) = current {
-                snapshots.insert(*id, snapshot.clone());
+                if cached.raced.is_some() {
+                    // Every floor commit replaces a watched file, so a commit
+                    // during the read is not a policy change. This read still
+                    // checked the durable authority in this pass: let it vouch
+                    // for rooms of its generation, but do not schedule from it.
+                    // A revoked device fails its next read, raced or not, so
+                    // repeated races cannot hold its room open.
+                    raced.insert(*id, snapshot.generation);
+                } else {
+                    snapshots.insert(*id, snapshot.clone());
+                }
             } else if self
                 .load_retries
                 .get(id)
@@ -268,10 +284,11 @@ impl Workers {
         self.reap(now, records);
         // Stale generations and policy changes close both pending and live peers.
         for (key, entry) in &self.workers {
-            if snapshots
+            let current = snapshots
                 .get(&key.id)
-                .is_none_or(|snapshot| snapshot.generation != key.generation)
-            {
+                .map(|snapshot| snapshot.generation)
+                .or_else(|| raced.get(&key.id).copied());
+            if current != Some(key.generation) {
                 entry.worker.control.cancel();
             }
         }
@@ -308,15 +325,30 @@ impl Workers {
                 .max_by_key(|(key, _)| key.counter)
                 .map(|(key, _)| *key);
             if let Some(winner) = winner {
+                #[cfg(test)]
+                if let Some(after_selection) = self.after_selection.take() {
+                    after_selection();
+                }
                 // Preserve the established channel and its permit. Rebuild the
                 // next window only after it exits, never beyond W held rooms.
                 // A closed channel is never the winner, and a reconnect that is
                 // already past the host proof is kept so its room is not lost.
                 for (key, entry) in &self.workers {
-                    if key.id == id
-                        && *key != winner
-                        && routing_may_cancel(entry.consumption.load(Ordering::Acquire))
-                    {
+                    if key.id != id || *key == winner {
+                        continue;
+                    }
+                    // A reconnect can commit between selection and this scan.
+                    // Use one observation for both checks so a newer channel
+                    // survives until the next stable pass can select it. CONSUMED
+                    // is the only live committed state in the winner filter.
+                    // The manager ticks periodically even without a close.
+                    // Rooms of another generation were all cancelled above, so
+                    // only the counter is compared.
+                    // A room whose proof is sent after this observation can
+                    // still be cancelled: the check and cancel are not atomic.
+                    let progress = entry.consumption.load(Ordering::Acquire);
+                    let newer_channel = progress == CONSUMED && key.counter > winner.counter;
+                    if !newer_channel && routing_may_cancel(progress) {
                         entry.worker.control.cancel();
                     }
                 }
@@ -329,6 +361,9 @@ impl Workers {
                 {
                     entry.worker.control.cancel();
                 }
+            }
+            if !start {
+                continue;
             }
             // A commit's file rename can become visible before CONSUMED. A
             // verified proof may still be committing; preserve it and wait for
@@ -594,6 +629,7 @@ mod tests {
             records: &state.registry.authorization_snapshot().unwrap(),
             now: Instant::now(),
             legacy: &legacy,
+            start: true,
             stop: &stop,
         });
         assert_eq!(workers.workers.len(), 5);
@@ -624,6 +660,7 @@ mod tests {
             records: &state.registry.authorization_snapshot().unwrap(),
             now: Instant::now(),
             legacy: &legacy,
+            start: true,
             stop: &stop,
         });
         // A real connection may finish independently and be reaped by tick.
@@ -662,6 +699,7 @@ mod tests {
             records: &state.registry.authorization_snapshot().unwrap(),
             now: Instant::now(),
             legacy: &legacy,
+            start: true,
             stop: &stop,
         });
         let stale = Arc::clone(
@@ -696,6 +734,7 @@ mod tests {
             records: &state.registry.authorization_snapshot().unwrap(),
             now: Instant::now(),
             legacy: &legacy,
+            start: true,
             stop: &stop,
         });
         assert!(
@@ -709,8 +748,7 @@ mod tests {
     /// a manager pass closure. Rooms only listen; tests publish handshake
     /// states directly so the close, reconnect and pass are strictly ordered.
     struct RoomHarness {
-        _device_home: tempfile::TempDir,
-        _relay: Relay,
+        phone: Arc<Phone>,
         state: Arc<MobileGatewayState>,
         host: Arc<SigningKey>,
         endpoints: Vec<Arc<websocket::RelayEndpoint>>,
@@ -727,8 +765,13 @@ mod tests {
         let relay = Relay::start_literal();
         let endpoints = vec![Arc::new(relay.configuration().parse().unwrap())];
         let mut rooms = RoomHarness {
-            _device_home: device_home,
-            _relay: relay,
+            phone: Arc::new(Phone {
+                home: device_home,
+                relay,
+                key: fixture.device.clone(),
+                host: *host.verifying_key(),
+                id,
+            }),
             state: Arc::new(fixture.state),
             host,
             endpoints,
@@ -742,8 +785,135 @@ mod tests {
         rooms.workers.cancel();
     }
 
+    /// The paired device, dialling the harness's rooms through its relay.
+    struct Phone {
+        home: tempfile::TempDir,
+        relay: Relay,
+        key: SigningKey,
+        host: p256::ecdsa::VerifyingKey,
+        id: Uuid,
+    }
+    type Live = transport::Channel<websocket::WebSocketRecords>;
+
+    impl Phone {
+        /// Connect on the device's next counter room. A worker may still be
+        /// joining that room, which leaves the device's durable state unchanged.
+        fn dial(&self) -> Live {
+            let started = Instant::now();
+            let mut consumed = None;
+            loop {
+                let mut attempt = v2::device::begin(
+                    self.home.path(),
+                    &self.host,
+                    self.id,
+                    self.key.verifying_key(),
+                    Transport::Relay,
+                )
+                .unwrap();
+                let next = attempt.state().next;
+                assert_eq!(
+                    *consumed.get_or_insert(next),
+                    next,
+                    "a failed attempt consumed a room"
+                );
+                let (room, credential) = attempt.rendezvous().unwrap();
+                match self
+                    .relay
+                    .connect(websocket::Role::Client, &room, &credential)
+                    .and_then(|records| attempt.connect(records, &self.key))
+                {
+                    Ok(channel) => return channel,
+                    // Hang guard only; the harness runs no pass while waiting.
+                    Err(error) => assert!(
+                        started.elapsed() < Duration::from_secs(60),
+                        "no worker joined room {next}: {error:#}"
+                    ),
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// One possession-signed read on a channel, sent exactly once.
+        fn read(&self, live: &mut Live) -> Result<Vec<u8>> {
+            let request =
+                Fixture::signed_request(&self.key, "GET", "/api/v1/mobile/device", self.id, &[]);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            live.send_message(&request, MAX_MOBILE_REQUEST_BYTES, deadline)?;
+            Ok(live
+                .receive_message(MAX_MOBILE_RESPONSE_BYTES, deadline)?
+                .to_vec())
+        }
+
+        #[track_caller]
+        fn assert_served(&self, live: &mut Live, context: &str) {
+            match self.read(live) {
+                Ok(reply) => assert!(
+                    reply.starts_with(b"HTTP/1.1 200"),
+                    "{context}: {}",
+                    String::from_utf8_lossy(&reply)
+                ),
+                Err(error) => panic!("{context}: the channel was closed: {error:#}"),
+            }
+        }
+    }
+
     impl RoomHarness {
+        /// Run `write` inside every manager read of this pairing's durable
+        /// files, after the content is read and before its stamp is checked.
+        fn race_reads(&mut self, write: impl FnMut() + Send + Sync + 'static) {
+            self.workers
+                .snapshots
+                .entry(self.id)
+                .or_default()
+                .after_load = Some(Box::new(write));
+        }
+
+        /// An ordinary floor commit by the pairing's other profile. It replaces
+        /// the same routing file as a relay commit and changes no authority.
+        fn commit_direct_floor(&self) -> impl FnMut() + Send + Sync + 'static {
+            let (state, host, id) = (Arc::clone(&self.state), Arc::clone(&self.host), self.id);
+            let mut floor = 0;
+            move || {
+                floor += 1;
+                v2::resync_direct(
+                    &state.coven_home,
+                    &state.registry,
+                    &host,
+                    id,
+                    Transport::Direct,
+                    0,
+                    floor,
+                )
+                .unwrap();
+            }
+        }
+
+        /// Replace the routing file with its own bytes: a write that races the
+        /// manager whatever the device's authority has become.
+        fn touch_routing_file(&self) -> impl FnMut() + Send + Sync + 'static {
+            let path = self
+                .state
+                .coven_home
+                .join(format!("mobile/transport-{}.json", self.id));
+            move || {
+                let bytes = std::fs::read(&path).unwrap();
+                crate::mobile_memory::config::atomic_replace_private(&path, &bytes).unwrap();
+            }
+        }
+
+        fn records(&self) -> Vec<super::super::super::super::registry::DeviceAuthorizationRecord> {
+            self.state.registry.authorization_snapshot().unwrap()
+        }
+
         fn pass(&mut self) {
+            self.pass_with(&self.records());
+        }
+
+        /// A pass whose registry records were read at some earlier moment.
+        fn pass_with(
+            &mut self,
+            records: &[super::super::super::super::registry::DeviceAuthorizationRecord],
+        ) {
             let legacy = BTreeMap::new();
             let stop = Stop::default();
             self.workers.tick(Tick {
@@ -752,9 +922,10 @@ mod tests {
                 endpoints: &self.endpoints,
                 budget: &self.budget,
                 ids: &[self.id],
-                records: &self.state.registry.authorization_snapshot().unwrap(),
+                records,
                 now: Instant::now(),
                 legacy: &legacy,
+                start: true,
                 stop: &stop,
             });
         }
@@ -805,6 +976,267 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// The device's commit lands while the manager is reading the pairing, after
+    /// an earlier commit made it read. This gives the symptom of #2138's failure
+    /// on the first read after a reconnect. The winner-selection race below can
+    /// give it too, and no hosted log shows which side closed that channel.
+    #[test]
+    fn a_reconnect_that_commits_during_the_managers_read_keeps_its_channel() {
+        with_rooms(|rooms| {
+            let phone = Arc::clone(&rooms.phone);
+            let mut first = phone.dial();
+            phone.assert_served(&mut first, "first channel");
+            drop(first);
+            let reconnected = Arc::new(Mutex::new(None));
+            let slot = Arc::clone(&reconnected);
+            let mut dialler = Some(phone);
+            rooms.race_reads(move || {
+                if let Some(phone) = dialler.take() {
+                    *slot.lock().unwrap() = Some(phone.dial());
+                }
+            });
+            rooms.pass();
+            let mut live = reconnected
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the manager never read the changed pairing");
+            rooms
+                .phone
+                .assert_served(&mut live, "first read after reconnect");
+            // The next read is stable. It must settle on the reconnect.
+            rooms.pass();
+            rooms.phone.assert_served(&mut live, "after a stable pass");
+            assert!(!cancelled(&rooms.room(1).1));
+        });
+    }
+
+    /// Every manager read is raced by a commit on the pairing's direct profile.
+    /// No number of ordinary commits is a reason to close the relay channel. This
+    /// gives the symptom of #2138's failure on a later exchange of an established
+    /// channel, which the winner-selection race does not fit. Hosted logs do not
+    /// show which side closed that channel, and some carry no close code.
+    #[test]
+    fn repeated_floor_commits_during_manager_reads_never_close_a_live_channel() {
+        with_rooms(|rooms| {
+            let mut live = rooms.phone.dial();
+            let phone = Arc::clone(&rooms.phone);
+            phone.assert_served(&mut live, "new channel");
+            let reads = Arc::new(AtomicU8::new(0));
+            let observed = Arc::clone(&reads);
+            let mut commit = rooms.commit_direct_floor();
+            rooms.race_reads(move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                commit();
+            });
+            for pass in 1..=5 {
+                rooms.pass();
+                phone.assert_served(&mut live, &format!("after raced pass {pass}"));
+                assert_eq!(
+                    reads.load(Ordering::Relaxed),
+                    pass,
+                    "a raced read is neither cached nor repeated within a pass"
+                );
+            }
+            // A raced read schedules nothing. The first stable one does.
+            let spare = rooms.room(2).1;
+            assert!(!cancelled(&spare));
+            rooms.race_reads(|| {});
+            rooms.pass();
+            assert!(
+                cancelled(&spare),
+                "the stable pass did not settle the window"
+            );
+            phone.assert_served(&mut live, "after a stable pass");
+        });
+    }
+
+    /// The same from an empty snapshot cache, with the racing writes moving the
+    /// relay profile's own floor past the live room.
+    #[test]
+    fn relay_resyncs_past_the_live_room_during_first_reads_keep_it_open() {
+        for changes in [1, 2] {
+            with_rooms(|rooms| {
+                let (progress, control) = rooms.room(0);
+                progress.store(CONSUMED, Ordering::Release);
+                rooms.workers.snapshots.clear();
+                let (state, host) = (Arc::clone(&rooms.state), Arc::clone(&rooms.host));
+                let id = rooms.id;
+                let reads = Arc::new(AtomicU8::new(0));
+                let observed = Arc::clone(&reads);
+                rooms.race_reads(move || {
+                    let read = observed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if read <= changes {
+                        v2::resync_direct(
+                            &state.coven_home,
+                            &state.registry,
+                            &host,
+                            id,
+                            Transport::Relay,
+                            0,
+                            read.into(),
+                        )
+                        .unwrap();
+                    }
+                });
+                for pass in 1..=changes {
+                    rooms.pass();
+                    assert!(!cancelled(&control), "raced pass {pass} of {changes}");
+                    assert_eq!(reads.load(Ordering::Relaxed), pass);
+                }
+                rooms.pass();
+                assert!(!cancelled(&control), "the stable pass closed the room");
+                assert_eq!(reads.load(Ordering::Relaxed), changes + 1);
+            });
+        }
+    }
+
+    /// The other half of the policy: races never extend a withdrawn authority.
+    /// Every read here is raced, and the registry records passed in predate the
+    /// withdrawal, so only the pairing's own reads can end the room.
+    #[test]
+    fn withdrawn_authority_closes_the_room_even_if_every_manager_read_is_raced() {
+        type Withdraw = fn(&MobileGatewayState, &SigningKey, &Phone);
+        let withdrawals: [(&str, Withdraw); 4] = [
+            ("revoked", |state, _, phone| {
+                state.registry.revoke(phone.id, UtcTime::now()).unwrap();
+            }),
+            ("suspended", |state, _, phone| {
+                state.registry.suspend(phone.id, UtcTime::now()).unwrap();
+            }),
+            ("handover pending", |state, host, phone| {
+                v2::prepare_direct(&state.coven_home, &state.registry, host, phone.id).unwrap();
+            }),
+            // This read succeeds, with a generation the room does not have.
+            ("superseded", |state, host, phone| {
+                let (home, registry) = (&state.coven_home, &state.registry);
+                let handover = v2::prepare_direct(home, registry, host, phone.id).unwrap();
+                let ack = v2::device::adopt_direct(
+                    phone.home.path(),
+                    handover,
+                    &phone.host,
+                    phone.id,
+                    phone.key.verifying_key(),
+                )
+                .unwrap();
+                v2::acknowledge_direct(home, registry, host, phone.id, &ack).unwrap();
+            }),
+        ];
+        for (name, withdraw) in withdrawals {
+            for during_read in [false, true] {
+                with_rooms(|rooms| {
+                    let context = format!("{name}, during read: {during_read}");
+                    let mut live = rooms.phone.dial();
+                    let control = rooms.room(0).1;
+                    let before = rooms.records();
+                    let mut touch = rooms.touch_routing_file();
+                    if during_read {
+                        // The read itself saw valid authority. Like a change
+                        // made just after a pass, the next pass must see it.
+                        let (state, host, phone) = (
+                            Arc::clone(&rooms.state),
+                            Arc::clone(&rooms.host),
+                            Arc::clone(&rooms.phone),
+                        );
+                        let mut pending = Some(withdraw);
+                        rooms.race_reads(move || {
+                            if let Some(withdraw) = pending.take() {
+                                withdraw(&state, &host, &phone);
+                            }
+                            touch();
+                        });
+                        rooms.pass_with(&before);
+                    } else {
+                        rooms.race_reads(touch);
+                        rooms.pass_with(&before);
+                        assert!(!cancelled(&control), "{context}: closed while valid");
+                        withdraw(&rooms.state, &rooms.host, &rooms.phone);
+                    }
+                    rooms.pass_with(&before);
+                    assert!(cancelled(&control), "{context}: raced reads held the room");
+                    assert!(
+                        rooms.phone.read(&mut live).is_err(),
+                        "{context}: the room answered after its authority ended"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn reconnect_committed_during_winner_selection_survives_the_same_pass() {
+        with_rooms(|rooms| {
+            let (old, old_control) = rooms.room(0);
+            let (next, next_control) = rooms.room(1);
+            let (_, spare_control) = rooms.room(2);
+            old.store(CONSUMED, Ordering::Release);
+            next.store(PROOF_VERIFIED, Ordering::Release);
+            rooms.workers.after_selection = Some(Box::new(move || {
+                old.store(CLOSED, Ordering::Release);
+                next.store(CONSUMED, Ordering::Release);
+            }));
+            rooms.pass();
+            assert!(rooms.workers.after_selection.is_none());
+            assert!(
+                !cancelled(&next_control),
+                "stale winner cancelled the committed reconnect"
+            );
+            assert!(cancelled(&spare_control));
+            rooms.pass();
+            assert!(cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+        });
+    }
+
+    #[test]
+    fn newer_commit_supersedes_a_still_open_winner_on_the_next_pass() {
+        with_rooms(|rooms| {
+            let (old, old_control) = rooms.room(0);
+            let (next, next_control) = rooms.room(1);
+            old.store(CONSUMED, Ordering::Release);
+            next.store(PROOF_VERIFIED, Ordering::Release);
+            rooms.workers.after_selection = Some(Box::new(move || {
+                next.store(CONSUMED, Ordering::Release);
+            }));
+            rooms.pass();
+            assert!(!cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+            rooms.pass();
+            assert!(cancelled(&old_control));
+            assert!(!cancelled(&next_control));
+        });
+    }
+
+    #[test]
+    fn higher_committed_counter_cannot_override_generation_policy() {
+        with_rooms(|rooms| {
+            let (current, current_control) = rooms.room(0);
+            let (other, other_control) = rooms.room(1);
+            let key = Key {
+                id: rooms.id,
+                generation: 0,
+                counter: 1,
+                endpoint: 0,
+            };
+            let workers = &mut rooms.workers.workers;
+            let entry = workers.remove(&key).unwrap();
+            assert!(workers
+                .insert(
+                    Key {
+                        generation: 1,
+                        ..key
+                    },
+                    entry
+                )
+                .is_none());
+            current.store(CONSUMED, Ordering::Release);
+            other.store(CONSUMED, Ordering::Release);
+            rooms.pass();
+            assert!(!cancelled(&current_control));
+            assert!(cancelled(&other_control));
+        });
     }
 
     #[test]
