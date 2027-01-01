@@ -626,4 +626,223 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn binary_replacement_with_same_size_and_mtime_invalidates_cache() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let coven_home = root.path().join("coven-home");
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"same-length-v1")?;
+        let original_mtime = fs::metadata(&engine)?.modified()?;
+        let canonical = engine.canonicalize()?;
+
+        let mut probes = 0usize;
+        let (_, source) =
+            resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |_| {
+                probes += 1;
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: true });
+        assert_eq!(probes, 1);
+
+        // Replace with a distinct inode carrying the exact same size and mtime.
+        let replacement = root.path().join("coven-code-next");
+        fs::write(&replacement, b"same-length-v2")?;
+        fs::File::options()
+            .write(true)
+            .open(&replacement)?
+            .set_modified(original_mtime)?;
+        fs::rename(&replacement, &canonical)?;
+
+        let (_, source) =
+            resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |_| {
+                probes += 1;
+                Ok((sample_v1_capabilities(), Some("0.9.5".to_owned())))
+            })?;
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: true });
+        assert_eq!(probes, 2, "inode/ctime change must invalidate cache");
+        assert_eq!(
+            read_cached_engine_version(&coven_home, &canonical, false).as_deref(),
+            Some("0.9.5")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mid_probe_binary_swap_rejects_cache_persistence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let coven_home = root.path().join("coven-home");
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"before-swap-v1")?;
+        let canonical = engine.canonicalize()?;
+
+        let (caps, source) =
+            resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |path| {
+                let swapped = root.path().join("swapped-engine");
+                fs::write(&swapped, b"after-swap-v2-different")?;
+                fs::rename(&swapped, path)?;
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(caps, sample_v1_capabilities());
+        assert_eq!(
+            source,
+            ProbeSource::LiveProbe { persisted: false },
+            "mid-probe swap must not persist a mismatched cache entry"
+        );
+        assert!(!cache_file_path(&coven_home).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_oversize_wrong_schema_and_invalid_caps_cache_fail_closed_to_probe() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let coven_home = root.path().join("coven-home");
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"engine-bytes")?;
+        let canonical = engine.canonicalize()?;
+        let identity = capture_file_identity(&canonical)?;
+        let cache_dir = coven_home.join(CACHE_DIR_NAME);
+        fs::create_dir_all(&cache_dir)?;
+        let cache_path = cache_file_path(&coven_home);
+
+        let mut wrong_schema =
+            CapabilityCacheRecord::new(identity.clone(), sample_v1_capabilities(), None);
+        wrong_schema.schema = "coven.other".to_owned();
+
+        let mut wrong_version =
+            CapabilityCacheRecord::new(identity.clone(), sample_v1_capabilities(), None);
+        wrong_version.version = 99;
+
+        let mut invalid_caps = sample_v1_capabilities();
+        invalid_caps.flag = "--bogus".to_owned();
+        let invalid_record = CapabilityCacheRecord::new(identity, invalid_caps, None);
+
+        let cases = vec![
+            b"{not valid json".to_vec(),
+            vec![b' '; (MAX_CACHE_BYTES as usize) + 64],
+            serde_json::to_vec(&wrong_schema)?,
+            serde_json::to_vec(&wrong_version)?,
+            serde_json::to_vec(&invalid_record)?,
+        ];
+
+        for (index, payload) in cases.into_iter().enumerate() {
+            fs::write(&cache_path, payload)?;
+            let mut probes = 0usize;
+            let (caps, source) =
+                resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |_| {
+                    probes += 1;
+                    Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+                })?;
+            assert_eq!(caps, sample_v1_capabilities(), "case {index}");
+            assert_eq!(probes, 1, "case {index} must fall back to live probe");
+            assert_eq!(
+                source,
+                ProbeSource::LiveProbe { persisted: true },
+                "case {index} should repair the cache atomically"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_cache_file_and_dir_fail_closed_without_touching_target() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir()?;
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"engine-bytes")?;
+        let canonical = engine.canonicalize()?;
+
+        // Case 1: symlinked cache file pointing to an external decoy file.
+        let home_file_link = root.path().join("home-file-link");
+        fs::create_dir_all(home_file_link.join(CACHE_DIR_NAME))?;
+        let decoy = root.path().join("decoy-target.json");
+        fs::write(&decoy, b"untouched-decoy")?;
+        symlink(&decoy, cache_file_path(&home_file_link))?;
+
+        let mut probes = 0usize;
+        let (caps, source) =
+            resolve_capabilities_with_cache(Some(&home_file_link), &canonical, false, |_| {
+                probes += 1;
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(caps, sample_v1_capabilities());
+        assert_eq!(probes, 1);
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: false });
+        assert_eq!(fs::read(&decoy)?, b"untouched-decoy");
+
+        // Case 2: symlinked cache directory pointing to an external directory.
+        let home_dir_link = root.path().join("home-dir-link");
+        fs::create_dir_all(&home_dir_link)?;
+        let external_dir = root.path().join("external-dir");
+        fs::create_dir_all(&external_dir)?;
+        symlink(&external_dir, home_dir_link.join(CACHE_DIR_NAME))?;
+
+        let (caps, source) =
+            resolve_capabilities_with_cache(Some(&home_dir_link), &canonical, false, |_| {
+                probes += 1;
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(caps, sample_v1_capabilities());
+        assert_eq!(probes, 2);
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: false });
+        assert!(
+            !external_dir.join(CACHE_FILE_NAME).exists(),
+            "symlinked cache dir must never be written through"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_cache_dir_falls_back_cleanly_without_failing_probe() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root bypasses POSIX read-only directory mode checks.
+        if unsafe { libc::geteuid() } == 0 {
+            return Ok(());
+        }
+
+        let root = tempfile::tempdir()?;
+        let coven_home = root.path().join("coven-home");
+        let cache_dir = coven_home.join(CACHE_DIR_NAME);
+        fs::create_dir_all(&cache_dir)?;
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o500))?;
+
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"engine-bytes")?;
+        let canonical = engine.canonicalize()?;
+
+        let result = resolve_capabilities_with_cache(Some(&coven_home), &canonical, false, |_| {
+            Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+        });
+        // Restore writable permissions before assertions so tempdir cleanup always succeeds.
+        fs::set_permissions(&cache_dir, fs::Permissions::from_mode(0o700))?;
+
+        let (caps, source) = result?;
+        assert_eq!(caps, sample_v1_capabilities());
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: false });
+        Ok(())
+    }
+
+    #[test]
+    fn no_cache_flag_bypasses_read_and_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let coven_home = root.path().join("coven-home");
+        let engine = root.path().join("coven-code");
+        fs::write(&engine, b"engine-bytes")?;
+        let canonical = engine.canonicalize()?;
+
+        let (_, source) =
+            resolve_capabilities_with_cache(Some(&coven_home), &canonical, true, |_| {
+                Ok((sample_v1_capabilities(), Some("0.9.4".to_owned())))
+            })?;
+        assert_eq!(source, ProbeSource::LiveProbe { persisted: false });
+        assert!(
+            !coven_home.exists(),
+            "no_cache=true must neither read nor create COVEN_HOME"
+        );
+        Ok(())
+    }
 }
