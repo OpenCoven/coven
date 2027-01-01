@@ -104,6 +104,7 @@ impl std::error::Error for ProposalQuotaExceeded {}
 pub(crate) enum RecordedStageQuotaExceeded {
     Count,
     Bytes,
+    Inventory,
 }
 
 impl std::fmt::Display for RecordedStageQuotaExceeded {
@@ -111,6 +112,7 @@ impl std::fmt::Display for RecordedStageQuotaExceeded {
         let resource = match self {
             Self::Count => "count",
             Self::Bytes => "byte",
+            Self::Inventory => "artifact inventory",
         };
         write!(
             formatter,
@@ -577,8 +579,11 @@ fn validate_recorded_stage_quota(
 ) -> Result<()> {
     let mut count = 0_usize;
     let mut bytes = 0_u64;
+    let mut entries = 0_usize;
+    let mut retiring_present = 0_usize;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
+        entries = entries.saturating_add(1);
         if !entry
             .file_name()
             .to_str()
@@ -591,11 +596,32 @@ fn validate_recorded_stage_quota(
                 .iter()
                 .any(|retiring| retiring == name)
         }) {
+            retiring_present = retiring_present.saturating_add(1);
             continue;
         }
         let metadata = fs::symlink_metadata(entry.path())?;
         count = count.saturating_add(1);
         bytes = bytes.saturating_add(metadata.len());
+    }
+    let quarantine = directory.join("quarantine");
+    match fs::symlink_metadata(&quarantine) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "restoration quarantine is not a real directory"
+            );
+            for entry in fs::read_dir(&quarantine)? {
+                let _ = entry?;
+                entries = entries.saturating_add(1);
+            }
+        }
+    }
+    if entries.saturating_sub(retiring_present).saturating_add(1)
+        > crate::ward_audit_census::MAX_ARTIFACT_ENTRIES
+    {
+        return Err(RecordedStageQuotaExceeded::Inventory.into());
     }
     if count.saturating_add(1) > capacity.count_limit {
         return Err(RecordedStageQuotaExceeded::Count.into());

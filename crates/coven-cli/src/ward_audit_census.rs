@@ -17,7 +17,7 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
 const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ARTIFACT_ENTRIES: usize = 4096;
+pub(crate) const MAX_ARTIFACT_ENTRIES: usize = 4096;
 
 #[derive(Debug)]
 pub(crate) struct ArtifactInventoryLimitExceeded;
