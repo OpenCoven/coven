@@ -110,6 +110,17 @@ pub(in crate::api) fn restore(
     if !rationale_valid(&request.rationale) {
         return refused(400, "restore-rationale-required");
     }
+    #[cfg(feature = "threads-test-clock")]
+    {
+        let arrival = home.join("test-fixtures/threads-deterministic-clock/restore-lock-arrivals");
+        if arrival.exists() {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(arrival)?
+                .write_all(b"r")?;
+        }
+    }
     let _guard = ward_write_audit_lock()
         .lock()
         .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
@@ -138,6 +149,9 @@ pub(in crate::api) fn restore(
             if !home
                 .join("test-fixtures/threads-deterministic-clock/restore-after-stage-sync")
                 .exists()
+                && !home
+                    .join("test-fixtures/threads-deterministic-clock/restore-after-durable-publication")
+                    .exists()
             {
                 pause_threads_final_commit_fixture(home)?;
             }
@@ -145,6 +159,13 @@ pub(in crate::api) fn restore(
             if let Err(error) = item.lock.publish(home, &item.path, &item.bytes) {
                 log::warn!("restore validated but publication not confirmed for {id}: {error}");
                 return refused(503, "restore-publication-unconfirmed");
+            }
+            #[cfg(feature = "threads-test-clock")]
+            if home
+                .join("test-fixtures/threads-deterministic-clock/restore-after-durable-publication")
+                .exists()
+            {
+                pause_threads_final_commit_fixture(home)?;
             }
             json_response(
                 200,
