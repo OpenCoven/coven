@@ -335,3 +335,140 @@ fn real_daemon_restart_continues_conversation_without_repeating_tool_effect() ->
         Ok(())
     })
 }
+
+#[test]
+fn real_daemon_stale_revision_and_binding_mismatches_fail_without_mutation() -> Result<()> {
+    run_journey(|fixture| {
+        activate_experiment(&fixture.coven_home)?;
+
+        let conversation_id = "conv-restart-binding-guard";
+        let inv1 = Uuid::new_v4().to_string();
+        let turn1 = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-1",
+                &inv1,
+                0,
+                "Initial tool turn.",
+                turn_one_tool_scenario(),
+            ),
+        )?;
+        assert_eq!(turn1.status, 200, "{:?}", turn1.body);
+        assert_eq!(turn1.body["conversation"]["revision"], 1);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        fixture.stop_daemon()?;
+        fixture.start_daemon()?;
+
+        // Stale revisions (behind and ahead) must fail closed before any model turn.
+        for stale_rev in [0_u64, 2_u64] {
+            let inv = Uuid::new_v4().to_string();
+            let response = post_turn(
+                fixture,
+                &turn_payload(
+                    conversation_id,
+                    FAMILIAR_ID,
+                    PROJECT_ID,
+                    RUNTIME_ID,
+                    "run-stale",
+                    &inv,
+                    stale_rev,
+                    "Should be rejected for stale revision.",
+                    json!({
+                        "kind": "direct_respond",
+                        "final_response": "must not run"
+                    }),
+                ),
+            )?;
+            assert_eq!(response.status, 409, "{:?}", response.body);
+            assert_eq!(response.body["error"]["code"], "stale_revision");
+            assert_eq!(
+                response.body["error"]["details"]["expectedRevision"],
+                stale_rev
+            );
+            assert_eq!(response.body["error"]["details"]["actualRevision"], 1);
+            assert_eq!(response.body["error"]["details"]["disposition"], "rejected");
+            assert_eq!(
+                response.body["error"]["details"]["capturedModelRequests"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+
+        // Familiar, project, and runtime mismatches must fail closed without mutation.
+        for (field, familiar, project, runtime) in [
+            ("familiar_id", "familiar-beta", PROJECT_ID, RUNTIME_ID),
+            ("project_id", FAMILIAR_ID, "project-beta", RUNTIME_ID),
+            ("runtime_id", FAMILIAR_ID, PROJECT_ID, "runtime-other"),
+        ] {
+            let inv = Uuid::new_v4().to_string();
+            let response = post_turn(
+                fixture,
+                &turn_payload(
+                    conversation_id,
+                    familiar,
+                    project,
+                    runtime,
+                    "run-mismatch",
+                    &inv,
+                    1,
+                    "Should be rejected for binding mismatch.",
+                    json!({
+                        "kind": "direct_respond",
+                        "final_response": "must not run"
+                    }),
+                ),
+            )?;
+            assert_eq!(response.status, 409, "{field}: {:?}", response.body);
+            assert_eq!(response.body["error"]["code"], "binding_mismatch");
+            assert_eq!(response.body["error"]["details"]["field"], field);
+            assert_eq!(response.body["error"]["details"]["disposition"], "rejected");
+            assert_eq!(
+                response.body["error"]["details"]["capturedModelRequests"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+        }
+
+        // Verify history, metadata, revision, and tool effect count are completely untouched.
+        let inspected = inspect_conversation(fixture, conversation_id)?;
+        assert_eq!(inspected.status, 200, "{:?}", inspected.body);
+        assert_eq!(inspected.body["conversation"]["revision"], 1);
+        assert_eq!(inspected.body["conversation"]["lastRunId"], "run-1");
+        assert_eq!(inspected.body["conversation"]["lastInvocationId"], inv1);
+        assert_eq!(inspected.body["items"].as_array().unwrap().len(), 4);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        // A valid continuation with the true bindings and revision still succeeds cleanly.
+        let inv_ok = Uuid::new_v4().to_string();
+        let valid = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-2",
+                &inv_ok,
+                1,
+                "Continue with valid bindings.",
+                json!({
+                    "kind": "direct_respond",
+                    "final_response": "Valid continuation succeeded."
+                }),
+            ),
+        )?;
+        assert_eq!(valid.status, 200, "{:?}", valid.body);
+        assert_eq!(valid.body["conversation"]["revision"], 2);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+        Ok(())
+    })
+}
