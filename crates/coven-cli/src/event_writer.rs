@@ -1874,6 +1874,87 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_stop_reconciles_exit_settlement_without_blocking_other_sessions() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;
+        for id in ["s-1", "s-2"] {
+            store::insert_session(&conn, &session(id))?;
+        }
+        let call_id =
+            crate::coven_calls::emit_running(home.path(), "nova", "sage", "Research", Some("s-1"))?;
+        let killed_at = "2026-12-29T10:00:00.000Z";
+        store::update_session_status(&conn, "s-1", "killed", None, killed_at)?;
+
+        let (committed_tx, committed_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = EventWriter::start_with_workers(
+            home.path().to_path_buf(),
+            RESERVED_CRITICAL_BYTES + 1024,
+            |_| Ok(()),
+            move |home, conn, id| {
+                if id == "s-1" {
+                    let _ = crate::coven_calls::settle_session_with_refresh_hook(
+                        home,
+                        conn,
+                        id,
+                        None,
+                        || {
+                            committed_tx.send(()).unwrap();
+                            let _ = release_rx.recv();
+                        },
+                    );
+                } else {
+                    crate::coven_calls::settle_session_or_warn(home, conn, id, None);
+                }
+            },
+        )?;
+
+        let exit_writer = writer.clone();
+        let exit_thread = thread::spawn(move || {
+            exit_writer.record_exit(
+                "s-1",
+                PtyRunResult {
+                    status: "failed",
+                    exit_code: Some(137),
+                },
+            )
+        });
+
+        committed_rx.recv_timeout(Duration::from_secs(15))?;
+
+        // Independent session events commit freely while s-1's exit settlement is paused.
+        assert!(writer.record_output("s-2", "still running".to_string())?);
+        writer.record("s-2", "input", json!({"data": "ping"}))?;
+
+        // Stop arrives as the second settler and must reconcile the compatibility copy.
+        crate::coven_calls::settle_session_or_warn(home.path(), &conn, "s-1", None);
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+            home.path().join(crate::coven_calls::CALLS_FILE),
+        )?)?;
+        let call = raw["calls"]
+            .as_array()
+            .expect("calls array")
+            .iter()
+            .find(|entry| entry["id"] == call_id)
+            .expect("s-1 call in compatibility copy");
+        assert_eq!(call["status"], "cancelled", "{call}");
+        assert_eq!(call["endedAt"], killed_at, "{call}");
+
+        release_tx.send(())?;
+        exit_thread.join().expect("exit thread panicked")?;
+        drop(writer);
+
+        assert_eq!(store::list_events(&conn, "s-2")?.len(), 2);
+        let (rev, copied_rev): (i64, i64) = conn.query_row(
+            "SELECT revision, copied_revision FROM coven_calls_copy WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(rev, copied_rev);
+        Ok(())
+    }
+
+    #[test]
     fn last_writer_drop_drains_accepted_events() -> Result<()> {
         let home = tempfile::tempdir()?;
         let conn = store::open_store(&home.path().join(STORE_FILE_NAME))?;

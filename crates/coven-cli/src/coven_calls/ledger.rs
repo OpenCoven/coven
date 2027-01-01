@@ -124,15 +124,81 @@ pub(super) fn record(coven_home: &Path, conn: &Connection, call: &CovenCallRecor
     Ok(())
 }
 
-/// Whether `session_id` has a call that is still `running`. The daemon asks
-/// this for every session that exits, so it is one indexed lookup and never
-/// looks at the file.
-pub(super) fn has_open_call(conn: &Connection, session_id: &str) -> Result<bool> {
-    conn.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM coven_calls WHERE session_id = ?1 AND status = 'running')",
-    )?
-    .query_row([session_id], |row| row.get(0))
-    .context("failed to look up a session's Coven Call")
+/// Whether `coven_calls` holds any rows for a session, and whether any are still open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionCallPresence {
+    /// No call row references this session.
+    None,
+    /// At least one call row for this session is still `running`.
+    Open,
+    /// One or more call rows reference this session and all are already terminal.
+    ClosedOnly,
+}
+
+/// Inspect the call rows for `session_id` using the covering index
+/// `idx_coven_calls_session(session_id, status)`. Never opens the JSON copy.
+pub(super) fn session_call_presence(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionCallPresence> {
+    let mut statement =
+        conn.prepare_cached("SELECT status FROM coven_calls WHERE session_id = ?1")?;
+    let mut rows = statement.query([session_id])?;
+    let mut saw_any = false;
+    while let Some(row) = rows.next()? {
+        saw_any = true;
+        let status: String = row.get(0)?;
+        if status == CovenCallStatus::Running.as_str() {
+            return Ok(SessionCallPresence::Open);
+        }
+    }
+    Ok(if saw_any {
+        SessionCallPresence::ClosedOnly
+    } else {
+        SessionCallPresence::None
+    })
+}
+
+/// Whether `settle_session` must reconcile the compatibility copy after
+/// inspecting or closing a session's call in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettlementCopyAction {
+    /// No call for this session changed or awaits copy publication.
+    Skip,
+    /// Acquire the copy lock and publish if the copy still lags the store.
+    Refresh,
+}
+
+/// Decide whether a settlement call must reconcile the compatibility copy.
+///
+/// A writer that closed the call always publishes. A second writer that sees an
+/// already-closed call (or lost the close race on a terminal session) reconciles
+/// only when the store's revision is ahead of `copied_revision`, closing the
+/// window between a concurrent winner's SQLite commit and its file rename.
+pub(super) fn settlement_copy_action(
+    presence: SessionCallPresence,
+    closed_by_caller: bool,
+    session_is_terminal: bool,
+    copy_revision_behind: bool,
+) -> SettlementCopyAction {
+    if closed_by_caller {
+        return SettlementCopyAction::Refresh;
+    }
+    match presence {
+        SessionCallPresence::None => SettlementCopyAction::Skip,
+        SessionCallPresence::ClosedOnly if copy_revision_behind => SettlementCopyAction::Refresh,
+        SessionCallPresence::Open if session_is_terminal && copy_revision_behind => {
+            SettlementCopyAction::Refresh
+        }
+        SessionCallPresence::Open | SessionCallPresence::ClosedOnly => SettlementCopyAction::Skip,
+    }
+}
+
+/// Whether the store has committed a change that has not yet been recorded as
+/// copied to the compatibility file. Pure SQLite read; never opens the file.
+pub(super) fn copy_revision_is_behind(conn: &Connection) -> Result<bool> {
+    let state = copy_state(conn)?;
+    Ok(state.revision != state.copied_revision)
 }
 
 /// Close the `running` call of `session_id`. Returns whether one changed.
@@ -318,6 +384,15 @@ pub(super) fn refresh_copy(coven_home: &Path, conn: &Connection) -> Result<()> {
     refresh_with(coven_home, conn, save_file)
 }
 
+#[cfg(test)]
+pub(super) fn refresh_copy_with(
+    coven_home: &Path,
+    conn: &Connection,
+    publish: impl FnMut(&Path, &CovenCallsFile) -> Result<String>,
+) -> Result<()> {
+    refresh_with(coven_home, conn, publish)
+}
+
 fn refresh_with(
     coven_home: &Path,
     conn: &Connection,
@@ -408,7 +483,7 @@ fn import(coven_home: &Path, conn: &Connection, incomplete: &mut bool) -> Result
     for call in &file.calls {
         if is_running(call) {
             if let Some(session) = call.session_id.as_deref() {
-                super::settle_in_store(coven_home, conn, session, None)?;
+                let _ = super::settle_in_store(coven_home, conn, session, None)?;
             }
         }
     }
