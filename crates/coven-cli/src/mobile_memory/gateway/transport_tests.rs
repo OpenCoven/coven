@@ -4180,4 +4180,47 @@ fn native_initial_enrollment_restart_deadline_before_and_after_journal_removal_r
     }
 }
 
+/// Holding every mobile store process mutex on one profile must never consume
+/// startup admission budget or block native gateway startup on another profile.
+#[test]
+fn relay_startup_on_independent_profile_ignores_other_profile_process_locks() {
+    let _gateway = super::tests::TEST_GATEWAY_LOCK.lock();
+    let profile_a = Fixture::with_authorization();
+    let profile_b = Fixture::with_authorization();
+    let relay = super::super::transport::test_support::Relay::start();
+    storage::RelayConfig {
+        listener_limit: storage::MAX_LISTENERS,
+        version: 1,
+        enabled: true,
+        endpoints: vec![relay.configuration()],
+    }
+    .save(&profile_b.state.coven_home)
+    .unwrap();
+
+    let mobile_a = profile_a.state.coven_home.join("mobile");
+    let _held_devices =
+        super::super::store_lock::process_mutex_for(&mobile_a.join(".devices.lock"))
+            .lock_blocking()
+            .unwrap();
+    let _held_keys =
+        super::super::store_lock::process_mutex_for(&mobile_a.join(".authorization-keys.lock"))
+            .lock_blocking()
+            .unwrap();
+    let _held_challenges =
+        super::super::store_lock::process_mutex_for(&mobile_a.join(".assurance-challenges.lock"))
+            .lock_blocking()
+            .unwrap();
+
+    let started = Instant::now();
+    let runtime = start_mobile_gateway_native_for_daemon(&profile_b.state.coven_home)
+        .expect("profile B startup must not contend with profile A process locks")
+        .expect("profile B relay runtime did not start");
+    assert!(
+        started.elapsed() < Duration::from_millis(750),
+        "profile B startup waited unexpectedly on profile A locks: {:?}",
+        started.elapsed()
+    );
+    drop(runtime);
+}
+
 mod native_v2_create_process_tests;
