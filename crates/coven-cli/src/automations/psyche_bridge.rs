@@ -25,9 +25,11 @@ use super::scoped_read::{
     scope::RootKind,
     R0_READ_POLICY,
 };
+use super::threads_decisions::artifact;
 use super::trusted_authority::TrustedAuthority;
 use super::{occurrences, receipts, runs};
 use crate::timestamp::Rfc3339;
+
 mod checker;
 mod events;
 mod finite;
@@ -50,6 +52,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "coven.automations.psyche.finite.inspect.v1",
     "coven.automations.psyche.finite.status.v1",
     "coven.automations.psyche.finite.revoke.v1",
+    artifact::LOOKUP,
     "coven.automations.psyche.protected.prepare.v1",
     "coven.automations.psyche.protected.approve.v1",
     "coven.automations.psyche.protected.expire.v1",
@@ -212,6 +215,14 @@ pub(crate) fn execute(
             rejection(
                 ErrorCode::AuthorityRequired,
                 "Finite agreement or owner approval unavailable.",
+            )
+        });
+    }
+    if payload["action"] == artifact::LOOKUP {
+        return artifact::lookup(conn, authority, payload).map_err(|_| {
+            rejection(
+                ErrorCode::AuthorityRequired,
+                "Rehearsal application receipt unavailable.",
             )
         });
     }
