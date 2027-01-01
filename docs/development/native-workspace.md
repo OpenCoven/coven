@@ -180,7 +180,7 @@ python3 scripts/native-home/home_smoke.py target/debug/coven --voice --harnesses
 python3 scripts/native-home/home_smoke.py target/debug/coven --voice --harnesses --kitty
 python3 scripts/native-home/home_daemon_smoke.py target/debug/coven
 python3 scripts/native-home/home_daemon_smoke.py target/debug/coven --kitty
-cargo test --locked -p coven-cli --bin coven measure_native_conversation_frames -- --ignored --nocapture
+cargo test --locked -p coven-cli --lib measure_native_conversation_frames -- --ignored --nocapture
 ```
 
 An optional `--screenshots DIRECTORY` on the PTY commands saves locally rendered HTML and plain text frames for comparison. A real graphics terminal is still needed to judge font metrics and protocol support. Compare the same toolchain, build profile and terminal dimensions when measuring frame times.

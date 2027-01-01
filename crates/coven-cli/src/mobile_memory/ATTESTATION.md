@@ -129,5 +129,5 @@ and Apple attestation objects with rcgen; no real vendor root or device data
 is checked in:
 
 ```sh
-cargo test -p coven-cli --bin coven mobile_memory::attestation --locked
+cargo test --locked -p coven-cli --lib mobile_memory::attestation
 ```

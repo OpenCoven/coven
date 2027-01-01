@@ -167,5 +167,5 @@ familiar key rotation must be its own explicit, separately audited operation.
 `tests/fixtures/access-recovery/mod.rs`:
 
 ```sh
-cargo test -p coven-cli --bin coven mobile_memory::recovery --locked
+cargo test --locked -p coven-cli --lib mobile_memory::recovery
 ```

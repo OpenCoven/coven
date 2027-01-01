@@ -1579,6 +1579,15 @@ fn daemon_launched_coven_call_closes_on_exit_and_on_kill() -> anyhow::Result<()>
     let call = stored_call(&held)?;
     assert_eq!(call["status"], "cancelled", "{call}");
     assert!(call["endedAt"].is_string(), "{call}");
+    let (status, killed_session) =
+        unix_http_request(&coven_home, "GET", &format!("/sessions/{held}"), None)?;
+    assert_eq!(status, 200, "{killed_session}");
+    let killed_session: serde_json::Value = serde_json::from_str(&killed_session)?;
+    assert_eq!(killed_session["status"], "killed", "{killed_session}");
+    assert_eq!(
+        call["endedAt"], killed_session["updated_at"],
+        "the cancelled call ends when its killed session did: {call} {killed_session}"
+    );
 
     // A reader sees the same two outcomes, and the filter finds each call.
     for (session_id, expected) in [(&finished, "completed"), (&held, "cancelled")] {

@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import {
+  INSTALLED_CLAUDE_QUALIFICATION_CONTRACT,
+  QUALIFICATION_SELECTOR_CONTRACTS,
+  extractFencedShellBlocks,
+  extractLogicalShellLines,
+  findStaleCovenBinTestCommands,
+  isStaleCovenBinTestCommand,
+  validateInstalledClaudeSnippet,
+  validateQualificationDoc
+} from './cli-qualification-selectors.mjs';
 
 const coreGuideDocs = [
   {
@@ -171,4 +184,254 @@ test('setup reference documents verification consent, terminal ownership, and re
   assert.match(setupReference, /fake harness/i);
   assert.match(setupReference, /CI\s+receives no real provider credentials/i);
   assert.match(setupReference, /operator-run ceremony/i);
+});
+
+test('qualification selector parser extracts fenced shell commands and detects stale --bin coven tests', () => {
+  const sample = [
+    '# Fixture',
+    '',
+    '```sh',
+    '# comment line',
+    'cargo build --locked -p coven-cli --bin coven',
+    'cargo test --locked -p coven-cli --lib mobile_memory::recovery',
+    'cargo test --locked -p coven-cli \\',
+    '  --bin coven mobile_memory::attestation',
+    '```',
+    '',
+    'Inline `cargo test -p coven-cli --bin=coven foo` and `cargo build -p coven-cli --bin coven`.'
+  ].join('\n');
+
+  const blocks = extractFencedShellBlocks(sample);
+  assert.equal(blocks.length, 1);
+  assert.deepEqual(extractLogicalShellLines(blocks[0]), [
+    'cargo build --locked -p coven-cli --bin coven',
+    'cargo test --locked -p coven-cli --lib mobile_memory::recovery',
+    'cargo test --locked -p coven-cli --bin coven mobile_memory::attestation'
+  ]);
+
+  assert.equal(isStaleCovenBinTestCommand('cargo build --locked -p coven-cli --bin coven'), false);
+  assert.equal(isStaleCovenBinTestCommand('cargo test --locked -p coven-cli --lib foo'), false);
+  assert.equal(isStaleCovenBinTestCommand('cargo test --locked -p coven-cli --bin coven foo'), true);
+  assert.deepEqual(findStaleCovenBinTestCommands(sample), [
+    'cargo test --locked -p coven-cli --bin coven mobile_memory::attestation',
+    'cargo test -p coven-cli --bin=coven foo'
+  ]);
+
+  const goodDoc = [
+    '```sh',
+    'cargo build --locked -p coven-cli --bin coven',
+    'cargo test --locked -p coven-cli --lib measure_native_conversation_frames -- --ignored --nocapture',
+    '```'
+  ].join('\n');
+  assert.deepEqual(
+    validateQualificationDoc('fixture.md', goodDoc, {
+      requiredCommands: [
+        'cargo test --locked -p coven-cli --lib measure_native_conversation_frames -- --ignored --nocapture'
+      ],
+      preservedBuildCommands: ['cargo build --locked -p coven-cli --bin coven']
+    }),
+    []
+  );
+
+  const goodClaudeDoc = [
+    '## Qualifying an installed Claude Code version on macOS',
+    '',
+    '```bash',
+    '(',
+    '  set -euo pipefail',
+    '  scratch=$(mktemp -d)',
+    '  cargo test --locked -p coven-cli --lib installed_claude_scoped -- --ignored --nocapture | tee "$scratch/result"',
+    "  if ! grep -Fq 'test result: ok. 2 passed; 0 failed;' \"$scratch/result\"; then",
+    '    exit 1',
+    '  fi',
+    ')',
+    '```'
+  ].join('\n');
+  const validated = validateInstalledClaudeSnippet(goodClaudeDoc);
+  assert.deepEqual(validated.errors, []);
+  assert.ok(validated.snippet);
+});
+
+test('dev-verification installed Claude qualification uses the library selector and guards count', () => {
+  const docPath = INSTALLED_CLAUDE_QUALIFICATION_CONTRACT.path;
+  const doc = readRepoFile(docPath);
+  const contract = QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === docPath);
+  assert.ok(contract, `missing qualification contract for ${docPath}`);
+  assert.deepEqual(validateQualificationDoc(docPath, doc, contract), []);
+
+  const { snippet, errors } = validateInstalledClaudeSnippet(doc);
+  assert.deepEqual(errors, []);
+  assert.ok(snippet);
+});
+
+test(
+  'documented installed Claude snippet accepts two passes and rejects zero, one, three, or cargo failure',
+  {
+    skip:
+      process.platform === 'win32'
+        ? 'installed Claude qualification snippet is a macOS/POSIX bash subshell'
+        : false
+  },
+  (t) => {
+    const doc = readRepoFile(INSTALLED_CLAUDE_QUALIFICATION_CONTRACT.path);
+    const { snippet, errors } = validateInstalledClaudeSnippet(doc);
+    assert.deepEqual(errors, []);
+    assert.ok(snippet);
+
+    const scratch = mkdtempSync(path.join(os.tmpdir(), 'coven-qual-snippet-'));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+
+    const runWithFakeCargo = (summaryLine, exitCode = 0) => {
+      const binDir = mkdtempSync(path.join(scratch, 'bin-'));
+      const argsFile = path.join(binDir, 'args.txt');
+      const envFile = path.join(binDir, 'env.txt');
+      const fakeCargo = path.join(binDir, 'cargo');
+      writeFileSync(
+        fakeCargo,
+        [
+          '#!/usr/bin/env bash',
+          `printf '%s\\n' "$@" > ${JSON.stringify(argsFile)}`,
+          `printf 'COVEN_HOME=%s\\nMANIFEST=%s\\nDIRS=%s\\nBYPASS=%s\\n' "$COVEN_HOME" "\${COVEN_HARNESS_ADAPTER_MANIFEST-}" "\${COVEN_HARNESS_ADAPTER_DIRS-}" "\${COVEN_CLAUDE_BYPASS_PERMISSIONS-}" > ${JSON.stringify(envFile)}`,
+          `printf '%s\\n' ${JSON.stringify(summaryLine)}`,
+          `exit ${exitCode}`
+        ].join('\n')
+      );
+      chmodSync(fakeCargo, 0o755);
+
+      const result = spawnSync('bash', ['-c', snippet], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH ?? ''}`,
+          COVEN_HARNESS_ADAPTER_MANIFEST: 'stale-manifest',
+          COVEN_HARNESS_ADAPTER_DIRS: 'stale-dirs',
+          COVEN_CLAUDE_BYPASS_PERMISSIONS: '1'
+        },
+        timeout: 15_000
+      });
+      assert.ifError(result.error);
+      return {
+        result,
+        args: readFileSync(argsFile, 'utf8').trim().split('\n'),
+        envDump: readFileSync(envFile, 'utf8')
+      };
+    };
+
+    const ok = runWithFakeCargo('test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;');
+    assert.equal(ok.result.status, 0, ok.result.stderr);
+    assert.deepEqual(ok.args, [
+      'test',
+      '--locked',
+      '-p',
+      'coven-cli',
+      '--lib',
+      'installed_claude_scoped',
+      '--',
+      '--ignored',
+      '--nocapture'
+    ]);
+    assert.match(ok.envDump, /^COVEN_HOME=.+$/m);
+    assert.match(ok.envDump, /^MANIFEST=$/m);
+    assert.match(ok.envDump, /^DIRS=$/m);
+    assert.match(ok.envDump, /^BYPASS=$/m);
+
+    for (const badSummary of [
+      'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      'test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;'
+    ]) {
+      const rejected = runWithFakeCargo(badSummary, 0);
+      assert.equal(rejected.result.status, 1, `expected rejection for: ${badSummary}`);
+      assert.match(rejected.result.stderr, /Expected two passing installed Claude tests/);
+    }
+
+    const cargoFailure = runWithFakeCargo(
+      'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;',
+      101
+    );
+    assert.equal(cargoFailure.result.status, 101, 'pipefail must preserve cargo exit status 101');
+  }
+);
+
+test('CLI qualification commands select library tests and keep opt-in checks explicit', () => {
+  assert.equal(QUALIFICATION_SELECTOR_CONTRACTS.length, 6);
+  const totalSelectors = QUALIFICATION_SELECTOR_CONTRACTS.reduce(
+    (sum, entry) => sum + entry.requiredCommands.length,
+    0
+  );
+  assert.equal(totalSelectors, 7);
+
+  for (const contract of QUALIFICATION_SELECTOR_CONTRACTS) {
+    const errors = validateQualificationDoc(contract.path, readRepoFile(contract.path), contract);
+    assert.deepEqual(errors, [], `${contract.path} failed selector validation`);
+  }
+});
+
+test('qualification drift guard rejects stale binary-target flag variants and allows safe invocations', () => {
+  for (const staleCommand of [
+    'cargo test -p coven-cli --bin coven mobile_memory::recovery --locked',
+    'cargo test --locked --package coven-cli --bin coven -- mobile_memory::transport::',
+    'cargo test --bin=coven --package=coven-cli measure_native_conversation_frames',
+    'cargo test -pcoven-cli --bin coven -- --ignored',
+    'COVEN_HOME=/tmp/x cargo test --locked -p coven-cli --bin coven installed_claude_scoped | tee out'
+  ]) {
+    assert.equal(
+      isStaleCovenBinTestCommand(staleCommand),
+      true,
+      `must reject stale binary selector: ${staleCommand}`
+    );
+  }
+
+  for (const allowedCommand of [
+    'cargo build --locked -p coven-cli --bin coven',
+    'cargo build --release --locked -p coven-cli --bin coven',
+    'cargo test --locked -p coven-cli --lib mobile_memory::recovery',
+    'cargo test --locked -p coven-cli --test smoke -- --bin coven',
+    'cargo test --locked -p other-crate --bin coven foo'
+  ]) {
+    assert.equal(
+      isStaleCovenBinTestCommand(allowedCommand),
+      false,
+      `must not flag allowed command: ${allowedCommand}`
+    );
+  }
+
+  const staleDocErrors = validateQualificationDoc(
+    'docs/development/native-workspace.md',
+    [
+      '```sh',
+      'cargo test --locked -p coven-cli --bin coven measure_native_conversation_frames -- --ignored --nocapture',
+      '```'
+    ].join('\n'),
+    QUALIFICATION_SELECTOR_CONTRACTS.find((entry) => entry.path === 'docs/development/native-workspace.md')
+  );
+  assert.ok(staleDocErrors.some((msg) => msg.includes('must run cargo test --locked -p coven-cli --lib')));
+  assert.ok(staleDocErrors.some((msg) => msg.includes('still selects binary test target')));
+  assert.ok(staleDocErrors.some((msg) => msg.includes('must preserve build command cargo build --locked -p coven-cli --bin coven')));
+
+  const weakClaudeDoc = [
+    '## Qualifying an installed Claude Code version on macOS',
+    '',
+    '```bash',
+    '(',
+    '  set -eu',
+    '  cargo test --locked -p coven-cli --lib installed_claude_scoped_write -- --ignored --nocapture',
+    ')',
+    '```'
+  ].join('\n');
+  const weakClaude = validateInstalledClaudeSnippet(weakClaudeDoc);
+  assert.ok(weakClaude.errors.some((msg) => msg.includes('set -euo pipefail')));
+  assert.ok(weakClaude.errors.some((msg) => msg.includes('installed_claude_scoped')));
+  assert.ok(weakClaude.errors.some((msg) => msg.includes('2 passed; 0 failed;')));
+});
+
+test('coven-cli binary entrypoint stays a thin wrapper and historical run records remain preserved', () => {
+  const mainRs = readRepoFile('crates/coven-cli/src/main.rs');
+  assert.match(mainRs, /coven_cli::run\(\)/);
+  assert.doesNotMatch(mainRs, /#\[(?:cfg\(test\)|test)\]/);
+
+  const rebindSpec = readRepoFile('specs/psyche/IDENTITY_REBIND_MAPPING.md');
+  assert.match(rebindSpec, /## 5\. Canary run record/);
+  assert.match(rebindSpec, /cargo test -p coven-cli --locked --bin coven -- --exact/);
 });

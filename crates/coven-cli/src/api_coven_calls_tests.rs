@@ -336,3 +336,147 @@ fn an_adopted_launch_whose_session_already_ended_records_its_call_closed() -> Re
     assert_eq!(call.ended_at.as_deref(), Some("2026-12-06T10:05:00.000Z"));
     Ok(())
 }
+
+/// Simulates the #2341 race through the real `POST /sessions/<id>/kill` handler:
+/// after the kill event commits, the exit settlement worker wins the SQLite
+/// close and stalls right before publishing `cave-coven-calls.json`.
+struct ExitSettlesBeforeKillPublishes {
+    home: std::path::PathBuf,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<bool>>>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl SessionRuntime for ExitSettlesBeforeKillPublishes {
+    fn launch_session(&self, _launch: &SessionLaunch) -> Result<()> {
+        Ok(())
+    }
+
+    fn send_input(&self, _session_id: &str, _payload: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    fn kill_session(&self, _session_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn with_session_event_boundary(
+        &self,
+        session_id: &str,
+        kind: &str,
+        payload: &Value,
+        request_adoption_id: Option<&str>,
+        action: &mut dyn FnMut() -> SessionEventBoundaryResult,
+    ) -> Option<SessionEventBoundaryResult> {
+        let result = (|| -> SessionEventBoundaryResult {
+            action()?;
+            let conn = store::open_store(&store_path(&self.home))
+                .map_err(SessionEventBoundaryError::Persistence)?;
+            insert_event_with_adoption(
+                &conn,
+                &self.home,
+                session_id,
+                kind,
+                payload.clone(),
+                request_adoption_id,
+            )
+            .map_err(SessionEventBoundaryError::Persistence)?;
+            if kind == "kill" {
+                let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let worker_home = self.home.clone();
+                let worker_session = session_id.to_string();
+                let handle = std::thread::spawn(move || {
+                    let worker_conn = store::open_store(&store_path(&worker_home)).unwrap();
+                    crate::coven_calls::settle_session_with_refresh_hook(
+                        &worker_home,
+                        &worker_conn,
+                        &worker_session,
+                        None,
+                        || {
+                            committed_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        },
+                    )
+                    .unwrap()
+                });
+                committed_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("exit settler committed cancellation in SQLite");
+                *self.release.lock().unwrap() = Some(release_tx);
+                *self.worker.lock().unwrap() = Some(handle);
+            }
+            Ok(())
+        })();
+        Some(result)
+    }
+}
+
+#[test]
+fn killing_a_session_reconciles_compatibility_copy_when_exit_settled_first() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    insert_test_session(temp.path(), "session-race")?;
+    let call_id = call_to(temp.path(), "session-race")?;
+    let runtime = ExitSettlesBeforeKillPublishes {
+        home: temp.path().to_path_buf(),
+        worker: std::sync::Mutex::new(None),
+        release: std::sync::Mutex::new(None),
+    };
+
+    let response = handle_request_with_runtime(
+        "POST",
+        "/sessions/session-race/kill",
+        temp.path(),
+        None,
+        None,
+        &runtime,
+    )?;
+    assert_eq!(response.status, 202, "{}", response.body);
+
+    // Immediately upon HTTP 202 — before the paused exit worker resumes — the
+    // compatibility JSON file, SQLite row, revision counters and API all agree.
+    let raw_file: Value = serde_json::from_str(&std::fs::read_to_string(
+        temp.path().join(crate::coven_calls::CALLS_FILE),
+    )?)?;
+    let file_call = raw_file["calls"]
+        .as_array()
+        .context("calls array")?
+        .iter()
+        .find(|entry| entry["id"] == call_id)
+        .context("call present in compatibility file")?;
+    let conn = store::open_store(&store_path(temp.path()))?;
+    let session = store::get_session(&conn, "session-race")?.context("session")?;
+    assert_eq!(session.status, "killed");
+    assert_eq!(file_call["status"], "cancelled", "{file_call}");
+    assert_eq!(file_call["endedAt"], session.updated_at, "{file_call}");
+
+    let (rev, copied_rev): (i64, i64) = conn.query_row(
+        "SELECT revision, copied_revision FROM coven_calls_copy WHERE singleton = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(rev, copied_rev, "compatibility copy revision must not lag");
+
+    let api_list = get_json(temp.path(), "/api/v1/coven-calls?sessionId=session-race")?;
+    assert_eq!(api_list["calls"][0]["status"], "cancelled", "{api_list}");
+    assert!(
+        api_list["calls"][0].get("statusSource").is_none(),
+        "{api_list}"
+    );
+
+    // Unblock the exit worker and verify restart reconciliation sees nothing left.
+    let _ = runtime.release.lock().unwrap().take().unwrap().send(());
+    let winner_changed = runtime
+        .worker
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .join()
+        .expect("exit worker joined");
+    assert!(winner_changed, "exit worker won the SQLite close");
+    assert!(
+        crate::coven_calls::reconcile_copy_at_start(temp.path()).is_none(),
+        "copy is already current across restart"
+    );
+    Ok(())
+}

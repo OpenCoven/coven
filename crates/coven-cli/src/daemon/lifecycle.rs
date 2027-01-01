@@ -1707,6 +1707,10 @@ pub(super) struct SystemDaemonStartController {
     pub(super) child: Mutex<Option<std::process::Child>>,
 }
 
+#[cfg(unix)]
+pub(super) const STARTUP_HEALTH_TIMEOUT_GUIDANCE: &str =
+    "timed out waiting for Coven daemon startup health; check `coven daemon status` before attempting another start";
+
 impl SystemDaemonStartController {
     #[cfg(any(windows, test))]
     pub(super) fn child_observation(&self) -> String {
@@ -1740,12 +1744,16 @@ impl SystemDaemonStartController {
                 return Ok(None);
             }
             loop {
-                let remaining = deadline.remaining("waiting for Coven daemon startup health")?;
+                let remaining = deadline
+                    .remaining("waiting for Coven daemon startup health")
+                    .context(STARTUP_HEALTH_TIMEOUT_GUIDANCE)?;
                 if let Some(live) = unix_authenticated_daemon_status(coven_home, status, remaining)?
                 {
                     return Ok(Some(live));
                 }
-                let remaining = deadline.remaining("waiting for Coven daemon startup health")?;
+                let remaining = deadline
+                    .remaining("waiting for Coven daemon startup health")
+                    .context(STARTUP_HEALTH_TIMEOUT_GUIDANCE)?;
                 std::thread::sleep(remaining.min(Duration::from_millis(50)));
             }
         }
@@ -1888,7 +1896,7 @@ where
             .remaining_at(probe_started, "waiting for Coven daemon startup health")
             .with_context(|| {
                 format!(
-                    "timed out waiting for Coven daemon startup health; last_readiness={}",
+                    "timed out waiting for Coven daemon startup health; last_readiness={}; check `coven daemon status` before attempting another start",
                     last_phase.label()
                 )
             })?
@@ -1912,7 +1920,7 @@ where
             .remaining("waiting for Coven daemon startup health")
             .with_context(|| {
                 format!(
-                    "timed out waiting for Coven daemon startup health; last_readiness={}",
+                    "timed out waiting for Coven daemon startup health; last_readiness={}; check `coven daemon status` before attempting another start",
                     last_phase.label()
                 )
             })?;

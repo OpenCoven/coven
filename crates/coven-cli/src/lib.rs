@@ -3857,6 +3857,7 @@ struct DoctorReport {
     mobile_relay_connection: Option<mobile_memory::transport::connection::ConnectionStatus>,
     mobile_direct_connection: Option<mobile_memory::transport::connection::ConnectionStatus>,
     home: PathBuf,
+    store: store::diagnostics::StoreReadability,
     project_root: Option<PathBuf>,
     daemon: Option<daemon::DaemonStatusState>,
     repos: Vec<DoctorRepoReport>,
@@ -3907,6 +3908,7 @@ impl DoctorReport {
     }
 
     fn healthy(&self) -> bool {
+        let store_ok = !self.store.is_blocking();
         let daemon_ok = !matches!(self.daemon, Some(daemon::DaemonStatusState::Stale(_)))
             && self.daemon_socket_overflow().is_none();
         let repos_ok = self.repos.iter().all(|repo| repo.ok);
@@ -3921,7 +3923,7 @@ impl DoctorReport {
         // An absent registry only warns: orders are not enforced until the
         // canon is installed. An installed registry that the store breaks fails.
         let orders_ok = !matches!(self.orders, familiar_orders::OrdersStatus::Invalid(_));
-        daemon_ok && repos_ok && harness_ok && engine_ok && orders_ok
+        store_ok && daemon_ok && repos_ok && harness_ok && engine_ok && orders_ok
     }
 }
 
@@ -3945,6 +3947,7 @@ fn gather_doctor_report() -> Result<DoctorReport> {
     // Leave headroom for rendering within Cave's six-second execution limit.
     let probe_deadline = std::time::Instant::now() + engine::PROBE_TIMEOUT;
     let home = coven_home_dir()?;
+    let store = store::diagnostics::inspect_store_readability(&home);
     let project_root = std::env::current_dir()
         .ok()
         .and_then(|cwd| project::canonical_project_root(&cwd).ok());
@@ -4016,6 +4019,7 @@ fn gather_doctor_report() -> Result<DoctorReport> {
         orders_registry: familiar_orders::registry_path(&home),
         orders,
         home,
+        store,
         project_root,
         daemon,
         repos,
@@ -4120,6 +4124,14 @@ fn print_doctor_prose(report: &DoctorReport) {
         print_doctor_line(line);
     }
     print_doctor_line(format!("Store: {}", report.home.display()));
+    print_doctor_line(format!(
+        "  [{}] {}",
+        report.store.prose_marker(),
+        report.store.doctor_message()
+    ));
+    if let Some(hint) = report.store.doctor_hint() {
+        print_doctor_line(format!("       {hint}"));
+    }
     match &report.project_root {
         Some(root) => print_doctor_line(format!("Project: {}", root.display())),
         None => println!("Project: not inside a git/project root yet"),
@@ -4142,6 +4154,9 @@ fn print_doctor_prose(report: &DoctorReport) {
         None => match report.daemon_socket_overflow() {
             Some((length, limit)) => println!(
                 "  [!!] Not running, and its socket path is {length} bytes; Unix sockets here allow at most {limit} — set COVEN_HOME to a shorter directory"
+            ),
+            None if report.store.is_blocking() => println!(
+                "  [--] Not running — resolve the SQLite store error above before starting the daemon"
             ),
             None => println!("  [--] Not running — run: coven daemon start"),
         },
@@ -4475,6 +4490,13 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
         ));
     }
 
+    checks.push(DoctorCheck {
+        id: "store".to_string(),
+        status: report.store.doctor_status(),
+        message: report.store.doctor_message().to_string(),
+        hint: report.store.doctor_hint().map(str::to_string),
+    });
+
     checks.push(match &report.daemon {
         Some(daemon::DaemonStatusState::Running(status)) => DoctorCheck::pass(
             "daemon",
@@ -4502,6 +4524,11 @@ fn doctor_checks(report: &DoctorReport) -> Vec<DoctorCheck> {
                     "not running, and its socket path is {length} bytes; Unix sockets here allow at most {limit}"
                 ),
                 Some("set COVEN_HOME to a shorter directory".to_string()),
+            ),
+            None if report.store.is_blocking() => DoctorCheck::warn(
+                "daemon",
+                "not running",
+                Some("resolve the SQLite store error before starting the daemon".to_string()),
             ),
             None => DoctorCheck::warn(
                 "daemon",
@@ -11717,6 +11744,7 @@ mod tests {
             mobile_relay_connection: None,
             mobile_direct_connection: None,
             home: PathBuf::from("/tmp/coven-home"),
+            store: store::diagnostics::StoreReadability::Healthy,
             project_root: Some(PathBuf::from("/tmp/project")),
             daemon: Some(daemon::DaemonStatusState::Running(daemon::DaemonStatus {
                 pid: 42,
@@ -11813,10 +11841,44 @@ mod tests {
         let mut uninstalled_orders = make_doctor_report();
         uninstalled_orders.familiars = Err("unreadable".to_string());
 
+        let mut missing_store = make_doctor_report();
+        missing_store.store = store::diagnostics::StoreReadability::Missing;
+
+        let mut busy_store = make_doctor_report();
+        busy_store.store = store::diagnostics::StoreReadability::Diagnosed(
+            store::diagnostics::StoreDiagnosticClass::Busy,
+        );
+
+        let mut not_a_db_store = make_doctor_report();
+        not_a_db_store.store = store::diagnostics::StoreReadability::Diagnosed(
+            store::diagnostics::StoreDiagnosticClass::NotADatabase,
+        );
+
+        let mut corrupt_store = make_doctor_report();
+        corrupt_store.store = store::diagnostics::StoreReadability::Diagnosed(
+            store::diagnostics::StoreDiagnosticClass::Corrupt,
+        );
+
+        let mut permission_denied_store = make_doctor_report();
+        permission_denied_store.store = store::diagnostics::StoreReadability::Diagnosed(
+            store::diagnostics::StoreDiagnosticClass::PermissionDenied,
+        );
+
+        let mut unreadable_store = make_doctor_report();
+        unreadable_store.store = store::diagnostics::StoreReadability::Diagnosed(
+            store::diagnostics::StoreDiagnosticClass::Unreadable,
+        );
+
         for (label, report) in [
             ("invalid orders", &invalid_orders),
             ("orders not installed", &uninstalled_orders),
             ("healthy", &healthy),
+            ("missing store", &missing_store),
+            ("busy store", &busy_store),
+            ("not-a-database store", &not_a_db_store),
+            ("corrupt store", &corrupt_store),
+            ("permission-denied store", &permission_denied_store),
+            ("unreadable store", &unreadable_store),
             ("stale daemon", &stale_daemon),
             ("bad repo", &bad_repo),
             ("no harness", &no_harness),
@@ -11831,6 +11893,81 @@ mod tests {
                 report.healthy(),
                 "{label}: check statuses disagree with healthy()"
             );
+        }
+    }
+
+    #[test]
+    fn doctor_store_check_separates_missing_busy_and_unreadable_and_suppresses_start_hint() {
+        let find_check = |report: &DoctorReport, id: &str| {
+            doctor_checks(report)
+                .into_iter()
+                .find(|check| check.id == id)
+                .expect("expected doctor check")
+        };
+
+        let mut stopped_healthy = make_doctor_report();
+        stopped_healthy.daemon = None;
+        assert_eq!(find_check(&stopped_healthy, "store").status, "pass");
+        assert_eq!(
+            find_check(&stopped_healthy, "daemon").hint.as_deref(),
+            Some("run: coven daemon start")
+        );
+
+        let mut stopped_missing = make_doctor_report();
+        stopped_missing.daemon = None;
+        stopped_missing.store = store::diagnostics::StoreReadability::Missing;
+        assert!(stopped_missing.healthy());
+        assert_eq!(find_check(&stopped_missing, "store").status, "pass");
+        assert_eq!(
+            find_check(&stopped_missing, "daemon").hint.as_deref(),
+            Some("run: coven daemon start")
+        );
+
+        let mut stopped_busy = make_doctor_report();
+        stopped_busy.daemon = None;
+        stopped_busy.store = store::diagnostics::StoreReadability::Diagnosed(
+            store::diagnostics::StoreDiagnosticClass::Busy,
+        );
+        assert!(stopped_busy.healthy());
+        let busy_check = find_check(&stopped_busy, "store");
+        assert_eq!(busy_check.status, "warn");
+        assert!(busy_check.message.contains("SQLite error 5"));
+        assert!(busy_check
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("coven daemon status")));
+
+        for class in [
+            store::diagnostics::StoreDiagnosticClass::NotADatabase,
+            store::diagnostics::StoreDiagnosticClass::Corrupt,
+            store::diagnostics::StoreDiagnosticClass::PermissionDenied,
+            store::diagnostics::StoreDiagnosticClass::Unreadable,
+        ] {
+            let mut report = make_doctor_report();
+            report.daemon = None;
+            report.store = store::diagnostics::StoreReadability::Diagnosed(class);
+            assert!(!report.healthy(), "{class:?} must make doctor unhealthy");
+            let store_check = find_check(&report, "store");
+            assert_eq!(store_check.status, "fail");
+            assert!(
+                store_check
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains("preserve coven.sqlite3")),
+                "{class:?}: {:?}",
+                store_check.hint
+            );
+            let daemon_check = find_check(&report, "daemon");
+            assert_eq!(daemon_check.status, "warn");
+            assert_ne!(
+                daemon_check.hint.as_deref(),
+                Some("run: coven daemon start"),
+                "doctor must not recommend starting the daemon when the store is confirmed unreadable"
+            );
+            let body = doctor_json_body(&report);
+            assert_eq!(body["ok"], serde_json::json!(false));
+            assert_eq!(body["blocking"], serde_json::json!(true));
+            assert!(!body.to_string().contains("/tmp/"));
         }
     }
 

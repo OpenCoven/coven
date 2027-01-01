@@ -185,3 +185,55 @@ fn doctor_names_a_coven_home_too_long_for_its_socket() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn doctor_prose_reports_unreadable_store_and_suppresses_daemon_start_hint() -> anyhow::Result<()> {
+    use std::io::Write;
+
+    let temp = tempfile::tempdir()?;
+    let project = temp.path().join("project");
+    let coven_home = temp.path().join("coven-home");
+    fs::create_dir_all(project.join(".git"))?;
+    fs::create_dir_all(&coven_home)?;
+    fs::create_dir_all(temp.path().join("user-home"))?;
+    let store_path = coven_home.join("coven.sqlite3");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&store_path)?;
+    file.write_all(&[b'A'; 4096])?;
+    drop(file);
+
+    let prose = isolated_doctor_command(
+        temp.path(),
+        &project,
+        &coven_home,
+        &["--color=always", "doctor"],
+    )
+    .output()?;
+    assert_blocking_exit(&prose);
+    let prose_text = String::from_utf8(prose.stdout)?;
+    assert!(
+        prose_text.contains(
+            "[!!] SQLite store is unreadable (not a valid SQLite database; SQLite error 26)"
+        ),
+        "{prose_text}"
+    );
+    assert!(
+        prose_text.contains("preserve coven.sqlite3"),
+        "{prose_text}"
+    );
+    assert!(
+        prose_text.contains(
+            "[--] Not running — resolve the SQLite store error above before starting the daemon"
+        ),
+        "{prose_text}"
+    );
+    assert!(
+        !prose_text.contains("[--] Not running — run: coven daemon start"),
+        "doctor prose must not recommend starting the daemon for an unreadable store: {prose_text}"
+    );
+    assert!(!prose_text.contains('\u{1b}'));
+    assert_eq!(fs::read(&store_path)?, vec![b'A'; 4096]);
+    Ok(())
+}

@@ -2426,3 +2426,124 @@ fn recovery_log_rotation_keeps_a_bounded_history() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn unix_store_initialization_records_typed_sqlite_failures_without_mutating_bytes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("private-unix-home");
+    std::fs::create_dir(&home)?;
+    let db = home.join(crate::STORE_FILE_NAME);
+    let synthetic_bytes = vec![b'A'; 4096];
+    std::fs::write(&db, &synthetic_bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let attempt = DaemonStatus {
+        pid: 4242,
+        started_at: "2026-12-31T00:00:00Z".to_owned(),
+        socket: test_daemon_status_socket(&home),
+        process_creation_time: None,
+    };
+    let error = initialize_daemon_store(&home)
+        .inspect_err(|err| startup_failure::record_store_failure(&home, &attempt, err))
+        .map(drop)
+        .expect_err("synthetic unreadable store must fail initialization");
+    assert!(
+        crate::store::diagnostics::classify_store_error(&error)
+            == Some(crate::store::diagnostics::StoreDiagnosticClass::NotADatabase),
+        "unexpected store error classification: {error:#}"
+    );
+    assert_eq!(std::fs::read(&db)?, synthetic_bytes);
+    assert!(!daemon_status_path(&home).exists());
+    let log = std::fs::read_to_string(daemon_recovery_log_path(&home))?;
+    assert!(log.contains("code=store-not-a-database"), "{log}");
+    assert!(!log.contains("private-unix-home"), "{log}");
+
+    // Non-regular store path (directory) records store-unreadable.
+    let dir_home = tempfile::tempdir()?;
+    std::fs::create_dir(dir_home.path().join(crate::STORE_FILE_NAME))?;
+    let dir_attempt = DaemonStatus {
+        pid: 4243,
+        started_at: "2026-12-31T00:00:01Z".to_owned(),
+        socket: test_daemon_status_socket(dir_home.path()),
+        process_creation_time: None,
+    };
+    let _ = initialize_daemon_store(dir_home.path())
+        .inspect_err(|err| {
+            startup_failure::record_store_failure(dir_home.path(), &dir_attempt, err)
+        })
+        .map(drop)
+        .expect_err("directory at store path must fail initialization");
+    let dir_log = std::fs::read_to_string(daemon_recovery_log_path(dir_home.path()))?;
+    assert!(dir_log.contains("code=store-unreadable"), "{dir_log}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_startup_health_timeout_directs_status_check_and_surfaces_confirmed_store_failure(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let attempt = DaemonStatus {
+        pid: 5151,
+        started_at: "2026-12-31T00:00:02Z".to_owned(),
+        socket: daemon_socket_path(&home).to_string_lossy().into_owned(),
+        process_creation_time: None,
+    };
+    let controller = SystemDaemonStartController::default();
+
+    // Without a confirmed startup_failure record, an expired deadline advises
+    // checking daemon status before attempting another start and never falsely
+    // reports corruption.
+    let expired = LifecycleDeadline::from_instant(Instant::now());
+    let timeout_err = controller
+        .wait_for_running_daemon(&home, &attempt, expired)
+        .expect_err("expired startup health deadline must fail");
+    let rendered = format!("{timeout_err:#}");
+    assert!(
+        rendered.contains("timed out waiting for Coven daemon startup health"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("coven daemon status"), "{rendered}");
+    assert!(!rendered.contains("store-corrupt"), "{rendered}");
+    assert!(!rendered.contains("store-not-a-database"), "{rendered}");
+
+    // With a confirmed store failure recorded for this exact attempt, the
+    // enriched error surfaces the typed store diagnostic while preserving the
+    // timeout cause and never extending the deadline.
+    let ffi_err = rusqlite::ffi::Error {
+        code: rusqlite::ErrorCode::NotADatabase,
+        extended_code: 0,
+    };
+    let store_err = anyhow::Error::new(rusqlite::Error::SqliteFailure(
+        ffi_err,
+        Some("raw-private-sqlite-text".to_owned()),
+    ));
+    startup_failure::record_store_failure(&home, &attempt, &store_err);
+    let enriched = controller
+        .wait_for_running_daemon(
+            &home,
+            &attempt,
+            LifecycleDeadline::after(Duration::from_millis(500))?,
+        )
+        .expect_err("confirmed store failure must enrich startup timeout");
+    let enriched_text = format!("{enriched:#}");
+    assert!(
+        enriched_text.contains("store-not-a-database"),
+        "{enriched_text}"
+    );
+    assert!(
+        enriched_text.contains("preserve coven.sqlite3"),
+        "{enriched_text}"
+    );
+    assert!(
+        !enriched_text.contains("raw-private-sqlite-text"),
+        "{enriched_text}"
+    );
+    Ok(())
+}

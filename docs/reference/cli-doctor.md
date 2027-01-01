@@ -36,6 +36,7 @@ found):
   "project": "<project>",
   "checks": [
     { "id": "install:conflicts", "status": "pass", "message": "one coven on PATH" },
+    { "id": "store", "status": "pass", "message": "SQLite store is readable" },
     { "id": "daemon", "status": "pass", "message": "running (pid 12345, socket <daemon-socket>)" },
     { "id": "harness:codex", "status": "pass", "message": "`codex` executable is available (built-in)" },
     { "id": "harnesses", "status": "pass", "message": "2 of 4 configured harness executables available" },
@@ -72,7 +73,7 @@ availability, where any missing adapter is a `fail`.
 | Section | Meaning |
 | --- | --- |
 | `Install` / `Installs` | Every `coven` executable on this shell's `PATH`, in resolution order, with how each one was installed. See [Installs](#installs). |
-| `Store` | The active Coven state directory. Defaults to `<home>/.coven` unless `COVEN_HOME` is set. |
+| `Store` | The active Coven state directory and read-only readability status of `coven.sqlite3` and its sidecars (JSON check `store`). Defaults to `<home>/.coven` unless `COVEN_HOME` is set. Doctor never creates or mutates the store; missing stores pass, busy/locked stores warn, and confirmed unreadable, corrupt, or permission-denied stores fail with non-destructive preservation guidance. |
 | `Project` | The current git/project root when the command runs inside a project. |
 | `Daemon` | Whether the background daemon is stopped, running, or stale. |
 | `Repos` | Configured repositories from Coven repo settings, if present. |
@@ -245,6 +246,7 @@ scripts can gate on them (`coven doctor && …`). Provider access is deliberatel
 outside that claim and still requires an explicitly authorized test turn. The
 command exits `1` when it finds a blocking local problem:
 
+- the SQLite store (`coven.sqlite3` or its sidecars) is confirmed unreadable, corrupt, or permission-denied (a missing store passes and a busy/locked store warns without claiming corruption)
 - no supported harness is available on `PATH`
 - the daemon is stale (`running` and `stopped` are both healthy states)
 - a registered repo entry points at a missing or non-git path

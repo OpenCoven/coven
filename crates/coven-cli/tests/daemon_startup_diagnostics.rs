@@ -5,6 +5,9 @@ use serialized_spawn::SerializedSpawn;
 #[path = "fixtures/daemon_startup_diagnostics.rs"]
 mod daemon_startup_diagnostics;
 
+#[path = "fixtures/sqlite_store_fixtures.rs"]
+mod sqlite_store_fixtures;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -731,4 +734,298 @@ fn real_listener_hands_off_one_slot_then_rejects_sustained_overload() -> Result<
             Ok(())
         },
     )
+}
+
+#[test]
+fn unreadable_corrupt_and_permission_denied_stores_report_typed_startup_diagnostics() -> Result<()>
+{
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+
+    // 1. Exact issue #2325 synthetic unreadable store (4,096 ASCII 'A' bytes).
+    {
+        let temp = tempfile::Builder::new()
+            .prefix("coven-notadb-")
+            .tempdir_in(&base)?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("coven");
+        for directory in [&home, &root.join("user"), &root.join("tmp")] {
+            fs::create_dir(directory)?;
+        }
+        let database = sqlite_store_fixtures::create_synthetic_unreadable_store(&home)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
+        }
+        let digest = sqlite_store_fixtures::sha256_file(&database)?;
+        let _cleanup = BackgroundCleanup(&root);
+        let stderr = root.join("start.stderr");
+        let mut launch = OwnedChild(
+            command(&root, &["daemon", "start"])
+                .stderr(File::create(&stderr)?)
+                .spawn_serialized()?,
+        );
+        let status = wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?;
+        assert!(!status.success(), "unreadable store must fail daemon start");
+        assert_eq!(sqlite_store_fixtures::sha256_file(&database)?, digest);
+        assert!(!home.join("daemon.json").exists());
+        #[cfg(unix)]
+        assert!(!home.join("coven.sock").exists());
+
+        let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
+        let message = read_bounded(&stderr)?;
+        assert!(log.contains("code=store-not-a-database"), "{log}");
+        assert!(message.contains("store-not-a-database"), "{message}");
+        assert!(message.contains("SQLite error 26"), "{message}");
+        assert!(message.contains("preserve coven.sqlite3"), "{message}");
+        assert!(
+            !message.contains(&root.display().to_string()),
+            "startup error must not leak profile path: {message}"
+        );
+        assert!(!log.contains(&root.display().to_string()), "{log}");
+    }
+
+    // 2. Corrupt SQLite B-tree store (SQLite error 11) with private row marker.
+    {
+        let temp = tempfile::Builder::new()
+            .prefix("coven-corrupt-")
+            .tempdir_in(&base)?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("coven");
+        for directory in [&home, &root.join("user"), &root.join("tmp")] {
+            fs::create_dir(directory)?;
+        }
+        let marker = "private-corrupt-daemon-row";
+        let database = sqlite_store_fixtures::create_corrupt_sqlite_store(&home, marker)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&database, fs::Permissions::from_mode(0o600))?;
+        }
+        let digest = sqlite_store_fixtures::sha256_file(&database)?;
+        let _cleanup = BackgroundCleanup(&root);
+        let stderr = root.join("start.stderr");
+        let mut launch = OwnedChild(
+            command(&root, &["daemon", "start"])
+                .stderr(File::create(&stderr)?)
+                .spawn_serialized()?,
+        );
+        let status = wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?;
+        assert!(!status.success(), "corrupt store must fail daemon start");
+        assert_eq!(sqlite_store_fixtures::sha256_file(&database)?, digest);
+        assert!(!home.join("daemon.json").exists());
+
+        let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
+        let message = read_bounded(&stderr)?;
+        assert!(log.contains("code=store-corrupt"), "{log}");
+        assert!(message.contains("store-corrupt"), "{message}");
+        assert!(message.contains("SQLite error 11"), "{message}");
+        assert!(message.contains("preserve coven.sqlite3"), "{message}");
+        for private in [marker, "synthetic_private_rows"] {
+            assert!(!log.contains(private), "{log}");
+            assert!(!message.contains(private), "{message}");
+        }
+    }
+
+    // 3. Permission-denied store (`chmod 000`, Unix non-root).
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::Builder::new()
+            .prefix("coven-perm-")
+            .tempdir_in(&base)?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("coven");
+        for directory in [&home, &root.join("user"), &root.join("tmp")] {
+            fs::create_dir(directory)?;
+        }
+        let database =
+            sqlite_store_fixtures::create_healthy_wal_store(&home, "private-perm-daemon-row")?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        let digest = sqlite_store_fixtures::sha256_file(&database)?;
+        let guard = sqlite_store_fixtures::PermissionRestoreGuard::restrict(
+            database.clone(),
+            0o000,
+            0o600,
+        )?;
+        let _cleanup = BackgroundCleanup(&root);
+        let stderr = root.join("start.stderr");
+        let mut launch = OwnedChild(
+            command(&root, &["daemon", "start"])
+                .stderr(File::create(&stderr)?)
+                .spawn_serialized()?,
+        );
+        let status = wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?;
+        drop(guard);
+        assert!(
+            !status.success(),
+            "permission-denied store must fail daemon start"
+        );
+        assert_eq!(sqlite_store_fixtures::sha256_file(&database)?, digest);
+        assert!(!home.join("daemon.json").exists());
+
+        let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
+        let message = read_bounded(&stderr)?;
+        assert!(log.contains("code=store-permission-denied"), "{log}");
+        assert!(message.contains("store-permission-denied"), "{message}");
+        assert!(message.contains("preserve coven.sqlite3"), "{message}");
+        assert!(!message.contains("private-perm-daemon-row"), "{message}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn write_locked_wal_store_startup_timeout_handles_both_lock_release_timings() -> Result<()> {
+    use rusqlite::{Connection, ErrorCode};
+
+    let base = if cfg!(unix) {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+
+    for release_immediately in [true, false] {
+        let temp = tempfile::Builder::new()
+            .prefix("coven-busy-")
+            .tempdir_in(&base)?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("coven");
+        for directory in [&home, &root.join("user"), &root.join("tmp")] {
+            fs::create_dir(directory)?;
+        }
+        let _cleanup = BackgroundCleanup(&root);
+
+        // Initialize and stop a healthy daemon first so `coven.sqlite3` is a
+        // real WAL-mode Coven store.
+        let mut init_start = OwnedChild(command(&root, &["daemon", "start"]).spawn_serialized()?);
+        assert!(
+            wait_exit(&mut init_start, Instant::now() + Duration::from_secs(30))?.success(),
+            "healthy baseline daemon start must succeed"
+        );
+        let mut init_stop = OwnedChild(command(&root, &["daemon", "stop"]).spawn_serialized()?);
+        assert!(
+            wait_exit(&mut init_stop, Instant::now() + Duration::from_secs(30))?.success(),
+            "healthy baseline daemon stop must succeed"
+        );
+
+        let database = home.join(sqlite_store_fixtures::STORE_FILE_NAME);
+        let writer = Connection::open(&database)?;
+        writer.execute_batch("BEGIN IMMEDIATE;")?;
+
+        // Confirm a second writer receives SQLITE_BUSY (code 5).
+        let second_writer = Connection::open(&database)?;
+        second_writer.busy_timeout(Duration::from_millis(50))?;
+        let busy_err = second_writer
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect_err("second writer must observe SQLITE_BUSY while write lock is held");
+        assert_eq!(busy_err.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+        drop(second_writer);
+
+        // Issue one daemon start while the write lock is held across the 5 s
+        // startup deadline.
+        let stderr = root.join("busy-start.stderr");
+        let mut launch = OwnedChild(
+            command(&root, &["daemon", "start"])
+                .stderr(File::create(&stderr)?)
+                .spawn_serialized()?,
+        );
+        let exit = wait_exit(&mut launch, Instant::now() + Duration::from_secs(30))?;
+        assert!(
+            !exit.success(),
+            "write-locked daemon start must fail once the startup budget expires"
+        );
+        let message = read_bounded(&stderr)?;
+        assert!(
+            message.contains("coven daemon status"),
+            "timeout must direct checking daemon status before retrying: {message}"
+        );
+        assert!(
+            !message.contains("store-not-a-database") && !message.contains("store-corrupt"),
+            "busy lock must never falsely claim store corruption: {message}"
+        );
+        assert!(!message.contains("coven reset") && !message.contains("rm "));
+
+        if release_immediately {
+            writer.execute_batch("ROLLBACK;")?;
+            drop(writer);
+            // Allow any late-starting child to finish becoming healthy, then
+            // stop cleanly via `coven daemon stop` if running.
+            let observe_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < observe_deadline {
+                let status_out = root.join("status.json");
+                let mut probe = OwnedChild(
+                    command(&root, &["daemon", "status", "--json"])
+                        .stdout(File::create(&status_out)?)
+                        .spawn_serialized()?,
+                );
+                if wait_exit(&mut probe, Instant::now() + Duration::from_secs(10))?.success() {
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(&read_bounded(&status_out)?)?;
+                    if parsed["status"] == "running" {
+                        let mut stop =
+                            OwnedChild(command(&root, &["daemon", "stop"]).spawn_serialized()?);
+                        assert!(
+                            wait_exit(&mut stop, Instant::now() + Duration::from_secs(30))?
+                                .success()
+                        );
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        } else {
+            // Hold past the child's own 5 s SQLite busy_timeout so the child
+            // fails store initialization with SQLITE_BUSY and exits stopped.
+            std::thread::sleep(Duration::from_millis(2500));
+            writer.execute_batch("ROLLBACK;")?;
+            drop(writer);
+            let observe_deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_store_busy = false;
+            while Instant::now() < observe_deadline {
+                if let Ok(log) = fs::read_to_string(home.join("daemon-recovery.log")) {
+                    if log.contains("code=store-busy") {
+                        saw_store_busy = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                saw_store_busy,
+                "child failing on prolonged write lock must record code=store-busy"
+            );
+            let log = fs::read_to_string(home.join("daemon-recovery.log"))?;
+            assert!(
+                !log.contains("code=store-corrupt") && !log.contains("code=store-not-a-database"),
+                "prolonged write lock must never record corruption: {log}"
+            );
+            let status_out = root.join("status.json");
+            let mut probe = OwnedChild(
+                command(&root, &["daemon", "status", "--json"])
+                    .stdout(File::create(&status_out)?)
+                    .spawn_serialized()?,
+            );
+            let _ = wait_exit(&mut probe, Instant::now() + Duration::from_secs(10))?;
+            if let Ok(parsed) =
+                serde_json::from_str::<serde_json::Value>(&read_bounded(&status_out)?)
+            {
+                assert_ne!(
+                    parsed["status"], "running",
+                    "daemon must remain stopped after prolonged write lock"
+                );
+            }
+        }
+
+        sqlite_store_fixtures::assert_sqlite_integrity_ok(&database)?;
+    }
+
+    Ok(())
 }

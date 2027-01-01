@@ -274,17 +274,63 @@ pub fn emit_terminal(
 /// Nothing changes while the session is live, orphaned or not in the store,
 /// when it has no call, or when its call is already closed. Every path that
 /// ends a session can therefore call this without checking first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreSettlement {
+    presence: ledger::SessionCallPresence,
+    session_is_terminal: bool,
+    closed_by_caller: bool,
+}
+
 pub fn settle_session(
     coven_home: &Path,
     conn: &rusqlite::Connection,
     session_id: &str,
     artifact: Option<&str>,
 ) -> Result<bool> {
-    let changed = settle_in_store(coven_home, conn, session_id, artifact)?;
-    if changed {
-        ledger::warn_stale_copy(ledger::refresh_copy(coven_home, conn));
+    settle_session_with(coven_home, conn, session_id, artifact, ledger::refresh_copy)
+}
+
+#[cfg(test)]
+pub(crate) fn settle_session_with_refresh_hook(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+    mut before_publish: impl FnMut(),
+) -> Result<bool> {
+    settle_session_with(coven_home, conn, session_id, artifact, |path, conn| {
+        before_publish();
+        ledger::refresh_copy(path, conn)
+    })
+}
+
+fn settle_session_with(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+    mut refresh: impl FnMut(&Path, &rusqlite::Connection) -> Result<()>,
+) -> Result<bool> {
+    let outcome = settle_in_store(coven_home, conn, session_id, artifact)?;
+    let copy_revision_behind = match outcome.presence {
+        ledger::SessionCallPresence::None => false,
+        ledger::SessionCallPresence::ClosedOnly => ledger::copy_revision_is_behind(conn)?,
+        ledger::SessionCallPresence::Open if outcome.closed_by_caller => true,
+        ledger::SessionCallPresence::Open if outcome.session_is_terminal => {
+            ledger::copy_revision_is_behind(conn)?
+        }
+        ledger::SessionCallPresence::Open => false,
+    };
+    if ledger::settlement_copy_action(
+        outcome.presence,
+        outcome.closed_by_caller,
+        outcome.session_is_terminal,
+        copy_revision_behind,
+    ) == ledger::SettlementCopyAction::Refresh
+    {
+        ledger::warn_stale_copy(refresh(coven_home, conn));
     }
-    Ok(changed)
+    Ok(outcome.closed_by_caller)
 }
 
 // Import already holds the copy lock. Reuse the same terminal status and
@@ -294,17 +340,30 @@ fn settle_in_store(
     conn: &rusqlite::Connection,
     session_id: &str,
     artifact: Option<&str>,
-) -> Result<bool> {
+) -> Result<StoreSettlement> {
     // The daemon asks this for every session that exits, and most have no
     // call: that costs one indexed lookup however many calls are stored.
-    if !ledger::has_open_call(conn, session_id)? {
-        return Ok(false);
+    let presence = ledger::session_call_presence(conn, session_id)?;
+    if presence != ledger::SessionCallPresence::Open {
+        return Ok(StoreSettlement {
+            presence,
+            session_is_terminal: false,
+            closed_by_caller: false,
+        });
     }
     let Some(session) = crate::store::get_session(conn, session_id)? else {
-        return Ok(false);
+        return Ok(StoreSettlement {
+            presence,
+            session_is_terminal: false,
+            closed_by_caller: false,
+        });
     };
     let Some(status) = CovenCallStatus::of_ended_session(&session.status) else {
-        return Ok(false);
+        return Ok(StoreSettlement {
+            presence,
+            session_is_terminal: false,
+            closed_by_caller: false,
+        });
     };
     // Joining stored chunks can reconstruct a secret that no individual event
     // contained in full.
@@ -315,11 +374,16 @@ fn settle_in_store(
     let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
     let artifact = artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
     let capped = artifact.as_deref().map(cap_artifact);
-    ledger::close_session_call(
+    let closed_by_caller = ledger::close_session_call(
         conn,
         session_id,
         &closing(status, &session.updated_at, &capped),
-    )
+    )?;
+    Ok(StoreSettlement {
+        presence,
+        session_is_terminal: true,
+        closed_by_caller,
+    })
 }
 
 /// How a call ended, with its result already cut by [`cap_artifact`].
@@ -2021,5 +2085,293 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, first);
         assert_eq!(calls[0].status, "completed");
+    }
+
+    #[test]
+    fn settle_session_with_refreshes_only_when_the_call_is_closed() {
+        let home = Home::new();
+        home.session("sess-live", "running");
+        home.session("sess-done", "killed");
+        let _live = home.call("sess-live");
+        let _done = home.call("sess-done");
+
+        let mut refreshes = 0usize;
+        assert!(
+            !settle_session_with(home.path(), &home.conn, "sess-none", None, |_, _| {
+                refreshes += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(
+            !settle_session_with(home.path(), &home.conn, "sess-live", None, |_, _| {
+                refreshes += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(refreshes, 0);
+
+        assert!(
+            settle_session_with(home.path(), &home.conn, "sess-done", None, |path, conn| {
+                refreshes += 1;
+                ledger::refresh_copy(path, conn)
+            })
+            .unwrap()
+        );
+        assert_eq!(refreshes, 1);
+    }
+
+    /// Reproduces #2341 deterministically: the first settler (e.g. exit worker)
+    /// commits cancellation in SQLite and stalls before publishing the JSON
+    /// copy. The second settler (e.g. Stop handler) must reconcile the copy
+    /// before returning so a direct file read never observes `running`.
+    #[test]
+    fn second_settler_publishes_stale_copy_when_first_settler_pauses_before_publication() {
+        let home = Home::new();
+        home.session("sess-race", "killed");
+        let call_id = home.call("sess-race");
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "running"
+        );
+
+        let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_home = home.path().to_path_buf();
+
+        let first = std::thread::spawn(move || {
+            let conn = crate::store::open_store(&crate::api::store_path(&first_home)).unwrap();
+            settle_session_with(&first_home, &conn, "sess-race", None, |path, conn| {
+                committed_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                ledger::refresh_copy(path, conn)
+            })
+            .unwrap()
+        });
+
+        committed_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("first settler committed cancellation");
+
+        // Before the second settler runs, SQLite is cancelled while the JSON
+        // copy still reports `running` and lags by one revision.
+        assert_eq!(home.stored(&call_id).status, "cancelled");
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "running"
+        );
+
+        // Second settler (Stop) sees the already-closed call, reconciles the
+        // lagging copy before returning, and reports `false` (exact-once).
+        let second_changed = settle_session(home.path(), &home.conn, "sess-race", None).unwrap();
+        assert!(!second_changed, "only the winning writer reports changed");
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        let direct = load_file(&calls_path(home.path())).unwrap().calls;
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, call_id);
+        assert_eq!(direct[0].status, "cancelled");
+        assert_eq!(direct[0].ended_at.as_deref(), Some(ENDED));
+
+        release_tx.send(()).unwrap();
+        assert!(
+            first.join().expect("first settler joined"),
+            "first settler won the SQLite close"
+        );
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn second_settler_waits_for_in_flight_copy_writer_without_double_writing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let home = Home::new();
+        home.session("sess-lock", "killed");
+        let call_id = home.call("sess-lock");
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let (in_publish_tx, in_publish_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let first_home = home.path().to_path_buf();
+        let first_publishes = Arc::clone(&publishes);
+        let first = std::thread::spawn(move || {
+            let conn = crate::store::open_store(&crate::api::store_path(&first_home)).unwrap();
+            settle_session_with(&first_home, &conn, "sess-lock", None, |path, conn| {
+                ledger::refresh_copy_with(path, conn, |file_path, file| {
+                    in_publish_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    first_publishes.fetch_add(1, Ordering::SeqCst);
+                    save_file(file_path, file)
+                })
+            })
+            .unwrap()
+        });
+
+        in_publish_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("first settler holds the copy lock inside publish");
+
+        // While the winner holds the copy lock before writing, launch the second settler.
+        let second_home = home.path().to_path_buf();
+        let second_publishes = Arc::clone(&publishes);
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let conn = crate::store::open_store(&crate::api::store_path(&second_home)).unwrap();
+            let changed =
+                settle_session_with(&second_home, &conn, "sess-lock", None, |path, conn| {
+                    ledger::refresh_copy_with(path, conn, |file_path, file| {
+                        second_publishes.fetch_add(1, Ordering::SeqCst);
+                        save_file(file_path, file)
+                    })
+                })
+                .unwrap();
+            let observed = load_file(&calls_path(&second_home)).unwrap().calls;
+            second_done_tx.send((changed, observed)).unwrap();
+        });
+
+        // Release the winner to finish writing and committing `copied_revision`.
+        release_tx.send(()).unwrap();
+        let (second_changed, observed) = second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("second settler completed after lock release");
+        assert!(first.join().expect("first settler joined"));
+        second.join().expect("second settler joined");
+
+        assert!(!second_changed, "only the first settler changed SQLite");
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].id, call_id);
+        assert_eq!(observed[0].status, "cancelled");
+        assert_eq!(observed[0].ended_at.as_deref(), Some(ENDED));
+        assert_eq!(
+            publishes.load(Ordering::SeqCst),
+            1,
+            "the second settler observes the published copy without rewriting it"
+        );
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+    }
+
+    #[test]
+    fn both_winner_orderings_preserve_exact_once_settlement_and_terminal_time() {
+        for winner in ["exit_first", "kill_first"] {
+            let home = Home::new();
+            home.session("sess-order", "killed");
+            let call_id = home.call("sess-order");
+            let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let first_home = home.path().to_path_buf();
+
+            let first = std::thread::spawn(move || {
+                let conn = crate::store::open_store(&crate::api::store_path(&first_home)).unwrap();
+                settle_session_with(&first_home, &conn, "sess-order", None, |path, conn| {
+                    committed_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    ledger::refresh_copy(path, conn)
+                })
+                .unwrap()
+            });
+
+            committed_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("winning settler committed");
+
+            let second_changed =
+                settle_session(home.path(), &home.conn, "sess-order", Some("late-ignored"))
+                    .unwrap();
+            let direct = load_file(&calls_path(home.path())).unwrap().calls;
+            assert_eq!(direct[0].id, call_id, "{winner}");
+            assert_eq!(direct[0].status, "cancelled", "{winner}");
+            assert_eq!(direct[0].ended_at.as_deref(), Some(ENDED), "{winner}");
+            assert_eq!(direct[0].artifact, None, "{winner}");
+
+            release_tx.send(()).unwrap();
+            let first_changed = first.join().expect("winner joined");
+            assert_eq!(
+                (first_changed, second_changed),
+                (true, false),
+                "exact-once settlement for {winner}"
+            );
+            assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+        }
+    }
+
+    #[test]
+    fn unrelated_session_settle_skips_copy_lock_and_file_even_when_another_call_lags() {
+        let home = Home::new();
+        home.session("sess-1", "killed");
+        let _call_id = home.call("sess-1");
+        assert!(
+            settle_in_store(home.path(), &home.conn, "sess-1", None)
+                .unwrap()
+                .closed_by_caller
+        );
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        // Hold the copy lock and damage the file: an unrelated session must
+        // neither wait on the lock nor open the file.
+        let _held = lock_ledger(home.path()).unwrap();
+        fs::write(calls_path(home.path()), "{ not json").unwrap();
+
+        let changed = settle_session(home.path(), &home.conn, "sess-unrelated", None).unwrap();
+        assert!(!changed);
+    }
+
+    #[test]
+    fn already_published_closed_call_skips_copy_lock_on_subsequent_settle() {
+        let home = Home::new();
+        home.session("sess-1", "killed");
+        let _call_id = home.call("sess-1");
+        assert!(settle_session(home.path(), &home.conn, "sess-1", None).unwrap());
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        // Holding the copy lock proves a second settle on an already-published
+        // call takes the revision fast path without blocking on the lock.
+        let _held = lock_ledger(home.path()).unwrap();
+        let changed = settle_session(home.path(), &home.conn, "sess-1", None).unwrap();
+        assert!(!changed);
+    }
+
+    #[test]
+    fn second_settler_preserves_bounded_warning_on_copy_write_failure_and_heals_on_restart() {
+        let home = Home::new();
+        home.session("sess-fail", "killed");
+        let call_id = home.call("sess-fail");
+        assert!(
+            settle_in_store(home.path(), &home.conn, "sess-fail", None)
+                .unwrap()
+                .closed_by_caller
+        );
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        // Block atomic copy publication with a directory at the staged temp path.
+        let staged = home.path().join(CALLS_TMP_FILE);
+        fs::create_dir(&staged).unwrap();
+
+        // Second settler warns but must not fail the caller or lose SQLite state.
+        let changed = settle_session(home.path(), &home.conn, "sess-fail", None).unwrap();
+        assert!(!changed);
+        assert_eq!(home.stored(&call_id).status, "cancelled");
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "running"
+        );
+
+        // Removing the obstruction and running startup reconciliation heals the copy.
+        fs::remove_dir(&staged).unwrap();
+        if let Some(thread) = reconcile_copy_at_start(home.path()) {
+            thread.join().unwrap();
+        }
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+        let direct = load_file(&calls_path(home.path())).unwrap().calls;
+        assert_eq!(direct[0].id, call_id);
+        assert_eq!(direct[0].status, "cancelled");
+        assert_eq!(direct[0].ended_at.as_deref(), Some(ENDED));
     }
 }
