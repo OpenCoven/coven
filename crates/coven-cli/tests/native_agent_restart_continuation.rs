@@ -880,3 +880,186 @@ fn real_daemon_fails_closed_on_malformed_run_item_and_unsupported_schema_version
         Ok(())
     })
 }
+
+#[test]
+fn real_daemon_cancellation_before_settlement_has_explicit_restart_behavior() -> Result<()> {
+    run_journey(|fixture| {
+        activate_experiment(&fixture.coven_home)?;
+
+        let conversation_id = "conv-restart-cancellation";
+        let inv1 = Uuid::new_v4().to_string();
+        let turn1 = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-1",
+                &inv1,
+                0,
+                "Seed turn one before cancellation scenarios.",
+                turn_one_tool_scenario(),
+            ),
+        )?;
+        assert_eq!(turn1.status, 200, "{:?}", turn1.body);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+        let daemon1_instance = turn1.body["daemonProcessInstanceId"]
+            .as_str()
+            .expect("daemon 1 process instance id")
+            .to_owned();
+
+        // Branch A: clean cancellation before tool dispatch settles as `cancelled` with zero mutation.
+        let inv_cancelled = Uuid::new_v4().to_string();
+        let cancelled_payload = turn_payload(
+            conversation_id,
+            FAMILIAR_ID,
+            PROJECT_ID,
+            RUNTIME_ID,
+            "run-cancel-clean",
+            &inv_cancelled,
+            1,
+            "Cancel before tool dispatch.",
+            json!({
+                "kind": "cancel_before_tool",
+                "call_id": "call-never-dispatched",
+                "tool_name": "record_effect",
+                "tool_arguments": { "step": "cancelled" }
+            }),
+        );
+        let cancelled = post_turn(fixture, &cancelled_payload)?;
+        assert_eq!(cancelled.status, 409, "{:?}", cancelled.body);
+        assert_eq!(cancelled.body["error"]["code"], "invocation_cancelled");
+        assert_eq!(
+            cancelled.body["error"]["details"]["disposition"],
+            "cancelled"
+        );
+        assert_eq!(
+            cancelled.body["error"]["details"]["invocation"]["state"]["type"],
+            "cancelled"
+        );
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        // Branch B: cancellation whose journal settlement write fails leaves `running` on disk.
+        let inv_unsettled = Uuid::new_v4().to_string();
+        let unsettled_payload = turn_payload(
+            conversation_id,
+            FAMILIAR_ID,
+            PROJECT_ID,
+            RUNTIME_ID,
+            "run-cancel-unsettled",
+            &inv_unsettled,
+            1,
+            "Cancel with interrupted settlement write.",
+            json!({
+                "kind": "cancel_before_settlement_write",
+                "call_id": "call-unsettled",
+                "tool_name": "record_effect",
+                "tool_arguments": { "step": "unsettled" }
+            }),
+        );
+        let unsettled = post_turn(fixture, &unsettled_payload)?;
+        assert_eq!(unsettled.status, 409, "{:?}", unsettled.body);
+        assert_eq!(unsettled.body["error"]["code"], "settlement_failed");
+        assert_eq!(unsettled.body["error"]["details"]["recoveryRequired"], true);
+        assert_eq!(unsettled.body["error"]["details"]["runCancelled"], true);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        // Restart daemon cleanly against the exact same COVEN_HOME.
+        fixture.stop_daemon()?;
+        fixture.start_daemon()?;
+
+        // Branch A after restart: settled `cancelled` invocation replays cleanly without re-running.
+        let inv_cancelled_view = inspect_invocation(fixture, &inv_cancelled)?;
+        assert_eq!(
+            inv_cancelled_view.status, 200,
+            "{:?}",
+            inv_cancelled_view.body
+        );
+        assert_eq!(inv_cancelled_view.body["disposition"], "settled");
+        assert_eq!(inv_cancelled_view.body["state"], "cancelled");
+
+        let replayed_cancelled = post_turn(fixture, &cancelled_payload)?;
+        assert_eq!(
+            replayed_cancelled.status, 200,
+            "{:?}",
+            replayed_cancelled.body
+        );
+        assert_eq!(replayed_cancelled.body["disposition"], "replayed");
+        assert_eq!(replayed_cancelled.body["replayedState"], "cancelled");
+        assert_eq!(
+            replayed_cancelled.body["capturedModelRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Branch B after restart: unsettled `running` record from daemon 1 requires recovery.
+        let inv_unsettled_view = inspect_invocation(fixture, &inv_unsettled)?;
+        assert_eq!(
+            inv_unsettled_view.status, 200,
+            "{:?}",
+            inv_unsettled_view.body
+        );
+        let daemon2_instance = inv_unsettled_view.body["daemonProcessInstanceId"]
+            .as_str()
+            .expect("daemon 2 process instance id");
+        assert_ne!(daemon1_instance, daemon2_instance);
+        assert_eq!(inv_unsettled_view.body["disposition"], "recovery_required");
+        assert_eq!(inv_unsettled_view.body["state"], "running");
+        assert_eq!(
+            inv_unsettled_view.body["record"]["attempt"]["process_instance_id"],
+            daemon1_instance
+        );
+
+        let retry_unsettled = post_turn(fixture, &unsettled_payload)?;
+        assert_eq!(retry_unsettled.status, 409, "{:?}", retry_unsettled.body);
+        assert_eq!(retry_unsettled.body["error"]["code"], "recovery_required");
+        assert_eq!(
+            retry_unsettled.body["error"]["details"]["disposition"],
+            "recovery_required"
+        );
+        assert_eq!(
+            retry_unsettled.body["error"]["details"]["invocation"]["state"]["type"],
+            "running"
+        );
+        assert_eq!(
+            retry_unsettled.body["error"]["details"]["capturedModelRequests"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+
+        // Neither cancelled attempt mutated history; a new invocation continues cleanly at revision 1.
+        let inspected_before = inspect_conversation(fixture, conversation_id)?;
+        assert_eq!(inspected_before.status, 200, "{:?}", inspected_before.body);
+        assert_eq!(inspected_before.body["conversation"]["revision"], 1);
+        assert_eq!(inspected_before.body["items"].as_array().unwrap().len(), 4);
+
+        let inv_continue = Uuid::new_v4().to_string();
+        let continued = post_turn(
+            fixture,
+            &turn_payload(
+                conversation_id,
+                FAMILIAR_ID,
+                PROJECT_ID,
+                RUNTIME_ID,
+                "run-after-cancel",
+                &inv_continue,
+                1,
+                "Continue cleanly after cancelled attempts.",
+                json!({
+                    "kind": "direct_respond",
+                    "final_response": "Continued cleanly after restart."
+                }),
+            ),
+        )?;
+        assert_eq!(continued.status, 200, "{:?}", continued.body);
+        assert_eq!(continued.body["conversation"]["revision"], 2);
+        assert_eq!(effect_ledger_count(&fixture.coven_home), 1);
+        Ok(())
+    })
+}
