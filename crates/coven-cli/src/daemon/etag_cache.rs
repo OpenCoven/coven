@@ -172,4 +172,100 @@ mod tests {
             "SQLite commit must invalidate the cached store revision immediately"
         );
     }
+
+    #[test]
+    fn capture_store_revision_falls_back_without_pool_or_store() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pool = StorePool::default();
+        assert_eq!(capture_store_revision(temp.path(), None), None);
+        assert_eq!(capture_store_revision(temp.path(), Some(&pool)), None);
+        assert!(
+            !crate::api::store_path(temp.path()).exists(),
+            "revision capture must not create a missing store"
+        );
+    }
+
+    #[test]
+    fn etag_cache_preserves_hits_on_uncommitted_writes_and_invalidates_on_commit_or_clear() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = crate::api::store_path(temp.path());
+        let writer = crate::store::open_store(&db_path).expect("open store");
+        let pool = StorePool::default();
+        let key =
+            sessions_etag_cache_key(temp.path(), "GET", "/api/v1/sessions").expect("cache key");
+
+        let rev_initial =
+            capture_store_revision(temp.path(), Some(&pool)).expect("initial revision");
+        store_cached_etag(key.clone(), rev_initial, "\"etag-v1\"".to_owned());
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_initial).as_deref(),
+            Some("\"etag-v1\"")
+        );
+
+        writer
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES ('sess-pending', '/tmp', 'codex', 'pending', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("begin uncommitted write");
+        let rev_uncommitted =
+            capture_store_revision(temp.path(), Some(&pool)).expect("uncommitted revision");
+        assert_eq!(rev_uncommitted, rev_initial);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_uncommitted).as_deref(),
+            Some("\"etag-v1\""),
+            "uncommitted write must keep cached ETag valid"
+        );
+
+        writer.execute_batch("ROLLBACK;").expect("rollback");
+        let rev_rolled_back =
+            capture_store_revision(temp.path(), Some(&pool)).expect("rolled-back revision");
+        assert_eq!(rev_rolled_back, rev_initial);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_rolled_back).as_deref(),
+            Some("\"etag-v1\""),
+            "rolled-back write must keep cached ETag valid"
+        );
+
+        writer
+            .execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "sess-committed",
+                    "/tmp",
+                    "codex",
+                    "committed",
+                    "running",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                ],
+            )
+            .expect("commit session");
+        let rev_committed =
+            capture_store_revision(temp.path(), Some(&pool)).expect("committed revision");
+        assert_ne!(rev_committed, rev_initial);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_committed),
+            None,
+            "committed write must invalidate cached ETag"
+        );
+
+        store_cached_etag(key.clone(), rev_committed, "\"etag-v2\"".to_owned());
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_committed).as_deref(),
+            Some("\"etag-v2\"")
+        );
+
+        pool.clear();
+        let rev_after_clear =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-clear revision");
+        assert_ne!(rev_after_clear, rev_committed);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_after_clear),
+            None,
+            "clearing the pool must invalidate cached ETags via a new observer generation"
+        );
+    }
 }
