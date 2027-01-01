@@ -6,10 +6,52 @@ use super::*;
 mod owner_restore;
 pub(super) use owner_restore::restore;
 
+const MAX_PUBLICATION_ROWS_PER_WINDOW: i64 = 64;
+const MAX_PUBLICATION_ROWS_PER_STORE: i64 = 4096;
+
+#[derive(Debug)]
+struct PublicationRowQuotaExceeded;
+
+impl std::fmt::Display for PublicationRowQuotaExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("restoration publication row quota exceeded")
+    }
+}
+
+impl std::error::Error for PublicationRowQuotaExceeded {}
+
+fn publication_row_quota_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<PublicationRowQuotaExceeded>())
+}
+
+fn ensure_publication_row_capacity(conn: &rusqlite::Connection, id: &str) -> Result<()> {
+    let (for_window, total): (i64, i64) = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                (SELECT COUNT(*) FROM coven_restore_publications)",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if for_window >= MAX_PUBLICATION_ROWS_PER_WINDOW || total >= MAX_PUBLICATION_ROWS_PER_STORE {
+        return Err(PublicationRowQuotaExceeded.into());
+    }
+    Ok(())
+}
+
 pub(super) fn visibility_interrupted(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM coven_window_replay WHERE proposal_id=?1 AND visibility_interrupted=1)",
         [id], |row| row.get(0),
+    )?)
+}
+
+pub(super) fn publication_unconfirmed(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM coven_restore_publications
+         WHERE proposal_id=?1 AND state='prepared')",
+        [id],
+        |row| row.get(0),
     )?)
 }
 
@@ -19,11 +61,58 @@ pub(super) fn restore_for_review(
     conn: &rusqlite::Connection,
     requested: Option<&str>,
 ) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let mut uncertain = conn
+        .prepare(
+            "SELECT DISTINCT proposal_id FROM coven_restore_publications
+             WHERE state='prepared' AND (?1 IS NULL OR proposal_id=?1)",
+        )?
+        .query_map([requested], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    // Retired rows need another cleanup pass only while their recorded stage
+    // survives. Do not scan every historical row on each scheduler tick.
+    if let Ok(entries) = fs::read_dir(home.join("pending")) {
+        for entry in entries {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.starts_with(".restore-") {
+                continue;
+            }
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT proposal_id FROM coven_restore_publications
+                 WHERE stage_name=?1 AND state='retired'",
+                    [&name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = id.filter(|id| requested.is_none_or(|requested| requested == id)) {
+                uncertain.insert(id);
+            }
+        }
+    }
+    for id in uncertain {
+        if let Err(error) = owner_restore::reconcile_prepared_for_proposal(home, conn, &id) {
+            log::warn!("restore publication reconciliation held {id}: {error}");
+        }
+        if let Err(error) = owner_restore::retire_uncertain_automatic_for_retry(home, conn, &id) {
+            log::warn!("automatic publication retirement held {id}: {error}");
+        }
+        if let Err(error) = owner_restore::retire_empty_prepared_for_settlement(home, conn, &id) {
+            log::warn!("empty publication retirement held {id}: {error}");
+        }
+    }
     for id in missing_windows(home, conn, requested)? {
         if let Err(error) = restore_one(home, conn, &id) {
             // A full file store can delay republication. Keep other proposals
             // visible in the list and preserve the receipt for the next read.
-            if requested.is_none() && crate::proposal_store::quota_failure(&error).is_some() {
+            if requested.is_none()
+                && (crate::proposal_store::quota_failure(&error).is_some()
+                    || crate::proposal_store::recorded_stage_quota_failure(&error)
+                    || publication_row_quota_failure(&error))
+            {
                 continue;
             }
             return Err(error);
@@ -44,7 +133,9 @@ pub(super) fn missing_windows(
            AND NOT EXISTS (SELECT 1 FROM ward_audit WHERE proposal_id=r.proposal_id AND
                (event_type IN ('proposal_approved','proposal_rejected','proposal_vetoed','apply_audit','{}') OR decision='proposal-apply-intent'))
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations WHERE token IN
-               ('proposal:'||r.proposal_id||':approve','proposal:'||r.proposal_id||':reject','proposal:'||r.proposal_id||':expiry'))",
+               ('proposal:'||r.proposal_id||':approve','proposal:'||r.proposal_id||':reject','proposal:'||r.proposal_id||':expiry'))
+           AND NOT EXISTS (SELECT 1 FROM coven_restore_publications p
+                           WHERE p.proposal_id=r.proposal_id AND p.state='prepared')",
         coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()
     ))?;
     let ids = stmt
@@ -73,14 +164,26 @@ pub(super) fn missing_windows(
             missing.retain(|id| !name.contains(id));
         }
     }
+    let Some(observed) = crate::proposal_store::with_store_lock(home, || {
+        crate::ward_audit_census::observe_all_window_artifacts(home, conn)
+    })?
+    else {
+        return Ok(BTreeSet::new());
+    };
+    missing.retain(|id| {
+        Uuid::parse_str(id)
+            .ok()
+            .and_then(|id| observed.get(&id))
+            .is_none_or(|artifacts| artifacts.restore_stages == 0)
+    });
     Ok(missing)
 }
 
 // Candidate discovery only. Settlement must also check filesystem evidence,
 // validate both typed receipts and repeat the checks in its write transaction.
 fn audit_only_candidates(home: &Path, conn: &rusqlite::Connection) -> Result<BTreeSet<String>> {
-    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Absent, None, None)?;
-    crate::ward_audit_census::exclude_observed_artifacts(home, &mut candidates)?;
+    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Absent, None, None, false)?;
+    crate::ward_audit_census::exclude_observed_artifacts(home, conn, &mut candidates)?;
     Ok(candidates)
 }
 
@@ -111,6 +214,7 @@ fn post_marker_receipt_pairs(
     replay: ReplayCopy,
     only: Option<&str>,
     due_by: Option<&str>,
+    owner_retry: bool,
 ) -> Result<BTreeSet<String>> {
     let (replay, restores) = match replay {
         ReplayCopy::Absent => (
@@ -144,12 +248,17 @@ fn post_marker_receipt_pairs(
            {replay}
            AND NOT EXISTS (SELECT 1 FROM coven_ward_audit_reservations
                            WHERE instr(token,o.proposal_id)>0)
+           AND (?4 OR NOT EXISTS (SELECT 1 FROM coven_restore_publications p
+                                  WHERE p.proposal_id=o.proposal_id AND p.state='prepared'))
            AND (?1 IS NULL OR o.proposal_id=?1)
            AND (?2 IS NULL OR CASE WHEN json_valid(o.detail)
                 THEN coalesce(julianday(json_extract(o.detail,'$.deadline'))<=julianday(?2),1)
                 ELSE 1 END)",
     ))?;
-    let ids = statement.query_map(rusqlite::params![only, due_by, restores], |row| row.get(0))?;
+    let ids = statement.query_map(
+        rusqlite::params![only, due_by, restores, owner_retry],
+        |row| row.get(0),
+    )?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -390,12 +499,13 @@ fn quarantined_candidates(
     now: time::OffsetDateTime,
 ) -> Result<BTreeSet<String>> {
     let due_by = now.format(&time::format_description::well_known::Rfc3339)?;
-    let mut candidates = post_marker_receipt_pairs(conn, ReplayCopy::Any, None, Some(&due_by))?;
+    let mut candidates =
+        post_marker_receipt_pairs(conn, ReplayCopy::Any, None, Some(&due_by), false)?;
     if candidates.is_empty() {
         return Ok(candidates);
     }
     let Some(observed) = crate::proposal_store::with_store_lock(home, || {
-        crate::ward_audit_census::observe_all_window_artifacts(home)
+        crate::ward_audit_census::observe_all_window_artifacts(home, conn)
     })?
     else {
         return Ok(BTreeSet::new());
@@ -404,7 +514,9 @@ fn quarantined_candidates(
         Uuid::parse_str(id)
             .ok()
             .and_then(|id| observed.get(&id))
-            .is_some_and(|a| a.pending + a.claims == 0 && a.quarantine + a.untrusted > 0)
+            .is_some_and(|a| {
+                a.pending + a.claims + a.restore_stages == 0 && a.quarantine + a.untrusted > 0
+            })
     });
     Ok(candidates)
 }
@@ -419,19 +531,33 @@ struct DamagedArtifacts {
 /// Observed under the proposal store lock. `None` holds the window: an
 /// unattributed name anywhere, a pending item, a claim name (live, untrusted
 /// or quarantined), or no quarantined or untrusted entry at all.
-fn damaged_artifacts(home: &Path, id: &str) -> Result<Option<DamagedArtifacts>> {
+fn damaged_artifacts(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<DamagedArtifacts>> {
     let Ok(proposal) = Uuid::parse_str(id) else {
         return Ok(None);
     };
-    crate::proposal_store::with_store_lock(home, || damaged_artifacts_locked(home, proposal))
+    crate::proposal_store::with_store_lock(home, || {
+        damaged_artifacts_locked(home, conn, proposal, false)
+    })
 }
 
-fn damaged_artifacts_locked(home: &Path, proposal: Uuid) -> Result<Option<DamagedArtifacts>> {
-    let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(home, proposal)?
+fn damaged_artifacts_locked(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    proposal: Uuid,
+    owner_retry: bool,
+) -> Result<Option<DamagedArtifacts>> {
+    let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(home, conn, proposal)?
     else {
         return Ok(None);
     };
-    if artifacts.pending + artifacts.claims > 0 || artifacts.quarantine + artifacts.untrusted == 0 {
+    if artifacts.pending + artifacts.claims > 0
+        || (!owner_retry && artifacts.restore_stages > 0)
+        || artifacts.quarantine + artifacts.untrusted == 0
+    {
         return Ok(None);
     }
     let pending = home.join("pending");
@@ -509,7 +635,9 @@ fn quarantine_close(
     now: time::OffsetDateTime,
 ) -> Result<Option<coven_threads_core::WindowCloseReason>> {
     let due_by = now.format(&time::format_description::well_known::Rfc3339)?;
-    if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), Some(&due_by))?.contains(id) {
+    if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), Some(&due_by), false)?
+        .contains(id)
+    {
         return Ok(None);
     }
     let Some(window) = proven_window(conn, id, Some(now))? else {
@@ -524,7 +652,7 @@ fn quarantine_close(
     ) {
         return Ok(None);
     }
-    let Some(damaged) = damaged_artifacts(home, id)? else {
+    let Some(damaged) = damaged_artifacts(home, conn, id)? else {
         return Ok(None);
     };
     use rusqlite::OptionalExtension;
@@ -644,14 +772,14 @@ fn bound_replay_document(
 
 fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()> {
     use rusqlite::OptionalExtension;
-    let row: Option<(Vec<u8>, String)> = conn.query_row(
-        "SELECT r.envelope,a.detail FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
+    let row: Option<(Vec<u8>, String, i64)> = conn.query_row(
+        "SELECT r.envelope,a.detail,r.submission_id FROM coven_window_replay r JOIN ward_audit a ON a.id=r.submission_id
          WHERE r.proposal_id=?1 AND a.proposal_id=?1 AND a.event_type='proposal_submitted'
            AND typeof(r.envelope)='blob' AND length(r.envelope) BETWEEN 1 AND ?2",
         rusqlite::params![id, crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES as i64],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    let Some((body, detail)) = row else {
+    let Some((body, detail, submission_id)) = row else {
         return Ok(());
     };
     let Ok(detail) = serde_json::from_str::<Value>(&detail) else {
@@ -665,18 +793,115 @@ fn restore_one(home: &Path, conn: &rusqlite::Connection, id: &str) -> Result<()>
     let BoundCopy::Usable(doc) = bound_replay_document(conn, id, digest, &body)? else {
         return Ok(());
     };
-    store::durable_transaction(conn, || {
+    let Some(window) = proven_window(conn, id, None)? else {
+        return Ok(());
+    };
+    let receipt_id = match owner_restore::committed_receipt(conn, id, &window)? {
+        owner_restore::CommittedReceipt::Absent => None,
+        owner_restore::CommittedReceipt::Matching { row, .. } => Some(row),
+        owner_restore::CommittedReceipt::Mismatched => return Ok(()),
+    };
+    let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+    let pending_name = doc.pending().file_name();
+    let dir = home.join("pending");
+    crate::durable_fs::create_dir_all(&dir)?;
+    let lock = crate::proposal_store::lock_for_restore(home)?;
+    let publication_id = store::durable_transaction(conn, || {
+        if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, false)?.contains(id)
+            || proven_window(conn, id, None)?
+                .as_ref()
+                .is_none_or(|current| current.replay_digest != digest)
+            || !matches!(
+                crate::ward_audit_census::observe_window_artifacts(home, conn, Uuid::parse_str(id)?)?,
+                Some(artifacts) if artifacts.pending + artifacts.claims + artifacts.quarantine
+                    + artifacts.untrusted == 0
+            )
+            || dir.join(&pending_name).try_exists()?
+        {
+            return Ok(None);
+        }
+        let current: Option<Vec<u8>> = conn.query_row(
+            "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1 AND submission_id=?2 AND typeof(envelope)='blob'",
+            rusqlite::params![id,submission_id], |row| row.get(0),
+        ).optional()?;
+        if current.as_deref() != Some(body.as_slice()) {
+            return Ok(None);
+        }
+        let current_receipt = match owner_restore::committed_receipt(conn, id, &window)? {
+            owner_restore::CommittedReceipt::Absent => None,
+            owner_restore::CommittedReceipt::Matching { row, .. } => Some(row),
+            owner_restore::CommittedReceipt::Mismatched => return Ok(None),
+        };
+        if current_receipt != receipt_id {
+            return Ok(None);
+        }
+        ensure_publication_row_capacity(conn, id)?;
+        lock.check_recorded_stage_capacity(home, &dir.join(&pending_name), body.len() as u64)?;
         anyhow::ensure!(
             conn.execute(
                 "UPDATE coven_window_replay SET visibility_interrupted=1 WHERE proposal_id=?1",
                 [id]
             )? == 1
         );
-        Ok(())
+        conn.execute(
+            "INSERT INTO coven_restore_publications
+             (proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+             VALUES (?1,?2,?3,?4,?5,?6,'prepared')",
+            rusqlite::params![id,submission_id,receipt_id,stage_name,pending_name,digest],
+        )?;
+        Ok(Some(conn.last_insert_rowid()))
     })?;
-    let dir = home.join("pending");
-    crate::durable_fs::create_dir_all(&dir)?;
-    crate::proposal_store::restore_missing(home, &dir.join(doc.pending().file_name()), &body)
+    let Some(publication_id) = publication_id else {
+        return Ok(());
+    };
+    lock.publish_recorded(home, &dir.join(&pending_name), &stage_name, &body)?;
+    store::durable_transaction(conn, || {
+        anyhow::ensure!(
+            lock.verify_and_sync_recorded_pending(home, &dir.join(&pending_name), &body)?,
+            "automatic restoration pending bytes changed before confirmation"
+        );
+        anyhow::ensure!(
+            post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, true)?.contains(id),
+            "automatic restoration history changed before confirmation"
+        );
+        let Some(current) = proven_window(conn, id, None)? else {
+            anyhow::bail!("automatic restoration opening changed before confirmation");
+        };
+        anyhow::ensure!(
+            current.replay_digest == digest,
+            "automatic restoration replay binding changed before confirmation"
+        );
+        let replay: Option<Vec<u8>> = conn.query_row(
+            "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1 AND submission_id=?2 AND typeof(envelope)='blob'",
+            rusqlite::params![id,submission_id], |row| row.get(0),
+        ).optional()?;
+        anyhow::ensure!(
+            replay.as_deref() == Some(body.as_slice()),
+            "automatic restoration replay copy changed before confirmation"
+        );
+        let current_receipt = match owner_restore::committed_receipt(conn, id, &current)? {
+            owner_restore::CommittedReceipt::Absent => None,
+            owner_restore::CommittedReceipt::Matching { row, .. } => Some(row),
+            owner_restore::CommittedReceipt::Mismatched => {
+                anyhow::bail!("automatic restoration receipt changed before confirmation")
+            }
+        };
+        anyhow::ensure!(
+            current_receipt == receipt_id,
+            "automatic restoration receipt changed before confirmation"
+        );
+        anyhow::ensure!(
+            conn.execute(
+                "UPDATE coven_restore_publications SET state='durable',
+                 state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE publication_id=?1 AND state='prepared' AND proposal_id=?2
+                   AND restore_receipt_id IS ?3 AND stage_name=?4",
+                rusqlite::params![publication_id, id, receipt_id, stage_name],
+            )? == 1,
+            "automatic restoration publication changed before confirmation"
+        );
+        Ok(())
+    })
 }
 
 // Avoid creating a decision claim on every tick while the recovered
@@ -816,7 +1041,10 @@ pub(super) fn fresh_intake(
     }
     let id = original.to_string();
     restore_for_review(home, &conn, Some(&id))?;
-    if !visibility_interrupted(&conn, &id)? || proposal_terminal_event(&conn, &id)?.is_some() {
+    if publication_unconfirmed(&conn, &id)?
+        || !visibility_interrupted(&conn, &id)?
+        || proposal_terminal_event(&conn, &id)?.is_some()
+    {
         return blocked(409, "fresh-intake-original-not-held");
     }
     let ReplacementProposalCandidate::Pending(path) =

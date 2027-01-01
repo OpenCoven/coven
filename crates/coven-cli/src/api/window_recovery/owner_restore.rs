@@ -20,6 +20,9 @@ struct Publication {
     path: PathBuf,
     bytes: Vec<u8>,
     audit: i64,
+    publication_id: i64,
+    stage_name: String,
+    retired_stages: Vec<String>,
 }
 
 enum Decision {
@@ -88,6 +91,351 @@ pub(super) fn committed_receipt(
     })
 }
 
+/// Finish only the latest sole uncertain publication when its exact bound
+/// pending bytes survived. An older prepared row may have published before
+/// fresh damage, so a later publication must never certify it by accident.
+pub(super) fn reconcile_prepared_for_proposal(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<()> {
+    let prepared = conn
+        .prepare(
+            "SELECT publication_id,submission_id,restore_receipt_id,pending_name,replay_sha256,stage_name
+             FROM coven_restore_publications WHERE proposal_id=?1 AND state='prepared'",
+        )?
+        .query_map([id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let [(publication_id, submission_id, receipt_id, pending_name, digest, stage_name)] =
+        prepared.as_slice()
+    else {
+        return Ok(());
+    };
+    let latest: i64 = conn.query_row(
+        "SELECT MAX(publication_id) FROM coven_restore_publications WHERE proposal_id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if *publication_id != latest
+        || !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, true)?.contains(id)
+    {
+        return Ok(());
+    }
+    let Some(window) = proven_window(conn, id, None)? else {
+        return Ok(());
+    };
+    let receipt_matches = match (receipt_id, committed_receipt(conn, id, &window)?) {
+        (None, CommittedReceipt::Absent) => true,
+        (Some(expected), CommittedReceipt::Matching { row, .. }) => row == *expected,
+        _ => false,
+    };
+    if window.replay_digest != *digest || !receipt_matches {
+        return Ok(());
+    }
+    let replay: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT envelope FROM coven_window_replay
+             WHERE proposal_id=?1 AND submission_id=?2 AND typeof(envelope)='blob'",
+            rusqlite::params![id, submission_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(replay) = replay else {
+        return Ok(());
+    };
+    let BoundCopy::Usable(document) = bound_replay_document(conn, id, digest, &replay)? else {
+        return Ok(());
+    };
+    if document.pending().file_name() != *pending_name {
+        return Ok(());
+    }
+    let path = home.join("pending").join(pending_name);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let _lock = store::durable_transaction(conn, || {
+        let lock = crate::proposal_store::lock_for_restore(home)?;
+        if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, true)?.contains(id) {
+            return Ok(None);
+        }
+        let Some(current) = proven_window(conn, id, None)? else {
+            return Ok(None);
+        };
+        let receipt_matches = match (receipt_id, committed_receipt(conn, id, &current)?) {
+            (None, CommittedReceipt::Absent) => true,
+            (Some(expected), CommittedReceipt::Matching { row, .. }) => row == *expected,
+            _ => false,
+        };
+        if current.replay_digest != *digest || !receipt_matches {
+            return Ok(None);
+        }
+        let current_replay: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT envelope FROM coven_window_replay
+                 WHERE proposal_id=?1 AND submission_id=?2 AND typeof(envelope)='blob'",
+                rusqlite::params![id, submission_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current_replay.as_deref() != Some(replay.as_slice()) {
+            return Ok(None);
+        }
+        if !lock.verify_and_sync_recorded_pending(home, &path, &replay)? {
+            return Ok(None);
+        }
+        lock.retire_recorded_stages(home, std::slice::from_ref(stage_name), &replay)?;
+        anyhow::ensure!(
+            conn.execute(
+                "UPDATE coven_restore_publications SET state='durable',
+                 state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE publication_id=?1 AND state='prepared' AND submission_id=?2
+                   AND restore_receipt_id IS ?3 AND pending_name=?4 AND replay_sha256=?5
+                   AND stage_name=?6",
+                rusqlite::params![
+                    publication_id,
+                    submission_id,
+                    receipt_id,
+                    pending_name,
+                    digest,
+                    stage_name
+                ],
+            )? == 1,
+            "uncertain publication changed before reconciliation"
+        );
+        Ok(Some(lock))
+    })?;
+    Ok(())
+}
+
+/// A pre-owner automatic attempt may have reached the filesystem before its
+/// final row update. When its pending copy is gone again, retire that uncertain
+/// identity and its verified derivative stages before the automatic publisher
+/// can assign a fresh identity. A later owner receipt leaves this to the owner.
+pub(super) fn retire_uncertain_automatic_for_retry(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<()> {
+    let rows = conn
+        .prepare(
+            "SELECT publication_id,submission_id,stage_name,pending_name,replay_sha256
+             FROM coven_restore_publications WHERE proposal_id=?1
+               AND restore_receipt_id IS NULL AND state IN ('prepared','retired')
+             ORDER BY publication_id",
+        )?
+        .query_map([id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let Some((_, submission_id, _, pending_name, digest)) = rows.first() else {
+        return Ok(());
+    };
+    if rows.iter().any(|(_, submission, _, pending, hash)| {
+        submission != submission_id || pending != pending_name || hash != digest
+    }) || home.join("pending").join(pending_name).try_exists()?
+        || !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, true)?.contains(id)
+    {
+        return Ok(());
+    }
+    let Some(window) = proven_window(conn, id, None)? else {
+        return Ok(());
+    };
+    if window.replay_digest != *digest
+        || !matches!(
+            committed_receipt(conn, id, &window)?,
+            CommittedReceipt::Absent
+        )
+    {
+        return Ok(());
+    }
+    let Some(proposal) = Uuid::parse_str(id).ok() else {
+        return Ok(());
+    };
+    let Some(artifacts) = crate::ward_audit_census::observe_window_artifacts(home, conn, proposal)?
+    else {
+        return Ok(());
+    };
+    if artifacts.pending + artifacts.claims + artifacts.quarantine > 0
+        || artifacts.untrusted != artifacts.restore_stages
+    {
+        return Ok(());
+    }
+    let replay: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT envelope FROM coven_window_replay
+             WHERE proposal_id=?1 AND submission_id=?2 AND typeof(envelope)='blob'",
+            rusqlite::params![id, submission_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(replay) = replay else {
+        return Ok(());
+    };
+    let BoundCopy::Usable(document) = bound_replay_document(conn, id, digest, &replay)? else {
+        return Ok(());
+    };
+    if document.pending().file_name() != *pending_name {
+        return Ok(());
+    }
+    let lock = store::durable_transaction(conn, || {
+        let lock = crate::proposal_store::lock_for_restore(home)?;
+        let Some(observed) =
+            crate::ward_audit_census::observe_window_artifacts(home, conn, proposal)?
+        else {
+            return Ok(None);
+        };
+        if observed.pending + observed.claims + observed.quarantine > 0
+            || observed.untrusted != observed.restore_stages
+            || !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, true)?.contains(id)
+        {
+            return Ok(None);
+        }
+        conn.execute(
+            "UPDATE coven_restore_publications SET state='retired',
+             state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+             WHERE proposal_id=?1 AND restore_receipt_id IS NULL AND state='prepared'",
+            [id],
+        )?;
+        Ok(Some(lock))
+    })?;
+    if let Some(lock) = lock {
+        let stages = rows
+            .iter()
+            .map(|(_, _, stage, _, _)| stage.clone())
+            .collect::<Vec<_>>();
+        lock.retire_recorded_stages(home, &stages, &replay)?;
+    }
+    Ok(())
+}
+
+/// An intent without any surviving candidate bytes cannot remain a permanent
+/// settlement veto. Retire only its identity, after checking the complete
+/// inventory and committed history again inside the write transaction. The
+/// ordinary orphan close still has to prove its own deadline and evidence.
+pub(super) fn retire_empty_prepared_for_settlement(
+    home: &Path,
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<()> {
+    let prepared: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM coven_restore_publications
+         WHERE proposal_id=?1 AND state='prepared')",
+        [id],
+        |row| row.get(0),
+    )?;
+    if !prepared {
+        return Ok(());
+    }
+    store::durable_transaction(conn, || {
+        let _lock = crate::proposal_store::lock_for_restore(home)?;
+        let rows = conn
+            .prepare(
+                "SELECT publication_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256
+                 FROM coven_restore_publications WHERE proposal_id=?1 AND state='prepared'",
+            )?
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let [(publication_id, submission_id, receipt_id, stage_name, pending_name, digest)] =
+            rows.as_slice()
+        else {
+            return Ok(());
+        };
+        let Ok(proposal) = Uuid::parse_str(id) else {
+            return Ok(());
+        };
+        let Some(stage_id) = stage_name
+            .strip_prefix(".restore-")
+            .and_then(|name| name.strip_suffix(".staged"))
+            .and_then(|name| Uuid::parse_str(name).ok())
+        else {
+            return Ok(());
+        };
+        if stage_name != &format!(".restore-{stage_id}.staged")
+            || !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(id), None, true)?.contains(id)
+        {
+            return Ok(());
+        }
+        let Some(window) = proven_window(conn, id, None)? else {
+            return Ok(());
+        };
+        let receipt_matches = match (receipt_id, committed_receipt(conn, id, &window)?) {
+            (None, CommittedReceipt::Absent) => true,
+            (Some(expected), CommittedReceipt::Matching { row, .. }) => row == *expected,
+            _ => false,
+        };
+        if !receipt_matches
+            || window.replay_digest != *digest
+            || *pending_name
+                != format!(
+                    "{}-{proposal}.json",
+                    crate::threads_gate::familiar_weave_id(&window.familiar).0
+                )
+        {
+            return Ok(());
+        }
+        let bound_submission: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ward_audit
+             WHERE id=?1 AND proposal_id=?2 AND event_type='proposal_submitted'
+               AND decision='staged:scheduled')",
+            rusqlite::params![submission_id, id],
+            |row| row.get(0),
+        )?;
+        if !bound_submission {
+            return Ok(());
+        }
+        let replay_exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM coven_window_replay WHERE proposal_id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if replay_exists {
+            return Ok(());
+        }
+        let Some(artifacts) =
+            crate::ward_audit_census::observe_window_artifacts(home, conn, proposal)?
+        else {
+            return Ok(());
+        };
+        if artifacts.pending + artifacts.claims + artifacts.quarantine + artifacts.untrusted > 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            conn.execute(
+                "UPDATE coven_restore_publications SET state='retired',
+                 state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE publication_id=?1 AND state='prepared' AND proposal_id=?2",
+                rusqlite::params![publication_id, id],
+            )? == 1,
+            "empty restoration intent changed before retirement"
+        );
+        Ok(())
+    })
+}
+
 fn refused(status: u16, why: &str) -> Result<ApiResponse> {
     json_response(
         status,
@@ -125,6 +473,10 @@ pub(in crate::api) fn restore(
         .lock()
         .map_err(|_| anyhow::anyhow!("Ward write/audit lock is poisoned"))?;
     let conn = store::open_store(&store_path(home))?;
+    if let Err(error) = reconcile_prepared_for_proposal(home, &conn, &id.to_string()) {
+        log::warn!("restore publication reconciliation held {id}: {error}");
+        return refused(503, "restore-publication-unconfirmed");
+    }
     let decision = match store::durable_transaction(&conn, || validate(home, &conn, id, &request)) {
         Ok(decision) => decision,
         Err(error) if store::ward_audit_capacity_failure(&error).is_some() => {
@@ -132,6 +484,16 @@ pub(in crate::api) fn restore(
                 store::ward_audit_capacity_failure(&error).expect("typed capacity failure"),
                 Some(false),
             );
+        }
+        Err(error)
+            if publication_row_quota_failure(&error)
+                || crate::proposal_store::recorded_stage_quota_failure(&error)
+                || crate::proposal_store::quota_failure(&error).is_some() =>
+        {
+            return refused(503, "restore-publication-capacity-exceeded");
+        }
+        Err(error) if crate::proposal_store::recorded_stage_proof_failure(&error) => {
+            return refused(409, "restore-artifacts-ambiguous");
         }
         Err(error) => return Err(error),
     };
@@ -156,7 +518,17 @@ pub(in crate::api) fn restore(
                 pause_threads_final_commit_fixture(home)?;
             }
             // Keep the proposal-store lock from census through no-clobber publication.
-            if let Err(error) = item.lock.publish(home, &item.path, &item.bytes) {
+            if let Err(error) =
+                item.lock
+                    .retire_recorded_stages(home, &item.retired_stages, &item.bytes)
+            {
+                log::warn!("restore could not retire verified old stages for {id}: {error}");
+                return refused(503, "restore-publication-unconfirmed");
+            }
+            if let Err(error) =
+                item.lock
+                    .publish_recorded(home, &item.path, &item.stage_name, &item.bytes)
+            {
                 log::warn!("restore validated but publication not confirmed for {id}: {error}");
                 return refused(503, "restore-publication-unconfirmed");
             }
@@ -166,6 +538,63 @@ pub(in crate::api) fn restore(
                 .exists()
             {
                 pause_threads_final_commit_fixture(home)?;
+            }
+            if let Err(error) = store::durable_transaction(&conn, || {
+                anyhow::ensure!(
+                    item.lock
+                        .verify_and_sync_recorded_pending(home, &item.path, &item.bytes)?,
+                    "restoration pending bytes changed before confirmation"
+                );
+                anyhow::ensure!(
+                    post_marker_receipt_pairs(
+                        &conn,
+                        ReplayCopy::Any,
+                        Some(&id.to_string()),
+                        None,
+                        true
+                    )?
+                    .contains(&id.to_string()),
+                    "restoration history changed before confirmation"
+                );
+                let Some(current) = proven_window(&conn, &id.to_string(), None)? else {
+                    anyhow::bail!("restoration opening changed before confirmation");
+                };
+                anyhow::ensure!(
+                    current.replay_digest == crate::threads_gate::sha256_hex(&item.bytes),
+                    "restoration replay binding changed before confirmation"
+                );
+                let replay: Option<Vec<u8>> = conn.query_row(
+                    "SELECT envelope FROM coven_window_replay WHERE proposal_id=?1 AND typeof(envelope)='blob'",
+                    [id.to_string()], |row| row.get(0),
+                ).optional()?;
+                anyhow::ensure!(
+                    replay.as_deref() == Some(item.bytes.as_slice()),
+                    "restoration replay copy changed before confirmation"
+                );
+                anyhow::ensure!(
+                    matches!(committed_receipt(&conn, &id.to_string(), &current)?,
+                    CommittedReceipt::Matching { row, .. } if row == item.audit),
+                    "restoration receipt changed before confirmation"
+                );
+                anyhow::ensure!(
+                    conn.execute(
+                        "UPDATE coven_restore_publications
+                         SET state='durable', state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                         WHERE publication_id=?1 AND state='prepared' AND proposal_id=?2
+                           AND restore_receipt_id=?3 AND stage_name=?4",
+                        rusqlite::params![
+                            item.publication_id,
+                            id.to_string(),
+                            item.audit,
+                            &item.stage_name
+                        ],
+                    )? == 1,
+                    "restoration publication state changed before confirmation"
+                );
+                Ok(())
+            }) {
+                log::warn!("restore published but confirmation not durable for {id}: {error}");
+                return refused(503, "restore-publication-unconfirmed");
             }
             json_response(
                 200,
@@ -183,29 +612,32 @@ fn validate(
 ) -> Result<Decision> {
     use Decision::Refused;
     let id = proposal.to_string();
-    if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(&id), None)?.contains(&id) {
+    if !post_marker_receipt_pairs(conn, ReplayCopy::Any, Some(&id), None, true)?.contains(&id) {
         return Ok(Refused("restore-history-invalid"));
     }
     let Some(window) = proven_window(conn, &id, None)? else {
         return Ok(Refused("restore-history-invalid"));
     };
     let lock = crate::proposal_store::lock_for_restore(home)?;
-    if !matches!(damaged_artifacts_locked(home, proposal), Ok(Some(_))) {
+    if !matches!(
+        damaged_artifacts_locked(home, conn, proposal, true),
+        Ok(Some(_))
+    ) {
         return Ok(Refused("restore-artifacts-ambiguous"));
     }
     if !crate::ward_audit_census::restore_history_clean(conn, home, proposal).unwrap_or(false) {
         return Ok(Refused("restore-history-invalid"));
     }
-    let bytes: Option<Vec<u8>> = conn
+    let replay: Option<(Vec<u8>, i64)> = conn
         .query_row(
-            "SELECT r.envelope FROM coven_window_replay r JOIN ward_audit s ON s.id=r.submission_id
+            "SELECT r.envelope,r.submission_id FROM coven_window_replay r JOIN ward_audit s ON s.id=r.submission_id
          WHERE r.proposal_id=?1 AND s.proposal_id=?1 AND s.event_type='proposal_submitted'
            AND typeof(r.envelope)='blob' AND length(r.envelope) BETWEEN 1 AND ?2",
             rusqlite::params![id, crate::proposal_store::MAX_PENDING_PROPOSAL_BYTES as i64],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(bytes) = bytes else {
+    let Some((bytes, submission_id)) = replay else {
         return Ok(Refused("restore-evidence-missing"));
     };
     let BoundCopy::Usable(document) =
@@ -300,6 +732,42 @@ fn validate(
             conn.last_insert_rowid()
         }
     };
+    ensure_publication_row_capacity(conn, &id)?;
+    lock.check_recorded_stage_capacity(home, &path, bytes.len() as u64)?;
+    let retired_stages = conn
+        .prepare(
+            "SELECT stage_name FROM coven_restore_publications
+             WHERE proposal_id=?1 AND state IN ('prepared','retired') ORDER BY publication_id",
+        )?
+        .query_map([&id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    lock.verify_recorded_stages(home, &retired_stages, &bytes)
+        .context(crate::proposal_store::RecordedStageProofFailure)?;
+    conn.execute(
+        "UPDATE coven_restore_publications SET state='retired',
+         state_changed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+         WHERE proposal_id=?1 AND state='prepared'",
+        [&id],
+    )?;
+    let stage_name = format!(".restore-{}.staged", Uuid::new_v4());
+    let pending_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("restoration pending file has no UTF-8 basename")?;
+    conn.execute(
+        "INSERT INTO coven_restore_publications
+         (proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+         VALUES (?1,?2,?3,?4,?5,?6,'prepared')",
+        rusqlite::params![
+            id,
+            submission_id,
+            audit,
+            stage_name,
+            pending_name,
+            window.replay_digest
+        ],
+    )?;
+    let publication_id = conn.last_insert_rowid();
     #[cfg(feature = "threads-test-clock")]
     if home
         .join("test-fixtures/threads-deterministic-clock/restore-before-commit")
@@ -312,5 +780,8 @@ fn validate(
         path,
         bytes,
         audit,
+        publication_id,
+        stage_name,
+        retired_stages,
     }))
 }
