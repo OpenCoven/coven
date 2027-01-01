@@ -384,6 +384,15 @@ pub(super) fn refresh_copy(coven_home: &Path, conn: &Connection) -> Result<()> {
     refresh_with(coven_home, conn, save_file)
 }
 
+#[cfg(test)]
+pub(super) fn refresh_copy_with(
+    coven_home: &Path,
+    conn: &Connection,
+    publish: impl FnMut(&Path, &CovenCallsFile) -> Result<String>,
+) -> Result<()> {
+    refresh_with(coven_home, conn, publish)
+}
+
 fn refresh_with(
     coven_home: &Path,
     conn: &Connection,

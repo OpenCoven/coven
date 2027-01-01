@@ -2172,4 +2172,118 @@ mod tests {
             "cancelled"
         );
     }
+
+    #[test]
+    fn second_settler_waits_for_in_flight_copy_writer_without_double_writing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let home = Home::new();
+        home.session("sess-lock", "killed");
+        let call_id = home.call("sess-lock");
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let (in_publish_tx, in_publish_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let first_home = home.path().to_path_buf();
+        let first_publishes = Arc::clone(&publishes);
+        let first = std::thread::spawn(move || {
+            let conn = crate::store::open_store(&crate::api::store_path(&first_home)).unwrap();
+            settle_session_with(&first_home, &conn, "sess-lock", None, |path, conn| {
+                ledger::refresh_copy_with(path, conn, |file_path, file| {
+                    in_publish_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    first_publishes.fetch_add(1, Ordering::SeqCst);
+                    save_file(file_path, file)
+                })
+            })
+            .unwrap()
+        });
+
+        in_publish_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("first settler holds the copy lock inside publish");
+
+        // While the winner holds the copy lock before writing, launch the second settler.
+        let second_home = home.path().to_path_buf();
+        let second_publishes = Arc::clone(&publishes);
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let conn = crate::store::open_store(&crate::api::store_path(&second_home)).unwrap();
+            let changed =
+                settle_session_with(&second_home, &conn, "sess-lock", None, |path, conn| {
+                    ledger::refresh_copy_with(path, conn, |file_path, file| {
+                        second_publishes.fetch_add(1, Ordering::SeqCst);
+                        save_file(file_path, file)
+                    })
+                })
+                .unwrap();
+            let observed = load_file(&calls_path(&second_home)).unwrap().calls;
+            second_done_tx.send((changed, observed)).unwrap();
+        });
+
+        // Release the winner to finish writing and committing `copied_revision`.
+        release_tx.send(()).unwrap();
+        let (second_changed, observed) = second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("second settler completed after lock release");
+        assert!(first.join().expect("first settler joined"));
+        second.join().expect("second settler joined");
+
+        assert!(!second_changed, "only the first settler changed SQLite");
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].id, call_id);
+        assert_eq!(observed[0].status, "cancelled");
+        assert_eq!(observed[0].ended_at.as_deref(), Some(ENDED));
+        assert_eq!(
+            publishes.load(Ordering::SeqCst),
+            1,
+            "the second settler observes the published copy without rewriting it"
+        );
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+    }
+
+    #[test]
+    fn both_winner_orderings_preserve_exact_once_settlement_and_terminal_time() {
+        for winner in ["exit_first", "kill_first"] {
+            let home = Home::new();
+            home.session("sess-order", "killed");
+            let call_id = home.call("sess-order");
+            let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let first_home = home.path().to_path_buf();
+
+            let first = std::thread::spawn(move || {
+                let conn = crate::store::open_store(&crate::api::store_path(&first_home)).unwrap();
+                settle_session_with(&first_home, &conn, "sess-order", None, |path, conn| {
+                    committed_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    ledger::refresh_copy(path, conn)
+                })
+                .unwrap()
+            });
+
+            committed_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("winning settler committed");
+
+            let second_changed =
+                settle_session(home.path(), &home.conn, "sess-order", Some("late-ignored"))
+                    .unwrap();
+            let direct = load_file(&calls_path(home.path())).unwrap().calls;
+            assert_eq!(direct[0].id, call_id, "{winner}");
+            assert_eq!(direct[0].status, "cancelled", "{winner}");
+            assert_eq!(direct[0].ended_at.as_deref(), Some(ENDED), "{winner}");
+            assert_eq!(direct[0].artifact, None, "{winner}");
+
+            release_tx.send(()).unwrap();
+            let first_changed = first.join().expect("winner joined");
+            assert_eq!(
+                (first_changed, second_changed),
+                (true, false),
+                "exact-once settlement for {winner}"
+            );
+            assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+        }
+    }
 }
