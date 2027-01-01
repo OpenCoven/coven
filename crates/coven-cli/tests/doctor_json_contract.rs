@@ -137,6 +137,7 @@ fn doctor_json_is_stable_redacted_and_stdout_pure() -> anyhow::Result<()> {
             // check below it describes a different binary than the operator
             // thinks they are running.
             "install:conflicts",
+            "store",
             "daemon",
             "repo:alias_a",
             "repo:alias_b",

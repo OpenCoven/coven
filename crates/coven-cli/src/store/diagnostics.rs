@@ -39,7 +39,6 @@ impl std::error::Error for StoreFileTypeError {}
 
 /// Fixed classification for a confirmed SQLite store readability or lock
 /// condition.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StoreDiagnosticClass {
     /// SQLite `SQLITE_NOTADB` (code 26): file is not a valid SQLite database.
@@ -56,8 +55,8 @@ pub(crate) enum StoreDiagnosticClass {
     Unreadable,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl StoreDiagnosticClass {
+    #[cfg(test)]
     pub(crate) const ALL: [Self; 5] = [
         Self::NotADatabase,
         Self::Corrupt,
@@ -148,7 +147,6 @@ impl StoreDiagnosticClass {
 }
 
 /// Read-only store readability status reported by `coven doctor`.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StoreReadability {
     Healthy,
@@ -156,7 +154,6 @@ pub(crate) enum StoreReadability {
     Diagnosed(StoreDiagnosticClass),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl StoreReadability {
     pub(crate) const fn is_blocking(self) -> bool {
         match self {
@@ -199,7 +196,6 @@ impl StoreReadability {
 /// Pure classifier mapping a typed SQLite or I/O error in an `anyhow::Error`
 /// chain to a fixed [`StoreDiagnosticClass`]. Never inspects error message
 /// text, so raw paths or SQLite strings cannot steer classification.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_store_error(error: &anyhow::Error) -> Option<StoreDiagnosticClass> {
     for cause in error.chain() {
         if cause.downcast_ref::<StoreFileTypeError>().is_some() {
@@ -221,7 +217,6 @@ pub(crate) fn classify_store_error(error: &anyhow::Error) -> Option<StoreDiagnos
     None
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_rusqlite_error(error: &rusqlite::Error) -> Option<StoreDiagnosticClass> {
     let code = error.sqlite_error_code()?;
     match code {
@@ -242,7 +237,6 @@ pub(crate) fn classify_rusqlite_error(error: &rusqlite::Error) -> Option<StoreDi
 /// Refines [`classify_store_error`] with non-descriptor permission checks when
 /// SQLite reports `SQLITE_CANTOPEN` (code 14) on an existing store whose OS
 /// permissions deny access.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_store_error_for_path(
     store_path: &Path,
     error: &anyhow::Error,
@@ -258,7 +252,6 @@ pub(crate) fn classify_store_error_for_path(
     Some(class)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn error_has_sqlite_code(error: &anyhow::Error, expected: ErrorCode) -> bool {
     error.chain().any(|cause| {
         cause
@@ -268,7 +261,6 @@ fn error_has_sqlite_code(error: &anyhow::Error, expected: ErrorCode) -> bool {
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
@@ -276,7 +268,6 @@ pub(crate) fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-#[cfg_attr(not(test), allow(dead_code))]
 fn unix_access_denied(path: &Path, require_write: bool) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -301,12 +292,10 @@ fn unix_access_denied(path: &Path, require_write: bool) -> bool {
 }
 
 #[cfg(not(unix))]
-#[cfg_attr(not(test), allow(dead_code))]
 fn unix_access_denied(_path: &Path, _require_write: bool) -> bool {
     false
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn store_lacks_permissions(store_path: &Path, require_write: bool) -> bool {
     for candidate in [
         store_path.to_path_buf(),
@@ -334,14 +323,12 @@ fn store_lacks_permissions(store_path: &Path, require_write: bool) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 struct SidecarState {
     wal_exists: bool,
     shm_exists: bool,
     hot_journal: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn inspect_sidecars(store_path: &Path) -> Result<SidecarState, StoreDiagnosticClass> {
     let mut state = SidecarState::default();
     for (suffix, flag) in [
@@ -378,7 +365,6 @@ fn inspect_sidecars(store_path: &Path) -> Result<SidecarState, StoreDiagnosticCl
 /// `immutable=1`. Used exclusively on cleanly closed stores with no `-wal`,
 /// `-shm`, or hot `-journal` sidecars so a read-only probe never creates
 /// sidecar files on disk.
-#[cfg_attr(not(test), allow(dead_code))]
 fn sqlite_immutable_uri(path: &Path) -> Option<String> {
     let raw = path.to_str()?;
     let normalized = if cfg!(windows) {
@@ -414,7 +400,6 @@ fn sqlite_immutable_uri(path: &Path) -> Option<String> {
 /// handle without opening or closing any raw OS file descriptor (preserving
 /// in-process POSIX `fcntl` locks) and returns `true` iff the database file
 /// declares WAL format version `[2, 2]`.
-#[cfg_attr(not(test), allow(dead_code))]
 fn sqlite_connection_header_is_wal(conn: &Connection) -> bool {
     use rusqlite::ffi;
 
@@ -448,7 +433,6 @@ fn sqlite_connection_header_is_wal(conn: &Connection) -> bool {
     read_rc == ffi::SQLITE_OK && header[18..20] == [2, 2]
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn probe_immutable_closed_store(resolved_path: &Path) -> Result<Option<bool>, rusqlite::Error> {
     let Some(uri) = sqlite_immutable_uri(resolved_path) else {
         return Ok(None);
@@ -466,7 +450,6 @@ fn probe_immutable_closed_store(resolved_path: &Path) -> Result<Option<bool>, ru
     Ok(Some(sqlite_connection_header_is_wal(&conn)))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn probe_live_read_only_store(resolved_path: &Path) -> Result<(), rusqlite::Error> {
     let conn = Connection::open_with_flags(
         resolved_path,
@@ -483,7 +466,6 @@ fn probe_live_read_only_store(resolved_path: &Path) -> Result<(), rusqlite::Erro
 /// Inspects `COVEN_HOME/coven.sqlite3` and its sidecars read-only without
 /// creating files, mutating database bytes, or opening raw file descriptors
 /// that could disturb SQLite locks.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn inspect_store_readability(coven_home: &Path) -> StoreReadability {
     let store_path = coven_home.join(STORE_FILE_NAME);
     match fs::symlink_metadata(&store_path) {
