@@ -66,39 +66,97 @@ fn daemon_report(home: &Path) -> Value {
     }
 }
 
-fn audit_report(path: &Path) -> Value {
-    match inspect(path) {
-        Ok(report) => report,
-        Err(error) => {
-            let code = error
-                .downcast_ref::<rusqlite::Error>()
-                .and_then(|e| e.sqlite_error_code());
-            let state = match code {
-                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "busy",
-                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => "damaged",
-                _ if error.downcast_ref::<std::io::Error>().is_some() => "unverified",
-                _ if error.downcast_ref::<rusqlite::Error>().is_none() => "inconsistent",
-                _ => "unverified",
-            };
-            json!({"state":state})
+/// Structured read-only Ward audit schema classification shared by
+/// `coven doctor --compatibility --json` and `coven bootstrap --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuditSchemaStatus {
+    pub state: &'static str,
+    pub code: &'static str,
+    pub version: Option<&'static str>,
+}
+
+impl AuditSchemaStatus {
+    const fn new(state: &'static str, code: &'static str, version: Option<&'static str>) -> Self {
+        Self {
+            state,
+            code,
+            version,
         }
     }
 }
 
-fn inspect(path: &Path) -> Result<Value> {
+pub(crate) fn inspect_audit_schema_status(path: &Path) -> AuditSchemaStatus {
+    match inspect(path) {
+        Ok(status) => status,
+        Err(error) => {
+            let code = error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code());
+            match code {
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                    AuditSchemaStatus::new("busy", "WARD_AUDIT_SCHEMA_STATE_BUSY", None)
+                }
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                    AuditSchemaStatus::new("damaged", "WARD_AUDIT_SCHEMA_STATE_DAMAGED", None)
+                }
+                _ if error.downcast_ref::<std::io::Error>().is_some() => {
+                    AuditSchemaStatus::new("unverified", "WARD_AUDIT_SCHEMA_STATE_UNVERIFIED", None)
+                }
+                _ if error.downcast_ref::<rusqlite::Error>().is_none() => AuditSchemaStatus::new(
+                    "inconsistent",
+                    "WARD_AUDIT_SCHEMA_STATE_INCONSISTENT",
+                    None,
+                ),
+                _ => {
+                    AuditSchemaStatus::new("unverified", "WARD_AUDIT_SCHEMA_STATE_UNVERIFIED", None)
+                }
+            }
+        }
+    }
+}
+
+fn audit_report(path: &Path) -> Value {
+    let status = inspect_audit_schema_status(path);
+    match status.version {
+        Some(version) => json!({"state": status.state, "version": version}),
+        None => json!({"state": status.state}),
+    }
+}
+
+fn inspect(path: &Path) -> Result<AuditSchemaStatus> {
     match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(json!({"state":"absent"})),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(AuditSchemaStatus::new(
+                "absent",
+                "WARD_AUDIT_SCHEMA_STATE_ABSENT",
+                None,
+            ))
+        }
         Ok(info) if info.is_file() && info.len() > 0 => (),
-        _ => return Ok(json!({"state":"unverified"})),
+        _ => {
+            return Ok(AuditSchemaStatus::new(
+                "unverified",
+                "WARD_AUDIT_SCHEMA_STATE_UNVERIFIED",
+                None,
+            ))
+        }
     }
     // The standard store opener also changes permissions. This probe must not.
     // SQLite NOFOLLOW checks every path component. Resolve directory aliases
     // such as /var on macOS, but never follow a substituted database leaf.
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(json!({"state":"unverified"}));
+        return Ok(AuditSchemaStatus::new(
+            "unverified",
+            "WARD_AUDIT_SCHEMA_STATE_UNVERIFIED",
+            None,
+        ));
     };
     let Ok(parent) = parent.canonicalize() else {
-        return Ok(json!({"state":"unverified"}));
+        return Ok(AuditSchemaStatus::new(
+            "unverified",
+            "WARD_AUDIT_SCHEMA_STATE_UNVERIFIED",
+            None,
+        ));
     };
     let path = parent.join(name);
     inspect_snapshot(&path)
@@ -136,12 +194,16 @@ fn source(path: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-fn inspect_snapshot(path: &Path) -> Result<Value> {
+fn inspect_snapshot(path: &Path) -> Result<AuditSchemaStatus> {
     use std::io::{Read, Seek};
     let wal = sibling(path, "-wal");
     let journal = sibling(path, "-journal");
     if stamp(&journal)?.is_some_and(|(len, _)| len > 0) {
-        return Ok(json!({"state":"journal_present"}));
+        return Ok(AuditSchemaStatus::new(
+            "journal_present",
+            "WARD_AUDIT_SCHEMA_STATE_JOURNAL_PRESENT",
+            None,
+        ));
     }
     let before = [stamp(path)?, stamp(&wal)?];
     let mut db = source(path)?;
@@ -163,7 +225,11 @@ fn inspect_snapshot(path: &Path) -> Result<Value> {
     for (i, original) in [path, &wal].into_iter().enumerate() {
         if let Some((size, _)) = before[i] {
             if size > budget {
-                return Ok(json!({"state":"snapshot_limit"}));
+                return Ok(AuditSchemaStatus::new(
+                    "snapshot_limit",
+                    "WARD_AUDIT_SCHEMA_STATE_SNAPSHOT_LIMIT",
+                    None,
+                ));
             }
             budget -= size;
             let input = if i == 0 {
@@ -178,17 +244,25 @@ fn inspect_snapshot(path: &Path) -> Result<Value> {
             };
             let mut output = fs::File::create_new(name)?;
             if std::io::copy(&mut input.take(size), &mut output)? != size {
-                return Ok(json!({"state":"busy"}));
+                return Ok(AuditSchemaStatus::new(
+                    "busy",
+                    "WARD_AUDIT_SCHEMA_STATE_BUSY",
+                    None,
+                ));
             }
         }
     }
     if before != [stamp(path)?, stamp(&wal)?] || stamp(&journal)?.is_some_and(|(len, _)| len > 0) {
-        return Ok(json!({"state":"busy"}));
+        return Ok(AuditSchemaStatus::new(
+            "busy",
+            "WARD_AUDIT_SCHEMA_STATE_BUSY",
+            None,
+        ));
     }
     inspect_connection(&snapshot)
 }
 
-fn inspect_connection(path: &Path) -> Result<Value> {
+fn inspect_connection(path: &Path) -> Result<AuditSchemaStatus> {
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -198,15 +272,25 @@ fn inspect_connection(path: &Path) -> Result<Value> {
     let tx = conn.transaction()?;
     let fingerprint = store::inspect_audit_schema(&tx)?;
     Ok(match fingerprint.as_str() {
-        WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 => json!({"state":"current","version":"0.3.0"}),
-        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => {
-            json!({"state":"migration_required","version":"0.2.0"})
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V030 => AuditSchemaStatus::new(
+            "current",
+            "WARD_AUDIT_SCHEMA_STATE_CURRENT_V030",
+            Some("0.3.0"),
+        ),
+        WARD_AUDIT_SCHEMA_STATE_CURRENT_V020 => AuditSchemaStatus::new(
+            "migration_required",
+            "WARD_AUDIT_SCHEMA_STATE_CURRENT_V020",
+            Some("0.2.0"),
+        ),
+        WARD_AUDIT_SCHEMA_STATE_LEGACY_V013 => AuditSchemaStatus::new(
+            "migration_required",
+            "WARD_AUDIT_SCHEMA_STATE_LEGACY_V013",
+            Some("0.1.3"),
+        ),
+        WARD_AUDIT_SCHEMA_STATE_MISSING => {
+            AuditSchemaStatus::new("missing_table", "WARD_AUDIT_SCHEMA_STATE_MISSING", None)
         }
-        WARD_AUDIT_SCHEMA_STATE_LEGACY_V013 => {
-            json!({"state":"migration_required","version":"0.1.3"})
-        }
-        WARD_AUDIT_SCHEMA_STATE_MISSING => json!({"state":"missing_table"}),
-        _ => json!({"state":"unknown"}),
+        _ => AuditSchemaStatus::new("unknown", "WARD_AUDIT_SCHEMA_STATE_UNKNOWN", None),
     })
 }
 
@@ -302,6 +386,36 @@ mod tests {
         conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_SQL)?;
         conn.execute_batch("PRAGMA foreign_keys=OFF; CREATE TABLE orphan(id INTEGER REFERENCES ward_audit(id)); INSERT INTO orphan VALUES(42)")?;
         assert_eq!(audit_report(&path)["state"], "inconsistent");
+        Ok(())
+    }
+
+    #[test]
+    fn structured_status_reports_exact_codes_for_current_and_legacy_schemas() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(STORE_FILE_NAME);
+        assert_eq!(
+            inspect_audit_schema_status(&path),
+            AuditSchemaStatus::new("absent", "WARD_AUDIT_SCHEMA_STATE_ABSENT", None)
+        );
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_SCHEMA_SQL)?;
+        assert_eq!(
+            inspect_audit_schema_status(&path),
+            AuditSchemaStatus::new(
+                "current",
+                "WARD_AUDIT_SCHEMA_STATE_CURRENT_V030",
+                Some("0.3.0")
+            )
+        );
+        conn.execute_batch(coven_threads_core::WARD_AUDIT_ROLLBACK_V030_SQL)?;
+        assert_eq!(
+            inspect_audit_schema_status(&path),
+            AuditSchemaStatus::new(
+                "migration_required",
+                "WARD_AUDIT_SCHEMA_STATE_CURRENT_V020",
+                Some("0.2.0")
+            )
+        );
         Ok(())
     }
 }
