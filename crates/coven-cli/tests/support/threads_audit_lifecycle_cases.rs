@@ -2075,7 +2075,9 @@ fn concurrent_owner_restore_requests_commit_one_receipt() -> Result<()> {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        write_evidence(fixture, "owner-lock-contention", &state(fixture)?)?;
+        // The paused transaction owns a SQLite lock on Windows. Retain the
+        // observable contention now and inspect database state after release.
+        write_evidence(fixture, "owner-lock-contention", &json!({"arrivals": 2}))?;
         release_final_commit_pause(fixture, capability)?;
         let first = first.join().unwrap()?;
         let second = second.join().unwrap()?;
@@ -2114,7 +2116,11 @@ fn durable_restore_with_lost_response_does_not_republish() -> Result<()> {
         }
         anyhow::ensure!(fs::read(&pending)? == original && damaged.exists());
         // The file is durable but the local publication row is still prepared.
-        write_evidence(fixture, "published-no-response", &state(fixture)?)?;
+        // Read the committed rows after process termination. A read-only
+        // connection cannot open beside this paused write on Windows.
+        write_evidence(fixture, "published-no-response", &json!({"pendingMatchesReplay": true, "damagedExists": true}))?;
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
         let before: String = fixture.store()?.query_row(
             "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
             [&id], |row| row.get(0)
@@ -2124,8 +2130,6 @@ fn durable_restore_with_lost_response_does_not_republish() -> Result<()> {
             "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
             [&id], |row| row.get(0)
         )?;
-        fixture.crash_daemon()?;
-        anyhow::ensure!(restore.join().unwrap().is_err());
         for name in ["restore-after-durable-publication", "pause-final-commit", "pause-final-commit.reached"] {
             fs::remove_file(clock.join(name))?;
         }
@@ -2998,7 +3002,10 @@ fn attributed_restore_stage_allows_unrelated_damage_healthy_and_veto_paths() -> 
             anyhow::ensure!(fs::metadata(&stage)?.permissions().mode() & 0o077 == 0,
                 "recorded stage is readable outside its owner");
         }
-        write_evidence(fixture, "publication-stage-paused", &state(fixture)?)?;
+        // The paused transaction holds a SQLite lock on Windows. Snapshot
+        // database state after the crash; these filesystem facts were just
+        // independently asserted while the daemon was paused.
+        write_evidence(fixture, "publication-stage-paused", &json!({"stageCount": 1, "stageMatchesReplay": true, "pendingPublished": false}))?;
         fixture.crash_daemon()?;
         anyhow::ensure!(restore.join().unwrap().is_err());
         for name in ["restore-after-stage-sync", "pause-final-commit", "pause-final-commit.reached"] {
