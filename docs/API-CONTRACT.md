@@ -2146,8 +2146,9 @@ for less.
 
 `~/.coven/cave-coven-calls.json` is a transitional copy of the whole history,
 for programs that read the file directly and for an older Coven. Coven
-rewrites it after each call it records or closes. New clients must use the
-routes above.
+rewrites it after each call it records or closes, and a concurrent settler
+(such as Stop racing with process exit) waits for or publishes a lagging copy
+before returning. New clients must use the routes above.
 
 - **The copy can be behind.** When it cannot be written, the call is still
   stored and Coven prints a warning. It is written again at the next change or
