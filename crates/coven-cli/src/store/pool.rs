@@ -12,15 +12,47 @@ use anyhow::{bail, ensure, Context, Result};
 use parking_lot::{FairMutex, Mutex};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_READ_CONNECTIONS: usize = 16;
 const DEFAULT_WRITE_BUDGET: Duration = Duration::from_secs(5);
+const OBSERVER_BUSY_TIMEOUT: Duration = Duration::ZERO;
+
+static NEXT_OBSERVER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoreRevision {
+    observer_generation: u64,
+    data_version: i64,
+}
+
+#[cfg(test)]
+impl StoreRevision {
+    pub(crate) fn observer_generation(self) -> u64 {
+        self.observer_generation
+    }
+
+    pub(crate) fn data_version(self) -> i64 {
+        self.data_version
+    }
+}
+
+struct RevisionObserver {
+    path: PathBuf,
+    generation: u64,
+    conn: Connection,
+}
+
+fn next_observer_generation() -> u64 {
+    NEXT_OBSERVER_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Default)]
 pub(crate) struct StorePool {
     readers: Mutex<Vec<(PathBuf, Connection)>>,
     writer: FairMutex<Option<(PathBuf, Connection)>>,
+    revision_observer: Mutex<Option<RevisionObserver>>,
 }
 
 impl StorePool {
@@ -95,10 +127,54 @@ impl StorePool {
         Ok(result)
     }
 
+    /// Observe SQLite's own commit revision for `path` using a single pooled
+    /// read-only observer connection (`PRAGMA data_version`).
+    ///
+    /// Reading database state through SQLite instead of opening `.sqlite3`,
+    /// `-wal`, or `-shm` files directly preserves POSIX `fcntl` advisory locks
+    /// held by every other SQLite connection in this process. Returns `Ok(None)`
+    /// when the store does not exist yet, the observer slot is already busy, or
+    /// SQLite reports contention/error so callers fall through to a normal read.
+    pub(crate) fn observe_store_revision(&self, path: &Path) -> Result<Option<StoreRevision>> {
+        let Some(mut slot) = self.revision_observer.try_lock() else {
+            return Ok(None);
+        };
+        let observer = match slot.take() {
+            Some(observer)
+                if observer.path == path
+                    && validate_reusable_connection(&observer.conn, path, true)
+                        .unwrap_or(false) =>
+            {
+                observer
+            }
+            _ => match open_revision_observer(path)? {
+                Some(observer) => observer,
+                None => return Ok(None),
+            },
+        };
+        let data_version: i64 = match observer
+            .conn
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+        {
+            Ok(version) => version,
+            Err(_) => return Ok(None),
+        };
+        if !observer.conn.is_autocommit() || !observer.conn.is_readonly("main").unwrap_or(false) {
+            return Ok(None);
+        }
+        let revision = StoreRevision {
+            observer_generation: observer.generation,
+            data_version,
+        };
+        *slot = Some(observer);
+        Ok(Some(revision))
+    }
+
     /// Drop all idle pooled connections (for example before `VACUUM`).
     pub(crate) fn clear(&self) {
         self.readers.lock().clear();
         self.writer.lock().take();
+        self.revision_observer.lock().take();
     }
 
     fn pop_reader(&self, path: &Path) -> Option<Connection> {
@@ -113,6 +189,27 @@ impl StorePool {
             readers.push((path.to_owned(), conn));
         }
     }
+}
+
+fn open_revision_observer(path: &Path) -> Result<Option<RevisionObserver>> {
+    if !super::existing_store_file_present(path)? {
+        return Ok(None);
+    }
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        super::ensure_private_store_directory(parent)?;
+    }
+    let Some(conn) = super::open_existing_store_read_only(path)? else {
+        return Ok(None);
+    };
+    conn.busy_timeout(OBSERVER_BUSY_TIMEOUT)?;
+    if !validate_reusable_connection(&conn, path, true)? {
+        return Ok(None);
+    }
+    Ok(Some(RevisionObserver {
+        path: path.to_owned(),
+        generation: next_observer_generation(),
+        conn,
+    }))
 }
 
 /// Confirm that a pooled connection still refers to the live, private store
@@ -277,6 +374,54 @@ mod tests {
             Ok(conn.query_row("SELECT id FROM sessions LIMIT 1", [], |row| row.get(0))?)
         })?;
         assert_eq!(second_id, "new");
+        Ok(())
+    }
+
+    #[test]
+    fn revision_observer_tracks_commits_with_read_only_connection() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("coven.sqlite3");
+        let _init = super::super::open_store(&path)?;
+        drop(_init);
+
+        let pool = StorePool::default();
+        let initial = pool
+            .observe_store_revision(&path)?
+            .expect("initialized store yields a revision");
+        let unchanged = pool
+            .observe_store_revision(&path)?
+            .expect("repeated observation stays valid");
+        assert_eq!(initial, unchanged);
+        {
+            let guard = pool.revision_observer.lock();
+            let observer = guard.as_ref().expect("observer connection cached");
+            assert!(observer.conn.is_readonly("main")?);
+            assert!(observer.conn.execute_batch("CREATE TABLE nope(x)").is_err());
+        }
+
+        pool.with_write_connection(&path, |conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES ('obs-1', '/tmp', 'codex', 'observer', 'running', '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })?;
+
+        let after_commit = pool
+            .observe_store_revision(&path)?
+            .expect("post-commit revision");
+        assert_eq!(
+            after_commit.observer_generation(),
+            initial.observer_generation()
+        );
+        assert_ne!(after_commit.data_version(), initial.data_version());
+        assert_ne!(after_commit, initial);
+        assert_eq!(
+            pool.observe_store_revision(&path)?,
+            Some(after_commit),
+            "subsequent unchanged observation keeps the post-commit revision"
+        );
         Ok(())
     }
 }
