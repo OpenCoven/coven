@@ -770,4 +770,48 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn store_startup_failure_preserves_expired_deadline_and_never_overrides_healthy_result(
+    ) -> Result<()> {
+        for class in StoreDiagnosticClass::ALL {
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(Failure::Store(class))?;
+            let observer = Observer {
+                failure: Some(rx),
+                wake: None,
+                fresh: None,
+            };
+            // Health remains authoritative even if a store failure was cached.
+            let healthy: Result<&str> = observer.enrich(
+                Ok("healthy-daemon"),
+                LifecycleDeadline::from_instant(Instant::now()),
+            );
+            assert_eq!(healthy?, "healthy-daemon");
+
+            // A pre-observed store failure still enriches an already-expired
+            // failed health result without adding any diagnostic wait window.
+            let (tx, rx) = mpsc::sync_channel(1);
+            tx.send(Failure::Store(class))?;
+            let observer = Observer {
+                failure: Some(rx),
+                wake: None,
+                fresh: None,
+            };
+            let expired_err = observer
+                .enrich::<()>(
+                    Err(anyhow::anyhow!(
+                        "timed out waiting for Coven daemon startup health"
+                    )),
+                    LifecycleDeadline::from_instant(Instant::now()),
+                )
+                .unwrap_err();
+            assert_eq!(expired_err.to_string(), class.startup_guidance());
+            assert_eq!(
+                expired_err.root_cause().to_string(),
+                "timed out waiting for Coven daemon startup health"
+            );
+        }
+        Ok(())
+    }
 }

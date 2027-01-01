@@ -969,4 +969,112 @@ mod tests {
         assert_eq!(refined, Some(StoreDiagnosticClass::PermissionDenied));
         assert_eq!(sha256_bytes(&fs::read(&db).expect("read db")), before_hash);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_store_readability_rejects_symlinks_resolves_parent_alias_and_checks_sidecar_permissions(
+    ) {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_home = temp.path().join("real-home");
+        fs::create_dir(&real_home).expect("create real home");
+        let real_db = real_home.join(STORE_FILE_NAME);
+        {
+            let conn = Connection::open(&real_db).expect("open real db");
+            conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(id INTEGER);")
+                .expect("init real db");
+        }
+
+        // Symlinked parent directory alias (like `/var` -> `/private/var`) must
+        // still succeed while leaving the closed WAL store closed.
+        let alias_home = temp.path().join("alias-home");
+        symlink(&real_home, &alias_home).expect("symlink parent dir");
+        assert_eq!(
+            inspect_store_readability(&alias_home),
+            StoreReadability::Healthy
+        );
+        assert_eq!(fs::read_dir(&real_home).expect("read_dir").count(), 1);
+
+        // Symlinked database file leaf must be refused as Unreadable.
+        let leaf_symlink_home = temp.path().join("leaf-symlink-home");
+        fs::create_dir(&leaf_symlink_home).expect("create leaf symlink home");
+        symlink(&real_db, leaf_symlink_home.join(STORE_FILE_NAME)).expect("symlink db leaf");
+        assert_eq!(
+            inspect_store_readability(&leaf_symlink_home),
+            StoreReadability::Diagnosed(StoreDiagnosticClass::Unreadable)
+        );
+
+        // Symlinked `-wal` sidecar must be refused as Unreadable.
+        let wal_symlink_home = temp.path().join("wal-symlink-home");
+        fs::create_dir(&wal_symlink_home).expect("create wal symlink home");
+        let wal_target = temp.path().join("external-wal");
+        fs::write(&wal_target, b"synthetic").expect("write target");
+        let wal_db = wal_symlink_home.join(STORE_FILE_NAME);
+        {
+            let conn = Connection::open(&wal_db).expect("open db");
+            conn.execute_batch("CREATE TABLE t(id INTEGER);")
+                .expect("init");
+        }
+        symlink(&wal_target, sibling_path(&wal_db, "-wal")).expect("symlink wal");
+        assert_eq!(
+            inspect_store_readability(&wal_symlink_home),
+            StoreReadability::Diagnosed(StoreDiagnosticClass::Unreadable)
+        );
+
+        // Unreadable `-wal` sidecar (`chmod 000`) reports PermissionDenied.
+        if unsafe { libc::geteuid() } != 0 {
+            let perm_wal_home = temp.path().join("perm-wal-home");
+            fs::create_dir(&perm_wal_home).expect("create perm wal home");
+            let perm_db = perm_wal_home.join(STORE_FILE_NAME);
+            {
+                let conn = Connection::open(&perm_db).expect("open db");
+                conn.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t(id INTEGER);")
+                    .expect("init");
+            }
+            let wal_sidecar = sibling_path(&perm_db, "-wal");
+            fs::write(&wal_sidecar, b"").expect("create wal sidecar");
+            fs::set_permissions(&wal_sidecar, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 wal");
+            let inspected = inspect_store_readability(&perm_wal_home);
+            fs::set_permissions(&wal_sidecar, fs::Permissions::from_mode(0o600))
+                .expect("restore wal mode");
+            assert_eq!(
+                inspected,
+                StoreReadability::Diagnosed(StoreDiagnosticClass::PermissionDenied)
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_store_readability_never_misclassifies_hot_rollback_journal_as_corrupt() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let db = home.path().join(STORE_FILE_NAME);
+        {
+            let conn = Connection::open(&db).expect("open rollback db");
+            conn.execute_batch(
+                "PRAGMA journal_mode = DELETE; CREATE TABLE items(id INTEGER PRIMARY KEY);",
+            )
+            .expect("init rollback db");
+        }
+        // Simulate a non-empty rollback journal present beside a healthy DB.
+        let journal = sibling_path(&db, "-journal");
+        fs::write(&journal, vec![0_u8; 512]).expect("write hot journal fixture");
+        let journal_hash = sha256_bytes(&fs::read(&journal).expect("read journal"));
+        let db_hash = sha256_bytes(&fs::read(&db).expect("read db"));
+
+        let inspected = inspect_store_readability(home.path());
+        assert!(
+            matches!(
+                inspected,
+                StoreReadability::Healthy | StoreReadability::Diagnosed(StoreDiagnosticClass::Busy)
+            ),
+            "hot rollback journal must never report corruption or permission denied: {inspected:?}"
+        );
+        assert_eq!(sha256_bytes(&fs::read(&db).expect("read db")), db_hash);
+        assert_eq!(
+            sha256_bytes(&fs::read(&journal).expect("read journal")),
+            journal_hash
+        );
+    }
 }
