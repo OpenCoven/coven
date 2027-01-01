@@ -1825,6 +1825,47 @@ fn request_restore(fixture: &mut ThreadsFixture, id: &str) -> Result<HttpRespons
 }
 
 #[test]
+fn owner_restoration_records_each_later_publication_under_one_receipt() -> Result<()> {
+    run_lifecycle_journey("restore-publication-identities", |fixture, capability| {
+        let (id, pending, damaged, original) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        let first = request_restore(fixture, &id)?;
+        anyhow::ensure!(first.status == 200 && fs::read(&pending)? == original);
+        write_evidence(fixture, "first-publication", &state(fixture)?)?;
+        fs::remove_file(&pending)?;
+        anyhow::ensure!(damaged.exists());
+        let second = request_restore(fixture, &id)?;
+        anyhow::ensure!(second.status == 200 && fs::read(&pending)? == original);
+        let repeated = request_restore(fixture, &id)?;
+        anyhow::ensure!(repeated.status == 409 && repeated.body["writeApplied"] == json!(false));
+        let conn = fixture.store()?;
+        let rows = conn.prepare(
+            "SELECT publication_id,restore_receipt_id,state FROM coven_restore_publications
+             WHERE proposal_id=?1 ORDER BY publication_id"
+        )?.query_map([&id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let receipt: i64 = conn.query_row(
+            "SELECT id FROM ward_audit WHERE proposal_id=?1 AND event_type='validation_verdict' AND decision='proposal-restore'",
+            [&id], |row| row.get(0)
+        )?;
+        anyhow::ensure!(rows.len() == 2, "expected two distinct publications: {rows:?}");
+        anyhow::ensure!(rows.iter().all(|(_, bound, state)| *bound == Some(receipt) && state == "durable"));
+        drop(conn);
+        fixture.restart_daemon()?;
+        anyhow::ensure!(request_restore(fixture, &id)?.status == 409);
+        let after = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id], |row| row.get::<_, i64>(0)
+        )?;
+        anyhow::ensure!(after == 2 && fs::read(&pending)? == original);
+        anyhow::ensure!(fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE);
+        write_evidence(fixture, "later-publication", &state(fixture)?)?;
+        Ok(())
+    })
+}
+
+#[test]
 fn owner_restore_replays_only_bound_bytes_and_preserves_veto() -> Result<()> {
     for (name, untrusted) in [("restore-quarantine", false), ("restore-untrusted", true)] {
         run_lifecycle_journey(name, |fixture, capability| {
