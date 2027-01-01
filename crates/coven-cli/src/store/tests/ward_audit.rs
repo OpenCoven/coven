@@ -3,6 +3,50 @@ use super::*;
 const TEST_WARD_AUDIT_CAPACITY_BYTES: i64 = 256 * 1024 * 1024;
 const TEST_WARD_AUDIT_WAL_LIMIT_BYTES: i64 = 128 * 1024 * 1024;
 const TEST_WARD_AUDIT_JOURNAL_RETAIN_BYTES: i64 = 16 * 1024 * 1024;
+
+#[test]
+fn restore_publication_schema_is_idempotent_and_rejects_foreign_key_or_shape_drift() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("publication.sqlite3");
+    let conn = open_store(&path)?;
+    let table: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coven_restore_publications'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(table.contains("restore_receipt_id INTEGER REFERENCES ward_audit(id)"));
+    assert!(table.contains("submission_id INTEGER NOT NULL REFERENCES ward_audit(id)"));
+    assert!(table.contains("stage_name TEXT NOT NULL UNIQUE"));
+    let bad_reference = conn.execute(
+        "INSERT INTO coven_restore_publications
+         (publication_id,proposal_id,submission_id,restore_receipt_id,stage_name,pending_name,replay_sha256,state)
+         VALUES ('00000000-0000-0000-0000-000000000001','00000000-0000-0000-0000-000000000002',999999,NULL,'.stage','pending.json',?1,'prepared')",
+        ["00".repeat(32)],
+    );
+    assert!(
+        bad_reference.is_err(),
+        "publication must reference a real submission"
+    );
+    drop(conn);
+    let conn = open_store(&path)?;
+    let reopened: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='coven_restore_publications'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(reopened, table);
+    drop(conn);
+
+    let malformed = temp.path().join("malformed-publication.sqlite3");
+    Connection::open(&malformed)?.execute_batch(
+        "CREATE TABLE coven_restore_publications(publication_id TEXT PRIMARY KEY, stage_name TEXT)",
+    )?;
+    let error = open_store(&malformed)
+        .err()
+        .expect("malformed publication schema must fail closed");
+    assert!(format!("{error:#}").contains("restore publication schema"));
+    Ok(())
+}
 const TEST_CAPACITY_TABLE_SQL: &str = "
         CREATE TABLE IF NOT EXISTS coven_ward_audit_capacity (
             singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
