@@ -3215,11 +3215,7 @@ fn committed_restore_intent_survives_a_failed_store_directory_barrier() -> Resul
         |fixture| {
             let (id, pending, damaged, original) = restore_fixture(fixture, &capability, true)?;
             fixture.start_daemon()?;
-            let baseline = fixture.request(
-                "POST", "/api/v1/internal/ward/power-loss",
-                Some(&json!({"capability":capability,"action":"baseline"})),
-            )?;
-            anyhow::ensure!(baseline.status == 200, "power-loss baseline: {baseline:?}");
+            super::super::ward_power_loss_cases::power_loss_baseline(fixture, &capability)?;
             let conn = fixture.store()?;
             conn.execute_batch("PRAGMA synchronous=NORMAL")?;
             conn.execute("INSERT INTO store_meta(key,value) VALUES (?1,'unsynced')",
