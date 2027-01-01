@@ -410,4 +410,114 @@ mod tests {
             .expect("count stopped sessions");
         assert_eq!(total, 3);
     }
+
+    #[test]
+    fn concurrent_writers_and_polling_readers_remain_monotonic_and_intact() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = crate::api::store_path(temp.path());
+        drop(crate::store::open_store(&db_path).expect("initialize store"));
+
+        let pool = Arc::new(StorePool::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let writers = 4_usize;
+        let commits_per_writer = 40_usize;
+        let expected_total = (writers * commits_per_writer) as i64;
+
+        let mut writer_handles = Vec::with_capacity(writers);
+        for writer_idx in 0..writers {
+            let db_path = db_path.clone();
+            writer_handles.push(std::thread::spawn(move || {
+                let conn = crate::store::open_store(&db_path).expect("writer open store");
+                for seq in 0..commits_per_writer {
+                    let id = format!("concurrent-w{writer_idx}-s{seq}");
+                    conn.execute(
+                        "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            id,
+                            "/tmp",
+                            "codex",
+                            "concurrent write",
+                            "running",
+                            "2026-01-01T00:00:00Z",
+                            "2026-01-01T00:00:00Z",
+                        ],
+                    )
+                    .expect("concurrent writer commit");
+                }
+            }));
+        }
+
+        let mut reader_handles = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let home = temp.path().to_path_buf();
+            let db_path = db_path.clone();
+            let pool = Arc::clone(&pool);
+            let done = Arc::clone(&done);
+            reader_handles.push(std::thread::spawn(move || {
+                let mut last_count = 0_i64;
+                let mut last_rev: Option<StoreRevision> = None;
+                let mut polls = 0_usize;
+                while !done.load(Ordering::Acquire) || polls < 20 {
+                    let rev_before = capture_store_revision(&home, Some(&pool));
+                    let count: i64 = pool
+                        .with_read_connection(&db_path, |conn| {
+                            Ok(conn
+                                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+                        })
+                        .expect("pooled read during contention");
+                    assert!(
+                        count >= last_count,
+                        "concurrent reader went backwards: {count} < {last_count}"
+                    );
+                    if let (Some(prev), Some(curr)) = (last_rev, rev_before) {
+                        if curr.observer_generation() == prev.observer_generation() {
+                            assert!(
+                                curr.data_version() >= prev.data_version(),
+                                "data_version went backwards on same observer generation"
+                            );
+                        }
+                    }
+                    last_count = count;
+                    if rev_before.is_some() {
+                        last_rev = rev_before;
+                    }
+                    polls += 1;
+                }
+                assert!(polls >= 20);
+            }));
+        }
+
+        for handle in writer_handles {
+            handle.join().expect("writer thread");
+        }
+        done.store(true, Ordering::Release);
+        for handle in reader_handles {
+            handle.join().expect("reader thread");
+        }
+
+        pool.clear();
+        let verify = crate::store::open_existing_store_read_only(&db_path)
+            .expect("reopen stopped store")
+            .expect("stopped store exists");
+        let integrity: String = verify
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut fk_stmt = verify
+            .prepare("PRAGMA foreign_key_check")
+            .expect("prepare foreign_key_check");
+        let fk_rows = fk_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("run foreign_key_check")
+            .count();
+        assert_eq!(fk_rows, 0);
+        let total: i64 = verify
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .expect("count sessions");
+        assert_eq!(total, expected_total);
+    }
 }
